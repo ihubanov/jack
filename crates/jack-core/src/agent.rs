@@ -15431,6 +15431,620 @@ mod tests {
         );
     }
 
+    // --- #640 follow-up: arm (d) and the on-with-no-lessons arm, in the REAL loop ---------------
+    //
+    // `reasoning`'s own tests prove the fixed rule's decision logic and both zero-cost arms, but
+    // they call the free function and the window directly. What was missing is the loop: that the
+    // A.4 site actually ENTERS the arm-(d) branch of its `match &self.reasoning`, that entering it
+    // spends nothing, and that the pick it returns is what the tally records. These rows run a real
+    // `Agent::run` over the same scripted refusal the seam test above uses and read the counters
+    // the loop itself incremented.
+
+    /// A lesson store that counts its reads and writes and holds nothing.
+    ///
+    /// Arm (d)'s zero-cost claim is about STORE traffic as well as model calls, and only a store can
+    /// answer "was it read". `reasoning`'s `CountingStore` is private to that module's tests, so
+    /// this doubles it here rather than widening a test double into the crate's API.
+    #[derive(Default)]
+    struct CountingLessonStore {
+        inner: crate::reasoning::MemoryLessonStore,
+        reads: AtomicU64,
+        writes: AtomicU64,
+    }
+
+    impl CountingLessonStore {
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        fn writes(&self) -> u64 {
+            self.writes.load(Ordering::Relaxed)
+        }
+    }
+
+    impl crate::reasoning::LessonStorage for CountingLessonStore {
+        fn generations(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+        ) -> Result<Vec<crate::reasoning::Generation>, crate::reasoning::StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.generations(scope)
+        }
+
+        fn pointer(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+        ) -> Result<Option<crate::reasoning::LessonPointer>, crate::reasoning::StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.pointer(scope)
+        }
+
+        fn put_generation(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            generation: &crate::reasoning::Generation,
+        ) -> Result<(), crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_generation(scope, generation)
+        }
+
+        fn put_pointer(
+            &self,
+            pointer: &crate::reasoning::LessonPointer,
+        ) -> Result<(), crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_pointer(pointer)
+        }
+
+        fn commit_pointer(
+            &self,
+            pointer: &crate::reasoning::LessonPointer,
+            expected_live: Option<u64>,
+        ) -> Result<(), crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.commit_pointer(pointer, expected_live)
+        }
+
+        fn append_generation(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            lessons: Vec<crate::reasoning::Lesson>,
+            from_failure: Option<String>,
+            cap: usize,
+        ) -> Result<crate::reasoning::Generation, crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .append_generation(scope, lessons, from_failure, cap)
+        }
+
+        fn trial_of(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+        ) -> Result<crate::reasoning::Trial, crate::reasoning::StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.trial_of(scope, gen)
+        }
+
+        fn put_trial(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+            trial: crate::reasoning::Trial,
+        ) -> Result<(), crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_trial(scope, gen, trial)
+        }
+
+        fn bump_trial(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+            successes: u64,
+            tasks: u64,
+            matched_tasks: u64,
+        ) -> Result<crate::reasoning::Trial, crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .bump_trial(scope, gen, successes, tasks, matched_tasks)
+        }
+
+        fn status_of(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+        ) -> Result<crate::reasoning::GenerationStatus, crate::reasoning::StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.status_of(scope, gen)
+        }
+
+        fn paired_of(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+        ) -> Result<Option<crate::reasoning::PairedOutcome>, crate::reasoning::StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.paired_of(scope, gen)
+        }
+
+        fn put_status(
+            &self,
+            scope: &crate::reasoning::LessonScope,
+            gen: u64,
+            status: crate::reasoning::GenerationStatus,
+            paired: Option<crate::reasoning::PairedOutcome>,
+        ) -> Result<(), crate::reasoning::StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_status(scope, gen, status, paired)
+        }
+    }
+
+    /// The window's own provider: counts every call and answers nothing useful.
+    ///
+    /// Deliberately a SEPARATE object from the loop's `SharedStub`. A shared provider could not tell
+    /// a consultation call from the loop's own scripted turn, and "arm (d) spent no model call" is
+    /// exactly the assertion that needs those two told apart.
+    #[derive(Default)]
+    struct ConsultationCounter {
+        calls: AtomicUsize,
+    }
+
+    impl ConsultationCounter {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Provider for ConsultationCounter {
+        fn name(&self) -> &str {
+            "consultation-counter"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            // A plausible directive, so a call that SHOULD have happened would produce a verdict
+            // rather than an error: this double must not hide a consultation behind a fault.
+            let frames = vec![
+                Ok(Event::TextDelta {
+                    text: "PREFER B: carry on".into(),
+                }),
+                Ok(Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(frames)))
+        }
+    }
+
+    /// The window the A.4 site consults, built from the same public pieces production uses.
+    ///
+    /// `reasoning`'s `a_window` lives in that module's private test module, so this rebuilds it from
+    /// the public seam rather than reaching across a `#[cfg(test)]` boundary.
+    fn a_done_or_continue_window(
+        provider: &Arc<ConsultationCounter>,
+        store: &Arc<CountingLessonStore>,
+        settings: crate::reasoning::ReasoningSettings,
+    ) -> crate::reasoning::ReasoningWindow {
+        let seam: Arc<dyn Provider> = {
+            let concrete: Arc<ConsultationCounter> = Arc::clone(provider);
+            concrete
+        };
+        let storage: Arc<dyn crate::reasoning::LessonStorage> = {
+            let concrete: Arc<CountingLessonStore> = Arc::clone(store);
+            concrete
+        };
+        crate::reasoning::ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(crate::reasoning::TokenOverlap),
+            storage,
+            crate::reasoning::done_or_continue_scope("jack", "jack-dev"),
+            settings,
+        )
+    }
+
+    /// The tool-free completion claim the seam test above uses.
+    fn the_done_claim() -> Vec<Event> {
+        vec![
+            Event::TextDelta {
+                text: "The task is complete: report.html has been written.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// The task the seam test above uses: it names `report.html`, so rung 1 refuses every unproved
+    /// completion claim and the A.4 seam is crossed on every turn until the bound.
+    fn the_done_task() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Write the summary to report.html.".into(),
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// **#640 follow-up item 1: arm (d) in the real loop, at zero cost, carrying on.**
+    ///
+    /// The window is ARMED with its gate OFF and `fixed_rule` ON — the one combination that reaches
+    /// the second arm of the A.4 `match`, where the fixed rule answers instead of the agent. The
+    /// unit row `the_fixed_rule_is_behind_its_own_switch` proves the rule's decision in isolation;
+    /// this proves the LOOP takes that branch, that taking it spends nothing at all, and that an
+    /// unproven surface makes the run carry on to the bound.
+    ///
+    /// **What this row does and does not discriminate.** Its zero-cost assertions are the teeth: an
+    /// arm that consulted would call `ConsultationCounter`, and one that loaded lessons would move
+    /// `reads`. Its `continued == raised` assertion is NOT discriminating on its own, and the control
+    /// run in `the_arm_d_pick_is_what_the_loop_takes` says why — for an unproven surface the rule
+    /// picks `continue`, which is also the refusal's own default when no arm answers, so this
+    /// number cannot tell arm (d) from no arm. The next row is the one that separates them.
+    #[tokio::test]
+    async fn arm_d_answers_in_the_real_loop_at_no_cost() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(the_done_claim())
+                .with_script(the_done_claim())
+                .with_script(the_done_claim()),
+        );
+        let side = Arc::new(ConsultationCounter::default());
+        let store = Arc::new(CountingLessonStore::default());
+        // Arm (d) exactly: a window is present, so the loop may answer, but its gate is off and
+        // only `fixed_rule` is on. This is a real operator combination — `JACK_REASONING_AGENT`
+        // unset with `JACK_REASONING_AGENT_FIXED_RULE` set.
+        let window = a_done_or_continue_window(
+            &side,
+            &store,
+            crate::reasoning::ReasoningSettings {
+                gate: false,
+                parts: false,
+                fixed_rule: true,
+            },
+        );
+        assert!(
+            !window.settings().is_on(),
+            "the fixture must reach the arm-(d) branch, which requires an armed window with the \
+             gate OFF — with the gate on this row would be testing the agent arm instead"
+        );
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_reasoning(Some(window));
+
+        let result = agent.run(vec![the_done_task()]).await.unwrap();
+
+        assert_eq!(
+            result.turns, 3,
+            "the run must reach the refusal bound, so the arm-(d) branch is entered more than once"
+        );
+        let counts = agent.done_or_continue();
+        assert!(
+            counts.raised > 0,
+            "the A.4 refusal must actually have been reached, or nothing below is being measured"
+        );
+        assert_eq!(
+            counts.raised,
+            crate::narration::MAX_CONTINUATIONS,
+            "every bounded refusal is counted, so the seam was crossed as often as the bound allows"
+        );
+        assert_eq!(
+            side.calls(),
+            0,
+            "arm (d) is the FIXED RULE: code decides, so it must spend NO model call. A non-zero \
+             count here means the loop consulted the provider on an arm whose whole point is that \
+             it does not"
+        );
+        assert_eq!(
+            store.reads(),
+            0,
+            "arm (d) reads no store either: the rule may only look at the criteria the loop already \
+             holds, so a read is cost this arm cannot pay"
+        );
+        assert_eq!(store.writes(), 0, "arm (d) must never write the store");
+        assert_eq!(
+            counts.consulted, 0,
+            "`consulted` counts model calls spent on a refusal, and arm (d) spent none"
+        );
+        assert_eq!(
+            counts.continued, counts.raised,
+            "the criteria are unproven and the rule says carry on, so every refusal is a continue"
+        );
+        assert_eq!(
+            counts.conceded, 0,
+            "the rule never claimed a done over unproven ground here"
+        );
+    }
+
+    /// **#640 follow-up: the arm (d) pick is what the loop TAKES — the non-vacuity row.**
+    ///
+    /// `arm_d_answers_in_the_real_loop_at_no_cost` cannot distinguish arm (d) from no arm on an
+    /// unproven surface, because the rule's `continue` coincides with the refusal's own fallback.
+    /// This row constructs the state where they DIVERGE, and so is the only loop-level proof that
+    /// the branch's pick reaches the tally rather than being computed and dropped.
+    ///
+    /// The shape: the task names a **principal** on its endpoint (`alice@localhost:3000`) and the
+    /// run reaches that endpoint as nobody. `targets` for the #600 exercise check reads host and
+    /// port only, so the criterion counts as **Exercised** — `unexercised_end_state` passes — while
+    /// `surface_gaps` sees the principal mismatch and still refuses the end. That leaves exactly
+    /// what arm (d) needs: a refusal raised over criteria that are all proved. The fixed rule then
+    /// answers `declare-done` where no arm would have fallen back to `continue`.
+    ///
+    /// The two runs below are identical apart from `with_reasoning`, so the difference in
+    /// `continued` is caused by the arm and nothing else.
+    #[tokio::test]
+    async fn the_arm_d_pick_is_what_the_loop_takes() {
+        /// One turn that reaches the task's endpoint without the principal the task named.
+        fn the_impersonated_fetch() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c0".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"curl http://localhost:3000/"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+
+        fn the_task() -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    // The endpoint is named WITH a principal, so reaching it as nobody is a surface
+                    // gap even though host and port match.
+                    text: "Stand the page up at alice@localhost:3000 and confirm it answers."
+                        .into(),
+                }],
+                is_meta: false,
+            }
+        }
+
+        fn a_run_with(reasoning: Option<crate::reasoning::ReasoningWindow>) -> (Agent, SharedStub) {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(the_impersonated_fetch())
+                    .with_script(the_done_claim())
+                    .with_script(the_done_claim())
+                    .with_script(the_done_claim()),
+            );
+            let agent = Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    dispatch: DispatchSettings {
+                        headless: true,
+                        ..DispatchSettings::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![budget_tool("Bash")],
+                Box::new(StubToolRunner::returning("the page answered")),
+            )
+            .with_reasoning(reasoning);
+            (agent, provider)
+        }
+
+        // --- the control: no window at all, so the refusal falls back to `continue`.
+        let (control, _control_provider) = a_run_with(None);
+        let control_result = control.run(vec![the_task()]).await.unwrap();
+        let control_counts = control.done_or_continue();
+        assert!(
+            control_counts.raised > 0,
+            "the surface-gap refusal must fire in BOTH runs, or the comparison measures nothing"
+        );
+        assert_eq!(
+            control_counts.continued, control_counts.raised,
+            "with no arm answering, the refusal carries on by construction — this is the fallback \
+             arm (d) has to be distinguished from"
+        );
+
+        // --- the same run, same script, with arm (d) armed.
+        let side = Arc::new(ConsultationCounter::default());
+        let store = Arc::new(CountingLessonStore::default());
+        let window = a_done_or_continue_window(
+            &side,
+            &store,
+            crate::reasoning::ReasoningSettings {
+                gate: false,
+                parts: false,
+                fixed_rule: true,
+            },
+        );
+        let (armed, _armed_provider) = a_run_with(Some(window));
+        let armed_result = armed.run(vec![the_task()]).await.unwrap();
+        let counts = armed.done_or_continue();
+
+        assert_eq!(
+            armed_result.turns, control_result.turns,
+            "the arm changed the PICK, not how many turns the run takes: the control flow at A.4 \
+             does not branch on the pick ({})",
+            armed_result.turns
+        );
+        assert_eq!(
+            counts.raised, control_counts.raised,
+            "the same refusals are raised in both runs, so the difference below is the arm's answer \
+             and not a change in how often the seam was reached"
+        );
+        assert_eq!(
+            counts.continued, 0,
+            "the criteria are all PROVED and the rule answers `declare-done`, so nothing carried \
+             on. This is the assertion that fails if the branch's pick is dropped or the branch is \
+             dead: the refusal's fallback would have produced {} continue(s)",
+            control_counts.continued
+        );
+        assert_ne!(
+            counts.continued, control_counts.continued,
+            "arm (d) must be distinguishable from no arm in the tally. If these are equal the rule's \
+             pick never reached the counter and every zero-cost assertion in the sibling row is \
+             measuring the no-arm path"
+        );
+        assert_eq!(
+            counts.consulted, 0,
+            "arm (d) still spends no model call on this shape"
+        );
+        assert_eq!(
+            side.calls(),
+            0,
+            "and the window's provider was never called"
+        );
+        assert_eq!(store.reads(), 0, "and the store was never read");
+        assert_eq!(
+            counts.conceded, 0,
+            "a `declare-done` on a PROVED surface is the correct ending, not a wrong-done: `conceded` \
+             counts only a done claimed over unproven ground"
+        );
+    }
+
+    /// **#640 follow-up item 2: the gate ON with no lessons, in the real loop, spends nothing.**
+    ///
+    /// `the_window_on_with_no_lessons_reads_the_store_and_makes_no_call` proves the arm in
+    /// isolation. This pins the same two facts where they matter: the A.4 site's FIRST match arm
+    /// takes the window, the store IS read (so this is not the off path again), and the decision
+    /// still makes no model call — compared against the identical run with no window at all, so
+    /// "no extra call" is measured against a control rather than assumed.
+    #[tokio::test]
+    async fn the_switch_on_with_no_lessons_adds_no_call_in_the_real_loop() {
+        // --- the control: identical script, no window.
+        let control_provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(the_done_claim())
+                .with_script(the_done_claim())
+                .with_script(the_done_claim()),
+        );
+        let control = Agent::new(
+            Box::new(control_provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let control_result = control.run(vec![the_done_task()]).await.unwrap();
+        let control_counts = control.done_or_continue();
+        assert!(
+            control_counts.raised > 0,
+            "the refusal must fire in the control too, or there is nothing to compare"
+        );
+
+        // --- the same run with the gate ON over an EMPTY store.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(the_done_claim())
+                .with_script(the_done_claim())
+                .with_script(the_done_claim()),
+        );
+        let side = Arc::new(ConsultationCounter::default());
+        let store = Arc::new(CountingLessonStore::default());
+        let window = a_done_or_continue_window(
+            &side,
+            &store,
+            crate::reasoning::ReasoningSettings {
+                gate: true,
+                parts: false,
+                fixed_rule: false,
+            },
+        );
+        assert!(
+            window.settings().is_on(),
+            "the fixture must take the first match arm, so the gate has to be on"
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_reasoning(Some(window));
+
+        let armed_result = agent.run(vec![the_done_task()]).await.unwrap();
+        let counts = agent.done_or_continue();
+
+        assert_eq!(
+            armed_result.turns, control_result.turns,
+            "an armed gate with no lessons changes nothing about how the run proceeds: the same \
+             turns, the same ending"
+        );
+
+        assert_eq!(
+            side.calls(),
+            0,
+            "an armed gate over an EMPTY scope must still make no model call (§13.2): a call here \
+             would be cost the on-with-no-lessons arm cannot pay"
+        );
+        assert!(
+            store.reads() > 0,
+            "the store must actually have been consulted — a zero read means the loop never took \
+             the window's arm at all, and this test would then be the off path again"
+        );
+        assert_eq!(
+            store.writes(),
+            0,
+            "consulting the live set is a read; nothing here may write one"
+        );
+        assert_eq!(
+            counts.consulted, 0,
+            "`consulted` counts model calls, and the empty scope spent none"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            3,
+            "the loop made exactly its own scripted turns and the window added none"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            control_provider.requests().len(),
+            "the on-with-no-lessons run and the unarmed control must reach the provider the same \
+             number of times: that equality IS the zero-extra-call guarantee"
+        );
+        assert_eq!(
+            counts.raised, control_counts.raised,
+            "the same refusals are raised with and without the empty window"
+        );
+        assert_eq!(
+            counts.continued, control_counts.continued,
+            "a window that cannot answer leaves the refusal's own fallback in place, so the arm's \
+             tally matches the control exactly"
+        );
+    }
+
     /// #654 (#645): with **no judge armed** the fix set must not end a run sooner than it did
     /// before it. `stop_verify` is asked first, and a spent refusal budget used to RETURN its
     /// ending inline — above A.4 — so a run whose goal was merely unproved ended on its second
