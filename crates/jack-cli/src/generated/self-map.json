@@ -967,6 +967,10 @@
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
+          "name": "JACK_TOKEN_LEDGER",
+          "path": "crates/jack-core/src/token_ledger.rs"
+        },
+        {
           "name": "JACK_TTFB_SECS",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
