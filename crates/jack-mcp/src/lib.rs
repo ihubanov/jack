@@ -549,8 +549,7 @@ mod tests {
         .await;
         match out {
             Outcome::Error { message } => assert_eq!(
-                message,
-                "Error executing tool browse: Connection refused",
+                message, "Error executing tool browse: Connection refused",
                 "#682: the server's text names the real cause and must not be replaced"
             ),
             other => panic!("#682: isError:true must map to Error, got {other:?}"),
