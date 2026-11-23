@@ -1071,11 +1071,46 @@ def normalise(text: str) -> list[str]:
 # same class of lie the `raw_steps` flag is written only where the files are.
 _KEY_RE = re.compile(r"(?:ctrl|c)-([a-z])")
 
+# #662: `esc` is the ONE non-control key this step takes, and it is taken NARROWLY — it exists for
+# a single measured job and refuses to become a general escape hatch.
+#
+# WHY IT IS NEEDED. u7's script opens the task-list panel with `key ctrl-t` and its next step is
+# `ctrl-c`. While that panel holds the frame Jack's Ctrl-C is delivered and its guard notice is
+# EMITTED, but `draw` renders the panel over `f.area()` and returns before the transcript, so the
+# `[note] Press Ctrl-C again to exit` row is never painted (`crates/jack-tui/src/tui.rs:4605` and
+# `:4609`, task-list branch; the notice lands in the model at `:7288`). The recorded `ctrl-c` grid
+# is therefore byte-identical to the `key ctrl-t` grid — measured, all three legs of jobs 272619 and
+# 272881, sha256 `cf91bfe3ea371b5a…` for both files in every leg — and `ctrl_c_guard` spends its
+# whole 8 s cap printing `!TOLERATED`. That wait was reported rather than graded because the harness
+# had no way to put the confirm guard where it can be seen.
+#
+# HOW THIS BYTE FIXES IT WITHOUT TOUCHING THE PRODUCT. ESC is `Key::ESC` -> `ComposerKey::Interrupt`
+# (`crates/jack-tui/src/keymap.rs:705`), and the key reader routes that, when the task list is open,
+# to `on_task_list()` — the same toggle `ctrl-t` drives (`crates/jack-cli/src/interactive.rs:4724`).
+# So one ESC closes the panel, the transcript is drawn again, and the NEXT press's guard row is
+# paintable: `ctrl_c_guard` becomes a graded, REQUIRED wait on u7 instead of a tolerated one.
+#
+# WHY A SECOND `key ctrl-t` WAS REJECTED, though the product honours it too. Step files are named
+# from the step label (`_step_stem`), so two `key ctrl-t` lines write ONE `key-ctrl-t.txt`, the
+# second overwriting the first. The panel grid the U7 chain exists to witness would be destroyed by
+# the very step that closes it, and `load_baseline`/`--diff` would silently compare the closed frame
+# against a committed fixture recorded while the panel was open. A distinct key is the whole point.
+#
+# WHY `key enter`/`key tab` STAY REFUSED. The block comment above promises `_KEY_RE` is not widened
+# to dodge the U6 fold, and this is not a widening of it: ESC is not on the way to any block, and a
+# fold witness still needs its own step kind. What this adds is the escape the U7 sequence needs and
+# nothing else — `key esc` is not a substitute for `fold`.
+_ESC_BYTES = b"\x1b"
+
 
 def _key_bytes(name: str) -> bytes:
-    m = _KEY_RE.fullmatch(name.strip().lower())
+    low = name.strip().lower()
+    if low == "esc":
+        return _ESC_BYTES
+    m = _KEY_RE.fullmatch(low)
     if not m:
-        sys.exit(f"tui_parity_gate: unknown key {name!r} — the `key` step takes `ctrl-<letter>`")
+        sys.exit(f"tui_parity_gate: unknown key {name!r} — the `key` step takes `ctrl-<letter>` "
+                 "or `esc`")
     return bytes([ord(m.group(1)) - ord("a") + 1])
 
 
@@ -5805,17 +5840,23 @@ def self_test():
     # acceptance: a step that parsed but sent the wrong byte would record a capture whose manifest
     # claims a keystroke the side never received. `ctrl-a` is 0x01 and `ctrl-t` 0x14, so an off-by-one
     # or an `ord()` slip cannot pass.
-    for name, want in (("ctrl-o", 0x0f), ("c-t", 0x14), ("CTRL-A", 0x01)):
+    for name, want in (("ctrl-o", 0x0f), ("c-t", 0x14), ("CTRL-A", 0x01), ("esc", 0x1b)):
         got = _key_bytes(name)
         if got == bytes([want]):
             ok(f"the `key` step sends {name!r} as the control byte 0x{want:02x}")
         else:
             bad(f"`key {name}` must send 0x{want:02x}, got {got!r}")
-    # A name outside `ctrl-<letter>` is REJECTED, so a typo cannot silently press something else.
-    # `enter` and `tab` are the two the U6 fold would NEED — it is reached by `Enter` on a focused
-    # block, not by a control byte — so they are listed here to pin that this step cannot press them:
-    # a later reader must add a step kind rather than assume `key enter` quietly works.
-    for name in ("ctrl-", "ctrl-1", "esc", "ctrl-oo", "", "enter", "tab", "shift-tab"):
+    # A name outside `ctrl-<letter>` (and the one `esc` above) is REJECTED, so a typo cannot
+    # silently press something else. `enter` and `tab` are the two the U6 fold would NEED — it is
+    # reached by `Enter` on a focused block, not by a control byte — so they are listed here to pin
+    # that this step cannot press them: a later reader must add a step kind rather than assume
+    # `key enter` quietly works. `esc` sat in THIS list until #662: u7 needed the open task-list
+    # panel closed so the Ctrl-C guard row had somewhere to be drawn, and ESC is the product's own
+    # dismissal for it (`crates/jack-cli/src/interactive.rs:4724`). It is accepted now, but only as
+    # that one exact name — `escape`, `ESC ` padded, and every arrow/function key still refuse, so
+    # the "a key is a byte the side really receives" rule is intact.
+    for name in ("ctrl-", "ctrl-1", "ctrl-oo", "", "enter", "tab", "shift-tab", "escape",
+                 "esc-", "esc esc"):
         try:
             _key_bytes(name)
         except SystemExit:
@@ -6593,13 +6634,18 @@ def main(argv):
             # required — a turn that never paints its reply, or never leaves the live row, is a
             # failure to measure, not a frame to record anyway.
             must_settle=True,
-            # The Ctrl-C guard is required only where it is the press's KNOWN product answer. A
-            # script that toggles a VIEW (`key ctrl-t`) leaves that view open over the composer,
-            # and there the press paints no guard (measured: both u7 legs of job 271253, 8.0 s
-            # unmet, no exit). Whether a view should swallow the press or confirm over it is a
-            # product question for issue 662, so the harness reports its absence instead of
-            # grading it with a wait invented here.
-            require_guard=not any(c == "key" for c, _ in steps),
+            # The Ctrl-C guard is REQUIRED wherever a press can produce it, which is now EVERY
+            # script — u7 included. It used to be waived for any script carrying a `key` step,
+            # because a view toggle (`key ctrl-t`) left a full-frame panel over the transcript and
+            # the notice was emitted into a model whose frame the panel then replaced (`tui.rs:4605`
+            # / `:4609`; the recording is byte-identical to the panel's, measured on all three legs
+            # of jobs 272619 and 272881). The defect was the SEQUENCE, not the product: u7 now
+            # closes the panel with `key esc` before its `ctrl-c` step, so the guard row is
+            # paintable and this wait grades a real product answer instead of expiring into
+            # `!TOLERATED`. Whether an open panel SHOULD paint the notice over itself is a product
+            # question for #662, decided by the Supervisor — the harness no longer hides it behind a
+            # waiver either way, so if the sequence ever regresses this wait FAILS by name.
+            require_guard=True,
             # #662 step 2: the reduced window applies to the UUT only. The REFERENCE keeps the
             # full floor deliberately — it is the oracle, its frame is what the UUT is compared
             # AGAINST, and shortening the window on the oracle side could snapshot a trailing

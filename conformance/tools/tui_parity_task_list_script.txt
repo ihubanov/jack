@@ -18,6 +18,33 @@
 # `mock_tool: "TodoWrite"`, and `--diff` refuses to pair it with a `Read` capture or a text-only
 # one, so a task-list grid can never be compared against a capture that had no list.
 #
+# #662: WHAT THE KEY AFTER `ctrl-t` IS FOR, AND WHY IT IS `esc`.
+#
+# The panel is a FULL-FRAME view: `draw` renders it over `f.area()` and returns before any transcript
+# row is painted (`crates/jack-tui/src/tui.rs:4605` `f.render_widget(body, f.area())`, `:4609`
+# `return`). Jack's Ctrl-C works while it is open — the reader decodes the press and the idle driver
+# appends `[note] Press Ctrl-C again to exit` to the model (`crates/jack-cli/src/interactive.rs:3314`
+# -> `crates/jack-tui/src/tui.rs:7288`) — but that row is a TRANSCRIPT row, so the panel replaces it
+# before it can be drawn. The recorded frame is then byte-identical to the panel's, which is exactly
+# what jobs 272619 and 272881 measured on all three of their u7 legs (both files sha256
+# `cf91bfe3ea371b5a…` in `capture/`, `capture-b/` and `capture-debug/`), and the `ctrl_c_guard` wait
+# spent its full 8 s printing `!TOLERATED`.
+#
+# So the sequence puts the press where the confirm guard is actually renderable: `key esc` closes the
+# panel (ESC is `ComposerKey::Interrupt`, `crates/jack-tui/src/keymap.rs:705`, which the reader routes
+# to `on_task_list()` while the list is open — `crates/jack-cli/src/interactive.rs:4724`), the
+# transcript is drawn again, and the `ctrl-c` that follows paints the guard. This is SEQUENCING, not
+# a product change: with the panel open an operator still sees no notice, and whether that should
+# change is the product question #662 leaves to the Supervisor.
+#
+# A second `key ctrl-t` would close the panel too, and is NOT used: step files are named from their
+# label, so two identical lines write one `key-ctrl-t.txt` and the panel grid the chain exists to
+# witness would be overwritten by the step that closes it.
+#
+# WHAT A GREEN MUST SHOW AT `key esc`: the panel is GONE and the transcript is back — the
+# `task list · N` title absent, the composer prompt `❯` present again. The panel frame itself is
+# judged on the PRECEDING `key ctrl-t` sidecar, unchanged.
+
 # WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `key ctrl-t` step the
 # frame is the PANEL, not the conversation — its title reads `task list · 3 · <key> to close`, and
 # the body carries all three items with three DISTINCT status marks (`✔` completed, `◼`
@@ -26,9 +53,11 @@
 # red. The composer is gone while the panel owns the frame, so `❯` must NOT appear at this step.
 #
 # Steps: paint -> type a prompt -> submit (the turn calls TodoWrite) -> ctrl-t (open the panel)
-#        -> ctrl-c (exit; the panel does not swallow it).
+#        -> esc (close it, so the transcript — and the Ctrl-C guard — can be drawn)
+#        -> ctrl-c (exit; now paints `Press Ctrl-C again to exit`)
 paint
 type show me the task list
 submit
 key ctrl-t
+key esc
 ctrl-c
