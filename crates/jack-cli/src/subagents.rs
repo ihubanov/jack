@@ -491,7 +491,7 @@ impl ChildAgentFactory for ChildFactory {
     /// ([`spawn_model_catalogue`]) and passes it in.
     fn model_refusal(&self, spec: &SubagentSpec) -> Option<String> {
         let model = jack_core::spawn_model(spec, &self.plugin_agents)?;
-        if self.models.is_empty() || self.models.iter().any(|served| *served == model) {
+        if self.models.is_empty() || self.models.contains(&model) {
             return None;
         }
         Some(format!(
