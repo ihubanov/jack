@@ -2836,16 +2836,17 @@ pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) 
             None => Some(format!("{check} is missing")),
         })
         .collect();
-    // An answer that cannot be read is a SHAPE failure, which `JudgeOutcome` already names under
-    // `Unreachable` ("unparsed shape") — there is no separate variant, and reporting `answered`
-    // would be the false claim this ordering fix removes.
+    // An answer that cannot be read is a SHAPE failure, not a missing judge: the transport
+    // answered, so `Unreachable` would say the call never got through. MR review item 4 (note
+    // 34806) added `Unusable` for exactly this — a usable channel carrying an answer no caller can
+    // use — and reporting `answered` would be the false claim this ordering fix removes.
     crate::exit_stage::log_judge(
         "stop-axis",
         transport.endpoint_class(),
         if invalid.is_empty() {
             crate::exit_stage::JudgeOutcome::Answered
         } else {
-            crate::exit_stage::JudgeOutcome::Unreachable
+            crate::exit_stage::JudgeOutcome::Unusable
         },
         judge_elapsed,
     );
@@ -2891,14 +2892,30 @@ pub fn confirm_block(
     let judge_start = std::time::Instant::now();
     let answer = transport.judge(&asked, &checks, Some(Effort::Max), CONFIRM_TIMEOUT_MS);
     let judge_elapsed = judge_start.elapsed();
-    crate::exit_stage::log_judge(
-        "stop-confirm",
-        transport.endpoint_class(),
-        crate::exit_stage::JudgeOutcome::classify(
-            answer.is_some(),
+    // MR review item 4 (note 34806): the outcome is classified AFTER the shape is checked, the
+    // same ordering `evaluate` already had. `answer.is_some()` alone reported `answered` for a
+    // reply that carried no usable value — an answer this call cannot use — and reported it as
+    // `unreachable` when it was in fact a usable channel carrying nonsense. `Unusable` is the
+    // third word, so "the judge is down", "the judge timed out" and "the judge answered nonsense"
+    // are three different lines.
+    let outcome = match &answer {
+        None => crate::exit_stage::JudgeOutcome::classify(
+            false,
             judge_elapsed,
             std::time::Duration::from_millis(CONFIRM_TIMEOUT_MS),
         ),
+        Some(verdicts) => match verdicts.get(CONFIRM_CHECK) {
+            // Absent, or present but not a probability: the transport answered, the answer is not
+            // usable. (`confirm_block` keeps the block standing on BOTH of these, below — the
+            // classification describes the answer, not the decision.)
+            Some(p) if is_probability(*p) => crate::exit_stage::JudgeOutcome::Answered,
+            _ => crate::exit_stage::JudgeOutcome::Unusable,
+        },
+    };
+    crate::exit_stage::log_judge(
+        "stop-confirm",
+        transport.endpoint_class(),
+        outcome,
         judge_elapsed,
     );
     match answer {

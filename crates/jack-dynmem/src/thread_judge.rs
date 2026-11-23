@@ -323,16 +323,26 @@ impl EndpointClass {
 
 /// How one judge call ended, in the vocabulary #661 asked for.
 ///
-/// The four variants are the operator's words (`answered`, `timed_out`, `unreachable`, `skipped`),
-/// not the transport's `Option`.
+/// The five variants are the operator's words (`answered`, `timed_out`, `unreachable`, `unusable`,
+/// `skipped`), not the transport's `Option`.
+///
+/// **Why `unusable` is separate from `unreachable`** (MR review item 4): the transport answered, so
+/// the call reached the judge and produced a value — it is just not a shape any caller can use (a
+/// missing check, a probability that is not in `0.0..=1.0`). `unreachable` means nothing came back.
+/// Collapsing the two into one word made "the judge is down" and "the judge answered nonsense" read
+/// identically in the log, which is precisely the distinction an operator needs to fix either one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JudgeOutcome {
     /// The judge returned a usable answer.
     Answered,
     /// No answer arrived within the call's own budget.
     TimedOut,
-    /// The call failed before the budget elapsed (no transport, non-2xx, unparsed shape).
+    /// The call failed before the budget elapsed (no transport, non-2xx).
     Unreachable,
+    /// The transport answered, but the answer was not a shape the caller could use (a missing
+    /// value, or a probability outside `0.0..=1.0`). **Not** `answered`, and not `unreachable`:
+    /// a usable channel carried an unusable answer.
+    Unusable,
     /// Code decided the question without asking: a deterministic guard declined to pay for a model
     /// call.
     Skipped,
@@ -346,6 +356,7 @@ impl JudgeOutcome {
             Self::Answered => "answered",
             Self::TimedOut => "timed_out",
             Self::Unreachable => "unreachable",
+            Self::Unusable => "unusable",
             Self::Skipped => "skipped",
         }
     }

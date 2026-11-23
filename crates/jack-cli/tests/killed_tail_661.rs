@@ -306,4 +306,44 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
             "a debug line on disk looks truncated mid-record: {line:?}"
         );
     }
+
+    // 5. MR review item 3 (note 34806): the lines asserted above are OLDER than this MR — the
+    //    transport's `model request status=200` (#292) and the turn-start witness (#473) both
+    //    predate it — so a run of this test against a build WITHOUT the new held-path
+    //    instrumentation passed. These two assertions are the ones that fail there.
+    //
+    //    (a) The held driver's START marker: a line this MR adds at `run_held`'s model run. After
+    //    the SIGKILL it must be present and must have NO closing `jack-exit: stage=
+    //    held-run-with-return` line — the kill landed inside the step, which is precisely the fact
+    //    a start marker without a close is meant to record. (If the close were present the kill
+    //    would have landed after the run returned, and this test would be proving the wrong thing.)
+    assert!(
+        debug_text.contains("stage=held-run-with-return-start started=1"),
+        "the debug log carries no held-run start marker, so this MR's held-path instrumentation \
+         never ran on the driver the benchmark uses. Debug log: {debug_text:?}"
+    );
+    assert!(
+        !debug_text.contains("stage=held-run-with-return ms="),
+        "the held run reported a CLOSE after a SIGKILL, which cannot happen unless the kill landed \
+         after the model run returned — the mid-turn claim is then unproven. Debug log: \
+         {debug_text:?}"
+    );
+    //    (b) The per-round line: the run must say WHICH round it died in. The stub answers the
+    //    first request with a tool call and parks on the second, so the round in flight at the kill
+    //    is 2. Round 1 proves the line exists; round 2 proves it is written BEFORE the request is
+    //    issued rather than after it returns (a line written afterwards could never name 2 here).
+    assert!(
+        debug_text.contains("jack-round: n=1 "),
+        "the debug log carries no per-round line for the first request. Debug log: {debug_text:?}"
+    );
+    assert!(
+        debug_text.contains("jack-round: n=2 "),
+        "the killed run does not name the round it died in: the round line is missing or is \
+         written after the request returns. Debug log: {debug_text:?}"
+    );
+    assert!(
+        !debug_text.contains("jack-round: n=3 "),
+        "a third round was named, so the run got past the request the kill was meant to interrupt \
+         and this is not the mid-turn case. Debug log: {debug_text:?}"
+    );
 }

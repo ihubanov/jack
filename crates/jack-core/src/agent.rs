@@ -3886,6 +3886,12 @@ impl Agent {
             }
 
             let quirks = self.provider.quirks();
+            // #661 item 2 (note 34806): name THIS round before the request is issued, so a run
+            // killed while the request is in flight says which round it died in. The provider's
+            // `model request status=…` line only exists once a request completes, so on its own it
+            // cannot describe a kill that lands in the window this line covers. Observation only:
+            // no operand is read for behaviour, and the line is gated on the debug log.
+            crate::exit_stage::log_round(turns.saturating_add(1), messages.len(), advertised.len());
             // The stream plan keys on the definitions actually sent: a turn whose deferred set is
             // empty is a no-tool turn even when the catalogue is large. S3's forced non-streaming
             // continuation (a verify re-try) overrides the plan.

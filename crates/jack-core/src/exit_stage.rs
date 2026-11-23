@@ -204,6 +204,26 @@ pub fn log_total(stage: &str, start: Instant) {
     write(enabled(), || total_line(stage, start.elapsed()));
 }
 
+/// Render the one line per **model request round**, e.g. `jack-round: n=3 messages=14 tools=9`.
+///
+/// MR review item 2 (note 34806): a killed run had no way to say *which round* it died in. The
+/// process-wide `jack-exit` stages bracket the turn, and the provider's `model request status=…`
+/// line only exists once a request COMPLETES — so a kill that lands while the third request is in
+/// flight, waiting on headers, left nothing naming the round. This line is written **before** the
+/// request is issued, so its presence is proof the round began and its `n=` is the one in flight.
+///
+/// `messages` and `tools` are sizes, not contents: the line names no path, no URL and no prompt, on
+/// the same terms as the rest of this module.
+#[must_use]
+pub fn round_line(round: u32, messages: usize, tools: usize) -> String {
+    format!("jack-round: n={round} messages={messages} tools={tools}")
+}
+
+/// Emit the per-round line. See [`round_line`] for why it is written before the request.
+pub fn log_round(round: u32, messages: usize, tools: usize) {
+    write(enabled(), || round_line(round, messages, tools));
+}
+
 /// Render the one per-judge-call line.
 ///
 /// `site=stop-axis` / `site=stop-confirm` / `site=language` are the three real call sites; the class
@@ -241,6 +261,13 @@ pub fn log_judge(site: &str, class: EndpointClass, outcome: JudgeOutcome, elapse
 
 /// The most characters of a live entry's label the heartbeat carries, before the ellipsis.
 pub const LIVE_LABEL_CHARS: usize = 60;
+
+/// The most live entries the heartbeat's `live=` list names before it summarises the rest.
+///
+/// The label budget bounds ONE entry; this bounds the list. Without it a session with a hundred
+/// background children would write a hundred entries every 10 s, which is the same failure the
+/// label cap exists to prevent, one level up (`live=` is summarised as `more[N]` past this).
+pub const LIVE_ENTRIES_MAX: usize = 8;
 
 /// The longest id the heartbeat echoes.
 pub const LIVE_ID_CHARS: usize = 32;
@@ -309,8 +336,16 @@ fn token(raw: &str, max: usize) -> Option<String> {
 /// The bounded, single-line, path-and-URL-free form of a live entry's label.
 ///
 /// Whitespace and everything outside [`LIVE_LABEL_SAFE`] collapse to one space, leading and
-/// trailing spaces are dropped, and the result is cut to [`LIVE_LABEL_CHARS`] characters with an
-/// ellipsis. A label that is empty after that yields no label at all rather than an empty `""`.
+/// trailing spaces are dropped, and the result is cut to at most [`LIVE_LABEL_CHARS`] characters
+/// with an ellipsis. A label that is empty after that yields no label at all rather than an empty
+/// `""`.
+///
+/// **The budget covers BOTH the character and the collapsed space before it** (`needed` below).
+/// The earlier `taken == LIVE_LABEL_CHARS` test missed the case the supervisor found: with `taken`
+/// at 59 and a space pending, the space pushed it to 60 and the character to 61, and the equality
+/// never fired again — so a model-written description ran on unbounded. The test is now a `>`
+/// against the budget including the separator, and `a_space_on_the_budget_does_not_overflow_it`
+/// drives exactly that position.
 fn held_label(raw: &str) -> String {
     let mut out = String::new();
     let mut taken = 0usize;
@@ -320,15 +355,16 @@ fn held_label(raw: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
-        if taken == LIVE_LABEL_CHARS {
+        let needed = if pending_space { 2 } else { 1 };
+        if taken + needed > LIVE_LABEL_CHARS {
             out.push('…');
             break;
         }
         if pending_space {
             out.push(' ');
             taken += 1;
-            pending_space = false;
         }
+        pending_space = false;
         out.push(c);
         taken += 1;
     }
@@ -344,6 +380,12 @@ fn held_label(raw: &str) -> String {
 /// registry task and a live monitor — so a 518 s park says *which* background command or watch held
 /// it. Each item is built by [`live_entry`], which is what keeps the list bounded and free of
 /// paths, URLs and prompts.
+///
+/// **The LIST is bounded too** (MR review item 1): the first [`LIVE_ENTRIES_MAX`] entries are
+/// named, and the remainder is summarised as `more[N]`. The label budget bounds one entry; a
+/// session with a hundred children would otherwise write a hundred bounded entries every 10 s,
+/// which is the same unbounded line one level up. The counts on the line are still the true
+/// totals, so `more[92]` next to `tasks=100` reads exactly as it should.
 #[must_use]
 pub fn hold_line(
     elapsed: Duration,
@@ -359,7 +401,11 @@ pub fn hold_line(
     );
     if !live.is_empty() {
         line.push_str(" live=");
-        line.push_str(&live.join(","));
+        let named = live.len().min(LIVE_ENTRIES_MAX);
+        line.push_str(&live[..named].join(","));
+        if live.len() > named {
+            line.push_str(&format!(",more[{}]", live.len() - named));
+        }
     }
     line
 }
@@ -450,6 +496,19 @@ mod tests {
             ("run-with-return-start", "run-with-return"),
             ("memory-commit-start", "memory-commit-done"),
             ("session-write-start", "session-write"),
+            // #661 item 5 (note 34806): the held driver is the path the benchmark takes, and its
+            // `failed=1` close had no start marker to close — a kill inside the step and a handled
+            // error were both invisible. Bracketed now, and pinned here with the `-p` pair above so
+            // the two drivers cannot drift apart.
+            ("held-session-write-start", "held-session-write"),
+            // #661 item 2 (note 34806): the held driver's own steps. Its model run and its
+            // background settle had no start marker at all, so a kill inside either one was
+            // indistinguishable from a kill between turns; its park had no marker either, so
+            // "parked and idle" could not be told from "dead". Pinned as one set with the `-p`
+            // pairs above so the two drivers cannot drift apart.
+            ("held-run-with-return-start", "held-run-with-return"),
+            ("held-settle-start", "held-settle"),
+            ("held-stdin-hold-start", "held-stdin-hold"),
             ("stop-hook-start", "stop-hook"),
             ("git-scan-start", "git-scan"),
             ("result-write-start", "result-write"),
@@ -531,6 +590,7 @@ mod tests {
         assert_eq!(JudgeOutcome::Answered.as_str(), "answered");
         assert_eq!(JudgeOutcome::TimedOut.as_str(), "timed_out");
         assert_eq!(JudgeOutcome::Unreachable.as_str(), "unreachable");
+        assert_eq!(JudgeOutcome::Unusable.as_str(), "unusable");
         assert_eq!(JudgeOutcome::Skipped.as_str(), "skipped");
         for class in [
             EndpointClass::Http,
@@ -718,6 +778,59 @@ mod tests {
         // An id or kind that is ALL punctuation degrades to a readable placeholder, never to an
         // empty bracket pair.
         assert_eq!(live_entry("", "", "ok"), "task[- \"ok\"]");
+    }
+
+    #[test]
+    fn a_space_on_the_budget_does_not_overflow_it() {
+        // MR review item 1 (note 34806), the exact position the supervisor found: with `taken` one
+        // short of the budget and a space pending, the old `taken == LIVE_LABEL_CHARS` test did not
+        // fire — the space pushed the count to the budget and the letter to one PAST it, and the
+        // equality never fired again. So a model-written description could run on for ever.
+        //
+        // Build a label whose last word starts with the budget already spent: N single-letter words
+        // give N letters plus N-1 spaces, then one more word that needs a space AND a letter.
+        let words: Vec<&str> = vec!["a"; LIVE_LABEL_CHARS];
+        let long = words.join(" ");
+        let label = held_label(&long);
+        assert!(
+            label.chars().count() <= LIVE_LABEL_CHARS + 1,
+            "the budget holds even at the space-then-letter boundary: {} chars: {label}",
+            label.chars().count()
+        );
+        assert!(label.ends_with('…'), "an over-budget label is cut, and says so");
+        // The same input through the public entry point respects the same bound.
+        let entry = live_entry("bash", "shell-2", &long);
+        let body = entry
+            .split_once('"')
+            .map(|(_, rest)| rest.trim_end_matches("\"]").to_string())
+            .unwrap_or_default();
+        assert!(
+            body.chars().count() <= LIVE_LABEL_CHARS + 1,
+            "a live entry's label is bounded at the boundary too: {entry}"
+        );
+    }
+
+    #[test]
+    fn the_live_list_is_bounded_and_summarises_the_remainder() {
+        // MR review item 1: the label budget bounds ONE entry; the list needs its own bound, or a
+        // session with a hundred children writes a hundred entries every 10 s.
+        let many: Vec<String> = (0..LIVE_ENTRIES_MAX + 3)
+            .map(|i| live_entry("bash", &format!("shell-{i}"), "work"))
+            .collect();
+        let line = hold_line(Duration::from_millis(10_000), 0, many.len(), 0, 0, &many);
+        // The counts stay true totals, so `more[3]` beside `tasks=11` still adds up.
+        assert!(line.contains("tasks=11"), "{line}");
+        assert!(line.contains(&format!("shell-{}", LIVE_ENTRIES_MAX - 1)), "{line}");
+        // The first entry past the bound is NOT named; the remainder is one short summary.
+        assert!(
+            !line.contains(&format!("shell-{LIVE_ENTRIES_MAX}\"")),
+            "the list stops at the bound: {line}"
+        );
+        assert!(line.ends_with("more[3]"), "the remainder is summarised: {line}");
+        // Exactly at the bound there is nothing to summarise — no trailing `more[0]`.
+        let exact = &many[..LIVE_ENTRIES_MAX];
+        let line = hold_line(Duration::from_millis(10_000), 0, exact.len(), 0, 0, exact);
+        assert!(!line.contains("more["), "no empty summary at the bound: {line}");
     }
 
     #[test]

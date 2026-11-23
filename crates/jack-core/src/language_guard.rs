@@ -119,14 +119,28 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
     let judge_start = std::time::Instant::now();
     let answer = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS);
     let judge_elapsed = judge_start.elapsed();
-    crate::exit_stage::log_judge(
-        "language",
-        transport.endpoint_class(),
-        crate::exit_stage::JudgeOutcome::classify(
-            answer.is_some(),
+    // MR review item 4 (note 34806): classify AFTER validating the shape, as `evaluate` does.
+    // `answer.is_some()` reported `answered` for a reply whose value this call then threw away,
+    // and reported a present-but-out-of-range probability as `unreachable` when the judge had in
+    // fact answered. The third word, `unusable`, names that case exactly.
+    let outcome = match &answer {
+        None => crate::exit_stage::JudgeOutcome::classify(
+            false,
             judge_elapsed,
             std::time::Duration::from_millis(GUARD_TIMEOUT_MS),
         ),
+        Some(verdicts) => match verdicts.get(FOREIGN_LANGUAGE_CHECK) {
+            // Absent, non-finite, or outside the range: an unusable answer, not a missing judge.
+            Some(p) if p.is_finite() && (0.0..=1.0).contains(p) => {
+                crate::exit_stage::JudgeOutcome::Answered
+            }
+            _ => crate::exit_stage::JudgeOutcome::Unusable,
+        },
+    };
+    crate::exit_stage::log_judge(
+        "language",
+        transport.endpoint_class(),
+        outcome,
         judge_elapsed,
     );
     let Some(verdicts) = answer else {

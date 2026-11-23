@@ -1539,7 +1539,25 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // it was not.
     let mut relay_abandoned = false;
 
-    for line in stdin.lock().lines() {
+    // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
+    // frame — the same "the process is parked and nothing is running" state the `-p` path names
+    // with `jack-hold`. Without a marker pair a session killed while parked is indistinguishable
+    // from one that was killed mid-turn.
+    //
+    // The marker must bracket the READ ITSELF, which is why this is a `loop` over an explicit
+    // `next()` rather than a `for`: in `for line in lines`, `next()` — the blocking call — runs
+    // BEFORE the body, so a marker at the top of the body would open only after the read returned
+    // and could never observe a park. Here the open is written, the read blocks, and the close is
+    // written the instant it returns; an open `held-stdin-hold-start` with no close is then exactly
+    // the signature of a process killed while parked.
+    let mut lines = stdin.lock().lines();
+    loop {
+        jack_core::exit_stage::log_start("held-stdin-hold-start");
+        let stdin_hold_start = Instant::now();
+        let next = lines.next();
+        jack_core::exit_stage::log_exit("held-stdin-hold", stdin_hold_start);
+        // EOF is the held session's normal end: stdin closed, so the loop is done.
+        let Some(line) = next else { break };
         let line = match line {
             Ok(line) => line,
             Err(err) => {
@@ -1624,6 +1642,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         //
         // No hook adapter is armed on this surface (the held path never built one), so the
         // observer is passed directly rather than teed.
+        // #661 item 2 (note 34806): a START marker before the held model run, matching the `-p`
+        // path's `run-with-return-start`. A kill that lands while this request is in flight then
+        // leaves a start line with no close, which names the step — the held path previously
+        // emitted only after-the-fact lines, so a mid-turn kill left nothing new at all.
+        jack_core::exit_stage::log_start("held-run-with-return-start");
         let held_run_start = Instant::now();
         match prep.agent.run_with(messages, Some(&stream_observer)).await {
             Ok(result) => {
@@ -1635,12 +1658,25 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // #306: settle this turn's background work before the next stdin turn. The stream
                 // observer is not reused for a relay turn (a relay is not the turn the caller asked
                 // for, and its frames would arrive after this turn's `result`).
+                //
+                // #661 item 2: this settle step is a SECOND model run when a report is pending, and
+                // it had no instrumentation at all — a run that died inside a relay turn looked
+                // exactly like one that died in the answer turn. Bracketed on the same terms as the
+                // answer run above.
+                jack_core::exit_stage::log_start("held-settle-start");
+                let held_settle_start = Instant::now();
                 let (result, abandoned) = relay_background(&prep, result, None).await;
+                jack_core::exit_stage::log_exit("held-settle", held_settle_start);
                 // #232: persist the turn BEFORE the file-history scan. The external scan runs a
                 // synchronous `git` subprocess; keeping it off the session-write path means a slow
                 // or stalled scan can never prevent the reply from being recorded (a
                 // --continue/--resume would then reload the prompt but lose the reply). The scan
                 // stays best-effort.
+                // #661 item 5 (note 34806): open the marker this block's error return closes. The
+                // `failed=1` close below is only readable as "died INSIDE this step" if entry was
+                // recorded; without this line the held path's failure line closed a bracket that
+                // was never opened, and a kill inside the step still left no trace at all.
+                jack_core::exit_stage::log_start("held-session-write-start");
                 let held_session_write_start = Instant::now();
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for this turn, not the configured one.
@@ -1718,6 +1754,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 }
             }
             Err(err) => {
+                // #661 item 2 (note 34806): close the start marker as FAILED. A provider error
+                // that ended the session and a process killed inside the request otherwise left
+                // the same trace — an open `held-run-with-return-start` and nothing after it —
+                // so the one word `failed=1` is what separates "the request returned an error"
+                // from "the process died waiting for one".
+                jack_core::exit_stage::log_failed("held-run-with-return", held_run_start);
                 eprintln!("error: provider: {err}");
                 return ExitCode::from(1);
             }
