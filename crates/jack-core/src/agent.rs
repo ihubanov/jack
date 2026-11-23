@@ -6158,8 +6158,8 @@ impl Agent {
         // together. Shapes only — a time, a count and the model id, never a prompt or a reply.
         let output_tokens = usage.map_or(0, |usage| usage.output_tokens);
         jack_provider::debug::log(&format!(
-            "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} output_tokens={output_tokens} "
-            "attempt={attempt} model={model} agent={}",
+            "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} output_tokens={output_tokens} \
+             attempt={attempt} model={model} agent={}",
             self.config.agent_id.as_deref().unwrap_or("main"),
         ));
         self.write_ledger(&ledger_snapshot, model, usage);
