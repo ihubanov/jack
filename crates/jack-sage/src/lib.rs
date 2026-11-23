@@ -129,8 +129,8 @@ pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
 };
 pub use wire::{
-    configured_embed_target, domain_for_memory_type, ensure_agent_key, evidence_enabled,
-    evidence_enabled_from, facts_domain, observations_domain, replaces_enabled,
+    configured_embed_target, configured_rerank_target, domain_for_memory_type, ensure_agent_key,
+    evidence_enabled, evidence_enabled_from, facts_domain, observations_domain, replaces_enabled,
     replaces_enabled_from, signed_message, split_base_domain, split_domain, tasks_domain,
     EmbedRequest, EmbedResponse, Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest,
     RecallLane, ReplacementDecider, ReplacementOutcome, SageSigner, SignedHeaders, WireFiltered,

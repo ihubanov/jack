@@ -77,12 +77,17 @@ started under the SAME SAGE home is ours by the record; one another instance sta
    node's effective settings, and `verified` requires the save to be accepted AND the report to say
    disabled — a masked "off" read after a refused save is not evidence. A save that is refused, or
    a report that never converges, is loud.
-2. A GPU placement is Jack's own GPU reranker (§2b), whether the switch is `=1` or unset. A GPU
+2. A configured **remote** reranker (`JACK_RERANK_URL`, §2d) is the operator's opt-in for a
+   shared endpoint: Jack starts no local engine, reserves no VRAM for one, and hands the node the
+   remote URL. It beats the local tiers on purpose — a host with a usable GPU must still honour
+   `JACK_RERANK_URL`. An unreachable remote is OFF (§2d), never a local engine and never the
+   managed CPU sidecar.
+3. A GPU placement is Jack's own GPU reranker (§2b), whether the switch is `=1` or unset. A GPU
    start that fails degrades to OFF — **never** to SAGE's managed CPU sidecar.
-3. An explicit `SAGE_RERANK_ENABLED=1` with no GPU placement is the operator's opt-in for the
+4. An explicit `SAGE_RERANK_ENABLED=1` with no GPU placement is the operator's opt-in for the
    managed CPU sidecar (§3). This is the only way the CPU tier is selected, on a laptop or a
    CPU-only host.
-4. Unset with no GPU placement is OFF. There is no implicit CPU fallback.
+5. Unset with no GPU placement is OFF. There is no implicit CPU fallback.
 
 ## 3. First run and the health check — the setup routes
 
@@ -237,6 +242,74 @@ thread after the node is up. A turn therefore waits at most the 3 s grace, never
 a recall that races the load falls back to RRF, which SAGE logs. The provisional sentinel record is
 `warming: true`, so an attacher does not mistake the load window for "no reranker" and start the
 managed sidecar behind a running node.
+
+## 2d. The operator's remote reranker (#676)
+
+**Why.** In the KAI-online shape many per-user Jack instances each run a managed SAGE node, and the
+fleet shares ONE remote embedder, reranker and judge. The embedder (`JACK_EMBED_URL`) and the judge
+(`JACK_JUDGE_URL`) already accept a remote endpoint; the reranker did not. Every per-user node would
+otherwise have to pay a local model load (and ~392 MiB of VRAM) to serve a reranker the fleet already
+runs once.
+
+**Opt-in, never default.** The tier is configured by exactly three environment variables, all of
+them Jack's own names (#153 class 2) and none of them a vendor-shared name:
+
+| variable | meaning |
+|---|---|
+| `JACK_RERANK_URL` | the remote's BASE URL (`http://host:8082`). **The opt-in**: absent or empty means today's behaviour is untouched — the local GPU tier, the managed CPU opt-in, or off, exactly as §2 reviews them. |
+| `JACK_RERANK_MODEL` | the model label sent as `model` (`BAAI/bge-reranker-v2-m3` when unset) |
+| `JACK_RERANK_API_KEY` | an optional bearer credential for Jack's own probe, held as a `Secret` |
+
+`JACK_RERANK_URL` may be written with or without a path: a trailing `/v1/rerank` or `/v1` is
+stripped, because `SAGE_RERANK_URL` is a **base** and the node appends `/v1/rerank`. Accepting both
+is the same lesson as `normalise_embed_endpoint`: appending the path to a URL that already carries
+one produces `.../v1/rerank/v1/rerank` (404), and the reranker then degrades to RRF with no
+visible cause.
+
+**What happens when it is set.**
+
+* **No local engine is started, and none is reserved for.** `start_planned_rerank` is not called,
+  so no `llama-server` child exists and no engine from the install record is launched. The boot
+  fit's `ModelRequest` for the reranker is forced to **CPU-only** (`gpu_capable: false`) while a
+  remote is configured: the reranker's ~392 MiB is otherwise reserved on the card for a process this
+  run never launches, which can evict the embedder or the judge (§2b/§2c reserve it only for a real
+  GPU start).
+* **The node gets the endpoint through the EXISTING env triple** — `SAGE_RERANK_ENABLED=1`,
+  `SAGE_RERANK_KIND=llamacpp`, `SAGE_RERANK_URL=<remote base>`, `SAGE_RERANK_MODEL=<label>`. No new
+  SAGE variable is introduced, so a node build that predates this change reads it as an ordinary
+  env-adopted reranker.
+* **The node's own read-back is the verdict**, exactly as for a local engine: Jack probes the
+  endpoint (`POST /v1/rerank`, shape AND ordering checked — a TEI `/rerank` or an embedding server
+  is rejected with the reason), then requires the node's effective settings to name that endpoint
+  (`reconcile_jack_rerank`). A node whose stored preference names something else is moved with the
+  same node-operator save §2b uses; the read-back must then confirm it.
+* **The sentinel records `tier: "remote"`, `owner: "operator"`** with the URL, the model and
+  `verified`. There is deliberately **no `pid`/`starttime`**: Jack owns no process here, and a
+  fabricated pid would make every stop path try to signal something. Jack also never stops the
+  remote — it is not Jack's process.
+
+**Failure is OFF, loudly.** An unreachable remote (connect refused, non-200, a
+`/v1/rerank` that will not order the probe documents, or a node that will not confirm it) turns
+reranking **off**: `report_remote_rerank_failure` names the endpoint and the reason on both visible
+surfaces (§5), recall keeps RRF ordering, and `disable_rerank` additionally clears any stored
+managed preference so a later boot cannot resurrect a sidecar nobody asked for. It never starts a
+local engine, never adopts SAGE's managed CPU sidecar, and never falls back to one (#536).
+
+**Honest scope limit for `JACK_RERANK_API_KEY`.** The key authenticates **Jack's own reachability
+probe** only. SAGE has no reranker API-key variable in this tree, so the **node is not handed a
+credential** and a keyed remote that the node must authenticate to is not yet supported; Jack says
+so plainly (`jack: JACK_RERANK_API_KEY is set — it authenticates Jack's own probe only; …`) instead
+of implying the node can use it. The other direction is a hard rule: the key is a `Secret` (#475),
+it never enters a log line, an error string or `jack-node.json`, and the tests assert its absence
+from both surfaces rather than trusting the type.
+
+**Graded by.** `crates/jack-cli/tests/rerank_gpu_wiring.rs`
+(`a_configured_remote_reranker_starts_no_engine_and_reaches_the_node`,
+`an_unreachable_remote_turns_reranking_off_without_a_local_engine`), the unit rows
+`an_explicit_off_beats_the_stored_preference_and_the_cpu_tier_needs_an_opt_in` (remote + explicit
+off), and `wire`/`jack-config` unit tests for the URL normalisation and the `JACK_*`-only key
+chains. The unconfigured case is pinned by every other test in that file, which run with no
+`JACK_RERANK_URL` and must still start the local GPU engine.
 
 ## 4. Evidence — Jack's own probe, not just "the node said so"
 

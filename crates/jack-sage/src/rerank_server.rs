@@ -262,6 +262,90 @@ impl RerankProbe for HttpRerankProbe {
     }
 }
 
+/// A probe against an operator-configured **remote** reranker (#676), which may require a bearer
+/// key. Kept as its own type rather than a field on [`HttpRerankProbe`] so the local probe — and
+/// every test that uses it as a unit value — is untouched.
+///
+/// The key is a [`jack_config::Secret`], used ONLY to build the request header. It is never put in
+/// a reason string, an error, or a record: the failure paths carry the URL and the status, never
+/// the headers (the #475 rule the embed probe follows).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteRerankProbe {
+    api_key: Option<jack_config::Secret>,
+}
+
+impl RemoteRerankProbe {
+    /// Probe a remote with no credential (the common case for a loopback-shared endpoint).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Probe a remote that requires a bearer credential.
+    #[must_use]
+    pub fn with_api_key(api_key: jack_config::Secret) -> Self {
+        Self {
+            api_key: Some(api_key),
+        }
+    }
+
+    /// The header list for this probe: content type, plus a credential when one is set.
+    fn headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.is_empty()) {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", key.expose()),
+            ));
+        }
+        headers
+    }
+
+    /// One blocking `POST /v1/rerank`, with [`HttpRerankProbe`]'s shape check on the answer.
+    fn score(
+        &self,
+        base_url: &str,
+        model: &str,
+        documents: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<f32>, String> {
+        let url = format!("{}/v1/rerank", base_url.trim_end_matches('/'));
+        let body = serde_json::to_vec(&json!({
+            "model": model,
+            "query": PROBE_QUERY,
+            "documents": documents,
+        }))
+        .map_err(|e| format!("encode rerank probe: {e}"))?;
+        let response = http::request_timeout(&url, "POST", &self.headers(), &body, timeout)?;
+        if response.status != 200 {
+            return Err(format!(
+                "HTTP {} (a TEI /rerank or an embedding server does not answer this shape)",
+                response.status
+            ));
+        }
+        decode_scores(&response.body, documents.len())
+    }
+}
+
+impl RerankProbe for RemoteRerankProbe {
+    fn rerank(&self, base_url: &str, model: &str) -> Result<Vec<f32>, String> {
+        let scores = self.score(base_url, model, &PROBE_DOCUMENTS, PROBE_TIMEOUT)?;
+        // Structure alone does not prove the server RANKED this query; see `HttpRerankProbe`.
+        if scores[0] <= scores[1] {
+            return Err(format!(
+                "the results do not order the probe documents (the pinned document scored {:.4}, \
+                 the unrelated one {:.4})",
+                scores[0], scores[1]
+            ));
+        }
+        Ok(scores)
+    }
+
+    fn rerank_many(&self, base_url: &str, model: &str) -> Result<Vec<f32>, String> {
+        self.score(base_url, model, &PROBE_CANDIDATES, STEADY_PROBE_TIMEOUT)
+    }
+}
+
 impl HttpRerankProbe {
     /// One blocking `POST /v1/rerank` for `documents`, timed by the caller when it needs a
     /// latency. Only the response's SHAPE is checked here; what the scores must MEAN is the

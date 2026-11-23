@@ -159,6 +159,34 @@ pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
 /// any `Debug` output render a fixed placeholder instead of the key (#475).
 pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
 
+/// The env name for the **remote reranker endpoint** (#676): `JACK_RERANK_URL`. Jack's own name
+/// (#153 class 2). **Opt-in only**: absent means today's behaviour is untouched — no remote
+/// reranker is probed and no local engine behaves any differently. When set (to a non-empty
+/// value) Jack starts **no local reranking engine** and hands the node this endpoint instead, so
+/// one remote reranker can serve many per-user nodes (the KAI-online shape).
+///
+/// The value is a BASE URL (`http://host:8082`), never a `/v1/rerank` path: the node appends the
+/// path, and `jack_sage::configured_rerank_target` normalises a supplied path away rather than
+/// letting it become `.../v1/rerank/v1/rerank`.
+pub const RERANK_URL_KEYS: &[&str] = &["JACK_RERANK_URL"];
+/// The env name for the **remote reranker's model label** (#676): `JACK_RERANK_MODEL`. Jack's own
+/// name (#153 class 2). Sent to the remote as `model` and recorded so the node's read-back can be
+/// compared against it. Optional: when unset the endpoint's own label is used.
+pub const RERANK_MODEL_KEYS: &[&str] = &["JACK_RERANK_MODEL"];
+/// The env name for the **remote reranker's API key** (#676): `JACK_RERANK_API_KEY`. Jack's own
+/// name (#153 class 2), the sibling of [`EMBED_API_KEY_KEYS`] and [`JUDGE_API_KEY_KEYS`] — a key
+/// for ONE service, never a shared vendor name.
+///
+/// This value is a SECRET and is held as a [`Secret`] everywhere it travels, so it cannot be
+/// printed by accident: every tier/report line, the node sentinel record, every error string and
+/// any `Debug` output render a fixed placeholder instead of the key (#475).
+///
+/// **Scope, stated honestly (#676 note 35162):** this key authenticates Jack's OWN reachability
+/// probe of the remote. SAGE has no `SAGE_RERANK_API_KEY` in this tree, so the node itself is not
+/// handed a credential — a keyed remote that the node must authenticate to is not yet supported.
+/// Jack WARNS when a key is set rather than pretending the node can use it.
+pub const RERANK_API_KEY_KEYS: &[&str] = &["JACK_RERANK_API_KEY"];
+
 /// The ONE canonical namespace for the gte-Qwen2 1.5B embedding space (#475).
 ///
 /// Measured, not assumed: the Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
@@ -508,6 +536,12 @@ mod tests {
             EMBED_API_KEY_KEYS,
             EMBED_URL_KEYS,
             EMBED_MODEL_KEYS,
+            // #676: the remote reranker triple. Opt-in, and every name is Jack's own (#153
+            // class 2) — a shared vendor name here would let another tool's profile redirect
+            // Jack's reranker.
+            RERANK_URL_KEYS,
+            RERANK_MODEL_KEYS,
+            RERANK_API_KEY_KEYS,
             JUDGE_CHILD_KEYS,
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,
