@@ -33,7 +33,7 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use common::{pid_alive, write_executable};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A fake engine: the MX130 device line for the probe, and llama.cpp's rerank dialect when Jack
@@ -1125,6 +1125,262 @@ fn wait_for_rerank_off(dir: &Path, jack: &mut std::process::Child) -> serde_json
 }
 
 /// Wait for a line to appear in the child's captured stderr, then return the whole log.
+/// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
+/// port selection uses).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind a loopback port")
+        .local_addr()
+        .expect("loopback address")
+        .port()
+}
+
+/// A stand-in REMOTE reranker (#676): the llama.cpp `/v1/rerank` dialect with the ordering the
+/// probe requires (document 0 clearly above document 1). It binds port 0 and publishes the chosen
+/// port so the test can hand Jack a real base URL. Every request line is appended to
+/// `RERANK_TEST_REMOTE_HITS`, so "Jack probed the operator's endpoint" is measured, not assumed.
+const FAKE_REMOTE: &str = r#"#!/usr/bin/env python3
+import json, os, socket
+portfile = os.environ["RERANK_TEST_REMOTE_PORT"]
+hits = os.environ.get("RERANK_TEST_REMOTE_HITS", "")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+open(portfile, "w").write(str(s.getsockname()[1]))
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = c.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            length = int(v.strip() or 0)
+    body = rest
+    while len(body) < length:
+        chunk = c.recv(length - len(body))
+        if not chunk:
+            break
+        body += chunk
+    if hits:
+        with open(hits, "a") as f:
+            f.write(head.split(b"\r\n")[0].decode("latin-1") + "\n")
+    count = 2
+    try:
+        count = len(json.loads(body.decode("utf-8")).get("documents", []))
+    except Exception:
+        pass
+    scores = [{"index": i, "relevance_score": (-0.083 if i == 0 else -10.64)}
+              for i in range(count)]
+    payload = json.dumps({"results": scores}).encode()
+    c.sendall(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+               "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload)).encode() + payload)
+    c.close()
+"#;
+
+/// Start [`FAKE_REMOTE`] and return `(child, base URL)` once it publishes its port.
+fn start_remote_reranker(dir: &Path, hits: &Path) -> (Child, String) {
+    let bin = write_executable(&dir.join("remote-reranker"), FAKE_REMOTE);
+    let port_file = dir.join("remote.port");
+    let mut child = Command::new(&bin)
+        .env("RERANK_TEST_REMOTE_PORT", &port_file)
+        .env("RERANK_TEST_REMOTE_HITS", hits)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the remote reranker stand-in");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(port) = std::fs::read_to_string(&port_file) {
+            if let Ok(port) = port.trim().parse::<u16>() {
+                return (child, format!("http://127.0.0.1:{port}"));
+            }
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the remote reranker stand-in never published its port");
+}
+
+/// Wait for the sentinel's `rerank` record to reach a VERIFIED terminal verdict, whoever owns the
+/// endpoint. [`wait_for_jack_record`] additionally requires `owner: "jack"`, which is right for a
+/// local engine and wrong for the operator's remote (`owner: "operator"`, #676).
+fn wait_for_verified_rerank(dir: &Path, jack: &mut std::process::Child) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            if v.get("rerank")
+                .and_then(|r| r.get("verified"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!("jack never recorded a verified reranker; jack.err:\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// #676, the positive arm: a configured remote starts NO local engine and reaches the node.
+///
+/// The scratch prefix ships a GPU engine the placement would happily grant, so an EMPTY argv log is
+/// what proves the remote tier suppressed it — "no engine spawned" is measured, not inferred from a
+/// mode value.
+#[test]
+fn a_configured_remote_reranker_starts_no_engine_and_reaches_the_node() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("remote");
+    let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+    let hits = dir.join("remote-hits");
+    let (mut remote, url) = start_remote_reranker(&dir, &hits);
+
+    let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("JACK_RERANK_URL", &url)
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_for_verified_rerank(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let rerank = snap.get("rerank").expect("rerank record");
+
+    // 1. The node was handed the OPERATOR's endpoint through the existing env triple.
+    assert_eq!(
+        env_file_value(&env_file, "SAGE_RERANK_URL").as_deref(),
+        Some(url.as_str()),
+        "jack.err:\n{log}"
+    );
+    assert_eq!(
+        env_file_value(&env_file, "SAGE_RERANK_ENABLED").as_deref(),
+        Some("1")
+    );
+
+    // 2. NO local engine was launched, even though the install ships one the fit would grant.
+    let launched = std::fs::read_to_string(&argv).unwrap_or_default();
+    assert!(
+        launched.is_empty(),
+        "a configured remote must start no local engine; launches:\n{launched}"
+    );
+
+    // 3. The record names the operator's endpoint, and Jack's probe actually reached it.
+    assert_eq!(
+        rerank.get("tier").and_then(serde_json::Value::as_str),
+        Some("remote")
+    );
+    assert_eq!(
+        rerank.get("owner").and_then(serde_json::Value::as_str),
+        Some("operator")
+    );
+    assert!(
+        rerank.get("pid").is_none(),
+        "Jack owns no process here, so there is no pid to record: {rerank:#}"
+    );
+    assert_eq!(
+        rerank.get("url").and_then(serde_json::Value::as_str),
+        Some(url.as_str())
+    );
+    let seen = std::fs::read_to_string(&hits).unwrap_or_default();
+    assert!(
+        seen.contains("POST /v1/rerank"),
+        "Jack must probe the operator's endpoint; hits:\n{seen}"
+    );
+
+    // 4. No managed-sidecar route was touched (it would persist `reranker_managed=1`).
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !calls.contains("POST /v1/dashboard/reranker/setup/start"),
+        "the remote tier must never call setup/start; calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = remote.kill();
+    let _ = remote.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #676, the failure arm: an unreachable remote is OFF with a named reason — never a local engine,
+/// never SAGE's managed CPU sidecar (#536).
+#[test]
+fn an_unreachable_remote_turns_reranking_off_without_a_local_engine() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = scratch("remote-down");
+    let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let jack = install_prefix(&dir, &[("vulkan", &engine)]);
+    let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
+    let argv = dir.join("engine-argv");
+    // A port the OS just released: nothing listens there, so the probe must fail fast.
+    let dead = format!("http://127.0.0.1:{}", free_port());
+
+    let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
+        .env("RERANK_TEST_ARGV", &argv)
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("JACK_RERANK_URL", &dead)
+        .spawn()
+        .expect("spawn jack");
+
+    let log = wait_for_log_line(
+        &dir.join("jack.err"),
+        "the remote reranker is not serving",
+        &mut jack,
+    );
+    assert!(
+        log.contains(&dead),
+        "the unreachable endpoint must be NAMED, not swallowed; jack.err:\n{log}"
+    );
+
+    // OFF means no local engine — the whole point of "never a CPU sidecar" (#536).
+    let launched = std::fs::read_to_string(&argv).unwrap_or_default();
+    assert!(
+        launched.is_empty(),
+        "an unreachable remote must start no local engine; launches:\n{launched}"
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !calls.contains("POST /v1/dashboard/reranker/setup/start"),
+        "an unreachable remote must never adopt the managed sidecar; calls:\n{calls}"
+    );
+    assert!(
+        calls.contains("POST /v1/dashboard/settings/reranker"),
+        "the off save must still clear a stored preference; calls:\n{calls}"
+    );
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn wait_for_log_line(path: &Path, needle: &str, jack: &mut std::process::Child) -> String {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {

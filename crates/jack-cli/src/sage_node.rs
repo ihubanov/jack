@@ -121,6 +121,7 @@
 //! WALL clock ([`cpu_pct_between`], pure and unit-tested), never `ps`'s lifetime average, which is
 //! the figure that made the burn invisible in the first place.
 
+use jack_sage::configured_rerank_target;
 use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
@@ -129,9 +130,9 @@ use jack_sage::placement::{
     self, Inventory, ModelKind, ModelRequest, Overrides, Plan as PlacementPlan, Target,
 };
 use jack_sage::rerank_server::{
-    post_reranker_settings, HttpRerankProbe, LocalRerankServer, RerankLocation, RerankProbe,
-    TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT, READY_GRACE,
-    RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
+    post_reranker_settings, HttpRerankProbe, LocalRerankServer, RemoteRerankProbe, RerankLocation,
+    RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT,
+    READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -641,6 +642,9 @@ enum PlannedRerank {
     Ready(LocalRerankServer),
     /// Still loading: keep the child and finish in the background.
     Warming(WarmingRerank),
+    /// #676: an operator-configured REMOTE reranker. Jack spawns nothing, so there is no child to
+    /// warm, adopt, or stop — the endpoint is handed to the node and confirmed by its own report.
+    Remote(RerankTarget),
 }
 
 impl PlannedRerank {
@@ -649,6 +653,7 @@ impl PlannedRerank {
         match self {
             Self::Ready(server) => RerankTarget::from_server(server),
             Self::Warming(warming) => RerankTarget::from_warming(warming),
+            Self::Remote(target) => target.clone(),
         }
     }
 
@@ -659,6 +664,9 @@ impl PlannedRerank {
                 let _ = server.stop();
             }
             Self::Warming(warming) => warming.stop(),
+            // Nothing to stop: the remote is not Jack's process, and stopping it is never Jack's
+            // call (#676).
+            Self::Remote(_) => {}
         }
     }
 }
@@ -2579,6 +2587,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // #536: the operator's reranker switch is read ONCE, and the effective mode is derived from it
     // and the fit (see [`resolve_rerank_mode`] for the documented precedence).
     let rerank_switch = rerank_switch_from_env();
+    // #676: the operator's REMOTE reranker, if they configured one. Resolved once here so the
+    // precedence below and the spawn path agree; `None` leaves today's behaviour untouched.
+    let rerank_remote = configured_rerank_target();
     let rerank_mode: RerankMode;
     // The EMBEDDER is Jack's: it runs before the node because the node reads the remote/local
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
@@ -2601,8 +2612,12 @@ pub(crate) fn ensure() -> Result<String, String> {
         let (devices, inventory) = probe_devices(&home);
         let overrides = Overrides::from_env();
         let rerank_location = RerankLocation::locate();
+        // #676: a configured REMOTE starts no local engine, so the fit must not reserve the
+        // reranker's ~392 MiB — doing so could evict the embedder or judge from the card for a
+        // process this run never launches. Its request is CPU-only, exactly as for a host with no
+        // install record.
         let rerank_request = ModelRequest {
-            gpu_capable: rerank_location.is_ok(),
+            gpu_capable: rerank_location.is_ok() && rerank_remote.is_none(),
             ..ModelKind::Rerank.request()
         };
         let boot_requests = [
@@ -2623,17 +2638,27 @@ pub(crate) fn ensure() -> Result<String, String> {
         // measured VRAM; and an explicit operator choice (`OLLAMA_LLM_LIBRARY`, the per-model
         // overrides) still wins over both.
         placement_plan = placement::plan(&boot_requests, &devices, inventory, &overrides);
-        rerank_mode = resolve_rerank_mode(rerank_switch, placement_plan.target(ModelKind::Rerank));
+        rerank_mode = resolve_rerank_mode(
+            rerank_switch,
+            placement_plan.target(ModelKind::Rerank),
+            rerank_remote.is_some(),
+        );
         log_placement(&placement_plan, &boot_plan, embed_record.as_ref());
         // #505: a server recorded by a PREVIOUS node is stopped before this run starts its own —
         // its port belongs to a node that is gone, and leaving it alive would be a second server.
         stop_stale_jack_rerank(&home);
         // #536: only the GPU mode starts a server. Off starts nothing; the managed CPU tier starts
         // nothing of Jack's and is driven later through the node's setup routes.
-        jack_rerank = if rerank_mode == RerankMode::Gpu {
-            start_planned_rerank(&home, &placement_plan, rerank_location)
-        } else {
-            None
+        jack_rerank = match rerank_mode {
+            RerankMode::Gpu => start_planned_rerank(&home, &placement_plan, rerank_location),
+            // #676: the operator's remote. Jack spawns nothing; the endpoint rides the env triple.
+            RerankMode::Remote => rerank_remote.as_ref().map(|(url, model)| {
+                PlannedRerank::Remote(RerankTarget {
+                    url: url.clone(),
+                    model: model.clone(),
+                })
+            }),
+            RerankMode::Off | RerankMode::ManagedCpu => None,
         };
         let rerank_target = jack_rerank.as_ref().map(PlannedRerank::target);
         // #451: the rerank pool cap follows the RERANKER's placement tier (GPU → full ask,
@@ -2831,7 +2856,11 @@ pub(crate) fn ensure() -> Result<String, String> {
             inventory,
             &Overrides::from_env(),
         );
-        rerank_mode = resolve_rerank_mode(rerank_switch, placement_plan.target(ModelKind::Rerank));
+        rerank_mode = resolve_rerank_mode(
+            rerank_switch,
+            placement_plan.target(ModelKind::Rerank),
+            rerank_remote.is_some(),
+        );
         for line in placement_plan.debug_lines() {
             placement_debug(&line);
         }
@@ -2922,6 +2951,11 @@ pub(crate) fn ensure() -> Result<String, String> {
                     finish_planned_rerank(home, addr, warming, budget);
                 });
             }
+            // #676: a configured remote. Nothing was spawned to warm, so verification is a direct
+            // probe of the operator's endpoint plus the node's own read-back.
+            Some(PlannedRerank::Remote(target)) => {
+                finish_remote_rerank(&home, &addr, &target);
+            }
             None => match rerank_mode {
                 // An attacher joined a node whose owner recorded Jack's server: verify it, never
                 // spawn a second one.
@@ -2933,6 +2967,20 @@ pub(crate) fn ensure() -> Result<String, String> {
                 RerankMode::ManagedCpu => {
                     ensure_managed_rerank(&home, &addr, embed_up != Some(false));
                 }
+                // #676: an attacher whose operator configured a remote verifies it, never spawns.
+                // The failure arm turns reranking OFF — never a local tier, never the managed CPU
+                // sidecar (#536).
+                RerankMode::Remote => match rerank_remote.as_ref() {
+                    Some((url, model)) => finish_remote_rerank(
+                        &home,
+                        &addr,
+                        &RerankTarget {
+                            url: url.clone(),
+                            model: model.clone(),
+                        },
+                    ),
+                    None => disable_rerank(&home, &addr, "no remote reranker is configured"),
+                },
                 RerankMode::Off => disable_rerank(
                     &home,
                     &addr,
@@ -5395,15 +5443,23 @@ enum RerankMode {
     Gpu,
     /// SAGE's managed CPU sidecar — explicit `SAGE_RERANK_ENABLED=1` opt-in only.
     ManagedCpu,
+    /// #676: an operator-configured REMOTE reranker (`JACK_RERANK_URL`). Jack starts no local
+    /// engine and hands the node the endpoint; an unreachable remote turns reranking OFF rather
+    /// than falling back to a local tier or to SAGE's managed CPU sidecar.
+    Remote,
 }
 
 /// The pure precedence, so every arm is a unit test rather than an OS or device assumption.
-fn resolve_rerank_mode(switch: RerankSwitch, target: Target) -> RerankMode {
-    match (switch, target) {
-        (RerankSwitch::Off, _) => RerankMode::Off,
-        (_, Target::Gpu) => RerankMode::Gpu,
-        (RerankSwitch::On, _) => RerankMode::ManagedCpu,
-        (RerankSwitch::Absent, _) => RerankMode::Off,
+fn resolve_rerank_mode(switch: RerankSwitch, target: Target, remote: bool) -> RerankMode {
+    match (switch, target, remote) {
+        // The operator's explicit off wins over everything, including a configured remote (#536).
+        (RerankSwitch::Off, _, _) => RerankMode::Off,
+        // #676: a configured remote beats the local tiers. Decided BEFORE the GPU arm, or a host
+        // with a usable GPU would start its own engine and ignore `JACK_RERANK_URL`.
+        (_, _, true) => RerankMode::Remote,
+        (_, Target::Gpu, false) => RerankMode::Gpu,
+        (RerankSwitch::On, _, false) => RerankMode::ManagedCpu,
+        (RerankSwitch::Absent, _, false) => RerankMode::Off,
     }
 }
 
@@ -5440,6 +5496,113 @@ fn sentinel_rerank_is_jacks(home: &Path) -> bool {
         .and_then(|r| r.get("owner"))
         .and_then(serde_json::Value::as_str)
         == Some("jack")
+}
+
+/// Deliver and verify a configured REMOTE reranker (#676).
+///
+/// Unlike every other rerank path there is no child process: the operator's endpoint is handed to
+/// the node through the env triple at spawn ([`apply_rerank_env`], which needs no new SAGE
+/// variable), and the node's own effective-config read-back is the verdict — the same witness
+/// [`reconcile_jack_rerank`] uses for a local engine.
+///
+/// Failure is always OFF, never a fallback: an unreachable remote does NOT start a local engine and
+/// does NOT adopt SAGE's managed CPU sidecar (#536). [`disable_rerank`] additionally clears any
+/// stored managed preference so a later boot cannot resurrect a reranker nobody asked for.
+fn finish_remote_rerank(home: &Path, addr: &str, target: &RerankTarget) {
+    let key = jack_config::Secret::from_env(jack_config::RERANK_API_KEY_KEYS);
+    // #676 note 35162: SAGE has no reranker API-key variable in this tree, so the node is not given
+    // a credential. Say so ONCE and plainly when one is set, rather than letting an operator
+    // believe a keyed remote is fully wired.
+    if key.is_some() {
+        let line = "jack: JACK_RERANK_API_KEY is set — it authenticates Jack's own probe only; \
+                    SAGE has no reranker API-key setting, so the node sends no credential"
+            .to_string();
+        rerank_line(line.clone());
+        jack_provider::debug::log(&format!("jack-rerank: {line}"));
+    }
+    let probe = match key {
+        Some(key) => RemoteRerankProbe::with_api_key(key),
+        None => RemoteRerankProbe::new(),
+    };
+    // Reachability FIRST: the node's stored preference may name the endpoint while nothing answers
+    // it, and a stored preference is exactly the state that makes a dead endpoint look configured.
+    if let Err(reason) = probe.rerank(&target.url, &target.model) {
+        report_remote_rerank_failure(&format!(
+            "the remote reranker at {} did not answer: {reason}",
+            target.url
+        ));
+        disable_rerank(home, addr, "the configured remote reranker is unreachable");
+        return;
+    }
+    match reconcile_jack_rerank(home, addr, target) {
+        JackRerankVerdict::Confirmed => {
+            record_remote_rerank(home, target, true);
+            let line = format!(
+                "Jack: remote reranker (model {}) at {} — the node reports it enabled; recall is \
+                 served by that endpoint",
+                target.model, target.url
+            );
+            rerank_line(line.clone());
+            write_rerank_node_note(home, &line);
+            record_node_rerank(home, addr);
+        }
+        // Accepted by the node but not provable from its report: recorded as unverified, the same
+        // distinction the local path draws.
+        JackRerankVerdict::Unverified => {
+            record_remote_rerank(home, target, false);
+            let line = format!(
+                "Jack: remote reranker (model {}) at {} — the node did not confirm it; recall may \
+                 keep RRF ordering",
+                target.model, target.url
+            );
+            rerank_line(line.clone());
+            write_rerank_node_note(home, &line);
+        }
+        JackRerankVerdict::Fallback => {
+            report_remote_rerank_failure(&format!(
+                "the node did not confirm the remote reranker at {}",
+                target.url
+            ));
+            disable_rerank(home, addr, "the node did not confirm the remote reranker");
+        }
+    }
+}
+
+/// Record the operator's REMOTE reranker in the node sentinel.
+///
+/// `tier: "remote"` follows the embedder's marker for a non-local tier, so a later reader can tell
+/// this from a local engine without parsing the URL. There is no `pid`/`starttime`: Jack owns no
+/// process here, and a fabricated pid would make every stop path try to signal something.
+fn record_remote_rerank(home: &Path, target: &RerankTarget, verified: bool) {
+    write_rerank_value(
+        home,
+        serde_json::json!({
+            "tier": "remote",
+            "engine": jack_sage::rerank_server::KIND_LLAMACPP,
+            "owner": "operator",
+            "url": target.url,
+            "model": target.model,
+            "managed": false,
+            "running": true,
+            "verified": verified,
+            "report": "operator-configured remote endpoint; Jack spawns no local engine (#676)",
+        }),
+    );
+}
+
+/// Report an unreachable/unconfirmed remote. Mirrors [`report_jack_rerank_failure`] but names no
+/// sidecar log, because there is no local sidecar in this mode.
+fn report_remote_rerank_failure(reason: &str) {
+    let line = format!(
+        "jack: the remote reranker is not serving — reranking is off; recall keeps RRF ordering: \
+         {reason}"
+    );
+    rerank_line(line.clone());
+    jack_provider::debug::log(&format!("jack-rerank: {line}"));
+    set_rerank_notice(Some(format!(
+        "Jack: the remote reranker did not answer — reranking is off, recall keeps RRF ordering \
+         ({reason})"
+    )));
 }
 
 /// Record what Jack's server is (not a claim that the node uses it — [`reconcile_jack_rerank`]
@@ -8522,29 +8685,47 @@ mod tests {
 
         for target in [GpuTarget, Cpu, Unverified] {
             assert_eq!(
-                resolve_rerank_mode(OffSwitch, target),
+                resolve_rerank_mode(OffSwitch, target, false),
                 Off,
                 "an explicit SAGE_RERANK_ENABLED=0 must be OFF for {target:?}"
             );
         }
-        assert_eq!(resolve_rerank_mode(On, GpuTarget), Gpu);
-        assert_eq!(resolve_rerank_mode(Absent, GpuTarget), Gpu);
+        assert_eq!(resolve_rerank_mode(On, GpuTarget, false), Gpu);
+        assert_eq!(resolve_rerank_mode(Absent, GpuTarget, false), Gpu);
         assert_eq!(
-            resolve_rerank_mode(On, Cpu),
+            resolve_rerank_mode(On, Cpu, false),
             ManagedCpu,
             "an explicit =1 is the only way a CPU host gets the managed tier"
         );
-        assert_eq!(resolve_rerank_mode(On, Unverified), ManagedCpu);
+        assert_eq!(resolve_rerank_mode(On, Unverified, false), ManagedCpu);
         assert_eq!(
-            resolve_rerank_mode(Absent, Cpu),
+            resolve_rerank_mode(Absent, Cpu, false),
             Off,
             "no implicit CPU fallback"
         );
         assert_eq!(
-            resolve_rerank_mode(Absent, Unverified),
+            resolve_rerank_mode(Absent, Unverified, false),
             Off,
             "no inventory is not a licence for a CPU sidecar"
         );
+
+        // #676: a configured remote beats the local tiers — including a usable GPU, which is the
+        // arm a naive `Target::Gpu` match would win first — and an explicit off still wins over it.
+        use RerankMode::Remote;
+        assert_eq!(
+            resolve_rerank_mode(Absent, GpuTarget, true),
+            Remote,
+            "a configured remote must not be pre-empted by a local GPU tier"
+        );
+        assert_eq!(resolve_rerank_mode(On, Cpu, true), Remote);
+        assert_eq!(resolve_rerank_mode(Absent, Unverified, true), Remote);
+        for target in [GpuTarget, Cpu, Unverified] {
+            assert_eq!(
+                resolve_rerank_mode(OffSwitch, target, true),
+                Off,
+                "an explicit SAGE_RERANK_ENABLED=0 must beat a configured remote for {target:?}"
+            );
+        }
 
         // The switch parse: unset and empty are no ask; the falsy words are off; anything else on.
         for raw in [None, Some(""), Some("   ")] {

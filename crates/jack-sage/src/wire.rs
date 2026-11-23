@@ -940,6 +940,46 @@ fn normalise_embed_endpoint(raw: &str) -> String {
     }
 }
 
+/// The **remote reranker** the operator explicitly configured — `(base URL, model)` — from
+/// `JACK_RERANK_URL` and `JACK_RERANK_MODEL` (#676).
+///
+/// `None` when `JACK_RERANK_URL` is unset or empty: remote reranking is **opt-in**, and an
+/// unconfigured tier must leave today's behaviour byte-identical (the local GPU tier, the managed
+/// CPU opt-in, or off). This is deliberately NOT a fallback chain — unlike
+/// [`configured_embed_target`] there is no install record to fall back to, because a local
+/// reranker is a process Jack launches, not an endpoint the installer discovered.
+///
+/// The model defaults to [`crate::rerank_server::JACK_MODEL`] so a shared remote needs only the
+/// URL; an operator whose remote serves a different label sets `JACK_RERANK_MODEL`.
+#[must_use]
+pub fn configured_rerank_target() -> Option<(String, String)> {
+    let url = jack_config::env_first_set(jack_config::RERANK_URL_KEYS)
+        .map(|raw| normalise_rerank_endpoint(&raw))
+        .filter(|url| !url.is_empty())?;
+    let model = jack_config::env_first_set(jack_config::RERANK_MODEL_KEYS)
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| crate::rerank_server::JACK_MODEL.to_string());
+    Some((url, model))
+}
+
+/// Normalise a configured reranker URL to the **BASE** the node expects (`SAGE_RERANK_URL` takes a
+/// base; the node appends `/v1/rerank`).
+///
+/// The same mistake `normalise_embed_endpoint` exists to prevent: a URL already carrying
+/// `/v1/rerank` would otherwise become `.../v1/rerank/v1/rerank` and 404, and the reranker would
+/// silently degrade to RRF with no obvious cause.
+fn normalise_rerank_endpoint(raw: &str) -> String {
+    let url = raw.trim().trim_end_matches('/');
+    if let Some(base) = url.strip_suffix("/v1/rerank") {
+        base.trim_end_matches('/').to_string()
+    } else if let Some(base) = url.strip_suffix("/v1") {
+        base.trim_end_matches('/').to_string()
+    } else {
+        url.to_string()
+    }
+}
+
 /// The model name to send when `JACK_EMBED_MODEL` and the install record are both absent: the
 /// model half of the observed `embedding_provider` triple.
 fn observed_embed_model() -> String {
@@ -4843,6 +4883,36 @@ mod egress_tests {
             Some("none"),
             "grounding is unchanged"
         );
+    }
+
+    /// #676: `JACK_RERANK_URL` is a BASE URL — the node appends `/v1/rerank`. A URL that already
+    /// carries the path must be reduced to its base, or the node would call
+    /// `…/v1/rerank/v1/rerank` (404) and the reranker would silently degrade to RRF. This is the
+    /// same defect `normalise_embed_endpoint` exists to prevent, so it is asserted directly.
+    #[test]
+    fn a_configured_rerank_url_is_reduced_to_the_base_the_node_expects() {
+        for (raw, want) in [
+            ("http://host:8082", "http://host:8082"),
+            ("http://host:8082/", "http://host:8082"),
+            ("http://host:8082/v1/rerank", "http://host:8082"),
+            ("http://host:8082/v1/rerank/", "http://host:8082"),
+            ("http://host:8082/v1", "http://host:8082"),
+            ("  http://host:8082/v1/rerank  ", "http://host:8082"),
+            (
+                "https://host.example/rerank-cluster",
+                "https://host.example/rerank-cluster",
+            ),
+        ] {
+            assert_eq!(
+                normalise_rerank_endpoint(raw),
+                want,
+                "normalising {raw:?} must yield the base the node appends /v1/rerank to"
+            );
+        }
+        // An unset or blank knob is NOT a remote tier: remote reranking is opt-in only, and an
+        // empty value must leave today's local/off behaviour untouched.
+        assert!(normalise_rerank_endpoint("").is_empty());
+        assert!(normalise_rerank_endpoint("   ").is_empty());
     }
 
     /// #322: a dedicated embedder is called **verbatim** as an OpenAI `/v1/embeddings` endpoint
