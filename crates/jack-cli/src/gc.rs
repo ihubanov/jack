@@ -95,6 +95,14 @@ pub(crate) struct GcArgs {
 struct Plan {
     delete: bool,
     verbose: bool,
+    /// Suppress the per-candidate lines, keeping only the summary.
+    ///
+    /// The start sweep runs inside a session's own startup, before the first turn. On a machine
+    /// with an old scratch tree it can reclaim directories there, and those `REMOVED`/`SPARED`
+    /// lines would land on **stdout** — interleaved into `--print --output-format json`, whose
+    /// consumer parses the whole stream as one JSON document. The sweep's own summary is already
+    /// on stderr, so a quiet sweep still tells an operator what it reclaimed.
+    quiet: bool,
     /// Leave every candidate younger than this alone (#671).
     ///
     /// The drivers create the session's scratch leaf BEFORE they bind the peer inbox that writes
@@ -151,6 +159,8 @@ pub(crate) fn run(args: &GcArgs) -> ExitCode {
         // The explicit command sweeps regardless of age: an operator asking `jack gc --delete`
         // wants the candidates now, and a just-created leaf for a live session is already spared
         // by the liveness check.
+        // `jack gc` is an operator command, so its per-candidate lines are the point of it.
+        quiet: false,
         min_age: None,
     };
     let roots = Roots::from_process(repo);
@@ -607,6 +617,11 @@ fn sweep_stale_scratch_with(
     let plan = Plan {
         delete: true,
         verbose: false,
+        // #671: this sweep runs inside a session's own startup. Its per-candidate lines go to
+        // stdout, where `--print --output-format json` expects one JSON document and nothing else
+        // — a reclaimed directory would corrupt that stream. `sweep_stale_scratch` reports the
+        // count on stderr instead.
+        quiet: true,
         min_age: Some(min_age),
     };
     scratch(&roots, &plan, live, &mut summary);
@@ -727,19 +742,25 @@ fn decide_scratch(
             summary.candidates += 1;
             let reason = format!("session {session} is not running");
             if !plan.delete {
-                println!("DRYRUN would-remove {} ({reason})", dir.display());
+                if !plan.quiet {
+                    println!("DRYRUN would-remove {} ({reason})", dir.display());
+                }
                 return;
             }
             match std::fs::remove_dir_all(dir) {
                 Ok(()) => {
                     summary.removed += 1;
-                    println!("REMOVED {} ({reason})", dir.display());
+                    if !plan.quiet {
+                        println!("REMOVED {} ({reason})", dir.display());
+                    }
                 }
                 Err(err) => {
                     summary.failures += 1;
                     summary.spared += 1;
                     eprintln!("gc: could not remove {}: {err}", dir.display());
-                    println!("SPARED {} (spared: removal refused: {err})", dir.display());
+                    if !plan.quiet {
+                        println!("SPARED {} (spared: removal refused: {err})", dir.display());
+                    }
                 }
             }
         }
@@ -1031,6 +1052,7 @@ mod tests {
         let plan = Plan {
             delete: false,
             verbose: true,
+            quiet: false,
             min_age: None,
         };
         let mut summary = Summary::default();
@@ -1079,6 +1101,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            quiet: false,
             min_age: None,
         };
         let mut summary = Summary::default();
@@ -1129,6 +1152,7 @@ mod tests {
         let plan = Plan {
             delete: false,
             verbose: true,
+            quiet: false,
             min_age: None,
         };
         scratch(&roots, &plan, &live_view, &mut summary);
@@ -1147,6 +1171,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            quiet: false,
             min_age: None,
         };
         scratch(&roots, &plan, &live_view, &mut summary);
@@ -1302,6 +1327,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            quiet: false,
             min_age: None,
         };
         let before = worktree_paths(&repo);
@@ -1339,6 +1365,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: false,
+            quiet: false,
             min_age: None,
         };
         let mut summary = Summary::default();
