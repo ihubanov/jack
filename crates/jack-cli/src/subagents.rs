@@ -762,7 +762,8 @@ impl ChildAgentFactory for ChildFactory {
         };
         let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
         // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
-        // the guard's `Drop` is what removes (or keeps, when dirty) the checkout at the join.
+        // the guard's `Drop` is what removes (or keeps, when its work exists nowhere else) the
+        // checkout at the join (#671).
         let runner: Box<dyn jack_core::ToolRunner> = match worktree {
             Some(worktree) => Box::new(WorktreeRunner {
                 inner: deny,
@@ -863,6 +864,23 @@ fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
     canonical(a) == canonical(b)
 }
 
+/// `git -C <cwd> <args>`'s trimmed stdout, or `None` when git could not run or the command failed.
+///
+/// A caller asking a SAFETY question reads `None` as "the check did not run", never as a "safe"
+/// (#671, and the same rule the worktree-gc contract states as I5): an unanswerable liveness or
+/// reachability probe must keep the thing it was asked about.
+fn git_stdout(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// A git worktree owned by one spawned child (#397), or by the interactive session itself (#431).
 ///
 /// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
@@ -874,8 +892,10 @@ fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// The interactive `--worktree` launch reuses this same guard for the session's own checkout, so
 /// there is one worktree convention on the machine rather than two.
 ///
-/// The checkout is removed when its owner ends **unless it holds changes**, in which case the
-/// directory and branch are kept and named once on stderr, so finished work is never destroyed.
+/// The checkout is removed when its owner ends **unless it holds work that exists nowhere else**
+/// — uncommitted changes, or commits on no ref but its own (#671). Such a checkout is kept and
+/// named once on stderr with the reason and the commands that remove it, so finished work is never
+/// destroyed and the directory never accumulates without an explanation.
 pub(crate) struct Worktree {
     /// The repository the worktree was grown from (the session's working directory).
     repo: PathBuf,
@@ -901,8 +921,9 @@ impl Worktree {
     /// Unlike a child's request this is not fail-open: the operator asked for a worktree on the
     /// command line, so a repository that cannot grow one is reported (`Err`) and the launch
     /// refuses — a requested isolation that silently runs in the shared checkout is the defect,
-    /// not a safe default. The `Drop` keeps (and names) a checkout holding changes and removes a
-    /// clean one from the **primary** checkout, which is where the operator will look for it.
+    /// not a safe default. The `Drop` keeps (and names) a checkout whose work exists nowhere else
+    /// — uncommitted changes, or commits on no ref but its own (#671) — and removes a clean,
+    /// merged one from the **primary** checkout, which is where the operator will look for it.
     pub(crate) fn session(repo: &std::path::Path, name: &str) -> Result<Self, String> {
         Self::try_create(repo, name, "session")
     }
@@ -960,26 +981,104 @@ impl Worktree {
         &self.branch
     }
 
-    /// `true` when the checkout holds work worth keeping (edited, staged, or untracked files).
-    fn is_dirty(&self) -> bool {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.path)
-            .args(["status", "--porcelain"])
-            .output()
-            .map_or(true, |out| !out.stdout.is_empty())
+    /// The reason this checkout must be KEPT, or `None` when it may be removed (#671).
+    ///
+    /// The rule is the issue's, and it replaced a condition that destroyed work: `is_dirty()` —
+    /// a non-empty `git status --porcelain` — is **empty** for a branch whose commits were never
+    /// pushed or merged, so a clean tree was removed with `--force` and its branch deleted,
+    /// taking those commits with it (measured: after the `git branch -D` no ref contained the tip
+    /// and a routine `gc --prune=now` made it unresolvable). A clean tree is a necessary
+    /// condition, not a sufficient one.
+    ///
+    /// Each probe answers "keep" when it cannot be answered, which is the worktree-gc contract's
+    /// I5: an unanswerable check has not answered "safe".
+    fn keep_reason(&self) -> Option<String> {
+        // 1. Clean. Asked first because it is git's own refusal, stated rather than bypassed.
+        match git_stdout(&self.path, &["status", "--porcelain"]) {
+            None => return Some("its working tree could not be read".to_string()),
+            Some(listing) if !listing.is_empty() => {
+                let first = listing.lines().next().unwrap_or_default();
+                let more = listing.lines().count().saturating_sub(1);
+                return Some(if more == 0 {
+                    format!("it holds uncommitted changes: {first}")
+                } else {
+                    format!("it holds uncommitted changes: {first} (+{more} more)")
+                });
+            }
+            Some(_) => {}
+        }
+        // 2. Nowhere else. The checkout may go only when its HEAD is reachable from a ref it does
+        // not own: a merge into `main` and a push to `origin/<branch>` both put the commits in
+        // another ref, while a commit only this branch carries is work nobody else has.
+        let Some(head) = git_stdout(&self.path, &["rev-parse", "HEAD"]) else {
+            return Some("its HEAD could not be read".to_string());
+        };
+        let Some(containing) = git_stdout(
+            &self.repo,
+            &["for-each-ref", "--format=%(refname)", "--contains", &head],
+        ) else {
+            return Some("the refs containing its HEAD could not be listed".to_string());
+        };
+        let Some(own) = self.own_refs() else {
+            return Some("this checkout's own refs could not be listed".to_string());
+        };
+        let elsewhere = containing
+            .lines()
+            .filter(|name| !name.is_empty() && !own.iter().any(|mine| mine == name))
+            .count();
+        if elsewhere == 0 {
+            return Some(format!(
+                "its commits are on no ref but its own (branch {})",
+                self.branch
+            ));
+        }
+        None
+    }
+
+    /// The refs this checkout itself owns: the branch carved for it, plus whatever it currently
+    /// has checked out. The second half matters — a child that ran `git checkout -b other` inside
+    /// its own checkout must not read as "merged" because the branch it just made contains its
+    /// HEAD.
+    fn own_refs(&self) -> Option<Vec<String>> {
+        let listing = git_stdout(&self.repo, &["worktree", "list", "--porcelain"])?;
+        let mut refs = vec![format!("refs/heads/{}", self.branch)];
+        let mut here = false;
+        for line in listing.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                here = same_location(std::path::Path::new(path), &self.path);
+            } else if here {
+                if let Some(name) = line.strip_prefix("branch ") {
+                    refs.push(name.to_string());
+                }
+            }
+        }
+        Some(refs)
+    }
+
+    /// The one line a kept checkout reports: what it is and why it stays, then the two commands
+    /// that remove it once that reason no longer holds. `Drop` writes exactly this, so the
+    /// wording is asserted directly instead of through a process-wide stderr capture.
+    fn keep_line(&self, reason: &str) -> String {
+        format!(
+            "{} worktree kept: {} (branch {}) — {reason}. Once its work is pushed or merged, \
+             remove it with: git -C {} worktree remove {} && git -C {} branch -D {}",
+            self.label,
+            self.path.display(),
+            self.branch,
+            self.repo.display(),
+            self.path.display(),
+            self.repo.display(),
+            self.branch
+        )
     }
 }
 
 impl Drop for Worktree {
     fn drop(&mut self) {
-        if self.is_dirty() {
-            eprintln!(
-                "{} worktree kept: {} (branch {})",
-                self.label,
-                self.path.display(),
-                self.branch
-            );
+        // #671: a clean tree is not enough. Keep — and name — anything holding work that exists
+        // nowhere else; remove only what is already safe to lose.
+        if let Some(reason) = self.keep_reason() {
+            eprintln!("{}", self.keep_line(&reason));
             return;
         }
         let _ = std::process::Command::new("git")
@@ -2909,7 +3008,185 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// #466 acceptance at the child seam: a `general-purpose` child is OFFERED `SendMessage`, and a
+    /// A worktree of `repo` on a branch of its own, plus the commit its HEAD is on.
+    fn worktree_with_commit(repo: &std::path::Path, agent_id: &str) -> (Worktree, String) {
+        let worktree = Worktree::create(repo, agent_id).expect("a repo can grow a worktree");
+        std::fs::write(worktree.path().join("work.txt"), "child work\n").expect("write");
+        git(&["add", "work.txt"], worktree.path());
+        git(&["commit", "--quiet", "-m", "child work"], worktree.path());
+        let head = git(&["rev-parse", "HEAD"], worktree.path());
+        (worktree, head)
+    }
+
+    /// #671 — **the defect**: a CLEAN checkout whose commits exist on no ref but its own used to
+    /// be removed with `--force` and its branch deleted, destroying the only reference to that
+    /// work. A clean tree is a necessary condition, never a sufficient one.
+    ///
+    /// The row asserts the three halves that make the loss real and the fix visible: the checkout
+    /// survives `Drop`, its branch survives, and the tip is still resolvable — and it asserts the
+    /// kept-line names the reason and the two commands that remove it. Without the "unmerged"
+    /// half this row would pass on the old code (the tree IS clean), which is why the commit and
+    /// the ref count are asserted rather than the directory alone.
+    #[test]
+    fn a_clean_checkout_whose_commits_are_nowhere_else_is_kept_and_named() {
+        let repo = git_repo("671-unmerged");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        let branch = worktree.branch().to_string();
+
+        let reason = worktree
+            .keep_reason()
+            .expect("a clean checkout on an unmerged branch must be kept");
+        assert!(
+            reason.contains("on no ref but its own"),
+            "the reason must name the actual defect (commits nowhere else): {reason}"
+        );
+        let line = worktree.keep_line(&reason);
+        for needle in [
+            "subagent worktree kept:",
+            &path.display().to_string(),
+            &branch,
+            "worktree remove",
+            "branch -D",
+        ] {
+            assert!(
+                line.contains(needle),
+                "the kept-line must name {needle:?}: {line}"
+            );
+        }
+
+        drop(worktree);
+        assert!(
+            path.is_dir(),
+            "the checkout was removed although its only commits live in it"
+        );
+        let refs = git(
+            &["for-each-ref", "--format=%(refname)", "--contains", &head],
+            &repo,
+        );
+        assert!(
+            refs.contains(&branch),
+            "the branch carrying the sole commits must survive: {refs:?}"
+        );
+        // `cat-file -e` asserts in `git()` itself: a missing object exits non-zero.
+        git(&["cat-file", "-e", &head], &repo);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — merged into the main ref: the commits exist elsewhere, so the checkout and its
+    /// branch may go. This is the positive half of the rule; without it "keep everything" would
+    /// pass the row above.
+    #[test]
+    fn a_clean_checkout_whose_commits_are_merged_is_removed_with_its_branch() {
+        let repo = git_repo("671-merged");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        let branch = worktree.branch().to_string();
+        // Fast-forward the primary checkout onto the child's commit: the merge that puts the work
+        // in main. A fast-forward needs no identity, and it is the shape a squash/ff merge leaves.
+        git(&["merge", "--quiet", "--ff-only", &branch], &repo);
+        assert_eq!(
+            git(&["rev-parse", "HEAD"], &repo),
+            head,
+            "main took the commit"
+        );
+        assert!(
+            worktree.keep_reason().is_none(),
+            "a merged checkout has no reason to keep: {:?}",
+            worktree.keep_reason()
+        );
+
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "a clean merged checkout must be removed from {}",
+            path.display()
+        );
+        assert!(
+            !git(&["branch", "--list", &branch], &repo).contains(&branch),
+            "the merged checkout's branch must be deleted with it"
+        );
+        // `cat-file -e` asserts in `git()` itself: the work still resolves after the branch that
+        // carried it was deleted, because the merging ref has it.
+        git(&["cat-file", "-e", &head], &repo);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — pushed: `refs/remotes/origin/<branch>` is exactly what a push leaves, so the work
+    /// exists outside this checkout even though nothing merged it. The row writes that ref
+    /// directly rather than standing up a remote, and says so.
+    #[test]
+    fn a_clean_checkout_whose_branch_is_pushed_is_removed() {
+        let repo = git_repo("671-pushed");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        // What `git push origin <branch>` creates on the pushing side.
+        git(
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{}", worktree.branch()),
+                &head,
+            ],
+            &repo,
+        );
+
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "a pushed checkout's work exists on the remote-tracking ref, so it may be removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — a dirty checkout is still kept, and now says WHY and how to remove it. The reason
+    /// is the assertion: the old wording named the checkout but not the cause, which is what left
+    /// an operator with a directory and no way to decide.
+    #[test]
+    fn a_dirty_checkout_is_kept_with_the_change_named() {
+        let repo = git_repo("671-dirty");
+        let worktree = Worktree::create(&repo, "subagent-0").expect("a repo can grow a worktree");
+        let path = worktree.path().to_path_buf();
+        std::fs::write(path.join("uncommitted.txt"), "not staged\n").expect("write");
+
+        let reason = worktree
+            .keep_reason()
+            .expect("an uncommitted change must keep the checkout");
+        assert!(
+            reason.contains("uncommitted changes") && reason.contains("uncommitted.txt"),
+            "the reason must name the change that keeps it: {reason}"
+        );
+        drop(worktree);
+        assert!(path.is_dir(), "a dirty checkout must not be removed");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — a checkout that made NO commits sits exactly where main is, so the reachability
+    /// probe finds it in another ref and the common case (a child that only read, or ended before
+    /// writing) is still removed. Without this row the "keep" rule could be satisfied by keeping
+    /// everything, which is the growth the issue exists to stop.
+    #[test]
+    fn a_clean_checkout_with_no_commits_of_its_own_is_removed() {
+        let repo = git_repo("671-idle");
+        let worktree = Worktree::create(&repo, "subagent-0").expect("a repo can grow a worktree");
+        let path = worktree.path().to_path_buf();
+        assert!(
+            worktree.keep_reason().is_none(),
+            "a checkout that committed nothing leaves nothing to lose: {:?}",
+            worktree.keep_reason()
+        );
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "an idle clean checkout must still be removed — keeping it is the leak #671 reports"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     /// call to its lead is deposited on the session's report channel as a mid-run `update` — the
     /// relay the lead already drains. The `statusline-setup` control has an allowlist that never
     /// names the tool: it is not advertised, and its call never reaches the channel. Without that
