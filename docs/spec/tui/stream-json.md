@@ -271,6 +271,16 @@ Every line is flushed with an explicit `flush()` per frame (`emit_line`,
 there is work to show. The terminal `result` frame is still emitted once per turn, by
 `emit_result`; it is the only frame the end-of-turn path writes.
 
+**It is written at the end of EACH COMPLETED TURN, before the driver parks** — in the held driver
+before the loop blocks on the next stdin frame, and in `-p` before it waits on background work. A
+harness that kills a parked run at its limit therefore still captures the answer and its usage,
+rather than losing the frame to the window between "the turn answered" and "the process exits".
+The frame's `num_turns` and `usage` are the **run-level** totals (§ #669's mirror), not the last
+relay turn's: a run that relayed a background report reports what the whole run spent. Because the
+frame now precedes the park, a stop that arrives after a completed turn writes **no second**
+`result` frame — the kill is carried by the exit status (143 for SIGTERM, 130 for SIGINT) and a
+`--debug` line, so a consumer that reads the last frame scores the answer, not a synthesized stop.
+
 **New content-block type: `tool_use`.** It is an additive block inside the existing `assistant`
 `message.content` array (§4.2), never a new top-level frame kind, so a consumer that dispatches on
 `content[].type` keeps working:

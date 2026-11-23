@@ -294,6 +294,15 @@ pub(crate) struct StopFrame {
     counters: jack_core::RunCounters,
     seq: Arc<AtomicU64>,
     herdr_stream: Option<crate::herdr_launch::StreamPublisher>,
+    /// #678: set once a COMPLETED turn has written its own terminal `result` frame.
+    ///
+    /// The frame now lands at the END OF EACH TURN, inside the settle — before the run parks on
+    /// stdin (held) or on background work (`-p`). A harness that kills the process from that park
+    /// would otherwise reach this signal arm and write a SECOND `result` for a turn that had
+    /// already reported. That breaks "one result per turn" and, worse, lets a consumer that reads
+    /// the LAST frame — the benchmark adapter does — score the answer the turn produced as a
+    /// truncated stop.
+    result_written: Arc<AtomicBool>,
 }
 
 impl StopFrame {
@@ -311,6 +320,16 @@ impl StopFrame {
     /// one.
     fn emit(&self) {
         if self.format != "stream-json" {
+            return;
+        }
+        // #678 (ruling A, note 34987): a stop that lands after a COMPLETED turn already wrote its
+        // result does NOT synthesize a second frame. The stream keeps the one honest frame carrying
+        // the answer and the run-level counts, which is the frame a last-frame reader must score;
+        // the kill is carried by the exit status (143/130) and this line.
+        if self.result_written.load(Ordering::SeqCst) {
+            jack_provider::debug::log(
+                "result-frame: suppressed a stop frame; this turn already wrote its result",
+            );
             return;
         }
         let mut seq = self.seq.load(Ordering::Relaxed);
@@ -712,6 +731,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // exit over a result the caller already holds.
     let finished = Arc::new(AtomicBool::new(false));
     let _run_ended = RunEnded(finished.clone());
+    // #678: set once a COMPLETED turn has written its own terminal `result` frame. This driver now
+    // emits one frame per finished turn, INSIDE the relay loop and before the park, so a stop that
+    // lands while parked arrives with a frame already on the wire. The signal arms below consult it
+    // and stay silent rather than writing a second result for a turn that already reported. Declared
+    // here, above the backstop, because the backstop's `StopFrame` captures it.
+    let result_written = Arc::new(AtomicBool::new(false));
 
     #[cfg(unix)]
     {
@@ -809,6 +834,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             counters: prep.agent.run_counters(),
             seq: stream_seq.clone(),
             herdr_stream: herdr_stream.cloned(),
+            result_written: result_written.clone(),
         };
         tokio::spawn(async move {
             cancel.cancelled().await;
@@ -981,7 +1007,61 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // here; draining it before the run is declared over is what stops a headless lead from
             // exiting with unread messages.
             let team_inbox = jack_core::TeamInbox::new(prep.config_home.clone());
+            // #678: the RUN-level totals, seeded from the asked turn's own run (the #669 mirror
+            // still holds it: nothing has run since). Each relay turn's spend is added below, so
+            // the frames report what the whole run cost rather than whichever turn wrote last.
+            let (mut run_turns, mut run_usage) = prep.agent.run_counters().turns_and_usage();
+            // #678: whether the turn currently in `result` still owes its terminal frame. It starts
+            // owed (the asked turn has completed) and is owed again after every relay. A BOOL, not
+            // an emit at the top of the loop: the park arm below `continue`s when a report wakes it,
+            // and an unconditional top-of-loop emit would write a SECOND frame for the turn that
+            // already reported — the duplicate the ruling forbids.
+            let mut needs_frame = true;
             loop {
+                if needs_frame {
+                    // #678 (ruling A, note 34987): a turn that COMPLETED writes its terminal frame
+                    // HERE — before the break/park below can hold the process. A harness that kills
+                    // a parked run therefore still captures the answer and its usage; before this
+                    // the frame waited until the park ended, so that window held nothing.
+                    //
+                    // Writing one frame per completed turn is also what keeps a relay's answer in
+                    // the stream: the last frame written is the relay's, so `-p` still ends with one
+                    // answer — the final one, which names the outcome.
+                    //
+                    // The counts come from the run-level pair, NOT from `result` — `result` is
+                    // REPLACED by each relay, so reading the counts off it would report the last
+                    // relay's spend as the whole run's.
+                    //
+                    // `stream-json` only: `text`/`json` have no frame vocabulary, and their single
+                    // answer is printed by the post-loop `emit` below. Emitting here would put a
+                    // frame on a surface that must carry only the answer.
+                    // `--json-schema` is the one exception: it validates the FINAL answer, and that
+                    // check runs after the loop. A frame written here could therefore say `success`
+                    // for a run that then exits 1 on a schema mismatch — the very last-frame lie
+                    // this ruling exists to stop. So the frame is deferred to the post-loop path
+                    // below, after validation, exactly as it was before this change.
+                    if format == "stream-json" && json_schema.is_none() {
+                        frame_seq = stream_seq.load(Ordering::Relaxed);
+                        jack_core::exit_stage::log_start("result-write-start");
+                        let turn_frame_start = Instant::now();
+                        emit_result(
+                            &prep,
+                            &result,
+                            &final_text(&result.messages),
+                            started.elapsed().as_millis() as u64,
+                            result.verdict(&prep.model).subtype(),
+                            &mut frame_seq,
+                            herdr_stream,
+                            (run_turns, run_usage),
+                        );
+                        jack_core::exit_stage::log_exit("result-write", turn_frame_start);
+                        stream_seq.store(frame_seq, Ordering::Relaxed);
+                        // A frame for this turn is on the wire: a stop from here on must not
+                        // synthesize a second one (the signal and park arms both consult this).
+                        result_written.store(true, Ordering::SeqCst);
+                    }
+                    needs_frame = false;
+                }
                 // #468: fold any newly-arrived team message onto the queued-prompt channel, so the
                 // next turn injects it at the same seam a steered prompt uses. A read error is
                 // reported, not fatal — the message stays unread for the next poll.
@@ -1077,24 +1157,40 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                         }
                     }
                     if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
-                        // #621: no `RunResult` is in hand on this arm — the loop parked to await a
-                        // report and was signalled instead — so the emit reports the honest minimum
-                        // (zero turns) rather than inventing a count.
-                        emit_stopped_result(
-                            &prep,
-                            None,
-                            started,
-                            "error",
-                            format,
-                            &stream_seq,
-                            herdr_stream,
-                        );
+                        // #678 (ruling A, note 34987): THIS is the arm the ruling is about — the
+                        // loop parked after a COMPLETED turn, and a signal arrived while it
+                        // waited. That turn already wrote its result before parking, so a stop
+                        // frame here would be a second one and a last-frame reader (the benchmark
+                        // adapter) would score it over the answer. Stay silent; the kill is
+                        // carried by the exit status and this line.
+                        if result_written.load(Ordering::SeqCst) {
+                            jack_provider::debug::log(
+                                "result-frame: suppressed a stop frame; this turn already wrote its result",
+                            );
+                        } else {
+                            // #621: nothing has reported for the turn in flight, so write the
+                            // honest minimum (zero turns) rather than inventing a count.
+                            emit_stopped_result(
+                                &prep,
+                                None,
+                                started,
+                                "error",
+                                format,
+                                &stream_seq,
+                                herdr_stream,
+                            );
+                        }
                         return code;
                     }
                     continue;
                 }
                 let queued_before = prep.prompts.len();
                 let start = messages.len();
+                // #678: a new turn is starting, so no frame describes it yet. Cleared BEFORE the
+                // request, deliberately: a stop that lands while this turn is still working must
+                // still write a stop frame (nothing has reported for it). Only the park that
+                // follows a COMPLETED turn is the case the flag silences.
+                result_written.store(false, Ordering::SeqCst);
                 let relay = match prep
                     .agent
                     .run_with_cancel(messages.clone(), Some(&hook_observer), Some(cancel.clone()))
@@ -1105,17 +1201,26 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                         // #329: a stop that races a provider error is still a STOP — the error is
                         // the symptom of the cancelled transport, not a separate failure to report.
                         if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
-                            // #621: the failed call returned no `RunResult`, so nothing about this
-                            // relay turn is countable — report the minimum, not a guess.
-                            emit_stopped_result(
-                                &prep,
-                                None,
-                                started,
-                                "error",
-                                format,
-                                &stream_seq,
-                                herdr_stream,
-                            );
+                            // #678: this relay turn reported nothing (the flag was cleared before
+                            // the request), so it owes a stop frame. The guard is stated anyway so
+                            // every in-park stop arm follows one rule.
+                            if result_written.load(Ordering::SeqCst) {
+                                jack_provider::debug::log(
+                                    "result-frame: suppressed a stop frame; this turn already wrote its result",
+                                );
+                            } else {
+                                // #621: the failed call returned no `RunResult`, so nothing about
+                                // this relay turn is countable — report the minimum, not a guess.
+                                emit_stopped_result(
+                                    &prep,
+                                    None,
+                                    started,
+                                    "error",
+                                    format,
+                                    &stream_seq,
+                                    herdr_stream,
+                                );
+                            }
                             return code;
                         }
                         eprintln!("error: provider: {err}");
@@ -1125,16 +1230,25 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // The relay turn itself can be the one interrupted, so check before its output is
                 // treated as an answer.
                 if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
-                    // #621: `relay` DID return, so its tallies are real — report them.
-                    emit_stopped_result(
-                        &prep,
-                        Some(&relay),
-                        started,
-                        "error",
-                        format,
-                        &stream_seq,
-                        herdr_stream,
-                    );
+                    // #678: same one rule. The relay returned but its frame is written only at the
+                    // top of the next iteration, which this stop pre-empts — so the flag is still
+                    // false and the frame is owed.
+                    if result_written.load(Ordering::SeqCst) {
+                        jack_provider::debug::log(
+                            "result-frame: suppressed a stop frame; this turn already wrote its result",
+                        );
+                    } else {
+                        // #621: `relay` DID return, so its tallies are real — report them.
+                        emit_stopped_result(
+                            &prep,
+                            Some(&relay),
+                            started,
+                            "error",
+                            format,
+                            &stream_seq,
+                            herdr_stream,
+                        );
+                    }
                     return code;
                 }
                 // An autonomous turn has no user prompt to record (`record_prompt`), so only its
@@ -1164,7 +1278,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     eprintln!("error: team inbox: {dropped} message(s) not delivered");
                 }
                 messages = relay.messages.clone();
+                // #678: the relay's spend joins the RUN total, read from the same #669 mirror the
+                // held path uses, so both drivers report one measurement. Its frame is written at
+                // the top of the next iteration (`needs_frame`), which is also where the previous
+                // turn's frame came from — one emitter, one frame per completed turn.
+                let (relay_turns, relay_usage) = prep.agent.run_counters().turns_and_usage();
+                run_turns = run_turns.saturating_add(relay_turns);
+                run_usage = run_usage.plus(relay_usage);
                 result = relay;
+                needs_frame = true;
             }
             // #193: a turn that produced ZERO content blocks is NOT a success. `verdict` names
             // WHICH empty case it is (no model vs no content); the envelope carries a non-success
@@ -1186,12 +1308,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // terminal `result` (`docs/spec/tui/stream-json.md` §2/§3,
             // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
             // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
+            // #678: the terminal `stream-json` frame for this turn was already written INSIDE the
+            // loop above, before the park — so it is deliberately NOT emitted here. A second one
+            // would give one turn two result frames and let a last-frame reader score the wrong
+            // one. The `text`/`json` surfaces have no streaming frame and keep their single
+            // post-loop `emit`, which is what prints the final answer (`RELAYED-306`).
             jack_core::exit_stage::log_start("result-write-start");
             let result_write_start = Instant::now();
-            if format == "stream-json" {
-                // #605: the init preamble and the assistant/tool frames were already written as the
-                // loop produced them; only the terminal frame is owed here. A no-tool turn still
-                // emits exactly the pinned 3-frame group (init, assistant, result).
+            if format != "stream-json" {
+                emit(&result, format, &prep.session_id, verdict);
+            } else if json_schema.is_some() {
+                // #678: the in-loop emit deliberately skips a `--json-schema` run, because the
+                // schema is validated ABOVE and only a passing answer may be framed as a success.
+                // Reaching here means validation passed, so this is the one frame the run owes —
+                // written late for correctness, not twice.
                 frame_seq = stream_seq.load(Ordering::Relaxed);
                 emit_result(
                     &prep,
@@ -1201,9 +1331,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     verdict.subtype(),
                     &mut frame_seq,
                     herdr_stream,
+                    (run_turns, run_usage),
                 );
-            } else {
-                emit(&result, format, &prep.session_id, verdict);
+                stream_seq.store(frame_seq, Ordering::Relaxed);
+                result_written.store(true, Ordering::SeqCst);
             }
             // #661: `result-write` — the terminal frame is an unbounded blocking write on a pipe the
             // harness may have stopped draining (note 34643, B5). Measured here, not bounded here.
@@ -1257,10 +1388,21 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
 /// is that opt-in cap for a driven deployment; when it fires the report is still on the channel,
 /// so the caller must end the run non-zero rather than exit 0 with the work lost. The returned
 /// flag is that "relay abandoned" signal.
+#[allow(clippy::too_many_arguments)]
 async fn relay_background(
     prep: &Prepared,
     mut result: RunResult,
     observer: Option<&dyn jack_core::TurnObserver>,
+    // #678: the settle now OWNS a terminal frame per relay turn. A relay is an ordinary turn with
+    // its own answer, so it gets its own `result` — written here, before the next wait, and carrying
+    // the run-level totals accumulated so far. Without this the relay's answer would never reach
+    // the stream once the answer-turn frame moved ahead of the settle.
+    stream_seq: &Arc<AtomicU64>,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+    result_written: &Arc<AtomicBool>,
+    run_turns: &mut u32,
+    run_usage: &mut jack_core::UsageTotals,
+    started: Instant,
 ) -> (RunResult, bool) {
     let bound = background_wait();
     let deadline = bound.map(|wait| Instant::now() + wait);
@@ -1275,9 +1417,34 @@ async fn relay_background(
                 }],
                 is_meta: true,
             });
+            // #678: a new relay turn is starting, so no frame describes it yet. Cleared BEFORE the
+            // request: a stop that lands while this relay is still working must still write a stop
+            // frame (nothing has reported for it). Only the park after a COMPLETED turn is silenced.
+            result_written.store(false, Ordering::SeqCst);
             match prep.agent.run_with(messages, observer).await {
                 Ok(next) => {
                     result = next;
+                    // #678: the relay's spend joins the RUN total, read from the #669 mirror the
+                    // loop maintains (the same numbers `next.turns`/`next.usage` carry, but through
+                    // the handle a kill would read, so both paths report one measurement).
+                    let (relay_turns, relay_usage) = prep.agent.run_counters().turns_and_usage();
+                    *run_turns = run_turns.saturating_add(relay_turns);
+                    *run_usage = run_usage.plus(relay_usage);
+                    // The relay turn's own answer, its own outcome, the run's counts.
+                    let relay_text = final_text(&result.messages);
+                    let mut seq = stream_seq.load(Ordering::Relaxed);
+                    emit_result(
+                        prep,
+                        &result,
+                        &relay_text,
+                        started.elapsed().as_millis() as u64,
+                        TurnVerdict::Success.subtype(),
+                        &mut seq,
+                        herdr_stream,
+                        (*run_turns, *run_usage),
+                    );
+                    stream_seq.store(seq, Ordering::Relaxed);
+                    result_written.store(true, Ordering::SeqCst);
                     continue;
                 }
                 Err(err) => {
@@ -1446,6 +1613,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #621: the terminal frame the SIGTERM/SIGINT arm owes. Built HERE, from values, so
     // `spawn_peer_cleanup` can write the same frame `run_turn`'s emitter writes without a second
     // implementation — the held arm outlives every borrow of `prep`.
+    // #678: the held loop now writes a `result` frame per COMPLETED TURN, before it parks on the
+    // next stdin frame. This flag is set once such a frame is on the wire, so the signal arm can
+    // tell "killed mid-turn" (it owes a stop frame) from "killed while parked after a finished
+    // turn" (it must stay silent — the last-frame reader would otherwise score the stop frame
+    // instead of the answer). Declared here because `stop_frame` captures it.
+    let held_result_written = Arc::new(AtomicBool::new(false));
     let stop_frame = StopFrame {
         session_id: prep.session_id.clone(),
         format: format.to_string(),
@@ -1453,6 +1626,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         counters: run_counters.clone(),
         seq: stream_seq.clone(),
         herdr_stream: herdr_stream.cloned(),
+        result_written: held_result_written.clone(),
     };
 
     // #329: arm the signal cleanup BEFORE the inbox exists. The arm needs only the two paths
@@ -1644,6 +1818,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // path's `run-with-return-start`. A kill that lands while this request is in flight then
         // leaves a start line with no close, which names the step — the held path previously
         // emitted only after-the-fact lines, so a mid-turn kill left nothing new at all.
+        // #678: a new turn is starting, so no frame describes it yet. Cleared BEFORE the request:
+        // a signal that lands while this turn is still working must still write a stop frame
+        // (nothing has reported for it). Only the park after a COMPLETED turn is silenced.
+        held_result_written.store(false, Ordering::SeqCst);
         jack_core::exit_stage::log_start("held-run-with-return-start");
         let held_run_start = Instant::now();
         match prep.agent.run_with(messages, Some(&stream_observer)).await {
@@ -1653,6 +1831,40 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // that `run_turn` reports must be reported HERE too — otherwise every line this
                 // MR adds describes a driver the timed-out trials never ran.
                 jack_core::exit_stage::log_exit("held-run-with-return", held_run_start);
+                // #678: the terminal frame for THIS completed turn is written HERE, before the
+                // settle and before the loop parks on the next stdin frame. A harness that kills a
+                // parked session at its limit now captures the answer and its usage; before this the
+                // frame waited until the settle finished, so that window held nothing.
+                //
+                // The counts are the RUN-LEVEL pair from the #669 mirror (seeded from this turn's
+                // own run), not a relay turn's: `result` is REPLACED by each relay below, so reading
+                // the counts off it would report the last relay's spend as the whole run's.
+                let (mut run_turns, mut run_usage) = prep.agent.run_counters().turns_and_usage();
+                let answer_text = final_text(&result.messages);
+                // #621: the seq is seeded from the shared observer counter so event ids stay
+                // monotonic across the frames already on the wire and this terminal one.
+                seq = stream_seq.load(Ordering::Relaxed);
+                // #661 item 2: this write is unbounded and blocking on a pipe the harness may have
+                // stopped draining (note 34643, B5); the marker names the step if a kill lands in it.
+                jack_core::exit_stage::log_start("held-result-write-start");
+                let held_result_write_start = Instant::now();
+                emit_result(
+                    &prep,
+                    &result,
+                    &answer_text,
+                    started.elapsed().as_millis() as u64,
+                    // The held loop carries no verdict of its own (#96); its terminal record keeps
+                    // the observed success shape.
+                    TurnVerdict::Success.subtype(),
+                    &mut seq,
+                    herdr_stream,
+                    (run_turns, run_usage),
+                );
+                jack_core::exit_stage::log_exit("held-result-write", held_result_write_start);
+                stream_seq.store(seq, Ordering::Relaxed);
+                // #678: a result for this turn is on the wire, so a kill from here on must not
+                // synthesize a second one (the signal arm consults this flag).
+                held_result_written.store(true, Ordering::SeqCst);
                 // #306: settle this turn's background work before the next stdin turn. The stream
                 // observer is not reused for a relay turn (a relay is not the turn the caller asked
                 // for, and its frames would arrive after this turn's `result`).
@@ -1663,7 +1875,18 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // answer run above.
                 jack_core::exit_stage::log_start("held-settle-start");
                 let held_settle_start = Instant::now();
-                let (result, abandoned) = relay_background(&prep, result, None).await;
+                let (result, abandoned) = relay_background(
+                    &prep,
+                    result,
+                    None,
+                    &stream_seq,
+                    herdr_stream,
+                    &held_result_written,
+                    &mut run_turns,
+                    &mut run_usage,
+                    started,
+                )
+                .await;
                 jack_core::exit_stage::log_exit("held-settle", held_settle_start);
                 // #232: persist the turn BEFORE the file-history scan. The external scan runs a
                 // synchronous `git` subprocess; keeping it off the session-write path means a slow
@@ -1724,34 +1947,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // starts only on the next stdin frame. A reply promising to continue once something
                 // lands strands the driver exactly as it does in `-p`.
                 note_promised_resume(&final_text, "this held turn is ending", true);
-                // #621: `emit_result`, NOT `emit_turn`: the group's `init` and its streaming
-                // frames were already written above, and `emit_turn` would write a SECOND `init`
-                // for this turn. The frame group stays `init` → streamed frames → `result`.
-                //
-                // The seq is seeded from the shared observer counter so event ids stay monotonic
-                // across the frames already on the wire and this terminal one — the same rule the
-                // `-p` path follows.
-                seq = stream_seq.load(Ordering::Relaxed);
-                // #661 item 2: the terminal frame is an unbounded blocking write on a pipe the
-                // harness may have stopped draining (note 34643, B5) — measured on the path the
-                // benchmark actually takes, which is this one. The start marker matches
-                // `result-write-start` on the `-p` path, so a kill parked in this write names
-                // itself instead of leaving only an absence.
-                jack_core::exit_stage::log_start("held-result-write-start");
-                let held_result_write_start = Instant::now();
-                emit_result(
-                    &prep,
-                    &result,
-                    &final_text,
-                    started.elapsed().as_millis() as u64,
-                    // The held loop carries no verdict of its own (#96); its terminal record keeps
-                    // the observed success shape.
-                    TurnVerdict::Success.subtype(),
-                    &mut seq,
-                    herdr_stream,
-                );
-                jack_core::exit_stage::log_exit("held-result-write", held_result_write_start);
-                stream_seq.store(seq, Ordering::Relaxed);
+                // #678: NO terminal frame is written here. Each completed turn already wrote its own
+                // `result` before this settle ran (the answer turn), or inside the settle (a relay
+                // turn) — so a frame here would be a SECOND one for the same turn, which both the
+                // "one result per turn" pin and the ruling's exactly-one test forbid.
                 messages = result.messages;
                 if abandoned {
                     relay_abandoned = true;
@@ -1841,17 +2040,24 @@ pub(crate) fn spawn_peer_cleanup(peer: crate::peer::SessionPeer, stop_frame: Opt
     // `sage_node` watcher down for exactly the signals it owns BEFORE the socket can exist. Kept
     // next to the registrations so "registered" and "handed over" cannot drift apart.
     crate::sage_node::yield_termination_to_peer(sigint.is_some());
+    // #678: the held `stream-json` surface is the one that exports a terminal-frame writer
+    // (`stop_frame`), and a run there that ends on a signal must not report success — 143
+    // (128+SIGTERM) is the same code `-p` gives (`stop_exit`), so a harness reading the status
+    // cannot mistake a killed trial for a finished one. The interactive surface passes `None` and
+    // keeps its pinned exit 0 (`tui_pty.rs`, "SIGTERM must run the bounded peer teardown and exit
+    // 0"), so this cannot move a behaviour that test already fixes.
+    let sigterm_code = if stop_frame.is_some() { 143 } else { 0 };
     tokio::spawn(async move {
         // A failed SIGINT registration must not cost us the SIGTERM arm: fall back to it alone.
         let mut sigint = sigint;
         let code = if let Some(sigint) = sigint.as_mut() {
             tokio::select! {
-                _ = sigterm.recv() => 0,
+                _ = sigterm.recv() => sigterm_code,
                 _ = sigint.recv() => 130,
             }
         } else {
             sigterm.recv().await;
-            0
+            sigterm_code
         };
         // #329: both streams stay registered after the select above resolves, so a SECOND Ctrl-C
         // lands in `sigint` and is never read unless this arm polls it — without it a wedged
@@ -3531,6 +3737,12 @@ fn build_init(prep: &Prepared, permission_mode: &str) -> SessionInit {
 ///
 /// The second half of the former turn emitter; split for #605 so the streaming `-p` observer can
 /// emit frames DURING the turn and this closes the run at its end.
+///
+/// #678: "at its end" now means the end of EACH TURN, written from inside the driver's settle path
+/// before it parks — one frame per completed turn. The counts come from the RUN-LEVEL mirror, handed
+/// in as `run_totals`, while `result` supplies only this turn's answer and its own `outcome`. Those
+/// two are deliberately separate: a relay replaces `result`, so reading the counts off it would
+/// report the last turn's spend as the run's.
 #[allow(clippy::too_many_arguments)]
 fn emit_result(
     prep: &Prepared,
@@ -3540,6 +3752,7 @@ fn emit_result(
     terminal_subtype: &str,
     seq: &mut u64,
     herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+    run_totals: (u32, jack_core::UsageTotals),
 ) {
     let stop_reason = match result.outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
@@ -3565,24 +3778,17 @@ fn emit_result(
         prep.session_id.clone(),
         final_text.to_string(),
         stop_reason,
-        result.turns,
+        // #678: the run-level turn count, not `result.turns` (which a relay run reassigns).
+        run_totals.0,
         duration_ms,
-        RunUsage {
-            // #598: the run-level total the loop accumulated across EVERY model call of the turn.
-            // Before this the field was a literal zero, so a benchmark harness reading
-            // `result.usage` recorded no tokens at all. Zero still means "no call reported a
-            // count", never a guess.
-            input_tokens: result.usage.input_tokens,
-            output_tokens: result.usage.output_tokens,
-            // #657: and now the frame can say how much of the run the sum covers.
-            calls: result.usage.calls,
-            unreported_calls: result.usage.unreported_calls,
-            // #661: the provider's own cache breakdown, straight from the run total. These ride
-            // the frame as a breakdown of `input_tokens` — never added to it — and stay `None`
-            // when no call reported one, which `from_run` renders as `null`.
-            cache_read_input_tokens: result.usage.cache_read_input_tokens,
-            cache_creation_input_tokens: result.usage.cache_creation_input_tokens,
-        },
+        // #598: the run-level total the loop accumulated across EVERY model call of the run.
+        // Before this the field was a literal zero, so a benchmark harness reading
+        // `result.usage` recorded no tokens at all. Zero still means "no call reported a count",
+        // never a guess.
+        //
+        // #678: taken through ONE mapping ([`run_usage_of`]), the same one the stopped-run writer
+        // uses, so the cache breakdown cannot ride one arm and be dropped on another.
+        run_usage_of(run_totals.1),
         next_event_id(seq),
     )
     .with_subtype(terminal_subtype)
