@@ -304,10 +304,30 @@ impl Tool for McpTool {
             "_meta": { "jack/toolUseId": ctx.call_id }
         });
         match self.transport.request("tools/call", params).await {
-            Ok(result) => Outcome::Ok {
-                content: join_text_content(&result),
-                data: Some(result),
-            },
+            Ok(result) => {
+                let content = join_text_content(&result);
+                // #682: per the MCP spec a tool-EXECUTION error is reported in-result with
+                // `isError`, not as a JSON-RPC error. Reading only the JSON-RPC layer made every
+                // such failure look like a success: the model was told the call worked and
+                // stream-json carried `is_error: false` over text that said it had failed.
+                // The server's own text is handed back as the message (it names the real cause);
+                // a message is synthesised only when the server sent no text at all.
+                if result
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return Outcome::error(if content.is_empty() {
+                        format!("MCP tool `{}` reported an error", self.wire_name)
+                    } else {
+                        content
+                    });
+                }
+                Outcome::Ok {
+                    content,
+                    data: Some(result),
+                }
+            }
             Err(err) => Outcome::error(format!("MCP tool `{}`: {err}", self.wire_name)),
         }
     }
@@ -481,6 +501,88 @@ mod tests {
             )
             .await;
         assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    /// Run one `tools/call` through a stub transport that answers `result`.
+    async fn call_against(result: Value) -> Outcome {
+        let transport = Arc::new(StubTransport {
+            seen: Mutex::new(None),
+            result,
+        });
+        let tool = McpTool::new(
+            "probe",
+            McpToolDef {
+                name: "probe_squire".into(),
+                description: String::new(),
+                input_schema: json!({}),
+            },
+            transport,
+        );
+        tool.call(
+            json!({}),
+            &ToolContext {
+                workspace_root: "/".into(),
+                cwd: "/".into(),
+                call_id: "tu_682".into(),
+                allowed_roots: Vec::new(),
+                output: None,
+                background: None,
+                interviewer: None,
+                cancelled: None,
+                scratch_tmpdir: None,
+            },
+        )
+        .await
+    }
+
+    /// #682: a tool-EXECUTION error is an in-result `isError`, not a JSON-RPC error. The model must
+    /// be handed a failure carrying the server's own text, so stream-json emits `is_error: true`.
+    #[tokio::test]
+    async fn is_error_true_becomes_a_failed_outcome_carrying_the_server_text() {
+        let out = call_against(json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "Error executing tool browse: Connection refused"
+            }]
+        }))
+        .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(
+                message, "Error executing tool browse: Connection refused",
+                "#682: the server's text names the real cause and must not be replaced"
+            ),
+            other => panic!("#682: isError:true must map to Error, got {other:?}"),
+        }
+    }
+
+    /// #682: a server that flags the error but sends no text still yields a failure, never `Ok`.
+    #[tokio::test]
+    async fn is_error_true_without_text_still_fails() {
+        let out = call_against(json!({ "isError": true, "content": [] })).await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("reported an error"), "got {message:?}");
+            }
+            other => panic!("#682: isError:true must map to Error, got {other:?}"),
+        }
+    }
+
+    /// #682: `isError: false` and an absent `isError` are the unchanged success path.
+    #[tokio::test]
+    async fn is_error_false_or_absent_stays_a_success() {
+        for result in [
+            json!({ "isError": false, "content": [{ "type": "text", "text": "pages: 2" }] }),
+            json!({ "content": [{ "type": "text", "text": "pages: 2" }] }),
+        ] {
+            match call_against(result.clone()).await {
+                Outcome::Ok { content, .. } => assert_eq!(
+                    content, "pages: 2",
+                    "#682: {result} must stay a success with its content intact"
+                ),
+                other => panic!("#682: {result} must stay Ok, got {other:?}"),
+            }
+        }
     }
 
     #[test]
