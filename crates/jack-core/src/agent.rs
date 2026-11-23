@@ -15408,7 +15408,8 @@ mod tests {
         );
         let counts = agent.done_or_continue();
         assert_eq!(
-            counts.raised, crate::narration::MAX_CONTINUATIONS,
+            counts.raised,
+            crate::narration::MAX_CONTINUATIONS,
             "every refusal the loop made is counted, so `raised` matches the refusals on the wire"
         );
         assert_eq!(
