@@ -224,6 +224,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/result_frame_678.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/sage_turn.rs"
         },
         {
@@ -381,6 +385,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/rerank_wiring.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/result_frame_678.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -697,6 +705,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/print_stream_json_529.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/result_frame_678.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1077,6 +1089,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/result_frame_678.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
