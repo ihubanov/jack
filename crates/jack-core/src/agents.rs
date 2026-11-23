@@ -673,11 +673,16 @@ impl PluginAgent {
 /// (`plugin_cmd.rs:427`); only the call's parameter leaked it, because both flow through here.
 ///
 /// #674 criterion 2: the advertised parameter takes an **alias** (`sonnet`, `opus`, `haiku`) that
-/// "resolves through this deployment's `ANTHROPIC_DEFAULT_*_MODEL` variables"
+/// "resolves through this deployment's ... `*_MODEL` variables"
 /// (`conformance/fixtures/tools/tools.json:31`), or a full model id. An alias with no such variable
 /// set is not a model this deployment has declared, and the same advertisement says what happens
 /// then: "the agent inherits the parent's model instead". So an unresolvable alias returns `None`,
 /// which is the inherit answer, and never a literal `sonnet` sent to the wire.
+///
+/// The variables are **Jack's own** (`JACK_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL`), not the observed
+/// CLI's vendor-namespaced ones: a shared name lets an unrelated tool's profile decide what Jack
+/// runs, which is #153 class 2 — the same defect #207 measured for the brain's URL. Only the
+/// *alias words* come from the capture; the env names are Jack's.
 ///
 /// A full id is passed through **unresolved** — Jack keeps no catalogue of its own (`resolve_model`
 /// is explicit → `JACK_MODEL` → empty), so the gateway decides what it serves. Whether an id is
@@ -695,21 +700,21 @@ pub fn spawn_model(spec: &SubagentSpec, plugin_agents: &[PluginAgent]) -> Option
     if is_inherit_sentinel(chosen) {
         return None;
     }
-    resolve_model_alias(chosen, |key| std::env::var(key).ok())
+    resolve_model_alias(chosen, |key| jack_config::env_first_set(&[key]))
 }
 
-/// The `ANTHROPIC_DEFAULT_*_MODEL` variable an alias resolves through (#674).
+/// The env variable an alias resolves through (#674) — one of Jack's own per-alias names.
 ///
 /// Only the three aliases the advertised schema names. Matching is case- and whitespace-tolerant
 /// because the value is written by a model in a tool call, not by a parser that normalised it.
 fn alias_env_key(model: &str) -> Option<&'static str> {
     let name = model.trim();
     if name.eq_ignore_ascii_case("sonnet") {
-        Some("ANTHROPIC_DEFAULT_SONNET_MODEL")
+        Some(jack_config::SONNET_MODEL_KEYS[0])
     } else if name.eq_ignore_ascii_case("opus") {
-        Some("ANTHROPIC_DEFAULT_OPUS_MODEL")
+        Some(jack_config::OPUS_MODEL_KEYS[0])
     } else if name.eq_ignore_ascii_case("haiku") {
-        Some("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+        Some(jack_config::HAIKU_MODEL_KEYS[0])
     } else {
         None
     }
@@ -3372,7 +3377,12 @@ mod tests {
     /// corrupt a legitimate model id.
     #[test]
     fn a_full_model_id_is_forwarded_verbatim() {
-        for raw in ["claude-sonnet-4-5", "inherit-tuned-v2", "sonnet-xl", "local-model"] {
+        for raw in [
+            "gateway-sonnet-4-5",
+            "inherit-tuned-v2",
+            "sonnet-xl",
+            "local-model",
+        ] {
             let spec = SubagentSpec::from_input(&serde_json::json!({
                 "description": "look",
                 "prompt": "look",
@@ -3387,16 +3397,16 @@ mod tests {
         }
     }
 
-    /// #674 criterion 2: an alias resolves through its `ANTHROPIC_DEFAULT_*_MODEL` variable, as the
-    /// advertised parameter says it does.
+    /// #674 criterion 2: an alias resolves through its per-alias variable, as the advertised
+    /// parameter says it does.
     ///
     /// The lookup is injected so this rule is testable without mutating the process environment and
     /// racing other tests on `set_var`.
     #[test]
     fn an_alias_resolves_through_its_default_model_variable() {
         let lookup = |key: &str| match key {
-            "ANTHROPIC_DEFAULT_SONNET_MODEL" => Some("gateway-sonnet-1".to_string()),
-            "ANTHROPIC_DEFAULT_OPUS_MODEL" => Some("  gateway-opus-1  ".to_string()),
+            "JACK_DEFAULT_SONNET_MODEL" => Some("gateway-sonnet-1".to_string()),
+            "JACK_DEFAULT_OPUS_MODEL" => Some("  gateway-opus-1  ".to_string()),
             _ => None,
         };
         assert_eq!(
@@ -3488,7 +3498,10 @@ mod tests {
             "subagent_type": "translator:translate",
         }))
         .unwrap();
-        assert_eq!(spawn_model(&pinning, &[pinned]), Some("cheap-model".to_string()));
+        assert_eq!(
+            spawn_model(&pinning, &[pinned]),
+            Some("cheap-model".to_string())
+        );
     }
 
     #[test]

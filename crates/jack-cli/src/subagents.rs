@@ -690,7 +690,7 @@ impl ChildAgentFactory for ChildFactory {
         // child ran on the lead's model unless the *call* asked otherwise, which is the lead
         // model's per-call choice and therefore not a deterministic pin. `spawn_model` is the same
         // function `model_refusal` validates through, so the value checked is the value that runs.
-        // #674: the value is now OWNED — `inherit`, and an alias with no `ANTHROPIC_DEFAULT_*_MODEL`
+        // #674: the value is now OWNED — `inherit`, and an alias with no per-alias model variable
         // set, both resolve to "follow the lead" and are not written here at all.
         if let Some(model) = jack_core::spawn_model(spec, &self.plugin_agents) {
             config.model = model;
@@ -1583,11 +1583,7 @@ mod tests {
     /// the exact combination that produced the original 404 — a catalogue present, `inherit` named.
     #[test]
     fn inherit_is_never_refused_even_with_a_catalogue_present() {
-        let factory = factory_with(
-            Vec::new(),
-            vec!["served-one".to_string()],
-            facts(),
-        );
+        let factory = factory_with(Vec::new(), vec!["served-one".to_string()], facts());
         let spec = SubagentSpec::from_input(&serde_json::json!({
             "description": "look",
             "prompt": "look",
