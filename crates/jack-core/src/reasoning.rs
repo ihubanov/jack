@@ -12033,10 +12033,14 @@ mod tests {
             !void.verdict.decision_reply_empty,
             "nothing arrived, so there is no empty reply to report"
         );
-        assert_eq!(
-            void.decision_call_error.as_deref(),
-            Some("the gateway closed the connection"),
-            "the reason travels verbatim, so a retry names what failed"
+        let reason = void
+            .decision_call_error
+            .as_deref()
+            .expect("a failed call must carry its reason, or a retry cannot say what failed");
+        assert!(
+            reason.contains("the gateway closed the connection"),
+            "the underlying cause travels into the named reason, so a retry names what failed; \
+             got {reason:?}"
         );
         assert!(
             void.verdict.decision_failed,
