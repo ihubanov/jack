@@ -267,6 +267,42 @@ fn a_sigtermed_held_session_writes_its_frames_and_terminal_result_to_a_file() {
         terminal.1
     );
 
+    // #669: the terminal frame of a killed run reports the turns it ACTUALLY spent, not a flat
+    // zero. This test's gateway answers the first request with a real tool round before parking,
+    // so exactly one model call has completed when the signal lands — a frame reporting
+    // `num_turns: 0` is reporting a count the run had already earned, which is the defect: a
+    // benchmark trial that ran 100+ turns was recorded as having run none.
+    let killed_turns = terminal.0["num_turns"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a killed run must carry `num_turns`: {}", terminal.1));
+    assert!(
+        killed_turns >= 1,
+        "a killed run that completed a turn must report it, not `num_turns: 0` — the loop's \
+         completed call was not carried into the frame: {}",
+        terminal.1
+    );
+    // And the tokens that call was billed for. The frame does NOT carry `calls` on the wire: it
+    // gates the counts on `measured()` (`crates/jack-tui/src/stream_json.rs:875-889`), so "nothing
+    // was measured" shows up as `null` and a real measurement shows up as a NUMBER. That makes
+    // `input_tokens == null` the no-measurement state this run must NOT report, and a numeric
+    // value the proof that the loop's total reached the frame.
+    let killed_usage = terminal
+        .0
+        .get("usage")
+        .unwrap_or_else(|| panic!("a killed run must carry the `usage` key: {}", terminal.1));
+    assert!(
+        !killed_usage["input_tokens"].is_null(),
+        "a killed run whose first call completed must report its measured tokens, not the \
+         `null` no-measurement state: {}",
+        terminal.1
+    );
+    assert!(
+        killed_usage["input_tokens"].as_u64().unwrap_or(0) >= 108,
+        "the killed frame must carry the tokens the completed call was billed for (the captured \
+         round reports 108 input tokens): {}",
+        terminal.1
+    );
+
     // The terminal frame is LAST: a `result` followed by more frames would mean the emitter ran
     // before the run was actually finished writing.
     assert_eq!(

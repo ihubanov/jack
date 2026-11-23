@@ -2219,9 +2219,32 @@ pub struct RunCounters {
     /// verdict. Shared through this handle for the same reason the counters above are: the frame
     /// writer on a signal path cannot borrow the agent.
     stop_gate: Arc<Mutex<StopGateTally>>,
+    /// #669: model calls this run has completed, mirrored from the loop's own `turns` local.
+    ///
+    /// The loop's tallies are locals on `run_with_inner`'s stack, and a signal thread never awaits
+    /// that future — so without this mirror a killed run could only report a hardcoded `0`, which
+    /// is how a 100+ turn trial came to report `num_turns: 0`. Written at the same points the
+    /// locals advance, so the two can never disagree.
+    turns_spent: Arc<AtomicU32>,
+    /// #669: the run's token total, mirrored from the loop's `usage` local for the same reason as
+    /// [`Self::turns_spent`].
+    usage_spent: Arc<Mutex<UsageTotals>>,
 }
 
 impl RunCounters {
+    /// #669: the run's live turn count and token total, for a frame written from a signal thread.
+    ///
+    /// `calls == 0` is the "nothing measured yet" state, which the frame renders as `null` — so a
+    /// kill before the first completed call still reports an absence rather than a `0` that would
+    /// read as a measurement.
+    #[must_use]
+    pub fn turns_and_usage(&self) -> (u32, UsageTotals) {
+        (
+            self.turns_spent.load(Ordering::Relaxed),
+            *self.usage_spent.lock_ok(),
+        )
+    }
+
     /// #612/#609: the graph counts, as the terminal frame's `graph_counts` carries them —
     /// planner inferences spent, worker subtask runs performed, the measured widest concurrency
     /// the pool ever reached, and how many writes a worker attempted outside its declared set.
@@ -2437,6 +2460,12 @@ pub struct Agent {
     /// the agent rather than owning it, and shared through [`RunCounters`] so the terminal frame
     /// reports the same storage the loop wrote — a snapshot would be a different claim.
     stop_gate: Arc<Mutex<StopGateTally>>,
+    /// #669: the run's live turn count and token total, mirrored here so a signal thread — which
+    /// cannot borrow the agent, and never awaits the loop's future — can still report the turns and
+    /// tokens actually spent. The loop's own `turns`/`usage` locals remain the ones it returns;
+    /// this pair is a copy written at the same points, not a second source of truth.
+    turns_spent: Arc<AtomicU32>,
+    usage_spent: Arc<Mutex<UsageTotals>>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2586,6 +2615,8 @@ impl Agent {
             write_set_violations: Arc::new(AtomicU32::new(0)),
             malformed_tool_calls: Arc::new(AtomicU32::new(0)),
             stop_gate: Arc::new(Mutex::new(StopGateTally::default())),
+            turns_spent: Arc::new(AtomicU32::new(0)),
+            usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -2883,7 +2914,18 @@ impl Agent {
             language_stats: Arc::clone(&self.language_stats),
             malformed_tool_calls: Arc::clone(&self.malformed_tool_calls),
             stop_gate: Arc::clone(&self.stop_gate),
+            turns_spent: Arc::clone(&self.turns_spent),
+            usage_spent: Arc::clone(&self.usage_spent),
         }
+    }
+
+    /// #669: mirror the loop's `turns`/`usage` locals into the shared cells a signal thread reads.
+    ///
+    /// The locals stay authoritative for what the loop RETURNS; this copy exists only so the
+    /// terminal-frame writers reachable from a signal can report the same numbers.
+    fn mirror_progress(&self, turns: u32, usage: UsageTotals) {
+        self.turns_spent.store(turns, Ordering::Relaxed);
+        *self.usage_spent.lock_ok() = usage;
     }
 
     /// #659: the stop gate's tally for the run in progress, as the terminal frame reports it.
@@ -3427,6 +3469,10 @@ impl Agent {
         // path — so the window starts here. Without the reset, a session's second turn would report
         // the first turn's refusals as its own.
         self.stop_gate.lock_ok().reset();
+        // #669: the same window for the progress mirror. The loop's `turns`/`usage` start at zero
+        // here, and a signal thread reading the previous turn's figures would report a run that
+        // never happened.
+        self.mirror_progress(0, UsageTotals::default());
         // #473: the guaranteed turn-start line. It is emitted before the shadow gate, the judge,
         // the selector and any memory work, so it is the first sink write attempted for the turn
         // and it runs on the stop-gate path too. A log whose last lines are a turn end followed by
@@ -4150,6 +4196,9 @@ impl Agent {
                 Some(reported) => usage.add(reported),
                 None => usage.note_unreported(),
             }
+            // #669: the call is complete, so its tokens are now owed to the run — publish them
+            // BEFORE the cancel check below, which can return without ever reaching `turns += 1`.
+            self.mirror_progress(turns, usage);
             // #480 / #435: a cancel that arrived while the request was in flight is honoured
             // BEFORE the response is acted on. The live transport's send/read can block the loop
             // thread, so the race above may never be polled; this synchronous check is the point
@@ -4159,6 +4208,8 @@ impl Agent {
                 return Ok(aborted_result(messages, turns, last_turn, usage));
             }
             turns += 1;
+            // #669: the turn is complete — publish the count so a kill from here on reports it.
+            self.mirror_progress(turns, usage);
 
             // The streaming path can drop a tool call that the non-streaming path returns
             // for a byte-identical request (the vLLM no-tool-use-in-stream shape). Recover
@@ -4207,6 +4258,8 @@ impl Agent {
                     return Ok(aborted_result(messages, turns, last_turn, usage));
                 }
                 turns += 1;
+                // #669: the recovery round is a real call, so it counts as a turn too.
+                self.mirror_progress(turns, usage);
             }
 
             // #398: a reply that spelled a tool call as MARKUP in the text channel could not be
