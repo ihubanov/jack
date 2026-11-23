@@ -23,6 +23,10 @@
 //! framing; the [`BrowserHost`] seam is what lets every rule above be tested with no browser at all
 //! (§9.1), which is what §9.2 says the offline half must look like.
 
+#[cfg(feature = "webfetch")]
+use std::path::Path;
+#[cfg(any(feature = "webfetch", test))]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1317,6 +1321,59 @@ fn chrome_override_from(raw: Option<String>) -> Option<String> {
     raw.map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }
+
+/// The name of the persistent browser profile directory under Jack's config home.
+///
+/// `browser-profile` follows the shape the tree already uses for Jack's own state under the config
+/// home — `<config home>/debug` for the sink, `<config home>/sage` for the SAGE node,
+/// `<config home>/tool-output` for spill (#504, `sage_node.rs:1201`) — so the profile reads as one
+/// more piece of Jack's own state rather than a Playwright artifact. It is **not** a browser's own
+/// profile name (`Default`, `Profile 1`): those belong to the operator's Chrome.
+#[cfg(any(feature = "webfetch", test))]
+const BROWSER_PROFILE_DIR: &str = "browser-profile";
+
+/// The persistent browser profile `create_session` points Squire at, given the raw env inputs.
+///
+/// Resolved through [`jack_config::resolve_config_home`] — the ONE config-home resolver — and never
+/// through a second copy of the `$JACK_CONFIG_DIR`-else-`$HOME/.jack` chain: a profile path derived
+/// separately could name a directory no other part of Jack treats as its home, which is how a
+/// "persistent" profile ends up somewhere nobody looks.
+///
+/// **It is deliberately not a browser's own profile.** `~/.config/google-chrome`,
+/// `~/.config/chromium`, `~/Library/Application Support/Google/Chrome` and the `$XDG_CONFIG_HOME`
+/// equivalents belong to the operator, and pointing Squire at one would mix Jack's cookies and
+/// history into their real browsing — a privacy failure, not a tidiness one. Jack's home is
+/// `~/.jack`, so the profile is `~/.jack/browser-profile`.
+///
+/// `None` when nothing resolves: with neither `$JACK_CONFIG_DIR` nor `$HOME` there is no Jack home
+/// to put a profile in, and **no path is guessed** — the arguments then carry no `userDataDir` and
+/// Squire keeps its own default, which is the pre-change behaviour rather than a fabricated path.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn browser_profile_dir(config_dir: Option<String>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let config_dir = config_dir
+        .map(|dir| dir.trim().to_owned())
+        .filter(|dir| !dir.is_empty());
+    // `resolve_config_home` ignores `home` when the dir is set, so a fully configured launch does
+    // not have to have `$HOME` at all (the same rule `config_tool` follows).
+    let home = match (config_dir.is_some(), home) {
+        (true, home) => home.unwrap_or_default(),
+        (false, Some(home)) => home,
+        (false, None) => return None,
+    };
+    Some(jack_config::resolve_config_home(config_dir.as_deref(), &home).join(BROWSER_PROFILE_DIR))
+}
+
+/// [`browser_profile_dir`] read from the process environment, through `jack_config` so the keys
+/// are the same ones every other consumer reads.
+#[cfg(feature = "webfetch")]
+fn browser_profile_from_env() -> Option<PathBuf> {
+    browser_profile_dir(
+        jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
 /// Navigate the session to a URL.
 #[cfg(feature = "webfetch")]
 const TOOL_NAVIGATE: &str = "playwright_navigate";
@@ -1895,8 +1952,35 @@ impl SquireHost {
         client: &reqwest::Client,
         url: Option<&str>,
     ) -> Result<String, String> {
+        // The persistent profile is **Jack's own, and only when Jack starts the browser itself**.
+        // With `JACK_SQUIRE_ENDPOINT` set the browser runs on that host, so a `userDataDir` here
+        // would name a path nothing writes — and creating it would claim a persistence Jack does
+        // not actually have on someone else's machine.
+        let profile = if self.endpoint.is_none() {
+            browser_profile_from_env()
+        } else {
+            None
+        };
+        // Created here, where a failure can still be reported to the model, rather than at process
+        // start where an unwritable home would be invisible. A profile directory that cannot be
+        // made is a **loud** failure: falling back to a throwaway profile would leave a session
+        // that silently forgets every cookie, which reads as flaky sites rather than as a fault.
+        if let Some(dir) = &profile {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                format!(
+                    "WebSearch: could not create the browser profile {}: {e}. It will not fall \
+                     back to a throwaway profile, because a session that silently forgets its \
+                     cookies is worse than one that fails loudly.",
+                    dir.display()
+                )
+            })?;
+        }
         let text = self
-            .call_tool(client, TOOL_CREATE_SESSION, Self::create_session_args(url))
+            .call_tool(
+                client,
+                TOOL_CREATE_SESSION,
+                Self::create_session_args(url, profile.as_deref()),
+            )
             .await?;
         // The reply names the binary it actually launched (Squire 1.34.12+). **Asserted, not merely
         // logged.** #555's first measurements were taken on Chrome for Testing because the fallback
@@ -1939,8 +2023,8 @@ impl SquireHost {
     /// would break that. The caller logs which binary the session reply named, so an unpinned host
     /// that silently fell back is visible in the result rather than invisible.
     #[must_use]
-    fn create_session_args(url: Option<&str>) -> serde_json::Value {
-        Self::create_session_args_for(chrome_override().as_deref(), url)
+    fn create_session_args(url: Option<&str>, profile: Option<&Path>) -> serde_json::Value {
+        Self::create_session_args_for(chrome_override().as_deref(), url, profile)
     }
 
     /// [`SquireHost::create_session_args`] with the binary injected.
@@ -1953,14 +2037,24 @@ impl SquireHost {
     /// `url` is the page the first engine is about to read. It is passed so Squire's DataDome check
     /// actually runs (`create-session.js:690` is *inside* `if (initialUrl)`), which is the only
     /// place the typed `datadome_hard_block` error can be raised.
+    ///
+    /// `profile` is the persistent browser profile, or `None` when there is none to pass — see
+    /// [`browser_profile_dir`] for why it is Jack's own directory and never a real browser profile.
     #[must_use]
-    fn create_session_args_for(chrome: Option<&str>, url: Option<&str>) -> serde_json::Value {
+    fn create_session_args_for(
+        chrome: Option<&str>,
+        url: Option<&str>,
+        profile: Option<&Path>,
+    ) -> serde_json::Value {
         let mut args = json!({ "platform": "web", "headless": false });
         if let Some(chrome) = chrome {
             args["executablePath"] = Value::String(chrome.to_owned());
         }
         if let Some(url) = url {
             args["url"] = Value::String(url.to_owned());
+        }
+        if let Some(profile) = profile {
+            args["userDataDir"] = Value::String(profile.to_string_lossy().into_owned());
         }
         args
     }
@@ -3694,7 +3788,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn the_browser_session_is_created_headed_and_never_headless() {
-        let args = SquireHost::create_session_args(None);
+        let args = SquireHost::create_session_args(None, None);
         assert_eq!(args["platform"], "web", "the web platform is required");
         assert_eq!(
             args["headless"], false,
@@ -3708,13 +3802,16 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn the_session_is_opened_at_the_page_the_engine_will_read() {
-        let args =
-            SquireHost::create_session_args_for(None, Some("https://example.test/search?q=x"));
+        let args = SquireHost::create_session_args_for(
+            None,
+            Some("https://example.test/search?q=x"),
+            None,
+        );
         assert_eq!(
             args["url"], "https://example.test/search?q=x",
             "the initial url is what lets a DataDome block be detected"
         );
-        let none = SquireHost::create_session_args_for(None, None);
+        let none = SquireHost::create_session_args_for(None, None, None);
         assert!(
             none.get("url").is_none(),
             "no url means no url field, rather than an empty one"
@@ -3729,7 +3826,8 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn a_pinned_chrome_is_sent_as_an_explicit_executable_path() {
-        let args = SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None);
+        let args =
+            SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None, None);
         assert_eq!(
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
@@ -3747,7 +3845,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn an_absent_chrome_pins_nothing() {
-        let args = SquireHost::create_session_args_for(None, None);
+        let args = SquireHost::create_session_args_for(None, None, None);
         assert!(
             args.get("executablePath").is_none(),
             "with no override nothing is pinned: WebSearch must work on a host with no Chrome"
@@ -3775,6 +3873,81 @@ mod tests {
             chrome_override_from(Some(" /usr/bin/google-chrome \n".to_owned())).as_deref(),
             Some("/usr/bin/google-chrome"),
             "a real path is trimmed, not discarded"
+        );
+    }
+
+    // The persistent profile, pinned for the same reason as `headless` and `executablePath`: it is
+    // ONE key in a JSON object built by hand, so a dropped or renamed field means every session
+    // starts from a blank profile — logins, consent cookies and captcha trust all evaporate, and
+    // the symptom is "sites are flaky", not "a field is missing". Nothing else can see the key
+    // without a live server.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_persistent_profile_is_passed_as_a_user_data_dir() {
+        let profile = std::path::Path::new("/home/u/.jack/browser-profile");
+        let args = SquireHost::create_session_args_for(None, None, Some(profile));
+        assert_eq!(
+            args["userDataDir"], "/home/u/.jack/browser-profile",
+            "the profile must travel as `userDataDir`, the name Squire's schema declares"
+        );
+        let none = SquireHost::create_session_args_for(None, None, None);
+        assert!(
+            none.get("userDataDir").is_none(),
+            "no profile means no key, rather than an empty path Squire would treat as one"
+        );
+    }
+
+    // The privacy half, which is the load-bearing one: a profile under the operator's own Chrome
+    // directory would mix Jack's cookies and history into their real browsing. This asserts the
+    // resolved path, not merely that some path came back — a "persistent profile" pointed at the
+    // wrong home is worse than none, because it looks like it worked.
+    #[test]
+    fn the_profile_lives_under_jacks_state_and_never_a_browser_profile() {
+        let under_config = browser_profile_dir(Some("/srv/jack-cfg".to_owned()), None)
+            .expect("an explicit config dir always resolves");
+        assert_eq!(
+            under_config,
+            std::path::PathBuf::from("/srv/jack-cfg/browser-profile"),
+            "an explicit JACK_CONFIG_DIR is Jack's home, so the profile sits directly under it"
+        );
+
+        let under_home = browser_profile_dir(None, Some(std::path::PathBuf::from("/home/u")))
+            .expect("a home always resolves");
+        assert_eq!(
+            under_home,
+            std::path::PathBuf::from("/home/u/.jack/browser-profile"),
+            "with no config override the profile is under Jack's own `.jack` home"
+        );
+
+        for profile in [&under_config, &under_home] {
+            let text = profile.to_string_lossy();
+            for forbidden in [
+                "google-chrome",
+                "chromium",
+                "Library/Application Support",
+                "Mozilla",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "the profile must never name a real browser's directory ({forbidden}): {text}"
+                );
+            }
+        }
+    }
+
+    // The no-guessing rule. With neither input there is no Jack home, and a fabricated path would
+    // be written somewhere nobody looks while reading as persistence that works.
+    #[test]
+    fn no_config_home_means_no_profile_path_rather_than_a_guess() {
+        assert_eq!(
+            browser_profile_dir(None, None),
+            None,
+            "no config dir and no home means no profile, never a relative or temp path"
+        );
+        assert_eq!(
+            browser_profile_dir(Some("   ".to_owned()), None),
+            None,
+            "a whitespace-only config dir is absent, the same rule the chrome override follows"
         );
     }
 

@@ -28,7 +28,7 @@ Usage notes:
     - docs or PDFs: filetype:pdf cgroup v2 memory.max
     - exclude noise: io_uring tutorial -site:medium.com -site:reddit.com
   - Operators supported: "phrase", site:, filetype:, intitle:, inurl:, -term, OR, before:, after:
-  - Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)
+  - Search runs through a real browser that Jack starts on this machine (Google); JACK_SQUIRE_ENDPOINT names a different Squire host when set
   - Follow up with WebFetch on the best results to read the page and answer from it
 
 IMPORTANT - Use the correct year in search queries:

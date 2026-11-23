@@ -33,8 +33,8 @@
     },
     {
       "observed": "Web search is only available in the US",
-      "shipped": "Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)\n  - Follow up with WebFetch on the best results to read the page and answer from it",
-      "why": "#316: Jack searches a SearXNG instance it is configured with, not a US-only service — this line states the setting and carries the follow-up-with-WebFetch guidance the description owes the model"
+      "shipped": "Search runs through a real browser that Jack starts on this machine (Google); JACK_SQUIRE_ENDPOINT names a different Squire host when set\n  - Follow up with WebFetch on the best results to read the page and answer from it",
+      "why": "#316 x #555: the capture's US-only line describes a vendor service Jack does not call. This row replaces it with what Jack actually does — a real browser Jack starts on this machine, querying Google — and names JACK_SQUIRE_ENDPOINT as the setting that moves that browser to another host. It carries the follow-up-with-WebFetch guidance the description owes the model. The SearXNG wording it used to state is retired with the backend (§13): the tool no longer reads JACK_SEARCH_URL."
     },
     {
       "observed": "Claude",
