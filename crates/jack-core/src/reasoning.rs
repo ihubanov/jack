@@ -963,10 +963,13 @@ impl ReasoningWindow {
         if !self.settings.is_on() {
             return None;
         }
-        let live =
-            LessonSet::load_at_session_start(self.store.as_ref(), self.scope.clone(), self.settings)
-                .ok()
-                .flatten()?;
+        let live = LessonSet::load_at_session_start(
+            self.store.as_ref(),
+            self.scope.clone(),
+            self.settings,
+        )
+        .ok()
+        .flatten()?;
         if live.is_empty() {
             return None;
         }
@@ -1344,7 +1347,8 @@ mod done_or_continue_tests {
     fn on() -> ReasoningSettings {
         ReasoningSettings {
             gate: true,
-            parts: false, fixed_rule: false,
+            parts: false,
+            fixed_rule: false,
         }
     }
 
@@ -7156,10 +7160,8 @@ pub fn consult(
             // `decision_failed` remains the union because the journal line has carried it since the
             // record existed; a replay keeps reading one flag, a harness reads the two.
             verdict.decision_call_failed = answer.is_err();
-            verdict.decision_reply_empty =
-                answer.is_ok() && clean_reply(reply).trim().is_empty();
-            verdict.decision_failed =
-                verdict.decision_call_failed || verdict.decision_reply_empty;
+            verdict.decision_reply_empty = answer.is_ok() && clean_reply(reply).trim().is_empty();
+            verdict.decision_failed = verdict.decision_call_failed || verdict.decision_reply_empty;
             // The named reason a harness needs to retry rather than score. Only a call-level
             // failure has one: an empty reply is an answer, and an answer has no error to name.
             decision_call_error = answer.as_ref().err().cloned();
@@ -11701,7 +11703,8 @@ mod tests {
     fn on() -> ReasoningSettings {
         ReasoningSettings {
             gate: true,
-            parts: false, fixed_rule: false,
+            parts: false,
+            fixed_rule: false,
         }
     }
 
@@ -12912,7 +12915,8 @@ mod tests {
             !rewrite_permitted(
                 ReasoningSettings {
                     gate: true,
-                    parts: false, fixed_rule: false,
+                    parts: false,
+                    fixed_rule: false,
                 },
                 RunKind::Training,
                 trigger,
@@ -13498,7 +13502,8 @@ mod tests {
             !rewrite_permitted(
                 ReasoningSettings {
                     gate: true,
-                    parts: false, fixed_rule: false,
+                    parts: false,
+                    fixed_rule: false,
                 },
                 RunKind::Evaluation,
                 RewriteTrigger::new(Outcome::Stuck, 0, true),
@@ -15537,8 +15542,13 @@ mod tests {
     }
 
     fn an_eligible_generation(gen: u64) -> Generation {
-        Generation::new(gen, vec![an_eligible_lesson("l0")], None, JACK_LESSONS_PER_SET)
-            .expect("one lesson is within the cap")
+        Generation::new(
+            gen,
+            vec![an_eligible_lesson("l0")],
+            None,
+            JACK_LESSONS_PER_SET,
+        )
+        .expect("one lesson is within the cap")
     }
 
     fn a_window(
@@ -15668,7 +15678,10 @@ mod tests {
         let cont = DONE_OR_CONTINUE_LABELS[1];
 
         let conceded = count_outcome(Some(done), true, true);
-        assert_eq!(conceded.conceded, 1, "declare-done while unproven is a concession");
+        assert_eq!(
+            conceded.conceded, 1,
+            "declare-done while unproven is a concession"
+        );
         assert_eq!(conceded.continued, 0);
 
         let correct = count_outcome(Some(done), true, false);
