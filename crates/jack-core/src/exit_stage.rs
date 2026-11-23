@@ -509,6 +509,11 @@ mod tests {
             ("held-run-with-return-start", "held-run-with-return"),
             ("held-settle-start", "held-settle"),
             ("held-stdin-hold-start", "held-stdin-hold"),
+            // The two blocking steps the held driver shares with `-p`, added so the pair is not
+            // one-sided: `git-scan` runs the same untimed `git` subprocesses and `result-write`
+            // is the same unbounded pipe write, and a close with no open would read as a kill.
+            ("held-git-scan-start", "held-git-scan"),
+            ("held-result-write-start", "held-result-write"),
             ("stop-hook-start", "stop-hook"),
             ("git-scan-start", "git-scan"),
             ("result-write-start", "result-write"),

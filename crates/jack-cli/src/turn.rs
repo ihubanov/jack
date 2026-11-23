@@ -1710,6 +1710,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     // scans; flag the working tree's changes too so `/rewind` warns.
                     // #661 item 2: `external_changes` runs two `git` subprocesses with no timeout
                     // of their own — the one unbounded step on this path, so it gets a stage line.
+                    // The marker is opened for the same reason `git-scan-start` is on the `-p`
+                    // path: without it a kill inside the scan leaves no close line, which read
+                    // exactly like a step that never started.
+                    jack_core::exit_stage::log_start("held-git-scan-start");
                     let held_git_scan_start = Instant::now();
                     let external = crate::git::external_changes(&prep.cwd);
                     jack_core::exit_stage::log_exit("held-git-scan", held_git_scan_start);
@@ -1732,7 +1736,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 seq = stream_seq.load(Ordering::Relaxed);
                 // #661 item 2: the terminal frame is an unbounded blocking write on a pipe the
                 // harness may have stopped draining (note 34643, B5) — measured on the path the
-                // benchmark actually takes, which is this one.
+                // benchmark actually takes, which is this one. The start marker matches
+                // `result-write-start` on the `-p` path, so a kill parked in this write names
+                // itself instead of leaving only an absence.
+                jack_core::exit_stage::log_start("held-result-write-start");
                 let held_result_write_start = Instant::now();
                 emit_result(
                     &prep,
