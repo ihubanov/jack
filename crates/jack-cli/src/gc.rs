@@ -95,7 +95,23 @@ pub(crate) struct GcArgs {
 struct Plan {
     delete: bool,
     verbose: bool,
+    /// Leave every candidate younger than this alone (#671).
+    ///
+    /// The drivers create the session's scratch leaf BEFORE they bind the peer inbox that writes
+    /// the registry entry liveness is read from (`turn.rs` starts the session at 2249 and binds at
+    /// 1469; `interactive.rs` at 751 and 1854). A leaf that exists while its owner is not yet
+    /// registered therefore reads as "dead session". A grace window makes that window
+    /// unobservable: a directory this new has an owner that simply has not registered yet, and
+    /// the next start sweeps it if the process really did die.
+    min_age: Option<std::time::Duration>,
 }
+
+/// How long a scratch leaf must have existed before an automatic sweep may call it stale.
+///
+/// Longer than any plausible gap between creating the leaf and binding the registry entry — that
+/// gap is a handful of statements — and short enough that a killed session's tree is gone on the
+/// operator's next run rather than the next day.
+const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The two places this sweep reads: the repository, and the temp root the scratch trees live under.
 struct Roots {
@@ -127,6 +143,10 @@ pub(crate) fn run(args: &GcArgs) -> ExitCode {
     let plan = Plan {
         delete: args.delete,
         verbose: args.verbose,
+        // The explicit command sweeps regardless of age: an operator asking `jack gc --delete`
+        // wants the candidates now, and a just-created leaf for a live session is already spared
+        // by the liveness check.
+        min_age: None,
     };
     let roots = Roots::from_process(repo);
     let live = Live::discover(&crate::config_home());
@@ -512,6 +532,71 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
     entries
 }
 
+/// Reclaim scratch leaves left by sessions that are no longer running — called at session START.
+///
+/// This is the #671 backstop the module docs promise for the cases no in-process code can reach: a
+/// `SIGKILL`, the drivers' `std::process::exit` backstops, a power loss. Those skip every
+/// destructor, so the `SessionScratchGuard` never runs and the leaf stays on disk.
+///
+/// It sweeps the SCRATCH class only. Worktrees are not touched here: their removal needs the repo,
+/// goes through `git worktree remove`, and is `jack worktree-gc`'s job — a session start must not
+/// start deleting checkouts.
+///
+/// **Every guard the explicit sweep applies still applies**, and two more:
+///
+/// * this session's own leaf is spared exactly (the resolver just published it);
+/// * a leaf younger than [`STALE_GRACE`] is spared, because the leaf is created before the registry
+///   entry that proves its owner is alive — so "not registered" can mean "not registered yet".
+///
+/// Silent when liveness cannot be established, and silent when it removes nothing: a session start
+/// is not a place to print housekeeping. A line is printed only when it actually reclaimed
+/// something, so an operator can tell where the space came back.
+pub(crate) fn sweep_stale_scratch() {
+    let summary = sweep_stale_scratch_with(
+        real_temp_root(std::env::temp_dir()),
+        &crate::config_home(),
+        STALE_GRACE,
+        &Live::discover(&crate::config_home()),
+    );
+    if summary.removed > 0 {
+        eprintln!(
+            "jack: reclaimed {} scratch {} left by sessions that are no longer running",
+            summary.removed,
+            if summary.removed == 1 { "directory" } else { "directories" }
+        );
+    }
+}
+
+/// The sweep [`sweep_stale_scratch`] runs, with every input injected so the guards are testable.
+///
+/// Liveness is supplied rather than discovered: a test cannot make a peer registry entry for a dead
+/// pid without racing the real one, and the guards are exactly what needs asserting.
+fn sweep_stale_scratch_with(
+    temp_root: PathBuf,
+    _config_home: &Path,
+    min_age: std::time::Duration,
+    live: &Live,
+) -> Summary {
+    let mut summary = Summary::default();
+    // The sweep's rule: an unprovable check is not a licence to delete. Silent here — `jack gc` is
+    // where an operator asks to be told, and a session start is not.
+    if live.unknown {
+        return summary;
+    }
+    let roots = Roots {
+        // Unused by the scratch class; named so the type is not widened for one caller.
+        repo: PathBuf::new(),
+        temp_root,
+    };
+    let plan = Plan {
+        delete: true,
+        verbose: false,
+        min_age: Some(min_age),
+    };
+    scratch(&roots, &plan, live, &mut summary);
+    summary
+}
+
 // --- class 2: session scratch directories ----------------------------------------------------
 
 /// Sweep `<temp root>/jack-<uid>/<project-slug>/<session>/` for sessions that no longer run.
@@ -561,7 +646,15 @@ fn scratch(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) {
             let mut sessions: Vec<PathBuf> = sessions.flatten().map(|e| e.path()).collect();
             sessions.sort();
             for dir in sessions {
-                decide_scratch(&dir, &roots.temp_root, own.as_deref(), plan, live, summary);
+                decide_scratch(
+                    &dir,
+                    &roots.temp_root,
+                    own.as_deref(),
+                    plan,
+                    plan.min_age,
+                    live,
+                    summary,
+                );
             }
         }
     }
@@ -574,6 +667,7 @@ fn decide_scratch(
     temp_root: &Path,
     own: Option<&Path>,
     plan: &Plan,
+    min_age: Option<std::time::Duration>,
     live: &Live,
     summary: &mut Summary,
 ) {
@@ -588,6 +682,11 @@ fn decide_scratch(
     } else if own.is_some_and(|own| own == dir) {
         // This process's own scratch tree. Exact, not inferred: the resolver already published it.
         Some("this session's own scratch directory".to_string())
+    } else if min_age.is_some_and(|min| younger_than(dir, min)) {
+        // #671: the leaf is created BEFORE the registry entry that proves its owner is running
+        // (`turn.rs` 2249 vs 1469, `interactive.rs` 751 vs 1854), so "not registered" can mean
+        // "not registered yet". Too young to tell apart means spared.
+        Some("younger than the grace window".to_string())
     } else if live.unknown {
         Some("liveness unprovable".to_string())
     } else if session == NO_SESSION || !jack_core::session::is_valid_session_id(&session) {
@@ -733,6 +832,20 @@ fn live_sessions(config_home: &Path) -> Option<BTreeSet<String>> {
 /// `std::fs::canonicalize`, falling back to the path itself for one that does not resolve.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path` was created less than `min` ago — or cannot be dated, which reads as young.
+///
+/// An undateable directory is spared: the sweep's rule is that an unanswerable check has not
+/// answered "safe to delete" (#550 I5).
+fn younger_than(path: &Path, min: std::time::Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    match meta.created().or_else(|_| meta.modified()) {
+        Ok(when) => when.elapsed().is_ok_and(|age| age < min),
+        Err(_) => true,
+    }
 }
 
 /// Whether `path` is itself a symlink. A path that does not exist is not a symlink.
@@ -902,6 +1015,7 @@ mod tests {
         let plan = Plan {
             delete: false,
             verbose: true,
+            min_age: None,
         };
         let mut summary = Summary::default();
         sweep(&roots, &plan, &nothing_live(), &mut summary).expect("the sweep runs");
@@ -949,6 +1063,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            min_age: None,
         };
         let mut summary = Summary::default();
         sweep(&roots, &plan, &nothing_live(), &mut summary).expect("the sweep runs");
@@ -998,6 +1113,7 @@ mod tests {
         let plan = Plan {
             delete: false,
             verbose: true,
+            min_age: None,
         };
         scratch(&roots, &plan, &live_view, &mut summary);
         assert!(
@@ -1015,6 +1131,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            min_age: None,
         };
         scratch(&roots, &plan, &live_view, &mut summary);
         assert!(
@@ -1024,6 +1141,113 @@ mod tests {
         assert!(live.join("keep.txt").is_file());
         assert!(!dead.exists(), "a dead session's scratch dir is reclaimed");
         assert_eq!(summary.removed, 1);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    // ---- requirement: a killed session's leftovers are swept on the NEXT START ----
+
+    /// #671 — the case no in-process cleanup can reach. A `SIGKILL` runs no destructor, so the
+    /// `SessionScratchGuard` never fires and the leaf stays. The next session start sweeps it.
+    ///
+    /// The assertion is the pair: the dead leaf is GONE and the live one beside it is untouched —
+    /// a sweep that removed both would satisfy "no litter" while destroying a running session's
+    /// `TMPDIR`, which is the one unrecoverable mistake here.
+    #[test]
+    fn a_killed_sessions_scratch_leaf_is_swept_at_the_next_start() {
+        let temp_root = std::env::temp_dir().join(format!("jack-671-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let project = temp_root.join("jack-4242").join("-work-proj");
+        let dead = project.join(DEAD_SESSION);
+        let live = project.join(LIVE_SESSION);
+        std::fs::create_dir_all(dead.join("nested")).expect("dead leaf");
+        std::fs::create_dir_all(&live).expect("live leaf");
+        std::fs::write(dead.join("nested").join("residue.txt"), "left by a kill\n").expect("write");
+        std::fs::write(live.join("in-use.txt"), "a running session's temp dir\n").expect("write");
+
+        // The dead leaf must look OLD enough to be judged: the creation time cannot be set, so
+        // wait past the grace window the sweep is given below (zero here — the guard is exercised
+        // separately by `a_leaf_younger_than_the_grace_window_is_spared`).
+        let mut sessions = BTreeSet::new();
+        sessions.insert(LIVE_SESSION.to_string());
+        let live_view = Live {
+            cwds: vec![PathBuf::from("/nonexistent-jack-test-cwd")],
+            sessions,
+            unknown: false,
+        };
+
+        let summary = sweep_stale_scratch_with(
+            temp_root.clone(),
+            Path::new("/nonexistent-config-home"),
+            std::time::Duration::ZERO,
+            &live_view,
+        );
+
+        assert!(!dead.exists(), "a killed session's leaf must be reclaimed");
+        assert!(live.is_dir(), "a live session's leaf must survive the sweep");
+        assert!(
+            live.join("in-use.txt").is_file(),
+            "the live session's own TMPDIR contents must be untouched"
+        );
+        assert_eq!(summary.removed, 1, "exactly the dead leaf is removed");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// #671 — the ordering guard. The drivers create the scratch leaf BEFORE the registry entry
+    /// that proves the owner is alive (`turn.rs` 2249 vs 1469, `interactive.rs` 751 vs 1854), so
+    /// between those two statements the leaf belongs to a session that has not registered yet. A
+    /// sweep that trusted the registry alone would delete a running session's `TMPDIR`.
+    ///
+    /// The leaf here is fresh, so the grace window spares it even though its session is not in the
+    /// live set — which is exactly the state a just-started sibling is in.
+    #[test]
+    fn a_leaf_younger_than_the_grace_window_is_spared() {
+        let temp_root = std::env::temp_dir().join(format!("jack-671-young-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let leaf = temp_root.join("jack-4242").join("-work-proj").join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("young leaf");
+
+        // A session that is NOT in the live set — indistinguishable from a live one yet to bind.
+        let live_view = Live {
+            cwds: vec![PathBuf::from("/nonexistent-jack-test-cwd")],
+            sessions: BTreeSet::new(),
+            unknown: false,
+        };
+        let summary = sweep_stale_scratch_with(
+            temp_root.clone(),
+            Path::new("/nonexistent-config-home"),
+            STALE_GRACE,
+            &live_view,
+        );
+
+        assert!(
+            leaf.is_dir(),
+            "a leaf inside the grace window must be spared: its owner may be binding right now"
+        );
+        assert_eq!(summary.removed, 0);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// #671 — an unprovable liveness read sweeps nothing. Same rule as `jack gc`: "the check did
+    /// not run" must be impossible to read as "nothing owns this".
+    #[test]
+    fn a_start_sweep_deletes_nothing_when_liveness_is_unknown() {
+        let temp_root = std::env::temp_dir().join(format!("jack-671-unk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let leaf = temp_root.join("jack-4242").join("-work-proj").join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("leaf");
+
+        let summary = sweep_stale_scratch_with(
+            temp_root.clone(),
+            Path::new("/nonexistent-config-home"),
+            std::time::Duration::ZERO,
+            &Live::unknown(),
+        );
+
+        assert!(leaf.is_dir(), "unknown liveness must delete nothing");
+        assert_eq!(summary.removed, 0);
+
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
@@ -1053,6 +1277,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: true,
+            min_age: None,
         };
         let before = worktree_paths(&repo);
         let mut summary = Summary::default();
@@ -1089,6 +1314,7 @@ mod tests {
         let plan = Plan {
             delete: true,
             verbose: false,
+            min_age: None,
         };
         let mut summary = Summary::default();
         sweep(&roots, &plan, &nothing_live(), &mut summary).expect("the sweep runs");

@@ -748,6 +748,8 @@ pub async fn run_interactive(
     // spawned sub-agents by inheritance, and it must precede every spawn to do that. A failure is
     // not fatal: the enforcement is containment, so a session that cannot create its scratch tree
     // still runs, just without it, and says so on the ordinary screen.
+    // #671: the same start-time reclaim the `-p` path runs — one behaviour, both drivers.
+    crate::gc::sweep_stale_scratch();
     if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
         eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
     }

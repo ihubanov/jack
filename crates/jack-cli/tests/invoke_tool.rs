@@ -14,8 +14,34 @@ fn jack(args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("jack-inv-{}-{name}", std::process::id()))
+/// A scratch file this test owns, removed when the test ends — on the panic path too, so a
+/// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
+/// disk). `Deref` keeps the call sites reading as a plain path, and `AsRef<Path>` covers the ones
+/// that pass `&path` to `std::fs` (deref coercion does not satisfy a generic `AsRef` bound).
+struct ScratchFile(std::path::PathBuf);
+
+impl std::ops::Deref for ScratchFile {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for ScratchFile {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn tmp(name: &str) -> ScratchFile {
+    ScratchFile(std::env::temp_dir().join(format!("jack-inv-{}-{name}", std::process::id())))
 }
 
 #[test]

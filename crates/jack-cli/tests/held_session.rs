@@ -46,10 +46,44 @@ fn user_line(text: &str) -> String {
     .to_string()
 }
 
+/// The test's scratch config home, removed when the test ends — on the panic path too, so a
+/// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
+/// disk). `Deref`/`AsRef` keep the call sites reading as a plain path, including the
+/// `Command::env`/`current_dir` arguments, which take `&home` and so need the real `AsRef` impls
+/// rather than auto-deref.
+struct ScratchHome(std::path::PathBuf);
+
+impl std::ops::Deref for ScratchHome {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for ScratchHome {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for ScratchHome {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
     let base_url = serve_text_turns();
-    let home = std::env::temp_dir().join(format!("jack-held-test-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("jack-held-test-{}", std::process::id()));
+    let home = ScratchHome(scratch);
     std::fs::create_dir_all(&home).expect("scratch home");
 
     // #188: a fresh temp directory is NOT trusted, and the trust gate REFUSES a live session there
@@ -141,5 +175,6 @@ fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
     assert_eq!(inits, 2, "system/init leads every turn:\n{stdout}");
     assert_eq!(assistants, 2, "one assistant frame per turn:\n{stdout}");
 
-    let _ = std::fs::remove_dir_all(&home);
+    // `home` is removed by its guard's `Drop` — on the panic path too, which the explicit call
+    // this replaces did not cover.
 }

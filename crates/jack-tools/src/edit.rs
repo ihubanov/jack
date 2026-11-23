@@ -178,6 +178,32 @@ mod tests {
     use crate::ledger::new_ledger;
     use std::io::Write;
 
+    /// A scratch file this test owns, removed when the test ends — on the panic path too, so a
+    /// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
+    /// disk). `Deref`/`AsRef` keep the call sites reading as a plain path, exactly as the `PathBuf`
+    /// they used before did.
+    struct ScratchFile(PathBuf);
+
+    impl std::ops::Deref for ScratchFile {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for ScratchFile {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     fn ctx() -> ToolContext {
         ToolContext {
             workspace_root: std::env::temp_dir(),
@@ -192,11 +218,11 @@ mod tests {
         }
     }
 
-    fn file(name: &str, contents: &str) -> PathBuf {
+    fn file(name: &str, contents: &str) -> ScratchFile {
         let path = std::env::temp_dir().join(format!("jack-edit-{}-{name}", std::process::id()));
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
-        path
+        ScratchFile(path)
     }
 
     #[tokio::test]
@@ -306,7 +332,10 @@ mod tests {
     async fn a_debug_sink_file_is_refused_and_left_untouched() {
         let sink = crate::debug_sink::test_config_dir().join("debug");
         std::fs::create_dir_all(&sink).unwrap();
-        let log = sink.join(format!("jack-edit-{}.txt", std::process::id()));
+        // Guarded, so the file is removed on the panic path too. The sink DIRECTORY is shared by
+        // the three #504 tests in this crate and is deliberately left in place (see
+        // [`crate::debug_sink::test_config_dir`]): removing it here would race the other two.
+        let log = ScratchFile(sink.join(format!("jack-edit-{}.txt", std::process::id())));
         std::fs::write(&log, "[DEBUG] the record of what this session did\n").unwrap();
 
         let ledger = new_ledger();
@@ -330,7 +359,6 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "[DEBUG] the record of what this session did\n" // untouched
         );
-        std::fs::remove_file(&log).ok();
     }
 
     #[test]

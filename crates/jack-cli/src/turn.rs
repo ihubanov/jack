@@ -2246,6 +2246,11 @@ async fn prepare(
     // A failure is NOT fatal. The enforcement is containment, not a prerequisite: a session that
     // cannot create its scratch tree must still run, so it runs without the containment and says so
     // on the ordinary screen.
+    // #671: reclaim what a killed predecessor left, BEFORE this session creates its own leaf. Run
+    // first so the sweep reads the real temp root (TMPDIR is about to be repointed) and so this
+    // session's own directory does not yet exist to be considered. Silent unless it reclaimed
+    // something, and it spares a leaf younger than its grace window — see `gc::sweep_stale_scratch`.
+    crate::gc::sweep_stale_scratch();
     if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
         eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
     }
