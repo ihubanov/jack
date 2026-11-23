@@ -771,6 +771,10 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_REASONING_AGENT_FIXED_RULE",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_REASONING_AGENT_PARTS",
           "path": "crates/jack-core/src/reasoning.rs"
         },
