@@ -215,15 +215,28 @@ fn finish_turn(
     // it died in instead of leaving the reader to infer it from an absence.
     jack_core::exit_stage::log_start("session-write-start");
     let session_start = Instant::now();
+    // #661 item 5 (note 34806): every error return from this step closes the marker with its own
+    // token before it leaves. A start marker with NO close is the shape a KILL leaves, so without
+    // this a session write that failed in a handled way and a process that died inside the step
+    // would read identically in the log.
+    let mut write_error: Option<String> = None;
     if let Some(session) = session {
         for message in &messages[initial_len..] {
-            session
-                .record_message(message)
-                .map_err(|err| err.to_string())?;
+            if let Err(err) = session.record_message(message) {
+                write_error = Some(err.to_string());
+                break;
+            }
         }
-        session
-            .record_last_prompt(prompt)
-            .map_err(|err| err.to_string())?;
+        if write_error.is_none() {
+            write_error = session
+                .record_last_prompt(prompt)
+                .err()
+                .map(|err| err.to_string());
+        }
+    }
+    if let Some(err) = write_error {
+        jack_core::exit_stage::log_failed("session-write", session_start);
+        return Err(err);
     }
     // #661: `session-write`, then `stop-hook` — two stages of the exit path that were previously a
     // single unmeasured step. Both lines are written after their step returns; neither changes it.
@@ -1634,11 +1647,18 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     session.set_effective_model(result.last_turn.model.as_deref());
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
+                            // #661 item 5 (note 34806): close the marker as FAILED, not absent.
+                            jack_core::exit_stage::log_failed(
+                                "held-session-write", held_session_write_start,
+                            );
                             eprintln!("error: session: {err}");
                             return ExitCode::from(1);
                         }
                     }
                     if let Err(err) = session.record_last_prompt(&text) {
+                        jack_core::exit_stage::log_failed(
+                            "held-session-write", held_session_write_start,
+                        );
                         eprintln!("error: session: {err}");
                         return ExitCode::from(1);
                     }

@@ -18,6 +18,10 @@
 //!   no close, which names the step it died in rather than leaving the reader to infer it from an
 //!   absence. Every step named in note 34643 has one.
 //! * `jack-exit: stage=<name> ms=<elapsed>` — one per exit stage named in note 34643.
+//! * `jack-exit: stage=<name> failed=1 ms=<elapsed>` — the **third ending**: a stage that returned
+//!   an error. Without it, a start marker that is never closed is the shape of a *kill*, so a
+//!   session write that failed in a handled way would read exactly like a process that died inside
+//!   the step. A failed stage therefore closes itself with its own token ([`failed_line`]).
 //! * `jack-exit: stage=<name> total_ms=<elapsed>` — the **total** a whole driver took, for the one
 //!   figure that is a sum rather than a step (`run-turn-return`). Deliberately a different field
 //!   name from `ms=`: a total and a stage cost must never be compared as if they answered the same
@@ -125,6 +129,33 @@ pub fn exit_line(stage: &str, elapsed: Duration) -> String {
 /// it did not measure.
 pub fn log_exit(stage: &str, start: Instant) {
     write(enabled(), || exit_line(stage, start.elapsed()));
+}
+
+/// Render a stage line for a step that **failed**, e.g.
+/// `jack-exit: stage=session-write failed=1 ms=12`.
+///
+/// The third ending. A stage has three ways to finish and the log has to tell them apart: it closed
+/// (`ms=`), it is still inside its step when the process died (a `started=1` with no close), or it
+/// returned an **error** that the caller handled (this shape). Without the third token a failed
+/// session write and a killed process leave the same trace — a start marker and nothing else — and
+/// #661's question ("which step ate the time, and did the run die there?") gets the wrong answer.
+///
+/// It still carries ` ms=`, deliberately: a failed step has a real elapsed too, and the pair
+/// `failed=1 ms=` is the same measurement as `ms=` plus the one bit that was missing. `failed=` is
+/// placed BEFORE `ms=` so the fields stay `stage=`, outcome, duration in that order, matching the
+/// judge line's shape.
+#[must_use]
+pub fn failed_line(stage: &str, elapsed: Duration) -> String {
+    format!("jack-exit: stage={stage} failed=1 ms={}", elapsed.as_millis())
+}
+
+/// Emit the line for a stage that returned an error. See [`failed_line`] for why the shape exists.
+///
+/// Takes the same `Instant` as [`log_exit`] and reads the clock here for the same reason, so a
+/// failed step reports the duration it actually took rather than none at all — an error return is a
+/// measurement, not an absence of one.
+pub fn log_failed(stage: &str, start: Instant) {
+    write(enabled(), || failed_line(stage, start.elapsed()));
 }
 
 /// Render a stage **start** marker, e.g. `jack-exit: stage=memory-commit-start started=1`.
@@ -684,6 +715,36 @@ mod tests {
         // An id or kind that is ALL punctuation degrades to a readable placeholder, never to an
         // empty bracket pair.
         assert_eq!(live_entry("", "", "ok"), "task[- \"ok\"]");
+    }
+
+    #[test]
+    fn a_failed_stage_closes_its_start_marker_with_its_own_token() {
+        // MR review item 5 (note 34806): `session-write-start` had no closing line on its error
+        // return, so a handled session-write failure and a process killed inside the step left the
+        // SAME trace — a start marker and nothing after it. Three endings must be distinguishable.
+        assert_eq!(
+            failed_line("session-write", Duration::from_millis(12)),
+            "jack-exit: stage=session-write failed=1 ms=12"
+        );
+        // A failure is still a measurement: it carries the real elapsed, never a zero stand-in.
+        assert!(failed_line("session-write", Duration::from_millis(12)).contains(" ms=12"));
+        // The token is what separates "returned an error" from "closed normally" and from "never
+        // closed". Assert the three shapes differ at the field that carries that meaning.
+        let ok = exit_line("session-write", Duration::from_millis(12));
+        let failed = failed_line("session-write", Duration::from_millis(12));
+        let started = start_line("session-write-start");
+        assert!(failed.contains(" failed=1 "), "{failed}");
+        assert!(!ok.contains("failed="), "a clean close is not a failure: {ok}");
+        assert!(ok.contains("stage=session-write ms=12"), "{ok}");
+        assert!(
+            !started.contains("failed="),
+            "a start marker says nothing about the ending it will have: {started}"
+        );
+        assert_ne!(ok, failed);
+        assert_ne!(failed, started);
+        // The stage name is the same one its start marker brackets, so a reader can pair them.
+        assert!(failed.contains("stage=session-write "), "{failed}");
+        assert!(started.contains("stage=session-write-start "), "{started}");
     }
 
     #[test]
