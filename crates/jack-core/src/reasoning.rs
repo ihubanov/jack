@@ -11983,6 +11983,67 @@ mod tests {
         assert_eq!(failed.verdict.pick.as_deref(), Some("A"));
     }
 
+    /// **#640 item 3: a call that never answered and a reply that arrived EMPTY are different
+    /// facts with OPPOSITE consequences**, and this pins them apart.
+    ///
+    /// The tested run scored empty decision replies — the first remaining option, like any other
+    /// answer — so voiding one would throw away real units. A call that fails at the call level
+    /// answered nothing at all, so it cannot be scored and must void/retry the unit under a named
+    /// reason. `decision_failed` remains the union for replay; a harness reads the two.
+    #[test]
+    fn an_empty_reply_is_scored_and_a_failed_call_is_not() {
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+
+        // An EMPTY reply: the call worked and said nothing. Never a void.
+        let empty = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            ("Map:", Ok("")),
+        ]));
+        let scored = ask(0, &empty, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            scored.verdict.decision_reply_empty,
+            "an empty reply must be marked as an empty reply"
+        );
+        assert!(
+            !scored.verdict.decision_call_failed,
+            "a reply that ARRIVED is not a call-level failure — compressing the two voids real units"
+        );
+        assert!(
+            scored.decision_call_error.is_none(),
+            "an answer has no error to name, so nothing may be reported as one"
+        );
+        assert_eq!(
+            scored.verdict.pick.as_deref(),
+            Some("A"),
+            "an empty reply takes the first remaining option and is SCORED, as the tested run did"
+        );
+
+        // A call that never answered at all. This one cannot be scored.
+        let broken = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            ("Map:", Err("the gateway closed the connection")),
+        ]));
+        let void = ask(0, &broken, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            void.verdict.decision_call_failed,
+            "a call-level failure is what makes the unit retryable/void"
+        );
+        assert!(
+            !void.verdict.decision_reply_empty,
+            "nothing arrived, so there is no empty reply to report"
+        );
+        assert_eq!(
+            void.decision_call_error.as_deref(),
+            Some("the gateway closed the connection"),
+            "the reason travels verbatim, so a retry names what failed"
+        );
+        assert!(
+            void.verdict.decision_failed,
+            "the union flag still reports both halves, so a replay keeps reading one field"
+        );
+    }
+
     /// A reply with no usable label still produces a pick — flagged as the fallback (§9.2 / A.6).
     #[test]
     fn a_fallback_pick_is_recorded_as_one() {
