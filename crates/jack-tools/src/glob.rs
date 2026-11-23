@@ -187,10 +187,12 @@ impl Tool for Glob {
         let Some(pattern) = input.get("pattern").and_then(Value::as_str) else {
             return Outcome::error("Glob: missing required `pattern`");
         };
+        // #673: `~` is the running user's home, expanded before the scope gate — otherwise a
+        // `~/…` base was compared against the workspace as a literal `~` component.
         let base = input
             .get("path")
             .and_then(Value::as_str)
-            .map(PathBuf::from)
+            .map(|p| crate::home::expand_tilde(std::path::Path::new(p)))
             .unwrap_or_else(|| ctx.cwd.clone());
         // The SCOPE gate (spec cli-surface §3, `--add-dir`): a glob outside the workspace root
         // and every `--add-dir` root is refused in the tool, so a permission bypass cannot widen

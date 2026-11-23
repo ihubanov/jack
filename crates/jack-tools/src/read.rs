@@ -142,7 +142,9 @@ impl Tool for Read {
         };
         // §1: a relative path resolves against the call's cwd (the observed `Read ./f.txt`
         // succeeds and reports the absolute `filePath`); an absolute path is used as-is.
-        let given = PathBuf::from(file_path);
+        // #673: a leading `~` is the running user's home, expanded first — `~` is not a path
+        // prefix to the OS, so without this `~/.local/x` resolved as `<cwd>/~/.local/x`.
+        let given = crate::home::expand_tilde(&PathBuf::from(file_path));
         let path = if given.is_absolute() {
             given
         } else {

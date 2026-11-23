@@ -103,7 +103,8 @@ impl Tool for Edit {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let path = PathBuf::from(file_path);
+        // #673: `~` is the running user's home for every file tool, this one included.
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         if !ledger::has(&self.ledger, &path) {
             return Outcome::error(NOT_READ);
         }

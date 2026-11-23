@@ -492,6 +492,9 @@ mod glob;
 mod grep;
 // #460: `Edit`/`Write` refuse a file their own repository script generates, naming the script.
 mod generated;
+// #673: `~` expansion for the file tools. One resolver, the running user's home — before this no
+// file tool expanded `~` at all, so `~/x` resolved under the cwd as a literal `~` component.
+mod home;
 mod ledger;
 mod mcp_resources;
 // #431: `Monitor` — a script whose output wakes the lead while it is still running. Registered by
@@ -552,6 +555,7 @@ pub use gate_scope::{
 pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
+pub use home::{expand_tilde, expand_tilde_in, home_dir};
 pub use ledger::{new_ledger, ReadLedger};
 pub use mcp_resources::{
     resources_tool_set, ListMcpResources, McpResourceContent, McpResourceEntry, McpResourceServers,
