@@ -6156,9 +6156,10 @@ impl Agent {
         // #680: the per-request WIRE timing, in the log the operator actually reads. It sits
         // beside the token ledger line so one model call's cost and its two clocks are readable
         // together. Shapes only — a time, a count and the model id, never a prompt or a reply.
+        let output_tokens = usage.map_or(0, |usage| usage.output_tokens);
         jack_provider::debug::log(&format!(
-            "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} output_tokens={} attempt={attempt} "
-            "model={model} agent={}",
+            "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} output_tokens={output_tokens} "
+            "attempt={attempt} model={model} agent={}",
             self.config.agent_id.as_deref().unwrap_or("main"),
         ));
         self.write_ledger(&ledger_snapshot, model, usage);
@@ -26908,9 +26909,7 @@ mod tests {
         fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
             std::thread::sleep(self.delay);
             Ok(Box::pin(futures_util::stream::iter(vec![
-                Ok(Event::TextDelta {
-                    text: "hi".into(),
-                }),
+                Ok(Event::TextDelta { text: "hi".into() }),
                 Ok(Event::MessageStop {
                     stop_reason: StopReason::EndTurn,
                 }),

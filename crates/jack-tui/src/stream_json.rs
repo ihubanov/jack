@@ -1063,10 +1063,6 @@ impl ResultEvent {
         self
     }
 
-    /// Override the terminal `subtype`, keeping `is_error` consistent with it.
-    ///
-    /// `from_run` builds the observed success record; a caller that KNOWS the turn was not an
-    /// answer (jack-core's `TurnVerdict`, #193) must not report `"success"` for an empty turn.
     /// #680: attach the run's measured model-call time.
     ///
     /// `from_run` still defaults this to `0` so every existing caller and pinned test keeps its
@@ -1080,6 +1076,10 @@ impl ResultEvent {
         self
     }
 
+    /// Override the terminal `subtype`, keeping `is_error` consistent with it.
+    ///
+    /// `from_run` builds the observed success record; a caller that KNOWS the turn was not an
+    /// answer (jack-core's `TurnVerdict`, #193) must not report `"success"` for an empty turn.
     #[must_use]
     pub fn with_subtype(mut self, subtype: impl Into<String>) -> Self {
         let subtype = subtype.into();
