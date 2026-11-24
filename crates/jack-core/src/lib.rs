@@ -182,6 +182,9 @@ pub mod tasks;
 pub mod team;
 // #480: the ambient cancellation signal a blocking tool call polls (see the module docs).
 pub mod tool_cancel;
+// #680: why a tool call failed, as a bounded class for the `--debug` `tool-call` line — the missing
+// piece that made the benchmark's error share unclassifiable.
+pub mod tool_failure;
 // #431: the team LIFECYCLE tools (`TeamCreate`/`TeamDelete`) beside the addressing they feed — a
 // team is the `teams/<name>/` directory the inbox above already writes into.
 pub mod team_tools;
