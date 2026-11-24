@@ -5008,20 +5008,28 @@ impl Agent {
                     // in the write-up round (the request offered no tools, so this should not
                     // happen) is answered here WITHOUT running, so every `tool_use` keeps its
                     // `tool_result` and the transcript stays valid — the only owed answer is text.
-                    let out = match child_bound.as_ref() {
-                        Some(trip) => ToolOutput {
-                            content: trip.not_run_text(&name),
-                            blocks: None,
-                            transcript: None,
-                            is_error: false,
-                            outcome: None,
-                        },
+                    // #680: the one class the result TEXT cannot carry. A `PreToolUse` hook deny's
+                    // reason is whatever the operator's script printed (#388), so it has no prefix
+                    // `tool_failure::classify` could recognise; `run_tool_guarded` is the only place
+                    // that knows a hook produced the refusal, so it returns the class beside the
+                    // result and everything else is classified from the message at the log site.
+                    let (out, stamped) = match child_bound.as_ref() {
+                        Some(trip) => (
+                            ToolOutput {
+                                content: trip.not_run_text(&name),
+                                blocks: None,
+                                transcript: None,
+                                is_error: false,
+                                outcome: None,
+                            },
+                            None,
+                        ),
                         // #378: a child past its read budget may not keep exploring — a further
                         // read-only call is refused here, without executing, so the next action can
                         // only be an edit or a report. `None` is every other call, unchanged.
                         None => {
                             match self.read_budget_refusal(&name, &input, &messages, observer) {
-                                Some(refused) => refused,
+                                Some(refused) => (refused, None),
                                 None => {
                                     // §11.5 (#303 S1): while the directive is armed, the gate refuses
                                     // tools that do the work here (reads included). A hand-off stands it
@@ -5050,10 +5058,28 @@ impl Agent {
                     // hold a credential and a result can hold a whole file. `outcome` is this
                     // call's own `is_error`, so a paused (`#441`) or refused (`#378`) call is a
                     // visible row rather than silence that reads like the call never happened.
+                    //
+                    // #680: and WHY it failed, as a bounded class. `outcome=error` alone made the
+                    // benchmark's error share unclassifiable — a nonzero exit, a permission
+                    // refusal and a fence that refused the call before it ran all read the same,
+                    // though they demand different fixes (issue note 35462: 92.6% of subagent
+                    // errors have a zero duration, so nothing ran). `failure=` is present only on
+                    // a failed call, so an ok row keeps the shape #501 pinned. The value is a
+                    // constant tag (plus a nonzero exit's code) and never any of the result text.
+                    let failure = if out.is_error {
+                        format!(
+                            " failure={}",
+                            stamped
+                                .unwrap_or_else(|| crate::tool_failure::classify(&out.content))
+                                .tag()
+                        )
+                    } else {
+                        String::new()
+                    };
                     if let Some(started) = call_started {
                         jack_provider::debug::log(&format!(
                             "tool-call name={name} call_id={id} outcome={} duration_ms={} \
-                             agent={}",
+                             agent={}{failure}",
                             if out.is_error { "error" } else { "ok" },
                             started.elapsed().as_millis(),
                             self.config.agent_id.as_deref().unwrap_or("main"),
@@ -5846,7 +5872,7 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<&CancelToken>,
         hinted: &mut std::collections::HashMap<String, u32>,
-    ) -> ToolOutput {
+    ) -> (ToolOutput, Option<crate::tool_failure::FailureClass>) {
         // #545 layer 3: the resolver is served HERE, at the one dispatch seam, against this agent's
         // own shed store. That is what makes a layer-2 stub redeemable on every launch surface —
         // one-shot, interactive, sub-agent — with no second wiring path to keep in step.
@@ -5864,15 +5890,21 @@ impl Agent {
         // A hook or the engine could not otherwise refuse it, because it never reaches them.
         if name == crate::dynmem::RECALL_SHED_TOOL_NAME {
             if !self.tools.iter().any(|def| def.name == name) {
-                return ToolOutput {
-                    content: format!("No such tool available: {name}"),
-                    blocks: None,
-                    transcript: None,
-                    is_error: true,
-                    outcome: None,
-                };
+                return (
+                    ToolOutput {
+                        content: format!("No such tool available: {name}"),
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    Some(crate::tool_failure::FailureClass::Unavailable),
+                );
             }
-            return crate::dynmem::recall_shed_tool_output(self.shed_store(), input);
+            return (
+                crate::dynmem::recall_shed_tool_output(self.shed_store(), input),
+                None,
+            );
         }
         // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
         // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
@@ -5884,13 +5916,18 @@ impl Agent {
                 obs.notice(&notice);
             }
             if let Some(reason) = gate.deny {
-                return ToolOutput {
-                    content: reason,
-                    blocks: None,
-                    transcript: None,
-                    is_error: true,
-                    outcome: None,
-                };
+                // #680: the hook's reason is the operator's own script output, so this class can
+                // only be known HERE — the text carries no prefix to recognise.
+                return (
+                    ToolOutput {
+                        content: reason,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                );
             }
         }
         // #390: a hand-off to a generic agent on a read-only brief is the measured failure
@@ -5916,13 +5953,16 @@ impl Agent {
                 "auto-dispatch: retarget Agent -> Explore refused={count}/{}",
                 dispatch::MAX_REFUSALS
             ));
-            return ToolOutput {
-                content: dispatch::retarget_reason(count),
-                blocks: None,
-                transcript: None,
-                is_error: true,
-                outcome: None,
-            };
+            return (
+                ToolOutput {
+                    content: dispatch::retarget_reason(count),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                },
+                Some(crate::tool_failure::FailureClass::DispatchRefused),
+            );
         }
         if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
             .is_some()
@@ -5936,13 +5976,16 @@ impl Agent {
                     obs.notice(&notice);
                 }
             }
-            return ToolOutput {
-                content: dispatch::refusal_reason(count),
-                blocks: None,
-                transcript: None,
-                is_error: true,
-                outcome: None,
-            };
+            return (
+                ToolOutput {
+                    content: dispatch::refusal_reason(count),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                },
+                Some(crate::tool_failure::FailureClass::DispatchRefused),
+            );
         }
         // §7 / §6 item 3 (#305): a direct call to a pooled tool whose schema this turn did not
         // send is refused as a validation error that names the fix. The selector loads the tool
@@ -5976,24 +6019,31 @@ impl Agent {
                             Some(_) => format!("`{name}` is still not loaded after find_tools"),
                             None => format!("`{name}` is not loaded"),
                         };
-                        return ToolOutput {
-                            content: format!(
-                                "InputValidationError: {state} — this call cannot succeed in this \
-                                 turn. Do not retry `{name}`; use another tool or answer without it."
-                            ),
+                        return (
+                            ToolOutput {
+                                content: format!(
+                                    "InputValidationError: {state} — this call cannot succeed in \
+                                     this turn. Do not retry `{name}`; use another tool or answer \
+                                     without it."
+                                ),
+                                blocks: None,
+                                transcript: None,
+                                is_error: true,
+                                outcome: None,
+                            },
+                            Some(crate::tool_failure::FailureClass::InvalidArguments),
+                        );
+                    }
+                    return (
+                        ToolOutput {
+                            content: format!("InputValidationError: {hint}"),
                             blocks: None,
                             transcript: None,
                             is_error: true,
                             outcome: None,
-                        };
-                    }
-                    return ToolOutput {
-                        content: format!("InputValidationError: {hint}"),
-                        blocks: None,
-                        transcript: None,
-                        is_error: true,
-                        outcome: None,
-                    };
+                        },
+                        Some(crate::tool_failure::FailureClass::InvalidArguments),
+                    );
                 }
             }
         }
@@ -6004,7 +6054,8 @@ impl Agent {
         let out = self.run_tool_cancellable(id, name, input, cancel).await;
         if out.is_error && token_is_cancelled(cancel) {
             // A cancelled call is not a hand-off and must not teach the selector anything.
-            return out;
+            // #680: the class is the loop's own — knowable here, not by matching the runner's text.
+            return (out, Some(crate::tool_failure::FailureClass::Cancelled));
         }
         if let Some(selector) = &self.selector {
             selector.mark_used(name);
@@ -6012,7 +6063,7 @@ impl Agent {
         if dispatch::is_handoff_tool(name) && !out.is_error {
             self.dispatch_state.stand_down();
         }
-        out
+        (out, None)
     }
 
     /// Run the tool, racing it against this child's cancellation (#371).
@@ -26116,7 +26167,7 @@ mod tests {
         let removed = Agent::new(Box::new(UnusedProvider), AgentConfig::default())
             .with_tools(Vec::new(), Box::new(StubToolRunner::returning("ok")));
         let mut hint_removed = std::collections::HashMap::new();
-        let refused = removed
+        let (refused, refusal_class) = removed
             .run_tool_guarded(
                 "call-1",
                 crate::dynmem::RECALL_SHED_TOOL_NAME,
@@ -26137,6 +26188,12 @@ mod tests {
             "the refusal uses the runtime's wording: {}",
             refused.content
         );
+        // #680: the class is stamped at the seam that knows it, not left to the message.
+        assert_eq!(
+            refusal_class,
+            Some(crate::tool_failure::FailureClass::Unavailable),
+            "a removed resolver is an `unavailable` failure"
+        );
 
         // ADVERTISED arm: the same id redeems the seeded original verbatim.
         let served = agent.with_tools(
@@ -26144,7 +26201,7 @@ mod tests {
             Box::new(StubToolRunner::returning("ok")),
         );
         let mut hint_served = std::collections::HashMap::new();
-        let ok = served
+        let (ok, ok_class) = served
             .run_tool_guarded(
                 "call-1",
                 crate::dynmem::RECALL_SHED_TOOL_NAME,
@@ -26165,6 +26222,7 @@ mod tests {
             "the redeemed bytes come back verbatim: {}",
             ok.content
         );
+        assert_eq!(ok_class, None, "a redeeming call carries no failure class");
     }
 
     /// #568: a background child's **child-bound note** must survive the lead's fold.
