@@ -506,9 +506,7 @@ impl ChildAgentFactory for ChildFactory {
         // Not primed means nothing was ever fetched, which is the honest "nothing is known here" —
         // the same reading an empty list gets. That is every spawn that named no model (it returned
         // before priming) and every launch that resolved no catalogue.
-        let Some(models) = self.models.get() else {
-            return None;
-        };
+        let models = self.models.get()?;
         if models.is_empty() || models.contains(&model) {
             return None;
         }
@@ -530,7 +528,7 @@ impl ChildAgentFactory for ChildFactory {
         if jack_core::spawn_model(spec, &self.plugin_agents).is_none() {
             return;
         }
-        self.models.get_or_init(|| spawn_model_catalogue()).await;
+        self.models.get_or_init(spawn_model_catalogue).await;
     }
 
     fn build(&self, spec: &SubagentSpec) -> Agent {
