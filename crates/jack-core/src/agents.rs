@@ -3104,23 +3104,35 @@ fn final_report(result: &RunResult) -> String {
                 // #313: when the last message itself is empty, the provider's own account of that
                 // turn is the reason. Without it the lead sees `0 blocks` and re-dispatches the
                 // same child.
-                None => match final_is_empty(&result.messages) {
-                    true => format!(
-                        "subagent ended without a report: {} after {} rounds; its last message \
-                         held {} — {}",
-                        end_reason(result),
-                        result.turns,
-                        final_shape(&result.messages),
-                        result.last_turn.empty_cause()
-                    ),
-                    false => format!(
-                        "subagent ended without a report: {} after {} rounds; its last message \
-                         held {}",
-                        end_reason(result),
-                        result.turns,
-                        final_shape(&result.messages)
-                    ),
-                },
+                None => {
+                    let base = match final_is_empty(&result.messages) {
+                        true => format!(
+                            "subagent ended without a report: {} after {} rounds; its last message \
+                             held {} — {}",
+                            end_reason(result),
+                            result.turns,
+                            final_shape(&result.messages),
+                            result.last_turn.empty_cause()
+                        ),
+                        false => format!(
+                            "subagent ended without a report: {} after {} rounds; its last message \
+                             held {}",
+                            end_reason(result),
+                            result.turns,
+                            final_shape(&result.messages)
+                        ),
+                    };
+                    // #680 (lever 2, item 3): a child that stopped before writing text still RAN
+                    // checks, and those calls are in its transcript. Three of five verification
+                    // dispatches in the 41-trial cell ended `Degenerate(RepetitionLoop)` right
+                    // after the report request, returning 0/115/227 characters — so the lead got
+                    // no verdict and not even a list of what was tried. The calls are the honest
+                    // answer to "what did you check", and they cost nothing to recover.
+                    match checks_it_ran(&result.messages) {
+                        Some(checks) => format!("{base}\n\n{checks}"),
+                        None => base,
+                    }
+                }
             }
         }
     };
@@ -3130,6 +3142,94 @@ fn final_report(result: &RunResult) -> String {
     match &result.nudge_error {
         Some(err) => format!("{report}\n\n{}", nudge_failure_note(err)),
         None => report,
+    }
+}
+
+/// How many calls the recovered listing names before it stops and counts the rest.
+const CHECKS_MAX_LISTED: usize = 40;
+
+/// The longest command or path rendered on one listing line.
+const CHECKS_MAX_FIELD: usize = 120;
+
+/// #680 (lever 2, item 3): recover the **checks a child actually ran**, from its own transcript.
+///
+/// A child that stops without writing text — a degenerate reply, a spent budget, a turn cap —
+/// still made tool calls, and those calls are the honest answer to "what did you check". What the
+/// lead received before was the reason line and nothing else, which reads as "it verified nothing"
+/// when in fact it checked plenty and never got to say so. Three of the five verification
+/// dispatches in the #680 41-trial cell ended `Degenerate(RepetitionLoop)` immediately after the
+/// report request, returning 0, 115 and 227 characters.
+///
+/// Deliberately a *listing*, never a verdict. It names each call and whether the tool reported an
+/// error; it does not upgrade that into a pass. A pass still has to be said in words, which is what
+/// the other arms of [`final_report`] exist for — and a call whose result never landed is exactly
+/// the case the child is supposed to flag, so the list cannot stand in for its judgement.
+fn checks_it_ran(messages: &[Message]) -> Option<String> {
+    // A result's failure flag, keyed by the call id it answers.
+    let mut failed: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for message in messages {
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } = block
+            {
+                failed.insert(tool_use_id.as_str(), *is_error);
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for message in messages {
+        for block in &message.content {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            total += 1;
+            if lines.len() >= CHECKS_MAX_LISTED {
+                continue;
+            }
+            let field = call_field(name, input);
+            let mark = match failed.get(id.as_str()) {
+                Some(true) => " [reported an error]",
+                _ => "",
+            };
+            lines.push(format!("  {total}. {name}{field}{mark}"));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let beyond = total.saturating_sub(lines.len());
+    let tail = match beyond {
+        0 => String::new(),
+        n => format!("\n  … and {n} more call(s) not listed."),
+    };
+    Some(format!(
+        "What it checked (the calls it ran, not a verdict — it stopped before it could report, so \
+         anything not in this list is UNVERIFIED):\n{}{tail}",
+        lines.join("\n")
+    ))
+}
+
+/// The one part of a tool call worth naming in the recovered listing: the command a verifier ran,
+/// or the file or pattern it looked at. An unknown tool renders as nothing rather than as a JSON
+/// blob, because a wall of arguments is not a check the lead can read.
+fn call_field(name: &str, input: &Value) -> String {
+    let key = match name {
+        "Bash" | "bash" | "shell" | "sh" | "exec" | "run_command" => "command",
+        "Read" | "NotebookRead" => "file_path",
+        "Grep" | "Glob" => "pattern",
+        _ => return String::new(),
+    };
+    match input.get(key).and_then(Value::as_str) {
+        Some(value) => format!(
+            " `{}`",
+            crate::read_ledger::truncate_chars(value.trim(), CHECKS_MAX_FIELD)
+        ),
+        None => String::new(),
     }
 }
 
@@ -6753,6 +6853,79 @@ mod report_313_tests {
         assert!(report.contains("stopped after 7 turns"), "{report}");
         assert!(report.contains("after 7 rounds"), "{report}");
         assert!(report.contains("1 tool calls"), "{report}");
+    }
+
+    /// #680 lever 2 (item 3): a verifier that stops before writing text still RAN checks, and the
+    /// lead must receive them. The live shape is `Degenerate(RepetitionLoop)` on the turn after the
+    /// report request: the run made real calls, then answered with a loop, and the report was the
+    /// reason line alone — 0/115/227 characters in the 41-trial cell. The listing is recovered from
+    /// the calls, marks the ones the tool reported an error for, and is never upgraded to a pass.
+    #[test]
+    fn a_verifier_that_stops_before_its_report_still_says_what_it_checked() {
+        let ran = |id: &str, name: &str, input: Value| ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+        };
+        let output = |id: &str, is_error: bool| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: serde_json::json!("out"),
+            tool_use_result: None,
+            is_error,
+        };
+        let run = result(
+            vec![
+                user("verify the change"),
+                assistant(vec![ran(
+                    "t1",
+                    "Bash",
+                    serde_json::json!({ "command": "cargo test -p jack-core --lib" }),
+                )]),
+                Message {
+                    role: Role::User,
+                    content: vec![output("t1", false)],
+                    is_meta: false,
+                },
+                assistant(vec![ran(
+                    "t2",
+                    "Read",
+                    serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }),
+                )]),
+                Message {
+                    role: Role::User,
+                    content: vec![output("t2", true)],
+                    is_meta: false,
+                },
+            ],
+            TurnOutcome::Degenerate(crate::degenerate::DegenerateClass::RepetitionLoop),
+            6,
+        );
+        let report = final_report(&run);
+        // The reason still leads, so an existing reader is not displaced.
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
+        assert!(report.contains("What it checked"), "{report}");
+        assert!(
+            report.contains("cargo test -p jack-core --lib"),
+            "the command it ran must survive into the report: {report}"
+        );
+        assert!(
+            report.contains("crates/jack-core/src/agent.rs"),
+            "the file it read must survive into the report: {report}"
+        );
+        assert!(
+            report.contains("[reported an error]"),
+            "a call whose tool failed must be marked as failed: {report}"
+        );
+        // It is a listing, never a verdict: the report must not read as a pass.
+        assert!(
+            !report.to_lowercase().contains("all clear")
+                && !report.to_lowercase().contains("passed verification"),
+            "the recovered listing must not be presented as a pass: {report}"
+        );
+        assert!(report.contains("UNVERIFIED"), "{report}");
     }
 
     #[test]
