@@ -19,7 +19,7 @@
     },
     "version-long": {
       "status": "pending",
-      "reason": "Jack's --version prints `jack <version>` (the one intentional divergence — program name); the reference prints `1.0.0-local+g…(Claude Code)`"
+      "reason": "Jack's --version prints `jack <version> (<sha> <date>)` (#687) — an intentional divergence in program name AND content: the reference prints `1.0.0-local+g…(Claude Code)`, and there is no shared value to compare"
     },
     "version-short-v": {
       "status": "pending",

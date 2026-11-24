@@ -9,6 +9,18 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
+### Changed
+
+- **`jack --version` now names the build, not just the version (#687).** It prints
+  `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from
+  the build environment — and the same value rides in the `stream-json` init frame's
+  `jack_code_version`. A working-tree build says `-dirty`. A build that recorded neither prints
+  `jack 0.2.0 (unknown)` rather than guessing: a value that looks like a sha but names another
+  commit is worse than no value, since telling builds apart is the whole point. Before this, every
+  main build printed the same `jack 0.2.0` as the `v0.2.0` tag, so nobody pinning Jack could tell
+  which one they were running. `ops/release.sh` populates the fields for shipped artifacts; a plain
+  `cargo build` reports `unknown`, which is the honest answer for it.
+
 ### Fixed
 
 - **The linux-x64 bundle no longer needs the host's `python3` (#516).** `hunch.pyz` now runs under

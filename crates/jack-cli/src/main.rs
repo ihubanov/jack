@@ -1213,8 +1213,12 @@ fn main() -> ExitCode {
 /// Carry out a parsed invocation.
 async fn run(cli: Cli) -> ExitCode {
     if cli.version {
-        // Jack stamps its own version; byte-exact build-stamp parity is M8 (fixture pending).
-        println!("jack {}", env!("CARGO_PKG_VERSION"));
+        // #687: name the BUILD, not just the version. Every main build used to print the same
+        // `jack 0.2.0` as the `v0.2.0` tag, so nobody pinning Jack could tell which one they ran
+        // (one team found its UAT box still held the tag only because `--plugin-dir` was missing
+        // from `--help`). The stamp carries the commit sha and build date, `unknown` when the
+        // build did not record them, and `-dirty` for a working-tree build.
+        println!("{}", jack_tui::build_stamp::build_stamp());
         return ExitCode::SUCCESS;
     }
     // #169: Jack's OWN `agents` command ACTS — and it is the ONE arm that CONSUMES `--plugin-dir`,

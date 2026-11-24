@@ -159,6 +159,53 @@ if [ "${PRINT_VERSION:-0}" = 1 ]; then
     printf '%s\n' "$VERSION"; exit 0
 fi
 
+# --- the BUILD STAMP (#687) -----------------------------------------------------------
+# `jack --version` and the stream-json init frame name the BUILD, not just the version: the short
+# commit sha and the commit date, plus `-dirty` for a working-tree build. Without it every main
+# build printed the same `jack 0.2.0` as the `v0.2.0` tag, so nobody pinning Jack could tell which
+# one they were running.
+#
+# The values are passed through the BUILD ENVIRONMENT because a binary that read git at RUN time
+# would report the user's checkout instead of the build it is. `crates/jack-tui/build.rs` forwards
+# each name to the crate and re-runs when one changes, so a cached `target/` cannot keep an older
+# commit's stamp.
+#
+# THE RULE: `unknown`, never a wrong sha. A name is exported only when its value is VERIFIED here —
+# an absent one stays unset, and the binary then prints `unknown`. Exporting `unknown` itself would
+# be harmless in value but would defeat "unset means unrecorded", so it is simply not exported.
+#
+# Every lookup is best-effort: `set -e` is on, and a build on a machine without git (or a
+# `--print-version` caller using a stub `git`) must not fail over a diagnostic label.
+git_commit_date() {
+    local d=""
+    d="$(git log -1 --format=%cs 2>/dev/null)" || d=""
+    case "$d" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) printf '%s' "$d" ;;
+    esac
+}
+git_tree_dirty() {
+    local s=""
+    if s="$(git status --porcelain 2>/dev/null)" && [ -n "$s" ]; then
+        printf '1'
+    fi
+}
+
+STAMP_SHA="$(git_short_sha)"
+# Only a full-width object id is a commit; `git_short_sha` yields `unknown` (or a diagnostic) when
+# git cannot answer, and that must not reach the binary dressed up as a sha.
+if [ "${#STAMP_SHA}" -eq "$JACK_SHORT_SHA_WIDTH" ]; then
+    export JACK_BUILD_COMMIT="${JACK_BUILD_COMMIT:-$STAMP_SHA}"
+fi
+STAMP_DATE="$(git_commit_date)"
+if [ -n "$STAMP_DATE" ]; then
+    export JACK_BUILD_DATE="${JACK_BUILD_DATE:-$STAMP_DATE}"
+fi
+STAMP_DIRTY="$(git_tree_dirty)"
+if [ -n "$STAMP_DIRTY" ]; then
+    export JACK_BUILD_DIRTY="${JACK_BUILD_DIRTY:-$STAMP_DIRTY}"
+fi
+echo "release: build stamp ${JACK_BUILD_COMMIT:-unknown} ${JACK_BUILD_DATE:-unknown}${JACK_BUILD_DIRTY:+-dirty}"
+
 # The artifact NAME follows the TARGET, never the builder's OS (#357). A darwin build produced on
 # the mac runner (or cross-built) is `jack-<v>-macos-arm64.tar.gz`; naming it linux-x64 because
 # this script was written on Linux would publish a Mach-O under an ELF's name.

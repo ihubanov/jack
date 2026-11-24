@@ -58,6 +58,34 @@ relied on was removed without a note in `CHANGELOG.md`.
 That is the whole bump: one manifest line, the lock, the changelog. The gate fails if that stops
 being true.
 
+## Proposal: how a real release version is cut (#687)
+
+Today the version moves only when someone remembers to move it, and nothing ties a shipped
+artifact to a decision — which is the same gap that let every main build call itself `jack 0.2.0`
+alongside the `v0.2.0` tag. The stamp (#687) fixes *identifying* a build; this fixes *choosing* its
+number. Proposed, for the operator to rule on:
+
+1. **One release = one version, cut from a green `main`.** No release branch. The version is bumped
+   in a commit of its own on `main` (`chore: release 0.3.0`), carrying only the manifest line, the
+   refreshed lock, and the CHANGELOG section promoted from `## Unreleased` to `## [0.3.0] — <date>`.
+2. **The bump follows the least-significant user-visible change since the last tag**, per the
+   policy above — minor for a capability, patch for a fix. Determined by the operator at cut time,
+   not by commit-message convention (no automated semantic-release: half of Jack's work is
+   behavioural parity, which no `feat:`/`fix:` prefix describes honestly).
+3. **Tag the release commit `v<version>`** — the tag stays the trigger, and it must point at the
+   commit whose `Cargo.toml` already carries that version, so the artifact named from the tag and
+   the version compiled into the binary can never disagree.
+4. **The release build must not report `unknown`.** `ops/release.sh` sets `JACK_BUILD_COMMIT`,
+   `JACK_BUILD_DATE` and `JACK_BUILD_DIRTY`; a tagged build additionally exports
+   `JACK_BUILD_DIRTY` as unset, so a release that reports `unknown` or `-dirty` is a failed cut,
+   not a cosmetic wart. This is the one new mechanical check proposed here, and it belongs in
+   `ops/version-gate.sh`: a release build whose stamp is not `<sha> <date>` fails.
+5. **`CHANGELOG.md` is written at cut time from the `Unreleased` section**, which is kept current as
+   changes land (it already is). No backfilling.
+
+The open question for the operator is the release *cadence* (per milestone vs. per fixed interval);
+the mechanics above hold either way.
+
 ## Non-coverage
 
 The gate checks *propagation and naming* — that the version lives in one place and the artifact name
