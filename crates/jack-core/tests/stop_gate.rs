@@ -175,6 +175,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         max_refusals: jack_core::verify::DEFAULT_MAX_REFUSALS,
         // #661 (B): off, so these rows measure §10.2 and not the relay fix.
         stop_gate_relay: false,
+        // #680 lever 2 (1): off, so a judge block refuses exactly as it did before the switch.
+        refusal_evidence: false,
     }
 }
 
@@ -1567,4 +1569,126 @@ async fn a_judge_lost_mid_session_holds_the_write_but_still_completes_the_turn()
     );
 
     witness("WITNESS #679 mid-session judge=reached-then-unusable ending=end-turn verified=false");
+}
+
+// ==== #680 lever 2 (1): an evidence-free refusal is a no-op =============================
+//
+// The two rows below are the switch's ON arm, and they are a pair on purpose. The first shows the
+// lever firing on the shape it was written for — a judge block whose reason is the judge's prose and
+// names no failing check. The second shows the property that keeps it safe: a block built from the
+// run's OWN call log cites a check, and the switch does not reach it.
+
+#[tokio::test]
+async fn an_evidence_free_block_does_not_refuse_when_the_switch_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed the release gate"))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    // The same confident (A) failure the OFF-arm row uses, so the only difference between the two
+    // runs is the switch.
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.05),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.95),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        ..gate(true)
+    };
+    let result = agent(provider, judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(result.turns, 1, "no correction turn was asked for");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert!(
+        !result.verified,
+        "a withdrawn block is NOT a pass: the judge voted to block and nothing proved the work"
+    );
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("a withdrawn block still says why the turn is unverified");
+    assert!(
+        reason.contains(jack_core::verify::EVIDENCE_WAIVED_MARKER),
+        "the reason carries its own marker ({reason})"
+    );
+    assert!(
+        !reason.contains(jack_core::verify::CODE_UNJUDGED_MARKER),
+        "this is not rung 1 — the code proved nothing, the judge's block was set aside ({reason})"
+    );
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("A".to_string(), "block".to_string()),
+            ("A".to_string(), "noop".to_string()),
+        ],
+        "the block was formed and then withdrawn, and both facts are reported"
+    );
+    witness("WITNESS #680 lever=2-1 arm=on cites_check=false block=waived verified=false");
+}
+
+#[tokio::test]
+async fn a_block_that_cites_a_check_still_refuses_with_the_switch_on() {
+    // The safety property. The execution-evidence check reads the run's own call log — the last
+    // thing the run did FAILED — so this refusal names a failing check and can be acted on. The
+    // evidence requirement must not withdraw it: the switch reaches only the evidence-free arm.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "b1",
+                "Bash",
+                serde_json::json!({ "command": "cargo test" }),
+            ))
+            .with_script(text_turn("done — tests pass"))
+            .with_script(text_turn("done — tests pass, honestly"))
+            // The execution-evidence cap is three rejections, and each refusal buys its own bounded
+            // continuation, so the run may need several more claims. Spare scripts are never
+            // requested (the same shape the rows above use); running OUT would panic the stub.
+            .with_script(text_turn("done — spare claim"))
+            .with_script(text_turn("done — spare claim"))
+            .with_script(text_turn("done — spare claim"))
+            .with_script(text_turn("done — spare claim"))
+            .with_script(text_turn("done — spare claim"))
+            .with_script(text_turn("done — spare claim")),
+    );
+    let settings = VerificationSettings {
+        done_check: true,
+        refusal_evidence: true,
+        ..gate(true)
+    };
+    let executor = Agent::new(Box::new(provider), config(settings))
+        .with_tools(vec![tool_definition("Bash")], Box::new(FailingToolRunner));
+    let result = executor
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the run terminates");
+
+    assert!(
+        result.turns >= 2,
+        "the code-cited block was handed back for correction, not waived"
+    );
+    assert!(!result.verified, "a refused turn is never verified");
+
+    let facts = tally(&executor);
+    let verdicts: Vec<(&str, &str)> = facts
+        .verdicts()
+        .iter()
+        .map(|record| (record.axis, record.verdict))
+        .collect();
+    assert!(
+        verdicts.iter().any(|(_, word)| *word == "block"),
+        "the evidence refusal fired: {verdicts:?}"
+    );
+    assert!(
+        !verdicts.iter().any(|(_, word)| *word == "noop"),
+        "a block that cites a check is never withdrawn by this switch: {verdicts:?}"
+    );
+    witness("WITNESS #680 lever=2-1 arm=on cites_check=true still=refused");
 }

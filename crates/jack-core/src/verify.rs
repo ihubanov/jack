@@ -177,6 +177,29 @@ pub struct VerificationSettings {
     /// same judge payload, the same verdict. That is a test, not a claim — see
     /// `stop_gate_relay_off_is_byte_identical`.
     pub stop_gate_relay: bool,
+    /// **#680 lever 2 (1): an evidence-free refusal is a no-op.** `JACK_VERIFY_REFUSAL_EVIDENCE`,
+    /// **OFF by default**.
+    ///
+    /// A refusal must name the failing check — the command and the output it observed. A block that
+    /// names none is not a finding about the work, so with this on it does not refuse: the turn is
+    /// not held up and the run is not ended by it.
+    ///
+    /// The evidence is the `680-decisive-attribution` cell: of 20 stop-gate refusals, 19 named no
+    /// failing check, and they cost 93 main-loop turns in runs that then passed at reward 1.0 —
+    /// 93% of the tool activity after such a refusal was re-checking, not repair. The model was made
+    /// to re-prove work that was already correct.
+    ///
+    /// Which blocks carry that evidence is decided **structurally**, at the point each is built
+    /// (the `cites_check` field on the loop's own `StopDecision`), never by reading the reason's
+    /// prose: a block built
+    /// from the run's own call log cites a check; a block that is only the judge's opinion, or that
+    /// reports a missing authority, does not. When in doubt the marker stays on the refusing side,
+    /// because a wrongly suppressed refusal costs more than a redundant one.
+    ///
+    /// **Off (the default) is byte-identical to the pre-#680 behaviour**: every block refuses as it
+    /// did. The `reason=` field added to the two `stop-gate-refusal` trace lines is NOT gated by
+    /// this flag — it is a trace fix and lands with the switch off too.
+    pub refusal_evidence: bool,
 }
 
 impl Default for VerificationSettings {
@@ -191,6 +214,7 @@ impl Default for VerificationSettings {
             done_check: false,
             max_refusals: DEFAULT_MAX_REFUSALS,
             stop_gate_relay: false,
+            refusal_evidence: false,
         }
     }
 }
@@ -255,6 +279,12 @@ impl VerificationSettings {
         // A/B can flip one variable and be sure the other path was the shipped one.
         if let Some(relay) = get("JACK_VERIFY_STOP_GATE_RELAY") {
             settings.stop_gate_relay = truthy(&relay);
+        }
+        // #680 lever 2 (1): the evidence requirement on a refusal. Same rule as the relay fix and
+        // the done-check: unset is OFF, so the shipped refusal path is the one the A/B measures
+        // against, and only an explicit truthy spelling can make an evidence-free block a no-op.
+        if let Some(evidence) = get("JACK_VERIFY_REFUSAL_EVIDENCE") {
+            settings.refusal_evidence = truthy(&evidence);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -3144,6 +3174,14 @@ pub fn judge_unreachable_reason(detail: &str) -> String {
 /// recorded unverified, because a turn that was never judged is never recorded verified (spec A.2).
 pub const CODE_UNJUDGED_MARKER: &str = "code acceptance reached, unjudged";
 
+/// #680 lever 2 (1): the marker for a turn whose judge block was withdrawn for citing no failing
+/// check.
+///
+/// Deliberately NOT [`CODE_UNJUDGED_MARKER`]: there the code proved the log reached the end-state,
+/// while here the code proved nothing — the block was the judge's opinion and the evidence
+/// requirement set it aside. Both conclude unverified, and a reader must be able to tell which.
+pub const EVIDENCE_WAIVED_MARKER: &str = "block waived for citing no check";
+
 /// #649 (A.2 rung 1): the reason reported for a turn that concluded on code acceptance alone.
 ///
 /// This is the one ending that both CONCLUDES and is UNVERIFIED, which is why it needs a name of its
@@ -3157,6 +3195,26 @@ pub fn code_unjudged_reason() -> String {
          correct — no judge examined it — so the turn is not recorded as verified.",
         axis = AXIS_VERIFICATION,
         marker = CODE_UNJUDGED_MARKER,
+    )
+}
+
+/// #680 lever 2 (1): the reason for a turn whose judge block was WITHDRAWN because it cited no
+/// failing check, and which therefore concludes unverified.
+///
+/// Reuses rung 1's mechanism on purpose — the turn concludes, under its own name, with
+/// `verified: false` — rather than inventing a third ending. It gets its own marker because the
+/// truth is different from rung 1's: rung 1 proves the log reached the end-state, while here the
+/// code proved nothing and the judge's block was set aside for its lack of evidence. Saying either
+/// one in the other's words would misreport what happened.
+#[must_use]
+pub fn evidence_waived_reason(block: &str) -> String {
+    format!(
+        "({axis}) {marker}: the gate blocked this turn, but the block named no failing check, so \
+         with the evidence requirement on it did not refuse and the turn concludes. Nothing verified \
+         it — the block was an opinion, not a finding — so the turn is not recorded as verified. \
+         The block was: {block}",
+        axis = AXIS_VERIFICATION,
+        marker = EVIDENCE_WAIVED_MARKER,
     )
 }
 
@@ -5165,6 +5223,50 @@ mod tests {
             verdict(&on, "All done — a short summary of the work.").len(),
             1,
             "armed, a reply of the wrong shape is still refused"
+        );
+    }
+
+    #[test]
+    fn refusal_evidence_is_off_until_explicitly_armed() {
+        // (1) The switch's OFF value, by the same rule as the relay fix and the done-check: every
+        // starting point an install, a launcher or a test can reach leaves it OFF, so the shipped
+        // refusal path is the arm the A/B measures against.
+        assert!(!VerificationSettings::default().refusal_evidence);
+        assert!(!VerificationSettings::install_default().refusal_evidence);
+        assert!(!VerificationSettings::from_get(|_| None).refusal_evidence);
+        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_REFUSAL_EVIDENCE" => Some(off.to_string()),
+                _ => None,
+            });
+            assert!(
+                !settings.refusal_evidence,
+                "{off:?} must leave the evidence requirement off"
+            );
+        }
+        for on in ["1", "true", "yes", "on"] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_REFUSAL_EVIDENCE" => Some(on.to_string()),
+                _ => None,
+            });
+            assert!(
+                settings.refusal_evidence,
+                "{on:?} must arm the evidence requirement"
+            );
+        }
+
+        // (2) Arming it disturbs nothing else — otherwise the A/B is several variables, not one.
+        let armed = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_REFUSAL_EVIDENCE" => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            VerificationSettings {
+                refusal_evidence: false,
+                ..armed
+            },
+            VerificationSettings::install_default(),
+            "with the evidence switch off, the resolved settings ARE the shipped ones"
         );
     }
 

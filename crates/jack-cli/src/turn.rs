@@ -4221,6 +4221,10 @@ fn gate_verdict_word(verdict: &str) -> &'static str {
         "unjudged" => "unjudged",
         "unavailable" => "unavailable",
         "skipped" => "skipped",
+        // #680 lever 2 (1): the gate evaluated the turn and formed a block, and the evidence
+        // requirement withdrew it. Not `passed` — nothing was proved — and not `skipped` — the gate
+        // did look. A consumer counting passes must not see this one as a pass.
+        "noop" => "noop",
         // A trace word this build does not know. Reported verbatim-ish rather than folded into an
         // existing class: a silently mislabelled verdict is worse than an unrecognised one.
         _ => "unknown",
