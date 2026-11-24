@@ -639,6 +639,42 @@ struct ThinkingBlock {
     collapsed: bool,
 }
 
+/// #685: the notice row a run of repeats is currently rewriting.
+///
+/// Notices report *about* the session (a monitor's poll, a retry, a child starting), so a source
+/// that keeps reporting must cost one row rather than one row each. `shown` is the exact text last
+/// written: [`TuiUi::splice_block`] shifts rows when a tool card or reasoning block collapses, so a
+/// stored index alone is not evidence the row is still ours.
+#[derive(Debug, Clone)]
+struct NoticeGroup {
+    /// The transcript row currently holding the group.
+    row: usize,
+    /// The source key ([`crate::notice::source_key`]) two notices must share to collapse together.
+    /// `None` for a row that only a retry ladder reuses, or for an unlabelled one-off notice.
+    key: Option<String>,
+    /// Whether this row is a model-call retry step, which attempt k rewrites in place.
+    retry: bool,
+    /// The exact row text last written — the staleness check.
+    shown: String,
+    /// How many notices this row stands for.
+    count: usize,
+}
+
+/// #685: one notice row's FULL, unredacted message, for the full-detail view (#336).
+///
+/// The default view redacts (a path becomes its file name, a uuid `<id>`); the detail the issue
+/// requires to stay reachable lives here, keyed by the row it occupies, so the expanded draw can
+/// restore it without touching the stored transcript.
+#[derive(Debug, Clone)]
+struct NoticeBlock {
+    /// First transcript row of the notice.
+    start: usize,
+    /// Rows the notice occupies — always 1: a notice is one line by contract.
+    len: usize,
+    /// The message exactly as the emitter sent it.
+    full: String,
+}
+
 /// Which collapsible block a click or a focus step addresses (#358): an index into `tool_runs` or
 /// into `thinking_blocks`. Both tables are append-only, so an index stays valid for the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -877,6 +913,12 @@ pub struct TuiUi<B: Backend> {
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
     monitors: Mutex<usize>,
+    /// #685: the newest notice that landed while a turn was RUNNING, drawn on the status row.
+    ///
+    /// The pane used to learn about a background report only once its turn had ENDED, so a
+    /// monitor that finished during a long turn looked silent. The turn loop pushes the newest
+    /// queued report here from its own tick, and `TurnFinished` clears it.
+    live_notice: Mutex<Option<String>>,
     /// #295 gap 2: detached children (a `run_in_background` shell or subagent) still live in this
     /// session, pushed by the runner's `BackgroundTasksChanged`. `0` draws nothing. The count is the
     /// task registry's — the renderer sees a background child's start event and then nothing until
@@ -1053,6 +1095,10 @@ pub struct TuiUi<B: Backend> {
     /// `Ctrl-R` (`ComposerKey::ToggleThinking`); the same preference applies to blocks committed
     /// later in the session.
     thinking_collapsed: Mutex<bool>,
+    /// #685: the notice row a run of repeats is currently rewriting.
+    notice_group: Mutex<Option<NoticeGroup>>,
+    /// #685: each notice row's full unredacted text, for the full-detail view.
+    notice_blocks: Mutex<Vec<NoticeBlock>>,
     /// Where the transcript view sits as an **absolute** wrapped-row offset from the top of the
     /// content (#343): `None` follows the live tail. Absolute, not a distance from the tail, so
     /// output arriving while the user reads or selects cannot shift the frame underneath them.
@@ -1223,6 +1269,7 @@ impl<B: Backend> TuiUi<B> {
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
+            live_notice: Mutex::new(None),
             background_tasks: Mutex::new(0),
             background_rows: Mutex::new(Vec::new()),
             background_list_open: Mutex::new(false),
@@ -1275,6 +1322,8 @@ impl<B: Backend> TuiUi<B> {
             thinking_len: Mutex::new(0),
             thinking_blocks: Mutex::new(Vec::new()),
             thinking_collapsed: Mutex::new(true),
+            notice_group: Mutex::new(None),
+            notice_blocks: Mutex::new(Vec::new()),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
             seen_version: Mutex::new(0),
@@ -2657,6 +2706,28 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #685: show the newest notice that landed while a turn is RUNNING, on the status row.
+    ///
+    /// A background report used to become a pane row only after its turn had ended
+    /// (`crates/jack-cli/src/interactive.rs:3101`, emitted once the turn's requests completed), so
+    /// a monitor that finished mid-turn looked silent for the whole turn. This is the live surface
+    /// the issue asks for: the same dim, shortened text, drawn where the operator is already
+    /// looking, and cleared by `TurnFinished` so it never outlives its turn.
+    ///
+    /// Presentation only: the caller reads a COPY of the report queue, so what the model is folded
+    /// and when is untouched.
+    pub fn set_live_notice(&self, message: Option<&str>) {
+        let shortened = message.map(crate::notice::shorten);
+        {
+            let mut slot = self.live_notice.lock().unwrap();
+            if *slot == shortened {
+                return;
+            }
+            *slot = shortened;
+        }
+        self.draw();
+    }
+
     /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
     ///
     /// Returns the `PermissionDecision` when the key resolves the dialog (confirm/cancel),
@@ -2713,6 +2784,113 @@ impl<B: Backend> TuiUi<B> {
         drop(fr);
         drop(t);
         self.bump_transcript_append();
+    }
+
+    /// #685: a notice is a report **about** the session, never part of the answer.
+    ///
+    /// Every notice used to land as `[note] <message>` verbatim — a full transcript row, in the
+    /// same ink as the reply, carrying absolute paths and raw uuids. A busy session's monitors and
+    /// children then outnumbered the conversation. Here the message is short
+    /// ([`crate::notice::shorten`]) and DIMMED, so it can never be read as Jack's own words, and a
+    /// source that keeps reporting collapses onto ONE row that counts instead of one row each
+    /// ([`crate::notice::grouped_line`]).
+    ///
+    /// This is presentation only. The event's `message` is what the model and the `-p`/stream-json
+    /// sinks receive, so redaction happens here in the renderer and never in an emitter.
+    fn push_notice(&self, message: &str) {
+        let color = self.theme.lock().unwrap().resolve(Token::DimDetail);
+        let short = crate::notice::shorten(message);
+        let key = crate::notice::source_key(message);
+        // A model-call retry is a progress indicator, not a fact: attempt k REPLACES attempt k-1
+        // in place. Every other notice is a distinct thing that happened.
+        let retry = crate::notice::is_retry(message);
+        let mut group = self.notice_group.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        // A stored group is live only while its row is still the LAST row AND still carries the
+        // text we wrote. `splice_block` shifts rows when a tool card or reasoning block collapses,
+        // so the stored index alone is not evidence the row is still ours — and rewriting a
+        // stranger's row would be worse than the duplication this fixes.
+        let live = match group.as_ref() {
+            Some(g) => {
+                t.len() == g.row + 1
+                    && t.get(g.row).is_some_and(|row| {
+                        row.spans
+                            .iter()
+                            .map(|s| s.content.as_ref())
+                            .collect::<String>()
+                            == g.shown
+                    })
+            }
+            None => false,
+        };
+        // Two notices share the row they rewrite when BOTH are retry steps, or when both name the
+        // same visage — a labelled source. An unlabelled one-off never joins a group, so a child's
+        // start and its finish keep the separate rows the issue asks for.
+        let joins = match group.as_ref() {
+            Some(g) if live && retry && g.retry => true,
+            Some(g) if live && !retry && !g.retry => match (&g.key, &key) {
+                (Some(have), Some(want)) => have == want,
+                _ => false,
+            },
+            _ => false,
+        };
+        if joins {
+            let g = group.as_mut().unwrap();
+            let shown = if retry {
+                format!("[note] {short}")
+            } else {
+                g.count += 1;
+                crate::notice::grouped_line(g.key.as_deref().unwrap_or_default(), g.count)
+            };
+            t[g.row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
+            g.shown = shown;
+            g.retry = retry;
+            let row = g.row;
+            drop(fr);
+            drop(t);
+            drop(group);
+            // An in-place rewrite adds and removes no rows, so the heights BEFORE this row still
+            // hold and only the suffix from it must re-wrap.
+            self.bump_transcript_from(row);
+            self.record_notice_detail(row, message);
+            return;
+        }
+        let row = t.len();
+        let shown = format!("[note] {short}");
+        t.push(Line::from(Span::styled(
+            shown.clone(),
+            Style::default().fg(color),
+        )));
+        // A notice is one logical line whatever its length; the pane wraps it, not the transcript.
+        fr.push(FoldKind::Line);
+        *group = Some(NoticeGroup {
+            row,
+            key,
+            retry,
+            shown,
+            count: 1,
+        });
+        drop(fr);
+        drop(t);
+        drop(group);
+        self.record_notice_detail(row, message);
+        self.bump_transcript_append();
+    }
+
+    /// #685: keep a notice row's FULL message for the full-detail view, replacing any detail
+    /// already recorded for that row (a grouped or retried notice rewrites its own row).
+    fn record_notice_detail(&self, row: usize, message: &str) {
+        let mut notes = self.notice_blocks.lock().unwrap();
+        if let Some(block) = notes.iter_mut().find(|b| b.start == row) {
+            block.full = message.to_string();
+            return;
+        }
+        notes.push(NoticeBlock {
+            start: row,
+            len: 1,
+            full: message.to_string(),
+        });
     }
 
     /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
@@ -3137,6 +3315,17 @@ impl<B: Backend> TuiUi<B> {
             }
             if *thinking_start >= end {
                 *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+            }
+            // #685: a notice's detail is keyed by its transcript row, so it must move with the
+            // rows the same way the block anchors above do — otherwise expanding a tool card
+            // would make the full-detail view restore a notice's text onto a stranger's line.
+            {
+                let mut notes = self.notice_blocks.lock().unwrap();
+                for note in notes.iter_mut() {
+                    if note.start >= end {
+                        note.start = (note.start as isize + delta).max(0) as usize;
+                    }
+                }
             }
         }
         drop(assistant_start);
@@ -4231,7 +4420,10 @@ impl<B: Backend> TuiUi<B> {
         // Lock order matches `splice_block`: reasoning, then runs, then the transcript (passed in).
         let thoughts = self.thinking_blocks.lock().unwrap();
         let runs = self.tool_runs.lock().unwrap();
-        if runs.is_empty() && thoughts.is_empty() {
+        // #685: a notice's FULL message is kept for exactly this view — the default row carries the
+        // shortened form, and the operator must still be able to reach the path or id it hid.
+        let notes = self.notice_blocks.lock().unwrap();
+        if runs.is_empty() && thoughts.is_empty() && notes.is_empty() {
             return transcript.to_vec();
         }
         // Both collapsible tables splice their FULL form: a run every member's header and body, a
@@ -4246,6 +4438,18 @@ impl<B: Backend> TuiUi<B> {
         }
         for run in runs.iter() {
             pieces.push((run.start, run.start + run.len, run.full.clone()));
+        }
+        for note in notes.iter() {
+            // Same dim ink as the live row, so the detail reads as the same notice, unshortened.
+            let style = Style::default().fg(theme.resolve(Token::DimDetail));
+            pieces.push((
+                note.start,
+                note.start + note.len,
+                vec![Line::from(Span::styled(
+                    format!("[note] {}", note.full.replace(['\n', '\r'], " ")),
+                    style,
+                ))],
+            ));
         }
         pieces.sort_by_key(|(start, _, _)| *start);
         let mut out: Vec<Line<'static>> = Vec::with_capacity(transcript.len());
@@ -5204,6 +5408,32 @@ impl<B: Backend> TuiUi<B> {
                         .with_background_tasks(background_tasks),
                     &theme,
                 )
+            };
+            // #685: a notice that landed MID-TURN rides the live row, dimmed and ahead of the
+            // spinner, so a background report is visible while the turn still runs instead of
+            // only after it ends. Gated on the working row, so every idle frame — and every
+            // pinned frame a test asserts byte-identical — is untouched.
+            let live = self
+                .live_notice
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|_| working.is_some());
+            let spans = match live {
+                None => spans,
+                Some(note) => {
+                    let width = chunks[7].width as usize;
+                    let text: String = format!("{note} \u{b7} ")
+                        .chars()
+                        .take(width.saturating_sub(1))
+                        .collect();
+                    let mut merged = vec![Span::styled(
+                        text,
+                        Style::default().fg(theme.resolve(Token::DimDetail)),
+                    )];
+                    merged.extend(spans);
+                    merged
+                }
             };
             f.render_widget(Paragraph::new(Line::from(spans)), chunks[7]);
             if let Some(dialog) = &dialog {
@@ -7285,7 +7515,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             }
             UiEvent::Notice { message, .. } => {
                 self.seal_thinking_block();
-                self.push_line(format!("[note] {message}"));
+                self.push_notice(&message);
                 self.seal_assistant_block();
             }
             UiEvent::Error { message } => {
@@ -7305,6 +7535,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // to the idle hints, then show the stop label as precedence when there is one.
                 *self.working.lock().unwrap() = None;
                 *self.turn_started.lock().unwrap() = None;
+                // #685: the live notice was this turn's surface; the report itself becomes a pane
+                // row now, so the row must not keep advertising a notice the transcript owns.
+                *self.live_notice.lock().unwrap() = None;
                 // #437: a turn's end closes its counters. A cancelled call may never deliver its
                 // `ToolCallFinished`, and a stale count would rename the NEXT turn's verb.
                 *self.tools_in_flight.lock().unwrap() = 0;
@@ -11263,6 +11496,205 @@ mod tests {
         assert!(text.contains("\u{2714} ok"), "frame=\n{text}");
         assert!(text.contains("1 lines"), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
+    }
+
+    /// #685: N notices from ONE source collapse onto a single counted row, and the pane holds one
+    /// row rather than N. The issue's first acceptance gate.
+    #[tokio::test]
+    async fn repeated_monitor_notices_collapse_to_one_grouped_row() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        // The exact shape `monitor_relay::render` emits for a poll window.
+        for i in 1..=7 {
+            ui.emit(UiEvent::Notice {
+                level: crate::NoticeLevel::Info,
+                message: format!(
+                    "[monitor \"tail the log\" output] full output: /var/log/m{i}.log"
+                ),
+            })
+            .await;
+        }
+        let text = frame(&ui);
+        assert!(
+            text.contains("[note] monitor tail the log: 7 updates"),
+            "seven reports from one monitor must be one counted row; frame=\n{text}"
+        );
+        assert_eq!(
+            ui.transcript.lock().unwrap().len(),
+            1,
+            "the group must rewrite ONE transcript row, not append seven"
+        );
+    }
+
+    /// A different source is a different row: grouping must not weld two monitors together.
+    #[tokio::test]
+    async fn a_second_monitor_gets_its_own_row() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        for message in [
+            "[monitor \"watch a\" output] full output: /var/log/a.log",
+            "[monitor \"watch a\" output] full output: /var/log/a.log",
+            "[monitor \"watch b\" output] full output: /var/log/b.log",
+        ] {
+            ui.emit(UiEvent::Notice {
+                level: crate::NoticeLevel::Info,
+                message: message.into(),
+            })
+            .await;
+        }
+        assert_eq!(
+            ui.transcript.lock().unwrap().len(),
+            2,
+            "one row per source, however many reports each makes"
+        );
+    }
+
+    /// The issue's "show once each" for a child: its progress windows group, but the finish line
+    /// is its own row, so the outcome cannot be absorbed into a count.
+    #[tokio::test]
+    async fn a_child_finish_never_collapses_into_its_progress_row() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        for message in [
+            "[background subagent sub-1 (\"explore\") update]\nworking",
+            "[background subagent sub-1 (\"explore\") update]\nstill working",
+            "[background subagent sub-1 (\"explore\") completed]\ndone",
+        ] {
+            ui.emit(UiEvent::Notice {
+                level: crate::NoticeLevel::Info,
+                message: message.into(),
+            })
+            .await;
+        }
+        let rows = ui.transcript.lock().unwrap().len();
+        assert_eq!(
+            rows, 2,
+            "windows group to one row, the finish keeps its own"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("completed"),
+            "the outcome must stay visible, never a bare count; frame=\n{text}"
+        );
+    }
+
+    /// #685: the default view carries no absolute path and no raw uuid — the second acceptance
+    /// gate — while the path's own file name survives, so the row stays useful.
+    #[tokio::test]
+    async fn the_default_view_hides_paths_and_uuids() {
+        let ui = TuiUi::new(TestBackend::new(120, 30));
+        let uuid = "0a0fdec4-1111-2222-3333-444455556666";
+        ui.emit(UiEvent::Notice {
+            level: crate::NoticeLevel::Info,
+            message: format!("monitor 1: log at /var/log/jack/monitor-1.log id {uuid}"),
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            !text.contains("/var/log/jack"),
+            "no absolute path in the default view; frame=\n{text}"
+        );
+        assert!(
+            !text.contains(uuid),
+            "no raw uuid in the default view; frame=\n{text}"
+        );
+        assert!(
+            text.contains("monitor-1.log"),
+            "the file name is the useful part and must survive; frame=\n{text}"
+        );
+        assert!(
+            text.contains("<id>"),
+            "the id becomes a placeholder, not nothing; frame=\n{text}"
+        );
+    }
+
+    /// #685: nothing is destroyed, only deferred — the full-detail view restores the path and the
+    /// uuid the default row hid. The third acceptance gate.
+    #[tokio::test]
+    async fn the_expanded_view_still_shows_full_detail() {
+        let ui = TuiUi::new(TestBackend::new(120, 30));
+        let uuid = "0a0fdec4-1111-2222-3333-444455556666";
+        let full = format!("monitor 1: log at /var/log/jack/monitor-1.log id {uuid}");
+        ui.emit(UiEvent::Notice {
+            level: crate::NoticeLevel::Info,
+            message: full.clone(),
+        })
+        .await;
+        assert!(
+            !frame(&ui).contains("/var/log/jack"),
+            "the prompt screen redacts..."
+        );
+        ui.toggle_transcript_screen();
+        let expanded = frame(&ui);
+        assert!(
+            expanded.contains("/var/log/jack/monitor-1.log"),
+            "the full-detail view must restore the path; frame=\n{expanded}"
+        );
+        assert!(
+            expanded.contains(uuid),
+            "the full-detail view must restore the raw id; frame=\n{expanded}"
+        );
+    }
+
+    /// #685: a retry ladder is ONE updating row, never one row per attempt.
+    #[tokio::test]
+    async fn retries_update_one_row_instead_of_appending() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        for attempt in 1..=4 {
+            ui.emit(UiEvent::Notice {
+                level: crate::NoticeLevel::Warn,
+                message: format!("model call failed (reset); retrying — attempt {attempt} of 10"),
+            })
+            .await;
+        }
+        assert_eq!(
+            ui.transcript.lock().unwrap().len(),
+            1,
+            "every attempt rewrites the same status row"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("attempt 4 of 10"),
+            "the row shows the CURRENT attempt; frame=\n{text}"
+        );
+    }
+
+    /// #685 (timing): a report that lands MID-TURN is on screen **before** the turn's final
+    /// message — the operator's "I get it at the end post factum" — and the row is cleared when
+    /// the turn ends so the transcript owns the report afterwards.
+    #[tokio::test]
+    async fn a_mid_turn_notice_is_visible_before_the_turn_finishes() {
+        let ui = TuiUi::new(TestBackend::new(120, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "working on it".into(),
+        })
+        .await;
+
+        // The turn is STILL RUNNING — nothing has finished — and the report is already on screen.
+        ui.set_live_notice(Some(
+            "[background subagent sub-1 (\"explore\") update] probing",
+        ));
+        let text = frame(&ui);
+        assert!(
+            text.contains("sub-1"),
+            "a notice that landed mid-turn must be visible before the turn ends:\n{text}"
+        );
+        assert!(
+            text.contains("working on it"),
+            "and the turn's own text is untouched beside it:\n{text}"
+        );
+
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::EndTurn,
+            detail: None,
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            !text.contains("sub-1"),
+            "the live row is cleared at the turn boundary; the transcript owns the report now:\n{text}"
+        );
     }
 
     /// #319: a long single-line result never enters the chat pane. The transcript keeps the badge,
