@@ -18,8 +18,8 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -466,6 +466,15 @@ struct ChildFactory {
     /// inside a child lands on the SAME cell the terminal frame reads. Counting a copy here would
     /// report a number nobody aggregates.
     write_set_violations: Arc<AtomicU32>,
+    /// #684: the run's tree model-time cell, shared with the lead's `Agent` for the same reason as
+    /// [`Self::write_set_violations`] — a child's model calls happen in the child, so without this
+    /// the terminal `duration_api_ms` counted the lead alone (44,217 ms of 482,312 ms on
+    /// `git-multibranch`, 91% of the run's model time invisible). Every child adopts this same
+    /// `Arc`, so a nested spawn lands here too.
+    api_ms: Arc<AtomicU64>,
+    /// #684: the run's sub-agent token total, shared with the lead's `Agent` — children add their
+    /// own usage here at run end, and the lead folds it into what its terminal frame reports.
+    children_usage: Arc<Mutex<jack_core::UsageTotals>>,
     /// #622 / #674: the model ids this session's endpoint serves (`GET {base_url}/v1/models`).
     ///
     /// **Resolved lazily, at the first spawn that names a model — never at session launch.** #622
@@ -837,6 +846,14 @@ impl ChildAgentFactory for ChildFactory {
             Some(selector) => agent.with_tool_selector(selector),
             None => agent,
         };
+        // #684: the child counts its model time and tokens into the RUN's cells, not its own — the
+        // same rule as the write-set counter above, and the reason `duration_api_ms` and the frame's
+        // `usage` are the tree's totals. Adopted before the fold wiring so every later arm is
+        // irrelevant to it.
+        let agent = agent.with_tree_accounting(
+            Arc::clone(&self.api_ms),
+            Arc::clone(&self.children_usage),
+        );
         // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
         // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
         match self.dynmem.clone() {
@@ -1286,6 +1303,11 @@ pub fn agent_tool_runner(
     // #609 (3): the lead's own write-set-violation counter. Every graph subtask's guard increments
     // this exact cell, so `graph_counts` reports refusals that happened in a child.
     write_set_violations: Arc<AtomicU32>,
+    // #684: the run's tree model-time cell and its sub-agent token total, shared with the lead's
+    // `Agent`. Every child adopts this same pair, so a sub-agent's model calls and tokens are
+    // counted where the terminal frame reads them instead of in a copy nobody aggregates.
+    api_ms: Arc<AtomicU64>,
+    children_usage: Arc<Mutex<jack_core::UsageTotals>>,
     // #674: the catalogue is deliberately NOT resolved here. It is fetched lazily at the first
     // spawn that names a model (`ChildFactory::prime_model_catalogue`), so a session that never
     // spawns — or spawns only inheriting children — issues no request at all.
@@ -1307,6 +1329,10 @@ pub fn agent_tool_runner(
         // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
         // frame reports rather than on a copy nobody reads.
         write_set_violations,
+        // #684: the same rule for the two accounting cells — a child's model calls land on the
+        // lead's, so `duration_api_ms` and `usage` are the run tree's totals.
+        api_ms,
+        children_usage,
         // #466: the same report channel the dispatcher deposits into, so a child's mid-run
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
@@ -1432,6 +1458,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622 / #674: seeded already-resolved, so a test never dials out. An empty list is
             // still "nothing is known", which imposes no check.
             models: tokio::sync::OnceCell::from(models),
@@ -1738,6 +1766,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
         };
@@ -1964,6 +1994,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
         };
@@ -2127,6 +2159,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
         };
@@ -2305,6 +2339,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
         };
@@ -3000,6 +3036,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
         };
@@ -3331,6 +3369,8 @@ mod tests {
                 reports: reports.clone(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
+                api_ms: Arc::new(AtomicU64::new(0)),
+                children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
                 // #622: no endpoint catalogue here, so the model check is inert.
                 models: tokio::sync::OnceCell::new(),
             };

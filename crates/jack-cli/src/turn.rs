@@ -2955,6 +2955,11 @@ async fn prepare(
     // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
     // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // #684: the run's model-time cell and its sub-agent token total, shared on the same rule as the
+    // counter above — a sub-agent's model calls happen in the child, so without these the frame's
+    // `duration_api_ms` and `usage` reported the lead alone.
+    let api_ms = Arc::new(AtomicU64::new(0));
+    let children_usage = Arc::new(std::sync::Mutex::new(jack_core::UsageTotals::default()));
     let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -2994,6 +2999,10 @@ async fn prepare(
         Some(judges.transport()),
         // #609 (3): the same counter the lead reports from — the child's guard increments it.
         Arc::clone(&write_set_violations),
+        // #684: the same two cells the lead reports from — a child's model time and tokens land
+        // there, so the frame reports the run tree's totals rather than the lead's alone.
+        Arc::clone(&api_ms),
+        Arc::clone(&children_usage),
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
@@ -3134,6 +3143,9 @@ async fn prepare(
     // #609 (3): the counter the children's guards increment — the same cell this agent reports
     // through `graph_counts`, so a refused write is visible in the terminal frame.
     .with_write_set_violations(Arc::clone(&write_set_violations))
+    // #684: the two cells every child adopts — the lead's own calls land here and its children's
+    // are summed from here, so `duration_api_ms` and `usage` are the run tree's totals.
+    .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage))
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
     // changes nothing for a run that has not opted in.
     .with_criteria_deriver(Some(criteria_deriver));

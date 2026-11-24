@@ -2330,10 +2330,20 @@ pub struct RunCounters {
     /// for the same reason the counters above are: the terminal frames for a run stopped from
     /// outside read it from here, and a signal thread cannot borrow the agent.
     done_or_continue: Arc<Mutex<crate::reasoning::DoneOrContinueCounts>>,
-    /// #680: model-call milliseconds this run has spent on the wire. A signal thread owes the
-    /// terminal frame too, and it cannot borrow the agent, so the figure is read from here rather
-    /// than from the loop's stack.
+    /// #680 / #684: model-call milliseconds the **whole run tree** has spent on the wire.
+    ///
+    /// A signal thread owes the terminal frame too, and it cannot borrow the agent, so the figure
+    /// is read from here rather than from the loop's stack. Shared from the lead down through the
+    /// child factory, so a sub-agent's calls land on this same cell — that is what makes
+    /// `duration_api_ms` the run's total model time rather than the lead's alone.
     api_ms_spent: Arc<AtomicU64>,
+    /// #684: token totals the run's **sub-agents** reported, accumulated as each one finishes.
+    ///
+    /// Separate from [`Self::usage_spent`], which [`Self::mirror_progress`] assigns last-wins from
+    /// the loop's own local — a child assigning there would clobber the lead's figure. Children add
+    /// once at their own run end, so concurrent children accumulate instead of overwriting, and the
+    /// lead folds this in at its own run end.
+    children_usage: Arc<Mutex<UsageTotals>>,
 }
 
 impl RunCounters {
@@ -2342,12 +2352,16 @@ impl RunCounters {
     /// `calls == 0` is the "nothing measured yet" state, which the frame renders as `null` — so a
     /// kill before the first completed call still reports an absence rather than a `0` that would
     /// read as a measurement.
+    ///
+    /// #684: the token half is the run **tree's** total — the lead's own figure plus everything its
+    /// sub-agents reported — because a killed run's frame must not report less than the same run's
+    /// returned frame would. [`Self::usage_spent`] is written last-wins by the loop and never
+    /// carries children, so the two are summed here rather than one cell being shared.
     #[must_use]
     pub fn turns_and_usage(&self) -> (u32, UsageTotals) {
-        (
-            self.turns_spent.load(Ordering::Relaxed),
-            *self.usage_spent.lock_ok(),
-        )
+        let own = *self.usage_spent.lock_ok();
+        let children = *self.children_usage.lock_ok();
+        (self.turns_spent.load(Ordering::Relaxed), own.plus(children))
     }
 
     /// #612/#609: the graph counts, as the terminal frame's `graph_counts` carries them —
@@ -2384,7 +2398,8 @@ impl RunCounters {
         self.malformed_tool_calls.load(Ordering::Relaxed)
     }
 
-    /// #680: model-call milliseconds this run has spent on the wire.
+    /// #680 / #684: model-call milliseconds this run has spent on the wire, **sub-agents
+    /// included**.
     ///
     /// `0` is BOTH "no call ran yet" and the pre-#680 constant, which is why this alone does not
     /// make a frame trustworthy: the frame pairs it with `num_turns`, so a run that made calls and
@@ -2602,12 +2617,29 @@ pub struct Agent {
     /// this pair is a copy written at the same points, not a second source of truth.
     turns_spent: Arc<AtomicU32>,
     usage_spent: Arc<Mutex<UsageTotals>>,
-    /// #680: model-call wall time this run has spent **on the wire**, summed across every call
-    /// that reached a provider — what the terminal frame reports as `duration_api_ms`.
+    /// #680 / #684: model-call wall time the **whole run tree** has spent on the wire, summed
+    /// across every call that reached a provider — what the terminal frame reports as
+    /// `duration_api_ms`.
+    ///
+    /// One shared cell from the lead down through the child factory, so a sub-agent's calls land
+    /// here too: on `git-multibranch` the lead-only figure was 44,217 ms against 482,312 ms of real
+    /// model time (91% invisible). A separate cell folded at the join would not have been enough —
+    /// a `run_in_background` child never hands its `Agent` back to the lead, so nothing at the join
+    /// could read it.
+    ///
+    /// The run-start reset ([`Self::run_with_impl`]) is gated to the **main** thread for exactly
+    /// that reason: a child's run start must not zero the lead's accumulated time.
     ///
     /// Not part of [`UsageTotals`]: that struct measures TOKENS, and its `calls`/
     /// `unreported_calls` invariants describe token reporting, which elapsed time does not share.
     api_ms_spent: Arc<AtomicU64>,
+    /// #684: token totals the run's **sub-agents** reported, accumulated as each one finishes.
+    ///
+    /// Separate from [`Self::usage_spent`], which [`Self::mirror_progress`] assigns last-wins from
+    /// the loop's own local — a child assigning there would clobber the lead's figure. Children add
+    /// once at their own run end, so concurrent children accumulate instead of overwriting, and the
+    /// terminal frame reports the sum.
+    children_usage: Arc<Mutex<UsageTotals>>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2792,6 +2824,7 @@ impl Agent {
             turns_spent: Arc::new(AtomicU32::new(0)),
             usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
             api_ms_spent: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(UsageTotals::default())),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -3100,6 +3133,27 @@ impl Agent {
         self
     }
 
+    /// #684: adopt the caller-owned cells that make `duration_api_ms` and the frame's `usage` the
+    /// **run tree's** figures rather than the lead's alone.
+    ///
+    /// Same rule as [`Self::with_write_set_violations`], and for the same reason: the model calls
+    /// happen in children, so counting them in the child's own storage would report a number
+    /// nobody aggregates. The caller creates both cells, hands this same pair to the child factory,
+    /// and the terminal frame then reads one total.
+    ///
+    /// A caller that does not arm this keeps the pre-#684 behaviour exactly: a private cell, so an
+    /// embedder or a test sees only its own agent's model time.
+    #[must_use]
+    pub fn with_tree_accounting(
+        mut self,
+        api_ms: Arc<AtomicU64>,
+        children_usage: Arc<Mutex<UsageTotals>>,
+    ) -> Self {
+        self.api_ms_spent = api_ms;
+        self.children_usage = children_usage;
+        self
+    }
+
     /// #621: a cloneable view of the counters the terminal `result` frame reports.
     ///
     /// Gives a driver that cannot borrow the agent — the held session's signal thread and the
@@ -3120,6 +3174,7 @@ impl Agent {
             usage_spent: Arc::clone(&self.usage_spent),
             done_or_continue: Arc::clone(&self.done_or_continue),
             api_ms_spent: Arc::clone(&self.api_ms_spent),
+            children_usage: Arc::clone(&self.children_usage),
         }
     }
 
@@ -3652,7 +3707,7 @@ impl Agent {
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
-        self.run_with_impl(messages, observer, self.cancel.clone())
+        self.run_with_tree(messages, observer, self.cancel.clone())
             .await
     }
 
@@ -3666,10 +3721,46 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<CancelToken>,
     ) -> Result<RunResult, ProviderError> {
-        self.run_with_impl(messages, observer, cancel).await
+        self.run_with_tree(messages, observer, cancel).await
     }
 
     /// The body shared by every run entry point (`run`, `run_with`, `run_with_cancel`).
+    ///
+    /// #684: this is the ONE place a run's accounting becomes the **tree's**. On a sub-agent the
+    /// run's own token total is deposited into the shared `children_usage` cell its lead reads; on
+    /// the main agent that cell is folded into the returned total, so `Report`/frame consumers see
+    /// main + children with no call site having to remember to add them. Model time needs no step
+    /// here: [`Self::api_ms_spent`] is the shared cell itself, incremented per call.
+    async fn run_with_tree(
+        &self,
+        messages: Vec<Message>,
+        observer: Option<&dyn TurnObserver>,
+        cancel: Option<CancelToken>,
+    ) -> Result<RunResult, ProviderError> {
+        match self.run_with_impl(messages, observer, cancel).await {
+            // A sub-agent (`agent_id` set) reports its tokens up to the shared tree cell and keeps
+            // its own figure in the result — the spawn seam sums a first pass and a nudge pass from
+            // exactly that field, so it must stay this run's own cost.
+            Ok(run) if self.config.agent_id.is_some() => {
+                let mut cell = self.children_usage.lock_ok();
+                let updated = cell.plus(run.usage);
+                *cell = updated;
+                Ok(run)
+            }
+            // The main agent folds everything its children reported into what it returns, so the
+            // terminal frame's `usage` is the run's real cost on every path at once.
+            Ok(run) => {
+                let children = *self.children_usage.lock_ok();
+                Ok(RunResult {
+                    usage: run.usage.plus(children),
+                    ..run
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The run body itself, without the tree accounting — [`Self::run_with_tree`] wraps this.
     ///
     /// Its **first sink write is the turn-start witness** (#473): when a `--debug` log goes silent
     /// mid-session, a missing `jack-turn: start` line for the next prompt says the turn never
@@ -3700,7 +3791,16 @@ impl Agent {
         // #680: the same per-RUN window for the model-time total. The `Agent` outlives a run on
         // the interactive path, so without this a second turn would report the first one's wire
         // time as its own.
-        self.api_ms_spent.store(0, Ordering::Relaxed);
+        //
+        // #684: gated to the **main** agent — the cell is shared down the whole tree now, so an
+        // ungated store here would let a finishing sub-agent zero the lead's accumulated time (and
+        // one sibling erase another's). Only the agent whose run opens the window resets it.
+        if self.config.agent_id.is_none() {
+            self.api_ms_spent.store(0, Ordering::Relaxed);
+            // #684: the children's token total is per-RUN for the same reason — a second turn's
+            // frame must not re-report the sub-agents that finished during the first.
+            *self.children_usage.lock_ok() = UsageTotals::default();
+        }
         // #675: one `run` is one operator ask. The ledger's `turn` counts these, so a ten-round
         // tool loop logs one turn and ten rounds — the distinction `round` alone cannot express.
         self.user_turns.fetch_add(1, Ordering::Relaxed);
@@ -27184,6 +27284,182 @@ mod tests {
         assert!(
             api_ms < 150,
             "200 ms of TOOL time must not be reported as model time: api_ms={api_ms} of {total_ms}"
+        );
+    }
+
+    /// #684: a provider that reports tokens AND burns a known amount of wire time.
+    ///
+    /// [`StubProvider`] answers instantly and [`SlowProvider`] reports nothing, so neither can
+    /// assert both halves of the run tree's accounting in one test.
+    struct SlowUsageProvider {
+        delay: std::time::Duration,
+        input_tokens: u32,
+        output_tokens: u32,
+    }
+
+    impl Provider for SlowUsageProvider {
+        fn name(&self) -> &str {
+            "slow-usage-stub"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            // Synchronous by contract (the live transport parks until the first byte, #480).
+            std::thread::sleep(self.delay);
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(Event::Usage {
+                    input_tokens: self.input_tokens,
+                    output_tokens: self.output_tokens,
+                    reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                Ok(Event::TextDelta { text: "done".into() }),
+                Ok(Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    /// #684: the tool the lead "spawns" with. It runs a real sub-agent on the RUN's cells, which
+    /// is the production topology — a child's call happens *inside* its lead's turn, after the
+    /// lead's per-run reset, so folding here is what the frame actually reports.
+    struct ChildSpawnRunner {
+        api_ms: Arc<AtomicU64>,
+        children_usage: Arc<Mutex<UsageTotals>>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for ChildSpawnRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            let child = Agent::new(
+                Box::new(SlowUsageProvider {
+                    delay: std::time::Duration::from_millis(120),
+                    input_tokens: 100,
+                    output_tokens: 10,
+                }),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    // `agent_id` set is what makes this a SUB-AGENT: its run deposits tokens into
+                    // the shared cell instead of folding them (and is never reset-owned).
+                    agent_id: Some("sub-1".into()),
+                    ..Default::default()
+                },
+            )
+            .with_tree_accounting(Arc::clone(&self.api_ms), Arc::clone(&self.children_usage));
+            let run = child
+                .run(vec![a_user_ask("child work")])
+                .await
+                .expect("the child completes");
+            ToolOutput {
+                content: format!("child spent {} input tokens", run.usage.input_tokens),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #684: `duration_api_ms` and the frame's `usage` are the **run tree's** figures.
+    ///
+    /// A sub-agent's model calls happen on the child's provider, so the lead's agent cannot see
+    /// them: before this, `duration_api_ms` reported the lead alone — 44,217 ms against 482,312 ms
+    /// of real model time on `git-multibranch`, 91% of it invisible — and the frame's `usage`
+    /// under-reported by the same scale.
+    ///
+    /// The cells below are caller-owned exactly as the CLI wires them (#609's rule), so this
+    /// asserts the seam the terminal frame reads rather than a private copy.
+    #[tokio::test]
+    async fn a_run_reports_its_sub_agents_model_time_and_tokens() {
+        let api_ms = Arc::new(AtomicU64::new(0));
+        let children_usage = Arc::new(Mutex::new(UsageTotals::default()));
+
+        // The lead: two calls (a spawn round, then its answer), each reporting 100/10 — so its own
+        // cost is 200/20 over 2 calls. Both answer instantly, so ANY api time below is the child's.
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                },
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("spawn_child".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                },
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let lead = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(4),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "spawn_child".into(),
+                description: "Run one sub-agent on the run's shared accounting cells".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(ChildSpawnRunner {
+                api_ms: Arc::clone(&api_ms),
+                children_usage: Arc::clone(&children_usage),
+            }),
+        )
+        .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage));
+
+        let run = lead
+            .run(vec![a_user_ask("delegate the work")])
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+
+        // usage: main + child. The lead alone would be 200/20 over 2 calls; the child adds 100/10
+        // on a third call, and a fold that dropped or double-counted it could not land on these.
+        assert_eq!(
+            run.usage.input_tokens, 300,
+            "the frame must carry the sub-agent's prompt tokens too"
+        );
+        assert_eq!(run.usage.output_tokens, 30, "and its completion tokens");
+        assert_eq!(run.usage.calls, 3, "all three billed calls are counted");
+        assert!(
+            run.usage.reported(),
+            "every call reported, so the total is a complete measurement"
+        );
+
+        // duration_api_ms: the child's 120 ms of wire time is in the run's total, even though the
+        // lead's own two calls were instant.
+        let total_api_ms = lead.run_counters().api_ms();
+        assert!(
+            total_api_ms >= 100,
+            "the sub-agent's 120 ms must be counted, got {total_api_ms}"
         );
     }
 }
