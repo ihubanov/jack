@@ -983,6 +983,10 @@
           "path": "crates/jack-core/src/tasks.rs"
         },
         {
+          "name": "JACK_STALL_TERMINATE",
+          "path": "crates/jack-core/src/stall_terminate.rs"
+        },
+        {
           "name": "JACK_THEME",
           "path": "crates/jack-tui/src/theme.rs"
         },

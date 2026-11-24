@@ -146,6 +146,14 @@ impl StopCondition {
             StopCondition::NarratedToolCall => {
                 "the model described a tool call but did not make one"
             }
+            // #680: says BOTH halves — what was observed (actions, no change) and what the
+            // loop did about it — because "stopped" without a reason reads like a crash. The
+            // threshold is deliberately not spelled as a number here: it lives in one constant,
+            // and a sentence that repeated it would drift the moment the constant moved.
+            StopCondition::NoProgress => {
+                "the run kept taking actions but changed nothing, so it was stopped instead of \
+                 being left to loop"
+            }
         }
     }
 }
@@ -162,6 +170,15 @@ pub enum StopCondition {
     /// (narrate-and-stop). Detected directly so the loop can stop instead of issuing a
     /// second model call to recover.
     NarratedToolCall,
+    /// #680: the run kept taking actions and stopped changing anything. Raised by
+    /// [`crate::stall_terminate`] after consecutive rounds that left the workspace untouched:
+    /// the loop's only exit is a turn with no tool call, so a model that keeps calling tools
+    /// never reaches it, and the run would otherwise spend its whole budget thrashing.
+    ///
+    /// A stop **condition** rather than a new [`TurnOutcome`] variant on purpose: the ending this
+    /// produces is an ordinary named stop, so the UI footer, the `stream-json` reason and the
+    /// memory label all carry it without a second vocabulary to keep in step.
+    NoProgress,
 }
 
 #[cfg(test)]
