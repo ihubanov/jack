@@ -25,8 +25,9 @@
 //!
 //! # Fail-open
 //!
-//! Every failure — no provisioned child, an unwritable managed config, a spawn error, a write or
-//! read error, a timeout, malformed JSON, an id mismatch, or a JSON-RPC `error` — returns `None`.
+//! Every failure — no provisioned child, an unwritable managed config, a child path no interpreter
+//! can run (#681), a spawn error, a write or read error, a timeout, malformed JSON, an id mismatch,
+//! or a JSON-RPC `error` — returns `None`.
 //! The call sites already run the judge off the session runtime, and both the active-thread tier
 //! and the report-back gate treat `None` as "don't act".
 //!
@@ -282,11 +283,197 @@ fn write_managed_config(
     std::fs::write(path, bytes)
 }
 
+/// #681: probe that the managed config `path` can be **written**, without altering one byte.
+///
+/// Jack rewrites the managed config on every spawn ([`write_managed_config`]) with a plain
+/// `std::fs::write`, so a file the agent's UID cannot write fails the spawn with `EACCES`. Because
+/// the child's stderr is discarded (`Stdio::null`) and the judge is fail-open, that failure used to
+/// be invisible: the session simply never got a verdict, and the only trace was a lazy
+/// `config-write` line on a `--debug` sink. This opens the path for write — no truncate, nothing
+/// written — so the startup diagnostic can name the file and the OS error.
+///
+/// The target case is a file that is readable but not writable by the agent's UID, the classic
+/// root-owned file baked into a container image under the install prefix. The probe never creates
+/// the file: creation is provisioning's job, and a probe that wrote would make a wrong path look
+/// right. A missing file is already handled by [`JudgeProvision::is_available`].
+pub fn managed_config_writable(path: &Path) -> std::io::Result<()> {
+    let _probe = std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(())
+}
+
+/// #681: the loud, by-name startup reason for an unwritable managed config.
+///
+/// One line, carried both by the `--debug` sink and by the session's startup health
+/// (`JudgeHealth::Unavailable`, printed as the pre-screen `Hunch judge UNAVAILABLE` notice), so what
+/// the operator reads names the file, the OS error and the fix. The field report's `EACCES` was
+/// found only by reading this spawn path in the source; this diagnostic exists so it is not found
+/// that way again.
+///
+/// The knob's name comes from [`jack_config::JUDGE_MANAGED_CONFIG_KEYS`] rather than being spelled
+/// again here: one source of truth for the variable, and a literal `JACK_…` in this file would add a
+/// row to the generated self-map (see `ops/self-map-regen.sh`).
+#[must_use]
+pub fn managed_config_write_reason(path: &Path, err: &std::io::Error) -> String {
+    let knob = jack_config::JUDGE_MANAGED_CONFIG_KEYS.join(" / ");
+    format!(
+        "the judge managed config {} is not writable ({err}); Jack rewrites it on every spawn, so \
+         the library child cannot start — point {knob} at a file the agent's UID can write (for \
+         example $JACK_CONFIG_DIR/judge-managed.json)",
+        path.display()
+    )
+}
+
 /// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
 /// managed config names no endpoint/key — after it removes the agent's own provider-discovery
 /// names (#455), so Hunch's own names are the only environment surface left.
 const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
+
+// ---------------------------------------------------------------------------------------------
+// #681: launching the child — the install shim's three-way precedence, in Rust
+// ---------------------------------------------------------------------------------------------
+
+/// The bundled interpreter's path **relative to the install's `bin` directory** — byte for byte the
+/// path `install.sh`'s `jack-hunch` shim resolves as `$DIR/../lib/jack/python/bin/python3`.
+const BUNDLED_INTERPRETER_RELATIVE: &str = "../lib/jack/python/bin/python3";
+
+/// The host interpreter the shim falls back to when the bundle carries no runtime of its own.
+const HOST_PYTHON: &str = "python3";
+
+/// Whether `path` is a file this OS will `exec` — the test the install shim's `[ -x "$BUNDLED" ]`
+/// makes, and the one that decides whether a child path is run **directly** (#681).
+///
+/// Split by platform because the exec bit is a Unix notion. Windows has none, so any existing file
+/// is "directly executable" there and the launch stays exactly what it was before this change: the
+/// interpreter branch below is unreachable on that target by construction.
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Whether `path` names a **zipapp** — `hunch.pyz` and nothing else (#681).
+///
+/// The trade-off, stated: a `.pyz` **extension check** is cheap, needs no I/O, and is testable with
+/// a zero-byte fixture, and it keys on the exact name the bundle installs. Reading the archive's
+/// `PK` magic is more robust against a renamed file, but a zipapp is a zip *with a `__main__.py`*,
+/// so the magic alone would accept plain archives that cannot run — the stronger test is a read of
+/// the central directory, which is real work on every spawn for a case the bundle never produces.
+/// "Not executable" is never used on its own: it is also what a `chmod` mistake looks like, and
+/// guessing wrong there would turn a loud `EACCES` into a silent interpreter hunt. So a zipapp is
+/// **recognized by name**, and the extension is only consulted after
+/// [`is_executable_file`] has already declined to run the path directly.
+fn is_zipapp(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pyz"))
+}
+
+/// The bundled interpreter beside `exe_dir`, or `None` when the bundle carries no runtime (#516).
+///
+/// This is why the interpreter is derived from the **running binary's** directory rather than from
+/// the child path: the install puts `jack` and `jack-hunch` in `<prefix>/bin`, and the runtime in
+/// `<prefix>/lib/jack/python`. A prefix-relative rule anchored on `exe_dir` is the one
+/// [`JudgeProvision::with_exe_defaults`] already uses to find the child at all, so there is one
+/// notion of "where the install is" and not two. Anchoring on the child path instead would break
+/// exactly the case this change exists for: when the child **is** `<prefix>/lib/jack/hunch.pyz`,
+/// its own parent is `<prefix>/lib/jack`, and `../lib/jack/...` from there names a directory that
+/// does not exist — the "hunch.pyz does not work" failure, reintroduced one layer down.
+fn bundled_interpreter(exe_dir: &Path) -> Option<PathBuf> {
+    let candidate = exe_dir.join(BUNDLED_INTERPRETER_RELATIVE);
+    is_executable_file(&candidate).then_some(candidate)
+}
+
+/// The first `python3` in `path_var`, or `None` — the shim's `command -v python3` (#681).
+///
+/// `which(1)` would be one more external command on the spawn path and one more thing that can be
+/// missing; the standard library has no `PATH` lookup, so this walks it. An empty `PATH` entry
+/// means the current directory, as it does to the shell the shim runs in.
+///
+/// The value is a **parameter** rather than a read of `std::env` so a test can describe a `PATH`
+/// without mutating the process environment: the spawn tests run concurrently with children that
+/// resolve `sed`/`sh` through `PATH`, so a global edit would be their flake, not this test's.
+fn interpreter_in_paths(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path = path_var?;
+    std::env::split_paths(path)
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                PathBuf::from(HOST_PYTHON)
+            } else {
+                dir.join(HOST_PYTHON)
+            }
+        })
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Why a zipapp child could not be started — loud, by name, and with the fix (#681).
+///
+/// The shim's own last words are `no interpreter: the bundled Python runtime is missing and no
+/// python3 is on PATH`; this is the same failure reported into the `--debug` sink and into
+/// [`LibraryTransport::spawn_failure`], so an operator who pointed `JACK_JUDGE_CHILD` at the
+/// archive learns why it did not run instead of watching a fail-open judge stay silent.
+///
+/// The knob's name comes from [`jack_config::JUDGE_CHILD_KEYS`] rather than being spelled again
+/// here — one source of truth, and no new row in the generated self-map.
+#[must_use]
+fn no_interpreter_reason(child_path: &Path, exe_dir: Option<&Path>) -> String {
+    let bundled = match exe_dir {
+        Some(dir) => dir.join(BUNDLED_INTERPRETER_RELATIVE).display().to_string(),
+        None => BUNDLED_INTERPRETER_RELATIVE.to_string(),
+    };
+    format!(
+        "no-interpreter: the judge child {} is a zipapp, but nothing can run it — the bundled \
+         interpreter {bundled} is missing and no {HOST_PYTHON} is on PATH (Hunch needs \
+         {HOST_PYTHON} >= 3.10); install the bundle's Python runtime, or point {} at the \
+         jack-hunch shim, which resolves both itself",
+        child_path.display(),
+        jack_config::JUDGE_CHILD_KEYS.join(" / ")
+    )
+}
+
+/// The `Command` that starts the child, mirroring `install.sh`'s `jack-hunch` shim (#681).
+///
+/// Precedence, highest first — the shim's own three arms:
+/// 1. **the child path is directly executable** → `Command::new(child_path)`, exactly as before
+///    this change. This is the arm that must stay byte-identical: `jack-hunch` and every other
+///    executable child produce the same program, the same argv, and the same stdio wiring the
+///    caller adds;
+/// 2. **the child path is a zipapp** → `<bundled interpreter> <zipapp>`, the shim's
+///    `exec "$BUNDLED" "$ZIP" "$@"`;
+/// 3. **a host `python3` on `PATH`** → the shim's fallback arm.
+///
+/// With neither interpreter, the spawn is refused with a cause naming the problem rather than
+/// handed to `execve` to fail with an `EACCES` that describes a permission bit and not the actual
+/// mistake. A path that is neither executable nor a zipapp is left to `Command::new` untouched, so
+/// its failure is still the OS's own.
+///
+/// `exe_dir` is the running binary's directory and `path_var` its `PATH`, both passed in rather
+/// than read here so the discovery rule is testable without planting files beside a test binary or
+/// editing a process-global the concurrent spawn tests depend on.
+fn child_command(
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    child_path: &Path,
+) -> Result<Command, String> {
+    if is_executable_file(child_path) || !is_zipapp(child_path) {
+        return Ok(Command::new(child_path));
+    }
+    let interpreter = exe_dir
+        .and_then(bundled_interpreter)
+        .or_else(|| interpreter_in_paths(path_var))
+        .ok_or_else(|| no_interpreter_reason(child_path, exe_dir))?;
+    let mut command = Command::new(interpreter);
+    command.arg(child_path);
+    Ok(command)
+}
 
 /// Hunch's own model name (#562 point 6). Read by the bundled `qualify` subcommand's ordinary
 /// settings loader, which is why [`crate::judge_qualify::qualify_env`] fills it rather than passing
@@ -707,7 +894,25 @@ impl LibraryTransport {
         // `jack-local` may export it for its own Hunch use; that value must never leak into this
         // child. Provisioning's managed-config `mode`, when present, still governs — the zipapp
         // sets `HUNCH_MODE` from that file after this scrub.
-        let mut command = Command::new(child_path);
+        //
+        // #681: a directly executable child (the install's `jack-hunch` shim, and every other
+        // executable child) takes the same `Command::new(child_path)` as before; a zipapp child is
+        // run through the bundled interpreter, then a host `python3`, exactly as the shim does.
+        // The install anchor is the running binary's own directory — the same one
+        // [`JudgeProvision::with_exe_defaults`] uses — rather than a second rule derived from the
+        // child path, which for `<prefix>/lib/jack/hunch.pyz` would name the wrong prefix.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let path_var = std::env::var_os("PATH");
+        let mut command = match child_command(exe_dir.as_deref(), path_var.as_deref(), child_path) {
+            Ok(command) => command,
+            Err(cause) => {
+                self.record_spawn_attempt(Some(cause.clone()));
+                self.emit(&format!("spawn: {cause}"));
+                return None;
+            }
+        };
         command
             .env_remove("HUNCH_MODE")
             .arg("--config")
@@ -1256,6 +1461,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #681: the managed config is REWRITTEN on every spawn, so "readable but not writable" is a
+    /// judge that never answers. The probe must detect that without writing a byte, and the reason
+    /// must name the file — this is the field report's `EACCES`, which was found only by reading
+    /// this spawn path in the source.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_managed_config_is_detected_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unwritable");
+        let config = dir.join("managed.json");
+        std::fs::write(&config, "{\"mode\":\"one_token\"}").unwrap();
+
+        // Writable: the probe passes, and it leaves the file byte-identical.
+        managed_config_writable(&config).expect("a writable managed config probes clean");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\"mode\":\"one_token\"}",
+            "the probe must not alter a byte"
+        );
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if managed_config_writable(&config).is_ok() {
+            // CI's `test` job runs as root, where a mode bit denies nothing (the same guard
+            // `orchestrate.rs` names). Assert the reason's shape rather than skipping silently.
+            eprintln!("this process can write a 0444 file (root); asserting the reason only");
+            let reason =
+                managed_config_write_reason(&config, &std::io::Error::from_raw_os_error(13));
+            assert!(reason.contains(&config.display().to_string()));
+        } else {
+            let err = managed_config_writable(&config).unwrap_err();
+            let reason = managed_config_write_reason(&config, &err);
+            assert!(
+                reason.contains(&config.display().to_string()),
+                "the reason names the FILE: {reason}"
+            );
+            assert!(
+                reason.contains("not writable")
+                    && reason.contains(jack_config::JUDGE_MANAGED_CONFIG_KEYS[0]),
+                "the reason names the cause and the knob that fixes it: {reason}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\"mode\":\"one_token\"}",
+            "even a denied probe leaves the file intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Install `body` at `path` as an executable without ever holding a write fd for the inode
@@ -2488,6 +2742,189 @@ done"#
             "a fast None must not be reported as a ceiling expiry: {message}"
         );
 
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #681: a correctly provisioned deployment must be **byte-identical** — a directly executable
+    /// child is `Command::new(child)` with nothing prepended, whether or not a zipapp interpreter
+    /// is available. This is the additive property asserted rather than inferred, and it covers the
+    /// install's own case: the `jack-hunch` shim and a name ending `.pyz` do not overlap, but the
+    /// program must not gain an argv entry even when the path is named like an archive.
+    #[test]
+    fn a_directly_executable_child_is_executed_exactly_as_before() {
+        let dir = temp_dir("direct-exec");
+        let child = child_script(&dir, "exit 0");
+        let path_var = std::env::var_os("PATH");
+
+        let command = child_command(Some(dir.as_path()), path_var.as_deref(), &child)
+            .expect("an executable child is always startable");
+        assert_eq!(
+            command.get_program(),
+            child.as_os_str(),
+            "the program is the child path itself, not an interpreter"
+        );
+        assert_eq!(
+            command.get_args().count(),
+            0,
+            "no argv entry is added: the spawn adds `--config <path>` and nothing else"
+        );
+
+        // An executable child whose NAME ends `.pyz` still takes the direct arm: precedence is
+        // "directly executable first", exactly the shim's `[ -x ... ]` test.
+        let named = dir.join("already-executable.pyz");
+        write_executable(&named, "#!/bin/sh\nexit 0\n");
+        let command = child_command(None, path_var.as_deref(), &named).expect("executable first");
+        assert_eq!(command.get_program(), named.as_os_str());
+        assert_eq!(command.get_args().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #681: the bundled interpreter beside the running binary is the FIRST interpreter arm — the
+    /// shim's `[ -x "$DIR/../lib/jack/python/bin/python3" ]`. The install anchor is the binary's
+    /// directory, not the child's, so the `lib/jack/hunch.pyz` layout this change exists for
+    /// resolves correctly; a zipapp path whose own parent cannot name a prefix still works.
+    #[cfg(unix)]
+    #[test]
+    fn a_zipapp_child_runs_through_the_bundled_interpreter() {
+        let dir = temp_dir("bundled-interp");
+        // The install layout: <prefix>/bin (the binary), <prefix>/lib/jack (zipapp + python).
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(bin.join("../lib/jack/python/bin")).unwrap();
+        let interpreter = bin.join("../lib/jack/python/bin/python3");
+        write_executable(&interpreter, "#!/bin/sh\nexit 0\n");
+        let zipapp = dir.join("lib/jack/hunch.pyz");
+        // The real member: mode 0644, no shebang, not executable.
+        std::fs::write(&zipapp, "PK\u{3}\u{4}").unwrap();
+        assert!(
+            !is_executable_file(&zipapp),
+            "the fixture is the shape install.sh ships: a zipapp is not executable"
+        );
+
+        let command =
+            child_command(Some(bin.as_path()), None, &zipapp).expect("the bundled interpreter");
+        assert_eq!(
+            command.get_program(),
+            interpreter.as_os_str(),
+            "the bundled interpreter is the program"
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![zipapp.as_os_str()],
+            "the zipapp is the FIRST argument, ahead of `--config`"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #681: with no bundled runtime, a host `python3` on `PATH` is the shim's second arm. `PATH`
+    /// is passed in as a value on purpose — the concurrent spawn tests run children that resolve
+    /// `sh`/`sed` through the process `PATH`, so editing it globally would be their flake.
+    #[cfg(unix)]
+    #[test]
+    fn a_zipapp_child_falls_back_to_a_host_python3() {
+        let dir = temp_dir("host-interp");
+        let bin = dir.join("hostbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let host = bin.join("python3");
+        write_executable(&host, "#!/bin/sh\nexit 0\n");
+        let zipapp = dir.join("hunch.pyz");
+        std::fs::write(&zipapp, "PK\u{3}\u{4}").unwrap();
+
+        // A `bin` dir that holds no runtime: the bundled arm is absent, not merely shadowed.
+        let no_bundle = dir.join("prefix-bin");
+        std::fs::create_dir_all(&no_bundle).unwrap();
+        let command = child_command(Some(no_bundle.as_path()), Some(bin.as_os_str()), &zipapp)
+            .expect("a host python3 is the fallback arm");
+        assert_eq!(command.get_program(), host.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![zipapp.as_os_str()]
+        );
+
+        // The bundled arm still WINS when both exist — the shim's order, not "whichever is found".
+        std::fs::create_dir_all(no_bundle.join("../lib/jack/python/bin")).unwrap();
+        let bundled = no_bundle.join("../lib/jack/python/bin/python3");
+        write_executable(&bundled, "#!/bin/sh\nexit 0\n");
+        let command = child_command(Some(no_bundle.as_path()), Some(bin.as_os_str()), &zipapp)
+            .expect("the bundled interpreter outranks the host one");
+        assert_eq!(command.get_program(), bundled.as_os_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #681: with neither interpreter the spawn must be **refused with a cause**, not handed to
+    /// `execve`. A deployment that pointed `JACK_JUDGE_CHILD` at the archive is told why it did not
+    /// run — the fail-open floor of #679 still holds (the verdict is `None`), but it is a `None`
+    /// that names its cause on both the recorded failure and the `--debug` sink.
+    #[cfg(unix)]
+    #[test]
+    fn a_zipapp_with_no_interpreter_is_fail_open_and_names_the_cause() {
+        let dir = temp_dir("no-interp");
+        let zipapp = dir.join("hunch.pyz");
+        std::fs::write(&zipapp, "PK\u{3}\u{4}").unwrap();
+        std::fs::write(dir.join("managed.json"), "{}\n").unwrap();
+
+        // The pure arm: no bundled runtime, no `PATH` at all.
+        let reason = child_command(None, None, &zipapp)
+            .expect_err("a zipapp with no interpreter is refused, never exec'd");
+        assert!(
+            reason.starts_with("no-interpreter:"),
+            "the cause names the step so the failure is not mistaken for an errno: {reason}"
+        );
+        assert!(
+            reason.contains(&zipapp.display().to_string())
+                && reason.contains(HOST_PYTHON)
+                && reason.contains(jack_config::JUDGE_CHILD_KEYS[0]),
+            "the cause names the file, the interpreter and the knob: {reason}"
+        );
+
+        // The transport arm: the SAME `None`-plus-cause discipline every other spawn failure uses.
+        // Whether the launch is REFUSED or merely fails to answer is decided by ground truth — the
+        // runner's own `PATH` and this test binary's directory — not by luck: a CI image with a
+        // host `python3` genuinely reaches the shim's fallback arm, and asserting a refusal there
+        // would be asserting the runner.
+        //
+        // So the refusal is asserted where it is deterministic (the pure arm above, which reaches
+        // the very `no_interpreter_reason` the transport would print), and here only when this
+        // runner really has no interpreter. On a runner that has one, this arm asserts the fall-open
+        // half alone and says which it took — it does NOT claim to have covered the refusal's
+        // transport wiring, which is the same four-line `record`/`emit`/`return None` block as its
+        // four sibling arms.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let host_interpreter = interpreter_in_paths(std::env::var_os("PATH").as_deref());
+        let bundled = exe_dir.as_deref().and_then(bundled_interpreter);
+
+        let sink = dir.join("debug.log");
+        let provision = JudgeProvision {
+            child: Some(zipapp.clone()),
+            managed_config: Some(dir.join("managed.json")),
+            manifest: None,
+        };
+        let transport = LibraryTransport::new(cfg(), provision).with_debug_sink(Some(sink.clone()));
+        assert!(
+            transport
+                .judge(&json!({}), &checks(), None, 5_000)
+                .is_none(),
+            "a zipapp the transport cannot run is fail-open, never a failed turn"
+        );
+        let cause = transport.spawn_failure().unwrap_or_default();
+        let log = std::fs::read_to_string(&sink).unwrap_or_default();
+        if bundled.is_none() && host_interpreter.is_none() {
+            assert!(
+                cause.starts_with("no-interpreter:"),
+                "with no interpreter the spawn records the refusal as its cause: {cause:?}"
+            );
+            assert!(
+                log.contains("spawn: no-interpreter:"),
+                "the refusal must be LOUD on the sink, not silent: {log}"
+            );
+        } else {
+            eprintln!(
+                "this runner can start the zipapp (bundled: {bundled:?}, host: \
+                 {host_interpreter:?}), so the spawn reached the exchange instead of refusing"
+            );
+        }
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
     }

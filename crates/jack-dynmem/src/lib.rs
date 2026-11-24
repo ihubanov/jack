@@ -137,8 +137,8 @@ pub use judge::{
     YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS, DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use judge_child::{
-    managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
-    JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
+    managed_config_value, managed_config_writable, managed_config_write_reason, resolve_child_ref,
+    JudgeManifest, JudgeProvision, LibraryTransport, JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
 };
 pub use judge_provider::{
     active_plan, chat_url_for, choose_mode, choose_provider, classify_provision, env_fragments,
