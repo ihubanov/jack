@@ -1863,6 +1863,18 @@ struct StopDecision {
     /// *the only authority that could have decided never answered*. It is a refusal either way —
     /// this field can never turn a block into a pass.
     judge_unreachable: bool,
+    /// **#680 lever 2 (1): does this block name a failing check?**
+    ///
+    /// True only when the reason was built from the run's OWN call log — the case the code paths
+    /// produce, where the refusal can point at the command that ran and what it observed. False for
+    /// a block that is only an opinion (the judge voted, and the reason is its prose) and for one
+    /// that reports a missing authority (nothing was checked at all).
+    ///
+    /// This is a STRUCTURAL fact set where the decision is built, never an inspection of the
+    /// reason's wording. With [`crate::verify::VerificationSettings::refusal_evidence`] on, a block
+    /// with this `false` does not refuse: the evidence behind that switch is that such refusals cost
+    /// turns without naming anything the model could act on.
+    cites_check: bool,
 }
 
 /// Report one stop-gate decision to the observer and the debug trace.
@@ -1976,6 +1988,8 @@ fn rung_four(
                 decision: "confirmed",
                 evidence_refusal: false,
                 judge_unreachable: false,
+                // The code chain refused: the verdict was built from the run's own call log.
+                cites_check: true,
             });
         }
     }
@@ -2074,6 +2088,8 @@ fn rung_four(
         decision: "unavailable",
         evidence_refusal: false,
         judge_unreachable: had_something_to_judge,
+        // Rung 4: nothing on the run was checked — an authority is missing, which is the finding.
+        cites_check: false,
     })
 }
 
@@ -5743,9 +5759,13 @@ impl Agent {
                              end the turn with the check satisfied."
                         )
                     };
+                    // #680 lever 2 (1): `reason=` was missing from this line, so a reader of the
+                    // trace could not tell WHICH check the refusal was asking for — the very fact
+                    // the switch below turns on. Ungated by the switch: the field is a trace fix,
+                    // and it must be present whether or not the no-op rule is armed.
                     jack_provider::debug::log(&format!(
-                        "stop-gate-refusal: axis={} refusal={now} of={budget}",
-                        decision.axis
+                        "stop-gate-refusal: axis={} refusal={now} of={budget} reason={}",
+                        decision.axis, decision.reason
                     ));
                     messages.push(Message {
                         role: Role::User,
@@ -5778,8 +5798,8 @@ impl Agent {
                     &decision.reason,
                 );
                 jack_provider::debug::log(&format!(
-                    "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent",
-                    decision.axis, refusals
+                    "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent reason={}",
+                    decision.axis, refusals, decision.reason
                 ));
                 // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
                 // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
@@ -9020,6 +9040,8 @@ impl Agent {
                     evidence_refusal: true,
                     // rung 2's own refusal, not rung 4's: the code found the fault.
                     judge_unreachable: false,
+                    // The execution-evidence checks read the run's calls and results.
+                    cites_check: true,
                 });
             }
         }
@@ -9071,6 +9093,8 @@ impl Agent {
                     evidence_refusal: true,
                     // a code refusal about the surface, not a missing-rung ending.
                     judge_unreachable: false,
+                    // `surface_gaps` compared the task's named surface against the call log.
+                    cites_check: true,
                 });
             }
         }
@@ -9134,6 +9158,8 @@ impl Agent {
                     evidence_refusal: false,
                     // a code refusal about the criteria, not a missing-rung ending.
                     judge_unreachable: false,
+                    // `prove_goal_in` cited the calls that were missing, failed or stale.
+                    cites_check: true,
                 });
             }
             emit(
@@ -9166,6 +9192,8 @@ impl Agent {
                     evidence_refusal: false,
                     // the end-state check refused; the judge was not asked.
                     judge_unreachable: false,
+                    // `unexercised_end_state` read the calls that did, or did not, reach it.
+                    cites_check: true,
                 });
             }
         }
@@ -9273,13 +9301,7 @@ impl Agent {
             );
             return None;
         }
-        emit(
-            verdict.axis,
-            "confirmed",
-            Some(verdict.score),
-            &verdict.reason,
-        );
-        Some(StopDecision {
+        let decision = StopDecision {
             axis: verdict.axis,
             reason: verdict.reason,
             score: Some(verdict.score),
@@ -9287,7 +9309,43 @@ impl Agent {
             evidence_refusal: false,
             // the judge itself voted to block.
             judge_unreachable: false,
-        })
+            // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
+            // call log was not what produced it. This is the shape the #680 evidence is about.
+            cites_check: false,
+        };
+        // #680 lever 2 (1): an evidence-free refusal is a no-op. This is the one block that cites
+        // no failing check — the judge's verdict is an opinion, and its `reason` is prose that
+        // names no command and no output. With the switch on it does not refuse: the turn proceeds
+        // and the run is not ended by it. Off (the default) the block refuses exactly as before.
+        //
+        // The placement is the safety property. It sits AFTER the confirm pass and BEFORE the
+        // `confirmed` emit, and it can only ever be reached by this arm: the code chain's refusals
+        // carry `cites_check: true` and return earlier, and rung 4's missing-authority ending
+        // (`decision: "unavailable"`) returns from `rung_four` above, never through here. A
+        // suppressed block is therefore never a suppressed refusal on nothing — the one shape that
+        // must stay refusing is untouched.
+        //
+        // The trace word is `noop`, not `skipped` or `ok`: the gate DID evaluate the turn and DID
+        // form a block, and it was the evidence requirement that withdrew it. Folding that into a
+        // pass would hide the lever from the A/B that has to measure it.
+        if settings.refusal_evidence && !decision.cites_check {
+            emit(decision.axis, "noop", decision.score, &decision.reason);
+            jack_provider::debug::log(&format!(
+                "stop-gate-noop: axis={} reason={} (evidence-free: the block named no failing \
+                 check, so with refusal_evidence on it does not refuse)",
+                decision.axis, decision.reason
+            ));
+            // The block is withdrawn, but the turn is NOT proved. Returning a bare `None` would
+            // leave `code_unjudged` unset, and the accept return reads
+            // `verified = ... && code_unjudged.is_none()` — so a judge that voted BLOCK would be
+            // recorded as a verified pass. That is the silent pass #649 removes, arriving through
+            // the new switch. Rung 1's mechanism is reused rather than a third one invented: the
+            // turn concludes, under its own name, unverified.
+            *code_unjudged = Some(crate::verify::evidence_waived_reason(&decision.reason));
+            return None;
+        }
+        emit(decision.axis, "confirmed", decision.score, &decision.reason);
+        Some(decision)
     }
 
     /// Drain the background-report channel and inject anything pending as a lead-visible user
@@ -20117,6 +20175,8 @@ mod tests {
                     max_refusals: crate::verify::DEFAULT_MAX_REFUSALS,
                     // #661 (B): the relay switch stays off, so this row measures the shipped path.
                     stop_gate_relay: false,
+                    // #680 lever 2 (1): off, likewise the shipped refusal path.
+                    refusal_evidence: false,
                 },
                 ..Default::default()
             },

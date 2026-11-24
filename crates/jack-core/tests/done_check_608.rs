@@ -218,6 +218,8 @@ fn done_check_settings() -> VerificationSettings {
         max_refusals: DEFAULT_MAX_REFUSALS,
         // #661 (B): off, so these rows measure #608's acceptance surface, not the relay fix.
         stop_gate_relay: false,
+        // #680 lever 2 (1): off — these rows are about the acceptance surface.
+        refusal_evidence: false,
     }
 }
 
