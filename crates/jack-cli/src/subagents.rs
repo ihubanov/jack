@@ -850,10 +850,8 @@ impl ChildAgentFactory for ChildFactory {
         // same rule as the write-set counter above, and the reason `duration_api_ms` and the frame's
         // `usage` are the tree's totals. Adopted before the fold wiring so every later arm is
         // irrelevant to it.
-        let agent = agent.with_tree_accounting(
-            Arc::clone(&self.api_ms),
-            Arc::clone(&self.children_usage),
-        );
+        let agent =
+            agent.with_tree_accounting(Arc::clone(&self.api_ms), Arc::clone(&self.children_usage));
         // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
         // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
         match self.dynmem.clone() {
