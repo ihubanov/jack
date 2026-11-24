@@ -723,6 +723,10 @@
           "path": "crates/jack-core/src/mem_ceiling.rs"
         },
         {
+          "name": "JACK_MISSING_TOOL_HINT",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/src/main.rs"
         },
