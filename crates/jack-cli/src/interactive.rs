@@ -1530,9 +1530,6 @@ pub async fn run_interactive(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    // #622: the endpoint's model list, for checking a declared frontmatter `model:` pin. Costs a
-    // request only when some agent actually pins a model; empty means "nothing known".
-    let models = crate::subagents::spawn_model_catalogue(&plugin_agents).await;
     // #341: the interactive lead advertises `SendMessage`, so this path wires its runner and the
     // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
@@ -1583,8 +1580,6 @@ pub async fn run_interactive(
         Some(judges.transport()),
         // #609 (3): the same counter the session reports from — the child's guard increments it.
         Arc::clone(&write_set_violations),
-        // #622: the endpoint's model list, so a declared `model:` pin is checked before the spawn.
-        models,
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,

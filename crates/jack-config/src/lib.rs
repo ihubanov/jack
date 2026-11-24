@@ -125,6 +125,19 @@ pub const API_KEY_KEYS: &[&str] = &["JACK_API_KEY"];
 /// The env name for the **model** (plan §4.4): `JACK_MODEL` (legacy fallbacks removed, #153
 /// class 2).
 pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
+/// The env name for the **`sonnet` model alias** (#674): `JACK_DEFAULT_SONNET_MODEL`.
+///
+/// An aliased `model:` on a sub-agent resolves through these, one name per alias, exactly as every
+/// other knob is Jack's own. Vendor-namespaced equivalents are **not** read: a shared name lets an
+/// unrelated tool's profile decide what Jack runs (#153 class 2), which is the same defect #207
+/// measured for the brain's URL.
+pub const SONNET_MODEL_KEYS: &[&str] = &["JACK_DEFAULT_SONNET_MODEL"];
+/// The env name for the **`opus` model alias** (#674): `JACK_DEFAULT_OPUS_MODEL`. See
+/// [`SONNET_MODEL_KEYS`] for why the name is Jack's own.
+pub const OPUS_MODEL_KEYS: &[&str] = &["JACK_DEFAULT_OPUS_MODEL"];
+/// The env name for the **`haiku` model alias** (#674): `JACK_DEFAULT_HAIKU_MODEL`. See
+/// [`SONNET_MODEL_KEYS`] for why the name is Jack's own.
+pub const HAIKU_MODEL_KEYS: &[&str] = &["JACK_DEFAULT_HAIKU_MODEL"];
 /// The env name for the **config dir**: `JACK_CONFIG_DIR` (the legacy vendor fallback was
 /// removed, #153 class 2).
 pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];

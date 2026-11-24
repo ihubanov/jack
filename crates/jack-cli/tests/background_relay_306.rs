@@ -132,6 +132,25 @@ fn serve_gateway(
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #674: a spawn that NAMES a model makes the session fetch `GET /v1/models` before
+                // spawning, so it can refuse a model this endpoint does not serve. That request
+                // carries no body and is not a model turn: answering it as a JSON list keeps the
+                // scripted lead turns on the script. Letting it fall through would consume turn 0
+                // (the Agent dispatch) and shift every later answer by one.
+                if text.starts_with("GET ") && text.contains("/v1/models") {
+                    let list = serde_json::json!({
+                        "data": [{ "id": "stub-lead-306" }, { "id": child_model }]
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        list.len(),
+                        list
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())

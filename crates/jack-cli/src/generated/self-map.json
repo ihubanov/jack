@@ -463,6 +463,18 @@
           "path": "crates/jack-core/src/cwd_snapshot.rs"
         },
         {
+          "name": "JACK_DEFAULT_HAIKU_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DEFAULT_OPUS_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DEFAULT_SONNET_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_DYNMEM_SCOPE",
           "path": "crates/jack-config/src/lib.rs"
         },

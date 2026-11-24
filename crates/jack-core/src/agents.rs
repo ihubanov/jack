@@ -665,15 +665,86 @@ impl PluginAgent {
 /// [`ChildAgentFactory::model_refusal`] asks this same function which model to validate, so the
 /// name checked is by construction the name that runs — the call's own `model` when it gives one,
 /// the declared pin otherwise.
+///
+/// #674: `inherit` is a **sentinel**, not a model name, and it resolves to `None` — the same answer
+/// an omitted `model` gives. Before this the call's own `model` was returned verbatim, so
+/// `model: "inherit"` reached the provider as a literal model id and the spawn died on
+/// `HTTP 404 unknown model: inherit`. The frontmatter path already filtered the sentinel
+/// (`plugin_cmd.rs:427`); only the call's parameter leaked it, because both flow through here.
+///
+/// #674 criterion 2: the advertised parameter takes an **alias** (`sonnet`, `opus`, `haiku`) that
+/// "resolves through this deployment's ... `*_MODEL` variables"
+/// (`conformance/fixtures/tools/tools.json:31`), or a full model id. An alias with no such variable
+/// set is not a model this deployment has declared, and the same advertisement says what happens
+/// then: "the agent inherits the parent's model instead". So an unresolvable alias returns `None`,
+/// which is the inherit answer, and never a literal `sonnet` sent to the wire.
+///
+/// The variables are **Jack's own** (`JACK_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL`), not the observed
+/// CLI's vendor-namespaced ones: a shared name lets an unrelated tool's profile decide what Jack
+/// runs, which is #153 class 2 — the same defect #207 measured for the brain's URL. Only the
+/// *alias words* come from the capture; the env names are Jack's.
+///
+/// A full id is passed through **unresolved** — Jack keeps no catalogue of its own (`resolve_model`
+/// is explicit → `JACK_MODEL` → empty), so the gateway decides what it serves. Whether an id is
+/// actually served is checked by [`ChildAgentFactory::model_refusal`] at spawn.
 #[must_use]
-pub fn spawn_model<'a>(
-    spec: &'a SubagentSpec,
-    plugin_agents: &'a [PluginAgent],
-) -> Option<&'a str> {
-    spec.model.as_deref().or_else(|| {
-        plugin_agent(spec.subagent_type.as_deref(), plugin_agents)
-            .and_then(|agent| agent.model.as_deref())
-    })
+pub fn spawn_model(spec: &SubagentSpec, plugin_agents: &[PluginAgent]) -> Option<String> {
+    let chosen = spec
+        .model
+        .as_deref()
+        .or_else(|| {
+            plugin_agent(spec.subagent_type.as_deref(), plugin_agents)
+                .and_then(|agent| agent.model.as_deref())
+        })?
+        .trim();
+    if is_inherit_sentinel(chosen) {
+        return None;
+    }
+    resolve_model_alias(chosen, |key| jack_config::env_first_set(&[key]))
+}
+
+/// The env variable an alias resolves through (#674) — one of Jack's own per-alias names.
+///
+/// Only the three aliases the advertised schema names. Matching is case- and whitespace-tolerant
+/// because the value is written by a model in a tool call, not by a parser that normalised it.
+fn alias_env_key(model: &str) -> Option<&'static str> {
+    let name = model.trim();
+    if name.eq_ignore_ascii_case("sonnet") {
+        Some(jack_config::SONNET_MODEL_KEYS[0])
+    } else if name.eq_ignore_ascii_case("opus") {
+        Some(jack_config::OPUS_MODEL_KEYS[0])
+    } else if name.eq_ignore_ascii_case("haiku") {
+        Some(jack_config::HAIKU_MODEL_KEYS[0])
+    } else {
+        None
+    }
+}
+
+/// Resolve `model` against `lookup`, which supplies an environment variable's value.
+///
+/// Split from [`spawn_model`] so the resolution rule is testable without mutating the process
+/// environment: a test supplies its own `lookup` instead of racing other tests on `set_var`.
+///
+/// - an alias → its variable's value, or `None` when unset/blank ("inherits the parent's model")
+/// - a full model id → itself, unresolved
+fn resolve_model_alias(model: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    match alias_env_key(model) {
+        None => Some(model.to_string()),
+        Some(key) => lookup(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .filter(|value| !is_inherit_sentinel(value)),
+    }
+}
+
+/// Whether `model` is the `inherit` sentinel rather than a model name (#674).
+///
+/// Case-insensitive and whitespace-tolerant, because the value is written by a model in a tool call,
+/// not by a parser that normalised it: `"inherit"`, `"Inherit"` and `" inherit "` all mean "follow
+/// the lead". Anything else — including a real model whose name happens to contain the word — is a
+/// name and is passed through untouched.
+fn is_inherit_sentinel(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("inherit")
 }
 
 /// The plugin agent named `agent_type`, or `None` when the name is not a plugin agent.
@@ -1590,6 +1661,7 @@ impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
 /// where "its own context and tool allowlist" is realized (the child gets no parent history,
 /// and its advertised tools are narrowed by [`SubagentSpec::allowlist`]). A blanket impl lets
 /// a plain closure serve as a factory.
+#[async_trait]
 pub trait ChildAgentFactory: Send + Sync {
     /// Build the child agent for `spec`.
     fn build(&self, spec: &SubagentSpec) -> Agent;
@@ -1610,6 +1682,22 @@ pub trait ChildAgentFactory: Send + Sync {
     fn model_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
         None
     }
+
+    /// #674: resolve whatever [`model_refusal`](Self::model_refusal) needs, before it is asked.
+    ///
+    /// #622 fetched the endpoint's catalogue at session launch, because a frontmatter `model:` pin
+    /// was the only way to name a model, so a session-wide predicate could say in advance whether a
+    /// check would ever run. #674 makes that predicate false — the `Agent` call's own `model`
+    /// parameter names one per call — so a launch-time fetch would make every session, including one
+    /// that never spawns, pay a `GET /v1/models`. Fetching became unconditional even though the
+    /// check is still conditional.
+    ///
+    /// This seam restores the condition. It is awaited from the spawn path (which is already async)
+    /// immediately before [`model_refusal`], so a factory that needs no catalogue — the default, and
+    /// every embedder, stub and test — does nothing at all, and a live factory with a spawn naming no
+    /// model returns without dialing out. The first spawn that does name one pays a single request
+    /// and later spawns reuse the answer.
+    async fn prime_model_catalogue(&self, _spec: &SubagentSpec) {}
 }
 
 impl<F> ChildAgentFactory for F
@@ -2123,6 +2211,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // its whole run, which is the silent fallback this issue exists to remove. A factory with
         // no catalogue answers `None` (the trait default), so nothing is refused where nothing is
         // known.
+        // #674: let the factory resolve whatever the model check needs, now that a spawn has
+        // actually reached the boundary. A factory with no catalogue (the trait default) does
+        // nothing, and the live one dials only for a spawn that names a model — so a session that
+        // never spawns, or spawns only inheriting children, issues no request at all.
+        self.factory.prime_model_catalogue(&spec).await;
         if let Some(refusal) = self.factory.model_refusal(&spec) {
             if let Some(observer) = &self.observer {
                 observer.notice(&refusal);
@@ -3238,6 +3331,199 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(err, SubagentSpecError::UnknownIsolation("container".into()));
+    }
+
+    /// #674: `model: "inherit"` is a SENTINEL, and it must resolve to "follow the lead" — `None` —
+    /// rather than being forwarded to the provider as a literal model id.
+    ///
+    /// The live failure this pins: a background child spawned with `model: "inherit"` died on
+    /// `HTTP 404 unknown model: inherit`, because `spawn_model` returned the call's own parameter
+    /// verbatim and `ChildFactory::build` put it straight on the child's config.
+    #[test]
+    fn inherit_resolves_to_the_leads_model_not_a_literal_id() {
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "model": "inherit",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&spec, &[]),
+            None,
+            "`inherit` must mean follow the lead, never a model named `inherit`"
+        );
+    }
+
+    /// #674 criterion 1, second half: an OMITTED `model` and `inherit` are the same answer.
+    ///
+    /// They must agree because the fix defines inherit as the omitted case; if they diverged, one of
+    /// the two would still reach the provider.
+    #[test]
+    fn omitted_model_and_inherit_agree() {
+        let omitted = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look", "prompt": "look",
+        }))
+        .unwrap();
+        let inherit = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look", "prompt": "look", "model": "inherit",
+        }))
+        .unwrap();
+        assert_eq!(spawn_model(&omitted, &[]), spawn_model(&inherit, &[]));
+        assert_eq!(spawn_model(&omitted, &[]), None);
+    }
+
+    /// #674: the sentinel is written by a MODEL in a tool call, so its casing and padding are not
+    /// guaranteed. Every spelling that means "follow the lead" must resolve the same way.
+    #[test]
+    fn inherit_sentinel_tolerates_case_and_whitespace() {
+        for raw in ["inherit", "Inherit", "INHERIT", " inherit ", "inherit\n"] {
+            let spec = SubagentSpec::from_input(&serde_json::json!({
+                "description": "look",
+                "prompt": "look",
+                "model": raw,
+            }))
+            .unwrap();
+            assert_eq!(
+                spawn_model(&spec, &[]),
+                None,
+                "`{raw}` must be read as the inherit sentinel"
+            );
+        }
+    }
+
+    /// #674 criterion 2: a full model id is passed through **unresolved**, including one that
+    /// merely contains an alias's word.
+    ///
+    /// Jack keeps no catalogue — the gateway decides what it serves — so this function's job is to
+    /// forward a name, not to rewrite it. A filter that matched on a substring would silently
+    /// corrupt a legitimate model id.
+    #[test]
+    fn a_full_model_id_is_forwarded_verbatim() {
+        for raw in [
+            "gateway-sonnet-4-5",
+            "inherit-tuned-v2",
+            "sonnet-xl",
+            "local-model",
+        ] {
+            let spec = SubagentSpec::from_input(&serde_json::json!({
+                "description": "look",
+                "prompt": "look",
+                "model": raw,
+            }))
+            .unwrap();
+            assert_eq!(
+                spawn_model(&spec, &[]),
+                Some(raw.to_string()),
+                "a full model id must reach the provider unchanged, not be resolved here"
+            );
+        }
+    }
+
+    /// #674 criterion 2: an alias resolves through its per-alias variable, as the advertised
+    /// parameter says it does.
+    ///
+    /// The lookup is injected so this rule is testable without mutating the process environment and
+    /// racing other tests on `set_var`.
+    #[test]
+    fn an_alias_resolves_through_its_default_model_variable() {
+        let lookup = |key: &str| match key {
+            "JACK_DEFAULT_SONNET_MODEL" => Some("gateway-sonnet-1".to_string()),
+            "JACK_DEFAULT_OPUS_MODEL" => Some("  gateway-opus-1  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_model_alias("sonnet", lookup),
+            Some("gateway-sonnet-1".to_string())
+        );
+        // The value is trimmed: a trailing newline in an env var must not reach the wire.
+        assert_eq!(
+            resolve_model_alias("Opus", lookup),
+            Some("gateway-opus-1".to_string())
+        );
+        // `haiku` has no variable set here, and the docs then say the agent inherits.
+        assert_eq!(resolve_model_alias("haiku", lookup), None);
+    }
+
+    /// #674 criterion 2: an alias whose variable is **unset** does not fail at the provider as a
+    /// literal `sonnet`. It resolves to inherit, which is what the advertised parameter promises
+    /// ("a model id that is not configured here ... the agent inherits the parent's model instead").
+    ///
+    /// Measured against this deployment: the gateway serves 5 models and none of them is `sonnet`,
+    /// `opus`, `haiku` or `inherit`, so forwarding the alias is guaranteed to 404.
+    #[test]
+    fn an_alias_with_no_variable_inherits_instead_of_reaching_the_wire() {
+        let nothing_set = |_: &str| None;
+        for alias in ["sonnet", "opus", "haiku", " Sonnet "] {
+            assert_eq!(
+                resolve_model_alias(alias, nothing_set),
+                None,
+                "an unconfigured alias `{alias}` must inherit, not be sent as a model name"
+            );
+        }
+    }
+
+    /// #674: the sentinel in the FRONTMATTER pin resolves the same way as in the call.
+    ///
+    /// `plugin_cmd.rs:427` already filters it at load time, so this is the second line of defence
+    /// for a [`PluginAgent`] built by any other path — the spawn must not depend on the loader
+    /// having normalised it.
+    #[test]
+    fn an_inherit_frontmatter_pin_also_follows_the_lead() {
+        let pinned = PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates".into(),
+            system: "body".into(),
+            tools: None,
+            model: Some("inherit".into()),
+        };
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&spec, &[pinned]),
+            None,
+            "an `inherit` pin must follow the lead, not name a model"
+        );
+    }
+
+    /// #674: the call's own `model` still WINS over a declared pin, and that precedence is what the
+    /// fix must not disturb.
+    ///
+    /// With both set, the call's named value is the one that runs — and it is the one
+    /// `model_refusal` would validate, so the value checked stays the value applied.
+    #[test]
+    fn the_call_model_still_wins_and_the_pin_is_the_fallback() {
+        let pinned = PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates".into(),
+            system: "body".into(),
+            tools: None,
+            model: Some("cheap-model".into()),
+        };
+        let explicit = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+            "model": "explicit-model",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&explicit, std::slice::from_ref(&pinned)),
+            Some("explicit-model".to_string())
+        );
+        let pinning = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&pinning, &[pinned]),
+            Some("cheap-model".to_string())
+        );
     }
 
     #[test]

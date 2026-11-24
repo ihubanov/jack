@@ -6524,6 +6524,28 @@ fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let raw = read_full_request(&mut sock);
+            // #674: a spawn that NAMES a model makes the session fetch `GET /v1/models` before
+            // spawning, so it can refuse a model this endpoint does not serve. That request has no
+            // body, so it matches no child route and would otherwise be served as the next LEAD
+            // reply — shifting the whole script by one. Answer it as the JSON list it asks for and
+            // leave the log untouched: it is not a model turn, so no assertion should count it.
+            let head = String::from_utf8_lossy(&raw).to_string();
+            if head.starts_with("GET ") && head.contains("/v1/models") {
+                let ids: Vec<serde_json::Value> = script
+                    .children
+                    .iter()
+                    .map(|(model, _)| serde_json::json!({ "id": model }))
+                    .collect();
+                let list = serde_json::json!({ "data": ids }).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    list.len(),
+                    list
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
             let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
             let model = body
                 .get("model")
