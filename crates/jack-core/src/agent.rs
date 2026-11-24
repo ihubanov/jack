@@ -1139,6 +1139,37 @@ impl NotificationChannel {
         self.queue.lock_ok().len()
     }
 
+    /// The newest pending report's first line, **without** taking anything (#685).
+    ///
+    /// The pane shows a report whose turn is still running, but delivery must not change:
+    /// [`Self::drain`] stays the only consumer, so this only READS. It builds the header from the
+    /// typed fields — the same line [`Self::folded`] opens with — instead of calling
+    /// [`Self::render`], because the caller runs on a 100 ms tick and a monitor window's body is
+    /// bounded only by the evidence budget (#564); folding it ten times a second to paint one row
+    /// would copy the whole window for a string it then throws away.
+    #[must_use]
+    pub fn newest_headline(&self) -> Option<String> {
+        let queue = self.queue.lock_ok();
+        let newest = queue.last()?;
+        // #463: a monitor window is an `update`, not a completion — the status word is what tells
+        // the operator whether the watch is still running.
+        let status = if !newest.terminal {
+            "update"
+        } else if newest.is_error {
+            "failed"
+        } else {
+            "completed"
+        };
+        let marker = match newest.handle.kind {
+            SpawnKind::Subagent => REPORT_MARKER,
+            SpawnKind::Shell => SHELL_REPORT_MARKER,
+        };
+        Some(format!(
+            "{} {} (\"{}\") {status}]",
+            marker, newest.handle.id, newest.handle.description
+        ))
+    }
+
     /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
     /// carrying the child's output into the reply. `None` if that spawn left no report, or if the
     /// entry aged out of the bounded log (#564).

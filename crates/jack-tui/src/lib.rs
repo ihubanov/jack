@@ -46,6 +46,7 @@ pub mod herdr;
 pub mod highlight;
 pub mod keymap;
 pub mod model_picker;
+pub mod notice;
 pub mod path_complete;
 pub mod permission_dialog;
 pub mod question_dialog;
