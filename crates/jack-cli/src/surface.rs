@@ -240,7 +240,10 @@ mod tests {
         let names: Vec<&str> = withheld.iter().map(|(name, _)| name.as_str()).collect();
         assert!(names.contains(&"WebSearch"), "{names:?}");
         for node_tool in ["sage_recall", "sage_reflect", "sage_turn"] {
-            assert!(names.contains(&node_tool), "{node_tool} needs the node: {names:?}");
+            assert!(
+                names.contains(&node_tool),
+                "{node_tool} needs the node: {names:?}"
+            );
         }
         // Every withholding carries the reason the launch logs, never a bare name.
         assert!(withheld.iter().all(|(_, reason)| !reason.trim().is_empty()));

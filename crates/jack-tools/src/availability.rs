@@ -25,8 +25,7 @@ pub fn npx_on_path(path_var: Option<&str>) -> bool {
     let Some(path) = path_var else {
         return false;
     };
-    std::env::split_paths(path)
-        .any(|dir| NPX_NAMES.iter().any(|name| dir.join(name).is_file()))
+    std::env::split_paths(path).any(|dir| NPX_NAMES.iter().any(|name| dir.join(name).is_file()))
 }
 
 /// Whether `WebSearch` has a backend, given the configured endpoint and `PATH`.
