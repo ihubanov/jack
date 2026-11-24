@@ -58,6 +58,7 @@ crates/jack-cli/tests/sage_turn.rs
 crates/jack-cli/tests/cli_disposition.rs
 crates/jack-cli/tests/slash_dispatch.rs
 crates/jack-core/tests/provider_wire_turn.rs
+crates/jack-core/tests/empty_reply_686.rs
 
 # The provenance corpus and milestone evidence — observation records that pin Jack's behaviour
 # (#242 A). Evidence must never be edited to green a gate; it is excluded instead.
