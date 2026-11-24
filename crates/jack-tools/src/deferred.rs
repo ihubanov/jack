@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -457,6 +458,48 @@ pub struct LoadReport {
     pub names: Vec<String>,
     /// `Some(reason)` when the call could not rank.
     pub degraded: Option<String>,
+    /// What the load cost and how it was produced (#680). `None` for paths that do not
+    /// measure — the ungated [`DeferredState::load`], and every early return.
+    pub trace: Option<LoadTrace>,
+}
+
+/// Where one gated load's time went, and what it did (#680).
+///
+/// Recorded because #680 had to infer the preload's cost from an inter-line timestamp delta in
+/// the debug log. That delta measured 21 ms median on the benchmark host and 12,773 ms on a
+/// laptop for the same code path, so the inference could not separate the two. With this
+/// recorded, the next run reads the cost directly.
+#[derive(Debug, Clone, Default)]
+pub struct LoadTrace {
+    /// Wall time inside the embedder call.
+    pub embed_ms: u128,
+    /// Texts sent to the embedder, the query included; `0` when none ran.
+    pub embed_texts: usize,
+    /// Pool entries whose vector was already cached.
+    pub cache_hits: usize,
+    /// Pool entries that had to be embedded.
+    pub cache_misses: usize,
+    /// Entries in the collapsed shortlist.
+    pub shortlist: usize,
+    /// `"semantic"` when the embedder ranked, `"overlap"` when it fell back to tokens.
+    pub scorer: &'static str,
+    /// Wall time inside the stage-2 judge call; `0` when there was no gate.
+    pub gate_ms: u128,
+    /// Wall time for the whole gated load.
+    pub total_ms: u128,
+}
+
+/// What the last [`DeferredState::semantic_rank`] spent and saw (#680).
+///
+/// Stashed on [`Inner`] rather than threaded back through `shortlist`'s signature: the ranking
+/// already runs under a lock it takes itself, so a field costs no extra plumbing and keeps the
+/// scoring path's shape unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+struct SemanticCost {
+    embed_ms: u128,
+    texts: usize,
+    hits: usize,
+    misses: usize,
 }
 
 /// The deferred-tool state machine. Cheap to clone-share: all state is behind one mutex and
@@ -481,6 +524,15 @@ struct Inner {
     /// being scored against a vector of its old text.
     vectors: BTreeMap<String, Vec<f32>>,
     last_degraded: Option<String>,
+    /// What the last semantic ranking spent and saw (#680). Reset at the top of every
+    /// `shortlist`, so a caller that reads it after a token-overlap fallback does not read a
+    /// previous turn's numbers.
+    last_semantic: SemanticCost,
+    /// `"semantic"` when the embedder ranked, `"overlap"` when it fell back to tokens (#680).
+    last_scorer: &'static str,
+    /// The last gated load's measurement (#680), so the `--debug` line can print it after
+    /// `preload_gated` has already reduced the report to a `Selection`.
+    last_trace: Option<LoadTrace>,
 }
 
 impl DeferredState {
@@ -521,6 +573,9 @@ impl DeferredState {
                 idle,
                 vectors: BTreeMap::new(),
                 last_degraded: None,
+                last_semantic: SemanticCost::default(),
+                last_scorer: "none",
+                last_trace: None,
             })),
         }
     }
@@ -604,6 +659,15 @@ impl DeferredState {
         self.lock().loaded.clone()
     }
 
+    /// What the last gated load measured (#680), for the `--debug` line.
+    ///
+    /// Needed because [`preload_gated`](Self::preload_gated) returns a `Selection`, not the
+    /// `LoadReport` that carries the trace. `None` before any gated load has run.
+    #[must_use]
+    pub fn last_trace(&self) -> Option<LoadTrace> {
+        self.lock().last_trace.clone()
+    }
+
     /// Score `request` and preload, once per `key`.
     ///
     /// Calling twice with the same `key` is a no-op the second time: a request rebuilt within
@@ -655,6 +719,7 @@ impl DeferredState {
             return LoadReport {
                 names: Vec::new(),
                 degraded: inner.last_degraded.clone(),
+                trace: None,
             };
         };
         inner.last_degraded = None;
@@ -671,6 +736,7 @@ impl DeferredState {
         LoadReport {
             names,
             degraded: None,
+            trace: None,
         }
     }
 
@@ -692,17 +758,34 @@ impl DeferredState {
             return Ok(Vec::new());
         }
 
+        // #680: this call's numbers, not a previous turn's.
+        {
+            let mut inner = self.lock();
+            inner.last_semantic = SemanticCost::default();
+            inner.last_scorer = "none";
+        }
+
         let ranked = match embedder {
             Some(embedder) => self.semantic_rank(query, &pool, &cached, embedder).await,
             None => None,
         };
         let ranked = match ranked {
-            Some(ranked) => ranked,
+            Some(ranked) => {
+                self.lock().last_scorer = "semantic";
+                ranked
+            }
             None => {
                 // No semantic answer: token overlap is a coarser instrument but a real one.
-                let inner = self.lock();
-                match inner.relevance.rank(query, &pool) {
-                    Some(ranked) => ranked.into_iter().map(|(idx, _)| idx).collect(),
+                let overlap = {
+                    let inner = self.lock();
+                    inner.relevance.rank(query, &pool)
+                };
+                match overlap {
+                    Some(ranked) => {
+                        let mut inner = self.lock();
+                        inner.last_scorer = "overlap";
+                        ranked.into_iter().map(|(idx, _)| idx).collect()
+                    }
                     None => return Err("relevance unavailable".to_string()),
                 }
             }
@@ -733,9 +816,23 @@ impl DeferredState {
             }
         }
 
-        let vectors = embedder.embed(&texts).await?;
+        // #680: time the embedder call alone. It is the only network call on this path, so it
+        // must be separable from the scoring loop that follows.
+        let started = Instant::now();
+        let embedded = embedder.embed(&texts).await;
+        let embed_ms = started.elapsed().as_millis();
+        let vectors = embedded?;
         if vectors.len() != texts.len() {
             return None;
+        }
+        {
+            let mut inner = self.lock();
+            inner.last_semantic = SemanticCost {
+                embed_ms,
+                texts: texts.len(),
+                hits: keys.len() - missing.len(),
+                misses: missing.len(),
+            };
         }
         let query_vec = vectors[0].clone();
         let fresh: BTreeMap<String, Vec<f32>> = missing
@@ -799,6 +896,15 @@ impl DeferredState {
                 .clamp(1, inner.policy.hard_max_results)
         };
 
+        // #680: the whole gated load, end to end, so the line can report what the preload cost
+        // rather than leaving it to be inferred from an inter-line delta.
+        let load_started = Instant::now();
+        let mut gate_ms: u128 = 0;
+        // An early return must not leave the PREVIOUS load's numbers readable: the caller logs
+        // whatever `last_trace` holds, so a stale trace would report a measurement this load
+        // never made.
+        self.lock().last_trace = None;
+
         let shortlist = match self.shortlist(query, embedder).await {
             Ok(list) => list,
             Err(reason) => {
@@ -806,6 +912,7 @@ impl DeferredState {
                 return LoadReport {
                     names: Vec::new(),
                     degraded: Some(reason),
+                    trace: None,
                 };
             }
         };
@@ -814,6 +921,7 @@ impl DeferredState {
             return LoadReport {
                 names: Vec::new(),
                 degraded: None,
+                trace: None,
             };
         }
 
@@ -836,7 +944,10 @@ impl DeferredState {
                             .collect(),
                     }
                 };
-                match gate.judge(&ctx).await {
+                let judge_started = Instant::now();
+                let verdict = gate.judge(&ctx).await;
+                gate_ms = judge_started.elapsed().as_millis();
+                match verdict {
                     Some(probs) if probs.len() == shortlist.len() => {
                         let mut survivors: Vec<(usize, f64)> = probs
                             .into_iter()
@@ -882,9 +993,21 @@ impl DeferredState {
             inner.loaded.insert(String::clone(name));
             inner.idle.insert(String::clone(name), 0);
         }
+        let trace = LoadTrace {
+            embed_ms: inner.last_semantic.embed_ms,
+            embed_texts: inner.last_semantic.texts,
+            cache_hits: inner.last_semantic.hits,
+            cache_misses: inner.last_semantic.misses,
+            shortlist: shortlist.len(),
+            scorer: inner.last_scorer,
+            gate_ms,
+            total_ms: load_started.elapsed().as_millis(),
+        };
+        inner.last_trace = Some(trace.clone());
         LoadReport {
             names: kept,
             degraded: None,
+            trace: Some(trace),
         }
     }
 
@@ -1774,6 +1897,148 @@ mod tests {
             )
             .await;
         assert_eq!(report.names, vec!["pdf_merge".to_string()]);
+    }
+
+    /// #680: a real gated load reports what it did, and the numbers are not placeholders.
+    #[tokio::test]
+    async fn a_gated_load_reports_its_cost_and_what_it_did() {
+        let st = state(pool());
+        let report = st
+            .load_gated(
+                "combine documents",
+                Some(5),
+                Framing::ModelDiscovery,
+                "combine documents",
+                Some(&ConceptEmbedder),
+                None,
+            )
+            .await;
+        let trace = report.trace.expect("a gated load measures itself");
+
+        // The embedder RAN: one query plus every pool entry that was not cached yet.
+        assert_eq!(trace.scorer, "semantic", "the embedder answered this query");
+        assert_eq!(trace.cache_misses, 4, "a cold cache must embed the pool");
+        assert_eq!(trace.cache_hits, 0, "nothing was cached before the first load");
+        assert_eq!(
+            trace.embed_texts,
+            5,
+            "the query plus four uncached tools go in one call"
+        );
+        // The whole load is at least as long as the parts it contains. Asserting `>=` rather
+        // than a floor in milliseconds: a test harness is fast and a wall-clock floor would be
+        // a flake. What matters is that the fields are wired to a real clock at all, which the
+        // cache and scorer assertions above already pin down.
+        assert!(
+            trace.total_ms >= trace.embed_ms,
+            "total {} must cover the embedder's {}",
+            trace.total_ms,
+            trace.embed_ms
+        );
+        assert_eq!(trace.gate_ms, 0, "no gate was supplied, so nothing was judged");
+        assert_eq!(trace.shortlist, 1, "one capability matched");
+    }
+
+    /// #680: the second load of the same catalogue reads its vectors from the cache.
+    #[tokio::test]
+    async fn a_second_load_reports_cache_hits_not_a_re_embed() {
+        let st = state(pool());
+        let first = st
+            .load_gated(
+                "combine documents",
+                Some(5),
+                Framing::ModelDiscovery,
+                "combine documents",
+                Some(&ConceptEmbedder),
+                None,
+            )
+            .await
+            .trace
+            .expect("measured");
+        assert_eq!(first.cache_misses, 4);
+
+        let second = st
+            .load_gated(
+                "split the pages",
+                Some(5),
+                Framing::ModelDiscovery,
+                "split the pages",
+                Some(&ConceptEmbedder),
+                None,
+            )
+            .await
+            .trace
+            .expect("measured");
+        assert_eq!(
+            second.cache_misses, 0,
+            "the pool is unchanged, so every vector is already cached"
+        );
+        assert_eq!(second.cache_hits, 4);
+        assert_eq!(
+            second.embed_texts, 1,
+            "only the new query needs embedding on a warm cache"
+        );
+    }
+
+    /// #680: the token-overlap fallback is labelled as such, so a log reader is not told the
+    /// embedder answered when it did not.
+    #[tokio::test]
+    async fn the_token_overlap_fallback_is_labelled_and_measured_as_no_embed() {
+        let report = state(pool())
+            .load_gated("pdf", Some(5), Framing::ModelDiscovery, "pdf", None, None)
+            .await;
+        let trace = report.trace.expect("a gated load measures itself even with no embedder");
+        assert_eq!(trace.scorer, "overlap");
+        assert_eq!(trace.embed_ms, 0, "no embedder, so no embedder time");
+        assert_eq!(trace.embed_texts, 0);
+        assert_eq!(trace.cache_hits + trace.cache_misses, 0);
+    }
+
+    /// #680: the ungated `load` does not pretend to have measured.
+    #[tokio::test]
+    async fn the_ungated_load_reports_no_trace() {
+        let report = state(pool()).load("pdf", Some(5));
+        assert!(
+            report.trace.is_none(),
+            "`load` is the sync path and times nothing; a trace here would be fabricated"
+        );
+    }
+
+    /// #680: a load that returns before measuring must not leave the PREVIOUS trace readable.
+    #[tokio::test]
+    async fn an_unmeasured_load_clears_the_previous_trace() {
+        let st = state(pool());
+        st.load_gated(
+            "combine documents",
+            Some(5),
+            Framing::ModelDiscovery,
+            "combine documents",
+            Some(&ConceptEmbedder),
+            None,
+        )
+        .await;
+        assert!(
+            st.last_trace().is_some(),
+            "precondition: a real measurement is on the state"
+        );
+
+        // The same state, the same query, but with no embedder: token overlap finds nothing
+        // here, so the shortlist is empty and the load returns before it can time anything.
+        let report = st
+            .load_gated(
+                "combine documents",
+                Some(5),
+                Framing::ModelDiscovery,
+                "combine documents",
+                None,
+                None,
+            )
+            .await;
+        assert!(report.names.is_empty(), "precondition: nothing matched");
+        assert!(report.trace.is_none(), "nothing to measure");
+        assert!(
+            st.last_trace().is_none(),
+            "a stale trace here would report a measurement this load never made"
+        );
     }
 
     #[tokio::test]

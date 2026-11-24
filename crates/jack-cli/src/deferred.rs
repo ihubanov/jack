@@ -21,7 +21,7 @@ use jack_dynmem::{Effort, JudgeProvision, JudgeTransport, YesNoCheck};
 use jack_provider::ToolDefinition;
 use jack_tools::{
     DeferredPolicy, DeferredState, DeferredTool, Embedder, FindTools, Gate, GateContext,
-    TokenOverlap, ToolSet,
+    LoadTrace, TokenOverlap, ToolSet,
 };
 
 /// One batched, low-effort gate call for a whole shortlist (§8).
@@ -166,6 +166,13 @@ impl ToolSelector for DeferredSelector {
         // stubs, and whether the scorer degraded. With no instrumentation armed this is a
         // no-op (the sink is absent), so the turn path is unchanged.
         jack_provider::debug::log(&preload_line(&out, selection.stubs.len()));
+        // #680: what the preload COST and what it did. A separate line rather than extra
+        // fields on the one above, so the existing shape stays stable for readers and tests
+        // that parse it. Absent when the load returned before measuring (degraded, or an
+        // empty shortlist), which is itself the signal that nothing was timed.
+        if let Some(trace) = self.state.last_trace() {
+            jack_provider::debug::log(&preload_trace_line(&trace));
+        }
         out
     }
 
@@ -198,6 +205,28 @@ fn preload_line(out: &ToolSelection, stub_count: usize) -> String {
         out.loaded.iter().cloned().collect::<Vec<_>>().join(","),
         stub_count,
         out.degraded.as_deref().unwrap_or("-"),
+    )
+}
+
+/// The `--debug` measurement line for one preload (#680).
+///
+/// Separate from [`preload_line`] so that line's shape stays stable, and so the numbers are
+/// greppable as one record: what the whole load cost, how much of that was the embedder and how
+/// much the stage-2 judge, whether the vectors came from cache, and which scorer answered. Kept
+/// as a pure `String` builder for the same reason as `preload_line` — the claim is testable
+/// without reading a process-global log.
+fn preload_trace_line(trace: &LoadTrace) -> String {
+    format!(
+        "tool-preload-timing total_ms={} embed_ms={} gate_ms={} embed_texts={} \
+         cache_hits={} cache_misses={} shortlist={} scorer={}",
+        trace.total_ms,
+        trace.embed_ms,
+        trace.gate_ms,
+        trace.embed_texts,
+        trace.cache_hits,
+        trace.cache_misses,
+        trace.shortlist,
+        trace.scorer,
     )
 }
 
@@ -902,6 +931,36 @@ mod tests {
         assert!(
             line.starts_with("tool-preload loaded=[") && line.ends_with("stubs=1 degraded=-"),
             "the preload line's shape changed: {line:?}"
+        );
+    }
+
+    /// #680: the timing line is its own record, and it does NOT masquerade as the preload line.
+    ///
+    /// The two are adjacent in the log, so a reader that greps `tool-preload ` must still find
+    /// only the claim line: the measurement starts `tool-preload-timing`, which shares the
+    /// prefix up to `-` and not the space.
+    #[test]
+    fn the_timing_line_is_a_separate_greppable_record() {
+        let trace = LoadTrace {
+            embed_ms: 12,
+            embed_texts: 5,
+            cache_hits: 3,
+            cache_misses: 4,
+            shortlist: 2,
+            scorer: "semantic",
+            gate_ms: 7,
+            total_ms: 19,
+        };
+        let line = preload_trace_line(&trace);
+        assert_eq!(
+            line,
+            "tool-preload-timing total_ms=19 embed_ms=12 gate_ms=7 embed_texts=5 \
+             cache_hits=3 cache_misses=4 shortlist=2 scorer=semantic",
+            "every measurement is named, so the next run can read them without guessing"
+        );
+        assert!(
+            !line.starts_with("tool-preload "),
+            "the timing line must not be picked up by readers of the claim line: {line:?}"
         );
     }
 
