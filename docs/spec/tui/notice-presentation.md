@@ -56,11 +56,16 @@ Surveyed in this tree (`crates/jack-cli/src/interactive.rs`, anchors as of this 
 
 | # | What | Where |
 | --- | --- | --- |
-| 1 | the queue the dispatcher deposits into | `let (reports_inbox, relay_reports)` at `:963` |
-| 2 | the pane-bound notice list | `let mut pending_child_notices` at `:2238` |
-| 3 | its only producer: a report rendered line-by-line into that list | `:2285` |
-| 4 | the queue is drained **only after** the turn's requests complete | `for report in reports_inbox.drain()` at `:2273`, inside the post-turn branch that first asks if the operator is idle |
-| 5 | the list is emitted to the pane **only after** the turn | `for line in pending_child_notices.drain(..)` at `:3107` |
+| 1 | the queue the dispatcher deposits into | `let (reports_inbox, relay_reports)` at `:965` |
+| 2 | the pane-bound notice list | `let mut pending_child_notices` at `:2269` |
+| 3 | its only producer: a report rendered line-by-line into that list | `pending_child_notices.extend` at `:2316` |
+| 4 | the queue is drained **only after** the turn's requests complete | `for report in reports_inbox.drain()` at `:2304`, inside the post-turn branch that first asks if the operator is idle |
+| 5 | the list is emitted to the pane **only after** the turn | `for line in pending_child_notices.drain(..)` at `:3139` |
+
+Anchors are line numbers in `interactive.rs` as of this branch, and they are the weakest part of
+this page: a rebase onto a moved `main` shifted every one of them once already, which is how the
+first draft came to cite a `/help` table and a `TeamInbox` constructor as the drain sites. Each
+row's code is therefore given verbatim beside the number — **match on the code, not the line.**
 
 So the pane copy of anything the lead's turn learns about is structurally post-turn: a monitor that
 reports a second into a 40-second turn becomes a row 39 seconds late. That is the whole defect —
