@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::ledger::{self, ReadLedger};
 use crate::notebook;
+use crate::outside_read::SessionScope;
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default cap on lines returned (observed description: "reads up to 2000 lines").
@@ -38,9 +39,14 @@ pub(crate) const PDF_MAX_PAGES: usize = 20;
 pub(crate) const LINE_PREFIX: bool = true;
 
 /// The `Read` tool. Records each successfully-read path in the session ledger so `Edit`/`Write`
-/// can enforce the read-before-edit precondition.
+/// can enforce the read-before-edit precondition, and consults that same ledger for the paths this
+/// session's own tools wrote (#680).
 pub struct Read {
     ledger: ReadLedger,
+    /// #680: what this instance admits outside the workspace — the pre-#680 rule plus the two
+    /// narrow widenings ([`SessionScope`]). A `Read::new` in a test carries the closed form, so it
+    /// behaves exactly as it did before this issue.
+    scope: SessionScope,
     description: String,
 }
 
@@ -57,9 +63,37 @@ impl Read {
     /// A `Read` tool whose description is rendered for `env`.
     #[must_use]
     pub fn with_env(ledger: ReadLedger, env: &crate::description::DescriptionEnv) -> Self {
+        Self::with_scope(ledger, env, SessionScope::in_scope_only())
+    }
+
+    /// A `Read` tool whose description is rendered for `env`, admitting what `scope` admits
+    /// (#680).
+    ///
+    #[must_use]
+    pub fn with_scope(
+        ledger: ReadLedger,
+        env: &crate::description::DescriptionEnv,
+        scope: SessionScope,
+    ) -> Self {
         Self {
             ledger,
+            scope,
             description: crate::description::read(env),
+        }
+    }
+
+    /// Record `path` as read, so a later `Edit`/`Write` is licensed (#41).
+    ///
+    /// #680: ONLY a path the pre-#680 scope already admitted is recorded. The ledger's whole use is
+    /// to license a write, and `Write`/`Edit` have no scope gate of their own — they refuse an
+    /// out-of-workspace file precisely because the `Read` that would have licensed it was refused.
+    /// So recording a read that the new switch (or the created set) let in would widen the WRITE
+    /// surface as a side effect of widening the read one, which this issue does not do. The
+    /// consequence is stated rather than papered over: with the switch on you may read
+    /// `/etc/nginx/nginx.conf`, and editing it still refuses with the read-before-write message.
+    fn record_read(&self, ctx: &ToolContext, path: &std::path::Path) {
+        if self.scope.in_scope_explicitly(ctx, path) {
+            ledger::record(&self.ledger, path);
         }
     }
 }
@@ -155,7 +189,11 @@ impl Tool for Read {
         // and outside every `--add-dir` root is refused HERE, in the tool — so a permission
         // bypass (`--no-guardrails`) cannot implicitly widen it. A path that does
         // not exist falls through to the documented "File does not exist" message below.
-        if path.exists() && !ctx.permits_read(&path) {
+        //
+        // #680: `self.scope` is the same rule plus two narrow widenings — a path this session's
+        // own tools wrote (always), and any out-of-scope path when `JACK_OUTSIDE_READ` is on. The
+        // message shape is unchanged, because it is the one the model and two suites pin.
+        if path.exists() && !self.scope.admits(ctx, &path) {
             return Outcome::error(format!(
                 "Read: {display} is outside the session's workspace. \
                  Restart with --add-dir on the directory to allow reading it."
@@ -168,7 +206,7 @@ impl Tool for Read {
         if jack_bridge::is_document_path(&path) {
             return match std::fs::read(&path) {
                 Ok(bytes) => {
-                    ledger::record(&self.ledger, &path);
+                    self.record_read(ctx, &path);
                     Outcome::Ok {
                         content: jack_bridge::document_read_result("PDF", &display, bytes.len()),
                         data: Some(jack_bridge::pdf_tool_use_result(
@@ -194,7 +232,7 @@ impl Tool for Read {
             // pre-existing rule. A bounded payload produced a marker, not the content, so it does
             // not license a later `Edit` the way a real read does.
             if matches!(&outcome, Outcome::Ok { data: Some(_), .. }) {
-                ledger::record(&self.ledger, &path);
+                self.record_read(ctx, &path);
             }
             return outcome;
         }
@@ -205,7 +243,7 @@ impl Tool for Read {
         if file_len > crate::scan::READ_MAX_INLINE_BYTES && !notebook::is_notebook_path(&path) {
             // A binary this large is not text: report it as such instead of decoding garbage.
             if let Some(notice) = binary_notice(&path, &display) {
-                ledger::record(&self.ledger, &path);
+                self.record_read(ctx, &path);
                 return Outcome::Ok {
                     content: notice,
                     data: Some(json!({
@@ -215,7 +253,7 @@ impl Tool for Read {
                     })),
                 };
             }
-            ledger::record(&self.ledger, &path);
+            self.record_read(ctx, &path);
             let (mut numbered, raw_slice, num_lines, start, total_lines, complete) =
                 window_streamed(&path, &input);
             // The line total is a lower bound once the scan stops early, and a lower bound must
@@ -262,7 +300,7 @@ impl Tool for Read {
         // `<system-reminder>` stay exactly where they were for every path.
         if notebook::is_notebook_path(&path) {
             if let Some(decoded) = notebook::parse(&raw) {
-                ledger::record(&self.ledger, &path);
+                self.record_read(ctx, &path);
                 let budget = jack_context::payload_budget_from_env();
                 let rendered = notebook::render(&display, &decoded, budget);
                 // The SAME window as a text file, over the RENDERED text: `offset`/`limit` count
@@ -288,7 +326,7 @@ impl Tool for Read {
         }
 
         // A successful read marks the file as read for this session.
-        ledger::record(&self.ledger, &path);
+        self.record_read(ctx, &path);
 
         if raw.is_empty() {
             // §1.4: an empty (or offset-past-end) file yields a warning reminder as content.

@@ -1183,6 +1183,13 @@ pub async fn run_interactive(
         .and_then(jack_core::PermissionMode::parse)
         .filter(|mode| *mode != jack_core::PermissionMode::BypassPermissions)
         .unwrap_or(jack_core::PermissionMode::Default);
+    // #680: the out-of-workspace read gate, resolved ONCE here from the switch and the launch's
+    // mode. The live `shift+tab` toggle does not re-resolve it — it only ever widens
+    // (`default` -> `bypassPermissions`), both of which already allow unprompted tool use, so a
+    // re-resolution could only ever agree with this answer.
+    set.set_outside_read_gate(&jack_tools::OutsideRead::from_env(
+        crate::turn::read_gate_posture(base_mode),
+    ));
     let policy: Arc<dyn PermissionEngine> =
         Arc::new(crate::turn::engine_from_env(base_mode, allowed_tools));
     // T-40: the session's LIVE permission mode, shared between the permission engine (read on

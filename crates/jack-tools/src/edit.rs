@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::file_history::SessionHistory;
-use crate::ledger::{self, ReadLedger};
+use crate::ledger::{self, CreatedPaths, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
 const NOT_READ: &str =
@@ -29,6 +29,8 @@ const NOT_READ: &str =
 /// `Read` numbers its output (#304), so the two tools' guidance cannot disagree.
 pub struct Edit {
     ledger: ReadLedger,
+    /// #680: the session's created-path set — see `Write::with_created`.
+    created: CreatedPaths,
     /// The session's file-edit history, if this tool set is wired to one. When present, the file's
     /// pre-edit bytes are captured before the write so `/rewind` can restore it (#232).
     history: Option<Arc<SessionHistory>>,
@@ -50,9 +52,17 @@ impl Edit {
     pub fn with_env(ledger: ReadLedger, env: &crate::description::DescriptionEnv) -> Self {
         Self {
             ledger,
+            created: crate::ledger::new_created(),
             history: None,
             description: crate::description::edit(env),
         }
+    }
+
+    /// Share the session's created-path set (#680).
+    #[must_use]
+    pub fn with_created(mut self, created: CreatedPaths) -> Self {
+        self.created = created;
+        self
     }
 
     /// Attach the session file-edit history, so each edit snapshots the file's pre-edit bytes.
@@ -150,6 +160,10 @@ impl Tool for Edit {
         if let Err(err) = std::fs::write(&path, &updated) {
             return Outcome::error(format!("Edit: {file_path}: {err}"));
         }
+        // #680: the session made this file, so reading it back is not a boundary crossing. The file
+        // already existed (it was read above), which is exactly why this record is about *writes*
+        // rather than about existence: the session's own edit is the claim.
+        crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
 
         // Best-effort single-hunk patch (exact multi-hunk `lines` are un-pinned, spec §5).
         let line_no = original

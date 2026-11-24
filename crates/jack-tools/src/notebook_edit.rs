@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::ledger::{self, ReadLedger};
+use crate::ledger::{self, CreatedPaths, ReadLedger};
 use crate::notebook::{self, Cell, Notebook};
 use crate::{Outcome, Tool, ToolContext};
 
@@ -72,13 +72,25 @@ impl Mode {
 /// The `NotebookEdit` tool.
 pub struct NotebookEdit {
     ledger: ReadLedger,
+    /// #680: the session's created-path set — a notebook this tool edits is one the session made.
+    created: CreatedPaths,
 }
 
 impl NotebookEdit {
     /// A `NotebookEdit` sharing the session's [`ReadLedger`] with `Read`/`Edit`/`Write`.
     #[must_use]
     pub fn new(ledger: ReadLedger) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            created: crate::ledger::new_created(),
+        }
+    }
+
+    /// Share the session's created-path set (#680).
+    #[must_use]
+    pub fn with_created(mut self, created: CreatedPaths) -> Self {
+        self.created = created;
+        self
     }
 }
 
@@ -451,6 +463,8 @@ impl Tool for NotebookEdit {
             return Outcome::error(format!("NotebookEdit: {notebook_path}: {err}"));
         }
         ledger::record(&self.ledger, &path);
+        // #680: the session made this notebook, so reading it back is not a boundary crossing.
+        crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
 
         Outcome::ok_with_data(
             summary,
