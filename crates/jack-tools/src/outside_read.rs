@@ -249,7 +249,10 @@ pub fn created_paths_named_by(command: &str, cwd: &Path) -> Vec<std::path::PathB
         // Strip the punctuation a shell would have consumed at the token's ENDS only; a quote or
         // operator in the middle means this token is an expression, not a plain path.
         let token = raw.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '(' | ')' | ';' | ',' | '|' | '&' | '>' | '<')
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | ';' | ',' | '|' | '&' | '>' | '<'
+            )
         });
         if token.is_empty() || token.starts_with('-') {
             continue;
@@ -257,8 +260,20 @@ pub fn created_paths_named_by(command: &str, cwd: &Path) -> Vec<std::path::PathB
         if token.chars().any(|c| {
             matches!(
                 c,
-                '$' | '*' | '?' | '{' | '}' | '%' | '`' | '\\' | '"' | '\'' | '=' | '|' | '&'
-                    | '>' | '<'
+                '$' | '*'
+                    | '?'
+                    | '{'
+                    | '}'
+                    | '%'
+                    | '`'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '='
+                    | '|'
+                    | '&'
+                    | '>'
+                    | '<'
             )
         }) {
             continue;
@@ -353,7 +368,10 @@ mod tests {
         std::fs::write(&made, b"png").expect("write");
 
         let created = ledger::new_created();
-        assert_eq!(ledger::record_created(&created, std::slice::from_ref(&made)), 1);
+        assert_eq!(
+            ledger::record_created(&created, std::slice::from_ref(&made)),
+            1
+        );
 
         let scope = SessionScope::new(created, OutsideRead::closed());
         assert!(scope.admits(&ctx(&root), &made));

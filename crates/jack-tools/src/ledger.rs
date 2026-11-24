@@ -91,7 +91,10 @@ pub fn record_created(created: &CreatedPaths, paths: &[PathBuf]) -> usize {
     let mut added = 0;
     for raw in paths.iter().filter(|p| p.exists()) {
         let path = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
-        if guard.iter().any(|seen| path != *seen && path.starts_with(seen)) {
+        if guard
+            .iter()
+            .any(|seen| path != *seen && path.starts_with(seen))
+        {
             continue;
         }
         if guard.insert(path) {
@@ -113,7 +116,7 @@ pub fn created(created: &CreatedPaths, path: &std::path::Path) -> bool {
     let guard = created.lock().unwrap_or_else(|e| e.into_inner());
     guard.contains(path)
         || guard.contains(&target)
-        || guard
-            .iter()
-            .any(|seen| target.starts_with(seen) || seen.canonicalize().is_ok_and(|c| target.starts_with(c)))
+        || guard.iter().any(|seen| {
+            target.starts_with(seen) || seen.canonicalize().is_ok_and(|c| target.starts_with(c))
+        })
 }
