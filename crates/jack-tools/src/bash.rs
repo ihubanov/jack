@@ -232,6 +232,46 @@ pub(crate) fn apply_scratch_tmpdir(cmd: &mut Command, dir: Option<&Path>) {
     }
 }
 
+/// #680: the environment variable that carries a command's **script text** into its shell.
+///
+/// The text used to ride in the wrapper's argv (`$SHELL -c '<script>'`), which put the script in
+/// `/proc/<pid>/cmdline` for the whole time it ran. `pkill -f`/`killall`/`kill %1` match that
+/// cmdline, so a command whose own text contains the pattern it sweeps — `pkill -9 -f "xargs -P 14"`,
+/// `killall tesseract` — matched **Jack's own wrapper shell** and killed the shell running it. The
+/// process-group work (#396/#431) cannot help: the wrapper *is* the process being matched, and it is
+/// inside the group the sweep signals. The call then died by signal, so `status.code()` was `None`
+/// and the tool reported `Exit code -1` with no output — the failure note 35792 counted 18 times.
+const SCRIPT_ENV: &str = "JACK_BASH_SCRIPT";
+
+/// #680: the one-line program every command shell is started with, in place of the script.
+///
+/// It is a **fixed literal**: it never contains a caller's command, so no sweep can match it. The
+/// script is taken out of the environment into a shell variable and `JACK_BASH_SCRIPT` is cleared
+/// **before** the caller's script runs, so the caller cannot observe the carrier; the variable is
+/// then `eval`'d, which re-creates exactly the binding the script had inside `-c` (same `$0`, same
+/// `$#`, same unquoted text), which is what keeps spec §2-§4 and the `invoke-bash*` fixtures
+/// byte-identical for ordinary commands.
+///
+/// Two residual differences are accepted and recorded rather than hidden: the helper shell variable
+/// `__jack_bash_script` is visible to the command while it runs (it is a shell variable, NOT argv,
+/// so it cannot be matched by a cmdline sweep), and a shell that prints its own position in a
+/// diagnostic prints `(eval):1:` where it printed `zsh:1:` (zsh only; no fixture pins that text).
+const SCRIPT_PROGRAM: &str =
+    "__jack_bash_script=$JACK_BASH_SCRIPT; unset JACK_BASH_SCRIPT; eval \"$__jack_bash_script\"";
+
+/// #680: start `cmd` on `script` with the **script text carried out of band**, never in argv.
+///
+/// One helper for both spawn sites (foreground [`run`], [`spawn_background`]) for the same reason
+/// [`apply_scratch_tmpdir`] is one: two call sites that each built `-c` themselves could drift, and
+/// the invariant here — "no caller text is ever in the wrapper's argv" — has to hold everywhere a
+/// command is started or it does not hold at all.
+///
+/// The env write is safe for confinement: `apply_confinement` only arms pre-exec hooks on `cmd`, and
+/// the environment is fixed at exec, so the layers act on the same shell they always did.
+pub(crate) fn apply_script_carrier(cmd: &mut Command, script: &str) {
+    cmd.env(SCRIPT_ENV, script).arg("-c").arg(SCRIPT_PROGRAM);
+}
+
 /// Apply confinement to `cmd` and return the **honest** layer report for the tool result.
 ///
 /// The backend is chosen by cfg: the native [`LinuxSandbox`](jack_sandbox::LinuxSandbox) when this
@@ -769,9 +809,9 @@ fn spawn_background(
     };
 
     let mut spawn = Command::new(shell);
+    // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
+    apply_script_carrier(&mut spawn, command);
     spawn
-        .arg("-c")
-        .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
@@ -909,9 +949,9 @@ fn run(
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
+    // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
+    apply_script_carrier(&mut spawn, command);
     spawn
-        .arg("-c")
-        .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1521,6 +1561,75 @@ mod tests {
     async fn missing_command_is_an_error() {
         let out = Bash::new().call(json!({}), &ctx()).await;
         assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    /// #680: a command whose own text matches a process sweep must survive that sweep and return
+    /// its own output.
+    ///
+    /// The wrapper used to be `$SHELL -c "<the command>"`, so the command's text lived in the
+    /// wrapper shell's own `/proc/<pid>/cmdline`, and `pkill -f`/`killall`/`kill %1` matched the
+    /// very shell running the sweep. That shell died by signal, `status.code()` was `None`, and the
+    /// tool reported `Exit code -1` with no output — note 35792 counted 18 of those in 48 trials.
+    ///
+    /// The token is unique to this run, so nothing but this command can carry it; the sweep is
+    /// pointed at a pattern no other process matches, which keeps the test deterministic and
+    /// independent of the host having real `tesseract`/`xargs` processes. With the pre-fix wrapper
+    /// the call returns `Exit code -1` and `survived-…` never appears.
+    #[tokio::test]
+    async fn a_command_survives_its_own_self_matching_sweep() {
+        let token = format!(
+            "jack680-self-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        // `2>/dev/null` because a sweep that matches nothing exits non-zero by design; the point is
+        // that the shell reaches the `echo` at all.
+        let command = format!("pkill -9 -f '{token}' 2>/dev/null; echo survived-{token}");
+        let out = Bash::new()
+            .call(json!({ "command": command }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    content.contains(&format!("survived-{token}")),
+                    "the sweep killed its own shell: content={content:?}"
+                );
+                let data = data.expect("structured data");
+                assert_eq!(data["stdout"], format!("survived-{token}\n"));
+                assert_eq!(data["stderr"], "");
+            }
+            other => panic!("the self-matching sweep killed the wrapper shell: {other:?}"),
+        }
+    }
+
+    /// #680: the same invariant without `pkill` — the decisive, fully deterministic witness.
+    ///
+    /// `pkill -f` decides by reading `/proc/<pid>/cmdline`, so this asserts the property directly:
+    /// the command's own text must not appear in the wrapper shell's argv. Under the pre-fix
+    /// wrapper the captured argv *is* the script, so the assertion fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_command_text_is_not_in_the_wrapper_shells_argv() {
+        let out = Bash::new()
+            .call(
+                json!({ "command": "tr '\\0' '\\n' < /proc/$$/cmdline" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let data = data.expect("structured data");
+                let argv = data["stdout"].as_str().unwrap_or_default();
+                assert!(
+                    !argv.contains("/proc/$$/cmdline"),
+                    "the command text rode in the wrapper shell's argv: {argv:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 
     /// #504: the guard is wired into `Bash::call`, not merely tested as a pure rule. The redirect
