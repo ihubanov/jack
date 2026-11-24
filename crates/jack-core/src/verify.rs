@@ -230,7 +230,6 @@ impl Default for VerificationSettings {
             max_refusals: DEFAULT_MAX_REFUSALS,
             stop_gate_relay: false,
             refusal_evidence: false,
-            // #680 lever 2 (2): off, so this row measures the shipped path.
             skip_verified: false,
         }
     }
