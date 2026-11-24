@@ -2904,7 +2904,9 @@ done"#
         };
         let transport = LibraryTransport::new(cfg(), provision).with_debug_sink(Some(sink.clone()));
         assert!(
-            transport.judge(&json!({}), &checks(), None, 5_000).is_none(),
+            transport
+                .judge(&json!({}), &checks(), None, 5_000)
+                .is_none(),
             "a zipapp the transport cannot run is fail-open, never a failed turn"
         );
         let cause = transport.spawn_failure().unwrap_or_default();
