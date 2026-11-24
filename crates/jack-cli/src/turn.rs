@@ -354,6 +354,7 @@ impl StopFrame {
             // #663: and the verified bit says the same thing the gate block does — no verdict was
             // reachable, because the process is being ended from outside.
             "interrupted_from_outside",
+            self.counters.api_ms(),
             self.started,
             "error",
             &mut seq,
@@ -3815,6 +3816,9 @@ fn emit_result(
     // off this is the measuring pass's whole output — `raised: 0` says the seam was never reached,
     // which is a measurement and the one thing an absent key cannot report.
     .with_done_or_continue(prep.agent.done_or_continue().to_value())
+    // #680: the run's measured wire time, summed across every model call it made — so a harness
+    // can subtract it from `duration_ms` and see how much of the turn was Jack's own work.
+    .with_duration_api_ms(prep.agent.run_counters().api_ms())
     // #649 (A.2 rung 1): the run's verified bit, and its own reason when the turn concluded
     // unjudged. `stop_reason` cannot carry this: a rung-1 conclusion is `end_turn`, the same word a
     // judged pass ends with, so without this a per-trial record could not tell them apart.
@@ -3911,6 +3915,7 @@ fn emit_stopped_result(
         // reached a verdict. `interrupted_from_outside` is the stop gate's own word for exactly
         // that, so the verified bit and the gate block name the same ending.
         "interrupted_from_outside",
+        prep.agent.run_counters().api_ms(),
         started,
         terminal_subtype,
         &mut seq,
@@ -3955,6 +3960,10 @@ fn emit_interrupted_result(
     // (`interrupted_from_outside`). Every caller of this writer reaches it because the run was
     // stopped, so the verified bit is ALWAYS "no verdict was reachable" here — never `false`.
     ending: &'static str,
+    // #680: the wire time the run had already spent when it was stopped. A killed trial reports it
+    // for the same reason it reports turns and tokens: the model work that DID happen is a
+    // measurement, and a stopped run is exactly the case where someone asks where the time went.
+    api_ms: u64,
     started: Instant,
     terminal_subtype: &str,
     seq: &mut u64,
@@ -3970,6 +3979,7 @@ fn emit_interrupted_result(
         next_event_id(seq),
     )
     .with_subtype(terminal_subtype)
+    .with_duration_api_ms(api_ms)
     // The point of the ticket: the summary is present on a killed run too, `0`/`0` included.
     .with_graph_counts(graph)
     // #646: the gate-attempt count rides a killed run's frame too — a run stopped mid-trial is

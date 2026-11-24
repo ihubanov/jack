@@ -558,6 +558,8 @@ pub enum UiEvent {
         num_turns: u32,
         /// Wall-clock duration of the run.
         duration_ms: u64,
+        /// #680: how much of [`Self::duration_ms`] was spent waiting on model calls.
+        duration_api_ms: u64,
         /// Token usage.
         usage: RunUsage,
     },
