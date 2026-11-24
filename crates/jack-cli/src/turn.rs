@@ -2952,10 +2952,6 @@ async fn prepare(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    // #622 / #674: the endpoint's model list, for checking the model a spawn would actually run on
-    // (the call's own `model`, else a declared frontmatter pin). Fetched once here rather than per
-    // spawn; empty means "nothing known", which refuses nothing.
-    let models = crate::subagents::spawn_model_catalogue().await;
     // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
     // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2998,8 +2994,6 @@ async fn prepare(
         Some(judges.transport()),
         // #609 (3): the same counter the lead reports from — the child's guard increments it.
         Arc::clone(&write_set_violations),
-        // #622: the endpoint's model list, so a declared `model:` pin is checked before the spawn.
-        models,
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or

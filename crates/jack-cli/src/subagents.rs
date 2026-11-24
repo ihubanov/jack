@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+
 use jack_core::{
     Agent, AgentConfig, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
     CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
@@ -464,17 +466,27 @@ struct ChildFactory {
     /// inside a child lands on the SAME cell the terminal frame reads. Counting a copy here would
     /// report a number nobody aggregates.
     write_set_violations: Arc<AtomicU32>,
-    /// #622: the model ids this session's endpoint serves (`GET {base_url}/v1/models`), resolved by
-    /// the async launch path and carried here because [`ChildAgentFactory::model_refusal`] is
-    /// synchronous — a spawn is answered inline on the lead's turn and cannot await a catalogue.
+    /// #622 / #674: the model ids this session's endpoint serves (`GET {base_url}/v1/models`).
     ///
-    /// **Empty means "no catalogue", and no catalogue imposes NO check.** That is the fail-open
-    /// this seam needs: an endpoint that advertises nothing (or a launch that could not reach it)
-    /// must not turn every spawn into a refusal, and it keeps every embedder and test that supplies
-    /// no list behaving exactly as before #622.
-    models: Vec<String>,
+    /// **Resolved lazily, at the first spawn that names a model — never at session launch.** #622
+    /// could fetch at launch because a frontmatter `model:` pin was the only way to name a model,
+    /// so a session-wide predicate said in advance whether a check would ever run. #674 makes that
+    /// false: the `Agent` call's own `model` parameter names one per call, so no launch-time
+    /// predicate can answer it. Fetching at launch therefore made every session — including one
+    /// that never spawns — pay a request, which is the cost #622's design avoided.
+    ///
+    /// A [`OnceCell`] gives exactly the old behaviour's economy without the old predicate: nothing
+    /// is fetched until a spawn needs it, and every later spawn reuses that one answer. A spawn
+    /// naming no model returns before ever touching this cell, so a session that only inherits the
+    /// lead's model issues no request at all.
+    ///
+    /// **Empty means "no catalogue", and no catalogue imposes NO check.** An endpoint that
+    /// advertises nothing (or one unreachable when asked) must not turn every spawn into a refusal,
+    /// and a test that supplies its own list is seeded here already resolved, so it never dials out.
+    models: tokio::sync::OnceCell<Vec<String>>,
 }
 
+#[async_trait]
 impl ChildAgentFactory for ChildFactory {
     /// #622: an unserved model name is a NAMED refusal at spawn — never a silent fallback.
     ///
@@ -491,15 +503,36 @@ impl ChildAgentFactory for ChildFactory {
     /// ([`spawn_model_catalogue`]) and passes it in.
     fn model_refusal(&self, spec: &SubagentSpec) -> Option<String> {
         let model = jack_core::spawn_model(spec, &self.plugin_agents)?;
-        if self.models.is_empty() || self.models.contains(&model) {
+        // Not primed means nothing was ever fetched, which is the honest "nothing is known here" —
+        // the same reading an empty list gets. That is every spawn that named no model (it returned
+        // before priming) and every launch that resolved no catalogue.
+        let Some(models) = self.models.get() else {
+            return None;
+        };
+        if models.is_empty() || models.contains(&model) {
             return None;
         }
         Some(format!(
             "model `{model}` is not served by this session's endpoint, so this sub-agent was not \
              spawned. Available: {}. Set a served model in the agent's frontmatter `model:`, or \
              omit it to follow the lead.",
-            self.models.join(", ")
+            models.join(", ")
         ))
+    }
+
+    /// #674: fetch the catalogue at the first spawn that actually names a model — never at launch.
+    ///
+    /// A spawn naming no model inherits the lead's, which this session has already proved works, so
+    /// it returns here having issued no request at all. That is the property #622's launch-time fetch
+    /// lost once #674 let a call name a model per spawn: the fetch became unconditional even though
+    /// the check never was, and every session — including one that spawns nothing — paid for it.
+    async fn prime_model_catalogue(&self, spec: &SubagentSpec) {
+        if jack_core::spawn_model(spec, &self.plugin_agents).is_none() {
+            return;
+        }
+        self.models
+            .get_or_init(|| spawn_model_catalogue())
+            .await;
     }
 
     fn build(&self, spec: &SubagentSpec) -> Agent {
@@ -1257,10 +1290,9 @@ pub fn agent_tool_runner(
     // #609 (3): the lead's own write-set-violation counter. Every graph subtask's guard increments
     // this exact cell, so `graph_counts` reports refusals that happened in a child.
     write_set_violations: Arc<AtomicU32>,
-    // #622: the model ids this session's endpoint serves. Resolved by the ASYNC launch path (a
-    // `GET {base_url}/v1/models`) and handed here because a spawn is answered inline on the lead's
-    // turn and cannot await one. Empty means "no catalogue", which imposes no check at all.
-    models: Vec<String>,
+    // #674: the catalogue is deliberately NOT resolved here. It is fetched lazily at the first
+    // spawn that names a model (`ChildFactory::prime_model_catalogue`), so a session that never
+    // spawns — or spawns only inheriting children — issues no request at all.
     inner: Box<dyn ToolRunner>,
 ) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
     let factory = ChildFactory {
@@ -1282,8 +1314,8 @@ pub fn agent_tool_runner(
         // #466: the same report channel the dispatcher deposits into, so a child's mid-run
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
-        // #622: the endpoint's model list, resolved by the caller while it could await one.
-        models,
+        // #674: unprimed — the catalogue is fetched at the first spawn that names a model.
+        models: tokio::sync::OnceCell::new(),
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -1404,8 +1436,9 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
-            // #622: empty unless the test supplies an endpoint catalogue, which imposes no check.
-            models,
+            // #622 / #674: seeded already-resolved, so a test never dials out. An empty list is
+            // still "nothing is known", which imposes no check.
+            models: tokio::sync::OnceCell::from(models),
         }
     }
 
@@ -1710,7 +1743,7 @@ mod tests {
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
-            models: Vec::new(),
+            models: tokio::sync::OnceCell::new(),
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -1936,7 +1969,7 @@ mod tests {
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
-            models: Vec::new(),
+            models: tokio::sync::OnceCell::new(),
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -2099,7 +2132,7 @@ mod tests {
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
-            models: Vec::new(),
+            models: tokio::sync::OnceCell::new(),
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -2277,7 +2310,7 @@ mod tests {
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
-            models: Vec::new(),
+            models: tokio::sync::OnceCell::new(),
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -2972,7 +3005,7 @@ mod tests {
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
-            models: Vec::new(),
+            models: tokio::sync::OnceCell::new(),
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -3303,7 +3336,7 @@ mod tests {
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
                 // #622: no endpoint catalogue here, so the model check is inert.
-                models: Vec::new(),
+                models: tokio::sync::OnceCell::new(),
             };
             let spec = SubagentSpec {
                 description: "survey the parser".into(),

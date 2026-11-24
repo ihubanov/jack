@@ -1661,6 +1661,7 @@ impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
 /// where "its own context and tool allowlist" is realized (the child gets no parent history,
 /// and its advertised tools are narrowed by [`SubagentSpec::allowlist`]). A blanket impl lets
 /// a plain closure serve as a factory.
+#[async_trait]
 pub trait ChildAgentFactory: Send + Sync {
     /// Build the child agent for `spec`.
     fn build(&self, spec: &SubagentSpec) -> Agent;
@@ -1681,6 +1682,22 @@ pub trait ChildAgentFactory: Send + Sync {
     fn model_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
         None
     }
+
+    /// #674: resolve whatever [`model_refusal`](Self::model_refusal) needs, before it is asked.
+    ///
+    /// #622 fetched the endpoint's catalogue at session launch, because a frontmatter `model:` pin
+    /// was the only way to name a model, so a session-wide predicate could say in advance whether a
+    /// check would ever run. #674 makes that predicate false — the `Agent` call's own `model`
+    /// parameter names one per call — so a launch-time fetch would make every session, including one
+    /// that never spawns, pay a `GET /v1/models`. Fetching became unconditional even though the
+    /// check is still conditional.
+    ///
+    /// This seam restores the condition. It is awaited from the spawn path (which is already async)
+    /// immediately before [`model_refusal`], so a factory that needs no catalogue — the default, and
+    /// every embedder, stub and test — does nothing at all, and a live factory with a spawn naming no
+    /// model returns without dialing out. The first spawn that does name one pays a single request
+    /// and later spawns reuse the answer.
+    async fn prime_model_catalogue(&self, _spec: &SubagentSpec) {}
 }
 
 impl<F> ChildAgentFactory for F
@@ -2194,6 +2211,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // its whole run, which is the silent fallback this issue exists to remove. A factory with
         // no catalogue answers `None` (the trait default), so nothing is refused where nothing is
         // known.
+        // #674: let the factory resolve whatever the model check needs, now that a spawn has
+        // actually reached the boundary. A factory with no catalogue (the trait default) does
+        // nothing, and the live one dials only for a spawn that names a model — so a session that
+        // never spawns, or spawns only inheriting children, issues no request at all.
+        self.factory.prime_model_catalogue(&spec).await;
         if let Some(refusal) = self.factory.model_refusal(&spec) {
             if let Some(observer) = &self.observer {
                 observer.notice(&refusal);
