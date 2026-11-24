@@ -535,8 +535,9 @@ pub use brief::{Brief, BRIEF_TOOL_NAME, STATUS_DONE, STATUS_UNABLE};
 pub use config_tool::ConfigTool;
 pub use deferred::{
     capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,
-    Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,
-    Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
+    Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, LoadTrace,
+    Relevance, Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST,
+    STUB_SUMMARY_CHARS,
 };
 pub use description::{
     Dedicated, DescriptionEnv, ENTER_WORKTREE_DESCRIPTION, EXIT_WORKTREE_DESCRIPTION,
