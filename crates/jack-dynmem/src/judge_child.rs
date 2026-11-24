@@ -282,6 +282,46 @@ fn write_managed_config(
     std::fs::write(path, bytes)
 }
 
+/// #681: probe that the managed config `path` can be **written**, without altering one byte.
+///
+/// Jack rewrites the managed config on every spawn ([`write_managed_config`]) with a plain
+/// `std::fs::write`, so a file the agent's UID cannot write fails the spawn with `EACCES`. Because
+/// the child's stderr is discarded (`Stdio::null`) and the judge is fail-open, that failure used to
+/// be invisible: the session simply never got a verdict, and the only trace was a lazy
+/// `config-write` line on a `--debug` sink. This opens the path for write — no truncate, nothing
+/// written — so the startup diagnostic can name the file and the OS error.
+///
+/// The target case is a file that is readable but not writable by the agent's UID, the classic
+/// root-owned file baked into a container image under the install prefix. The probe never creates
+/// the file: creation is provisioning's job, and a probe that wrote would make a wrong path look
+/// right. A missing file is already handled by [`JudgeProvision::is_available`].
+pub fn managed_config_writable(path: &Path) -> std::io::Result<()> {
+    let _probe = std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(())
+}
+
+/// #681: the loud, by-name startup reason for an unwritable managed config.
+///
+/// One line, carried both by the `--debug` sink and by the session's startup health
+/// (`JudgeHealth::Unavailable`, printed as the pre-screen `Hunch judge UNAVAILABLE` notice), so what
+/// the operator reads names the file, the OS error and the fix. The field report's `EACCES` was
+/// found only by reading this spawn path in the source; this diagnostic exists so it is not found
+/// that way again.
+///
+/// The knob's name comes from [`jack_config::JUDGE_MANAGED_CONFIG_KEYS`] rather than being spelled
+/// again here: one source of truth for the variable, and a literal `JACK_…` in this file would add a
+/// row to the generated self-map (see `ops/self-map-regen.sh`).
+#[must_use]
+pub fn managed_config_write_reason(path: &Path, err: &std::io::Error) -> String {
+    let knob = jack_config::JUDGE_MANAGED_CONFIG_KEYS.join(" / ");
+    format!(
+        "the judge managed config {} is not writable ({err}); Jack rewrites it on every spawn, so \
+         the library child cannot start — point {knob} at a file the agent's UID can write (for \
+         example $JACK_CONFIG_DIR/judge-managed.json)",
+        path.display()
+    )
+}
+
 /// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
 /// managed config names no endpoint/key — after it removes the agent's own provider-discovery
 /// names (#455), so Hunch's own names are the only environment surface left.
@@ -1256,6 +1296,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #681: the managed config is REWRITTEN on every spawn, so "readable but not writable" is a
+    /// judge that never answers. The probe must detect that without writing a byte, and the reason
+    /// must name the file — this is the field report's `EACCES`, which was found only by reading
+    /// this spawn path in the source.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_managed_config_is_detected_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unwritable");
+        let config = dir.join("managed.json");
+        std::fs::write(&config, "{\"mode\":\"one_token\"}").unwrap();
+
+        // Writable: the probe passes, and it leaves the file byte-identical.
+        managed_config_writable(&config).expect("a writable managed config probes clean");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\"mode\":\"one_token\"}",
+            "the probe must not alter a byte"
+        );
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if managed_config_writable(&config).is_ok() {
+            // CI's `test` job runs as root, where a mode bit denies nothing (the same guard
+            // `orchestrate.rs` names). Assert the reason's shape rather than skipping silently.
+            eprintln!("this process can write a 0444 file (root); asserting the reason only");
+            let reason =
+                managed_config_write_reason(&config, &std::io::Error::from_raw_os_error(13));
+            assert!(reason.contains(&config.display().to_string()));
+        } else {
+            let err = managed_config_writable(&config).unwrap_err();
+            let reason = managed_config_write_reason(&config, &err);
+            assert!(
+                reason.contains(&config.display().to_string()),
+                "the reason names the FILE: {reason}"
+            );
+            assert!(
+                reason.contains("not writable")
+                    && reason.contains(jack_config::JUDGE_MANAGED_CONFIG_KEYS[0]),
+                "the reason names the cause and the knob that fixes it: {reason}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\"mode\":\"one_token\"}",
+            "even a denied probe leaves the file intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Install `body` at `path` as an executable without ever holding a write fd for the inode

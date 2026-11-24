@@ -913,18 +913,40 @@ impl SessionJudge {
     ) -> Self {
         let mode = effective_mode(&cfg, &provision);
         if mode == crate::judge::JudgeMode::Library && provision.is_available() {
+            // #681: the managed config is REWRITTEN on every spawn, so a file the agent's UID cannot
+            // write fails that write with EACCES — and the fail-open judge turned the failure into a
+            // silent session-wide outage, visible only as a `config-write` line on a `--debug` sink
+            // that nothing reads. Probe it HERE, at startup, and name the file and the OS error.
+            // The probe runs before the smoke on purpose: with an unwritable file the spawn cannot
+            // succeed, so the smoke's generic "no calibrated verdict" reason would mask the cause.
+            let write_failure = provision.managed_config.as_deref().and_then(|path| {
+                crate::judge_child::managed_config_writable(path)
+                    .err()
+                    .map(|err| crate::judge_child::managed_config_write_reason(path, &err))
+            });
+            if let Some(reason) = write_failure.as_deref() {
+                crate::debug::emit(
+                    debug_sink.as_deref(),
+                    &format!("[hunch] STARTUP: judge UNAVAILABLE — {reason}\n"),
+                );
+            }
             let library = crate::judge_child::LibraryTransport::new(cfg, provision)
                 .with_session_model(session_model)
                 .with_debug_sink(debug_sink.clone());
             let shared: Arc<dyn JudgeTransport> = Arc::new(library);
             // #454: the library child's stderr is nulled, so a broken child used to be
             // indistinguishable from a healthy one. One real round-trip at startup names the
-            // judge's health and logs a failure loudly on Jack's own sink.
-            let health = startup_smoke(
-                shared.as_ref(),
-                debug_sink.as_deref(),
-                STARTUP_SMOKE_TIMEOUT_MS,
-            );
+            // judge's health and logs a failure loudly on Jack's own sink. #681: an unwritable
+            // managed config already named its cause, so the smoke is skipped rather than spending
+            // a round-trip to reach the same conclusion with a less specific reason.
+            let health = match write_failure {
+                Some(reason) => JudgeHealth::Unavailable(reason),
+                None => startup_smoke(
+                    shared.as_ref(),
+                    debug_sink.as_deref(),
+                    STARTUP_SMOKE_TIMEOUT_MS,
+                ),
+            };
             // #454: count the session's real judge calls AFTER the smoke, so the reachability
             // probe never inflates the #455 baseline.
             let stats = Arc::new(JudgeStats::new(debug_sink.clone()));
@@ -1784,5 +1806,71 @@ mod tests {
             crate::judge::JudgeMode::Http,
             "no installed child leaves the fail-safe HTTP default"
         );
+    }
+
+    /// #681: an unwritable managed config is named at STARTUP, not left to a lazy spawn failure.
+    ///
+    /// The managed config is rewritten on every spawn, so a readable-but-unwritable file means the
+    /// child never starts — and because the judge is fail-open the session simply goes silent. The
+    /// session's resolution must instead report UNAVAILABLE with the file and the cause, and must
+    /// do so WITHOUT spending a startup smoke's round-trip reaching a less specific reason.
+    #[cfg(all(unix, feature = "live-transport"))]
+    #[test]
+    fn an_unwritable_managed_config_is_named_at_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jack-unwritable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("jack-hunch");
+        let managed = dir.join("judge-managed.json");
+        // A child that never answers: if the smoke ran, this is what would burn the whole 20 s.
+        std::fs::write(&child, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::write(&managed, "{}\n").unwrap();
+        std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // CI's `test` job runs as root, where a mode bit denies nothing (`orchestrate.rs` names the
+        // same caveat). Detect that rather than asserting a property this UID cannot violate.
+        let probe_denied = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&managed)
+            .is_err();
+        if !probe_denied {
+            eprintln!(
+                "this process can write a 0444 file (root); the startup naming cannot be shown"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let provision = crate::judge_child::JudgeProvision {
+            child: Some(child),
+            managed_config: Some(managed.clone()),
+            manifest: None,
+        };
+        let judge = SessionJudge::resolve(
+            JudgeConfig {
+                url: String::new(),
+                model: None,
+                api_key: None,
+                mode: crate::judge::JudgeMode::Library,
+                mode_explicit: true,
+                configured: true,
+            },
+            provision,
+            None,
+            None,
+        );
+        let reason = judge
+            .unavailable_reason()
+            .expect("an unwritable managed config must be Unavailable at startup");
+        assert!(
+            reason.contains(&managed.display().to_string()),
+            "the startup reason names the FILE: {reason}"
+        );
+        assert!(
+            reason.contains("not writable") && reason.contains("JACK_JUDGE_MANAGED_CONFIG"),
+            "the startup reason names the cause and the fix: {reason}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
