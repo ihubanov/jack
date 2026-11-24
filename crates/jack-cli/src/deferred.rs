@@ -20,8 +20,8 @@ use jack_core::{ToolSelection, ToolSelector};
 use jack_dynmem::{Effort, JudgeProvision, JudgeTransport, YesNoCheck};
 use jack_provider::ToolDefinition;
 use jack_tools::{
-    DeferredPolicy, DeferredState, DeferredTool, Embedder, FindTools, Gate, GateContext,
-    LoadTrace, TokenOverlap, ToolSet,
+    DeferredPolicy, DeferredState, DeferredTool, Embedder, FindTools, Gate, GateContext, LoadTrace,
+    TokenOverlap, ToolSet,
 };
 
 /// One batched, low-effort gate call for a whole shortlist (§8).

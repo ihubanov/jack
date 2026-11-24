@@ -1918,10 +1918,12 @@ mod tests {
         // The embedder RAN: one query plus every pool entry that was not cached yet.
         assert_eq!(trace.scorer, "semantic", "the embedder answered this query");
         assert_eq!(trace.cache_misses, 4, "a cold cache must embed the pool");
-        assert_eq!(trace.cache_hits, 0, "nothing was cached before the first load");
         assert_eq!(
-            trace.embed_texts,
-            5,
+            trace.cache_hits, 0,
+            "nothing was cached before the first load"
+        );
+        assert_eq!(
+            trace.embed_texts, 5,
             "the query plus four uncached tools go in one call"
         );
         // The whole load is at least as long as the parts it contains. Asserting `>=` rather
@@ -1934,7 +1936,10 @@ mod tests {
             trace.total_ms,
             trace.embed_ms
         );
-        assert_eq!(trace.gate_ms, 0, "no gate was supplied, so nothing was judged");
+        assert_eq!(
+            trace.gate_ms, 0,
+            "no gate was supplied, so nothing was judged"
+        );
         assert_eq!(trace.shortlist, 1, "one capability matched");
     }
 
@@ -1986,7 +1991,9 @@ mod tests {
         let report = state(pool())
             .load_gated("pdf", Some(5), Framing::ModelDiscovery, "pdf", None, None)
             .await;
-        let trace = report.trace.expect("a gated load measures itself even with no embedder");
+        let trace = report
+            .trace
+            .expect("a gated load measures itself even with no embedder");
         assert_eq!(trace.scorer, "overlap");
         assert_eq!(trace.embed_ms, 0, "no embedder, so no embedder time");
         assert_eq!(trace.embed_texts, 0);
