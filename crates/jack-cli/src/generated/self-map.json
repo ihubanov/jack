@@ -263,6 +263,10 @@
           "path": "crates/jack-dynmem/src/judge_child.rs"
         },
         {
+          "name": "JACK_BASH_SCRIPT",
+          "path": "crates/jack-tools/src/bash.rs"
+        },
+        {
           "name": "JACK_BUILD_COMMIT",
           "path": "crates/jack-tui/build.rs"
         },
