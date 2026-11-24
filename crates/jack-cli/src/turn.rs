@@ -2536,6 +2536,19 @@ async fn prepare(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #680: a tool whose BACKEND is absent is not advertised. The stop-gate corpus found the
+    // alternative — `sage_recall`/`sage_reflect`/`sage_turn` offered with no reachable node, and
+    // `WebSearch` with no browser backend, each failing the same way on every call. `sage_backlog`
+    // and `sage_task` stay: they are served by Jack's LOCAL task store (#436) and are honest
+    // without a node.
+    let withheld = crate::surface::withhold_unavailable_backends(
+        &mut set,
+        sage_surface.is_live(),
+        jack_tools::availability::websearch_backend_available(),
+    );
+    for (name, reason) in withheld {
+        jack_provider::debug::log(&format!("tool withheld (#680): {name} — {reason}"));
+    }
     // #579: `Config` is a capture-less Jack tool, so it is registered HERE rather than in
     // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
     // Same route `Brief` takes at the CLI layer.

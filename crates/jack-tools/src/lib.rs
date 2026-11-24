@@ -517,6 +517,9 @@ mod runtime;
 // and buffered every hit — 17.3 GB read, 3.8 GB RSS. `spill` bounds a RESULT already produced;
 // this bounds the SCAN that would produce it.
 mod scan;
+// #680: whether a tool's BACKEND exists on this machine. A tool whose backend is absent at session
+// start is withdrawn from the advertised set rather than offered and failed on every call.
+pub mod availability;
 // #544: an oversized tool result is written to disk and the model is handed the path plus a
 // bounded preview, so a cut result can never be read as a complete one.
 mod spill;
@@ -626,6 +629,11 @@ pub fn default_set_with_history_in(
     set.register(Arc::new(Grep::new()));
     set.register(Arc::new(TodoWrite::new()));
     set.register(Arc::new(WebFetch::new()));
+    // #680: registered here unconditionally, so this set stays a pure function of `env` and the
+    // capture pin in `description::tests` never depends on the machine running it. A live launch
+    // withholds it at session start when its browser backend is absent
+    // (`jack_cli::surface::withhold_unavailable_backends`), using the same
+    // `ToolSet::disallow` removal the `--disallowed-tools` path already uses.
     set.register(Arc::new(WebSearch::with_env(env)));
     // The plan-approval producer (#263 / T-43): `jack-cli`'s `ModeEngine` keys the plan latch on
     // this registered identity, so the registration is the half that makes the path reachable.

@@ -997,6 +997,15 @@ pub async fn run_interactive(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #680: same withholding as the `--print` launcher, from the same session surface.
+    let withheld = crate::surface::withhold_unavailable_backends(
+        &mut set,
+        sage_surface.is_live(),
+        jack_tools::availability::websearch_backend_available(),
+    );
+    for (name, reason) in withheld {
+        jack_provider::debug::log(&format!("tool withheld (#680): {name} — {reason}"));
+    }
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
