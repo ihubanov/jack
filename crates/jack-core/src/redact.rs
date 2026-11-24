@@ -1257,7 +1257,10 @@ mod tests {
                 "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI0K7MDENG cargo run",
                 "wJalrXUtnFEMI0K7MDENG",
             ),
-            ("GH_TOKEN=gh-token-value-here git push", "gh-token-value-here"),
+            (
+                "GH_TOKEN=gh-token-value-here git push",
+                "gh-token-value-here",
+            ),
             ("DB_PASSWORD=hunter2psql psql -f load.sql", "hunter2psql"),
             (
                 "export SERVICE_ACCOUNT_SECRET=s3cr3tvalue ./deploy.sh",
@@ -1320,7 +1323,10 @@ mod tests {
     fn an_over_long_single_token_is_dropped_whole() {
         let blob = "QUJD".repeat(LOG_COMMAND_CAP);
         let out = redact_for_log(&format!("curl -d {blob} https://example.invalid"));
-        assert!(!out.contains("QUJD"), "a partial token was emitted: {out:?}");
+        assert!(
+            !out.contains("QUJD"),
+            "a partial token was emitted: {out:?}"
+        );
         assert_eq!(out, "curl -d\u{2026}", "unexpected excerpt: {out:?}");
     }
 
