@@ -101,4 +101,4 @@ This is presentation only. The event is untouched:
 | --- | --- |
 | paths and uuids are removed; prose is untouched | `notice::tests::*` (`crates/jack-tui/src/notice.rs`) |
 | one source's repeats share a key, two monitors do not | `notice::tests::repeats_from_one_source_share_a_key`, `two_monitors_are_distinct_sources` |
-| headless output is unchanged | `crates/jack-cli/tests/tui_pty.rs` notice assertions (`:5104`, `:8165`, `:10301`) |
+| headless output is unchanged | **no test asserts this directly.** The claim is structural: `git diff --stat origin/main...HEAD -- crates/jack-tui/src/headless.rs` is empty, so this branch never touches the `-p` writer, and `headless.rs:281` still writes `[note] {message}` verbatim |
