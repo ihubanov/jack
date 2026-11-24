@@ -2859,6 +2859,12 @@ pub async fn run_interactive(
                             if ui.tool_in_flight() || ui.stream_frame_pending() {
                                 ui.tick();
                             }
+                            // #685: a report that lands while this turn is still running is
+                            // shown NOW, on the live row, instead of only after the turn ends.
+                            // The read is non-destructive (`newest_headline`), so the idle
+                            // loop's `drain` stays the only consumer and the fold the model
+                            // sees — and when — is exactly what it was before.
+                            ui.set_live_notice(reports_inbox.newest_headline().as_deref());
                             // #551: release an unanswered question from an unattended session
                             // into the plain-text path instead of waiting forever. The deadline is
                             // armed when the dialog opens, so an attended session — which never
