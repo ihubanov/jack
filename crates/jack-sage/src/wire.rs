@@ -52,7 +52,9 @@ use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
 use crate::judge_server;
-use crate::request::{BacklogRequest, MemoryType, RecallRequest, ReflectRequest, RememberRequest};
+use crate::request::{
+    BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
+};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
@@ -359,6 +361,181 @@ pub fn evidence_enabled() -> bool {
     evidence_enabled_from(std::env::var(EVIDENCE_ENV).ok().as_deref())
 }
 
+/// The **federation** knob (#683), **default `local`**: `local` | `auto` | `federated`.
+///
+/// `local` — and unset, and any value this build does not know — is the pre-#683 behaviour: the
+/// three federation fields [`RecallRequest`] has always carried (`scope`, `federated`,
+/// `federate_chains`) stay `None`, no federation key reaches any request body, and the outgoing
+/// body is **byte-identical** to the wire before this knob existed.
+///
+/// `auto`/`federated` is an opt-in that asks the node to fan a recall out to its peers. It is
+/// gated by the node's own pre-check (`chain.peers`): with no federation surface to reach, the
+/// recall degrades to LOCAL with one stated reason. A federation that cannot run is never an
+/// error the user sees.
+pub const FEDERATION_ENV: &str = "JACK_SAGE_FEDERATION";
+
+/// The federation knob as a scope, split out so it is testable without mutating the process
+/// environment. `None` means **local**: unset, `local`, or a value this build does not know.
+#[must_use]
+pub fn federation_scope_from(raw: Option<&str>) -> Option<RecallScope> {
+    match raw.map(str::trim) {
+        Some("auto") => Some(RecallScope::Auto),
+        // `1`/`true`/`yes` are the spelling the other arms use, kept so an operator with the
+        // `JACK_SAGE_EVIDENCE`/`JACK_SAGE_REPLACES` habit is not silently ignored here.
+        Some("federated" | "1" | "true" | "TRUE" | "yes") => Some(RecallScope::Federated),
+        _ => None,
+    }
+}
+
+/// The federation scope this process is configured for (`JACK_SAGE_FEDERATION`); `None` = local.
+#[must_use]
+pub fn federation_scope() -> Option<RecallScope> {
+    federation_scope_from(std::env::var(FEDERATION_ENV).ok().as_deref())
+}
+
+/// The node's own **unsigned** health report. Its `chain.peers` is the federation pre-check:
+/// with no peer, a federated recall has nothing to fan out to.
+///
+/// Unsigned on purpose — the measured node answers it `200` with no auth headers, and the
+/// question ("does this node have peers?") is not worth a signed round-trip.
+pub const DASHBOARD_HEALTH_PATH: &str = "/v1/dashboard/health";
+
+/// The node's own refusal when its federation switch is off (`federation.enabled`).
+pub const FEDERATION_DISABLED_REFUSAL: &str = "Federation disabled";
+
+/// The node's own refusal when its federation transport is not listening.
+pub const FEDERATION_TRANSPORT_DISABLED_REFUSAL: &str = "federation transport is disabled";
+
+/// The pre-check's own short budget: a recall must not sit on a health report that exists only to
+/// decide whether to ask for federation at all.
+const FEDERATION_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The three federation fields as they go on ONE request body (#683), with the caller's own wire
+/// names and types untouched.
+///
+/// All-`None` is a LOCAL recall, and then every body builder emits no federation key at all — the
+/// pre-#683 bytes. This is the single carrier both the hybrid/vector lane ([`MemoryQueryRequest`])
+/// and the text lane (`POST /v1/memory/search`) read, so the two lanes cannot disagree about what
+/// was asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FederationSend {
+    /// `scope`: only ever `auto`/`federated` — a bare `local` is the default spelling and sending
+    /// it would be a wire change with no meaning.
+    scope: Option<RecallScope>,
+    /// `federated`: only ever `true`; a bare `false` says nothing the absent key does not.
+    federated: Option<bool>,
+    /// `federate_chains`: the exact remote chain ids, minus blanks.
+    federate_chains: Option<Vec<String>>,
+}
+
+impl FederationSend {
+    /// What to carry for `request` when the knob is on. An explicit `scope: local` on the request
+    /// wins over the configured scope — a caller that asks for a local recall must get one.
+    fn for_request(request: &RecallRequest, configured: RecallScope) -> Self {
+        let scope = request.scope.unwrap_or(configured);
+        Self {
+            scope: matches!(scope, RecallScope::Auto | RecallScope::Federated).then_some(scope),
+            federated: request.federated.filter(|yes| *yes),
+            federate_chains: request
+                .federate_chains
+                .clone()
+                .map(|ids| {
+                    ids.into_iter()
+                        .filter(|id| !id.trim().is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|ids| !ids.is_empty()),
+        }
+    }
+
+    /// Whether this recall is actually asking the node's federation surface for anything.
+    fn asked(&self) -> bool {
+        self.scope.is_some() || self.federated.is_some() || self.federate_chains.is_some()
+    }
+
+    /// Put the keys that are set onto an already-built JSON body (the text lane's shape).
+    fn insert_into(&self, body: &mut Value) {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        if let Some(scope) = self.scope {
+            map.insert("scope".to_string(), json!(scope));
+        }
+        if let Some(federated) = self.federated {
+            map.insert("federated".to_string(), json!(federated));
+        }
+        if let Some(chains) = &self.federate_chains {
+            map.insert("federate_chains".to_string(), json!(chains));
+        }
+    }
+}
+
+/// One recall's federation decision: what to send, plus the ONE reason it could not be sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FederationRecall {
+    /// What goes on the body. Default = local, the byte-identical wire.
+    send: FederationSend,
+    /// Present only when federation was enabled and could not run. A reason, never an error.
+    note: Option<String>,
+}
+
+/// Compose the local-degrade reason and emit its ONE `--debug` line (#683).
+///
+/// Every degrade path goes through here, so "one reason per occurrence" is a property of the code
+/// rather than a promise: there is exactly one call per recall that degrades, and the returned
+/// string is the same sentence the log carries.
+fn federation_degrade(why: &str) -> String {
+    let note =
+        format!("federation is enabled (`{FEDERATION_ENV}`) but {why}, so this recall ran local");
+    jack_provider::debug::log(&federation_log_line(&note));
+    note
+}
+
+/// The one debug line a degrade emits. Split out so the wording is testable without a sink.
+fn federation_log_line(note: &str) -> String {
+    format!("sage-recall: {note}")
+}
+
+/// The local-degrade reason for a node that REFUSED federation, quoting the node's own words.
+fn federation_refused(phrase: &str) -> String {
+    federation_degrade(&format!("the node refused it ({phrase})"))
+}
+
+/// The node's own federation refusal, if this error is one.
+///
+/// Only [`SageError::Rejected`] can carry it: the refusal is an HTTP answer whose `detail` holds
+/// the node's sentence, and both strings are the node's, not ours.
+fn federation_refusal(err: &SageError) -> Option<&'static str> {
+    let SageError::Rejected { detail, .. } = err else {
+        return None;
+    };
+    [
+        FEDERATION_DISABLED_REFUSAL,
+        FEDERATION_TRANSPORT_DISABLED_REFUSAL,
+    ]
+    .into_iter()
+    .find(|phrase| detail.contains(*phrase))
+}
+
+/// A `chain.peers` value as a count.
+///
+/// The measured node serialises it as a **string** (`"peers":"0"`, v11.25.9), so a plain
+/// `as_u64` would read every node as peerless and silently disable federation on a healthy one.
+fn peer_count(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Join two optional recall notes into one, keeping the separator identical everywhere (#683).
+fn merge_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (None, None) => None,
+    }
+}
+
 /// Build the exact bytes signed for one request (the **observed** canonicalisation).
 ///
 /// `SHA-256(METHOD || " " || path || "\n" || body) || BigEndian(timestamp) || nonce`. Covered
@@ -532,6 +709,18 @@ pub struct MemoryQueryRequest {
     pub status_filter: String,
     /// Max results.
     pub top_k: u32,
+    /// #683: the recall scope, carried ONLY by the opt-in federation arm.
+    ///
+    /// `skip_serializing_if` is what makes the default arm honest: an unset field emits **no key
+    /// at all**, so the body is the pre-#683 wire exactly, not merely an equal-looking one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RecallScope>,
+    /// #683: `federated: true`, carried only by the opt-in federation arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federated: Option<bool>,
+    /// #683: the exact remote chain ids, carried only by the opt-in federation arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federate_chains: Option<Vec<String>>,
 }
 
 /// The `filtered` object of the wire response.
@@ -754,6 +943,14 @@ pub struct HttpSageConfig {
     /// `POST /v1/memory/evidence` and its id is carried on the submit, so the node's support
     /// judge can read it.
     pub evidence: bool,
+    /// The **federation** knob (`JACK_SAGE_FEDERATION`, #683), **default [`RecallScope::Local`]**.
+    ///
+    /// `Local` (the default) keeps the recall bodies byte-identical to the pre-#683 wire: the
+    /// three federation fields stay `None` and emit no key. `Auto`/`Federated` opt a recall into
+    /// asking the node to fan out, gated by the node's own `chain.peers` pre-check; when that
+    /// surface is absent or refuses, the recall degrades to local with one stated reason and
+    /// never fails on the user.
+    pub federation: RecallScope,
     /// Where to append the REPLACES write-audit JSONL (#456), or `None` for no audit I/O.
     ///
     /// [`write_audit::audit_path`] resolves `JACK_SAGE_WRITE_AUDIT` first and falls back to the
@@ -861,6 +1058,8 @@ impl HttpSageConfig {
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
             replaces: replaces_enabled(),
             evidence: evidence_enabled(),
+            // #683: default `local`, so an unconfigured run sends the pre-#683 body.
+            federation: federation_scope().unwrap_or(RecallScope::Local),
             // The env path only; the `--debug` default is filled by
             // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
             write_audit_path: crate::write_audit::audit_path(false),
@@ -1662,12 +1861,18 @@ impl HttpSageTransport {
     /// `expansions`/federation fields). `embedding_provider` prefers the **stamp the embed step
     /// returned** — the space the vector was actually produced in — and falls back to the
     /// configured triple when the node stamped nothing (an older node).
-    fn recall_body(
+    ///
+    /// `federated` carries the #683 federation fields. An empty [`FederationSend`] is a LOCAL
+    /// recall: every federation key is `None`, so `skip_serializing_if` emits no key and the bytes
+    /// are exactly the pre-#683 body. That is what the degrade path re-sends, and what a default
+    /// run sends.
+    fn recall_body_with(
         &self,
         request: &RecallRequest,
         embedding: Vec<f64>,
         space: Option<&str>,
         status_filter: &str,
+        federated: &FederationSend,
     ) -> Result<Vec<u8>, SageError> {
         let wire = MemoryQueryRequest {
             // #436 S3: recall is UNSCOPED unless the caller names a domain. The node filters
@@ -1685,6 +1890,12 @@ impl HttpSageTransport {
             query: request.query.clone(),
             status_filter: status_filter.to_string(),
             top_k: recall_top_k(request.top_k, self.config.top_k),
+            // #683: the federation fields ride the SAME signed body, and only when the knob is on
+            // and the caller asked. Default `FederationSend` leaves all three `None`, which
+            // emits no key at all — the pre-#683 wire, byte for byte.
+            scope: federated.scope,
+            federated: federated.federated,
+            federate_chains: federated.federate_chains.clone(),
         };
         serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
@@ -1766,18 +1977,79 @@ impl HttpSageTransport {
         space: Option<&str>,
         status_filter: &str,
     ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
+        // #683: the federation decision is made ONCE per recall, before any body is built, so the
+        // keyword and hybrid/vector lanes cannot disagree about what was asked. Default is a
+        // local recall with nothing extra on the wire and no note.
+        let federation = self.resolve_federation(request);
         if space == Some(NON_SEMANTIC_EMBEDDING_SPACE) {
-            let response = self.search_text(request, status_filter)?;
-            return Ok((response, RecallLane::Keyword, None));
+            let response = self.search_text(request, status_filter, &federation.send)?;
+            return Ok((response, RecallLane::Keyword, federation.note));
         }
-        let body = self.recall_body(request, embedding, space, status_filter)?;
-        match self.post_recall(HYBRID_PATH, &body) {
+        let body = self.recall_body_with(
+            request,
+            embedding.clone(),
+            space,
+            status_filter,
+            &federation.send,
+        )?;
+        match self.post_recall_lanes(&body) {
+            Ok((response, lane, note)) => Ok((response, lane, merge_notes(federation.note, note))),
+            // A misconfiguration (an unreadable agent key, a blocked egress declaration) is not a
+            // missing route: the legacy lane would fail the same way, and falling into the #345
+            // degraded arm would report the cause as a recall failure instead of a config error.
+            Err(err) if matches!(&err, SageError::Config(_)) => Err(err),
+            Err(federated_err) if federation.send.asked() => {
+                // #683: a node that REFUSES federation must not fail the recall. Re-send the SAME
+                // query with the federation fields dropped — a local recall — and state WHY once.
+                let local = self.recall_body_with(
+                    request,
+                    embedding,
+                    space,
+                    status_filter,
+                    &FederationSend::default(),
+                )?;
+                match self.post_recall_lanes(&local) {
+                    Ok((response, lane, note)) => {
+                        // The node's own words when it named a reason; a generic line otherwise
+                        // (an older build with no federation route at all).
+                        let reason = match federation_refusal(&federated_err) {
+                            Some(phrase) => federation_refused(phrase),
+                            None => federation_degrade(&format!(
+                                "the node did not serve it ({federated_err})"
+                            )),
+                        };
+                        Ok((response, lane, merge_notes(Some(reason), note)))
+                    }
+                    // Both arms failed: the node is not answering a local query either, so this is
+                    // a real outage, not a federation refusal.
+                    Err(local_err) => Err(SageError::Rejected {
+                        tool: "sage_recall".into(),
+                        detail: format!(
+                            "federated recall failed ({federated_err}); the local fallback also \
+                             failed ({local_err})"
+                        ),
+                    }),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The hybrid→legacy-query fallback over one already-serialized body (#683 extraction).
+    ///
+    /// Split out so the degrade path can run it twice: once with the federation fields and once
+    /// without. The behaviour of each arm is unchanged.
+    fn post_recall_lanes(
+        &self,
+        body: &[u8],
+    ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
+        match self.post_recall(HYBRID_PATH, body) {
             Ok(response) => Ok((response, RecallLane::Hybrid, None)),
             // A misconfiguration (an unreadable agent key, a blocked egress declaration) is not a
             // missing route: the legacy lane would fail the same way, and falling into the #345
             // degraded arm would report the cause as a recall failure instead of a config error.
             Err(err) if matches!(&err, SageError::Config(_)) => Err(err),
-            Err(hybrid_err) => match self.post_recall(QUERY_PATH, &body) {
+            Err(hybrid_err) => match self.post_recall(QUERY_PATH, body) {
                 Ok(response) => Ok((
                     response,
                     RecallLane::Semantic,
@@ -1793,6 +2065,73 @@ impl HttpSageTransport {
                          ({query_err})"
                     ),
                 }),
+            },
+        }
+    }
+
+    /// Whether the node has ANY federation surface to fan a recall out to, and how many peers it
+    /// reports (#683).
+    ///
+    /// Reads the node's own **unsigned** `GET /v1/dashboard/health` under a short budget. Three
+    /// outcomes are deliberately distinct: `Ok(0)` (a node that says it has no peers), `Ok(n)`
+    /// (peers to reach) and `Err(why)` (no readable report at all). A node with `peers: 0` and a
+    /// node that does not answer are both "nothing to federate with", but the reason strings
+    /// differ so the degrade says which happened.
+    fn federation_peers(&self) -> Result<u64, String> {
+        let url = format!("{}{DASHBOARD_HEALTH_PATH}", self.config.endpoint);
+        let response =
+            crate::http::request_timeout(&url, "GET", &[], &[], FEDERATION_PREFLIGHT_TIMEOUT)
+                .map_err(|e| {
+                    format!("the node has no readable `{DASHBOARD_HEALTH_PATH}` report ({e})")
+                })?;
+        if response.status != 200 {
+            return Err(format!(
+                "the node answered `{DASHBOARD_HEALTH_PATH}` HTTP {}",
+                response.status
+            ));
+        }
+        let health: Value = serde_json::from_slice(&response.body).map_err(|e| {
+            format!("the node's `{DASHBOARD_HEALTH_PATH}` body did not parse ({e})")
+        })?;
+        let chain = health
+            .get("chain")
+            .ok_or("the node's health report carries no `chain` block")?;
+        if let Some(peers) = chain.get("peers").and_then(peer_count) {
+            return Ok(peers);
+        }
+        if let Some(list) = chain.get("peer_list").and_then(Value::as_array) {
+            return Ok(list.len() as u64);
+        }
+        Err("the node's health report carries no `chain.peers` and no `chain.peer_list`".into())
+    }
+
+    /// The federation decision for one recall (#683).
+    ///
+    /// `Local` (the default) returns the empty decision — nothing on the body, no note, and the
+    /// outgoing bytes are the pre-#683 wire. A configured `Auto`/`Federated` is an opt-in, but it
+    /// is still gated by the node's own surface: with `peers == 0` or no readable report, the
+    /// recall **degrades to local** with ONE stated reason rather than asking a node that cannot
+    /// answer. A degrade is never an error.
+    fn resolve_federation(&self, request: &RecallRequest) -> FederationRecall {
+        if matches!(self.config.federation, RecallScope::Local) {
+            return FederationRecall::default();
+        }
+        let send = FederationSend::for_request(request, self.config.federation);
+        if !send.asked() {
+            // The knob is on but this call asked for a plain local recall (`scope: local`).
+            return FederationRecall::default();
+        }
+        match self.federation_peers() {
+            Ok(0) => FederationRecall {
+                send: FederationSend::default(),
+                note: Some(federation_degrade(
+                    "the node reports 0 peers (`chain.peers`) with no federation listener to reach",
+                )),
+            },
+            Ok(_) => FederationRecall { send, note: None },
+            Err(why) => FederationRecall {
+                send: FederationSend::default(),
+                note: Some(federation_degrade(&why)),
             },
         }
     }
@@ -1965,8 +2304,12 @@ impl HttpSageTransport {
         &self,
         request: &RecallRequest,
         status_filter: &str,
+        federated: &FederationSend,
     ) -> Result<WireQueryResponse, SageError> {
-        let body = serde_json::to_vec(&json!({
+        // #683: same single carrier as the hybrid/vector lane, so the two cannot disagree. An
+        // empty `FederationSend` inserts no key, which keeps the default text-lane body
+        // byte-identical to the pre-#683 wire.
+        let mut body = json!({
             // #436 S3: unscoped unless the caller names a domain (see `query`).
             "domain_tag": request.domain.clone().unwrap_or_default(),
             "min_confidence": request.min_confidence.unwrap_or(self.config.min_confidence),
@@ -1974,8 +2317,9 @@ impl HttpSageTransport {
             "query": request.query.clone(),
             "status_filter": status_filter.to_string(),
             "top_k": recall_top_k(request.top_k, self.config.top_k),
-        }))
-        .map_err(|e| SageError::Malformed {
+        });
+        federated.insert_into(&mut body);
+        let body = serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
             tool: "sage_recall".into(),
             detail: format!("serialize search request: {e}"),
         })?;
@@ -4335,6 +4679,7 @@ mod egress_tests {
             verify_write: false,
             replaces: false,
             evidence: false,
+            federation: RecallScope::Local,
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
@@ -4359,6 +4704,7 @@ mod egress_tests {
             verify_write: false,
             replaces: false,
             evidence: false,
+            federation: RecallScope::Local,
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
@@ -4375,7 +4721,13 @@ mod egress_tests {
         let mut request = RecallRequest::new("q");
         request.top_k = Some(10_000);
         let body = t
-            .recall_body(&request, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .recall_body_with(
+                &request,
+                vec![0.1, 0.2],
+                None,
+                OBSERVED_STATUS_FILTER,
+                &FederationSend::default(),
+            )
             .expect("serialise");
         let sent: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(sent["top_k"], u64::from(MAX_RECALL_TOP_K), "{sent}");
@@ -6562,6 +6914,148 @@ mod egress_tests {
         });
         assert!(a.join().unwrap().is_ok(), "session A must succeed");
         assert!(b.join().unwrap().is_ok(), "session B must succeed");
+    }
+
+    // ---------------------------------------------------------------- #683 federation ---
+
+    /// A node health body whose `chain.peers` reads as `peers`. The measured node serialises this
+    /// as a STRING (`"peers":"0"`), so the fixture keeps that shape: a test that only passed on a
+    /// number would miss the real encoding.
+    fn health_with_peers(peers: &str) -> String {
+        http_response(
+            "200 OK",
+            &format!(r#"{{"chain":{{"peers":"{peers}","peer_list":[]}}}}"#),
+        )
+    }
+
+    fn one_local_row() -> String {
+        http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m-1","content":"a fact","memory_type":"fact",
+                 "confidence_score":0.9,"status":"committed"}],"total_count":1,"filtered":{}}"#,
+        )
+    }
+
+    /// #683, arm OFF (default `local`): a caller may ask for federated recall, but nothing new
+    /// reaches the node. This is the zero-behaviour-change promise, asserted on the BODY THE STUB
+    /// RECEIVED rather than on a helper's return value.
+    #[test]
+    fn federation_off_sends_nothing_new_even_when_the_caller_asks() {
+        let (endpoint, seen) = serve_scripted(vec![one_local_row()]);
+        let t = transport(&endpoint);
+        assert_eq!(
+            t.config.federation,
+            RecallScope::Local,
+            "the default configuration is local"
+        );
+        let mut request = RecallRequest::new("q");
+        request.scope = Some(RecallScope::Federated);
+        request.federate_chains = Some(vec!["chain-a".into()]);
+
+        // With the knob Local there is no pre-check at all, so the FIRST request the stub sees is
+        // the recall itself.
+        t.recall_fetch(&request, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("a local recall succeeds");
+
+        let seen = seen.lock().unwrap();
+        let body = request_body(&seen[0]);
+        assert!(
+            body.get("scope").is_none(),
+            "arm off must send no scope: {body}"
+        );
+        assert!(
+            body.get("federate_chains").is_none(),
+            "arm off must send no federate_chains: {body}"
+        );
+        assert!(
+            body.get("federated").is_none(),
+            "arm off must send no federated: {body}"
+        );
+    }
+
+    /// #683, arm ON with a live node that has peers: the ask rides the SAME signed recall body.
+    #[test]
+    fn federation_on_with_a_live_node_sends_scope_and_chains() {
+        // The pre-check reads health FIRST, then the recall is posted.
+        let (endpoint, seen) = serve_scripted(vec![health_with_peers("2"), one_local_row()]);
+        let mut t = transport(&endpoint);
+        t.config.federation = RecallScope::Federated;
+
+        let mut request = RecallRequest::new("q");
+        request.scope = Some(RecallScope::Federated);
+        request.federate_chains = Some(vec!["chain-a".into(), "chain-b".into(), "  ".into()]);
+
+        let (_response, _lane, note) = t
+            .recall_fetch(&request, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("a federated recall succeeds when the node has peers");
+
+        assert!(
+            note.is_none(),
+            "nothing degraded, so there must be no degrade note: {note:?}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "the pre-check plus one recall: {:?}",
+            seen.len()
+        );
+        let preflight = seen[0]
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            preflight, DASHBOARD_HEALTH_PATH,
+            "the pre-check must read the node's own health report"
+        );
+        let body = request_body(&seen[1]);
+        assert_eq!(body["scope"], "federated", "the ask is on the body: {body}");
+        assert_eq!(
+            body["federate_chains"],
+            json!(["chain-a", "chain-b"]),
+            "exact chain ids, blanks dropped: {body}"
+        );
+    }
+
+    /// #683, arm ON but the node has NO federation listener: the recall degrades to local, states
+    /// one reason, and still returns the local rows. A federation that cannot run is never an
+    /// error the user sees.
+    #[test]
+    fn federation_on_with_the_listener_absent_degrades_to_local() {
+        // `chain.peers = "0"` is exactly what the measured node reports with federation off.
+        let (endpoint, seen) = serve_scripted(vec![health_with_peers("0"), one_local_row()]);
+        let mut t = transport(&endpoint);
+        t.config.federation = RecallScope::Federated;
+
+        let mut request = RecallRequest::new("q");
+        request.scope = Some(RecallScope::Federated);
+
+        let (response, _lane, note) = t
+            .recall_fetch(&request, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("an absent listener must degrade, not fail the recall");
+
+        assert_eq!(
+            response.results.len(),
+            1,
+            "the local rows are still returned"
+        );
+        let note = note.expect("the degrade must be stated, never silent");
+        assert!(note.contains("0 peers"), "{note}");
+        assert!(note.contains("ran local"), "{note}");
+
+        // The retry really is a LOCAL recall: no federation key on what the node received.
+        let seen = seen.lock().unwrap();
+        let body = request_body(&seen[1]);
+        assert!(
+            body.get("scope").is_none(),
+            "the degraded recall must carry no scope: {body}"
+        );
+        assert!(
+            body.get("federate_chains").is_none(),
+            "the degraded recall must carry no federate_chains: {body}"
+        );
     }
 }
 
