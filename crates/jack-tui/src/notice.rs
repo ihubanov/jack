@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn a_path_inside_parentheses_keeps_its_closing_paren() {
         assert_eq!(
-            shorten("see (/home/u/claude/session.json)"),
+            shorten("see (/home/u/.jack/session.json)"),
             "see (session.json)"
         );
     }

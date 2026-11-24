@@ -4446,7 +4446,7 @@ impl<B: Backend> TuiUi<B> {
                 note.start,
                 note.start + note.len,
                 vec![Line::from(Span::styled(
-                    format!("[note] {}", note.full.replace('\n', " ").replace('\r', " ")),
+                    format!("[note] {}", note.full.replace(['\n', '\r'], " ")),
                     style,
                 ))],
             ));
