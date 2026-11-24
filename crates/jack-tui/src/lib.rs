@@ -38,6 +38,7 @@
 
 #![deny(missing_docs)]
 
+pub mod build_stamp;
 pub mod composer;
 pub mod headless;
 #[cfg(feature = "herdr")]

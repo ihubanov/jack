@@ -109,8 +109,9 @@ non-`--bare` run and `null` in `--bare`.
 
 **INTENTIONAL DIVERGENCE — the version key (#153 class 5, operator ruling 2026-10-13).** The
 the observed CLI's OBSERVED key is `claude_code_version` (value `1.0.0-local+g77c04285d.20261004`); Jack
-emits the key **`jack_code_version`** (value `jack <version>`, already Jack-stamped — only the key
-was vendored). The observed reference key/value is retained in the capture
+emits the key **`jack_code_version`** (value `jack <version> (<sha> <date>)` — Jack-stamped, and since
+#687 naming the BUILD, not just the version; the same string `jack --version` prints). The observed
+reference key/value is retained in the capture
 `conformance/fixtures/tui/stream-json.jsonl` (evidence); this page pins Jack's emitted spelling.
 A consumer still parsing the observed CLI's `claude_code_version` field will see **no such key** in
 Jack's stream-JSON and must read `jack_code_version`.

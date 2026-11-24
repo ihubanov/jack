@@ -113,7 +113,10 @@ impl SessionInit {
             permission_mode: "bypassPermissions".into(),
             slash_commands: None,
             api_key_source: "none".into(),
-            jack_code_version: format!("jack {}", env!("CARGO_PKG_VERSION")),
+            // #687: the SAME stamp `jack --version` prints — version, commit sha and build date
+            // (`unknown` when the build recorded none). A client that pins a build can now read it
+            // off the init frame instead of shelling out to `--version`.
+            jack_code_version: crate::build_stamp::build_stamp(),
             output_style: "default".into(),
             agents: None,
             skills: None,
@@ -1153,6 +1156,22 @@ mod tests {
         assert_eq!(v["subtype"], "init");
         assert_eq!(v["permissionMode"], "bypassPermissions");
         assert_eq!(v["apiKeySource"], "none");
+        // #687: the frame carries the SAME build stamp `jack --version` prints — one string, one
+        // source, so a client reading either learns the same build. Asserted against the function
+        // rather than a literal, so the two can never drift apart.
+        assert_eq!(
+            v["jack_code_version"],
+            crate::build_stamp::build_stamp(),
+            "init frame must carry the build stamp"
+        );
+        assert!(
+            v["jack_code_version"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("jack {}", env!("CARGO_PKG_VERSION"))),
+            "init frame stamp must name program and version: {}",
+            v["jack_code_version"]
+        );
     }
 
     #[test]
