@@ -5199,7 +5199,14 @@ impl Agent {
                         // read-only call is refused here, without executing, so the next action can
                         // only be an edit or a report. `None` is every other call, unchanged.
                         None => {
-                            match self.read_budget_refusal(&name, &input, &messages, observer) {
+                            // #680 lever 2 (2): a verification dispatch whose decisive check the
+                            // run's own log has already passed is answered here instead of
+                            // spawned — the one child whose whole job is re-running a check.
+                            match self
+                                .skip_verified_refusal(&name, &input, &messages, &used)
+                                .or_else(|| {
+                                    self.read_budget_refusal(&name, &input, &messages, observer)
+                                }) {
                                 Some(refused) => (refused, None),
                                 None => {
                                     // §11.5 (#303 S1): while the directive is armed, the gate refuses
@@ -7726,6 +7733,65 @@ impl Agent {
         jack_provider::debug::log(&format!("jack-read-budget: nudged lead streak={streak}"));
         out.push(nudge);
         out
+    }
+
+    /// **#680 lever 2 (2): the verification dispatch that has nothing left to verify.**
+    ///
+    /// The verification specialist's own brief says *"reading is not verification. Run it."* — its
+    /// job is to run the task's check. When this run's log already shows the task's named end-state
+    /// reached, the child can only re-run what has been run, and the dispatches that do are the
+    /// ones #680 measured dying in a repetition loop with an empty report.
+    ///
+    /// Narrow on purpose, three ways, because a wrong skip removes the check rather than adding
+    /// work: (i) only `subagent_type="verification"` — a general-purpose or graph child is doing
+    /// work, not checking it; (ii) only when the switch is on; (iii) only when
+    /// [`crate::verify::decisive_check_passed`] names the proving call — which is the **same**
+    /// predicate the deterministic floor refuses with, read the other way, so a run this skips is a
+    /// run the code chain could not have blocked.
+    ///
+    /// The answer is a `tool_result`, never a refusal: the child did not fail, it was not needed,
+    /// and the transcript must stay valid — every `tool_use` keeps its result.
+    fn skip_verified_refusal(
+        &self,
+        name: &str,
+        input: &Value,
+        messages: &[Message],
+        used: &[crate::verify::ToolCall],
+    ) -> Option<ToolOutput> {
+        if !self.config.verify.skip_verified || name != crate::agents::AGENT_TOOL_NAME {
+            return None;
+        }
+        let spec = crate::agents::SubagentSpec::from_input(input).ok()?;
+        if spec.subagent_type.as_deref() != Some("verification") {
+            return None;
+        }
+        // The task is the run's ORIGINAL request, as the end-turn gate reads it (#600): a child's
+        // brief describes the check, and the check is not what has to prove out.
+        let request = messages
+            .iter()
+            .filter(|message| message.is_user_turn() && !message.is_meta())
+            .map(|message| message.user_text().into_owned())
+            .find(|text| !text.trim().is_empty())?;
+        let task = crate::verify::TaskStatement::from_text(&request);
+        let proof = crate::verify::decisive_check_passed(&task, used)?;
+        let text = format!(
+            "No verification spawned: the task's decisive check already passed in this run, at \
+             call #{} (`{}`), which the log shows succeeded. There is nothing left for a verifier \
+             to run — re-running a check that has passed cannot change what it showed. Treat the \
+             task's named end-state as verified and report what was checked.",
+            proof.id, proof.name
+        );
+        jack_provider::debug::log(&format!(
+            "skip-verified: dispatch answered without spawning proof_id={} tool={}",
+            proof.id, proof.name
+        ));
+        Some(ToolOutput {
+            content: text,
+            blocks: None,
+            transcript: None,
+            is_error: false,
+            outcome: None,
+        })
     }
 
     /// #378: the dispatch-time half of the read budget. A **child** whose transcript already holds
@@ -14189,6 +14255,124 @@ mod tests {
         assert_eq!(crate::read_budget::READ_ONLY_BUDGET, 40, "child hard limit");
     }
 
+    /// #680 lever 2 (2): a `verification` dispatch whose decisive check the run already passed is
+    /// answered here instead of spawned — and the answer NAMES the proving call, so the reply is
+    /// evidence rather than an assertion that something was checked.
+    #[test]
+    fn a_verification_dispatch_with_nothing_left_to_check_is_answered() {
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig {
+                verify: crate::verify::VerificationSettings {
+                    skip_verified: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                ..Default::default()
+            },
+        );
+        // The task statement, and a log in which its named end-state was already reached — the same
+        // pairing the verify unit tests use, so the criterion parse is not what this row measures.
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "stand up the app on localhost:3000".into(),
+            }],
+            is_meta: false,
+        }];
+        let used = vec![
+            crate::verify::ToolCall::new("Bash", false, "listening on :3000")
+                .with_input(r#"{"command":"curl -sS http://localhost:3000/"}"#)
+                .with_effect(3, false),
+        ];
+        let input = serde_json::json!({
+            "description": "verify the app is up",
+            "prompt": "run the check",
+            "subagent_type": "verification"
+        });
+        let out = agent
+            .skip_verified_refusal(crate::agents::AGENT_TOOL_NAME, &input, &messages, &used)
+            .expect("a proved check is answered, not spawned");
+        assert!(
+            !out.is_error,
+            "the child did not fail — it was not needed, and the transcript must stay valid"
+        );
+        assert!(
+            out.content.contains("#3"),
+            "the answer names the proving call: {}",
+            out.content
+        );
+    }
+
+    /// The negative arm: with the switch OFF every `verification` dispatch is spawned exactly as
+    /// before, which is what makes the A/B one variable.
+    #[test]
+    fn a_verification_dispatch_is_still_spawned_with_the_switch_off() {
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "stand up the app on localhost:3000".into(),
+            }],
+            is_meta: false,
+        }];
+        let used = vec![
+            crate::verify::ToolCall::new("Bash", false, "listening on :3000")
+                .with_input(r#"{"command":"curl -sS http://localhost:3000/"}"#)
+                .with_effect(3, false),
+        ];
+        let input = serde_json::json!({
+            "description": "verify the app is up",
+            "prompt": "run the check",
+            "subagent_type": "verification"
+        });
+        assert!(
+            agent
+                .skip_verified_refusal(crate::agents::AGENT_TOOL_NAME, &input, &messages, &used)
+                .is_none(),
+            "off, the dispatch reaches the spawn path untouched"
+        );
+    }
+
+    /// The scope arm: the skip is for the child whose whole job is re-running the check. A
+    /// `general-purpose` child does work, so it is never answered on its behalf.
+    #[test]
+    fn a_non_verification_child_is_never_skipped() {
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig {
+                verify: crate::verify::VerificationSettings {
+                    skip_verified: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                ..Default::default()
+            },
+        );
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "stand up the app on localhost:3000".into(),
+            }],
+            is_meta: false,
+        }];
+        let used = vec![crate::verify::ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl -sS http://localhost:3000/"}"#)
+            .with_effect(3, false)];
+        let input = serde_json::json!({
+            "description": "do the work",
+            "prompt": "build it",
+            "subagent_type": "general-purpose"
+        });
+        assert!(
+            agent
+                .skip_verified_refusal(crate::agents::AGENT_TOOL_NAME, &input, &messages, &used)
+                .is_none(),
+            "a general-purpose child is doing work, not checking it"
+        );
+    }
+
     /// #385 (b): an edit resets the streak. The reminder fires FIRST, so the latch really is set —
     /// otherwise "quiet after the edit" would pass for an implementation that never re-arms, which
     /// is exactly the regression this arm has to catch.
@@ -20177,6 +20361,8 @@ mod tests {
                     stop_gate_relay: false,
                     // #680 lever 2 (1): off, likewise the shipped refusal path.
                     refusal_evidence: false,
+                    // #680 lever 2 (2): off, so this row measures the shipped path.
+                    skip_verified: false,
                 },
                 ..Default::default()
             },

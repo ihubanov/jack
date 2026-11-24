@@ -200,6 +200,21 @@ pub struct VerificationSettings {
     /// did. The `reason=` field added to the two `stop-gate-refusal` trace lines is NOT gated by
     /// this flag — it is a trace fix and lands with the switch off too.
     pub refusal_evidence: bool,
+    /// **#680 lever 2 (2): skip the verification sub-agent when a decisive check already passed.**
+    /// `JACK_VERIFY_SKIP_VERIFIED`, **OFF by default**.
+    ///
+    /// The verification specialist's own prompt says "reading is not verification. Run it." When
+    /// this run's log already shows the task's named end-state reached, a verifier can only re-run
+    /// what was run, and the turns it spends are the lever's cost. With this on, a dispatch of
+    /// `subagent_type="verification"` whose task's goal is already proved by the run's own call log
+    /// is answered instead of spawned, and the answer names the proving call.
+    ///
+    /// The predicate is [`decisive_check_passed`], deliberately composed from the **same**
+    /// functions the deterministic floor refuses with, read in the other direction — so a run this
+    /// switch skips is a run the code chain could not have blocked.
+    ///
+    /// **Off (the default) is byte-identical**: every `Agent` call is spawned exactly as before.
+    pub skip_verified: bool,
 }
 
 impl Default for VerificationSettings {
@@ -215,6 +230,7 @@ impl Default for VerificationSettings {
             max_refusals: DEFAULT_MAX_REFUSALS,
             stop_gate_relay: false,
             refusal_evidence: false,
+            skip_verified: false,
         }
     }
 }
@@ -285,6 +301,12 @@ impl VerificationSettings {
         // against, and only an explicit truthy spelling can make an evidence-free block a no-op.
         if let Some(evidence) = get("JACK_VERIFY_REFUSAL_EVIDENCE") {
             settings.refusal_evidence = truthy(&evidence);
+        }
+        // #680 lever 2 (2): skip a verification spawn whose decisive check already passed. Unset
+        // is OFF, by the relay fix's rule — a stacked change awaiting its A/B, so the A/B can flip
+        // one variable and be sure the other path was the shipped one.
+        if let Some(skip) = get("JACK_VERIFY_SKIP_VERIFIED") {
+            settings.skip_verified = truthy(&skip);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -1723,6 +1745,39 @@ pub fn unproved_goal(task: &TaskStatement, calls: &[ToolCall]) -> Option<String>
     } else {
         Some(prove_goal_refusal(&gaps))
     }
+}
+
+/// **#680 lever 2 (2): has a decisive check already passed on this run's own log?**
+///
+/// The verification sub-agent exists to *run* checks. When the run's log already shows the task's
+/// named end-state reached, a verifier can only re-run what has been run, and the turns it spends
+/// are the lever's cost.
+///
+/// The predicate is deliberately the **same** one the deterministic floor refuses with —
+/// [`unproved_goal`], which composes [`unexercised_end_state`] and [`surface_gaps`] — read in the
+/// other direction. That is what keeps the two answers from disagreeing: a run this clears is a run
+/// the code chain could not have blocked, so nothing is being skipped that code would have demanded.
+///
+/// `None` for a task that names no checkable end-state (the common case), because then nothing has
+/// been proved and a verifier is exactly what is owed. Returning the proving call rather than a
+/// bare `bool` is what lets the answer name its evidence instead of asserting one.
+#[must_use]
+pub fn decisive_check_passed(task: &TaskStatement, calls: &[ToolCall]) -> Option<ToolCall> {
+    if task.is_empty() || unproved_goal(task, calls).is_some() {
+        return None;
+    }
+    // The evidence: the successful call that exercised the first criterion the task named. Every
+    // criterion is `Exercised` here — `unproved_goal` proved that — so this cannot miss; the
+    // `!failed` filter keeps a call whose attempt errored from being cited as the proof.
+    exercise(task, calls)
+        .into_iter()
+        .find(|(_, exercise)| *exercise == Exercise::Exercised)
+        .and_then(|(criterion, _)| {
+            calls
+                .iter()
+                .find(|call| !call.failed && targets(&criterion, call))
+                .cloned()
+        })
 }
 
 /// **Code checks each citation** — pure, no judge, no agent, no provider.
@@ -3593,6 +3648,68 @@ mod tests {
         );
     }
 
+    // --- #680 lever 2 (2): the decisive check that lets a verification spawn be skipped ---------
+
+    #[test]
+    fn a_prose_task_proves_nothing_so_a_verifier_is_still_owed() {
+        // The common case, and the one that must never skip: an ordinary prose task names no
+        // end-state, so nothing has been proved and a verifier is exactly what is owed.
+        let task = TaskStatement::from_text("look into why the release gate is flaky");
+        let calls = [ToolCall::new("Bash", false, "ok")];
+        assert!(decisive_check_passed(&task, &calls).is_none());
+    }
+
+    #[test]
+    fn an_end_state_the_run_reached_is_a_passed_decisive_check() {
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let calls = [ToolCall::new("Bash", false, "<h1>hi</h1>")
+            .with_input(r#"{"command":"curl -sS localhost:8080/hello.html"}"#)
+            .with_effect(0, false)];
+        let proof = decisive_check_passed(&task, &calls).expect("the check passed");
+        assert_eq!(proof.id, 0, "the cited proof is the call that exercised it");
+        assert!(!proof.failed, "a failed call is never cited as the proof");
+    }
+
+    #[test]
+    fn an_end_state_the_run_never_reached_skips_nothing() {
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let calls = [ToolCall::new("Read", false, "notes")];
+        assert!(
+            decisive_check_passed(&task, &calls).is_none(),
+            "no check ran, so a verifier still has work"
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_is_not_a_passed_check() {
+        // Reaching for the end-state and missing is not passing the check.
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let calls = [ToolCall::new("Bash", true, "connection refused")
+            .with_input(r#"{"command":"curl -sS localhost:8080/hello.html"}"#)
+            .with_effect(0, false)];
+        assert!(decisive_check_passed(&task, &calls).is_none());
+    }
+
+    #[test]
+    fn the_skip_never_disagrees_with_the_deterministic_floor() {
+        // The property the skip's safety rests on: it is composed from `unproved_goal` read the
+        // other way, so any log it clears is a log the code chain could not have blocked.
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let reached = [ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl localhost:8080/hello.html"}"#)];
+        let missed = [ToolCall::new("Read", false, "notes")];
+        let failed = [ToolCall::new("Bash", true, "refused")
+            .with_input(r#"{"command":"curl localhost:8080/hello.html"}"#)];
+        for calls in [&reached[..], &missed[..], &failed[..]] {
+            if decisive_check_passed(&task, calls).is_some() {
+                assert!(
+                    unproved_goal(&task, calls).is_none(),
+                    "a skip must never outrun the floor: {calls:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn rung_four_names_its_own_cause_and_keeps_the_445_opening() {
         // Rung 4 has to be countable ON ITS OWN (`judge_unreachable`, not another `unavailable`),
@@ -5267,6 +5384,45 @@ mod tests {
             },
             VerificationSettings::install_default(),
             "with the evidence switch off, the resolved settings ARE the shipped ones"
+        );
+    }
+
+    #[test]
+    fn skip_verified_is_off_until_explicitly_armed() {
+        // (1) The OFF value, by the relay fix's rule. Every starting point an install, a launcher or
+        // a test can reach leaves it OFF, and only an explicit truthy spelling arms it — so the A/B
+        // can flip one variable and be certain the other arm was the shipped behaviour.
+        assert!(!VerificationSettings::default().skip_verified);
+        assert!(!VerificationSettings::install_default().skip_verified);
+        assert!(!VerificationSettings::from_get(|_| None).skip_verified);
+        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_SKIP_VERIFIED" => Some(off.to_string()),
+                _ => None,
+            });
+            assert!(!settings.skip_verified, "{off:?} must leave the skip off");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_SKIP_VERIFIED" => Some(on.to_string()),
+                _ => None,
+            });
+            assert!(settings.skip_verified, "{on:?} must arm the skip");
+        }
+
+        // (2) Arming it disturbs nothing else — the gate, the budget and the other switch keep
+        // their shipped values, which is what makes the A/B one variable and not several.
+        let armed = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_SKIP_VERIFIED" => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            VerificationSettings {
+                skip_verified: false,
+                ..armed
+            },
+            VerificationSettings::install_default(),
+            "with the skip off, the resolved settings ARE the shipped ones"
         );
     }
 
