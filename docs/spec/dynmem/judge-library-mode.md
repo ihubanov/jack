@@ -70,7 +70,7 @@ working while being much worse).
 | Variable | Mode | Meaning |
 |---|---|---|
 | `JACK_JUDGE_MODE` | both | `library` selects the child; anything else is `http` |
-| `JACK_JUDGE_CHILD` | library | path to an **executable**: `<prefix>/bin/jack-hunch` |
+| `JACK_JUDGE_CHILD` | library | path to the child: an executable (`<prefix>/bin/jack-hunch`, the normal choice) or a zipapp (`<prefix>/lib/jack/hunch.pyz`, run through an interpreter) |
 | `JACK_JUDGE_MANAGED_CONFIG` | library | path to the JSON file the child is launched with as `--config <path>`; must be writable |
 | `JACK_JUDGE_MANIFEST` | library | optional provision manifest carrying the release `ref`; Jack reads it and never resolves a release over the network |
 | `JACK_JUDGE_MODEL` | library | optional override; unset means the session's own configured model is written instead |
@@ -145,10 +145,20 @@ arm, a single real round-trip under a 20 s budget (crates/jack-dynmem/src/thread
 called from `resolve`). A dead or mis-provisioned child therefore fails that smoke, and the CLI
 prints `jack: Hunch judge UNAVAILABLE — the startup smoke asked one known yes/no and got no
 calibrated verdict within 20000 ms` on the pre-screen stderr (crates/jack-cli/src/turn.rs:2717,
-interactive.rs:1279 → `hunch_unavailable_notice`). That line is loud but **generic**: it names the
-symptom and not the cause, so an operator sees "unavailable" while the path and the errno sit only
-in the debug sink. §9 describes the delivered hardening that puts the cause on that same startup
-line.
+interactive.rs:1279 → `hunch_unavailable_notice`).
+
+That line is loud but **generic**, and it stays generic: `startup_smoke` judges a `Some`/`None`
+verdict and never reads `spawn_failure()`, so a child that could not start and one that started and
+stayed silent produce the same `JudgeHealth::Unavailable("… got no calibrated verdict …")` — and
+`resolve` keeps the **smoke's** health even when the transport has recorded a specific cause. The
+unwritable-managed-config arm is the exception, and only because it short-circuits the smoke: its
+reason is built directly from the probe, so §9's first item really does put its cause on the startup
+line. A spawn refusal does not — `<cause>` reaches the debug sink as `verdict: FAILED to have a
+child: <cause>` and stops there.
+
+So: the operator-facing startup line names the *symptom*, the debug sink carries the *cause*, and
+only the write probe collapses the two. A deployment diagnosing a zipapp that will not run must read
+the sink.
 
 ## 6. Provisioning example — a container with no local model
 
@@ -252,7 +262,7 @@ what runs today, not a wish list.
 | Item | What runs now | Loudness |
 |---|---|---|
 | An unwritable managed config | `managed_config_writable` probes the file for write at **session resolution**, before the startup smoke, and never truncates, creates or alters a byte; `managed_config_write_reason` builds the message | `JudgeHealth::Unavailable` with the path, the OS error and the knob, printed by the existing `Hunch judge UNAVAILABLE` notice — not the lazy spawn-time line nothing read |
-| A `.pyz` child | `child_command` applies the `jack-hunch` shim's own precedence (directly executable → bundled interpreter → host `python3`); `no_interpreter_reason` names the file, the missing interpreter and the knob when neither exists | the cause is recorded via `record_spawn_attempt` and emitted as `spawn: <cause>`, so the startup smoke reports it instead of a bare timeout |
+| A `.pyz` child | `child_command` applies the `jack-hunch` shim's own precedence (directly executable → bundled interpreter → host `python3`); `no_interpreter_reason` names the file, the missing interpreter and the knob when neither exists | the cause is recorded via `record_spawn_attempt` and reaches the debug sink as `spawn: <cause>`, then again as `verdict: FAILED to have a child: <cause>`. The pre-screen startup line does **not** change — see §5 |
 
 The interpreter is located from the **running binary's** directory, not from the child path
 (`bundled_interpreter`, anchored on `std::env::current_exe()`). That is the same anchor

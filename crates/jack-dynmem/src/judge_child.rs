@@ -2882,7 +2882,14 @@ done"#
         // Whether the launch is REFUSED or merely fails to answer is decided by ground truth — the
         // runner's own `PATH` and this test binary's directory — not by luck: a CI image with a
         // host `python3` genuinely reaches the shim's fallback arm, and asserting a refusal there
-        // would be asserting the runner. Both branches are asserted, and each says which it took.
+        // would be asserting the runner.
+        //
+        // So the refusal is asserted where it is deterministic (the pure arm above, which reaches
+        // the very `no_interpreter_reason` the transport would print), and here only when this
+        // runner really has no interpreter. On a runner that has one, this arm asserts the fall-open
+        // half alone and says which it took — it does NOT claim to have covered the refusal's
+        // transport wiring, which is the same four-line `record`/`emit`/`return None` block as its
+        // four sibling arms.
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
