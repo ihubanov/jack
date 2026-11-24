@@ -18,14 +18,16 @@
 /// A trailing `.` is deliberately NOT stripped: it is far more often part of a file name
 /// (`/var/log/jack.log`) than sentence punctuation, and eating it would turn `jack.log` into
 /// `jack`. Leading punctuation IS stripped, because a path is routinely written in parentheses
-/// (`see (/home/dev/x.json)`) and the check has to see the `/` to recognise it.
+/// (`see (/home/u/x.json)`) and the check has to see the `/` to recognise it.
 fn split_punct(token: &str) -> (&str, &str, &str) {
     let start = token
         .find(|c: char| !matches!(c, '(' | '[' | '{' | '"' | '\'' | '<'))
         .unwrap_or(token.len());
     let (lead, rest) = token.split_at(start);
     let end = rest
-        .trim_end_matches(|c: char| matches!(c, ')' | ']' | '}' | ',' | ';' | ':' | '"' | '\'' | '>'))
+        .trim_end_matches(|c: char| {
+            matches!(c, ')' | ']' | '}' | ',' | ';' | ':' | '"' | '\'' | '>')
+        })
         .len();
     let (core, tail) = rest.split_at(end);
     (lead, core, tail)
@@ -51,9 +53,7 @@ pub fn is_uuid(core: &str) -> bool {
 /// Single-segment forms like `/tmp` are left alone: they are short already, and shortening them
 /// to `tmp` would read as a bare word rather than a path.
 fn is_long_path(core: &str) -> bool {
-    let body = core
-        .strip_prefix("~/")
-        .or_else(|| core.strip_prefix('/'));
+    let body = core.strip_prefix("~/").or_else(|| core.strip_prefix('/'));
     body.is_some_and(|rest| rest.contains('/'))
 }
 
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn a_path_inside_parentheses_keeps_its_closing_paren() {
         assert_eq!(
-            shorten("see (/home/dev/claude/session.json)"),
+            shorten("see (/home/u/claude/session.json)"),
             "see (session.json)"
         );
     }
@@ -288,7 +288,10 @@ mod tests {
     /// not produce a grouping key — [`is_retry`] owns that row instead.
     #[test]
     fn a_retry_is_not_a_grouped_source() {
-        assert_eq!(source_key("model call failed (reset); retrying — attempt 3 of 10"), None);
+        assert_eq!(
+            source_key("model call failed (reset); retrying — attempt 3 of 10"),
+            None
+        );
     }
 
     /// A `/model` switch repeats nothing, and collapsing two would hide WHICH model — the only

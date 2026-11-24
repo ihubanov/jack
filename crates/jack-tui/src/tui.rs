@@ -2815,7 +2815,11 @@ impl<B: Backend> TuiUi<B> {
             Some(g) => {
                 t.len() == g.row + 1
                     && t.get(g.row).is_some_and(|row| {
-                        row.spans.iter().map(|s| s.content.as_ref()).collect::<String>() == g.shown
+                        row.spans
+                            .iter()
+                            .map(|s| s.content.as_ref())
+                            .collect::<String>()
+                            == g.shown
                     })
             }
             None => false,
@@ -2854,7 +2858,10 @@ impl<B: Backend> TuiUi<B> {
         }
         let row = t.len();
         let shown = format!("[note] {short}");
-        t.push(Line::from(Span::styled(shown.clone(), Style::default().fg(color))));
+        t.push(Line::from(Span::styled(
+            shown.clone(),
+            Style::default().fg(color),
+        )));
         // A notice is one logical line whatever its length; the pane wraps it, not the transcript.
         fr.push(FoldKind::Line);
         *group = Some(NoticeGroup {
@@ -4439,10 +4446,7 @@ impl<B: Backend> TuiUi<B> {
                 note.start,
                 note.start + note.len,
                 vec![Line::from(Span::styled(
-                    format!(
-                        "[note] {}",
-                        note.full.replace('\n', " ").replace('\r', " ")
-                    ),
+                    format!("[note] {}", note.full.replace('\n', " ").replace('\r', " ")),
                     style,
                 ))],
             ));
@@ -11560,7 +11564,10 @@ mod tests {
             .await;
         }
         let rows = ui.transcript.lock().unwrap().len();
-        assert_eq!(rows, 2, "windows group to one row, the finish keeps its own");
+        assert_eq!(
+            rows, 2,
+            "windows group to one row, the finish keeps its own"
+        );
         let text = frame(&ui);
         assert!(
             text.contains("completed"),
@@ -11584,7 +11591,10 @@ mod tests {
             !text.contains("/var/log/jack"),
             "no absolute path in the default view; frame=\n{text}"
         );
-        assert!(!text.contains(uuid), "no raw uuid in the default view; frame=\n{text}");
+        assert!(
+            !text.contains(uuid),
+            "no raw uuid in the default view; frame=\n{text}"
+        );
         assert!(
             text.contains("monitor-1.log"),
             "the file name is the useful part and must survive; frame=\n{text}"
@@ -11630,9 +11640,7 @@ mod tests {
         for attempt in 1..=4 {
             ui.emit(UiEvent::Notice {
                 level: crate::NoticeLevel::Warn,
-                message: format!(
-                    "model call failed (reset); retrying — attempt {attempt} of 10"
-                ),
+                message: format!("model call failed (reset); retrying — attempt {attempt} of 10"),
             })
             .await;
         }
