@@ -1422,6 +1422,7 @@ done"#
             api_key: None,
             mode: JudgeMode::Library,
             mode_explicit: true,
+            configured: true,
         }
     }
 

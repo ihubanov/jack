@@ -135,6 +135,9 @@ impl JudgeTransport for ScriptedJudge {
 #[derive(Default)]
 struct Recorder {
     verdicts: Mutex<Vec<(String, String)>>,
+    /// #679: every `notice` the loop emitted, so a test can assert the user was TOLD (and told the
+    /// right thing) rather than only that the turn happened to survive.
+    notices: Mutex<Vec<String>>,
 }
 
 impl TurnObserver for Recorder {
@@ -155,6 +158,10 @@ impl TurnObserver for Recorder {
             .lock()
             .unwrap()
             .push((axis.to_string(), decision.to_string()));
+    }
+
+    fn notice(&self, text: &str) {
+        self.notices.lock().unwrap().push(text.to_string());
     }
 }
 
@@ -686,14 +693,23 @@ impl JudgeTransport for SilentJudge {
 }
 
 #[tokio::test]
-async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
-    // #445: the judge never answers. The old floor called this a clean `ok` and recorded the turn
-    // `verified=true`; the install default now blocks it once and then stops continuation.
+async fn an_armed_judge_that_never_answers_concludes_the_turn_unverified() {
+    // #679 SUPERSEDES part of #445. `SilentJudge` is an ARMED judge (it is installed on this agent)
+    // that never produces a verdict — the shape the KAI-online container hit, where
+    // `JACK_JUDGE_URL` pointed at a gateway that answers 404 on `/v1/judge`.
+    //
+    // #445 made this refuse the turn: one correction, then `BudgetExhausted`. #679 changes the
+    // ending, because that refusal conflated a missing AUTHORITY with a broken WRITE path — the
+    // model had already answered, and the answer was being thrown away as an error. The turn now
+    // CONCLUDES, recorded unverified, with the memory write held and one notice.
+    //
+    // What #445 protected — "never a silent pass" — is intact and still asserted here: the turn is
+    // `verified=false`. And #649's no-judge case still blocks, which
+    // `a_gate_on_without_a_judge_is_not_a_silent_pass` pins in this same file.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
-            .with_script(text_turn("done — I fixed the release gate"))
-            .with_script(text_turn("done — definitely fixed it"))
-            .with_script(text_turn("third reply, never requested")),
+            .with_script(text_turn("done - I fixed the release gate"))
+            .with_script(text_turn("second reply, never requested under #679")),
     );
     let recorder = Recorder::default();
     let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
@@ -704,42 +720,62 @@ async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
 
     assert_eq!(
         result.outcome,
-        TurnOutcome::BudgetExhausted,
-        "an unjudgeable turn is refused, never silently passed; the second refusal spends the budget"
+        TurnOutcome::EndTurn,
+        "#679: an armed judge that never votes must not end the turn as an error"
+    );
+    assert_ne!(
+        result.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "#679: a judge WAS armed, so this is not the #649 missing-authority ending"
     );
     assert_eq!(
-        result.turns, 2,
-        "one correction turn, then the budget is spent"
+        result.turns, 1,
+        "the turn concludes with no correction turn"
     );
-    assert!(!result.verified, "a turn no judge saw is never verified");
-    assert_eq!(provider.requests().len(), 2);
+    assert!(
+        !result.verified,
+        "a turn no judge settled is never verified"
+    );
+    assert_eq!(provider.requests().len(), 1, "no second model call is made");
 
-    // The feedback must NAME the failure and the operator's off switch — not a generic nudge.
-    let feedback: Vec<&Message> = result
+    // The answer the model produced is still delivered — this is what the old refusal discarded.
+    let answered = result
         .messages
         .iter()
-        .filter(|message| message.is_meta && message.role == Role::User)
-        .collect();
-    assert_eq!(feedback.len(), 1, "one harness feedback turn");
-    let text = text_of(feedback[0]);
+        .filter(|m| m.role == Role::Assistant)
+        .map(text_of)
+        .any(|text| text.contains("I fixed the release gate"));
+    assert!(answered, "the turn's answer must survive the held write");
+
+    // The reason names a HELD WRITE, not a refused turn.
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("an unverified turn says why");
     assert!(
-        text.contains("judge unavailable — cannot verify"),
-        "the feedback states the judge never voted: {text}"
+        reason.contains(jack_core::verify::JUDGE_UNREACHABLE),
+        "an armed judge that could not be reached keeps that word: {reason}"
     );
     assert!(
-        text.contains("JACK_VERIFY_GATE=0"),
-        "the feedback names the operator's off switch: {text}"
+        reason.contains("held"),
+        "the reason must say the write was held, not the turn refused: {reason}"
     );
-    assert_eq!(
-        observed(&recorder),
-        [
-            ("U".to_string(), "unavailable".to_string()),
-            ("U".to_string(), "unavailable".to_string()),
-            ("U".to_string(), "prevented".to_string()),
-        ],
-        "both attempts trace the non-answer, then the prevention"
+
+    // Exactly one notice, and it says the answer stands.
+    let notices = recorder.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "exactly one notice, got: {notices:?}");
+    assert!(
+        notices[0].contains("could not be reached"),
+        "the notice says what happened: {}",
+        notices[0]
     );
-    witness("WITNESS #445 judge=unavailable outcome=budget-exhausted turns=2 verified=false");
+    assert!(
+        notices[0].contains("answer is unaffected"),
+        "the notice says the answer stands: {}",
+        notices[0]
+    );
+
+    witness("WITNESS #679 judge=armed-silent outcome=end-turn turns=1 verified=false notices=1");
 }
 
 #[tokio::test]
@@ -1280,4 +1316,255 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
         "no evaluation of an unjudged turn may read as a pass"
     );
     witness("WITNESS #659 ending=judge-unreachable decided=true refusals=1 last=prevented");
+}
+
+/// #679: a judge that is **reached** but whose reply carries no usable verdict.
+///
+/// This is the reporter's measured shape (issue #679, note 35226): the service answers, but a
+/// reasoning model spends the whole token budget before emitting a content token, so the reply is
+/// `finish_reason=length` with `content=null` and no verdict can be read from it. On the wire that
+/// is a `2xx` with an unusable body, which is exactly why `judge()` returns `None` while
+/// `reply_was_unusable()` says the service WAS reached.
+///
+/// `healthy_left` models "lost mid-session": that many calls answer normally, then the judge goes
+/// unusable. `0` is unusable from the very first call.
+struct UnusableReplyJudge {
+    healthy_left: Mutex<usize>,
+    last_unusable: Mutex<bool>,
+}
+
+impl UnusableReplyJudge {
+    fn from_start() -> Arc<Self> {
+        Arc::new(Self {
+            healthy_left: Mutex::new(0),
+            last_unusable: Mutex::new(true),
+        })
+    }
+
+    fn after(healthy_calls: usize) -> Arc<Self> {
+        Arc::new(Self {
+            healthy_left: Mutex::new(healthy_calls),
+            last_unusable: Mutex::new(false),
+        })
+    }
+}
+
+impl JudgeTransport for UnusableReplyJudge {
+    fn judge(
+        &self,
+        _context: &Value,
+        _checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        let mut left = self.healthy_left.lock().unwrap();
+        if *left == 0 {
+            // Reached, answered, nothing usable in the answer.
+            *self.last_unusable.lock().unwrap() = true;
+            return None;
+        }
+        *left -= 1;
+        *self.last_unusable.lock().unwrap() = false;
+        Some(probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.95),
+        ]))
+    }
+
+    /// #679: the fact `Option` erases — this transport DID reach the service.
+    fn reply_was_unusable(&self) -> bool {
+        *self.last_unusable.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_reached_but_unusable_judge_completes_the_turn_and_holds_only_the_write() {
+    // #679 — THE ACCEPTANCE CRITERION. The judge is reachable; its reply carries no usable verdict
+    // (a reasoning model spending its whole budget before any content token). Before the fix this
+    // ended EVERY turn `stop_reason=error` / `judge_unreachable`. The turn must now COMPLETE with
+    // its answer, be recorded unverified under its OWN marker, and tell the user ONCE.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — the release gate is fixed")),
+    );
+    let recorder = Recorder::default();
+    let judge = UnusableReplyJudge::from_start();
+    let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    // 1. THE TURN COMPLETES. Not an error ending.
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "an unusable judge reply must not end the turn as an error"
+    );
+    assert_ne!(
+        result.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "the judge WAS reached, so `judge_unreachable` is the wrong ending"
+    );
+    assert_eq!(
+        result.turns, 1,
+        "the turn concludes with no correction turn"
+    );
+
+    // 2. THE ANSWER SURVIVES — this is what the user loses when the bug fires.
+    let answered = result
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(text_of)
+        .any(|text| text.contains("the release gate is fixed"));
+    assert!(answered, "the turn's answer must be returned to the user");
+
+    // 3. ONLY THE WRITE IS HELD: unverified, under its own name, NOT `judge_unreachable`.
+    assert!(
+        !result.verified,
+        "nothing judged this turn, so it is never verified"
+    );
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("the unverified reason must say WHY");
+    assert!(
+        reason.contains(jack_core::verify::JUDGE_REPLY_UNUSABLE),
+        "the marker must be `judge_reply_unusable`, got: {reason}"
+    );
+    assert!(
+        !reason.contains(jack_core::verify::JUDGE_UNREACHABLE),
+        "a reached judge must never be reported as unreachable: {reason}"
+    );
+    assert!(
+        reason.contains("memory write is held"),
+        "the reason must name what was held: {reason}"
+    );
+
+    // 4. ONE VISIBLE NOTICE, and it does not blame the network.
+    let notices = recorder.notices.lock().unwrap().clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "exactly one notice per unusable-reply turn, got: {notices:?}"
+    );
+    assert!(
+        notices[0].contains("memory write was held"),
+        "the notice must say what was held: {}",
+        notices[0]
+    );
+    assert!(
+        !notices[0].to_lowercase().contains("unreachable"),
+        "the judge was reached; the notice must not say otherwise: {}",
+        notices[0]
+    );
+
+    witness("WITNESS #679 ending=end-turn judge=reached-but-unusable verified=false notices=1");
+}
+
+#[tokio::test]
+async fn a_judge_lost_mid_session_holds_the_write_but_still_completes_the_turn() {
+    // #679 — the second required scenario: the judge WORKS, then stops producing usable verdicts
+    // partway through a session. This is the shape the KAI-online container actually hit: nothing
+    // was wrong at start-up, and a run that had been judged fine suddenly began answering with an
+    // expensive reasoning pass and no content token.
+    //
+    // Mid-session is modelled on ONE Agent (the session) driven through two runs: the first call
+    // answers properly, so the transition happens *between* turns of one lifetime rather than by
+    // configuring a different transport. The judge's own switch is what flips.
+    let judge = UnusableReplyJudge::after(1);
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — first task finished"))
+            .with_script(text_turn("done — second task finished")),
+    );
+    let executor = Agent::new(Box::new(provider), config(gate(true)))
+        .with_verify_judge(Some(Arc::clone(&judge) as Arc<dyn JudgeTransport>));
+
+    // --- run 1: the judge answers, so the turn is judged normally -------------------------------
+    let first = executor
+        .run_with(vec![user("fix the failing release gate")], None)
+        .await
+        .expect("the first run terminates");
+    assert!(
+        first.verified,
+        "a healthy judge over a passing reply verifies the turn; got outcome {:?} reason {:?}",
+        first.outcome, first.verified_reason
+    );
+    assert_ne!(
+        first.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "the judge was healthy here"
+    );
+
+    // --- the judge is LOST mid-session ----------------------------------------------------------
+    assert!(
+        !judge.reply_was_unusable(),
+        "sanity: the healthy call must not be classified unusable"
+    );
+
+    // --- run 2: same session, same agent, but the judge now returns nothing usable ---------------
+    let recorder = Recorder::default();
+    let second = executor
+        .run_with(
+            vec![user("now fix the flaky archive step")],
+            Some(&recorder),
+        )
+        .await
+        .expect("the second run terminates");
+
+    assert_eq!(
+        second.outcome,
+        TurnOutcome::EndTurn,
+        "the turn still completes when the judge is lost mid-session"
+    );
+    assert_ne!(
+        second.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "the judge was reached; that ending is the bug"
+    );
+
+    // The answer of the second turn survives.
+    let answered = second
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(text_of)
+        .any(|text| text.contains("second task finished"));
+    assert!(answered, "the answer must still be delivered");
+
+    // Only the write is held, under its own marker.
+    assert!(
+        !second.verified,
+        "judged by nothing usable, so not verified"
+    );
+    let reason = second
+        .verified_reason
+        .as_deref()
+        .expect("the unverified reason must say WHY");
+    assert!(
+        reason.contains(jack_core::verify::JUDGE_REPLY_UNUSABLE),
+        "mid-session loss must also be named `judge_reply_unusable`: {reason}"
+    );
+    assert!(
+        !reason.contains(jack_core::verify::JUDGE_UNREACHABLE),
+        "the service was reached: {reason}"
+    );
+
+    // Exactly one notice, and it says the write was held rather than that the turn failed.
+    let notices = recorder.notices.lock().unwrap().clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "exactly one notice when the judge is lost mid-session, got: {notices:?}"
+    );
+    assert!(
+        notices[0].contains("memory write was held"),
+        "the notice must name what was held: {}",
+        notices[0]
+    );
+
+    witness("WITNESS #679 mid-session judge=reached-then-unusable ending=end-turn verified=false");
 }
