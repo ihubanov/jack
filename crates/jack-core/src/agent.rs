@@ -1562,6 +1562,25 @@ impl LastTurnFacts {
         }
     }
 
+    /// #686: the sentence an EMPTY FINAL TURN must surface on the interactive surface. The `-p`
+    /// driver prints [`EmptyTurn::reason`] on stderr, but the TUI draws no stderr, so a turn that
+    /// ended with zero content blocks and no tool call looked like a turn that simply finished.
+    /// This names the model and the wire's own stop word, which are the two facts an operator needs
+    /// to tell "wrong model routed" from "model answered nothing".
+    #[must_use]
+    pub fn empty_reply_error(&self, model: Option<&str>) -> String {
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("(the provider did not report which model served the turn)");
+        format!(
+            "the model replied with no content: model={model} stop_reason={} — {}. The reply \
+             carried no text and no tool call, so the turn ends with nothing to show.",
+            self.stop_word(),
+            self.empty_cause(),
+        )
+    }
+
     /// #313: plain English naming **why** a turn carried no content blocks. This is the sentence
     /// that turns a silent `final=0 blocks` into a cause an operator (and the lead's next
     /// dispatch decision) can act on.
@@ -1603,6 +1622,15 @@ impl LastTurnFacts {
 const BLANK_REPLY_RETRY: &str = "[blank-reply] Your last message carried no text — only \
 whitespace. The user asked you a question and is waiting for the answer: write it now, in plain \
 text.";
+
+/// #686: the one-shot continuation sent when a turn came back with **zero content blocks and no
+/// tool call** (HTTP 200, no output tokens, nothing to show). The observed cell was a model that
+/// answered the request with an empty completion: the loop ended `EndTurn` with nothing on screen,
+/// so the user saw a turn end for no stated reason. The ask is deliberately the same one the blank
+/// path makes — say it now — because from the user's chair the two are one fault: no answer.
+const EMPTY_REPLY_RETRY: &str = "[empty-reply] Your last message came back empty — no text and no \
+tool call. The user asked you a question and is waiting. Answer it now, in plain text. If you \
+cannot answer, say why.";
 
 /// §4.4 (#543): the one-shot continuation injected when a **completed but degenerate** reply was
 /// discarded — the operator ruling's classes (wrong language, repetition loop, stray chat-template
@@ -4200,6 +4228,12 @@ impl Agent {
         // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
         // so the renderer can say so instead of leaving a blank screen.
         let mut blank_retried = false;
+        // #686: a turn that came back with ZERO blocks and no tool call. #193/#384/#313 each own a
+        // shape and each already retry once, but the plain empty completion — the one a model
+        // returns when it simply answers nothing (HTTP 200, no output tokens) — had no retry at
+        // all: the loop just ended, and the user saw a turn stop for no stated reason. One nudge per
+        // run, the same bound every other shape here keeps.
+        let mut empty_retried = false;
         // #398: a reply that spelled a tool call as markup in the text channel is dropped after
         // the fragment is stripped (never stored as text). One retry per run; if the model keeps
         // emitting markup, the cleaned turn is kept so the run still ends.
@@ -4821,7 +4855,58 @@ impl Agent {
                     usage,
                 });
             }
-            if turn.blocks.is_empty() {
+            // #686: a turn with ZERO content blocks and no tool call — the plain empty completion
+            // (HTTP 200, no output tokens, nothing streamed). Every sibling shape above already
+            // retries once; this one did not, so the loop simply ran on and ended, and the user saw
+            // a turn stop for no stated reason. It is NOT the cap case: `empty_capped` returned
+            // above, and #313 already owns that retry with a raised budget. From the user's chair it
+            // is the same fault as #384's blank reply — no answer — so it gets the same one nudge.
+            // The retry request must NOT carry the empty message (a zero-block assistant turn is
+            // invalid on the wire), so the message is deliberately not pushed before `continue`.
+            //
+            // `!lost_streamed_call` is load-bearing: when the stream dropped a tool call and the
+            // non-streaming recovery came back empty, `turn` HAS been replaced by that empty
+            // recovery, so the blocks are empty for a reason that is already diagnosed. The stop
+            // gate below must name it (`StreamedToolCallLost`) rather than have this nudge spend a
+            // third call and then end `EndTurn` — an unexplained end for a fault the loop had
+            // already identified is the same silent-stop this issue is about, from the other side.
+            if turn.blocks.is_empty() && !lost_streamed_call {
+                let cause = last_turn.empty_cause();
+                if !empty_retried {
+                    empty_retried = true;
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=retry",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!("{cause} — retrying once"));
+                    }
+                    // This check runs BEFORE the assistant message is pushed, so `messages` still
+                    // ends on the user's own turn. Pushing a second user message here would put two
+                    // consecutive user turns on the wire, which the adapters do not accept — merge
+                    // the continuation into the existing turn instead, the same shape the §4.4
+                    // degenerate path uses below.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_REPLY_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        // The merge matches the §4.4 degenerate path below exactly, including NOT
+                        // re-marking the existing turn: that turn is the user's own prompt, and
+                        // flagging it meta would take it out of the cue/pin set the next request
+                        // reads (#220/#221), changing the model's context as a side effect.
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    continue;
+                }
                 jack_provider::debug::log(&format!(
                     "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} action=end",
                     last_turn.stop_word(),
@@ -25944,9 +26029,18 @@ mod tests {
                         stop_reason: StopReason::ToolUse,
                     },
                 ])
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
+                // #686: the closing turn must carry an ANSWER, not a bare zero-block `EndTurn`.
+                // That shape is now the plain empty completion the loop retries once, so a filler
+                // stop would spend a second call and make this test assert about the retry instead
+                // of about the anchor.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
         );
         let agent = Agent::new(
             Box::new(provider.clone()),
@@ -26004,6 +26098,12 @@ mod tests {
         // last user message, AFTER any block the assembly appends there.
         let language = "French";
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            // #686: carry an answer. A bare zero-block `EndTurn` is the plain empty completion the
+            // loop now retries once, so it would add a request and make the count below assert
+            // about the retry rather than about where the directive sits.
+            Event::TextDelta {
+                text: "bonjour".into(),
+            },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
             },
@@ -26080,6 +26180,11 @@ mod tests {
         // directive is absent rather than an empty tag. An empty tag would instruct the model to
         // "answer in " — worse than saying nothing.
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            // #686: an answer, so the turn ends on real content rather than on the empty reply the
+            // loop now retries once (which would add a request and break the count assertion).
+            Event::TextDelta {
+                text: "1234".into(),
+            },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
             },
@@ -26304,9 +26409,17 @@ mod tests {
                         stop_reason: StopReason::ToolUse,
                     },
                 ])
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
+                // #686: the closing turn carries an ANSWER. A bare zero-block `EndTurn` is the plain
+                // empty completion the loop now retries once, so a filler stop would add a fourth
+                // call and make the count below assert about the retry, not about the loaded schema.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "two results".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
         );
         let calls = Arc::new(Mutex::new(Vec::new()));
         let selector = ScriptedSelector::new(&["read_file"], "");
@@ -26388,9 +26501,17 @@ mod tests {
                         stop_reason: StopReason::ToolUse,
                     },
                 ])
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
+                // #686: the closing turn carries an ANSWER. A bare zero-block `EndTurn` is the plain
+                // empty completion the loop now retries once, so a filler stop would add a call and
+                // make the count below assert about the retry, not about the bounded hint.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "no results".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
         );
         let calls = Arc::new(Mutex::new(Vec::new()));
         let selector = ScriptedSelector::stubborn(&["read_file"], "", "web_search");
