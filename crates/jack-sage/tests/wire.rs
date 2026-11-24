@@ -140,6 +140,7 @@ fn config(endpoint: String) -> HttpSageConfig {
         verify_write: false,
         replaces: false,
         evidence: false,
+        federation: jack_sage::RecallScope::Local,
         write_audit_path: None,
         // #475: no embedder key in the fixture — the mock endpoint needs none.
         embed_api_key: None,

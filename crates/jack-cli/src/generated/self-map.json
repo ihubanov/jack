@@ -903,6 +903,10 @@
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
+          "name": "JACK_SAGE_FEDERATION",
+          "path": "crates/jack-sage/src/wire.rs"
+        },
+        {
           "name": "JACK_SAGE_GATE_ACTIVE",
           "path": "crates/jack-sage/src/judge_server.rs"
         },
