@@ -10867,8 +10867,22 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
     );
     // The operator SEES it: the announcement is a transcript row, not a stderr line hidden behind
     // the alternate screen.
+    //
+    // #685 shortens a notice row, and this announcement IS one (`interactive.rs` sends it as
+    // `UiEvent::Notice`). `notice::shorten` reduces an absolute multi-segment path to its last
+    // component (spec `tui/notice-presentation.md`), so the row reads
+    // `[note] jack: worktree gate (branch jack-wt-<pid>-gate)` — NOT the literal
+    // `<repo>/.jack/worktrees/gate` this gate used to require, which is exactly the shape #685
+    // removes. The old expectation was therefore testing the shortening's ANTITHESIS, so it is
+    // matched on the shortened form plus the branch: `branch` is unique to this launch and appears
+    // only in this row (the header carries the launch cwd and `main`), which keeps the assertion
+    // proof that the ANNOUNCEMENT reached the transcript rather than merely that some row exists.
+    // The path itself is not lost: `record_notice_detail` keeps the full message and `^O` renders it.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("/worktrees/gate")),
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("worktree") && grid.contains(&branch)
+        }),
         "the worktree announcement never reached the transcript:\n{}",
         sess.grid_text()
     );
