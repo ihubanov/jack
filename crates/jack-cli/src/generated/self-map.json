@@ -1159,6 +1159,10 @@
           "path": "crates/jack-core/src/verify.rs"
         },
         {
+          "name": "JACK_VERIFY_SKIP_VERIFIED",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_VERIFY_STOP_GATE_RELAY",
           "path": "crates/jack-core/src/verify.rs"
         },

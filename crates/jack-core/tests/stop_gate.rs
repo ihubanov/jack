@@ -177,6 +177,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         stop_gate_relay: false,
         // #680 lever 2 (1): off, so a judge block refuses exactly as it did before the switch.
         refusal_evidence: false,
+        // #680 lever 2 (2): off, so this row measures the shipped path.
+        skip_verified: false,
     }
 }
 

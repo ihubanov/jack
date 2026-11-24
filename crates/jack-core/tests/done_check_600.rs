@@ -220,6 +220,8 @@ fn done_check_settings() -> VerificationSettings {
         stop_gate_relay: false,
         // #680 lever 2 (1): off — these rows are about the done-check, not the evidence rule.
         refusal_evidence: false,
+        // #680 lever 2 (2): off, so this row measures the shipped path.
+        skip_verified: false,
     }
 }
 

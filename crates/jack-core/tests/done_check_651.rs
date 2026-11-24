@@ -229,6 +229,8 @@ fn settings() -> VerificationSettings {
         stop_gate_relay: false,
         // #680 lever 2 (1): off — these rows are about #651's deriver.
         refusal_evidence: false,
+        // #680 lever 2 (2): off, so this row measures the shipped path.
+        skip_verified: false,
     }
 }
 
