@@ -450,6 +450,13 @@ fn stop_section() -> Value {
         match c {
             StopCondition::StreamedToolCallLost => "streamed_tool_call_lost",
             StopCondition::NarratedToolCall => "narrated_tool_call",
+            // #680: the terminating stall arm. Deliberately NOT added to the emitted
+            // `conditions` array below, for the same reason the newer `outcome_name` arms give:
+            // that array is read back into the committed generated artifact, whose `conditions`
+            // half is compiled into the binary that emits it. This branch cannot rebuild one
+            // (#412), so extending the array without regenerating would RED the drift gate. The
+            // arm exists so the compiler forces this site; the row follows at the next regen.
+            StopCondition::NoProgress => "no_progress",
         }
     }
     let outcomes = [

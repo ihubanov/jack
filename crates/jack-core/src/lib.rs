@@ -176,6 +176,11 @@ pub mod promotion;
 // at it. Stage 1 is the resolver plus the flag; the after-turn move/diff is a later stage.
 pub mod scratch;
 pub mod session;
+// #680: the terminating stall arm — a run whose rounds stop changing anything is ENDED rather
+// than left to loop. Deliberately separate from `planner`: a stall signal is not a planning
+// decision, and treating it as one is how #606's detector came to spend more calls instead of
+// stopping. See the module docs for the switch (`JACK_STALL_TERMINATE`, OFF by default).
+pub mod stall_terminate;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.
 pub mod tasks;

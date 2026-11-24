@@ -2558,6 +2558,12 @@ pub struct Agent {
     /// Armed by [`Self::with_planner_split`]; the *decision* is [`crate::planner::PlanGate`]'s, so
     /// this field only says what a planner turn does, never when one is spent.
     planner_split: Option<Arc<dyn crate::planner::PlannerSplit>>,
+    /// #680: the terminating stall arm's switch. `TerminateSettings::install_default()` is OFF, so
+    /// a constructed agent behaves exactly as it did before this arm existed; the ruler itself is
+    /// PER RUN and lives as a local of [`Self::run_with_inner`], never here, because this agent
+    /// outlives a run and a count carried across prompts would end the next run over the
+    /// previous one's work. Armed by [`Self::with_stall_terminate`] or by its own switch.
+    stall_terminate: crate::stall_terminate::TerminateSettings,
     /// #611 Stage 2: the persisted graph the split reads its frontier from. `None` keeps every
     /// pre-#611 path byte-identical — a graph is optional because Stage 1's production journal is
     /// still being wired, and a planner over no graph must decide nothing rather than invent a
@@ -2806,6 +2812,9 @@ impl Agent {
             verify_judge_configured: false,
             criteria_deriver: None,
             planner_split: None,
+            // #680: OFF unless the operator armed it (`JACK_STALL_TERMINATE`). Ending a run that
+            // would have finished loses a pass, so the default is the control arm.
+            stall_terminate: crate::stall_terminate::TerminateSettings::from_env(),
             graph_journal: None,
             graph_execute: None,
             graph_claims: None,
@@ -2976,6 +2985,20 @@ impl Agent {
         split: Option<Arc<dyn crate::planner::PlannerSplit>>,
     ) -> Self {
         self.planner_split = split;
+        self
+    }
+
+    /// #680: arm (or disarm) the terminating stall arm.
+    ///
+    /// The switch is otherwise read from the environment inside [`Agent::new`]; this builder is
+    /// what lets a test arm the arm WITHOUT mutating the process environment — the same reason
+    /// [`Self::with_planner_settings`] exists, and the reason the armed path is testable at all.
+    #[must_use]
+    pub fn with_stall_terminate(
+        mut self,
+        settings: crate::stall_terminate::TerminateSettings,
+    ) -> Self {
+        self.stall_terminate = settings;
         self
     }
 
@@ -4010,6 +4033,21 @@ impl Agent {
             .is_some()
             .then(crate::child_bound::caps);
         let bound_started = Instant::now();
+        // #680: the terminating stall arm's ruler is PER RUN — created here and dropped when the
+        // run ends. The agent outlives a run (the interactive driver reuses it), so a count kept
+        // on `self` would carry one prompt's stall into the next and end a run over work the
+        // caller never asked it to judge. Off unless armed, in which case `observe_round` returns
+        // `Progressing` forever and this costs nothing.
+        let mut stall_ruler = crate::stall_terminate::ProgressRuler::new(self.stall_terminate);
+        // #680: the SECOND progress key — a verification predicate that MOVED. Keyed on the
+        // command itself, not on its result text, because the point is the same predicate
+        // flipping: a `(tool, args)` pair that FAILED earlier in this run and succeeds now. A
+        // re-run of a command that already passed is static and deliberately does NOT count, so
+        // a loop re-running one green command still stalls. Tracking is unconditional because it
+        // is a few bytes per `Bash` call and the arm can only be read at the round boundary; the
+        // OUTCOME is gated inside `observe_round`, which returns `Progressing` when disarmed.
+        let mut stall_failed_before: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -5081,6 +5119,23 @@ impl Agent {
                 // #596: a turn that called a tool did work, so a later narrated turn starts its own
                 // budget. Without this, two narrations anywhere in a long run would end it.
                 narration_continues = 0;
+                // #680: this round's progress witness. Set by any call that CHANGES the
+                // workspace and read once at the round boundary, so the ruler is asked exactly
+                // once per round rather than once per call. `call_changed_state` is the loop's
+                // existing #600 classification of a call's effect, so "the workspace changed"
+                // here means the same thing it already means to the verification gate.
+                //
+                // Errored writes deliberately do NOT count as progress: a run whose writes all
+                // fail is the clearest case of a stall there is, and counting intent instead of
+                // effect would let it loop until the budget ran out.
+                // Two facts, not one: `tried_change` is what ENGAGES the ruler (this run means
+                // to alter the workspace — a failed write counts, the intent was declared) and
+                // `changed` is what resets it (it actually did). A run whose writes all fail is
+                // engaged and never progressing, which is the clearest stall there is; a run
+                // that only reads is neither, so an investigation is never ended by this arm.
+                let mut stall_round_tried_change = false;
+                let mut stall_round_changed = false;
+                let mut stall_round_predicate_moved = false;
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
                     // #306 S2: a cancel requested between calls stops the rest of this round. The
@@ -5213,11 +5268,39 @@ impl Agent {
                         previous.parse_fault = false;
                         previous.discarded = false;
                     }
+                    let changed_state = call_changed_state(&name, &input);
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
                             .with_input(&input.to_string())
-                            .with_effect(position, call_changed_state(&name, &input)),
+                            .with_effect(position, changed_state),
                     );
+                    // #680: the stall ruler's two per-round witnesses. `tried_change` engages
+                    // the ruler even when the call FAILED — a run whose writes all fail declared
+                    // intent and produced nothing, and that is the case the arm exists for.
+                    // `changed` requires success, because intent is not progress.
+                    if changed_state {
+                        stall_round_tried_change = true;
+                        if !out.is_error {
+                            stall_round_changed = true;
+                        }
+                    }
+                    // #680's second progress key: a command that FAILED earlier in this run and
+                    // succeeds NOW is a verification predicate that moved. The identity is the
+                    // command itself (tool + args), never the result text — the question is
+                    // whether the same check flipped, not whether the log looks different. Only a
+                    // real fail -> pass transition counts; a re-run of something already green is
+                    // static and leaves the ruler's count alone.
+                    if crate::verify::COMMAND_TOOLS
+                        .iter()
+                        .any(|tool| tool == &name)
+                    {
+                        let command = format!("{name}\0{input}");
+                        if out.is_error {
+                            stall_failed_before.insert(command);
+                        } else if stall_failed_before.remove(&command) {
+                            stall_round_predicate_moved = true;
+                        }
+                    }
                     // #577: a successful `Brief` is this worker's typed result. Captured HERE
                     // because the value never reaches the transcript: `tool_output` keeps
                     // `Outcome::Ok { data }` only as `ToolOutput::outcome`, and
@@ -5333,6 +5416,51 @@ impl Agent {
                 // value reach the operator without a new error variant.
                 if let Some(message) = brief_failed.take() {
                     return Err(ProviderError::RetriesExhausted(message));
+                }
+                // #680: the terminating stall arm. Asked HERE, at the round boundary beside the
+                // child bound and for the same reason: the round's `tool_result` is already in the
+                // transcript, so every `tool_use` stays paired and the run ends on a VALID history.
+                // Returning from inside the call loop above would leave a call unanswered.
+                //
+                // This is the only exit for a model that keeps calling tools. The loop's own exit
+                // is a turn with no tool call, and a run that never produces one would otherwise
+                // spend its entire budget: #680's cell shows 92% of `Bash` calls following a
+                // SUCCESSFUL predecessor, which is not error recovery — it is working, repeatedly,
+                // and changing nothing.
+                if let crate::stall_terminate::StallArm::Terminating =
+                    stall_ruler.observe_round(crate::stall_terminate::RoundFacts {
+                        tried_change: stall_round_tried_change,
+                        changed: stall_round_changed,
+                        predicate_moved: stall_round_predicate_moved,
+                    })
+                {
+                    let rounds = stall_ruler.consecutive_no_progress();
+                    // Deliberately NO message is pushed to the model. The run ends here, so a
+                    // turn handed to it could never be answered — it would leave the transcript
+                    // ending on an unanswered user turn, which the next prompt silently merges
+                    // into and a `--continue` replay reads as a dangling question. The reason the
+                    // run stopped is `StopCondition::NoProgress`'s own `plain_english` sentence,
+                    // which the UI, the transcript line and `failure_detail` all already render.
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "stall: {rounds} consecutive rounds changed nothing — stopping the run"
+                        ));
+                    }
+                    jack_provider::debug::log(&format!(
+                        "jack-stall-terminate: tripped agent={} rounds={} turns={turns}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                        rounds,
+                    ));
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::StopCondition(StopCondition::NoProgress),
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
                 }
                 // #441: the child progress bound, checked at every tool-round boundary — after the
                 // round's results are in the transcript and before the next model request. The
@@ -12229,6 +12357,29 @@ mod tests {
         );
     }
 
+    /// #680: a runner whose every call FAILS — the write was attempted and did not land.
+    ///
+    /// Module scope rather than inside the test body: a nested `impl ToolRunner` written inside an
+    /// `async fn` trips E0195 (the async-desugared lifetime does not match the trait's), which is
+    /// what the Jetson check caught. Both stall loop tests share this one runner.
+    #[derive(Debug)]
+    struct FailingEdit;
+
+    // `ToolRunner` is `#[async_trait]`, so every impl carries the attribute too — without it the
+    // desugared signatures disagree about lifetimes and the build fails E0195.
+    #[async_trait]
+    impl ToolRunner for FailingEdit {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                content: "edit refused".into(),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            }
+        }
+    }
+
     fn read_file_tool() -> ToolDefinition {
         ToolDefinition {
             name: "read_file".into(),
@@ -17619,6 +17770,172 @@ mod tests {
             TurnOutcome::StopCondition(StopCondition::NarratedToolCall)
         );
         assert_eq!(result.turns, 1);
+    }
+
+    /// #680: the terminating stall arm, driven through the REAL loop — the witness that the ruler
+    /// is wired, not merely correct in isolation.
+    ///
+    /// The run edits, and every later edit FAILS. That engages the ruler (the run means to change
+    /// the workspace) and never progresses it, so the run must end as
+    /// `StopCondition(NoProgress)` after the round that crosses the threshold — not run on to the
+    /// turn cap. Without the arm this same script loops until the cap, which is the thrash #680's
+    /// cell measures.
+    #[tokio::test]
+    async fn a_run_that_stops_progressing_is_terminated() {
+        use crate::stall_terminate::{TerminateSettings, NO_PROGRESS_ROUNDS};
+
+        /// One round: an `Edit` call that the runner will fail.
+        fn editing_round(id: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Edit".into()),
+                    arguments_json: r#"{"path":"a.txt","old":"x","new":"y"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+
+        // A cap far past the threshold: the outcome must be the STALL, never `MaxTurns`.
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for i in 0..(NO_PROGRESS_ROUNDS * 4) {
+            provider = provider.with_script(editing_round(&format!("c{i}")));
+        }
+        let provider = SharedStub::new(provider);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(64),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "Edit".into(),
+                description: "Edit a file".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(FailingEdit),
+        )
+        .with_stall_terminate(TerminateSettings { terminate: true });
+
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "fix it".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a stall is an outcome, not a transport error");
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::StopCondition(StopCondition::NoProgress),
+            "an engaged run whose writes all fail must be ended, not run to the cap"
+        );
+        // Ended EARLY — the cap was never reached, which is what makes this the arm and not
+        // `MaxTurns` with a coincidence.
+        assert!(
+            result.turns < 64,
+            "the run must stop before the turn cap, got {} turns",
+            result.turns
+        );
+        // The ending is on a VALID history: every `tool_use` in the transcript has a
+        // `tool_result`. Returning from inside the call loop would have broken this (#306 S2).
+        let uses: Vec<String> = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let answered: Vec<String> = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!uses.is_empty(), "the run did make tool calls");
+        for id in &uses {
+            assert!(
+                answered.contains(id),
+                "every tool_use must be paired with a tool_result, {id:?} was not"
+            );
+        }
+        // No dangling model turn: the run ended on the round's results, so the transcript does not
+        // finish with an unanswered user message the model could never reply to.
+        if let Some(last) = result.messages.last() {
+            assert!(
+                !last
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { .. }))
+                    || last.role != Role::User,
+                "the transcript must not end on an unanswered user turn"
+            );
+        }
+    }
+
+    /// #680: the same failing-write script with the arm OFF must behave as it did before the arm
+    /// existed — it loops to the cap. This is the "zero change when off" witness, driven through
+    /// the loop rather than the ruler, so it fails if the switch is ever bypassed in `agent.rs`.
+    #[tokio::test]
+    async fn the_stall_arm_off_does_not_end_the_run() {
+        fn editing_round(id: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Edit".into()),
+                    arguments_json: r#"{"path":"a.txt","old":"x","new":"y"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for i in 0..6 {
+            provider = provider.with_script(editing_round(&format!("c{i}")));
+        }
+        let provider = SharedStub::new(provider);
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(4),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "Edit".into(),
+                description: "Edit a file".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(FailingEdit),
+        )
+        // Deliberately NOT armed: the default, which is what every install gets.
+        .with_stall_terminate(crate::stall_terminate::TerminateSettings::install_default());
+
+        let result = agent.run(vec![]).await.expect("the stub turn runs");
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::MaxTurns,
+            "with the arm off the run must reach the cap rather than be ended by the stall arm"
+        );
     }
 
     #[tokio::test]
