@@ -2865,8 +2865,7 @@ done"#
 
         // The pure arm: no bundled runtime, no `PATH` at all.
         let reason = child_command(None, None, &zipapp)
-            .err()
-            .expect("a zipapp with no interpreter is refused, never exec'd");
+            .expect_err("a zipapp with no interpreter is refused, never exec'd");
         assert!(
             reason.starts_with("no-interpreter:"),
             "the cause names the step so the failure is not mistaken for an errno: {reason}"
