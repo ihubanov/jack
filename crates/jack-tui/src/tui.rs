@@ -11648,6 +11648,47 @@ mod tests {
         );
     }
 
+    /// #685 (timing): a report that lands MID-TURN is on screen **before** the turn's final
+    /// message — the operator's "I get it at the end post factum" — and the row is cleared when
+    /// the turn ends so the transcript owns the report afterwards.
+    #[tokio::test]
+    async fn a_mid_turn_notice_is_visible_before_the_turn_finishes() {
+        let ui = TuiUi::new(TestBackend::new(120, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "working on it".into(),
+        })
+        .await;
+
+        // The turn is STILL RUNNING — nothing has finished — and the report is already on screen.
+        ui.set_live_notice(Some(
+            "[background subagent sub-1 (\"explore\") update] probing",
+        ));
+        let text = frame(&ui);
+        assert!(
+            text.contains("sub-1"),
+            "a notice that landed mid-turn must be visible before the turn ends:\n{text}"
+        );
+        assert!(
+            text.contains("working on it"),
+            "and the turn's own text is untouched beside it:\n{text}"
+        );
+
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::EndTurn,
+            detail: None,
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            !text.contains("sub-1"),
+            "the live row is cleared at the turn boundary; the transcript owns the report now:\n{text}"
+        );
+    }
+
     /// #319: a long single-line result never enters the chat pane. The transcript keeps the badge,
     /// and the blob is whole in the expand pager (no fold is needed once output has its own layer).
     #[tokio::test]
