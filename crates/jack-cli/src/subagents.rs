@@ -530,9 +530,7 @@ impl ChildAgentFactory for ChildFactory {
         if jack_core::spawn_model(spec, &self.plugin_agents).is_none() {
             return;
         }
-        self.models
-            .get_or_init(|| spawn_model_catalogue())
-            .await;
+        self.models.get_or_init(|| spawn_model_catalogue()).await;
     }
 
     fn build(&self, spec: &SubagentSpec) -> Agent {
