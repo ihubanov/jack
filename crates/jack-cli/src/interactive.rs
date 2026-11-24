@@ -3252,6 +3252,29 @@ pub async fn run_interactive(
                             detail,
                         })
                         .await;
+                        // #686: an empty final reply is NEVER a silent end on this surface. The `-p`
+                        // driver prints `EmptyTurn::reason` on stderr, but the TUI draws no stderr,
+                        // so a turn that ended with zero content blocks and no tool call used to
+                        // look exactly like a turn that finished normally — the reported shape was
+                        // a 200 with no output tokens and a screen that simply stopped updating.
+                        // Named here, after `TurnFinished` so the row outlives the spinner, and
+                        // naming the model and the wire's stop word so "wrong model routed" and
+                        // "model answered nothing" are distinguishable. The core has already
+                        // retried once by this point; this is the second failure, which is the one
+                        // that used to pass as an answer.
+                        if let jack_core::TurnVerdict::Empty(_) = result.verdict(&model) {
+                            // #520: name the model the PROVIDER reported for this turn when its
+                            // wire carried one; the session's configured id is only the fallback.
+                            // A `/model` switch changes the request id, and the whole point of this
+                            // line is to tell "wrong model routed" apart from "model answered
+                            // nothing" — so the value reported must win.
+                            let served = result.last_turn.model.as_deref().unwrap_or(&model);
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Error,
+                                message: result.last_turn.empty_reply_error(Some(served)),
+                            })
+                            .await;
+                        }
                         // #381: the same check the `-p` driver makes at its own ending seam. A
                         // reply that promises to continue once something outside lands strands the
                         // user, because the next turn starts only when they type. Reported to the

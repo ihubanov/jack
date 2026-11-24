@@ -7026,6 +7026,14 @@ mod report_313_tests {
             Agent::new(
                 Box::new(
                     StubProvider::new(Quirks::VANILLA)
+                        // #686: the first pass must still END EMPTY — that is this test's premise,
+                        // because an empty report is what makes the #313 nudge pass run at all. The
+                        // empty reply now costs one retry, so the script needs a SECOND empty turn to
+                        // satisfy it; without that, the retry would consume the `Err` frame below and
+                        // the run would fail as a provider error instead of reaching the nudge pass.
+                        .with_script(vec![Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }])
                         .with_script(vec![Event::MessageStop {
                             stop_reason: StopReason::EndTurn,
                         }])
