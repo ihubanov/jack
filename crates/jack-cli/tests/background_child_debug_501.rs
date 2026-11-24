@@ -139,6 +139,26 @@ fn serve_gateway(child_model: &'static str, child_delay: Duration) -> String {
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #674: a spawn that NAMES a model makes the session fetch `GET /v1/models` before
+                // spawning, so it can refuse a model this endpoint does not serve. That request
+                // carries no body, so it matches no child route and would otherwise take lead
+                // index 0 — answering it with the dispatch turn and shifting every later answer by
+                // one. Answer it as the JSON list it asks for and leave the counter untouched: it
+                // is not a model turn, so no assertion should count it.
+                if text.starts_with("GET ") && text.contains("/v1/models") {
+                    let list = serde_json::json!({
+                        "data": [{ "id": "stub-lead-501" }, { "id": child_model }]
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        list.len(),
+                        list
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
