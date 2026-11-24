@@ -110,6 +110,68 @@ pub fn advertised_tool_definitions(
     tools
 }
 
+/// The tools this launch must not advertise because their **backend is absent** (#680).
+///
+/// Gated with its two callers (`turn`, `interactive`): the default build compiles neither module,
+/// and clippy runs `-D warnings`, so an ungated copy would be dead code there. `test` is included so
+/// this module's own tests exercise the decision in every build that has tests.
+#[cfg(any(feature = "live-transport", test))]
+///
+/// The stop-gate corpus (`661-35-A`) found the defect class: a tool stayed in the model's tool list
+/// while the thing that answers it was not there, so every call failed with the same error. Two
+/// shapes are covered, and both are decided at session start, from state the session already has:
+///
+/// - `WebSearch` — its browser backend is either a configured `JACK_SQUIRE_ENDPOINT` or an `npx` on
+///   `PATH`; with neither, every search fails "no `npx` was found".
+/// - the SAGE tools that need the **node** — with no reachable node each one answers with the same
+///   "node unavailable" refusal.
+///
+/// `sage_backlog` and `sage_task` are deliberately NOT here: they are served by Jack's LOCAL task
+/// store, so they are honest without a node (#436), and `remember_fact` stages locally and commits at
+/// turn end (#303). Withholding them would withdraw tools that work — the mirror of the defect.
+///
+/// The inputs are arguments, not read from the process, so this is a pure function a test can pin
+/// from both sides (absent ⇒ withheld, present ⇒ unchanged) without inheriting the runner's `PATH`
+/// or its node. Returns the withheld names **with the reason**, so the launch can say why rather
+/// than leave the model to notice a tool is gone.
+#[cfg(any(feature = "live-transport", test))]
+pub fn unavailable_backends(node_live: bool, websearch_backend: bool) -> Vec<(String, String)> {
+    let mut withheld: Vec<(String, String)> = Vec::new();
+    if !websearch_backend {
+        withheld.push((
+            "WebSearch".to_string(),
+            "no browser backend: no npx on PATH and JACK_SQUIRE_ENDPOINT is unset".to_string(),
+        ));
+    }
+    if !node_live {
+        for name in ["sage_recall", "sage_reflect", "sage_turn"] {
+            withheld.push((
+                name.to_string(),
+                "no SAGE node is reachable, so this call could only fail".to_string(),
+            ));
+        }
+    }
+    withheld
+}
+
+/// Apply [`unavailable_backends`] to `set`, returning what was withdrawn.
+///
+/// Removal goes through [`jack_tools::ToolSet::disallow`] — the same primitive `--disallowed-tools`
+/// uses (#348) — so a withheld tool is genuinely **unavailable** rather than denied at call time:
+/// the model never sees it in the list, and the deferred pool cannot re-register it.
+#[cfg(any(feature = "live-transport", test))]
+pub fn withhold_unavailable_backends(
+    set: &mut jack_tools::ToolSet,
+    node_live: bool,
+    websearch_backend: bool,
+) -> Vec<(String, String)> {
+    let withheld = unavailable_backends(node_live, websearch_backend);
+    let names: std::collections::BTreeSet<String> =
+        withheld.iter().map(|(name, _)| name.clone()).collect();
+    set.disallow(&names);
+    withheld
+}
+
 /// Drop the launch-removed names from a bridged-tool list BEFORE it joins the deferred pool.
 ///
 /// The pool is what `find_tools` loads from, so an unfiltered entry would let the model load a
@@ -153,6 +215,64 @@ mod tests {
 
     fn names(defs: &[ToolDefinition]) -> BTreeSet<String> {
         defs.iter().map(|def| def.name.clone()).collect()
+    }
+
+    /// #680 acceptance, absent side: with **no** backend, the tool is not advertised.
+    ///
+    /// The stop-gate defect was a tool offered while nothing could answer it, so every call failed
+    /// the same way. Pinned from the pure decision AND from its effect on a real `ToolSet`, because a
+    /// decision that nothing applies is exactly the "capability exists, nothing calls it" shape this
+    /// tree keeps finding.
+    #[test]
+    fn an_absent_backend_withholds_the_tool_it_served() {
+        let mut set = jack_tools::default_set();
+        assert!(
+            set.get("WebSearch").is_some(),
+            "precondition: WebSearch is registered before the withholding"
+        );
+
+        let withheld = withhold_unavailable_backends(&mut set, false, false);
+
+        assert!(
+            set.get("WebSearch").is_none(),
+            "WebSearch has no browser backend, so it must not be advertised"
+        );
+        let names: Vec<&str> = withheld.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"WebSearch"), "{names:?}");
+        for node_tool in ["sage_recall", "sage_reflect", "sage_turn"] {
+            assert!(names.contains(&node_tool), "{node_tool} needs the node: {names:?}");
+        }
+        // Every withholding carries the reason the launch logs, never a bare name.
+        assert!(withheld.iter().all(|(_, reason)| !reason.trim().is_empty()));
+    }
+
+    /// #680 acceptance, present side: with the backend present the surface is **unchanged** — the
+    /// withholding must be a lock on an absent backend, not a quiet removal of the tools.
+    #[test]
+    fn a_present_backend_leaves_the_surface_unchanged() {
+        let mut set = jack_tools::default_set();
+        let before: Vec<String> = set.names().map(str::to_string).collect();
+
+        let withheld = withhold_unavailable_backends(&mut set, true, true);
+
+        assert!(withheld.is_empty(), "nothing is withheld: {withheld:?}");
+        let after: Vec<String> = set.names().map(str::to_string).collect();
+        assert_eq!(before, after, "a present backend must advertise as before");
+    }
+
+    /// The #436 line, which the withholding must not cross: `sage_backlog`/`sage_task` are served by
+    /// Jack's LOCAL task store, and `remember_fact` stages locally, so all three are honest with no
+    /// node at all. Withdrawing them would be the same defect mirrored — a working tool hidden.
+    #[test]
+    fn withholding_never_drops_the_locally_served_sage_tools() {
+        let withheld = unavailable_backends(false, false);
+        let names: Vec<&str> = withheld.iter().map(|(name, _)| name.as_str()).collect();
+        for local in ["sage_backlog", "sage_task", "remember_fact"] {
+            assert!(
+                !names.contains(&local),
+                "{local} is served without a node (#436) and must stay advertised: {names:?}"
+            );
+        }
     }
 
     /// #348 acceptance, set-equality shape: the removal takes EXACTLY the names it names —

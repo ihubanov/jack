@@ -209,14 +209,13 @@ pub fn start_timeout_error(endpoint: &str, waited: Duration) -> String {
 }
 
 /// Whether `npx` is on PATH.
+///
+/// Delegates to [`crate::availability::npx_on_path`] rather than keeping a second copy: since #680
+/// the launch asks the same question at session start to decide whether `WebSearch` is advertised at
+/// all, and two probes that could disagree would let the tool be offered while its starter refuses.
 #[must_use]
 pub fn has_npx(path_var: Option<&str>) -> bool {
-    let Some(path) = path_var else {
-        return false;
-    };
-    std::env::split_paths(path).any(|dir| {
-        dir.join("npx").is_file() || dir.join("npx.cmd").is_file() || dir.join("npx.exe").is_file()
-    })
+    crate::availability::npx_on_path(path_var)
 }
 
 /// Pick a port from [`PORT_RANGE`] that will not collide, given the ports already bound.

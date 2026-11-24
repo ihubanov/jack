@@ -1165,8 +1165,9 @@ impl SageSurface {
     }
 
     /// Whether this surface can reach a node (a `Live` wire). `false` means every SAGE call will
-    /// fail loudly with the reason — used by the `--sage-board` honesty probe.
-    fn is_live(&self) -> bool {
+    /// fail loudly with the reason — used by the `--sage-board` honesty probe and, since #680, by
+    /// the launch deciding which SAGE tools it may advertise at all.
+    pub(crate) fn is_live(&self) -> bool {
         self.sage.client().transport().is_live()
     }
 
