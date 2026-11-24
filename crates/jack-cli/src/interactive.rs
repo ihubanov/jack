@@ -1843,6 +1843,10 @@ pub async fn run_interactive(
     // join the same reminder (a stale one is replaced, so a resume still advertises them).
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     jack_core::ensure_agent_types_reminder_with(&mut history, &plugin_agents);
+    // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
+    // commonly reached-for tools this environment has. Off (the default) this returns without
+    // probing, so the interactive start is byte-identical to the pre-#680 path.
+    jack_core::tool_inventory::ensure_tool_inventory(&mut history, &cwd);
 
     // #534: the interactive launch now carries the held session's fleet runtime. A named launch
     // publishes `<config-home>/sessions/<pid>.json` with its `name`, binds the unix-socket inbox

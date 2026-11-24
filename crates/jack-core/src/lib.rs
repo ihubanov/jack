@@ -190,6 +190,9 @@ pub mod tool_cancel;
 // #680: why a tool call failed, as a bounded class for the `--debug` `tool-call` line — the missing
 // piece that made the benchmark's error share unclassifiable.
 pub mod tool_failure;
+// #680 fix 2: the one-time, bounded inventory of the tools this environment actually has — the
+// other half of naming a missing tool on `exit 127`. Off unless `JACK_MISSING_TOOL_HINT`.
+pub mod tool_inventory;
 // #431: the team LIFECYCLE tools (`TeamCreate`/`TeamDelete`) beside the addressing they feed — a
 // team is the `teams/<name>/` directory the inbox above already writes into.
 pub mod team_tools;

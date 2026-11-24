@@ -632,6 +632,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // agents are advertised in the SAME reminder, by their plugin-qualified names.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
+    // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
+    // commonly reached-for tools this environment has. Off (the default) this returns without
+    // probing, so the session start is byte-identical to the pre-#680 path.
+    jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
     messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -1708,6 +1712,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #388d: the `--plugin-dir` agents join the same reminder.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
+    // #680 fix 2: the same once-per-session inventory as `-p`. Off by default.
+    jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
 
     let stdin = std::io::stdin();
     // #306: set when a turn's background relay was abandoned (opt-in bound fired, or the relay turn
