@@ -434,6 +434,49 @@ pub fn missing_tool_hint_from_env() -> bool {
     missing_tool_hint_enabled(env_first_set(MISSING_TOOL_HINT_KEYS).as_deref())
 }
 
+/// The settings key that selects the **actuator's `thinking` mode for one run** (#640 stage 3).
+///
+/// Until this existed the mode could only come from `JACK_THINKING`, which is a *process*
+/// environment fact: every run a process starts shares it, so an A/B whose arms differ in the
+/// actuator's reasoning needed two processes even though the two arms are otherwise identical runs
+/// of the same binary. A settings key makes the arm a property of the **run** — the harness points
+/// the same binary at a different settings file instead of exporting a different environment.
+///
+/// It is Jack's own name (#153 class 2), and it is a *mode*, not a switch: the values are the three
+/// [`jack-provider`]'s `resolve_thinking` accepts (`disabled`, `adaptive`, `enabled`), validated
+/// there rather than here so the config seam stays free of provider vocabulary. **Absent is the
+/// neutral state** — the run then resolves `JACK_THINKING` exactly as it did before this key
+/// existed, which is what keeps every existing invocation byte-identical.
+pub const THINKING_SETTINGS_KEY: &str = "thinking";
+
+/// Resolve [`THINKING_SETTINGS_KEY`] through the **established** settings precedence
+/// (`docs/spec/config/config-resolution.md` §2.1), highest first: **local**
+/// (`<cwd>/.jack/settings.local.json`), then **project** (`<cwd>/.jack/settings.json`), then
+/// **user** (`<config-home>/settings.json`).
+///
+/// The managed layer's position is **not established** (§2.1) and is deliberately not consulted,
+/// the same rule `--dump-config` and the session-facts knobs already follow. A layer whose key is
+/// present but empty or not a string is skipped and the next layer is consulted, matching
+/// [`first_set`]'s "an empty value is not a value" convention rather than letting a blank line in
+/// one file mask a real setting in the next.
+///
+/// Fail-open by design: a layer that will not parse contributes nothing, because a broken settings
+/// file must not be able to change what the actuator does with its reasoning.
+#[must_use]
+pub fn thinking_setting(layers: &SettingsLayers) -> Option<String> {
+    for path in [&layers.local, &layers.project, &layers.user] {
+        if let Ok(Some(value)) = read_layer(path) {
+            if let Some(mode) = value.get(THINKING_SETTINGS_KEY).and_then(Value::as_str) {
+                let mode = mode.trim();
+                if !mode.is_empty() {
+                    return Some(mode.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
 /// an empty value is skipped) lives in [`first_set`]; this only supplies the env getter.
@@ -698,6 +741,66 @@ mod tests {
         std::fs::write(&present, r#"{"model":"m"}"#).unwrap();
         assert_eq!(read_layer(&present).unwrap().unwrap()["model"], "m");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #640 stage 3: the `thinking` settings key resolves through the established layer precedence
+    /// (local > project > user), and an absent key is `None` — the neutral state that leaves the
+    /// run resolving `JACK_THINKING` as it did before the key existed.
+    #[test]
+    fn thinking_setting_follows_layer_precedence_and_absent_is_none() {
+        let root = std::env::temp_dir().join(format!("jack-thinking-{}", std::process::id()));
+        let cwd = root.join("proj");
+        let home = root.join("home");
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [cwd.join(PROJECT_SETTINGS_DIR), home.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let layers = SettingsLayers::resolve(&cwd, &home);
+
+        // Nothing configured anywhere: absent is None, not a default mode. A default here would
+        // silently override every existing launch's `JACK_THINKING`.
+        assert_eq!(thinking_setting(&layers), None, "absent must stay absent");
+
+        // user -> project -> local, each layer winning over the one below it.
+        std::fs::write(&layers.user, r#"{"thinking":"user-mode"}"#).unwrap();
+        assert_eq!(thinking_setting(&layers).as_deref(), Some("user-mode"));
+
+        std::fs::write(&layers.project, r#"{"thinking":"project-mode"}"#).unwrap();
+        assert_eq!(
+            thinking_setting(&layers).as_deref(),
+            Some("project-mode"),
+            "project must beat user"
+        );
+
+        std::fs::write(&layers.local, r#"{"thinking":"local-mode"}"#).unwrap();
+        assert_eq!(
+            thinking_setting(&layers).as_deref(),
+            Some("local-mode"),
+            "local must beat project and user"
+        );
+
+        // A present-but-blank key is not a value: the next layer is consulted rather than letting a
+        // blank line in the highest-precedence file mask a real setting below it.
+        std::fs::write(&layers.local, r#"{"thinking":"   "}"#).unwrap();
+        assert_eq!(
+            thinking_setting(&layers).as_deref(),
+            Some("project-mode"),
+            "a blank key must fall through to the next layer"
+        );
+        // A non-string value is not a mode either.
+        std::fs::write(&layers.local, r#"{"thinking":true}"#).unwrap();
+        assert_eq!(thinking_setting(&layers).as_deref(), Some("project-mode"));
+
+        // A layer that will not parse contributes nothing (fail-open), so the layer below still
+        // answers: a broken settings file must not change what the actuator does with its reasoning.
+        std::fs::write(&layers.local, "{not json").unwrap();
+        assert_eq!(
+            thinking_setting(&layers).as_deref(),
+            Some("project-mode"),
+            "an unparseable layer must be skipped, not fatal"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The clean break: Jack does NOT fall back to a legacy config home. A HOME holding only a

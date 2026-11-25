@@ -141,12 +141,44 @@ pub struct Launch<'a> {
 pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::ProviderError> {
     let base_url = jack_provider::base_url_from_env()?;
     let transport = Box::new(jack_provider::ReqwestTransport::new()?);
-    let provider: Arc<dyn Provider> =
-        jack_provider::build_provider(name, base_url.clone(), transport)?.into();
+    let provider: Arc<dyn Provider> = jack_provider::build_provider_with_thinking(
+        name,
+        base_url.clone(),
+        transport,
+        run_thinking(),
+    )?
+    .into();
     if let Some(line) = jack_provider::preconnect_notice(&base_url) {
         eprintln!("{line}");
     }
     Ok(provider)
+}
+
+/// This **run's** actuator thinking mode (#640 stage 3): the `thinking` settings key if one is
+/// configured, else `JACK_THINKING`, else nothing.
+///
+/// The precedence is the point. A settings key makes the arm a property of the **run**, so an A/B
+/// whose arms differ only in the actuator's reasoning can be two runs of one binary rather than two
+/// processes; `JACK_THINKING` stays as the process-wide escape hatch it always was, and is what an
+/// ordinary launch that configures nothing still resolves. Absent from both is `None` — no field on
+/// the wire — which is the pre-existing behaviour, byte for byte.
+///
+/// Resolution happens **here**, once per launch, and `resolve_thinking` is the single validator, so
+/// a typo in either source is announced and fails safe (reasoning off) rather than passing through
+/// to an endpoint that ignores what it does not recognise.
+fn run_thinking() -> Option<&'static str> {
+    let configured = {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let layers = jack_config::SettingsLayers::resolve(&cwd, &crate::config_home());
+        jack_config::thinking_setting(&layers)
+    };
+    let env = jack_config::env_first_set(jack_provider::THINKING_KEYS);
+    let (mode, warning) =
+        jack_provider::resolve_run_thinking(configured.as_deref(), env.as_deref());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    mode
 }
 
 /// The lesson store's directory under the config home (#640).

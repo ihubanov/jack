@@ -226,6 +226,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
         },
         {
@@ -411,6 +415,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -989,6 +997,10 @@
           "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
         },
         {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
+        },
+        {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/src/sage.rs"
         },
@@ -1067,6 +1079,10 @@
         {
           "name": "JACK_THEME",
           "path": "crates/jack-tui/src/theme.rs"
+        },
+        {
+          "name": "JACK_THINKING",
+          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
         },
         {
           "name": "JACK_THINKING",
@@ -1187,6 +1203,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
