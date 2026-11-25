@@ -2721,8 +2721,8 @@ mod tests {
         // The same walk for both arms: a first call that establishes the baseline at 100 s, then
         // flat evidence at every later point. Only `stagnation` differs.
         let drive = |settings: StagnationSettings| {
-            let mut gate = PlanGate::new(PlannerSettings { planner: true })
-                .with_stagnation_settings(settings);
+            let mut gate =
+                PlanGate::new(PlannerSettings { planner: true }).with_stagnation_settings(settings);
             gate.begin_run(Some(budget), t0);
             let mut fired_at = None;
             for secs in [100u64, 700, 800, 890, 5_000] {
