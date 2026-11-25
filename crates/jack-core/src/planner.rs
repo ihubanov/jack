@@ -2707,28 +2707,49 @@ mod tests {
     /// Pinned at the gate rather than only on the wire so the clause cannot be satisfied by some
     /// other layer declining first: this calls `take_deliver` directly, which is the exact function
     /// the loop reaches through `evaluate_deliver`.
+    ///
+    /// Two gates, driven through the **identical** clock and evidence sequence, differing only in
+    /// the switch — that is what makes it an A/B rather than two unrelated assertions. An earlier
+    /// draft flipped the switch on one gate mid-run and failed in CI, correctly: with the switch off
+    /// `take_deliver` returns before it ever reads the evidence, so `last_evidence` stays at its
+    /// initial 0 and the first armed call sees `observations > last_evidence`, i.e. a rise, and
+    /// declines. The mid-run flip was modelling a state the loop never reaches.
     #[test]
     fn the_switch_off_suppresses_the_budget_steer() {
         let t0 = Instant::now();
-        let mut gate = PlanGate::new(PlannerSettings { planner: true })
-            .with_stagnation_settings(StagnationSettings::install_default());
-        gate.begin_run(Some(Duration::from_secs(900)), t0);
-        gate.set_evidence(ActionEvidence {
-            last_round: Some("Bash cargo test".to_string()),
-            distinct_observations: 1,
-        });
-        for secs in [100u64, 700, 800, 890, 5_000] {
-            assert!(
-                !gate.take_deliver(t0 + Duration::from_secs(secs)),
-                "the switch is OFF, so no elapsed time may buy a budget steer ({secs}s)"
-            );
-        }
-        // And the switch is the reason: flipping it on in the same run, at the same clock, fires.
-        // Without this the test would pass for a gate that never fires at all.
-        gate.set_stagnation_settings(StagnationSettings { stagnation: true });
-        assert!(
-            gate.take_deliver(t0 + Duration::from_secs(890)),
-            "with the switch ON the same run must deliver, so OFF was the cause"
+        let budget = Duration::from_secs(900);
+        // The same walk for both arms: a first call that establishes the baseline at 100 s, then
+        // flat evidence at every later point. Only `stagnation` differs.
+        let drive = |settings: StagnationSettings| {
+            let mut gate = PlanGate::new(PlannerSettings { planner: true })
+                .with_stagnation_settings(settings);
+            gate.begin_run(Some(budget), t0);
+            let mut fired_at = None;
+            for secs in [100u64, 700, 800, 890, 5_000] {
+                // Flat evidence every time: the same action, the same observation count.
+                gate.set_evidence(ActionEvidence {
+                    last_round: Some("Bash cargo test".to_string()),
+                    distinct_observations: 1,
+                });
+                if gate.take_deliver(t0 + Duration::from_secs(secs)) {
+                    fired_at = Some(secs);
+                    break;
+                }
+            }
+            fired_at
+        };
+
+        // ON: fires, past 2/3 with a flat repeat — the positive the clause is measured against.
+        assert_eq!(
+            drive(StagnationSettings { stagnation: true }),
+            Some(700),
+            "with the switch ON this run must deliver, so the OFF arm below means something"
+        );
+        // OFF: the identical run, never fires, at any elapsed time including far past the ceiling.
+        assert_eq!(
+            drive(StagnationSettings::install_default()),
+            None,
+            "with the switch OFF no elapsed time may buy a budget steer"
         );
     }
 
