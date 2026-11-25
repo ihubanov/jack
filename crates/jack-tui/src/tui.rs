@@ -777,6 +777,10 @@ struct SelectionView {
     rows: Vec<SelectionRow>,
 }
 
+/// #692: the transcript/fold pair [`TuiUi::draw`] reuses across frames, keyed by the version it
+/// was taken at. Named so the field's type stays legible (and under `clippy::type_complexity`).
+type Snapshot = (u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>);
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -803,7 +807,7 @@ pub struct TuiUi<B: Backend> {
     /// a frame that changed nothing still paid for the whole history — the per-frame cost the issue
     /// reports on a long-lived lane. Every mutation bumps [`TuiUi::transcript_version`], so an
     /// unchanged frame reuses this snapshot by bumping a refcount instead of copying.
-    snapshot: Mutex<Option<(u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>)>>,
+    snapshot: Mutex<Option<Snapshot>>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
