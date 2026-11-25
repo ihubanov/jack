@@ -958,6 +958,14 @@ impl PlanGate {
         self
     }
 
+    /// Set #606's switch on an **already-built** gate. [`Self::with_stagnation_settings`] consumes
+    /// and returns the gate, which a caller holding it behind a lock cannot do; this is that seam,
+    /// and it is what `Agent::with_stagnation_settings` uses so a test can arm the switch without
+    /// mutating the process environment.
+    pub fn set_stagnation_settings(&mut self, settings: StagnationSettings) {
+        self.stagnation_settings = settings;
+    }
+
     /// Whether the loop acts on a stagnation signal at all (#606).
     #[must_use]
     pub fn stagnation_enabled(&self) -> bool {
@@ -1109,10 +1117,20 @@ impl PlanGate {
     /// latch is what makes it a correction rather than a repeated command — a steer fired every
     /// turn is one the model stops reading.
     ///
+    /// [`StagnationSettings`] is the **one** switch for both of #606's behaviours, and its own
+    /// contract says so: off means "no forced re-plan, no budget steer" (`planner.rs`, the
+    /// `StagnationSettings` doc). So the switch is consulted first here. Without this clause the
+    /// steer was reachable from `--timeout` alone — a production caller does declare a budget (the
+    /// resolved `--timeout` in `crates/jack-cli/src/turn.rs`), so a run could be steered while the
+    /// switch read off, and the whole-install A/B the switch exists for could not be run.
+    ///
+    /// A declared budget is still required on top, and stays this mechanism's own "unset is OFF":
+    /// no budget means no fraction, so no signal whatever the switch says.
+    ///
     /// `now` is injected, exactly as [`Self::evaluate`]'s is, so the budget axis is testable
     /// without waiting out a real ceiling.
     pub fn take_deliver(&mut self, now: Instant) -> bool {
-        if self.delivered {
+        if !self.stagnation_settings.stagnation || self.delivered {
             return false;
         }
         // "No new evidence in the recent window" is measured against the previous turn's count, so
@@ -2556,7 +2574,8 @@ mod tests {
     fn a_run_past_two_thirds_of_a_declared_budget_delivers_exactly_once() {
         let t0 = Instant::now();
         let budget = Duration::from_secs(900);
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.begin_run(Some(budget), t0);
         gate.set_evidence(ActionEvidence {
             last_round: Some("Bash cargo test".to_string()),
@@ -2587,7 +2606,8 @@ mod tests {
     #[test]
     fn an_undeclared_budget_never_delivers() {
         let t0 = Instant::now();
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.begin_run(None, t0);
         gate.set_evidence(ActionEvidence {
             last_round: Some("Bash cargo test".to_string()),
@@ -2613,7 +2633,8 @@ mod tests {
     fn rising_evidence_never_delivers_even_past_two_thirds() {
         let t0 = Instant::now();
         let budget = Duration::from_secs(900);
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.begin_run(Some(budget), t0);
         // A third of the budget: nothing is near exhaustion anyway.
         for (n, observations) in (1..=6).enumerate() {
@@ -2653,7 +2674,8 @@ mod tests {
     #[test]
     fn a_dead_provider_never_delivers() {
         let t0 = Instant::now();
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.begin_run(Some(Duration::from_secs(900)), t0);
         gate.set_evidence(ActionEvidence {
             last_round: Some("Bash cargo test".to_string()),
@@ -2674,6 +2696,39 @@ mod tests {
         assert!(
             gate.take_deliver(t0 + Duration::from_secs(890)),
             "once the provider answers again, the due step fires"
+        );
+    }
+
+    /// The switch is the **fifth** clause, and the one that was missing. Same declared budget, same
+    /// flat evidence, same answering provider as
+    /// [`a_run_past_two_thirds_of_a_declared_budget_delivers_exactly_once`]; the only difference is
+    /// that #606's switch is left at its install default. Nothing fires, at any elapsed time.
+    ///
+    /// Pinned at the gate rather than only on the wire so the clause cannot be satisfied by some
+    /// other layer declining first: this calls `take_deliver` directly, which is the exact function
+    /// the loop reaches through `evaluate_deliver`.
+    #[test]
+    fn the_switch_off_suppresses_the_budget_steer() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings::install_default());
+        gate.begin_run(Some(Duration::from_secs(900)), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        for secs in [100u64, 700, 800, 890, 5_000] {
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(secs)),
+                "the switch is OFF, so no elapsed time may buy a budget steer ({secs}s)"
+            );
+        }
+        // And the switch is the reason: flipping it on in the same run, at the same clock, fires.
+        // Without this the test would pass for a gate that never fires at all.
+        gate.set_stagnation_settings(StagnationSettings { stagnation: true });
+        assert!(
+            gate.take_deliver(t0 + Duration::from_secs(890)),
+            "with the switch ON the same run must deliver, so OFF was the cause"
         );
     }
 
@@ -2703,7 +2758,8 @@ mod tests {
     #[test]
     fn begin_run_resets_the_latch_and_the_evidence_baseline() {
         let t0 = Instant::now();
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.begin_run(Some(Duration::from_secs(900)), t0);
         gate.set_evidence(ActionEvidence {
             last_round: Some("Bash cargo test".to_string()),

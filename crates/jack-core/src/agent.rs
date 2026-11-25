@@ -3094,6 +3094,21 @@ impl Agent {
         self
     }
 
+    /// Arm (or disarm) #606's **one** switch — the detector's action ruler and the budget steer
+    /// together — without mutating the process environment.
+    ///
+    /// The switch is otherwise read from the environment when the gate is built
+    /// ([`crate::planner::PlanGate::new`]), which is the same reason
+    /// [`Self::with_planner_settings`] and [`Self::with_stall_terminate`] exist: without a seam the
+    /// armed path is untestable and only its inert twin is covered. It sets the switch on the gate
+    /// the run already holds rather than rebuilding it, so a caller that armed the planner first
+    /// keeps that arming.
+    #[must_use]
+    pub fn with_stagnation_settings(self, settings: crate::planner::StagnationSettings) -> Self {
+        self.plan_gate.lock_ok().set_stagnation_settings(settings);
+        self
+    }
+
     /// Give the planner split the persisted graph it reads its frontier from (#611 Stage 2).
     ///
     /// `None` keeps the loop byte-identical and the gate decides [`crate::planner::Decision::Skip`]:
@@ -27831,7 +27846,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner));
+        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner))
+        // #606's ONE switch: since the budget steer is gated on it, the armed arm must arm it.
+        // This is what makes the pair below an A/B of the switch, not just of `--timeout`.
+        .with_stagnation_settings(crate::planner::StagnationSettings { stagnation: true });
 
         // A real ask, not an empty history: `action_evidence` starts from
         // `dynmem::live_ask_index`, so with no user turn it returns the default (0 observations)
@@ -27877,7 +27895,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner));
+        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner))
+        // Switch ON, so the ONLY difference from the positive arm is the absent budget. With the
+        // switch off this test would pass for the wrong reason and pin nothing.
+        .with_stagnation_settings(crate::planner::StagnationSettings { stagnation: true });
 
         // The same history as the positive arm, so the only difference between the two tests is the
         // declared budget — that is what makes this a falsification of the positive.
@@ -27892,6 +27913,51 @@ mod tests {
             assert!(
                 !carries_deliver_steer(request),
                 "request {i} carried a deliver steer with no budget declared"
+            );
+        }
+    }
+
+    /// **The A/B arm the switch exists for.** Identical to the positive above — same script, same
+    /// `run_budget` already past the fire fraction — except #606's switch is left at its install
+    /// default (OFF). Not one request may carry the steer.
+    ///
+    /// This is the clause that was missing: `take_deliver` checked the budget and the evidence but
+    /// never the switch, so a production run that declared `--timeout` was steered with
+    /// `JACK_STAGNATION` unset. The whole-install A/B — same build, one env var — could not be run
+    /// because turning the switch off did not turn this behaviour off. The arm only means something
+    /// paired with [`a_run_past_its_declared_budget_sends_the_deliver_steer`], which differs from it
+    /// in exactly one setting.
+    #[tokio::test]
+    async fn a_declared_budget_with_the_switch_off_sends_no_deliver_steer() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(repeating_action_round("c1"))
+                .with_script(repeating_action_round("c2"))
+                .with_script(end_turn_script("the deliverable")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // The same 1 ns ceiling that makes the positive fire immediately.
+                run_budget: Some(std::time::Duration::from_nanos(1)),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner))
+        .with_stagnation_settings(crate::planner::StagnationSettings::install_default());
+
+        agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the run ends on its own");
+
+        let requests = provider.requests();
+        for (i, request) in requests.iter().enumerate() {
+            assert!(
+                !carries_deliver_steer(request),
+                "request {i} was steered with #606's switch OFF: {:?}",
+                request.messages
             );
         }
     }
