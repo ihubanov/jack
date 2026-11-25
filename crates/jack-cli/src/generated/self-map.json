@@ -783,6 +783,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_OUTSIDE_READ",
+          "path": "crates/jack-tools/src/outside_read.rs"
+        },
+        {
           "name": "JACK_PAYLOAD_BUDGET_BYTES",
           "path": "crates/jack-context/src/budget.rs"
         },

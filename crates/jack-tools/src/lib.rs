@@ -231,6 +231,11 @@ impl ToolContext {
     ///
     /// This is the **scope** gate (spec cli-surface §3), a concern separate from permissions:
     /// bypassing permissions does not widen it, and adding a directory does not bypass anything.
+    ///
+    /// #680 moved the answer to [`outside_read::SessionScope`], which owns the two narrow
+    /// widenings (`Read`/`Grep` only): a path this session's own tools wrote, and — behind
+    /// `JACK_OUTSIDE_READ` — any out-of-scope path. This method is the pre-#680 rule on its own,
+    /// so a caller asking "is this explicitly in scope?" keeps the byte-identical answer.
     #[must_use]
     pub fn permits_read(&self, path: &Path) -> bool {
         let target = canonical_or_self(path);
@@ -255,7 +260,7 @@ impl ToolContext {
 }
 
 /// `p` canonicalised, or `p` unchanged when it cannot be (e.g. it does not exist yet).
-fn canonical_or_self(p: &Path) -> PathBuf {
+pub(crate) fn canonical_or_self(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -365,6 +370,10 @@ pub trait Tool: Send + Sync {
 #[derive(Default)]
 pub struct ToolSet {
     tools: BTreeMap<ToolName, Arc<dyn Tool>>,
+    /// #680: the out-of-workspace read gate shared by `Read`/`Grep`, held so a launcher can open
+    /// it without re-registering (see [`ToolSet::set_outside_read_gate`]). `None` for a set built
+    /// by hand that has no `Read`/`Grep` to widen.
+    outside_read: Option<crate::outside_read::OutsideRead>,
 }
 
 impl ToolSet {
@@ -388,6 +397,26 @@ impl ToolSet {
     /// sink. Callers that never call this keep the purely in-memory tool, unchanged.
     pub fn register_with_journal(&mut self, journal: jack_graph::Journal) {
         self.register(Arc::new(TodoWrite::with_journal(journal)));
+    }
+
+    /// Open or close the out-of-workspace read gate (#680).
+    ///
+    /// This is how a launcher enables the feature: it resolves the switch and the launch's
+    /// permission posture once and flips the shared flag, rather than re-registering `Read` — a
+    /// re-registered `Read` would be rebuilt from a `DescriptionEnv`, and `Read`'s description is
+    /// pinned byte-for-byte against the tool capture, so the capture would become a function of an
+    /// environment variable. A set that never calls this keeps the gate closed, which is the
+    /// pre-#680 behaviour.
+    pub fn set_outside_read_gate(&self, outside_read: &crate::outside_read::OutsideRead) {
+        if let Some(gate) = &self.outside_read {
+            gate.set_open(outside_read.is_open());
+        }
+    }
+
+    /// The gate this set was built with (#680), for a caller that must report which arm ran.
+    #[must_use]
+    pub fn outside_read_gate(&self) -> Option<crate::outside_read::OutsideRead> {
+        self.outside_read.clone()
     }
 
     /// Look up a tool by name.
@@ -510,6 +539,9 @@ mod notebook;
 // #591: the write half of the notebook lane. `Read` decodes a `.ipynb`; this edits one cell and
 // serialises the notebook back through the same `Cell::raw` model, so the two halves cannot drift.
 mod notebook_edit;
+// #680: read-only `Read`/`Grep` of a path outside the workspace — behind an off-by-default
+// switch, plus the unconditional admission of paths this session's own tools wrote.
+mod outside_read;
 mod read;
 mod runtime;
 // #574: the scan bounds every filesystem tool shares. A lane's wide `--add-dir` holds worktrees
@@ -572,6 +604,8 @@ pub use monitor::{
 };
 pub use notebook::{Cell, Notebook, MAX_CELL_TEXT_CHARS, MAX_OUTPUT_TEXT_CHARS};
 pub use notebook_edit::NotebookEdit;
+/// #680: the out-of-workspace read switch and the gate a launcher opens.
+pub use outside_read::{OutsideRead, Posture, OUTSIDE_READ_ENV};
 pub use read::Read;
 pub use runtime::ToolRuntime;
 pub use todo::TodoWrite;
@@ -613,20 +647,42 @@ pub fn default_set_with_history_in(
     env: &description::DescriptionEnv,
 ) -> ToolSet {
     let ledger = ledger::new_ledger();
-    let mut set = ToolSet::new();
-    set.register(Arc::new(Bash::with_env(env)));
-    set.register(Arc::new(Read::with_env(ledger.clone(), env)));
+    // #680: ONE created-path set for the whole session, shared by every tool that can observe a
+    // write (`Bash`, `Write`, `Edit`, `NotebookEdit`) and by the two tools that read it back
+    // (`Read`, `Grep`). The gate starts CLOSED here because a default set is built before a
+    // session states its posture; a launcher opens it with `ToolSet::set_outside_read_gate`,
+    // which flips the shared flag instead of re-registering (a re-registered `Read` would have to
+    // re-render its byte-pinned description).
+    let created = ledger::new_created();
+    let gate = crate::outside_read::OutsideRead::closed();
+    let scope = crate::outside_read::SessionScope::new(created.clone(), gate.clone());
+    let mut set = ToolSet {
+        outside_read: Some(gate),
+        ..ToolSet::new()
+    };
+    set.register(Arc::new(Bash::with_env(env).with_created(created.clone())));
+    set.register(Arc::new(Read::with_scope(
+        ledger.clone(),
+        env,
+        scope.clone(),
+    )));
     set.register(Arc::new(Glob::new()));
     set.register(Arc::new(
-        Edit::with_env(ledger.clone(), env).with_history(history.clone()),
+        Edit::with_env(ledger.clone(), env)
+            .with_history(history.clone())
+            .with_created(created.clone()),
     ));
-    set.register(Arc::new(Write::new(ledger.clone()).with_history(history)));
+    set.register(Arc::new(
+        Write::new(ledger.clone())
+            .with_history(history)
+            .with_created(created.clone()),
+    ));
     // #591: the notebook half of the write surface. Registered BESIDE `Write` because it takes the
     // same `ReadLedger`: a `.ipynb` read through `Read` licenses the cell edit, exactly as a text
     // file read licenses `Edit`.
-    set.register(Arc::new(NotebookEdit::new(ledger)));
+    set.register(Arc::new(NotebookEdit::new(ledger).with_created(created)));
     #[cfg(feature = "grep-tool")]
-    set.register(Arc::new(Grep::new()));
+    set.register(Arc::new(Grep::with_scope(scope)));
     set.register(Arc::new(TodoWrite::new()));
     set.register(Arc::new(WebFetch::new()));
     // #680: registered here unconditionally, so this set stays a pure function of `env` and the

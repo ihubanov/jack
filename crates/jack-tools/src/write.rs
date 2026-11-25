@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::file_history::SessionHistory;
-use crate::ledger::{self, ReadLedger};
+use crate::ledger::{self, CreatedPaths, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
 const NOT_READ: &str =
@@ -32,6 +32,9 @@ pub struct Write {
     /// The session's file-edit history, if this tool set is wired to one. When present, the file's
     /// pre-write bytes are captured before the write so `/rewind` can restore it (#232).
     history: Option<Arc<SessionHistory>>,
+    /// #680: the session's created-path set. A file this tool writes is one the session made, so
+    /// `Read`/`Grep` admit it back without the outside-read switch.
+    created: CreatedPaths,
 }
 
 impl Write {
@@ -40,8 +43,16 @@ impl Write {
     pub fn new(ledger: ReadLedger) -> Self {
         Self {
             ledger,
+            created: crate::ledger::new_created(),
             history: None,
         }
+    }
+
+    /// Share the session's created-path set (#680).
+    #[must_use]
+    pub fn with_created(mut self, created: CreatedPaths) -> Self {
+        self.created = created;
+        self
     }
 
     /// Attach the session file-edit history, so each write snapshots the file's pre-write bytes.
@@ -120,6 +131,8 @@ impl Tool for Write {
             return Outcome::error(format!("Write: {file_path}: {err}"));
         }
         ledger::record(&self.ledger, &path);
+        // #680: the session made this file, so reading it back is not a boundary crossing.
+        crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
 
         if existed {
             Outcome::Ok {

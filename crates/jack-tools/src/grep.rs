@@ -31,6 +31,7 @@ use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
+use crate::outside_read::SessionScope;
 use crate::{Outcome, Tool, ToolContext};
 
 /// The pinned description, verbatim from `conformance/fixtures/tools/tools.json`.
@@ -62,14 +63,34 @@ struct Hit {
 }
 
 /// The `Grep` tool.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Grep;
+#[derive(Debug, Default, Clone)]
+pub struct Grep {
+    /// #680: what this instance admits outside the workspace, and the session's written-path
+    /// ledger. `Grep` was stateless; this is the one piece of session state it now carries, and
+    /// `Grep::new` still means "the pre-#680 rule".
+    scope: Option<SessionScope>,
+}
 
 impl Grep {
-    /// A new `Grep` tool (stateless).
+    /// A new `Grep` tool (stateless), admitting nothing outside the workspace.
     #[must_use]
     pub fn new() -> Self {
-        Grep
+        Grep { scope: None }
+    }
+
+    /// A `Grep` tool admitting what `scope` admits (#680).
+    #[must_use]
+    pub fn with_scope(scope: SessionScope) -> Self {
+        Grep { scope: Some(scope) }
+    }
+
+    /// Whether `root` may be searched by this instance: the pre-#680 scope rule, plus — when a
+    /// session built this tool — the written-path and switch widenings `scope` carries.
+    fn admits(&self, ctx: &ToolContext, root: &std::path::Path) -> bool {
+        match &self.scope {
+            Some(scope) => scope.admits(ctx, root),
+            None => ctx.permits_read(root),
+        }
     }
 }
 
@@ -134,7 +155,10 @@ impl Tool for Grep {
         // The SCOPE gate (spec cli-surface §3, `--add-dir`): a search outside the workspace root
         // and every `--add-dir` root is refused in the tool, so a permission bypass cannot widen
         // it. A non-existent root still reports the search's own not-found handling.
-        if root.exists() && !ctx.permits_read(&root) {
+        // #680: `self.admits` is that rule plus two narrow widenings — a path this session's own
+        // tools wrote (always), and any out-of-scope path when `JACK_OUTSIDE_READ` is on. The
+        // message shape is unchanged, because it is the one the model and the suites pin.
+        if root.exists() && !self.admits(ctx, &root) {
             return Outcome::error(format!(
                 "Grep: {} is outside the session's workspace. \
                  Restart with --add-dir on the directory to allow searching it.",

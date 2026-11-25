@@ -2556,6 +2556,10 @@ async fn prepare(
     // #255/#348: the launch's effective mode is decided ONCE — it governs the permission engine
     // below AND whether `JACK_PERM_DENY` contributes anything to the deny gate.
     let mode = resolve_mode(permission_mode, skip_permissions);
+    // #680: resolve the out-of-workspace read gate ONCE, here, against the launch's own mode.
+    // The switch alone does nothing: `JACK_OUTSIDE_READ=1` under `dontAsk` leaves it closed. See
+    // `jack_tools::outside_read` for why this is a shared flag rather than a per-call field.
+    set.set_outside_read_gate(&jack_tools::OutsideRead::from_env(read_gate_posture(mode)));
     // #348: ONE deny decision, shared by the advertised surface, the deferred pool, and dispatch.
     // Before this, `--disallowed-tools` only edited the `ToolSet`: the two launchers live outside
     // it, bridged MCP tools are called without the engine, and `find_tools` is registered after
@@ -4967,6 +4971,23 @@ pub(crate) fn resolve_mode(
     permission_mode
         .and_then(PermissionMode::parse)
         .unwrap_or(PermissionMode::Default)
+}
+
+/// #680: the launch's permission mode reduced to the one fact the out-of-workspace read gate needs.
+///
+/// `dontAsk` is the only mode that does NOT already allow unprompted tool use — its contract is
+/// that nothing runs without pre-approval, and no path outside the workspace was pre-approved.
+/// Every other mode lets a tool call run without a prompt, so the read gate's second condition
+/// holds there. Kept next to [`resolve_mode`] so the mapping is read against the enum it maps, and
+/// [`Posture`] stays in `jack-tools` (which must not depend on `jack-core` to name the mode).
+pub(crate) fn read_gate_posture(mode: PermissionMode) -> jack_tools::Posture {
+    match mode {
+        PermissionMode::DontAsk => jack_tools::Posture::PreApprovedOnly,
+        PermissionMode::AcceptEdits
+        | PermissionMode::BypassPermissions
+        | PermissionMode::Default
+        | PermissionMode::Plan => jack_tools::Posture::Unprompted,
+    }
 }
 
 /// The tool names that MUTATE the workspace (the **edit class**). Used by the `plan` and

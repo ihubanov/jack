@@ -79,6 +79,7 @@ use serde_json::{json, Value};
 
 use jack_sandbox::{Sandbox, SandboxSpec};
 
+use crate::ledger::CreatedPaths;
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
@@ -366,6 +367,11 @@ fn layer_report(mechanisms: &jack_sandbox::Mechanisms) -> String {
 pub struct Bash {
     description: String,
     confinement: Confinement,
+    /// #680: paths this session's own tools created. `Bash` is the tool that creates the paths the
+    /// corpus error is about (`mkdir -p /tmp/frames` plus a frame loop), so this is where the
+    /// record has to start. `default_set` shares one set with `Read`; a `Bash::new` in a test gets
+    /// its own, which nobody reads.
+    created: CreatedPaths,
 }
 
 impl Bash {
@@ -386,7 +392,16 @@ impl Bash {
             // #428: OFF unless `JACK_SANDBOX` says otherwise. With `Confinement::Off` the call
             // path below is exactly what it was before this issue.
             confinement: Confinement::from_process(),
+            created: crate::ledger::new_created(),
         }
+    }
+
+    /// Share the session's created-path set (#680), so a file this tool writes through a shell is
+    /// readable back by `Read`/`Grep`.
+    #[must_use]
+    pub fn with_created(mut self, created: crate::ledger::CreatedPaths) -> Self {
+        self.created = created;
+        self
     }
 
     /// Override the confinement decision for this tool (#428).
@@ -523,7 +538,7 @@ impl Tool for Bash {
         // captured. An oversized one is spilled to disk here and the model is handed the path plus
         // a bounded preview, never the whole payload presented as if it were complete. A result
         // under the threshold is returned byte-for-byte, so the pinned fixtures are unaffected.
-        crate::spill::bound_outcome(
+        let outcome = crate::spill::bound_outcome(
             "Bash",
             &ctx.call_id,
             run(
@@ -536,7 +551,18 @@ impl Tool for Bash {
                 spec.as_ref(),
                 ctx.cancelled.clone(),
             ),
-        )
+        );
+        // #680: the command may have created paths the model will want to read back. Recorded AFTER
+        // the run, so the record is of files that now exist — never of a name a command merely
+        // mentioned. See `crate::outside_read::created_paths_named_by` for exactly what a shell
+        // line can and cannot tell us, and why the scan is lexical by design.
+        if !matches!(outcome, Outcome::Error { .. }) {
+            crate::ledger::record_created(
+                &self.created,
+                &crate::outside_read::created_paths_named_by(command, &ctx.cwd),
+            );
+        }
+        outcome
     }
 }
 
