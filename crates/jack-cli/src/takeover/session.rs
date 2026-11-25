@@ -85,7 +85,7 @@ pub fn scan(root: &Path) -> Vec<SessionEntry> {
 /// #693: one project directory's transcripts — what [`scan`] produces for that slug alone.
 ///
 /// `/resume` lists **this folder's** sessions, so it needs the single directory its own session
-/// store names and nothing else. Split out of [`scan`] rather than reimplemented beside it, so the
+/// store names and nothing else. Split out of [`scan`] rather than written again beside it, so the
 /// `SessionEntry` shape and the `*.jsonl` rule keep exactly one definition: a second loop would be
 /// free to drift, and the picker would then offer rows the listing does not.
 // `tui`-gated because its only callers are: `resume_rows` and `resume_target`, which build the
