@@ -361,6 +361,33 @@ pub fn evidence_enabled() -> bool {
     evidence_enabled_from(std::env::var(EVIDENCE_ENV).ok().as_deref())
 }
 
+/// The **recall dedupe** arm (#690), **default OFF**. When off, every recall reaches the node
+/// exactly as it does today. When on, an **identical** recall — same query text and same effective
+/// scope/top_k/floor/domain — repeated inside one turn is answered from the first answer instead of
+/// spending a second `POST /v1/embed` + `POST /v1/memory/hybrid` round-trip on it.
+///
+/// The issue is a node burning ~0.7 cores because the lanes ask for recalls they already have. The
+/// saving is entirely client-side: the cache is keyed on the request that would have been sent, so
+/// no two genuinely different questions can share an answer, and nothing that reaches the model
+/// changes — the same records come back in the same order and render identically.
+///
+/// A degraded answer is deliberately **never** cached: "the node could not be asked" is a fact
+/// about the moment, not about the store, and replaying it would hide a recovery.
+pub const RECALL_DEDUPE_ENV: &str = "JACK_SAGE_RECALL_DEDUPE";
+
+/// The recall-dedupe arm as a pure function of an env value, split out so it is testable without
+/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+#[must_use]
+pub fn recall_dedupe_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Whether the recall-dedupe arm is enabled (`JACK_SAGE_RECALL_DEDUPE`), default OFF.
+#[must_use]
+pub fn recall_dedupe_enabled() -> bool {
+    recall_dedupe_enabled_from(std::env::var(RECALL_DEDUPE_ENV).ok().as_deref())
+}
+
 /// The **federation** knob (#683), **default `local`**: `local` | `auto` | `federated`.
 ///
 /// `local` — and unset, and any value this build does not know — is the pre-#683 behaviour: the
@@ -7155,6 +7182,43 @@ mod ignored_fields_tests {
                 HttpSageTransport::submit_ignored_fields_line("sage_remember", &body),
                 None,
                 "no line for an absent, empty, or non-string report: {body}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod recall_dedupe_arm {
+    use super::recall_dedupe_enabled_from;
+
+    /// #690: the arm is **default OFF**, so an unset or unrecognised value leaves every recall
+    /// reaching the node exactly as it does today — the A/B baseline is the shipped behaviour.
+    #[test]
+    fn recall_dedupe_arm_is_off_by_default() {
+        let off = [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("no"),
+            Some("send"),
+        ];
+        for raw in off {
+            assert!(
+                !recall_dedupe_enabled_from(raw),
+                "only an explicit affirmative may enable the arm, got {raw:?}"
+            );
+        }
+    }
+
+    /// The documented spellings enable it, and surrounding whitespace does not defeat them.
+    #[test]
+    fn recall_dedupe_arm_reads_an_explicit_affirmative() {
+        for raw in ["1", "true", "TRUE", "yes", " 1 ", "\tyes\n"] {
+            assert!(
+                recall_dedupe_enabled_from(Some(raw)),
+                "{raw:?} is a documented affirmative and must enable the arm"
             );
         }
     }

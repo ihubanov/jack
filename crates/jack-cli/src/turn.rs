@@ -686,6 +686,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let cwd_observation = cwd_observation_at_session_start(&prep.cwd);
     prep.cwd_observation = cwd_observation;
 
+    // #690: open the turn on the SAGE surface, which clears the dedupe memo — no recall answer
+    // bought by a previous turn may be served to this one.
+    prep.sage.begin_turn();
     // #232: open the user turn before the tools run (so each edit snapshots against it) and close
     // it after, scanning for changes made outside the edit tools.
     let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
@@ -1795,6 +1798,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         }
 
         let started = Instant::now();
+        // #690: every turn of a held session opens its own dedupe memo, so a recall answer is
+        // never carried from one turn into the next.
+        prep.sage.begin_turn();
         // #232: open the user turn before the tools run and close it after, scanning for changes
         // made outside the edit tools (a shell `sed`, `git checkout`) between checkpoints.
         let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
@@ -2319,6 +2325,10 @@ struct Prepared {
     /// §13 (#303 S2): the same capture the agent holds, kept for the session-end lifecycle
     /// observation. `None` when no bridge was reachable at startup.
     memory: Option<jack_core::MemoryCapture>,
+    /// #690: the ONE session surface the tools and the decisions tier were registered over. The
+    /// drivers keep it so they can open each turn on it (`begin_turn`), which is what scopes the
+    /// dedupe memo to a turn. The same `Arc` as the copies inside those tools, so this clears theirs.
+    sage: crate::sage::SageSurface,
     /// #306 S1 (headless half): the same channel the lead folds and the background dispatcher
     /// deposits into. The `-p` driver keeps the process alive until it is empty.
     reports: NotificationChannel,
@@ -3210,6 +3220,7 @@ async fn prepare(
         peer_identity,
         hooks,
         memory,
+        sage: sage_surface.clone(),
         reports: channel,
         prompts,
         tasks,
