@@ -140,7 +140,21 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
-    encode_request_with_knobs(base_url, request, thinking, None)
+    encode_request_with_knobs(base_url, request, thinking, None, None)
+}
+
+/// The numeric reasoning hint this wire's chat template reads for an effort level, or `None` when
+/// the level has no measured number.
+///
+/// The template takes a NUMBER, `Reasoning Effort: N`, not the level name — `low` is **25**. Only
+/// levels with a measured number are mapped: emitting a guessed number would silently ask the model
+/// for a budget nobody measured, which is the failure mode this whole switch exists to avoid.
+#[must_use]
+fn effort_hint(level: &str) -> Option<u32> {
+    match level {
+        "low" => Some(25),
+        _ => None,
+    }
 }
 
 /// The one body builder behind both public encoders: [`encode_request_with_thinking`] plus the
@@ -148,11 +162,19 @@ pub fn encode_request_with_thinking(
 ///
 /// Kept private — the two public functions are the whole surface — and `temperature: None` emits
 /// no field at all, which is why every existing caller's body stays byte-for-byte unchanged.
+///
+/// **`effort` rides `chat_template_kwargs`, never the top-level `reasoning_effort`.** The two are
+/// not interchangeable, and the difference is measured: the top-level field *raised* output tokens
+/// (548 against 372 median, #597), while the chat-template hint is the lever that lets a thinking
+/// rewrite finish inside its budget (#640). The value is the NUMERIC hint the template reads — `low`
+/// is 25 — not the level name. `None` emits nothing, so a caller that states no effort sends exactly
+/// what it sent before.
 fn encode_request_with_knobs(
     base_url: &str,
     request: &Request,
     thinking: Option<&str>,
     temperature: Option<f64>,
+    effort: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -203,20 +225,28 @@ fn encode_request_with_knobs(
     // there would make "on" indistinguishable from "not asked", which is exactly the pair this
     // driver's port check has to reproduce. `adaptive` and unknown modes still emit nothing: only
     // the two modes with a measured shape are stated.
+    let mut chat_template = serde_json::Map::new();
     match thinking {
         Some("disabled") => {
-            body.insert(
-                "chat_template_kwargs".into(),
-                json!({ "enable_thinking": false }),
-            );
+            chat_template.insert("enable_thinking".into(), json!(false));
         }
         Some("enabled") => {
-            body.insert(
-                "chat_template_kwargs".into(),
-                json!({ "enable_thinking": true }),
-            );
+            chat_template.insert("enable_thinking".into(), json!(true));
         }
         _ => {}
+    }
+    // #640: a side call's per-call **effort hint** rides this SAME object — never the top-level
+    // `reasoning_effort`, which was measured to *raise* output tokens (548 against 372 median,
+    // #597). The value is the NUMERIC hint the chat template reads, `Reasoning Effort: N`, not the
+    // level name: `low` is **25**. Measured on the gateway with a real rewrite-shaped prompt at
+    // temperature 0, the numeric hint cut completion tokens from 496 (unhinted) to 355, which is
+    // the reduction the rewrite ladder exists to buy. A level with no measured number emits no
+    // field at all rather than inventing one.
+    if let Some(hint) = effort.and_then(effort_hint) {
+        chat_template.insert("reasoning_effort".into(), json!(hint));
+    }
+    if !chat_template.is_empty() {
+        body.insert("chat_template_kwargs".into(), Value::Object(chat_template));
     }
     // #640: a side call's own temperature, as a JSON NUMBER (`0.3`, never the string `"0.3"`).
     // `None` emits nothing, so a normal turn — and `CallOptions::NONE` — stays byte-for-byte what
@@ -967,6 +997,15 @@ impl Provider for OpenAiCompat {
         self.quirks
     }
 
+    /// #640: this wire **does** accept a per-call effort, but only through the NUMERIC
+    /// chat-template hint (`chat_template_kwargs: {"reasoning_effort": 25}`) — `low` is 25. The
+    /// top-level `reasoning_effort` is a different field and is never used here: it was measured to
+    /// *raise* output tokens (548 against 372 median, #597), and emitting it would work against the
+    /// caller that asked. The distinction is why this answer is not the trait's `false` default.
+    fn accepts_effort(&self) -> bool {
+        true
+    }
+
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         self.start(request, None, CallOptions::NONE)
     }
@@ -1015,6 +1054,7 @@ impl OpenAiCompat {
                 &request,
                 options.thinking,
                 options.temperature(),
+                options.effort,
             )?
         };
         let body = match attempt {
@@ -1636,6 +1676,111 @@ mod tests {
         assert_eq!(
             body["messages"][1],
             json!({ "role": "user", "content": "hi" })
+        );
+    }
+
+    #[test]
+    fn a_per_call_effort_is_a_numeric_chat_template_hint_not_a_level_name() {
+        // #640: the effort hint this wire honours is the NUMERIC chat-template value the template
+        // reads as `Reasoning Effort: N` — `low` is 25. It is NOT the top-level `reasoning_effort`
+        // (measured to raise output tokens, #597) and NOT the level name as a string.
+        let request = Request {
+            model: "local-model".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        let _stream = adapter
+            .stream_with(request, CallOptions::side_with_effort("enabled", 3, "low"))
+            .unwrap();
+
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": true, "reasoning_effort": 25 }),
+            "the hint is the number 25, in the chat-template object"
+        );
+        assert!(
+            body["chat_template_kwargs"]["reasoning_effort"].is_number(),
+            "the template reads a NUMBER, not a level name: {body}"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "the TOP-LEVEL field is the one that raised output tokens: {body}"
+        );
+        assert!(
+            body.get("output_config").is_none(),
+            "output_config is the other wire's effort field: {body}"
+        );
+    }
+
+    #[test]
+    fn the_effort_switch_changes_cost_not_quality_and_only_the_wire_shape() {
+        // #640 is a COST change: it must not touch the temperature, the caps' meaning, or add a
+        // field the reply parser depends on. The maze score is identical with the hint on (116
+        // against 116), so nothing here may be read as a quality claim. What this pins is that the
+        // SAME rung state produces the SAME body except for the one chat-template key.
+        let request = Request {
+            model: "local-model".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 20_000,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let encode = |options: CallOptions| -> Value {
+            let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+            let seen = std::sync::Arc::clone(&recorded.0);
+            let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+            let _stream = adapter.stream_with(request.clone(), options).unwrap();
+            let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+            serde_json::from_str(&sent.body).unwrap()
+        };
+
+        let unhinted = encode(CallOptions::side("enabled", 3));
+        let hinted = encode(CallOptions::side_with_effort("enabled", 3, "low"));
+
+        // The cap, temperature and thinking switch are identical: only the hint differs.
+        assert_eq!(unhinted["max_tokens"], hinted["max_tokens"]);
+        assert_eq!(unhinted["temperature"], hinted["temperature"]);
+        assert_eq!(unhinted["chat_template_kwargs"], json!({ "enable_thinking": true }));
+        assert_eq!(
+            hinted["chat_template_kwargs"],
+            json!({ "enable_thinking": true, "reasoning_effort": 25 })
+        );
+        // A level with no measured number emits no hint rather than inventing one.
+        let unmapped = encode(CallOptions::side_with_effort("enabled", 3, "max"));
+        assert_eq!(
+            unmapped["chat_template_kwargs"],
+            json!({ "enable_thinking": true }),
+            "an unmeasured level must add no field"
         );
     }
 

@@ -106,6 +106,13 @@ pub const ENV_REASONING_AGENT_PARTS: &str = "JACK_REASONING_AGENT_PARTS";
 /// two, for the same reason `parts` is — an arm that changed two things at once could not be
 /// attributed. It spends nothing at all: no model call, no store read, no lessons.
 pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RULE";
+/// The fourth switch: the **effort-hinted rewrite ladder** ([`REWRITE_LADDER_EFFORT`]). Off by
+/// default because it changes what the model is asked for, not merely how much: the ranking/recall
+/// rule this project runs on is that a behaviour change ships off until its A/B says otherwise.
+///
+/// Independent of the other three, for the same attribution reason: with the gate on and this off,
+/// the rewrite spends what it spent before.
+pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
@@ -215,6 +222,37 @@ pub const REWRITE_TEMPERATURE_TENTHS: u32 = 2;
 /// The rewrite token ladder (§9.3 / A.7): attempt 1 thinking **on** at 5 000, attempt 2 on at
 /// 8 000, attempt 3 thinking **off** at 1 400. If all three fail the old set stays live.
 pub const REWRITE_LADDER: [(bool, u32); 3] = [(true, 5_000), (true, 8_000), (false, 1_400)];
+
+/// The **effort-hinted** rewrite ladder (#640), behind [`ENV_REASONING_REWRITE_EFFORT`].
+///
+/// **This is a COST change, not a quality one.** The measured maze score is unchanged with it on
+/// (116 against 116), so this ladder claims nothing about better lessons. What it claims is cheaper
+/// rewrites: fewer tokens and less time per rewrite.
+///
+/// Two rungs where [`REWRITE_LADDER`] has three, because the two thinking rungs it replaces were
+/// measured to produce nothing on the models this agent runs on. Replayed against the live
+/// gateways, think/5000 and think/8000 both came back `finish=length` with **empty** content on
+/// DeepSeek V4.1 Flash and on Qwen3.8 Flash Next — roughly 13k tokens spent per rewrite for no
+/// reply at all. One thinking rung with the reasoning-effort hint held at **low** finished inside
+/// its budget instead, so this ladder gives the one thinking rung room (20 000) rather than a second
+/// chance at a cap that starves it.
+///
+/// The shape is identical to [`REWRITE_LADDER`]'s — `(thinking_on, max_tokens)` — so the same view
+/// ([`rewrite_rung`]) turns either into a call, and there is one statement of the values rather
+/// than two. The effort hint itself ([`REWRITE_EFFORT_LEVEL`]) is attached in [`rewrite_rung`],
+/// where the call is shaped, because it is a property of the call and not of the cap.
+pub const REWRITE_LADDER_EFFORT: [(bool, u32); 2] = [(true, 20_000), (false, 1_400)];
+
+/// The reasoning-effort level the effort ladder asks for, in the vocabulary `--effort` already
+/// uses (`low`/`medium`/`high`/`max`).
+///
+/// `low` is a **cost** choice and nothing more. The unhinted thinking rungs ran to `finish=length`
+/// with empty content, spending their whole cap for no reply; the low hint is the setting that let a
+/// thinking rewrite finish inside its budget, so a rewrite costs a fraction of what it did. It buys
+/// no measured lesson quality — the maze score is identical with the hint on (116 against 116) — so
+/// it must not be described as making rewrites better. A higher level is more hidden reasoning,
+/// which is precisely the cost this switch exists to cut.
+pub const REWRITE_EFFORT_LEVEL: &str = "low";
 
 /// Above this share of abstentions the run did not test the mechanism and is INCONCLUSIVE, not
 /// negative (M6). A validity gate about the run, not a property of a choice domain.
@@ -7457,19 +7495,77 @@ pub fn rewrite_permitted(
     settings.is_on() && kind.may_write() && trigger.fires()
 }
 
-/// One rung of [`REWRITE_LADDER`] as the call needs it: the output cap and the wire knobs.
+/// The ladder a rewrite actually walks.
 ///
-/// The ladder itself is the already-merged [`REWRITE_LADDER`] tuple, so there is one statement of the
-/// tested values rather than two; this is the view that turns a rung into a call. The rewrite is the
-/// only call in this module that ever runs thinking **ON**, and only on the first two rungs (§9.3).
+/// [`REWRITE_LADDER`] — the tested A.7 tuple — unless the effort switch is on, in which case
+/// [`REWRITE_LADDER_EFFORT`]. Both are `(thinking_on, max_tokens)` slices, so one view turns either
+/// into a call and nothing downstream has to know which it got.
+#[must_use]
+pub fn rewrite_ladder(effort: bool) -> &'static [(bool, u32)] {
+    if effort {
+        &REWRITE_LADDER_EFFORT
+    } else {
+        &REWRITE_LADDER
+    }
+}
+
+/// The switch's own truthiness rule over any [`ENV_REASONING_REWRITE_EFFORT`] value (#604's shape,
+/// the same one `JACK_SANDBOX`/`JACK_CWD_SNAPSHOT` use).
+///
+/// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves it
+/// off**, which is the pre-#640 path — three rungs and no new request field. The default is off
+/// because the switch changes what the model is asked for, and a typo must never switch a
+/// behaviour on.
+///
+/// Pure, so the rule is unit-testable without mutating — or racing on — the process environment.
+#[must_use]
+pub fn rewrite_effort_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve [`ENV_REASONING_REWRITE_EFFORT`] from the process environment, through
+/// `jack_config::env_first_set` so the name is Jack's own and one empty value does not win.
+#[must_use]
+pub fn rewrite_effort_from_env() -> bool {
+    rewrite_effort_enabled(jack_config::env_first_set(&[ENV_REASONING_REWRITE_EFFORT]).as_deref())
+}
+
+/// One rung of the ladder as the call needs it: the output cap and the wire knobs.
+///
+/// The ladder itself is the already-merged tuple ([`REWRITE_LADDER`], or
+/// [`REWRITE_LADDER_EFFORT`] when the switch is on), so there is one statement of the tested values
+/// rather than two; this is the view that turns a rung into a call. The rewrite is the only call in
+/// this module that ever runs thinking **ON**, and only its thinking rungs (§9.3).
+///
+/// `effort` selects the ladder **and** attaches the [`REWRITE_EFFORT_LEVEL`] hint to its
+/// **thinking** rung. It is stated here rather than on the constant because it is a property of the
+/// call the rung becomes: the cap alone does not say which hint the call carries.
+///
+/// The hint rides the thinking rung only. It says how much hidden reasoning to spend, so on the
+/// measured thinking-off rung `(false, 1_400)` it would describe a pass that is not being made —
+/// the second rung of [`REWRITE_LADDER_EFFORT`] is exactly that, unhinted.
+#[must_use]
+pub fn rewrite_rung_in(effort: bool, index: usize) -> Option<(u32, CallOptions)> {
+    let (thinking_on, max_tokens) = *rewrite_ladder(effort).get(index)?;
+    let thinking = if thinking_on { "enabled" } else { "disabled" };
+    let options = if effort && thinking_on {
+        CallOptions::side_with_effort(thinking, REWRITE_TEMPERATURE_TENTHS, REWRITE_EFFORT_LEVEL)
+    } else {
+        CallOptions::side(thinking, REWRITE_TEMPERATURE_TENTHS)
+    };
+    Some((max_tokens, options))
+}
+
+/// [`rewrite_rung_in`] with the switch resolved from the environment.
+///
+/// The signature existing callers already use. With the switch off — the default — this is exactly
+/// the pre-#640 function: three rungs, `CallOptions::side`, no effort hint.
 #[must_use]
 pub fn rewrite_rung(index: usize) -> Option<(u32, CallOptions)> {
-    let (thinking_on, max_tokens) = *REWRITE_LADDER.get(index)?;
-    let thinking = if thinking_on { "enabled" } else { "disabled" };
-    Some((
-        max_tokens,
-        CallOptions::side(thinking, REWRITE_TEMPERATURE_TENTHS),
-    ))
+    rewrite_rung_in(rewrite_effort_from_env(), index)
 }
 
 /// One rung's outcome, kept so the trace can say which rung produced the live set (§9.3, D4).
@@ -7546,6 +7642,26 @@ pub struct LadderRun {
     pub outcome: LadderOutcome,
 }
 
+/// Whether the effort ladder applies to a call: the switch must be on **and** the wire must accept
+/// an effort hint.
+///
+/// Neither half is sufficient on its own, and the second is not a formality. The two wires carry the
+/// hint through **different fields** — `output_config.effort` on the Messages wire, the numeric
+/// `chat_template_kwargs.reasoning_effort` on the OpenAI-compatible one — and a wire that honours
+/// neither must not be asked differently for nothing. On such a wire the ladder **falls back to
+/// today's three rungs**, which is the one behaviour that is known there.
+///
+/// Stated as one named predicate so the decision is explicit at the single call site and readable
+/// by its test, instead of being implicit in which encoder happens to look at the field.
+///
+/// This predicate decides only *whether* to change the ladder. It makes no claim about lesson
+/// quality: the measured maze score is identical with the hint on (116 against 116), so what the
+/// ladder buys is cost — fewer tokens and less time per rewrite.
+#[must_use]
+pub fn effort_ladder_applies(switch_on: bool, provider_accepts_effort: bool) -> bool {
+    switch_on && provider_accepts_effort
+}
+
 /// Walk [`REWRITE_LADDER`] until a rung yields a usable set, and report what was tried (§9.3, D4).
 ///
 /// **A validation refusal advances the rung, exactly like a parse failure.** The tested rule is "any
@@ -7559,6 +7675,10 @@ pub struct LadderRun {
 ///
 /// `strictness` is threaded to [`parse_rewrite_with`] so a domain that needs the tested leniency gets
 /// it at every rung; the ladder's own rule is unchanged by it, because **any** refusal advances (D2).
+///
+/// **Which ladder is walked** comes from [`ENV_REASONING_REWRITE_EFFORT`], but only where the wire
+/// can honour it: see [`effort_ladder_applies`]. With the switch off — the default — this walks
+/// [`REWRITE_LADDER`] exactly as before.
 #[must_use]
 pub fn rewrite_with_ladder(
     provider: &dyn Provider,
@@ -7569,9 +7689,13 @@ pub fn rewrite_with_ladder(
     strictness: ParseStrictness,
 ) -> LadderRun {
     let user = rewrite_user_message_for(domain, input);
+    // Resolved ONCE per walk, not per rung: a ladder that changed shape halfway through would make
+    // the trace describe two different ladders.
+    let effort = effort_ladder_applies(rewrite_effort_from_env(), provider.accepts_effort());
+    let ladder = rewrite_ladder(effort);
     let mut attempts = Vec::new();
-    for rung in 0..REWRITE_LADDER.len() {
-        let Some((max_tokens, options)) = rewrite_rung(rung) else {
+    for rung in 0..ladder.len() {
+        let Some((max_tokens, options)) = rewrite_rung_in(effort, rung) else {
             break;
         };
         match one_call(provider, model, system, &user, max_tokens, options) {
@@ -12985,6 +13109,106 @@ mod tests {
             rewrite_rung(3).is_none(),
             "the ladder is exactly three rungs"
         );
+    }
+
+    /// The effort ladder (#640): ONE thinking rung with room, plus the think-off rung.
+    #[test]
+    fn the_effort_ladder_is_one_thinking_rung_with_room_and_an_off_rung() {
+        // Replayed against the live gateways, both thinking rungs of REWRITE_LADDER came back
+        // `finish=length` with EMPTY content on DeepSeek V4.1 Flash and Qwen3.8 Flash Next — about
+        // 13k tokens per rewrite for no reply. One thinking rung with the effort hint finished in
+        // 3.6k-6.3k with valid JSON, so the ladder gives that rung room instead of a second chance
+        // at a cap that starves it.
+        assert_eq!(REWRITE_LADDER_EFFORT, [(true, 20_000), (false, 1_400)]);
+
+        let thinking = rewrite_rung_in(true, 0).expect("rung 0 exists");
+        assert_eq!(thinking.0, 20_000, "the thinking rung gets the wider cap");
+        assert_eq!(thinking.1.thinking, Some("enabled"));
+        assert_eq!(
+            thinking.1.effort,
+            Some("low"),
+            "the hint rides the thinking rung"
+        );
+        assert_eq!(
+            thinking.1.temperature_tenths,
+            Some(REWRITE_TEMPERATURE_TENTHS),
+            "the tested rewrite temperature is unchanged by the ladder"
+        );
+
+        let off = rewrite_rung_in(true, 1).expect("rung 1 exists");
+        assert_eq!(off.0, 1_400);
+        assert_eq!(off.1.thinking, Some("disabled"));
+        assert_eq!(
+            off.1.effort, None,
+            "a thinking-off rung states no reasoning effort: it describes a pass not being made"
+        );
+        assert!(
+            rewrite_rung_in(true, 2).is_none(),
+            "the effort ladder is exactly two rungs"
+        );
+    }
+
+    /// With the switch off — the default — the walked ladder is the tested three rungs.
+    #[test]
+    fn with_the_switch_off_the_ladder_is_the_tested_three_rungs() {
+        assert_eq!(rewrite_ladder(false), &REWRITE_LADDER[..]);
+        assert_eq!(rewrite_rung_in(false, 0).expect("rung 0 exists").0, 5_000);
+        assert_eq!(
+            rewrite_rung_in(false, 1).expect("rung 1 exists").0,
+            8_000
+        );
+        assert_eq!(
+            rewrite_rung_in(false, 2).expect("rung 2 exists").1.thinking,
+            Some("disabled")
+        );
+        assert!(
+            rewrite_rung_in(false, 3).is_none(),
+            "the default ladder is exactly three rungs"
+        );
+        // And no rung of it states an effort hint: that is what makes the off state the pre-#640
+        // behaviour rather than a differently-shaped request.
+        for rung in 0..3 {
+            let (_, options) = rewrite_rung_in(false, rung).expect("rung exists");
+            assert_eq!(options.effort, None, "rung {rung} must state no effort");
+        }
+    }
+
+    /// The switch is off unless the value is explicitly truthy, so a typo cannot arm it.
+    #[test]
+    fn the_effort_switch_is_off_unless_explicitly_truthy() {
+        for on in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(rewrite_effort_enabled(Some(on)), "{on:?} enables the switch");
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("disabled"),
+            Some("tru"),
+            Some("2"),
+        ] {
+            assert!(
+                !rewrite_effort_enabled(off),
+                "{off:?} must leave the switch off"
+            );
+        }
+    }
+
+    /// The switch alone is not enough: a wire that cannot honour the hint keeps today's ladder.
+    #[test]
+    fn the_effort_ladder_applies_only_where_the_wire_accepts_effort() {
+        assert!(effort_ladder_applies(true, true), "switch on + wire honours it");
+        assert!(
+            !effort_ladder_applies(true, false),
+            "switch on but the wire cannot honour the hint -> walk the tested ladder"
+        );
+        assert!(
+            !effort_ladder_applies(false, true),
+            "switch off -> walk the tested ladder whatever the wire accepts"
+        );
+        assert!(!effort_ladder_applies(false, false));
     }
 
     /// A completed task never triggers a rewrite (§5.1, §5.3): success is not evidence of a wall.

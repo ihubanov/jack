@@ -221,6 +221,15 @@ pub struct CallOptions {
     /// rather than `f32` for the same reason the agent's constants are held that way: comparable,
     /// hashable and assertable without a float-equality lint.
     pub temperature_tenths: Option<u32>,
+    /// The per-call **reasoning-effort hint** (`low` / `medium` / `high` / `max`), or `None` to
+    /// state none. This is the same vocabulary `--effort` uses ([`crate::Request::effort`]), stated
+    /// for one call instead of for the session.
+    ///
+    /// It is **not** a universal knob: only a wire that accepts it may emit it, and
+    /// [`Provider::accepts_effort`] is how an adapter says which it is. A wire that does not accept
+    /// it must ignore this field rather than invent a field of its own — on the OpenAI-compatible
+    /// wire `reasoning_effort` was measured to *raise* output tokens (#597, #640).
+    pub effort: Option<&'static str>,
 }
 
 impl CallOptions {
@@ -228,14 +237,35 @@ impl CallOptions {
     pub const NONE: Self = Self {
         thinking: None,
         temperature_tenths: None,
+        effort: None,
     };
 
-    /// A side call that runs at `temperature_tenths` with `thinking` set explicitly.
+    /// A side call that runs at `temperature_tenths` with `thinking` set explicitly, and no
+    /// per-call effort hint.
     #[must_use]
     pub const fn side(thinking: &'static str, temperature_tenths: u32) -> Self {
         Self {
             thinking: Some(thinking),
             temperature_tenths: Some(temperature_tenths),
+            effort: None,
+        }
+    }
+
+    /// [`Self::side`] plus a per-call `effort` hint, for a wire that accepts one.
+    ///
+    /// Kept a separate constructor rather than a wider one so every existing `side` call site keeps
+    /// its exact meaning: those callers state thinking and temperature, and state **nothing** about
+    /// effort.
+    #[must_use]
+    pub const fn side_with_effort(
+        thinking: &'static str,
+        temperature_tenths: u32,
+        effort: &'static str,
+    ) -> Self {
+        Self {
+            thinking: Some(thinking),
+            temperature_tenths: Some(temperature_tenths),
+            effort: Some(effort),
         }
     }
 
@@ -306,6 +336,24 @@ pub trait Provider: Send + Sync {
         _options: CallOptions,
     ) -> Result<EventStream, ProviderError> {
         self.stream(request)
+    }
+
+    /// Whether THIS wire accepts a per-call reasoning-**effort** hint (#640).
+    ///
+    /// Both wires accept one, but through **different fields**, and the difference is measured
+    /// rather than assumed. The Messages wire carries effort as `output_config: {"effort": <level>}`
+    /// (#167). The OpenAI-compatible wire carries it as the NUMERIC chat-template hint,
+    /// `chat_template_kwargs: {"reasoning_effort": 25}` — `low` is `25`. What it must NOT use is
+    /// that wire's TOP-LEVEL `reasoning_effort`, which was measured to *raise* output tokens (548
+    /// against 372 median, #597) and is therefore never emitted.
+    ///
+    /// A caller that must not change behaviour on a wire that cannot honour a knob asks this
+    /// **before** choosing its request shape — the rewrite ladder does exactly that — so the
+    /// fallback stays an explicit decision at the call site rather than a silent no-op on the wire.
+    /// The trait default is `false`: an adapter that has not measured its wire must not be assumed
+    /// to honour an unmeasured field.
+    fn accepts_effort(&self) -> bool {
+        false
     }
 }
 
