@@ -75,25 +75,56 @@ pub fn scan(root: &Path) -> Vec<SessionEntry> {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let meta = fs::metadata(&path).ok();
-            out.push(SessionEntry {
-                id: id.to_string(),
-                path: path.clone(),
-                source_slug: source_slug.to_string(),
-                recorded_cwd: None,
-                size: meta.as_ref().map_or(0, fs::Metadata::len),
-                modified: meta.as_ref().and_then(|m| m.modified().ok()),
-                first_ts: None,
-                last_ts: None,
-                type_counts: HashMap::new(),
-                records: 0,
-                name: None,
-                name_source: None,
-            });
+            out.push(entry_for(&path, id, source_slug));
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// #693: one project directory's transcripts — what [`scan`] produces for that slug alone.
+///
+/// `/resume` lists **this folder's** sessions, so it needs the single directory its own session
+/// store names and nothing else. Split out of [`scan`] rather than reimplemented beside it, so the
+/// `SessionEntry` shape and the `*.jsonl` rule keep exactly one definition: a second loop would be
+/// free to drift, and the picker would then offer rows the listing does not.
+// `tui`-gated because its only callers are: `resume_rows` and `resume_target`, which build the
+// `/resume` picker's rows. Without the gate, the workspace-wide clippy line (which enables only
+// `jack-tui/tui`) compiles jack-cli without its `tui` set and reports this as dead code — the
+// same blind-spot shape #497 describes, seen from the other side.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn scan_slug(slug_dir: &Path, source_slug: &str) -> Vec<SessionEntry> {
+    let mut out = Vec::new();
+    for path in source::entries(slug_dir) {
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        out.push(entry_for(&path, id, source_slug));
+    }
+    out
+}
+
+/// The un-inspected entry for one transcript — the shared half of [`scan`] and [`scan_slug`].
+fn entry_for(path: &Path, id: &str, source_slug: &str) -> SessionEntry {
+    let meta = fs::metadata(path).ok();
+    SessionEntry {
+        id: id.to_string(),
+        path: path.to_path_buf(),
+        source_slug: source_slug.to_string(),
+        recorded_cwd: None,
+        size: meta.as_ref().map_or(0, fs::Metadata::len),
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        first_ts: None,
+        last_ts: None,
+        type_counts: HashMap::new(),
+        records: 0,
+        name: None,
+        name_source: None,
+    }
 }
 
 /// Read one transcript's records: the cwd vote, the timestamps, and the type counts.

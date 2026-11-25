@@ -2669,6 +2669,18 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// Build the **`/resume` picker** over `rows` and draw it as the pending overlay (#693).
+    ///
+    /// The same overlay, the same cursor and the same renderer state as [`Self::render_session`];
+    /// only the picker's MODE differs, because the resume surface has its own grammar (typing
+    /// filters, Enter resumes, Esc cancels) and resolves to a different choice. A separate method
+    /// rather than a bool parameter so every call site says which surface it is raising.
+    pub fn render_resume_session(&self, rows: Vec<SessionRow>) {
+        *self.pending_session.lock().unwrap() = Some(SessionPicker::new_resume(rows));
+        *self.session_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
     /// Close the open session picker and redraw.
     pub fn clear_session(&self) {
         *self.pending_session.lock().unwrap() = None;

@@ -1,13 +1,21 @@
-//! The `/takeover session` picker (#589) — the interactive surface for choosing a stored session.
+//! The session picker: `/takeover session` (#589) and in-session `/resume` (#693).
 //!
 //! The rows are **passed in**, never read here: jack-cli scans the tree and pre-formats every field,
 //! so this module never touches the filesystem and cannot invent a session that is not there. It
-//! renders the list, the cursor, the filter and the detail view; it returns a **row id**, and
-//! importing is the driver's job — the same seam `/model` (#507) and `/rewind` (#232) follow.
+//! renders the list, the cursor, the filter and the detail view; it returns a **row id**, and acting
+//! on that id is the driver's job — the same seam `/model` (#507) and `/rewind` (#232) follow.
 //!
-//! Two states: the **list**, and the **detail** view for one row (`i` or Enter opens it). `/` starts
-//! filtering by name, cwd or id; `t` or Enter in the detail view returns the id to import. Nothing
-//! here knows how a session is imported or where it lives.
+//! **Two modes, one component** ([`PickerMode`]). #589's importer and #693's resume want the same
+//! columns, the same cursor and the same filter, but they disagree about what the *keys* MEAN: the
+//! importer opens a detail view on Enter and arms the filter with `/`, while resume treats typing as
+//! the filter and Enter as the decision. Forking the component would have duplicated the layout and
+//! the cursor indirection — the two things most likely to drift — so the difference is a mode and
+//! the shared part stays shared.
+//!
+//! Two states: the **list**, and the **detail** view for one row (`i` or Enter opens it —
+//! **importer mode only**). `/` starts filtering by name, cwd or id in importer mode; `t` or Enter
+//! in the detail view returns the id to import. Nothing here knows how a session is imported, or
+//! where it lives.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +27,23 @@ use crate::keymap::{Key, KeyCode};
 /// number on any terminal height, and the arrows still reach row 1 from anywhere.
 const PAGE: i32 = 10;
 
+/// Which surface a [`SessionPicker`] is serving, and therefore what its keys do (#693).
+///
+/// The two differ **only** in grammar and in what a selection resolves to; the rows, the columns,
+/// the filter and the cursor are the same code either way. A mode rather than a bool because three
+/// things branch on it (the key grammar, the footer, and the choice a selection resolves to), and a
+/// `true`/`false` at each site would stop saying which surface it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PickerMode {
+    /// #589: `jack takeover session` / `/takeover session`. Enter opens the detail view, `/` arms
+    /// the filter, `t` imports. Byte-identical to the shipped #589 behaviour.
+    #[default]
+    Import,
+    /// #693: `/resume`. Typing filters, Enter on the list resumes, Esc cancels, and no detail view
+    /// is reachable — the operator already said "resume" by typing `/resume`.
+    Resume,
+}
+
 /// One stored session, already formatted for display by the caller.
 ///
 /// Every display field is a `String` prepared by jack-cli (`human_bytes`, `format_modified`,
@@ -28,7 +53,7 @@ const PAGE: i32 = 10;
 pub struct SessionRow {
     /// The session id — what the driver imports and what `--resume` takes.
     pub id: String,
-    /// The human name, or `-` when the transcript recorded none.
+    /// The human name — the session's `/rename` title, or its first prompt when it has none.
     pub name: String,
     /// The working directory the session was recorded in, or `(no cwd)`.
     pub cwd: String,
@@ -46,30 +71,36 @@ pub struct SessionRow {
     pub imported: bool,
 }
 
-/// What the `/takeover session` picker returned (#589).
+/// What the session picker returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionChoice {
-    /// Import this session, then offer `jack --resume <id>`.
+    /// #589: import this session, then offer `jack --resume <id>`.
     Import {
         /// The session id to import.
         id: String,
     },
-    /// The human dismissed the picker; nothing is imported.
+    /// #693: switch this terminal to that stored session, in place.
+    Resume {
+        /// The session id to resume.
+        id: String,
+    },
+    /// The human dismissed the picker; nothing is imported and nothing is resumed.
     Cancel,
 }
 
-/// The picker's presentation state: the rows, the filter, and which view is showing.
+/// The picker's presentation state: the rows, the filter, the mode, and which view is showing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionPicker {
     rows: Vec<SessionRow>,
     filter: String,
     editing: bool,
     detail: bool,
+    mode: PickerMode,
 }
 
 impl SessionPicker {
-    /// Build a picker over `rows`, showing the list with no filter.
+    /// Build an **importer** picker over `rows` (#589), showing the list with no filter.
     #[must_use]
     pub fn new(rows: Vec<SessionRow>) -> Self {
         Self {
@@ -77,7 +108,24 @@ impl SessionPicker {
             filter: String::new(),
             editing: false,
             detail: false,
+            mode: PickerMode::Import,
         }
+    }
+
+    /// Build a **resume** picker over `rows` (#693): typing filters immediately, Enter on the list
+    /// resumes the row under the cursor, Esc cancels.
+    #[must_use]
+    pub fn new_resume(rows: Vec<SessionRow>) -> Self {
+        Self {
+            mode: PickerMode::Resume,
+            ..Self::new(rows)
+        }
+    }
+
+    /// Which surface this picker is serving.
+    #[must_use]
+    pub fn mode(&self) -> PickerMode {
+        self.mode
     }
 
     /// How many rows the current filter leaves visible.
@@ -178,9 +226,23 @@ impl SessionPicker {
         let visible = self.visible();
         let mut lines = vec![self.header_line()];
         if visible.is_empty() {
-            lines.push("  (no session matches the filter)".to_string());
+            // #693 §6.2: `no past sessions here` for a folder with none — an empty list must not
+            // look like a failed one. A filter that excluded everything is the OTHER case and says
+            // so separately, because "there is nothing here" and "nothing matches what I typed"
+            // send the operator in opposite directions.
+            let none_here = self.mode == PickerMode::Resume
+                && self.rows.is_empty()
+                && self.filter.trim().is_empty();
+            lines.push(if none_here {
+                "  no past sessions here".to_string()
+            } else {
+                "  (no session matches the filter)".to_string()
+            });
             lines.push(String::new());
-            lines.push("q to quit".to_string());
+            lines.push(match self.mode {
+                PickerMode::Resume => "Esc cancel".to_string(),
+                PickerMode::Import => "q to quit".to_string(),
+            });
             return lines;
         }
         for (offset, index) in visible.iter().enumerate() {
@@ -201,21 +263,37 @@ impl SessionPicker {
             ));
         }
         lines.push(String::new());
-        lines.push(
-            "\u{2191}\u{2193} navigate \u{b7} / filter \u{b7} i detail \u{b7} t import \u{b7} q quit"
-                .to_string(),
-        );
+        lines.push(match self.mode {
+            // #693 §6.2: the keys the resume surface actually answers, printed so they are
+            // discoverable. `Enter to resume` is spelled out deliberately — the decision key is
+            // the one thing here an operator cannot guess, and gate107 proves this string cannot
+            // reach the screen on the direct `/resume <id>` path, where no picker is drawn.
+            PickerMode::Resume => {
+                "\u{2191}\u{2193} navigate \u{b7} type to filter \u{b7} Enter to resume \u{b7} \
+                 Esc cancel"
+                    .to_string()
+            }
+            // #589, byte-identical to the shipped footer.
+            PickerMode::Import => {
+                "\u{2191}\u{2193} navigate \u{b7} / filter \u{b7} i detail \u{b7} t import \
+                 \u{b7} q quit"
+                    .to_string()
+            }
+        });
         lines
     }
 
     /// Resolve a **1-based** selection to the driver's choice.
     ///
-    /// A selection that is not on a row cancels — selecting nothing must never import a session.
+    /// A selection that is not on a row cancels — selecting nothing must never import OR resume a
+    /// session, which is why the `None` arm is shared rather than duplicated per mode.
     #[must_use]
     pub fn resolve(&self, selected: usize) -> SessionChoice {
-        match self.row_at(selected) {
-            Some(row) => SessionChoice::Import { id: row.id.clone() },
-            None => SessionChoice::Cancel,
+        match (self.mode, self.row_at(selected)) {
+            // #693: on the resume surface a row is something to ENTER, not to import.
+            (PickerMode::Resume, Some(row)) => SessionChoice::Resume { id: row.id.clone() },
+            (PickerMode::Import, Some(row)) => SessionChoice::Import { id: row.id.clone() },
+            (_, None) => SessionChoice::Cancel,
         }
     }
 
@@ -230,8 +308,14 @@ impl SessionPicker {
     /// 2. **resolution** next, since import/cancel close the picker and must never also move it;
     /// 3. **switches and movement** last, which all leave it open.
     pub fn handle_key(&mut self, key: Key, selected: &mut usize) -> Option<SessionChoice> {
-        let plain = !key.ctrl && !key.alt;
         debug_assert!(*selected >= 1, "the cursor is 1-based");
+        // #693: the resume grammar is its own branch rather than more arms in the importer's match,
+        // because the two disagree about the SAME keys — Enter and a plain character — and a shared
+        // match would have to re-derive that ordering at every arm anyway.
+        if self.mode == PickerMode::Resume {
+            return self.handle_resume_key(key, selected);
+        }
+        let plain = !key.ctrl && !key.alt;
         if self.editing {
             match key.code {
                 KeyCode::Enter | KeyCode::Esc => self.editing = false,
@@ -273,9 +357,50 @@ impl SessionPicker {
         None
     }
 
+    /// The #693 `/resume` key grammar: typing filters, Enter resumes, Esc cancels.
+    ///
+    /// Exactly §6.2's keys: `↑`/`↓` move, typing filters, Enter resumes the row under the cursor,
+    /// Esc cancels. There is no `/` to arm the filter (typing already filters), no detail view and
+    /// no `t` — those are the importer's vocabulary, and offering them here would advertise keys
+    /// nothing documents.
+    ///
+    /// `q` is deliberately NOT a quit on this surface: every printable character is filter text, so
+    /// `q` has to be a letter. That is the one key the two modes genuinely cannot share.
+    fn handle_resume_key(&mut self, key: Key, selected: &mut usize) -> Option<SessionChoice> {
+        let plain = !key.ctrl && !key.alt;
+        let mut delta = 0_i32;
+        match (key.code, plain) {
+            // Resolution first: Enter takes the row under the cursor, because on this surface the
+            // LIST is the decision view.
+            (KeyCode::Esc, _) => return Some(SessionChoice::Cancel),
+            (KeyCode::Enter, _) => return Some(self.resolve(*selected)),
+            (KeyCode::Backspace, _) => self.filter_pop(),
+            (KeyCode::Char(c), true) => self.filter_push(c),
+            (KeyCode::Up, _) => delta = -1,
+            (KeyCode::Down, _) => delta = 1,
+            (KeyCode::PageUp, _) => delta = -PAGE,
+            (KeyCode::PageDown, _) => delta = PAGE,
+            _ => {}
+        }
+        if delta != 0 {
+            // The clamp is over the VISIBLE rows, exactly as the importer's is: a cursor free to
+            // walk past a filtered-out row would resolve to a session the operator cannot see.
+            let n = self.visible_len().max(1) as i32;
+            *selected = ((*selected as i32) + delta).clamp(1, n) as usize;
+        }
+        // Typing narrows the list under a cursor that may now sit past its end, and a cursor left
+        // off the end resolves to `Cancel` — so filter "FIRSTMARK" on a two-row list would silently
+        // turn the operator's next Enter into a dismissal. Pull it back onto a row that exists.
+        *selected = (*selected).min(self.visible_len().max(1));
+        None
+    }
+
     /// The first line: how many sessions, and the filter when one is active.
     fn header_line(&self) -> String {
         let visible = self.visible_len();
+        // #693: on the resume surface typing IS the filter, so the caret marks an editor that is
+        // always live rather than one armed with `/`.
+        let typing = self.editing || self.mode == PickerMode::Resume;
         if self.filter.is_empty() {
             format!("sessions: {}", self.rows.len())
         } else {
@@ -283,7 +408,7 @@ impl SessionPicker {
                 "sessions: {visible} of {} \u{b7} filter: {}{}",
                 self.rows.len(),
                 self.filter,
-                if self.editing { "_" } else { "" }
+                if typing { "_" } else { "" }
             )
         }
     }
@@ -712,6 +837,101 @@ mod tests {
             Some(SessionChoice::Cancel),
             "with the filter closed, q quits again"
         );
+    }
+
+    /// #693: the resume surface's grammar is the OPPOSITE of the importer's on Enter, and typing
+    /// filters with no `/` to arm it first. This is the test that would have caught a mode whose
+    /// keys were wired but whose resolution still said `Import`.
+    #[test]
+    fn resume_mode_types_to_filter_and_enter_resumes() {
+        let mut p = SessionPicker::new_resume(vec![
+            row("aaaa-1", "first mark", "/home/u/proj"),
+            row("bbbb-2", "target mark", "/home/u/proj"),
+        ]);
+        assert_eq!(p.mode(), PickerMode::Resume);
+        let mut sel = 1;
+
+        // Typing filters DIRECTLY: no `/` first, and `q` is a letter here.
+        for c in "TARGET".chars() {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c)), &mut sel), None);
+        }
+        assert_eq!(p.filter(), "TARGET", "typing is the filter");
+        assert!(!p.is_editing_filter(), "resume mode needs no filter editor");
+        assert_eq!(p.visible(), vec![1], "case-insensitive narrowing");
+
+        // The cursor was on row 1 of a 2-row list and the filter left ONE row: it must land on it,
+        // or Enter below would resolve off the end and cancel.
+        assert_eq!(sel, 1, "the cursor is pulled back onto the surviving row");
+
+        // Enter on the LIST resolves a RESUME — not an import, and not a detail view.
+        assert_eq!(
+            p.handle_key(key(KeyCode::Enter), &mut sel),
+            Some(SessionChoice::Resume {
+                id: "bbbb-2".into()
+            })
+        );
+        assert!(!p.is_detail(), "resume mode has no detail view");
+    }
+
+    /// Esc cancels the resume surface and Backspace widens the filter again.
+    #[test]
+    fn resume_mode_esc_cancels_and_backspace_widens() {
+        let mut p = SessionPicker::new_resume(vec![
+            row("aaaa-1", "first mark", "/home/u/proj"),
+            row("bbbb-2", "target mark", "/home/u/proj"),
+        ]);
+        let mut sel = 1;
+        for c in "target".chars() {
+            p.handle_key(key(KeyCode::Char(c)), &mut sel);
+        }
+        assert_eq!(p.visible_len(), 1);
+        while !p.filter().is_empty() {
+            assert_eq!(p.handle_key(key(KeyCode::Backspace), &mut sel), None);
+        }
+        assert_eq!(p.visible_len(), 2, "Backspace widens the list again");
+        assert_eq!(
+            p.handle_key(key(KeyCode::Esc), &mut sel),
+            Some(SessionChoice::Cancel),
+            "Esc cancels"
+        );
+    }
+
+    /// The resume footer names the keys that work THERE, and an empty resume list says
+    /// `no past sessions here` rather than drawing the importer's message.
+    #[test]
+    fn resume_mode_footer_and_empty_list_use_the_resume_words() {
+        let p = SessionPicker::new_resume(vec![row("aaaa-1", "first mark", "/home/u/proj")]);
+        let text = p.lines_with_cursor(1).join("\n");
+        assert!(text.contains("Enter to resume"), "{text}");
+        assert!(
+            !text.contains("i detail"),
+            "importer keys must not leak: {text}"
+        );
+        assert!(!text.contains("t import"), "{text}");
+
+        let empty = SessionPicker::new_resume(Vec::new());
+        let text = empty.lines_with_cursor(1).join("\n");
+        assert!(text.contains("no past sessions here"), "{text}");
+        assert!(!text.contains("q to quit"), "q is not a key here: {text}");
+        assert_eq!(empty.resolve(1), SessionChoice::Cancel);
+    }
+
+    /// The importer surface is UNCHANGED by #693: same keys, same footer, same `Import` choice.
+    /// #589's behaviour is what every existing gate and this whole file's other tests assert, so a
+    /// mode that leaked into the default would be a regression, not a feature.
+    #[test]
+    fn import_mode_keeps_its_own_grammar_and_footer() {
+        let p = picker();
+        assert_eq!(p.mode(), PickerMode::Import);
+        let text = p.lines_with_cursor(1).join("\n");
+        assert!(text.contains("/ filter"), "{text}");
+        assert!(text.contains("t import"), "{text}");
+        assert!(!text.contains("Enter to resume"), "{text}");
+        let mut p = picker();
+        let mut sel = 1;
+        // Enter on the LIST opens the detail view and imports nothing.
+        assert_eq!(p.handle_key(key(KeyCode::Enter), &mut sel), None);
+        assert!(p.is_detail());
     }
 
     /// The safety property the whole cursor indirection exists for: with a filter on, the keys can

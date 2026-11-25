@@ -8,6 +8,10 @@ Fixtures: `conformance/fixtures/tui/pty/20261014-05-slash-*.txt`, `…-06-slash-
 > Clean-room reference material. Every claim is an **observation** of the running binary; no
 > reference source was read. This is the surface the operator hits in his **first minute** — he
 > types `/effort` and `/help`.
+>
+> **#693** adds `/resume` and `/rename` (§6.2–§6.4). Those sections are **operator-specified**,
+> not observed: the ruling and its reason are stated there, in the same form §6.1 uses for
+> `/takeover`.
 
 ---
 
@@ -120,6 +124,11 @@ would need a capture showing it is needed, and none is cited here. Adding one is
 > **AWAITING OPERATOR** — whether any command beyond `/help` and `/effort` belongs on the day-one
 > list. (Some are plainly Jack's own to decide, e.g. whether Jack ships an `/mcp` picker at all.)
 
+**Settled for `/resume` and `/rename` (operator ruling, #693).** Both join the list by the same
+reasoning as `/takeover`: the operator asked for them *in-session*, and neither has an upstream
+equivalent to capture — a picker over *Jack's own* stored sessions, and a name for the current
+one, are Jack's own surfaces. The specified behaviour is §6.2–§6.4.
+
 **Settled for `/takeover` (operator ruling 2026-11-16, #587).** `/takeover` joins the list. The
 ruling is explicit — the operator wants it *in-session*, not only as the `jack takeover` subcommand —
 so the reason is the operator's, not a capture. The command is Jack's own surface with no upstream
@@ -127,7 +136,8 @@ equivalent to copy, which is why it does not need a parity capture to exist: it 
 importer Jack already ships.
 
 > **AWAITING OPERATOR** — the day-one **set** itself, since it is the operator's product call. This
-> marker still stands for every command OTHER than `/help`, `/effort` and `/takeover`.
+> marker still stands for every command OTHER than `/help`, `/effort`, `/takeover`, `/resume`
+> and `/rename`.
 
 ### 6.1 `/takeover` — an acting command that runs the CLI's own importer
 
@@ -167,6 +177,100 @@ rendering, which names the offending word.
 > human sizes and dates, no dead-end `… N more`, and an interactive picker whose keys are shared by
 > `jack takeover session` and `/takeover session`. That is the next change, not this one.
 
+### 6.2 `/resume` — switch to another stored session, in-session
+
+`/resume` is the in-session door onto the loader `jack --resume <id>` and `jack --continue` already
+use. It is a **switch**, not a new session: the operator stays in the same terminal, and the chosen
+session's history is rendered **the way `--continue` already renders it** (#149) — the prior user
+turn and its reply appear with their attribution gutter, so the resumed frame is not an empty
+composer over history the model can see but the operator cannot.
+
+| form | what it does |
+|---|---|
+| `/resume` | opens the **picker** over this folder's stored sessions |
+| `/resume <id>` | switches straight to that session, no picker |
+| `/resume <name>` | switches straight to the session the operator named with `/rename` (§6.3) |
+
+**Scoping — this folder by default.** The picker lists the sessions recorded **in the folder the
+session runs in**. A resume that silently offered every folder Jack has ever run in would be a list
+of strangers. The store already keys sessions by folder — the same key the listing and `--continue`
+use — so "this folder" is the store's own grouping rather than a second notion. The picker also
+carries an **all-folders toggle** for the case the operator is sure they want the wider list; the
+header says which scope is showing, so which list is on screen is never ambiguous.
+
+**The list is newest first**, by last activity: the session the operator was in a minute ago is the
+one they usually want back, so it is under the cursor by default.
+
+**Each row carries four things**, so a choice can be made without opening anything:
+
+- a **name**, or, when the session has never been named, its **first prompt** — the operator's own
+  words are the best label a session has;
+- the **last-active time**;
+- the **message count**, so an empty or one-line session is visibly not worth resuming;
+- a **short last line** — the tail of the session, which is what tells two same-folder sessions
+  apart.
+
+**Type-to-filter.** Typing narrows the list to sessions whose **name or id** contains the typed
+text, case-insensitively — the same posture as the command menu (§2): a filter narrows, it does not
+score, so what stays on screen is predictable. Backspace widens it again.
+
+**The keys**, printed on the picker's footer row so they are discoverable rather than memorised:
+
+- **`↑` / `↓`** move the cursor one row;
+- **typing** filters;
+- **Enter** resumes the row under the cursor;
+- **Esc** cancels.
+
+**Enter switches; it does not merge.** Before the switch the **current session is saved** — the same
+write `--continue` relies on — so work done in the session being left is on disk and can be resumed
+later. Then the chosen session is loaded and its history rendered. The switch is reported on the
+transcript by a line naming **both** sessions, the one left and the one entered, so the operator can
+always tell which session they are now typing into; a resume that named only the destination would
+make the previous session vanish without saying so.
+
+**Esc cancels and changes nothing.** The session, its history and the composer are exactly as they
+were; dismissing a picker must never count as a decision.
+
+**An empty folder says so.** When this folder has no stored sessions the picker prints
+`no past sessions here` rather than drawing an empty box — an empty list and a failed list must not
+look the same.
+
+**A name that resolves to nothing is refused, not sent.** `/resume <name>` with no matching session
+prints a refusal on the transcript, in the same local-rejection posture §5.2 records for an unknown
+command: the text does not reach the model.
+
+### 6.3 `/rename` — name the current session
+
+| form | what it does |
+|---|---|
+| `/rename <new name>` | sets this session's display name, persists it, and updates the window title |
+| `/rename` | shows the current name, or says the session has none |
+
+The name is stored **in the session's own record**, not in a side file, so it travels with the
+session and every reader sees the same value: the `/resume` picker's first column (§6.2),
+`/resume <name>`, and the session listings. That is the point of putting it there — one name, one
+store, no second copy to drift.
+
+A rename is a **new fact appended** rather than an edit of the old one: the store is append-only, so
+the **last** name a session carries is the name in force. Nothing is rewritten, and a resumed
+session answers with the same name a live one does.
+
+**The window title updates**, so the name is visible from the tab strip, outside the frame: renaming
+a session is how the operator tells two tabs of the same folder apart.
+
+`/rename` with **no argument** prints the current name, and says the session has none when it has
+never been named — asking is not an error.
+
+A **blank or whitespace-only** name is refused: it would leave the session named yet unaddressable
+by `/resume <name>`, which is worse than having no name at all.
+
+### 6.4 What a switch saves, and what it does not
+
+The store is the only thing a switch writes to. **The current session is persisted before the chosen
+one is loaded**, so the session being left is complete on disk; the switched-to session's history is
+then read back from the same store. No transcript is rewritten, no session is merged into another,
+and a session that is never resumed is exactly as it was left.
+
 ---
 
 ## 7. Non-coverage
@@ -174,3 +278,10 @@ Observes how the menu **opens**, **filters**, and **dispatches on Enter**, and t
 status-line surface. It does **not** establish Escape, unknown-command handling, or menu navigation
 (§5); it does **not** implement the TUI side (jack-tui's #200/#190); and it does **not** decide the
 day-one command set (§6, AWAITING OPERATOR).
+
+For the #693 commands specifically: §6.2–§6.4 are **operator-specified, not observed**, so they
+carry no parity capture and are not held to §2's capture-backed bar — the standing §6.1 records for
+`/takeover`. They specify what `/resume`, `/resume <id or name>` and `/rename` do, the picker's
+keys and columns, the empty-folder notice, the folder-scoped list and its all-folders toggle, and
+what is saved before a switch. They do **not** specify the picker's pixel layout, and they do
+**not** extend to any command beyond those two.

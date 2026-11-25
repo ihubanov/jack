@@ -797,8 +797,19 @@ struct Cli {
     continue_: bool,
 
     // Resume a session by ID (a UUID; spec session-store §5).
-    /// Resume a session by ID.
-    #[arg(short = 'r', long = "resume", value_name = "session-id")]
+    /// Resume a session by ID, or (with no ID) pick one from this folder.
+    ///
+    /// #693: `num_args = 0..=1` is what lets `jack --resume` stand alone and open the picker.
+    /// `default_missing_value` makes the bare form arrive as `Some("")` rather than as a missing
+    /// value, so "no id given" is a VALUE the caller can distinguish from "flag absent" (`None`)
+    /// — an empty string is not a valid session id, so the two can never be confused for long.
+    #[arg(
+        short = 'r',
+        long = "resume",
+        value_name = "session-id",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
     resume: Option<String>,
 
     /// Use a specific session ID (must be a valid UUID).
@@ -1956,6 +1967,9 @@ async fn run(cli: Cli) -> ExitCode {
                 &roots,
                 cli.worktree.as_deref(),
                 _herdr_state,
+                // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
+                // malformed id; `session_plan` above has already treated it as a fresh session.
+                cli.resume.as_deref().is_some_and(str::is_empty),
             )
             .await;
         }
@@ -2249,7 +2263,11 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
     resolve_session(
         &store,
         &SessionOptions {
-            resume: cli.resume.clone(),
+            // #693: a BARE `--resume` (`Some("")`, see the arg's `default_missing_value`) is not
+            // a malformed id — it asks for the picker. Resolution starts a fresh session, and the
+            // interactive path raises the picker over this folder once the terminal is up. A
+            // session id is never empty, so this cannot swallow a real resume.
+            resume: cli.resume.clone().filter(|id| !id.is_empty()),
             continue_: cli.continue_,
             session_id: cli.session_id.clone(),
             fork: cli.fork_session,
