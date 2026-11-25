@@ -553,6 +553,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_EAGER_TOOLS",
+          "path": "crates/jack-cli/src/deferred.rs"
+        },
+        {
           "name": "JACK_EGRESS_OVERRIDE",
           "path": "crates/jack-sandbox/src/egress.rs"
         },

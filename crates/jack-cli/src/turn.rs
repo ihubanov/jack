@@ -2722,6 +2722,10 @@ async fn prepare(
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let mut mcp_sessions: Vec<Arc<ServerSession>> = Vec::new();
+    // #694: the servers this run declared eager. Collected from each config string as it is
+    // connected, so the spec names the server exactly as its wire prefix will (`plugin_…` servers
+    // are keyed already-qualified in the map, which is what the bridge uses too).
+    let mut config_eager: Vec<String> = Vec::new();
     let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => {
@@ -2729,6 +2733,7 @@ async fn prepare(
                 eprintln!("error: --mcp-config: {msg}");
                 ExitCode::from(1)
             })?;
+            config_eager.extend(config_eager_specs(cfg));
             // #431: marked mutable here so the built-in round below can append to it too.
             mcp_sessions.extend(connected.sessions);
             (connected.tools, connected.defs, connected.instructions)
@@ -2750,6 +2755,9 @@ async fn prepare(
                 eprintln!("error: mcpServers.squire: {msg}");
                 ExitCode::from(1)
             })?;
+            // #694: the same `"eager": true` key is honoured here — a settings-level squire entry
+            // is just another `mcpServers` map, and its operator expects one rule to apply.
+            config_eager.extend(config_eager_specs(&cfg));
             mcp_tools.extend(connected.tools);
             mcp_defs.extend(connected.defs);
             mcp_instructions.extend(connected.instructions);
@@ -2829,7 +2837,7 @@ async fn prepare(
     if let Some(reason) = judges.unavailable_reason() {
         crate::sage_node::hunch_unavailable_notice(reason);
     }
-    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it so
     // `--disallowed-tools find_tools` is not silently undone (#348).
     set.disallow(denied.removed());
@@ -4602,6 +4610,37 @@ pub(crate) fn register_resource_tools(
         }
     }
     crate::surface::without_removed(defs, denied.removed());
+}
+
+/// The eager declarations in an `mcpServers` config (#694).
+///
+/// A server whose entry says `"eager": true` contributes the family spec `mcp__<server>__*`, so
+/// everything it advertises is surfaced on the first turn instead of being pooled behind a
+/// "not loaded in this turn … retry" refusal.
+///
+/// Read from the raw JSON rather than through [`McpServerConfig`]: `eager` is a selection
+/// preference, not part of how the server is reached, and the untagged transport enum must not
+/// grow a field it never sends on the wire. A config that will not parse yields no specs, which
+/// leaves the surface exactly as it is today — [`load_mcp_servers`] reports the real error.
+pub(crate) fn config_eager_specs(cfg: &str) -> Vec<String> {
+    let raw = if cfg.trim_start().starts_with('{') {
+        cfg.to_string()
+    } else {
+        match std::fs::read_to_string(cfg) {
+            Ok(raw) => raw,
+            Err(_) => return Vec::new(),
+        }
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(map) = value.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(_, entry)| entry.get("eager").and_then(Value::as_bool).unwrap_or(false))
+        .map(|(name, _)| format!("mcp__{name}__*"))
+        .collect()
 }
 
 /// Parse the `mcpServers` map and map each `name → entry` to a [`McpServerConfig`] (#55 —
@@ -7266,5 +7305,66 @@ mod stop_gate_facts_tests {
         ));
         assert_eq!(facts["evaluations"], facts["run_evaluations"], "{facts}");
         assert_eq!(facts["refusals"], facts["run_refusals"], "{facts}");
+    }
+}
+
+#[cfg(test)]
+mod config_eager_tests {
+    //! #694: which `mcpServers` entries the run marks eager, read from the config as written.
+    use super::config_eager_specs;
+
+    #[test]
+    fn only_a_server_that_says_eager_contributes_a_family_spec() {
+        let cfg = serde_json::json!({
+            "mcpServers": {
+                "squire": { "command": "squire-mcp", "eager": true },
+                "other": { "command": "other-mcp" },
+                "off": { "command": "off-mcp", "eager": false }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            config_eager_specs(&cfg),
+            vec!["mcp__squire__*".to_string()],
+            "exactly the server marked eager, spelled as the wire prefix its tools carry"
+        );
+    }
+
+    /// The default is unchanged: a config that says nothing about eagerness yields no specs, so
+    /// the advertised surface is exactly what it is on main.
+    #[test]
+    fn a_config_without_the_key_yields_nothing() {
+        for cfg in [
+            serde_json::json!({"mcpServers": {"s": {"command": "x"}}}).to_string(),
+            serde_json::json!({"mcpServers": {}}).to_string(),
+            serde_json::json!({}).to_string(),
+            "not json at all".to_string(),
+        ] {
+            assert_eq!(
+                config_eager_specs(&cfg),
+                Vec::<String>::new(),
+                "no eager declaration means no eager spec: {cfg}"
+            );
+        }
+    }
+
+    /// A JSON PATH is read from disk, because `--mcp-config` accepts either form.
+    #[test]
+    fn a_path_to_a_config_is_read() {
+        let dir = std::env::temp_dir().join(format!("jack-694-eager-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mcp.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"mcpServers": {"squire": {"command": "x", "eager": true}}})
+                .to_string(),
+        )
+        .expect("write config");
+        assert_eq!(
+            config_eager_specs(&path.display().to_string()),
+            vec!["mcp__squire__*".to_string()],
+            "a path to the config is read, not treated as JSON"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

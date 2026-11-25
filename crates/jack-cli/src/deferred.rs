@@ -27,6 +27,74 @@ use jack_tools::{
 /// One batched, low-effort gate call for a whole shortlist (§8).
 const GATE_TIMEOUT_MS: u64 = 20_000;
 
+/// The environment variable an operator uses to mark tools eager without editing a config (#694).
+///
+/// Comma-separated; each entry is an exact tool name (`ReadMcpResourceTool`) or a family pattern
+/// (`mcp__<server>__*`). Listed here as ONE literal so the self-map's `JACK_*` scan sees it.
+const EAGER_TOOLS_ENV: &str = "JACK_EAGER_TOOLS";
+
+/// Where an eager spec came from, for the `--debug` witness (#694).
+///
+/// The three layers are named separately because they answer different questions: `config` is what
+/// the server's own operator declared, `env` is the escape hatch for a server whose config cannot
+/// be edited, and `builtin` is the report contract a spawned child is armed with (#577) — which is
+/// not an operator setting at all and must not look like one in the log.
+const EAGER_SOURCE_ENV: &str = "env";
+#[cfg(feature = "live-transport")]
+const EAGER_SOURCE_CONFIG: &str = "config";
+#[cfg(feature = "live-transport")]
+const EAGER_SOURCE_BUILTIN: &str = "builtin";
+
+/// One eager spec plus the layer that supplied it (#694).
+///
+/// The spec is kept as WRITTEN — not pre-resolved — so the debug line can report the operator's own
+/// spelling, and so a `mcp__<server>__*` still matches roster tools that only appear later (#315).
+#[derive(Debug, Clone)]
+pub struct EagerSpec {
+    /// The spec as the operator or the config wrote it.
+    pub spec: String,
+    /// The layer it came from: `env`, `config`, or `builtin`.
+    pub source: &'static str,
+}
+
+impl EagerSpec {
+    /// Whether this spec covers `name` (see [`jack_tools::eager_spec_matches`]).
+    #[must_use]
+    fn covers(&self, name: &str) -> bool {
+        jack_tools::eager_spec_matches(&self.spec, name)
+    }
+}
+
+/// The operator's `JACK_EAGER_TOOLS` specs, or nothing when it is unset (#694).
+///
+/// Split from [`arm`] so the parse is testable as a value. Absent and empty are the SAME state —
+/// no extra eager tools — which is what keeps today's surface byte-identical when the variable is
+/// unset.
+fn env_eager_specs() -> Vec<EagerSpec> {
+    let Ok(raw) = std::env::var(EAGER_TOOLS_ENV) else {
+        return Vec::new();
+    };
+    parse_eager_specs(&raw)
+        .into_iter()
+        .map(|spec| EagerSpec {
+            spec,
+            source: EAGER_SOURCE_ENV,
+        })
+        .collect()
+}
+
+/// Parse a comma-separated eager list into specs, dropping blanks.
+///
+/// A blank entry (`a,,b`) and a whitespace-only one are dropped rather than treated as "everything"
+/// — see [`jack_tools::eager_spec_prefix`], which also makes a bare `*` inert.
+fn parse_eager_specs(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// A built-in whose tool roster is only known once it has connected (#315).
 ///
 /// The catalogue is built before any server exists (that is the point of a lazy built-in), so
@@ -51,6 +119,9 @@ pub struct DeferredSelector {
     /// turn: before the first call each is a no-op, and after it the catalogue grows to what the
     /// running server advertises.
     live_rosters: std::sync::Mutex<Vec<Arc<dyn LiveRoster>>>,
+    /// The operator's eager specs and where each came from (#694). Kept as WRITTEN so the
+    /// `--debug` witness can name the operator's own spelling; the policy holds the resolved form.
+    eager_specs: Vec<EagerSpec>,
 }
 
 impl DeferredSelector {
@@ -60,20 +131,23 @@ impl DeferredSelector {
     /// Stage 1 starts as token overlap until [`DeferredSelector::with_embedder`] supplies the
     /// semantic ranker — an unconfigured endpoint keeps the coarser instrument, never nothing.
     #[must_use]
-    pub fn with_eager(defs: &[ToolDefinition], extra_eager: &[&str]) -> Self {
+    pub fn with_eager(defs: &[ToolDefinition], extra_eager: &[EagerSpec]) -> Self {
         let pool: Vec<DeferredTool> = defs
             .iter()
             .map(|def| DeferredTool::from_parts(&def.name, &def.description, &def.input_schema))
             .collect();
         let mut policy = DeferredPolicy::default();
-        for name in extra_eager {
-            policy.eager.insert((*name).to_string());
+        for spec in extra_eager {
+            // #694: a spec, not a bare name — `mcp__<server>__*` names a family. An exact name
+            // (the child's `Brief`, #577) takes the identical path it always did.
+            policy.mark_eager(&spec.spec);
         }
         Self {
             state: DeferredState::new(policy, Arc::new(TokenOverlap), pool),
             gate: None,
             embedder: None,
             live_rosters: std::sync::Mutex::new(Vec::new()),
+            eager_specs: extra_eager.to_vec(),
         }
     }
 
@@ -166,6 +240,12 @@ impl ToolSelector for DeferredSelector {
         // stubs, and whether the scorer degraded. With no instrumentation armed this is a
         // no-op (the sink is absent), so the turn path is unchanged.
         jack_provider::debug::log(&preload_line(&out, selection.stubs.len()));
+        // #694: which operator-supplied tools this turn actually surfaced as eager. Silent when
+        // no eager spec was configured, so an unconfigured session logs exactly what it did
+        // before this setting existed.
+        if let Some(line) = eager_mcp_line(&self.eager_specs, &out.loaded) {
+            jack_provider::debug::log(&line);
+        }
         // #680: what the preload COST and what it did. A separate line rather than extra
         // fields on the one above, so the existing shape stays stable for readers and tests
         // that parse it. Absent when the load returned before measuring (degraded, or an
@@ -208,6 +288,40 @@ fn preload_line(out: &ToolSelection, stub_count: usize) -> String {
     )
 }
 
+/// The `--debug` witness for operator-supplied eager tools (#694), or `None` when there were none.
+///
+/// Reports what was actually LOADED, not what was requested: a spec naming a tool this build does
+/// not carry loads nothing, and a line that echoed the request would claim otherwise. Silence on a
+/// turn with no eager specs keeps an unconfigured session's `--debug` output unchanged.
+///
+/// A pure `String` builder for the same reason as [`preload_line`]: the claim is asserted as a
+/// value in the suite rather than by scraping the process-global sink.
+fn eager_mcp_line(
+    specs: &[EagerSpec],
+    loaded: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    if specs.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = loaded
+        .iter()
+        .map(String::as_str)
+        .filter(|name| specs.iter().any(|spec| spec.covers(name)))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "tool-eager loaded=[{}] specs=[{}]",
+        names.join(","),
+        specs
+            .iter()
+            .map(|spec| format!("{}:{}", spec.source, spec.spec))
+            .collect::<Vec<_>>()
+            .join(","),
+    ))
+}
+
 /// The `--debug` measurement line for one preload (#680).
 ///
 /// Separate from [`preload_line`] so that line's shape stays stable, and so the numbers are
@@ -236,11 +350,22 @@ fn preload_trace_line(trace: &LoadTrace) -> String {
 /// all advertise the loader from the same construction (the #216 rule).
 #[must_use]
 pub fn arm(set: &mut ToolSet, defs: &[ToolDefinition]) -> Arc<DeferredSelector> {
-    arm_with_embedder(set, defs, judge_gate_from_env(), embedder_from_env(), &[])
+    arm_with_embedder(
+        set,
+        defs,
+        judge_gate_from_env(),
+        embedder_from_env(),
+        &env_eager_specs(),
+    )
 }
 
 /// #443: the same wiring over the **session's shared judge**, so the deferred stage-2 gate holds the
 /// same transport — and the same Hunch child — as every other judge site in the session.
+///
+/// `config_eager` is the run's own `mcpServers[].eager` declarations (#694), already reduced to
+/// specs like `mcp__<server>__*`. It is APPENDED to [`env_eager_specs`]: the config says what a
+/// server's operator intended for that server, the environment variable is the escape hatch for a
+/// server whose config cannot be edited. Neither can unmake the other.
 ///
 /// Gated with the live launches: a default build has no `turn`/`interactive` to call it, and an
 /// unused `pub fn` in a binary crate is a dead-code error.
@@ -250,13 +375,19 @@ pub fn arm_shared(
     set: &mut ToolSet,
     defs: &[ToolDefinition],
     judge: Arc<dyn JudgeTransport>,
+    config_eager: &[String],
 ) -> Arc<DeferredSelector> {
+    let mut specs = env_eager_specs();
+    specs.extend(config_eager.iter().cloned().map(|spec| EagerSpec {
+        spec,
+        source: EAGER_SOURCE_CONFIG,
+    }));
     arm_with_embedder(
         set,
         defs,
         Some(Arc::new(JudgeGate { transport: judge })),
         embedder_from_env(),
-        &[],
+        &specs,
     )
 }
 
@@ -275,7 +406,10 @@ pub fn arm_child(
     defs: &[ToolDefinition],
     judge: Option<Arc<dyn JudgeTransport>>,
 ) -> Arc<DeferredSelector> {
-    let extra = [jack_tools::BRIEF_TOOL_NAME];
+    let extra = [EagerSpec {
+        spec: jack_tools::BRIEF_TOOL_NAME.to_string(),
+        source: EAGER_SOURCE_BUILTIN,
+    }];
     match judge {
         Some(judge) => arm_with_embedder(
             set,
@@ -324,7 +458,7 @@ fn arm_with_embedder(
     defs: &[ToolDefinition],
     gate: Option<Arc<dyn Gate>>,
     embedder: Option<Arc<dyn Embedder>>,
-    extra_eager: &[&str],
+    extra_eager: &[EagerSpec],
 ) -> Arc<DeferredSelector> {
     let selector = Arc::new(
         DeferredSelector::with_eager(defs, extra_eager)
@@ -1520,6 +1654,7 @@ mod tests {
 mod live_roster_tests {
     use super::*;
     use jack_provider::ToolDefinition;
+    use std::collections::BTreeSet;
 
     fn def(name: &str) -> ToolDefinition {
         ToolDefinition {
@@ -1591,6 +1726,89 @@ mod live_roster_tests {
             before,
             selector.state().loaded(),
             "a not-yet-connected roster must not touch the catalogue"
+        );
+    }
+
+    /// #694: the `--debug` witness names what actually became eager, and where each spec came from.
+    ///
+    /// It reports the LOADED set filtered by the specs, so an eager-core tool the operator did not
+    /// name is absent — the line answers "which operator setting took effect", not "what is eager".
+    #[test]
+    fn the_eager_witness_names_the_loaded_tools_and_their_source() {
+        let specs = vec![
+            EagerSpec {
+                spec: "mcp__squire__*".to_string(),
+                source: EAGER_SOURCE_ENV,
+            },
+            EagerSpec {
+                spec: "mcp__other__*".to_string(),
+                // Written literally: the `config` const is gated with the live launches, and this
+                // witness must compile in a build that has neither.
+                source: "config",
+            },
+        ];
+        let loaded: BTreeSet<String> = ["Bash", "mcp__squire__click", "mcp__other__go"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let line = eager_mcp_line(&specs, &loaded).expect("a turn with eager specs logs a line");
+        assert!(line.starts_with("tool-eager "), "{line}");
+        assert!(
+            line.contains("loaded=[mcp__other__go,mcp__squire__click]"),
+            "only the covered names, sorted: {line}"
+        );
+        assert!(line.contains("env:mcp__squire__*"), "{line}");
+        assert!(line.contains("config:mcp__other__*"), "{line}");
+        assert!(
+            !line.contains("Bash"),
+            "an eager-core tool is not operator-supplied and must not be claimed as one: {line}"
+        );
+    }
+
+    /// #694: an unconfigured session logs exactly what it did before the setting existed.
+    #[test]
+    fn the_eager_witness_is_silent_with_no_specs() {
+        let loaded: BTreeSet<String> = ["Bash"].iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(
+            eager_mcp_line(&[], &loaded),
+            None,
+            "no specs means no line, so `--debug` output is byte-identical to before"
+        );
+    }
+
+    /// #694: a spec naming a tool this build does not carry loaded nothing, so the line must not
+    /// claim otherwise — the witness reports the outcome, not the request.
+    #[test]
+    fn the_eager_witness_is_silent_when_a_spec_loaded_nothing() {
+        let specs = vec![EagerSpec {
+            spec: "mcp__absent__*".to_string(),
+            source: EAGER_SOURCE_ENV,
+        }];
+        let loaded: BTreeSet<String> = ["Bash"].iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(
+            eager_mcp_line(&specs, &loaded),
+            None,
+            "a spec that covered nothing must not report a load it did not make"
+        );
+    }
+
+    /// #694: the environment parse drops blanks, so a trailing or doubled comma is not an empty
+    /// spec (and an empty spec is inert rather than "everything").
+    #[test]
+    fn the_eager_list_parse_drops_blanks() {
+        assert_eq!(parse_eager_specs(""), Vec::<String>::new());
+        assert_eq!(parse_eager_specs(" , ,"), Vec::<String>::new());
+        assert_eq!(
+            parse_eager_specs("mcp__squire__*, ReadMcpResourceTool,"),
+            vec![
+                "mcp__squire__*".to_string(),
+                "ReadMcpResourceTool".to_string()
+            ]
+        );
+        assert_eq!(
+            parse_eager_specs(" a , b "),
+            vec!["a".to_string(), "b".to_string()],
+            "entries are trimmed"
         );
     }
 }

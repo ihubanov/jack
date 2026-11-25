@@ -48,6 +48,11 @@ pub struct DeferredPolicy {
     pub eager: BTreeSet<String>,
     /// Name prefixes always surfaced (e.g. `sage_` for the memory tools). A prefix rule keeps
     /// a family eager without listing every member, which is what the observed surface does.
+    ///
+    /// #694: this is also where an operator's `mcp__<server>__*` pattern lands, reduced to the
+    /// prefix `mcp__<server>__`. The trailing `__` IS the boundary guard — see
+    /// [`DeferredPolicy::mark_eager`] — so a store of prefixes is still an honest description of
+    /// what the policy read.
     pub eager_prefixes: Vec<String>,
     /// Completed turns without use before a loaded tool is evicted back to the pool.
     pub idle_turns: u32,
@@ -1132,6 +1137,84 @@ impl DeferredPolicy {
     pub fn is_eager(&self, name: &str) -> bool {
         self.eager.contains(name) || self.eager_prefixes.iter().any(|p| name.starts_with(p))
     }
+
+    /// Mark a family eager from an operator-SUPPLIED spec (#694).
+    ///
+    /// The eager core is a compile-time const and cannot grow an MCP name: it is the lead's
+    /// advertised surface, and it is published verbatim into the generated self-map
+    /// (`crates/jack-cli/src/selfmap.rs`), whose artifact CI drift-checks
+    /// (`ops/self-map-regen.sh --check`). Baking one operator's MCP server into that const would
+    /// make every session's published map claim it eagerly. MCP eagerness therefore arrives PER
+    /// SESSION through the policy — the same shape `arm_child` already uses to make `Brief` eager
+    /// for a spawned child (#577) — and this is the one place that interprets the operator's
+    /// spelling.
+    ///
+    /// Two spellings are accepted: an exact tool `name`, and a family `<prefix>*`. An MCP family is
+    /// written `mcp__<server>__*`; see [`eager_spec_prefix`] for the boundary rule that keeps it
+    /// from reaching a neighbouring server.
+    ///
+    /// A spec naming EVERYTHING is INERT rather than "eager all" — see [`eager_spec_prefix`] — so
+    /// a typo cannot silently surface a whole catalogue.
+    pub fn mark_eager(&mut self, spec: &str) {
+        match eager_spec_prefix(spec) {
+            Some(prefix) => {
+                if !self.eager_prefixes.contains(&prefix) {
+                    self.eager_prefixes.push(prefix);
+                }
+            }
+            None => {
+                let spec = spec.trim();
+                if !spec.is_empty() && !spec.ends_with('*') {
+                    self.eager.insert(spec.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// The prefix an operator family-spec names, or `None` when `spec` is not a usable family.
+///
+/// One function so the policy and the `--debug` witness cannot disagree about what a spec covers.
+///
+/// An MCP wildcard is ANCHORED at a `__` name boundary: `mcp__squire__*` becomes the prefix
+/// `mcp__squire__` and so cannot reach `mcp__squire2__…`, while a loose `mcp__squire*` gains the
+/// separator it omitted rather than splitting a server name in half.
+///
+/// `None` covers every spelling that would name everything or nothing: no trailing `*`, a lone
+/// `*`, a blank entry, and `mcp__*` (which names no server).
+#[must_use]
+pub fn eager_spec_prefix(spec: &str) -> Option<String> {
+    let prefix = spec.trim().strip_suffix('*')?.trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    if let Some(rest) = prefix.strip_prefix("mcp__") {
+        // `mcp__*` and `mcp____*` name no server: the first has no server half at all, the second
+        // an empty one. Both are inert rather than "everything", so a typo cannot surface a
+        // catalogue.
+        if rest.is_empty() || rest.starts_with("__") {
+            return None;
+        }
+        // Already `mcp__<server>__…` keeps its own boundary; a loose server spelling gets one.
+        return Some(if rest.contains("__") {
+            prefix.to_string()
+        } else {
+            format!("{prefix}__")
+        });
+    }
+    Some(prefix.to_string())
+}
+
+/// Whether `spec` covers the advertised `name` — the single matcher for both spellings.
+#[must_use]
+pub fn eager_spec_matches(spec: &str, name: &str) -> bool {
+    match eager_spec_prefix(spec) {
+        Some(prefix) => name.starts_with(&prefix),
+        None => {
+            let spec = spec.trim();
+            !spec.is_empty() && !spec.ends_with('*') && spec == name
+        }
+    }
 }
 
 impl Inner {
@@ -1384,6 +1467,127 @@ mod tests {
         let sel = st.begin_request(1, "merge the pdf");
         assert!(sel.is_loaded("Bash"), "eager core is always surfaced");
         assert!(!sel.stubs.iter().any(|s| s.name == "Bash"));
+    }
+
+    /// #694: the cause this issue is about, pinned as a REGRESSION WITNESS.
+    ///
+    /// `EAGER_CORE` is a compile-time const and holds no `mcp__` name, so every MCP tool is pooled
+    /// and the first call is refused with a "not loaded … retry" hint. That is the defect, and a
+    /// test that asserted the opposite of the shipped behaviour would have to be deleted when the
+    /// fix landed — so it asserts the MECHANISM instead: a pooled MCP tool is refused on turn 1,
+    /// and an operator spec is what makes it callable.
+    #[test]
+    fn an_mcp_tool_is_refused_on_turn_one_until_a_spec_makes_it_eager() {
+        let tools = || {
+            vec![
+                stub("Bash", "Run a shell command.", &["command"]),
+                stub(
+                    "mcp__squire__click",
+                    "Click an element in the app under test.",
+                    &["selector"],
+                ),
+            ]
+        };
+
+        // Today's behaviour: pooled, so turn 1 carries a stub and a direct call is refused.
+        //
+        // The request must share NO token with the stub: relevance preload is a token-overlap
+        // ranker, so "click the login button" would load this tool on turn 1 for the ordinary
+        // reason and the assertion would pass for the wrong cause.
+        let unmarked = state(tools());
+        assert!(
+            !unmarked
+                .begin_request(1, "zzz qqq")
+                .is_loaded("mcp__squire__click"),
+            "an MCP tool is pooled by default: this is the defect #694 reports"
+        );
+        let hint = unmarked
+            .direct_call_hint("mcp__squire__click")
+            .expect("a pooled tool answers a direct call with a retry hint");
+        assert!(
+            hint.contains("Retry with the same arguments"),
+            "the refusal is the wasted turn: {hint}"
+        );
+
+        // With the operator's family spec it is eager: turn 1 advertises it, no refusal.
+        let mut policy = DeferredPolicy::default();
+        policy.mark_eager("mcp__squire__*");
+        let marked = DeferredState::new(policy, Arc::new(TokenOverlap), tools());
+        let sel = marked.begin_request(1, "unrelated request");
+        assert!(
+            sel.is_loaded("mcp__squire__click"),
+            "a server marked eager is callable on turn 1"
+        );
+        assert!(
+            marked.direct_call_hint("mcp__squire__click").is_none(),
+            "an eager tool is not pooled, so no retry hint can be produced"
+        );
+    }
+
+    /// #694: the boundary that makes the family spec safe. `squire` must not reach `squireling`.
+    #[test]
+    fn an_mcp_family_spec_stops_at_the_server_boundary() {
+        assert_eq!(
+            eager_spec_prefix("mcp__squire__*").as_deref(),
+            Some("mcp__squire__")
+        );
+        assert!(
+            eager_spec_matches("mcp__squire__*", "mcp__squire__click"),
+            "the server's own tools are covered"
+        );
+        assert!(
+            !eager_spec_matches("mcp__squire__*", "mcp__squireling__click"),
+            "a neighbouring server is NOT covered — dropping the `__` anchor would un-pool it"
+        );
+        assert!(
+            !eager_spec_matches("mcp__squire__*", "mcp__other__squire"),
+            "a shared name fragment in another server is not covered either"
+        );
+
+        // A loose spelling gains the separator it omitted rather than splitting a name in half.
+        assert_eq!(
+            eager_spec_prefix("mcp__squire*").as_deref(),
+            Some("mcp__squire__")
+        );
+    }
+
+    /// #694: a spec that would name EVERYTHING is inert, so a typo cannot surface a whole
+    /// catalogue — the fail-closed direction, asserted for each spelling that could do it.
+    #[test]
+    fn a_spec_naming_everything_is_inert() {
+        for spec in ["*", "mcp__*", "mcp____*", "", "   ", "Bash"] {
+            assert_eq!(
+                eager_spec_prefix(spec),
+                None,
+                "`{spec}` is not a usable family spec"
+            );
+        }
+        // ...and only the exact name survives from that list.
+        let mut policy = DeferredPolicy::default();
+        for spec in ["*", "mcp__*", "", "Bash"] {
+            policy.mark_eager(spec);
+        }
+        assert!(policy.is_eager("Bash"), "an exact name still works");
+        assert!(
+            !policy.is_eager("mcp__squire__click"),
+            "no wildcard spelling marked a catalogue eager"
+        );
+        assert!(
+            !policy.is_eager("pdf_merge"),
+            "and nothing else became eager either"
+        );
+    }
+
+    /// #694: an exact name marks one tool, which is what the child's `Brief` relies on (#577).
+    #[test]
+    fn an_exact_spec_marks_only_that_tool() {
+        let mut policy = DeferredPolicy::default();
+        policy.mark_eager("mcp__squire__click");
+        assert!(policy.is_eager("mcp__squire__click"));
+        assert!(
+            !policy.is_eager("mcp__squire__navigate"),
+            "an exact spec is not a family"
+        );
     }
 
     /// #341: the eager list is a POLICY statement, so a name on it that this build does not
