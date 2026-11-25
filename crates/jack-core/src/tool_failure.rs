@@ -86,13 +86,13 @@ impl FailureClass {
     #[must_use]
     pub fn tag(&self) -> String {
         match self {
-            Self::NonzeroExit(code) => format!("nonzero-exit:{code}"),
-            Self::Timeout => "timeout".to_string(),
+            Self::NonzeroExit(code) => format!("{TAG_NONZERO_EXIT_PREFIX}{code}"),
+            Self::Timeout => TAG_TIMEOUT.to_string(),
             Self::Cancelled => "cancelled".to_string(),
             Self::Permission => "permission".to_string(),
             Self::Confinement => "confinement".to_string(),
             Self::FileNotFound => "file-not-found".to_string(),
-            Self::InvalidArguments => "invalid-arguments".to_string(),
+            Self::InvalidArguments => TAG_INVALID_ARGUMENTS.to_string(),
             Self::DispatchRefused => "dispatch-refused".to_string(),
             Self::HookBlocked => "hook-blocked".to_string(),
             Self::Unavailable => "unavailable".to_string(),
@@ -103,6 +103,14 @@ impl FailureClass {
         }
     }
 }
+
+/// The tag [`FailureClass::InvalidArguments`] renders — the one tag a recovery situation maps from
+/// (#640). Named so the situation mapping in `reasoning` and [`FailureClass::tag`] cannot drift.
+pub const TAG_INVALID_ARGUMENTS: &str = "invalid-arguments";
+/// The tag [`FailureClass::Timeout`] renders.
+pub const TAG_TIMEOUT: &str = "timeout";
+/// The stem [`FailureClass::NonzeroExit`] renders before its exit code.
+pub const TAG_NONZERO_EXIT_PREFIX: &str = "nonzero-exit:";
 
 /// Classify one failed tool call from its model-facing result text (#680).
 ///
