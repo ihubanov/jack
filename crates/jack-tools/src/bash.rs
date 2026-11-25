@@ -372,6 +372,9 @@ pub struct Bash {
     /// record has to start. `default_set` shares one set with `Read`; a `Bash::new` in a test gets
     /// its own, which nobody reads.
     created: CreatedPaths,
+    /// #680 fix 2: whether an `exit 127` is rendered as a named missing tool. Resolved once in
+    /// [`Self::with_env`] from `jack_config::MISSING_TOOL_HINT_KEYS`; `false` is the pre-#680 path.
+    missing_tool_hint: bool,
 }
 
 impl Bash {
@@ -393,6 +396,8 @@ impl Bash {
             // path below is exactly what it was before this issue.
             confinement: Confinement::from_process(),
             created: crate::ledger::new_created(),
+            // #680 fix 2: OFF unless `JACK_MISSING_TOOL_HINT` says otherwise.
+            missing_tool_hint: jack_config::missing_tool_hint_from_env(),
         }
     }
 
@@ -401,6 +406,17 @@ impl Bash {
     #[must_use]
     pub fn with_created(mut self, created: crate::ledger::CreatedPaths) -> Self {
         self.created = created;
+        self
+    }
+
+    /// Override the missing-tool hint for this tool (#680 fix 2).
+    ///
+    /// The session resolves it from `JACK_MISSING_TOOL_HINT` in [`Self::with_env`]; this setter
+    /// exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_confinement`] does.
+    #[must_use]
+    pub fn with_missing_tool_hint(mut self, enabled: bool) -> Self {
+        self.missing_tool_hint = enabled;
         self
     }
 
@@ -550,6 +566,7 @@ impl Tool for Bash {
                 ctx.scratch_tmpdir.as_deref(),
                 spec.as_ref(),
                 ctx.cancelled.clone(),
+                self.missing_tool_hint,
             ),
         );
         // #680: the command may have created paths the model will want to read back. Recorded AFTER
@@ -973,6 +990,8 @@ fn run(
     spec: Option<&SandboxSpec>,
     // #480 (note 25663): the owning turn's stop signal. `None` is the whole pre-#480 path.
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    // #680 fix 2: name a missing tool on `exit 127`. `false` is the exact pre-#680 rendering.
+    missing_tool_hint: bool,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
@@ -1204,6 +1223,15 @@ fn run(
         // does. `merged` is the very buffer the success path returns, so this branch inherits
         // that path's size handling and adds no bytes beyond it. A silent failure keeps the
         // observed `Exit code <N>` shape (conformance `invoke-bash-nonzero`).
+        //
+        // #680 fix 2: with the hint ON, an `exit 127` whose own output named the command is
+        // rendered as a named missing tool instead. With it OFF the bytes below are exactly the
+        // pre-#680 ones, so the pinned fixture is unaffected.
+        if missing_tool_hint {
+            if let Some(rendered) = render_exit_127(code, &merged, sandbox_note.as_deref()) {
+                return Outcome::error(rendered);
+            }
+        }
         if merged.is_empty() {
             Outcome::error(match &sandbox_note {
                 Some(note) => format!("Exit code {code}\n{note}"),
@@ -1215,6 +1243,86 @@ fn run(
             ))
         }
     }
+}
+
+/// Extract the command name from a shell's own "command not found" diagnostic (#680 fix 2).
+///
+/// Returns `None` unless the output carries a recognisable diagnostic **and** a plausible command
+/// token can be read from it. Parsing the shell's line rather than guessing from the command text
+/// is deliberate: the command may be a pipeline, a `&&` chain, a `sudo`-prefixed call, or a
+/// function, so "the first word the model typed" is not reliably the tool that is missing. The
+/// shell already named it.
+///
+/// Recognised shapes (the observed ones across `bash`, `zsh`, and `dash`):
+///
+/// - `zsh: command not found: curl`
+/// - `bash: curl: command not found`
+/// - `bash: line 1: curl: command not found`
+/// - `sh: 1: curl: not found` (dash)
+///
+/// Bounded on purpose: only the first line carrying a diagnostic is examined, and the token must
+/// be a bare word (no whitespace, no `/`), so a long command's own output cannot be mistaken for
+/// the diagnostic. A shell that localises this message yields `None` and the caller keeps the
+/// plain `Exit code 127`, which is the strictly-safe fallback.
+fn missing_tool_name(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("command not found") || line.ends_with(": not found"))?;
+
+    // `zsh: command not found: curl`
+    if let Some((_, rest)) = line.split_once("command not found:") {
+        return tool_token(rest);
+    }
+    // `bash: curl: command not found`, `bash: line 1: curl: command not found`
+    if let Some((prefix, _)) = line.split_once(": command not found") {
+        return tool_token(prefix.rsplit(':').next().unwrap_or(prefix));
+    }
+    // `sh: 1: curl: not found`
+    if let Some((prefix, _)) = line.rsplit_once(": not found") {
+        return tool_token(prefix.rsplit(':').next().unwrap_or(prefix));
+    }
+    None
+}
+
+/// The bare command word in `candidate`, if it is one.
+///
+/// Rejects anything with whitespace or a `/`: a path is not a tool name the model can act on, and
+/// a sentence is a mis-parse. Also rejects a leading digit so `sh: 1: …`'s line number cannot be
+/// mistaken for the command.
+fn tool_token(candidate: &str) -> Option<String> {
+    let token = candidate.trim();
+    let ok = !token.is_empty()
+        && !token.contains(char::is_whitespace)
+        && !token.contains('/')
+        && !token.starts_with(|c: char| c.is_ascii_digit());
+    ok.then(|| token.to_string())
+}
+
+/// Render the `exit 127` tool result (#680 fix 2).
+///
+/// With the hint **on** and a tool named in the output, the model is told which tool is absent —
+/// `«curl» is not installed in this environment` — instead of a bare `Exit code 127` it would
+/// otherwise retry blindly (#680 note 35792: exit 127 was 21 of 253 errored calls). The captured
+/// output still follows, unchanged: the rendering replaces the header, not the evidence.
+///
+/// With the hint **off**, or with `127` from a command that IS installed (a script's own
+/// `exit 127`, a `sudo` refusal), this returns `None` and the caller emits exactly the pre-#680
+/// bytes.
+fn render_exit_127(code: i32, merged: &str, sandbox_note: Option<&str>) -> Option<String> {
+    if code != 127 {
+        return None;
+    }
+    let tool = missing_tool_name(merged)?;
+    let note = match sandbox_note {
+        Some(note) => format!("\n{note}"),
+        None => String::new(),
+    };
+    // `missing_tool_name` only returns `Some` for a non-empty diagnostic line, so `merged` always
+    // has the shell's own output to keep as evidence.
+    Some(format!(
+        "{tool} is not installed in this environment{note}\n\n--- command output (stdout+stderr) ---\n{merged}"
+    ))
 }
 
 #[cfg(test)]
@@ -1236,6 +1344,108 @@ mod tests {
             scratch_tmpdir: None,
         }
     }
+    /// #680 fix 2: the four shell dialects' "not found" diagnostics all yield the command name.
+    #[test]
+    fn missing_tool_name_reads_each_shells_diagnostic() {
+        assert_eq!(
+            missing_tool_name("zsh: command not found: curl").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("bash: curl: command not found").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("bash: line 1: curl: command not found").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("sh: 1: curl: not found").as_deref(),
+            Some("curl")
+        );
+    }
+
+    /// A diagnostic whose "command" is a path or a sentence is not a tool name to act on, and a
+    /// successful command's own output is never a diagnostic.
+    #[test]
+    fn missing_tool_name_rejects_unusable_tokens_and_ordinary_output() {
+        assert!(missing_tool_name("/usr/bin/curl: not found").is_none());
+        assert!(missing_tool_name("sh: 1: some sentence here: not found").is_none());
+        assert!(missing_tool_name("total 12\ndrwxr-xr-x 2 u u 4096 .").is_none());
+        assert!(missing_tool_name("").is_none());
+    }
+
+    /// The rendering names the tool and keeps the captured output as evidence.
+    #[test]
+    fn render_exit_127_names_the_tool_and_keeps_the_output() {
+        let rendered = render_exit_127(127, "zsh: command not found: curl", None)
+            .expect("a named 127 renders");
+        assert!(rendered.starts_with("curl is not installed in this environment"));
+        assert!(
+            rendered.contains("zsh: command not found: curl"),
+            "the shell's own line stays as evidence: {rendered}"
+        );
+    }
+
+    /// Anything that is not a *named* 127 keeps the pre-#680 rendering: a different exit code, or a
+    /// 127 with no diagnostic in its output (a script's own `exit 127`, a `sudo` refusal).
+    #[test]
+    fn render_exit_127_leaves_every_other_failure_alone() {
+        assert!(render_exit_127(1, "zsh: command not found: curl", None).is_none());
+        assert!(render_exit_127(127, "", None).is_none());
+        assert!(render_exit_127(127, "curl: (7) Failed to connect", None).is_none());
+    }
+
+    /// **The switch-off contract.** With the hint off, a real `exit 127` call renders exactly the
+    /// pre-#680 bytes — the pinned `Exit code 127` shape — so the conformance fixture is unaffected.
+    #[tokio::test]
+    async fn switch_off_renders_a_missing_tool_as_a_bare_exit_code() {
+        let ctx = ctx();
+        let out = Bash::new()
+            .with_missing_tool_hint(false)
+            .call(
+                serde_json::json!({
+                    "command": "__jack_680_tool_that_does_not_exist__",
+                    "description": "probe"
+                }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("a missing tool must be an error");
+        };
+        assert!(
+            message.starts_with("Exit code 127"),
+            "switch off must keep the bare shape: {message}"
+        );
+        assert!(!message.contains("is not installed in this environment"));
+    }
+
+    /// With the hint on, the same call names the missing tool instead.
+    #[tokio::test]
+    async fn switch_on_names_the_missing_tool() {
+        let ctx = ctx();
+        let out = Bash::new()
+            .with_missing_tool_hint(true)
+            .call(
+                serde_json::json!({
+                    "command": "__jack_680_tool_that_does_not_exist__",
+                    "description": "probe"
+                }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("a missing tool must be an error");
+        };
+        assert!(
+            message.starts_with(
+                "__jack_680_tool_that_does_not_exist__ is not installed in this environment"
+            ),
+            "switch on must name the tool: {message}"
+        );
+    }
+
     /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
     /// line runs, so a stopped helper cannot land a write (or a push) after the lead stopped it.
     ///

@@ -392,6 +392,47 @@ pub const JUDGE_CAPTURE_KEYS: &[&str] = &["JACK_JUDGE_CAPTURE"];
 /// Jack's own name (#153 class 2): the operator's original opt-out is renamed to Jack's namespace
 /// on the port, exactly as `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
 pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
+/// The env name for the **missing-tool hint** (#680 fix 2): `JACK_MISSING_TOOL_HINT`.
+///
+/// **OFF by default.** One switch governs both halves of the fix, because they are one behaviour
+/// measured as one A/B cell:
+///
+/// - the `Bash` tool renders an `exit 127` whose own output names the command as
+///   "`<tool>` is not installed in this environment" instead of a bare `Exit code 127`
+///   (`jack-tools::bash`), and
+/// - the session is told **once**, at task start, which of a fixed list of commonly reached-for
+///   tools this environment actually has (`jack-core::tool_inventory`).
+///
+/// Off, both halves are exactly the pre-#680 path: the same `Exit code 127` bytes and no extra
+/// turn. It lives here rather than in either consumer because **both** read it and neither may
+/// depend on the other (`jack-tools` and `jack-core` are siblings; this crate is the shared seam).
+pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
+
+/// Whether an explicit `JACK_MISSING_TOOL_HINT` value turns the hint on.
+///
+/// Only an explicit truthy value enables it: `1`, `true`, `yes` or `on`, case-insensitive and
+/// trimmed. Unset, empty, and **every malformed value** leave it off — a typo must never switch a
+/// behaviour on, which is the property the switch is graded on.
+///
+/// Pure, so the rule is unit-testable without mutating — or racing on — the process environment.
+/// The same rule `JACK_SANDBOX` and `JACK_CWD_SNAPSHOT` use, deliberately: one truthiness
+/// convention for Jack's own operating switches.
+#[must_use]
+pub fn missing_tool_hint_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the missing-tool hint from the process environment (see [`MISSING_TOOL_HINT_KEYS`]).
+///
+/// Read **once** per decision site, never re-read mid-session: a switch that flipped halfway
+/// through would make the session's own account of its environment a lie (#304's stability rule).
+#[must_use]
+pub fn missing_tool_hint_from_env() -> bool {
+    missing_tool_hint_enabled(env_first_set(MISSING_TOOL_HINT_KEYS).as_deref())
+}
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
@@ -473,6 +514,37 @@ pub fn read_mcp_servers(path: &Path) -> std::io::Result<Option<BTreeMap<String, 
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// #680 fix 2: the switch is OFF unless explicitly truthy, so a typo can never enable a
+    /// behaviour. This is the property the switch is graded on, tested as a pure function so the
+    /// process environment is never mutated (and two tests can never race on it).
+    #[test]
+    fn missing_tool_hint_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("nonsense"),
+            Some("maybe"),
+            Some("2"),
+            Some("true-ish"),
+        ] {
+            assert!(
+                !missing_tool_hint_enabled(off),
+                "{off:?} must leave the hint OFF"
+            );
+        }
+        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+            assert!(
+                missing_tool_hint_enabled(Some(on)),
+                "{on:?} must turn the hint ON"
+            );
+        }
+    }
 
     #[test]
     fn config_home_is_env_then_default_jack_name() {
