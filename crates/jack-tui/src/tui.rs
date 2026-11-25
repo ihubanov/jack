@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The user's turn reads as a typed command (#319): a shell-style prompt wordmark, then the
@@ -797,6 +797,13 @@ pub struct TuiUi<B: Backend> {
     /// first, so nothing ever takes this one first. Readers use `get(..).copied().unwrap_or_default()`,
     /// so a table that somehow lags degrades to "no fold rows" rather than breaking the copy path.
     fold_rows: Mutex<Vec<FoldKind>>,
+    /// #692: the last `(transcript_version, transcript, fold_rows)` triple [`TuiUi::draw`] read.
+    ///
+    /// `draw` deep-cloned BOTH tables on every frame and then painted only the visible window, so
+    /// a frame that changed nothing still paid for the whole history — the per-frame cost the issue
+    /// reports on a long-lived lane. Every mutation bumps [`TuiUi::transcript_version`], so an
+    /// unchanged frame reuses this snapshot by bumping a refcount instead of copying.
+    snapshot: Mutex<Option<(u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>)>>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
@@ -1247,6 +1254,7 @@ impl<B: Backend> TuiUi<B> {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
             fold_rows: Mutex::new(Vec::new()),
+            snapshot: Mutex::new(None),
             answer_width: Mutex::new(0),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
@@ -4500,6 +4508,30 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// #692: the transcript and fold tables for this frame, shared rather than copied.
+    ///
+    /// `draw` used to deep-clone both tables on EVERY frame and then paint only the visible
+    /// window. On a long-lived lane that is the whole conversation copied several times a second
+    /// for nothing: a frame that changed no rows still paid O(history), which is the per-frame cost
+    /// the issue measures. Every mutation bumps [`TuiUi::transcript_version`], so the clone is only
+    /// paid when the content actually moved; otherwise the previous snapshot is reused by bumping a
+    /// refcount. The lock order is the file's usual one — version, then transcript, then folds.
+    fn snapshot(&self) -> (Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>) {
+        let version = *self.transcript_version.lock().unwrap();
+        if let Some((cached, rows, folds)) = self.snapshot.lock().unwrap().as_ref() {
+            if *cached == version {
+                return (Arc::clone(rows), Arc::clone(folds));
+            }
+        }
+        let (rows, folds) = {
+            let rows = self.transcript.lock().unwrap();
+            let folds = self.fold_rows.lock().unwrap();
+            (Arc::new(rows.clone()), Arc::new(folds.clone()))
+        };
+        *self.snapshot.lock().unwrap() = Some((version, Arc::clone(&rows), Arc::clone(&folds)));
+        (rows, folds)
+    }
+
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
     /// the pane width changed (T-20/T-22).
     ///
@@ -4576,16 +4608,16 @@ impl<B: Backend> TuiUi<B> {
                 .map(|t| (t.lines.clone(), t.version)),
             View::Main => None,
         };
-        let (transcript, agent_version) = match agent_lines {
-            Some((lines, version)) => (lines, Some(version)),
-            None => (self.transcript.lock().unwrap().clone(), None),
-        };
-        // #295/U8: which rows are fold continuations, read in lockstep with the transcript above.
-        // An agent view keeps no folded answer, so it has no fold rows at all.
-        let fold_rows = if agent_version.is_some() {
-            Vec::new()
-        } else {
-            self.fold_rows.lock().unwrap().clone()
+        // #692: main's rows come from the version-keyed snapshot, so a frame that changed nothing
+        // reuses the previous tables instead of copying the whole history. An agent view keeps its
+        // own captured lines and no folds. #295/U8: the fold table is read in lockstep with
+        // whichever rows it belongs to.
+        let (transcript, fold_rows, agent_version) = match agent_lines {
+            Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+            None => {
+                let (rows, folds) = self.snapshot();
+                (rows, folds, None)
+            }
         };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
@@ -4675,9 +4707,9 @@ impl<B: Backend> TuiUi<B> {
                 // prompt screen keeps the collapsed header + hint. Expansion is applied here, to a
                 // copy, so the stored transcript (and the persisted log) is never truncated.
                 let expanded = if agent_version.is_some() {
-                    transcript.clone()
+                    transcript.as_ref().clone()
                 } else {
-                    self.expanded_transcript(&transcript)
+                    self.expanded_transcript(transcript.as_slice())
                 };
                 let decorated: Vec<Line<'static>> = expanded
                     .iter()
@@ -13226,6 +13258,33 @@ mod tests {
             cached, fresh,
             "the reused prefix plus the re-wrapped tail must equal a full rebuild"
         );
+    }
+
+    /// #692: a frame that changed nothing must not copy the transcript.
+    ///
+    /// `draw` cloned both tables on every frame and painted only the visible window, so an idle
+    /// lane — or a lead whose children are running — paid for its whole history several times a
+    /// second to render the same rows. The snapshot is keyed on `transcript_version`, which every
+    /// mutation bumps, so the second frame must hand back the SAME allocation; a mutation must
+    /// invalidate it and the next frame must see the new row.
+    #[test]
+    fn an_unchanged_frame_reuses_the_transcript_snapshot() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.push_line("first");
+        let (rows, _) = ui.snapshot();
+        let again = ui.snapshot().0;
+        assert!(
+            Arc::ptr_eq(&rows, &again),
+            "an unchanged frame must reuse the snapshot, not re-copy the history"
+        );
+        // A real mutation bumps the version, so the next frame must NOT reuse the stale table.
+        ui.push_line("second");
+        let (grown, _) = ui.snapshot();
+        assert!(
+            !Arc::ptr_eq(&rows, &grown),
+            "an appended row must invalidate the snapshot"
+        );
+        assert_eq!(grown.len(), 2, "the new snapshot must see the appended row");
     }
 
     /// #478: reusing the cached prefix must never change the answer, across appends, an in-place
