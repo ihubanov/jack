@@ -1045,7 +1045,10 @@ mod tests {
             &encode_request_with_knobs("http://localhost", &session, None, None, Some("low")).body,
         )
         .unwrap();
-        assert_eq!(per_call_over_session["output_config"], json!({ "effort": "low" }));
+        assert_eq!(
+            per_call_over_session["output_config"],
+            json!({ "effort": "low" })
+        );
 
         // And with no per-call value the session's own effort is untouched by this change.
         let session_only: Value =

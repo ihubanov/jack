@@ -1760,7 +1760,11 @@ mod tests {
             let seen = std::sync::Arc::clone(&recorded.0);
             let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
             let _stream = adapter.stream_with(request.clone(), options).unwrap();
-            let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+            let sent = seen
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the adapter sent a body");
             serde_json::from_str(&sent.body).unwrap()
         };
 
@@ -1770,7 +1774,10 @@ mod tests {
         // The cap, temperature and thinking switch are identical: only the hint differs.
         assert_eq!(unhinted["max_tokens"], hinted["max_tokens"]);
         assert_eq!(unhinted["temperature"], hinted["temperature"]);
-        assert_eq!(unhinted["chat_template_kwargs"], json!({ "enable_thinking": true }));
+        assert_eq!(
+            unhinted["chat_template_kwargs"],
+            json!({ "enable_thinking": true })
+        );
         assert_eq!(
             hinted["chat_template_kwargs"],
             json!({ "enable_thinking": true, "reasoning_effort": 25 })

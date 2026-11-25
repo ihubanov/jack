@@ -13084,9 +13084,14 @@ mod tests {
 
     /// The ladder is the merged tuple: two rungs thinking **ON**, the third **OFF** (§9.3, A.7), and
     /// it is the only call in the module that ever thinks on.
+    ///
+    /// Pinned to [`rewrite_rung_in`] with the effort switch **off**, because that is the ladder this
+    /// test is about: the DEFAULT one. Reading it through `rewrite_rung` would let an ambient
+    /// `JACK_REASONING_REWRITE_EFFORT` in the environment swap in the two-rung effort ladder and fail
+    /// an assertion that has nothing to do with the environment.
     #[test]
     fn the_rewrite_ladder_thinks_on_until_the_last_rung() {
-        let first = rewrite_rung(0).expect("rung 0 exists");
+        let first = rewrite_rung_in(false, 0).expect("rung 0 exists");
         assert_eq!(first.0, 5_000);
         assert_eq!(
             first.1,
@@ -13094,11 +13099,11 @@ mod tests {
             "the first rung thinks on at the tested rewrite temperature"
         );
         assert_eq!(
-            rewrite_rung(1).expect("rung 1 exists").1.thinking,
+            rewrite_rung_in(false, 1).expect("rung 1 exists").1.thinking,
             Some("enabled"),
             "the second rung still thinks on"
         );
-        let last = rewrite_rung(2).expect("rung 2 exists");
+        let last = rewrite_rung_in(false, 2).expect("rung 2 exists");
         assert_eq!(last.0, 1_400);
         assert_eq!(
             last.1.thinking,
@@ -13106,7 +13111,7 @@ mod tests {
             "the third rung thinks off"
         );
         assert!(
-            rewrite_rung(3).is_none(),
+            rewrite_rung_in(false, 3).is_none(),
             "the ladder is exactly three rungs"
         );
     }
@@ -13153,10 +13158,7 @@ mod tests {
     fn with_the_switch_off_the_ladder_is_the_tested_three_rungs() {
         assert_eq!(rewrite_ladder(false), &REWRITE_LADDER[..]);
         assert_eq!(rewrite_rung_in(false, 0).expect("rung 0 exists").0, 5_000);
-        assert_eq!(
-            rewrite_rung_in(false, 1).expect("rung 1 exists").0,
-            8_000
-        );
+        assert_eq!(rewrite_rung_in(false, 1).expect("rung 1 exists").0, 8_000);
         assert_eq!(
             rewrite_rung_in(false, 2).expect("rung 2 exists").1.thinking,
             Some("disabled")
@@ -13177,7 +13179,10 @@ mod tests {
     #[test]
     fn the_effort_switch_is_off_unless_explicitly_truthy() {
         for on in ["1", "true", "TRUE", " yes ", "on"] {
-            assert!(rewrite_effort_enabled(Some(on)), "{on:?} enables the switch");
+            assert!(
+                rewrite_effort_enabled(Some(on)),
+                "{on:?} enables the switch"
+            );
         }
         for off in [
             None,
@@ -13199,7 +13204,10 @@ mod tests {
     /// The switch alone is not enough: a wire that cannot honour the hint keeps today's ladder.
     #[test]
     fn the_effort_ladder_applies_only_where_the_wire_accepts_effort() {
-        assert!(effort_ladder_applies(true, true), "switch on + wire honours it");
+        assert!(
+            effort_ladder_applies(true, true),
+            "switch on + wire honours it"
+        );
         assert!(
             !effort_ladder_applies(true, false),
             "switch on but the wire cannot honour the hint -> walk the tested ladder"
@@ -15187,22 +15195,29 @@ mod tests {
 
     /// Review note 3c: the third rung is thinking-DISABLED. The ladder's first two rungs run with
     /// thinking on; the third is the last chance and runs it off.
+    ///
+    /// Pinned to [`rewrite_rung_in`] with the effort switch **off**: this asserts the DEFAULT A.7
+    /// ladder, so it must not read the ambient `JACK_REASONING_REWRITE_EFFORT`, whose two-rung
+    /// ladder would fail it for a reason unrelated to what it tests.
     #[test]
     fn the_third_rewrite_rung_is_thinking_disabled() {
-        let (first_tokens, first) = rewrite_rung(0).expect("rung 1 exists");
+        let (first_tokens, first) = rewrite_rung_in(false, 0).expect("rung 1 exists");
         assert_eq!(first_tokens, 5_000);
         assert_eq!(first.thinking, Some("enabled"));
-        let (second_tokens, second) = rewrite_rung(1).expect("rung 2 exists");
+        let (second_tokens, second) = rewrite_rung_in(false, 1).expect("rung 2 exists");
         assert_eq!(second_tokens, 8_000);
         assert_eq!(second.thinking, Some("enabled"));
-        let (third_tokens, third) = rewrite_rung(2).expect("rung 3 exists");
+        let (third_tokens, third) = rewrite_rung_in(false, 2).expect("rung 3 exists");
         assert_eq!(third_tokens, 1_400);
         assert_eq!(
             third.thinking,
             Some("disabled"),
             "the third rung runs thinking OFF (A.7)"
         );
-        assert!(rewrite_rung(3).is_none(), "the ladder has three rungs");
+        assert!(
+            rewrite_rung_in(false, 3).is_none(),
+            "the ladder has three rungs"
+        );
     }
 
     /// The maze's trigger is the tested one: a failure fires, a wasteful success fires, a clean
