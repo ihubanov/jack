@@ -696,17 +696,23 @@ def require_exit_after_confirm(exited, exit_wait):
             f"exit when the confirmed press arrives")
 
 
-def record_timing(timings, label, dt, cap, met, required):
-    """Append ONE timing entry, always the same five fields.
+def record_timing(timings, label, dt, cap, met, required, step=None):
+    """Append ONE timing entry, always the same six fields.
 
     #662: a single constructor, because the defect this replaces was two call sites still writing
-    the pre-Option-1 four-tuple. `_timing_line` unpacks five, so a four-field append is not a
-    cosmetic drift — it raises ValueError in the middle of a capture and the job dies as a crash
+    the pre-Option-1 four-tuple. `_timing_line` unpacked five, so a four-field append was not a
+    cosmetic drift — it raised ValueError in the middle of a capture and the job died as a crash
     rather than a verdict (pipeline 11033 job 271432: `not enough values to unpack (expected 5,
     got 4)` from `_timing_line`, called from `_drive_once`). Adding fields by hand at each site is
     what let that happen, so the fields are named once, here.
+
+    #662 (per-step attribution): `step` is the step that was executing — `(index, label)`, or
+    None for a wait recorded outside the step loop. It is what makes a wait attributable to a
+    STEP rather than only to a label, so the fixed per-session cost (25 of 29 captures measured
+    31.3-31.9 s) can be placed instead of inferred. It is carried in the entry — not in a second
+    side-channel list — so a call site cannot record a duration and forget where it was spent.
     """
-    timings.append((label, float(dt), float(cap), bool(met), bool(required)))
+    timings.append((label, float(dt), float(cap), bool(met), bool(required), step))
 
 
 # --- #662: the u7 debug sink, so the 30 s is PLACED and not hypothesised ----------------
@@ -793,6 +799,80 @@ def print_debug_arc(path):
         print(ln)
 
 
+def _check_timing_entries(timings):
+    """The ONE arity check for timing entries, run before ANY line renders them.
+
+    #662: the failure this refuses is job 271432's — an entry written by hand at a call site
+    drifted to four fields while the renderer unpacked five, so the job died mid-capture as
+    `ValueError` instead of reporting a verdict. A shape drift must fail here, in a message that
+    names the constructor that cannot drift.
+    """
+    for entry in timings:
+        if len(entry) != 6:
+            raise ValueError(
+                f"timing entry {entry!r} has {len(entry)} fields, expected 6 "
+                f"(label, seconds, cap, met, required, step) — use record_timing(), not a raw "
+                f"append")
+
+
+def step_timing_summary(timings, step_wall, n_steps):
+    """#662: one line per STEP, attributing the waits that step actually took.
+
+    `timing_summary` pools every wait by LABEL for the whole session, so it can say a session
+    spent 12.8 s waiting for the composer but not WHICH step spent it. That is why the uniform
+    31.3-31.9 s of 25 of 29 captures had no owner inside a capture, and why the ~12 runner-min
+    ceiling derivable from `DEFAULT_READY = 25.0` had never been measured. These lines are the
+    owner: each step prints its own WALL time (measured by the driver's loop), then the waits
+    recorded INSIDE it.
+
+    A label is aggregated per STEP and never across steps: pooling `settle` over five steps is
+    exactly the reading this line exists to make impossible. A wait recorded outside the step
+    loop is still printed, by name, so it cannot vanish from the trace.
+
+    A module-level function, not a closure, for the same reason as `timing_summary`: `--self-test`
+    feeds it entries from several steps and proves the attribution does not pool.
+    """
+    _check_timing_entries(timings)
+    groups, order = {}, []
+    for label, dt, cap, met, required, step in timings:
+        if step not in groups:
+            groups[step] = {}
+            order.append(step)
+        agg = groups[step]
+        if label not in agg:
+            agg[label] = [0.0, 0, cap, 0]
+        a = agg[label]
+        a[0] += dt
+        a[1] += 1
+        if not met:
+            a[3] += 1
+
+    def _piece(label, agg):
+        took, n, cap, missed = agg
+        piece = f"{label}={took:.2f}s"
+        if n > 1:
+            piece += f"x{n}"
+        piece += f"/{cap:.1f}"
+        if missed:
+            piece += "!TOLERATED"
+        return piece
+
+    lines, seen = [], set()
+    for key, wall in step_wall:
+        seen.add(key)
+        idx, label = key
+        parts = [_piece(lbl, a) for lbl, a in groups.get(key, {}).items()]
+        lines.append(f"[tui_parity_gate] step {idx}/{n_steps} {label!r}: {wall:.2f}s "
+                     + " ".join(parts))
+    for key in order:
+        if key in seen:
+            continue
+        parts = [_piece(lbl, a) for lbl, a in groups[key].items()]
+        name = "(pre-step)" if key is None else repr(key)
+        lines.append(f"[tui_parity_gate] outside any step {name}: " + " ".join(parts))
+    return lines
+
+
 def timing_summary(timings, n_steps, total):
     """Render the per-session timing line from recorded entries.
 
@@ -807,13 +887,9 @@ def timing_summary(timings, n_steps, total):
     expires raises `UnmetRequiredWait` before this line is reached, so it can never print as a
     quiet number.
     """
-    for entry in timings:
-        if len(entry) != 5:
-            raise ValueError(
-                f"timing entry {entry!r} has {len(entry)} fields, expected 5 "
-                f"(label, seconds, cap, met, required) — use record_timing(), not a raw append")
+    _check_timing_entries(timings)
     agg, order = {}, []
-    for label, dt, cap, met, required in timings:
+    for label, dt, cap, met, required, _step in timings:
         if label not in agg:
             agg[label] = [0.0, 0, cap, 0, required]
             order.append(label)
@@ -1451,6 +1527,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     # bytes still reach the same grid, so the recorded capture is byte-identical with or without
     # this. `_timing_line` is the only consumer, and it only PRINTS.
     timings = []
+    # #662 (per-step attribution): `current_step` is the `(index, label)` of the step whose waits
+    # are being recorded, and `step_wall` is the WALL time each step took. The waits alone cannot
+    # account for a session: a step also writes, pumps and snapshots, so the difference between a
+    # step's wall time and its recorded waits is the time spent doing the step itself. Both are
+    # instrumentation only — no predicate, bound or snapshot reads them.
+    current_step = None
+    step_wall = []
     t_start = time.time()
 
     def pump(sec):
@@ -1520,13 +1603,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     def tw(label, pred, sec, required=False, want=None):
         t0 = time.time()
         met = wait_for(pred, sec)
-        record_timing(timings, label, time.time() - t0, sec, met, required)
+        record_timing(timings, label, time.time() - t0, sec, met, required,
+                      step=current_step)
         return require_met(label, met, sec, required, want)
 
     def tq(label, sec, cap=10.0, required=False, want=None):
         t0 = time.time()
         met = quiet(sec, cap)
-        record_timing(timings, label, time.time() - t0, cap, met, required)
+        record_timing(timings, label, time.time() - t0, cap, met, required,
+                      step=current_step)
         return require_met(label, met, cap, required, want)
 
     def _timing_line():
@@ -1563,7 +1648,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     attr_snaps = []
     exited = False
     painted = False
-    for cmd_name, arg in steps:
+    for step_idx, (cmd_name, arg) in enumerate(steps, 1):
+        # #662: EVERY path out of a step records its wall time, including the `ctrl-c` arm's
+        # `continue`, so the attribution cannot silently drop the most expensive step. The step is
+        # named the same way `step_labels` names a snapshot, so a line and its capture agree.
+        step_key = (step_idx, f"{cmd_name} {arg}".strip())
+        current_step = step_key
+        t_step = time.time()
         if cmd_name == "paint":
             painted = tw("ready", _composer_visible, ready)
             # The paint snapshot must show the startup BANNER, not just the composer. The composer
@@ -1706,7 +1797,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             guard_met = exited or confirm
             guard_required = must_settle and require_guard
             record_timing(timings, "ctrl_c_guard", time.time() - t0_guard, exit_wait,
-                          guard_met, guard_required)
+                          guard_met, guard_required, step=current_step)
             require_met("ctrl_c_guard", guard_met, exit_wait, guard_required,
                         want="the exit, or the `Press Ctrl-C again to exit` guard row "
                              "(neither painted: the press produced no product answer)")
@@ -1768,11 +1859,16 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 # `required=False` is deliberate and NOT a tolerance: this row is graded by
                 # `require_exit_after_confirm` below, which raises with the product contract in
                 # its message. If it did not raise, `exited` is True and no flag can print.
-                record_timing(timings, "exit", time.time() - t0_exit, exit_wait, exited, False)
+                record_timing(timings, "exit", time.time() - t0_exit, exit_wait, exited, False,
+                              step=current_step)
                 require_exit_after_confirm(exited, exit_wait)
+            step_wall.append((step_key, time.time() - t_step))
+            current_step = None
             continue
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
         attr_snaps.append((f"{cmd_name} {arg}".strip(), attrs()))
+        step_wall.append((step_key, time.time() - t_step))
+        current_step = None
 
     if not exited:
         try:
@@ -1784,6 +1880,11 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
         os.close(fd)
     except Exception:
         pass
+    # #662: the per-step lines go out BEFORE the session total, so a capture's cost is readable in
+    # the order it was spent: which step, how long it took, then the waits inside it. Printed per
+    # attempt, like the session line, so a retry's spend is visible too.
+    for _line in step_timing_summary(timings, step_wall, len(steps)):
+        print(_line)
     # Printed per attempt (a retried session prints one line per attempt, which is itself a datum:
     # it shows whether the 31.4 s was spent on a run that later fell through to a retry).
     print(_timing_line())
@@ -3872,12 +3973,17 @@ def self_test():
     # the broken entries were the ones the driver writes around the policy. So the fixture here is
     # one entry of every kind a real session produces, and the line is required to render.
     mixed = []
-    record_timing(mixed, "turn_reply", 0.11, 20.0, True, True)    # met required wait
-    record_timing(mixed, "turn_idle", 0.00, 20.0, True, True)     # met required wait
+    _st = (1, "paint")
+    record_timing(mixed, "ready", 0.11, 25.0, True, True, step=_st)    # met required wait
+    record_timing(mixed, "banner", 0.00, 25.0, True, True, step=_st)   # met required wait
+    _ss = (2, "submit")
+    record_timing(mixed, "turn_reply", 0.11, 20.0, True, True, step=_ss)  # met required wait
+    record_timing(mixed, "turn_idle", 0.00, 20.0, True, True, step=_ss)   # met required wait
     for _ in range(4):
-        record_timing(mixed, "settle", 0.40, 0.6, True, False)    # repeated best-effort window
-    record_timing(mixed, "ctrl_c_guard", 0.11, 8.0, True, True)   # guard row, met
-    record_timing(mixed, "exit", 0.01, 8.0, True, False)          # exit row (graded elsewhere)
+        record_timing(mixed, "settle", 0.40, 0.6, True, False, step=_ss)  # repeated window
+    _sc = (5, "ctrl-c")
+    record_timing(mixed, "ctrl_c_guard", 0.11, 8.0, True, True, step=_sc)  # guard row, met
+    record_timing(mixed, "exit", 0.01, 8.0, True, False, step=_sc)         # exit row
     try:
         line = timing_summary(mixed, 5, 31.4)
     except Exception as e:
@@ -3885,8 +3991,8 @@ def self_test():
     else:
         # Rendered AND faithful: each label present, the repeated window collapsed with its count,
         # and the caps carried. An empty line would prove nothing.
-        missing = [lbl for lbl in ("turn_reply", "turn_idle", "settle", "ctrl_c_guard", "exit")
-                   if lbl + "=" not in line]
+        missing = [lbl for lbl in ("ready", "banner", "turn_reply", "turn_idle", "settle",
+                                   "ctrl_c_guard", "exit") if lbl + "=" not in line]
         if missing:
             bad(f"#662: the timing line dropped entries a session writes: {missing} in {line!r}")
         elif "settle=1.60sx4/0.6" not in line:
@@ -3895,6 +4001,45 @@ def self_test():
             bad(f"#662: the timing line must open with total and step count, got {line!r}")
         else:
             ok("#662: a timing line renders from every entry kind (reply, settle x4, guard, exit)")
+
+    # #662 (per-step attribution): the new contract. A session total cannot say WHICH step spent
+    # the seconds, which is why 25 of 29 captures sat at a uniform 31.3-31.9 s with no owner.
+    # These arms pin the attribution and, critically, that it does NOT pool across steps: pooling
+    # `settle` over two steps is exactly the reading the line exists to make impossible.
+    _wall = [((1, "paint"), 1.25), ((2, "submit"), 30.10), ((5, "ctrl-c"), 0.40)]
+    try:
+        _slines = step_timing_summary(mixed, _wall, 5)
+    except Exception as e:
+        bad(f"#662: per-step lines must render, got {type(e).__name__}: {e}")
+    else:
+        _joined = "\n".join(_slines)
+        if not any(l.startswith("[tui_parity_gate] step 1/5 'paint': 1.25s ") for l in _slines):
+            bad(f"#662: a step line must open with its index, label and WALL time, got {_slines!r}")
+        elif not any("step 2/5 'submit': 30.10s " in l and "settle=1.60sx4/0.6" in l
+                     for l in _slines):
+            bad(f"#662: a step line must carry the waits recorded INSIDE that step, "
+                f"got {_slines!r}")
+        elif any("step 1/5 'paint'" in l and "settle=" in l for l in _slines):
+            bad(f"#662: a step must not inherit another step's waits (pooled attribution), "
+                f"got {_slines!r}")
+        elif "ready=0.11s" not in _joined:
+            bad(f"#662: the paint step's own wait must be attributed to it, got {_slines!r}")
+        else:
+            ok("#662: per-step lines attribute each wait to the step that took it "
+               "(no pooling across steps)")
+
+    # A wait recorded OUTSIDE the step loop must still print, by name, instead of vanishing.
+    _orphan = []
+    record_timing(_orphan, "startup", 0.5, 5.0, True, False, step=None)
+    try:
+        _olines = step_timing_summary(_orphan, [], 3)
+    except Exception as e:
+        bad(f"#662: an out-of-step entry must render, got {type(e).__name__}: {e}")
+    else:
+        if any("outside any step" in l and "startup=0.50s/5.0" in l for l in _olines):
+            ok("#662: a wait recorded outside the step loop is printed, not dropped")
+        else:
+            bad(f"#662: an out-of-step wait must print by name, got {_olines!r}")
     # #662 step 2: THE SPLIT. The smaller window is only safe where a state-based wait has already
     # vouched for the frame, so the rule is pinned in all four directions. These arms exist so a
     # later "simplification" back to one number cannot pass: collapsing the split would put `key`
@@ -3969,7 +4114,7 @@ def self_test():
                        5, 1.0)
         bad("#662: a four-field timing entry must be refused, not rendered")
     except ValueError as e:
-        if "record_timing" in str(e) and "expected 5" in str(e):
+        if "record_timing" in str(e) and "expected 6" in str(e):
             ok("#662: a four-field timing entry is refused by name, naming the constructor")
         else:
             bad(f"#662: the shape failure must name the constructor and the arity, got {e!r}")
