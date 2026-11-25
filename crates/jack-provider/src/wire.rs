@@ -148,20 +148,21 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> WireRequest {
-    encode_request_with_knobs(base_url, request, thinking, None)
+    encode_request_with_knobs(base_url, request, thinking, None, None)
 }
 
 /// The one body builder behind both public encoders: [`encode_request_with_thinking`] plus the
-/// **per-call temperature** a side call states for itself (#640).
+/// **per-call** knobs a side call states for itself (#640) — its `temperature`, and its `effort`.
 ///
-/// Kept private — the two public functions are the whole surface — and `temperature: None` emits
-/// no field at all, which is why every existing caller's body stays byte-for-byte unchanged.
+/// Kept private — the public functions are the whole surface — and `None` emits no field at all,
+/// which is why every existing caller's body stays byte-for-byte unchanged.
 #[must_use]
 fn encode_request_with_knobs(
     base_url: &str,
     request: &Request,
     thinking: Option<&str>,
     temperature: Option<f64>,
+    effort: Option<&str>,
 ) -> WireRequest {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -188,9 +189,20 @@ fn encode_request_with_knobs(
     // object the wire carries — never two objects, and never one replacing the other: an effort-only
     // request is byte-identical to before, and a format-only request emits exactly the value the
     // fixture pins (`{"format": {...}}`).
+    //
+    // #640: a **per-call** effort (a side call's own, from [`CallOptions`]) rides this wire's one
+    // effort field, `output_config.effort` (#167). It wins over `request.effort` for the one call it
+    // applies to, because for that call it *is* the effort. `None` leaves the session's value
+    // untouched, so every existing caller's body is unchanged byte for byte.
     let mut output_config = serde_json::Map::new();
-    if let Some(effort) = &request.effort {
-        output_config.insert("effort".into(), json!(effort));
+    match (effort, request.effort.as_ref()) {
+        (Some(per_call), _) => {
+            output_config.insert("effort".into(), json!(per_call));
+        }
+        (None, Some(session)) => {
+            output_config.insert("effort".into(), json!(session));
+        }
+        (None, None) => {}
     }
     if let Some(format) = &request.output_format {
         output_config.insert("format".into(), format.clone());
@@ -739,6 +751,14 @@ impl Provider for AnthropicWire {
         self.quirks
     }
 
+    /// #640: this wire **does** accept a per-call effort — as `output_config: {"effort": <level>}`,
+    /// the field #167 already carries (provenance `docs/provenance/core/167-effort-flag.md`). It is
+    /// the one wire of the two where the hint is honoured, which is why the switch that changes the
+    /// rewrite ladder is allowed to change it here.
+    fn accepts_effort(&self) -> bool {
+        true
+    }
+
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         self.start(request, None, CallOptions::NONE)
     }
@@ -791,6 +811,7 @@ impl AnthropicWire {
                 &request,
                 options.thinking,
                 options.temperature(),
+                options.effort,
             )
         };
         let body = match attempt {
@@ -992,6 +1013,74 @@ mod tests {
         // The pre-existing fields are untouched by the addition.
         assert_eq!(body["max_tokens"], 32);
         assert_eq!(body["system"], json!([{ "type": "text", "text": "s" }]));
+    }
+
+    #[test]
+    fn a_per_call_effort_rides_output_config_and_wins_over_the_session() {
+        // #640: the rewrite ladder's effort rung is encoded through the SAME `output_config.effort`
+        // field #167 already carries — this wire has no second effort field, and `chat_template_kwargs`
+        // is the OTHER wire's lever, not this one's.
+        let request = probe_request();
+
+        // No effort anywhere -> no `output_config` at all (the neutral default).
+        let none: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        assert!(
+            none.get("output_config").is_none(),
+            "no effort -> no output_config: {none}"
+        );
+
+        // A per-call effort alone is emitted as the effort.
+        let per_call: Value = serde_json::from_str(
+            &encode_request_with_knobs("http://localhost", &request, None, None, Some("low")).body,
+        )
+        .unwrap();
+        assert_eq!(per_call["output_config"], json!({ "effort": "low" }));
+
+        // For the one call it applies to, the per-call value IS the effort, so it wins over the
+        // session's. Two effort fields in one body is not a shape this wire has.
+        let mut session = probe_request();
+        session.effort = Some("max".into());
+        let per_call_over_session: Value = serde_json::from_str(
+            &encode_request_with_knobs("http://localhost", &session, None, None, Some("low")).body,
+        )
+        .unwrap();
+        assert_eq!(
+            per_call_over_session["output_config"],
+            json!({ "effort": "low" })
+        );
+
+        // And with no per-call value the session's own effort is untouched by this change.
+        let session_only: Value =
+            serde_json::from_str(&encode_request("http://localhost", &session).body).unwrap();
+        assert_eq!(session_only["output_config"], json!({ "effort": "max" }));
+    }
+
+    #[test]
+    fn the_effort_rung_keeps_the_ladder_shape_off_this_wire() {
+        // The rewrite ladder's thinking rung is `(true, 20_000)` under the switch, so the body it
+        // encodes must be the ordinary Messages body plus the effort — not a chat-template body.
+        // This is the cross-wire guard: the ladder is shared, the ENCODING is per wire.
+        let request = probe_request();
+        let options = CallOptions::side_with_effort("enabled", 3, "low");
+        let body: Value = serde_json::from_str(
+            &encode_request_with_knobs(
+                "http://localhost",
+                &request,
+                options.thinking,
+                options.temperature(),
+                options.effort,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(body["thinking"], json!({ "type": "enabled" }));
+        assert_eq!(body["output_config"], json!({ "effort": "low" }));
+        assert_eq!(body["temperature"], json!(0.3));
+        assert!(
+            body.get("chat_template_kwargs").is_none(),
+            "chat_template_kwargs belongs to the other wire: {body}"
+        );
     }
 
     #[test]
