@@ -1719,6 +1719,23 @@ pub async fn run_interactive(
                 agent_config.model.clone(),
             )) as Arc<dyn jack_core::planner::PlannerSplit>
         });
+    // #640 item 1: arm the reasoning agent's producer on the INTERACTIVE path too. The two drivers
+    // must arm it identically — a window built in one and not the other is how the switch came to
+    // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
+    // the session's own.
+    let reasoning = crate::turn::reasoning_window(
+        // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
+        // shares its provider across consults and so takes an `Arc`. Converting here keeps the
+        // `SharedProvider` wrapper (which forwards the attempt tag) instead of unwrapping it.
+        Arc::from(crate::subagents::shared_provider(provider.clone())),
+        agent_config.model.clone(),
+        &config_home,
+    );
+    // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
+    // Same announcement as the `-p` driver, at the same moment, for the same reason.
+    if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
+        eprintln!("reasoning agent: {problem}");
+    }
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1783,7 +1800,10 @@ pub async fn run_interactive(
     // are summed from here, so `duration_api_ms` and `usage` are the run tree's totals.
     .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage))
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
-    .with_criteria_deriver(Some(criteria_deriver));
+    .with_criteria_deriver(Some(criteria_deriver))
+    // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
+    // `JACK_REASONING_AGENT` is off, so the shipped interactive path is unchanged.
+    .with_reasoning(reasoning);
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice printed before the screen is the only warning, and
     // the turn path stays byte-identical.

@@ -530,25 +530,61 @@ pub const VERIFY_SITUATION_STATED: &str = "verify axis C";
 /// teaching: it must never become a lesson's trigger.
 pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 
-/// Which member of the **closed** list a failure belongs to, or `""` when none does (§5.4, §5.5).
+/// Which member of the **closed** list a failed tool call belongs to, or `""` when none does
+/// (§5.4, §5.5).
 ///
-/// The search is over [`recovery_situations`], the one projected list, so this function cannot
-/// recognise a situation the rule could not then match. A failure outside the list — a plain nonzero
-/// exit, say — answers `""` and makes the rule **inert** on that decision, which is §5.5's third
-/// state and is recorded rather than silently read as "the rule ran and changed nothing".
+/// The input is a [`crate::tool_failure::FailureClass`] tag — that is what the call site has and
+/// the only thing it has. The output is a member of [`recovery_situations`] or `""`, never a
+/// non-member, so this function cannot recognise a situation the rule could not then match.
 ///
-/// Hyphens are normalised to spaces before the search because the two spellings in the tree differ:
-/// [`crate::degenerate::DegenerateClass::log_tag`] writes `invalid-tool-call` while
-/// [`crate::degenerate::DegenerateClass::situation_phrase`] writes `invalid tool call`, and both
-/// reach this function as failure text.
+/// ## Why this is a table and not a text search
+///
+/// It used to search the failure text for a situation phrase by substring, which was inert in
+/// production and could only ever mislabel: the two closed vocabularies share no names. The
+/// failure tags name *how a call failed* (`timeout`, `permission`, `file-not-found` — thirteen of
+/// them, `tool_failure.rs:87-104`), while the situations name *what went wrong with a reply* (the
+/// six degenerate classes) or *which verification axis failed* (four). Measured against each other
+/// the overlap is **one** entry, not thirteen. A substring rule therefore answered `""` for every
+/// real tag, so `SituationRule::On` never had a situation to match and the switch changed nothing
+/// either way — inert and invisible, which is the one failure mode §5.5 exists to prevent.
+///
+/// ## The mapping, including the tags that have none
+///
+/// One tag is the same event under two vocabularies and is mapped:
+///
+/// * `invalid-arguments` → [`SITUATION_INVALID_TOOL_CALL`]. Both mean the call could not start
+///   because its arguments were missing or did not parse.
+///
+/// The remaining twelve are **deliberately unmapped**, and answering `""` for them is the honest
+/// answer rather than a gap to be closed by inventing a relation. They fall back to the #570
+/// ranking, which is what an unmapped failure did before this rule existed:
+///
+/// * `timeout`, `cancelled`, `permission`, `confinement`, `file-not-found`, `dispatch-refused`,
+///   `hook-blocked`, `child-bound`, `read-budget`, `verification-budget`, `nonzero-exit:<n>`,
+///   `other` — a call that failed to run, or ran and exited nonzero. None of the ten situations
+///   describes that: the degenerate classes are about a *reply*, and the verify axes are about a
+///   *judged requirement*. `unavailable` is named here on purpose: it reads like
+///   [`SITUATION_VERIFY_UNAVAILABLE`] and is not it — that one means the judge could not be
+///   reached (a harness fault, excluded from teaching by §5.4), this one means the tool was not
+///   advertised.
+///
+/// `nonzero-exit:<n>` shares the `nonzero-exit` stem, so the table matches the stem rather than the
+/// whole tag; the exit code never changes which situation a failure is.
 #[must_use]
-pub fn recovery_situation_for(failure: &str) -> &'static str {
-    let haystack = failure.to_lowercase().replace('-', " ");
-    recovery_situations()
-        .into_iter()
-        .find(|situation| haystack.contains(&situation.to_lowercase()))
-        .unwrap_or("")
+pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
+    let tag = failure_tag.trim();
+    match tag {
+        crate::tool_failure::TAG_INVALID_ARGUMENTS => SITUATION_INVALID_TOOL_CALL,
+        // The other twelve tags have no situation — see the table above. Listed as a catch-all so
+        // a FOURTEENTH tag added later also answers `""` rather than panicking or guessing.
+        _ => "",
+    }
 }
+
+/// The closed list's spelling of "the call's arguments did not parse". Kept as a named constant
+/// because [`recovery_situation_for`] and its test both refer to the same member, so a literal
+/// could drift from [`crate::degenerate::DegenerateClass::situation_phrase`] silently.
+pub const SITUATION_INVALID_TOOL_CALL: &str = "invalid tool call";
 
 /// The steer one recovery verdict becomes, or `None` when the verdict picks nothing.
 ///
@@ -1367,6 +1403,40 @@ impl ReasoningWindow {
     #[must_use]
     pub fn settings(&self) -> ReasoningSettings {
         self.settings
+    }
+
+    /// **Report a seed that is present but unusable** (#640 item 3), or `None` when the scope is
+    /// either fine or simply empty.
+    ///
+    /// This exists because the two failure modes look identical from the outside. A hand-placed
+    /// seed holding a generation line and **no** pointer line loads as empty, so the run spends zero
+    /// calls and reads exactly like "the switch is off" or "there are no lessons". An experiment
+    /// then reports "no effect" with full confidence. The gate is on in that situation, so the seed
+    /// is supposed to be live; saying so loudly is the only thing that distinguishes the two.
+    ///
+    /// `None` when the gate is off (nothing is expected to load), when the scope holds nothing at
+    /// all (the ordinary cold start), or when the store cannot be read (reported by the consult
+    /// path, not here).
+    #[must_use]
+    pub fn seed_problem(&self) -> Option<String> {
+        if !self.settings.is_on() {
+            return None;
+        }
+        match LessonSet::load_seeded(self.store.as_ref(), self.scope.clone()) {
+            // A cold scope (no generations, no pointer) is the ordinary starting state, not a
+            // fault: `load_seeded` answers the empty set there and that is fine.
+            Ok(_) => None,
+            Err(err @ StoreError::SeedWithoutPointer { .. }) => {
+                Some(format!("{err} (scope {})", self.scope.lesson_domain()))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The `(project, role, domain)` this window reads under.
+    #[must_use]
+    pub fn scope(&self) -> &LessonScope {
+        &self.scope
     }
 
     /// Consult the domain for one done-or-continue decision.
@@ -5529,6 +5599,17 @@ pub enum StoreError {
         /// The number the pointer named.
         gen: u64,
     },
+    /// A seed holds at least one generation but **no pointer**, so nothing would be live and
+    /// [`LessonSet::load_seeded`] would answer the empty set. Refused loudly (#640): a hand-placed
+    /// seed is two lines, and the second one missing is the easiest way to lose a day to a silent
+    /// no-op — the run would spend zero calls and read as "no effect".
+    ///
+    /// Distinct from a cold scope, which holds **no** generations and no pointer and is the
+    /// ordinary starting state, not a fault.
+    SeedWithoutPointer {
+        /// The scope.
+        scope: String,
+    },
     /// A compare-and-set commit found the pointer already moved. The adoption path commits only
     /// against the live generation its paired trial measured, so a peer lane moving the pointer
     /// makes this lane's candidate stale: it is kept and numbered, not adopted (§6.4 S4).
@@ -5588,6 +5669,13 @@ impl std::fmt::Display for StoreError {
                 write!(
                     f,
                     "generation {gen} is already stored for {scope}, and numbers are never reused"
+                )
+            }
+            Self::SeedWithoutPointer { scope } => {
+                write!(
+                    f,
+                    "the lesson seed for {scope} holds a generation but no pointer, so nothing \
+                     would be live and the run would spend zero calls; add the pointer line"
                 )
             }
         }
@@ -6296,6 +6384,37 @@ impl LessonSet {
             best: Some(pointer.best),
             lessons: generation.lessons,
         })
+    }
+
+    /// **Load a SEEDED set, refusing a seed that carries no pointer** (#640).
+    ///
+    /// [`Self::load`] answers the empty set when the scope has no pointer, which is right for a
+    /// lane that has never learned anything — but it is the wrong answer for a seed **installed by
+    /// hand**, and wrong in the worst way: a seed file that holds a generation line and no pointer
+    /// line loads as empty, [`crate::reasoning::ReasoningWindow::consult_recovery`] then answers
+    /// `None`, and the run spends zero calls. That is indistinguishable from "the switch is off"
+    /// or "there are no lessons", so an experiment reads as "no effect" with full confidence while
+    /// the mechanism was never reached.
+    ///
+    /// The two states are therefore separated: generations present with **no** pointer is a
+    /// malformed seed and is an error here; nothing present at all is still the ordinary empty set.
+    ///
+    /// This is deliberately a separate constructor rather than a change to [`Self::load`]:
+    /// a generation without a pointer is a **legitimate** state elsewhere in this module — it is
+    /// exactly what a trial candidate is before adoption ([`Self::from_generation`], `§6.4`) — so
+    /// turning that into a load-time error would break the trial path to catch a seed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::SeedWithoutPointer`] when the scope holds generations but no pointer names a
+    /// live one, or the store could not be read / its pointer names a missing generation.
+    pub fn load_seeded(store: &dyn LessonStorage, scope: LessonScope) -> Result<Self, StoreError> {
+        if store.pointer(&scope)?.is_none() && !store.generations(&scope)?.is_empty() {
+            return Err(StoreError::SeedWithoutPointer {
+                scope: scope.lesson_domain(),
+            });
+        }
+        Self::load(store, scope)
     }
 
     /// **Load a stored generation by number** — the trial's door (G1).
@@ -11988,6 +12107,83 @@ mod tests {
         assert_eq!(store.writes(), 0, "loading never writes");
     }
 
+    /// #640 item 3: a seed with a generation and **no pointer** is refused loudly rather than
+    /// loading as empty.
+    ///
+    /// This is the defect the design note calls out as the easiest way to lose a day: with the
+    /// pointer line missing, [`LessonSet::load`] answers the empty set, `consult_recovery` returns
+    /// `None`, and the run spends zero calls — indistinguishable from "the switch is off". The
+    /// experiment then reports "no effect" with full confidence.
+    ///
+    /// The contrast arms matter as much as the error: an **empty** scope is still the ordinary cold
+    /// start and must NOT be an error, or every first run would fail.
+    #[test]
+    fn a_seed_without_a_pointer_is_refused_while_an_empty_scope_is_not() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        // A generation, and deliberately NO pointer: the malformed-seed shape.
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+
+        let refused = LessonSet::load_seeded(&store, scope.clone());
+        assert!(
+            matches!(refused, Err(StoreError::SeedWithoutPointer { .. })),
+            "a generation with no pointer must be refused, not loaded as empty: {refused:?}"
+        );
+        // The message has to name the scope, because the operator's next act is to find the file.
+        let message = refused.unwrap_err().to_string();
+        assert!(
+            message.contains(&scope.lesson_domain()),
+            "the error must name the scope so the seed can be found: {message}"
+        );
+
+        // The plain loader still answers empty for the same store: the strictness is a SEED rule,
+        // not a change to the trial path (a candidate generation has no pointer until adoption).
+        assert!(
+            LessonSet::load(&store, scope.clone())
+                .expect("load still tolerates a pointerless generation")
+                .is_empty(),
+            "the trial path must keep tolerating a candidate with no pointer"
+        );
+
+        // A cold scope — nothing at all — is NOT a problem, in either constructor.
+        let cold = store_scope();
+        let empty_store = MemoryLessonStore::new();
+        let cold_set = LessonSet::load_seeded(&empty_store, cold)
+            .expect("a scope that has never learned anything is not a seed fault");
+        assert!(cold_set.is_empty(), "and it is the empty set");
+        assert_eq!(cold_set.generation(), None);
+    }
+
+    /// #640 item 3: [`ReasoningWindow::seed_problem`] reports only when the gate is ON — an
+    /// ordinary launch must print nothing, because it has no seed to be wrong about.
+    #[test]
+    fn the_seed_problem_is_silent_with_the_gate_off() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+
+        let window = ReasoningWindow::new(
+            // No route is scripted: `seed_problem` decides from the store alone and must never
+            // reach a model, so a provider that would refuse any call is the right witness.
+            Arc::new(SideProvider::new(Vec::new())),
+            "window-model",
+            Box::new(TokenOverlap),
+            Arc::new(store),
+            scope,
+            // Gate OFF: the malformed seed is not this run's business.
+            ReasoningSettings::default(),
+        );
+        assert_eq!(
+            window.seed_problem(),
+            None,
+            "with the gate off nothing is expected to load, so a broken seed must not be reported"
+        );
+    }
+
     /// §6.4 point 3: while the pointer still names the loaded generation the reload is UNCHANGED
     /// and reads only the pointer. The in-memory set stands — which is what keeps the per-choice
     /// path a slice iteration.
@@ -16690,20 +16886,54 @@ mod tests {
     /// normalisation is asserted because both spellings reach this function in the tree.
     #[test]
     fn a_failure_is_placed_in_the_closed_list_or_answers_empty() {
+        // The ONE tag that maps: the same event under two vocabularies. Both were already in the
+        // tree — the failure side spelled it `invalid-arguments`, the situation side
+        // `invalid tool call` — and until #640 nothing joined them.
         assert_eq!(
-            recovery_situation_for("repetition loop detected"),
-            "repetition loop"
-        );
-        assert_eq!(
-            recovery_situation_for("invalid-tool-call"),
+            recovery_situation_for(crate::tool_failure::TAG_INVALID_ARGUMENTS),
             "invalid tool call",
-            "the log tag's hyphens normalise to the phrase's spaces"
         );
-        assert_eq!(
-            recovery_situation_for("Exit code 2: command not found"),
-            "",
-            "a failure outside the list makes the rule inert rather than guessing a situation"
-        );
+
+        // Every OTHER real tag answers `""`. This is the assertion the old substring rule could not
+        // have made, and the reason the situation switch was inert in production: the two closed
+        // vocabularies share no name, so searching one for the other always found nothing.
+        for tag in [
+            crate::tool_failure::TAG_TIMEOUT,
+            "cancelled",
+            "permission",
+            "confinement",
+            "file-not-found",
+            "dispatch-refused",
+            "hook-blocked",
+            "unavailable",
+            "child-bound",
+            "read-budget",
+            "verification-budget",
+            "other",
+        ] {
+            assert_eq!(
+                recovery_situation_for(tag),
+                "",
+                "`{tag}` names how a CALL failed, which no reply- or axis-situation describes; \
+                 it must fall through to the #570 ranking rather than be forced into the list"
+            );
+        }
+
+        // A nonzero exit carries its code; the stem is what decides, so the code never changes the
+        // answer.
+        assert_eq!(recovery_situation_for("nonzero-exit:2"), "");
+        assert_eq!(recovery_situation_for("nonzero-exit:127"), "");
+
+        // Whatever the mapping answers must be a MEMBER of the closed list or empty — otherwise the
+        // rule could be told a situation it could never then match.
+        let situations = recovery_situations();
+        for tag in [crate::tool_failure::TAG_INVALID_ARGUMENTS, "timeout", ""] {
+            let situation = recovery_situation_for(tag);
+            assert!(
+                situation.is_empty() || situations.contains(&situation),
+                "`{tag}` mapped to {situation:?}, which is not in the closed list"
+            );
+        }
     }
 
     /// §13.1: the recovery domain is off by default and off raises **no choice** — so nothing is

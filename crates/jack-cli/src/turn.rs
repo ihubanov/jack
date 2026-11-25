@@ -149,6 +149,85 @@ pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::Pro
     Ok(provider)
 }
 
+/// The lesson store's directory under the config home (#640).
+///
+/// Mirrors [`jack_core::reasoning::LESSONS_DIR`], which is the constant the store itself uses, so
+/// there is one spelling of where lessons live and the CLI cannot point somewhere the store does
+/// not read.
+pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf {
+    config_home.join(jack_core::reasoning::LESSONS_DIR)
+}
+
+/// The `(project, role)` a run reads its lessons under (#640).
+///
+/// Project is the workspace directory's name and role is the lane name when the fleet set one
+/// (`JACK_SAGE_ROLE`, the same reader `sage_role` uses), else `actor`. The role is *not* taken from
+/// the reasoning domain: scope is `(project, role, domain)` and the domain is the recovery domain,
+/// so folding the two together would leave the role unimplemented.
+///
+/// `actor` is the default because it names what the arm actually is — the agent taking the actions.
+/// Design note §3.2 puts the scope in the arm name; until the harness owns that partition, an
+/// ordinary launch must still resolve to ONE predictable scope, or a hand-placed seed is only found
+/// by a name some other document happens to know.
+fn reasoning_scope(cwd: &std::path::Path) -> jack_core::reasoning::LessonScope {
+    let project = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("jack")
+        .to_string();
+    let role = std::env::var("JACK_SAGE_ROLE")
+        .ok()
+        .map(|role| role.trim().to_string())
+        .filter(|role| !role.is_empty())
+        .unwrap_or_else(|| "actor".to_string());
+    jack_core::reasoning::LessonScope {
+        project,
+        role,
+        domain: jack_core::reasoning::RECOVERY_DOMAIN_ID.to_string(),
+    }
+}
+
+/// Build this run's reasoning window (#640 item 1) — or `None`, which is every ordinary launch.
+///
+/// ## Why this function had to exist
+///
+/// Before it, `Agent::with_reasoning` was called only from tests and `ReasoningSettings::from_env`
+/// had **no production caller**, so `JACK_REASONING_AGENT=on` armed nothing and every arm of the
+/// recovery A/B collapsed to "agent off". The switch was readable but unread.
+///
+/// ## The shape
+///
+/// The window is built **always** (it is cheap: a provider handle, a matcher, a store handle, and
+/// the resolved switches) and the gate is decided by the settings inside it. Arming it with the gate
+/// off is still byte-identical, because [`jack_core::reasoning::ReasoningWindow::consult_recovery`]
+/// returns before reading the store when the gate is off — so there is one code path here, not two
+/// that could diverge.
+///
+/// The store is the durable [`jack_core::reasoning::LessonFileStore`] under the config home, so a
+/// seed placed by hand or by an adapter is what the run reads. A store that cannot be opened is not
+/// fatal: lessons are an optimisation, and a session that refused to start because a lessons
+/// directory was unreadable would be a worse failure than a session with no lessons.
+pub(crate) fn reasoning_window(
+    provider: Arc<dyn Provider>,
+    model: impl Into<String>,
+    config_home: &std::path::Path,
+) -> Option<jack_core::reasoning::ReasoningWindow> {
+    let settings = jack_core::reasoning::ReasoningSettings::from_env();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let scope = reasoning_scope(&cwd);
+    Some(jack_core::reasoning::ReasoningWindow::new(
+        provider,
+        model,
+        Box::new(jack_core::reasoning::TokenOverlap),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons_root(
+            config_home,
+        ))),
+        scope,
+        settings,
+    ))
+}
+
 /// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
 /// `UserPromptSubmit`.
 ///
@@ -3104,6 +3183,26 @@ async fn prepare(
                 agent_config.model.clone(),
             )) as Arc<dyn jack_core::planner::PlannerSplit>
         });
+    // #640 item 1: arm the reasoning agent's producer on the SHIPPED path. `--print` is the driver
+    // the bench adapter runs, so without this line every arm of the recovery experiment is "agent
+    // off" no matter what `JACK_REASONING_AGENT` says. Built before `agent_config` moves so the
+    // window's model is read from the session's own config and can never be a model this run was
+    // not configured to call.
+    let reasoning = reasoning_window(
+        // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
+        // shares its provider across consults and so takes an `Arc`. Converting here keeps the
+        // `SharedProvider` wrapper (which forwards the attempt tag) instead of unwrapping it.
+        Arc::from(crate::subagents::shared_provider(provider.clone())),
+        agent_config.model.clone(),
+        &config_home,
+    );
+    // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
+    // Announced once, at launch, because by the time the choice fires the run cannot tell the two
+    // apart — and an experiment that thinks its seed loaded would report "no effect" with full
+    // confidence. Silent when the switch is off or the scope is simply empty.
+    if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
+        eprintln!("reasoning agent: {problem}");
+    }
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -3181,7 +3280,11 @@ async fn prepare(
     .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage))
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
     // changes nothing for a run that has not opted in.
-    .with_criteria_deriver(Some(criteria_deriver));
+    .with_criteria_deriver(Some(criteria_deriver))
+    // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
+    // `JACK_REASONING_AGENT` is off — `consult_recovery` returns before reading the store, so an
+    // ordinary launch is byte-identical to the one that ran before this line existed.
+    .with_reasoning(reasoning);
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
     // path stays byte-identical.
