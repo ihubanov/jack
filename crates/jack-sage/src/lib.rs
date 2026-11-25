@@ -131,7 +131,8 @@ pub use submit_class::{
 pub use wire::{
     configured_embed_target, configured_rerank_target, domain_for_memory_type, ensure_agent_key,
     evidence_enabled, evidence_enabled_from, facts_domain, federation_scope, federation_scope_from,
-    observations_domain, replaces_enabled, replaces_enabled_from, signed_message,
+    observations_domain, recall_dedupe_enabled, recall_dedupe_enabled_from, replaces_enabled,
+    replaces_enabled_from, signed_message,
     split_base_domain, split_domain, tasks_domain, EmbedRequest, EmbedResponse, Enrollment,
     HttpSageConfig, HttpSageTransport, MemoryQueryRequest, RecallLane, ReplacementDecider,
     ReplacementOutcome, SageSigner, SignedHeaders, WireFiltered, WireMemoryRecord,
@@ -141,6 +142,7 @@ pub use wire::{
     HELD_STATUS_FILTER, HYBRID_PATH, MAX_EVIDENCE_BYTES, MEMORY_PATH, OBSERVATIONS_LEAF,
     OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER,
     OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, RECALL_MODE_HYBRID, RECALL_MODE_KEYWORD,
-    RECALL_MODE_SEMANTIC, REGISTER_PATH, REPLACEMENT_POLL_MS, REPLACES_ENV, SUBMIT_PATH,
+    RECALL_DEDUPE_ENV, RECALL_MODE_SEMANTIC, REGISTER_PATH, REPLACEMENT_POLL_MS, REPLACES_ENV,
+    SUBMIT_PATH,
     TASKS_LEAF,
 };

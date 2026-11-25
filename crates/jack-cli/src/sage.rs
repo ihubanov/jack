@@ -710,6 +710,69 @@ impl SageTransport for CliTransport {
 #[derive(Debug, Clone)]
 pub(crate) struct SageSurface {
     sage: HookedSage<CliTransport>,
+    /// #690: this turn's answered recalls, keyed on the request that produced them. Shared across
+    /// the `Clone`s (the tool set and the decisions tier each hold one) so the saving is real, and
+    /// cleared by [`SageSurface::begin_turn`] so no answer outlives the turn that paid for it.
+    recall_cache: Arc<RecallCache>,
+    /// Whether the dedupe arm is on. Resolved once from `JACK_SAGE_RECALL_DEDUPE` at construction
+    /// (default OFF), so the arm is a per-surface fact rather than a per-call env read, and a test
+    /// can force either arm without racing the process environment.
+    dedupe: bool,
+}
+
+/// #690: the turn-scoped memo behind the dedupe arm.
+///
+/// Keyed on the **whole** recall request (every field that can change the answer), so two requests
+/// that differ in `top_k`, floor, domain, scope or federation can never share an entry. The map is
+/// bounded because a runaway turn must not become a leak; on overflow it is cleared rather than
+/// evicted one by one, which keeps the turn boundary the only thing that decides freshness.
+#[derive(Debug, Default)]
+struct RecallCache {
+    answered: std::sync::Mutex<std::collections::HashMap<String, RecallOutcome>>,
+}
+
+/// The most requests one turn may memoise before the map is dropped wholesale.
+const RECALL_CACHE_MAX: usize = 64;
+
+impl RecallCache {
+    /// The answer already bought for `key` this turn, if any.
+    fn get(&self, key: &str) -> Option<RecallOutcome> {
+        self.answered.lock().ok()?.get(key).cloned()
+    }
+
+    /// Remember `outcome` for `key`. A poisoned lock simply drops the entry.
+    fn put(&self, key: String, outcome: &RecallOutcome) {
+        if let Ok(mut map) = self.answered.lock() {
+            if map.len() >= RECALL_CACHE_MAX {
+                map.clear();
+            }
+            map.insert(key, outcome.clone());
+        }
+    }
+
+    /// Forget every answer — the turn boundary.
+    fn clear(&self) {
+        if let Ok(mut map) = self.answered.lock() {
+            map.clear();
+        }
+    }
+}
+
+/// #690: the cache-key tag for the mid-turn / decisions-tier lane. A distinct tag from the
+/// tool lane, so the two can never read each other's entries even on the same text.
+const MID_TURN: &str = "mid_turn";
+
+/// #690: the cache-key tag for the model-facing `sage_recall` tool lane.
+const RECALL_TOOL: &str = "tool";
+
+/// #690: may `outcome` be memoised for the rest of the turn?
+///
+/// A **degraded** answer is deliberately never cached: `degradation_note()` means "the node could
+/// not be asked", which is a fact about this moment rather than about the store, and replaying it
+/// would hide a recovery on the very next step. Every other outcome — including `Empty` and
+/// `Withheld` — is a real answer *about the store* and is safe to serve again within the turn.
+fn recall_cacheable(outcome: &RecallOutcome) -> bool {
+    outcome.degradation_note().is_none()
 }
 
 /// The ONE line [`SageSurface::enroll`] prints for a registration outcome, or `None` to stay
@@ -798,7 +861,11 @@ impl SageSurface {
         if let Some(role) = sage_role() {
             sage = sage.with_domain(role);
         }
-        Self { sage }
+        Self {
+            sage,
+            recall_cache: Arc::new(RecallCache::default()),
+            dedupe: jack_sage::recall_dedupe_enabled(),
+        }
     }
 
     /// Build the surface over the **live** SAGE wire when `JACK_SAGE_URL` is configured; otherwise
@@ -1174,6 +1241,8 @@ impl SageSurface {
     fn wrap(transport: CliTransport) -> Self {
         Self {
             sage: HookedSage::new(transport),
+            recall_cache: Arc::new(RecallCache::default()),
+            dedupe: jack_sage::recall_dedupe_enabled(),
         }
     }
 
@@ -1234,10 +1303,25 @@ impl SageSurface {
                 } else {
                     staged.note.clone()
                 };
+                // #690: a write can change what a recall answers, so the turn's memo goes —
+                // otherwise a repeat query would be served a pre-write answer that no longer
+                // describes the store.
+                self.recall_cache.clear();
                 Outcome::ok_with_data(note, data)
             }
             Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
         }
+    }
+
+    /// #690: start a new turn — the dedupe arm's memo is scoped to one turn, so no answer
+    /// outlives the step that paid for it and a later turn always sees a fresh store.
+    ///
+    /// Gated with its only callers, both in the `live-transport`-gated `turn.rs`: a default build
+    /// compiles neither, so an ungated method here is dead code and `-D warnings` (CI's
+    /// `cargo clippy --all-targets`) rejects it.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn begin_turn(&self) {
+        self.recall_cache.clear();
     }
 
     /// Recall through `jack-sage`, preserving the empty-vs-broken discriminator.
@@ -1247,6 +1331,16 @@ impl SageSurface {
     /// [`SageError`] iff the recall is **broken**; an empty store is `Ok(RecallOutcome::Empty)`
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
+        // #690: with the dedupe arm on, an identical mid-turn query inside this turn is answered
+        // from the answer already bought instead of buying a second embed + hybrid round-trip.
+        // Keyed on the exact query text this lane would send, so nothing is merged that the node
+        // would have treated as a different question.
+        let query_key = format!("{MID_TURN}\u{1f}{query}");
+        if self.dedupe {
+            if let Some(hit) = self.recall_cache.get(&query_key) {
+                return Ok(hit);
+            }
+        }
         // #436: take the sidecar-log snapshot BEFORE the call, so the witness can only see what
         // this recall made the node do.
         let watch = crate::sage_node::rerank_watch_start();
@@ -1281,6 +1375,11 @@ impl SageSurface {
         // costs no rerank call, so the check cannot time out and cannot contend with the recall it
         // is describing — which is exactly what the old re-score probe did under load.
         attach_rerank_witness(&mut outcome, watch.as_ref());
+        // #690: memoise the answer for the rest of this turn — but never a degraded one, whose
+        // "the node could not be asked" is a fact about this moment and not about the store.
+        if self.dedupe && recall_cacheable(&outcome) {
+            self.recall_cache.put(query_key, &outcome);
+        }
         Ok(outcome)
     }
 
@@ -1293,12 +1392,38 @@ impl SageSurface {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_recall: invalid input: {err}")),
         };
+        // #690: with the dedupe arm on, an identical tool recall already answered in this turn
+        // is rendered from the memo. The key is the WHOLE request (top_k, floor, domain, scope
+        // and federation included), so only a request the node would have answered identically
+        // can ever hit, and the cached outcome already carries its rerank witness because it is
+        // memoised after the witness is attached below.
+        let tool_key = if self.dedupe {
+            serde_json::to_string(&request)
+                .ok()
+                .map(|body| format!("{RECALL_TOOL}\u{1f}{body}"))
+        } else {
+            None
+        };
+        if let Some(key) = &tool_key {
+            if let Some(hit) = self.recall_cache.get(key) {
+                let content = hit.render();
+                let data = recall_json(&Ok(hit));
+                return Outcome::ok_with_data(content, data);
+            }
+        }
         // #451: the same sidecar-log snapshot the mid-turn recall takes, so a model-facing
         // recall reports an RRF fallback in its own result rather than leaving it to `--debug`.
         let watch = crate::sage_node::rerank_watch_start();
         match self.sage.recall_request(&request) {
             Ok(mut outcome) => {
                 attach_rerank_witness(&mut outcome, watch.as_ref());
+                // #690: memoise AFTER the witness, so a later hit renders byte-identically.
+                // A degraded answer is never memoised (`recall_cacheable`).
+                if let Some(key) = tool_key {
+                    if recall_cacheable(&outcome) {
+                        self.recall_cache.put(key, &outcome);
+                    }
+                }
                 let content = outcome.render();
                 let data = recall_json(&Ok(outcome));
                 Outcome::ok_with_data(content, data)
@@ -1317,7 +1442,13 @@ impl SageSurface {
     /// [`SageError`] when the node is unreachable or refuses the write.
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
-        self.sage.client().commit_remember(request)
+        let committed = self.sage.client().commit_remember(request);
+        if committed.is_ok() {
+            // #690: the store just changed, so nothing recalled before this commit may be
+            // replayed from the turn's memo.
+            self.recall_cache.clear();
+        }
+        committed
     }
 
     /// #488: **stage** a harness-derived fact on the same buffer `remember_fact` uses; the
@@ -1328,7 +1459,12 @@ impl SageSurface {
     /// [`SageError`] when the node is unreachable or refuses the staging call.
     #[cfg(feature = "live-transport")]
     pub(crate) fn stage_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
-        self.sage.client().remember(request).map(|_| ())
+        let staged = self.sage.client().remember(request).map(|_| ());
+        if staged.is_ok() {
+            // #690: see `commit_remember` — a stage can be what a later recall returns.
+            self.recall_cache.clear();
+        }
+        staged
     }
 
     /// §13.8: commit every fact the model staged this turn, returning how many landed.
@@ -1338,7 +1474,12 @@ impl SageSurface {
     /// The first submit failure (the buffer is drained either way).
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
-        self.sage.client().commit_staged()
+        let committed = self.sage.client().commit_staged();
+        if committed.is_ok() {
+            // #690: the turn's staged facts just became durable, so the memo is stale.
+            self.recall_cache.clear();
+        }
+        committed
     }
 
     /// §13.8: drop every fact staged this turn (an unverified turn commits nothing).
@@ -2741,6 +2882,87 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #690: a minimal envelope, so the memo tests can build answers without a node.
+    fn envelope(query_failed: bool) -> jack_sage::RecallEnvelope {
+        jack_sage::RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "hybrid".to_string(),
+            semantic_degraded: false,
+            query_failed,
+            rerank_note: None,
+        }
+    }
+
+    /// #690: an answer bought once is served again inside the same turn, and the turn boundary
+    /// (`clear`) is what stops it outliving the turn that paid for it.
+    #[test]
+    fn the_turn_memo_answers_a_repeat_and_forgets_it_at_the_turn_boundary() {
+        let cache = RecallCache::default();
+        let key = format!("{MID_TURN}\u{1f}what did we decide about the index");
+        let answer = RecallOutcome::from_envelope(envelope(false));
+        assert!(cache.get(&key).is_none(), "a cold turn has no answer");
+
+        cache.put(key.clone(), &answer);
+        assert_eq!(
+            cache.get(&key),
+            Some(answer),
+            "the same key must be answered from the memo"
+        );
+
+        cache.clear();
+        assert!(
+            cache.get(&key).is_none(),
+            "a new turn must not be served the previous turn's answer"
+        );
+    }
+
+    /// #690: distinct keys never share an entry — the memo is keyed per lane and per request, so
+    /// a tool recall and a mid-turn recall of the same text stay separate answers.
+    #[test]
+    fn the_turn_memo_never_merges_two_different_requests() {
+        let cache = RecallCache::default();
+        let mid = format!("{MID_TURN}\u{1f}same text");
+        let tool = format!("{RECALL_TOOL}\u{1f}same text");
+        let answer = RecallOutcome::from_envelope(envelope(false));
+        cache.put(mid.clone(), &answer);
+        assert!(cache.get(&tool).is_none(), "lanes must not share an entry");
+    }
+
+    /// #690: a **degraded** answer is never memoised. "The node could not be asked" is a fact
+    /// about this moment, and replaying it would hide a recovery on the very next step.
+    #[test]
+    fn a_degraded_answer_is_never_memoised() {
+        let healthy = RecallOutcome::from_envelope(envelope(false));
+        assert!(
+            recall_cacheable(&healthy),
+            "an empty answer is still a real answer about the store"
+        );
+        let degraded = RecallOutcome::from_envelope(envelope(true));
+        assert!(
+            !recall_cacheable(&degraded),
+            "a degraded answer must never be replayed"
+        );
+    }
+
+    /// The memo is bounded: a runaway turn drops it wholesale rather than growing without limit.
+    #[test]
+    fn the_turn_memo_is_bounded() {
+        let cache = RecallCache::default();
+        let answer = RecallOutcome::from_envelope(envelope(false));
+        for i in 0..(RECALL_CACHE_MAX + 8) {
+            cache.put(format!("k{i}"), &answer);
+        }
+        let held = cache.answered.lock().map(|m| m.len()).unwrap_or(0);
+        assert!(
+            held <= RECALL_CACHE_MAX,
+            "the memo must not grow past its bound, held {held}"
+        );
+    }
 
     /// #523: the node's 201 `pending_review` answer must be surfaced once, plainly, on a node
     /// this install did not initialize — the defect was that it read as success and stayed
