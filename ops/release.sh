@@ -20,6 +20,7 @@
 #
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
+#                  [--print-stamp]
 #                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
 #                  [--hunch PATH] [--no-hunch] [--require-bundle]
 #                  [--python-runtime PATH] [--no-python-runtime]
@@ -105,6 +106,7 @@ while [ $# -gt 0 ]; do
         --no-python-runtime) NO_PYTHON_RUNTIME=1; shift ;;
         --require-bundle) REQUIRE_BUNDLE=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
+        --print-stamp)   PRINT_STAMP=1; shift ;;
         -h|--help)  sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
@@ -183,9 +185,17 @@ git_commit_date() {
         [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) printf '%s' "$d" ;;
     esac
 }
+# `--untracked-files=no` is the whole point (#687): plain `git status --porcelain` also lists
+# UNTRACKED paths, and the CI `build` job stages its own inputs — `sage-gui`, `hunch.pyz`,
+# `python-runtime.tar.gz`, `.cargo/` — into the checkout root before calling this script, none of
+# them gitignored. Those are the job's INPUTS, not uncommitted work, so counting them labelled
+# every CI build `-dirty` and the stamp lied about the build it names. git's own `describe --dirty`
+# has always ignored untracked files, so this matches the convention the suffix came from. A
+# modified TRACKED file still says dirty: that is a build of something other than the commit it
+# names, which is exactly what the suffix is for.
 git_tree_dirty() {
     local s=""
-    if s="$(git status --porcelain 2>/dev/null)" && [ -n "$s" ]; then
+    if s="$(git status --porcelain --untracked-files=no 2>/dev/null)" && [ -n "$s" ]; then
         printf '1'
     fi
 }
@@ -204,7 +214,15 @@ STAMP_DIRTY="$(git_tree_dirty)"
 if [ -n "$STAMP_DIRTY" ]; then
     export JACK_BUILD_DIRTY="${JACK_BUILD_DIRTY:-$STAMP_DIRTY}"
 fi
-echo "release: build stamp ${JACK_BUILD_COMMIT:-unknown} ${JACK_BUILD_DATE:-unknown}${JACK_BUILD_DIRTY:+-dirty}"
+STAMP_LINE="release: build stamp ${JACK_BUILD_COMMIT:-unknown} ${JACK_BUILD_DATE:-unknown}${JACK_BUILD_DIRTY:+-dirty}"
+# --print-stamp: emit the stamp and exit, no build. This is the seam ops/version-gate.sh uses to
+# prove a CLEAN tree reports no `-dirty` (#687). The defect it guards was invisible precisely
+# because nothing asserted on the stamp the build job only PRINTED, so `-dirty` could come back
+# without a single red check.
+if [ "${PRINT_STAMP:-0}" = 1 ]; then
+    printf '%s\n' "$STAMP_LINE"; exit 0
+fi
+echo "$STAMP_LINE"
 
 # The artifact NAME follows the TARGET, never the builder's OS (#357). A darwin build produced on
 # the mac runner (or cross-built) is `jack-<v>-macos-arm64.tar.gz`; naming it linux-x64 because
