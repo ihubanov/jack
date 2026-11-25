@@ -60,6 +60,10 @@ PROMPT_BYTES = "\u276f".encode()
 # A per-turn marker so a warm-up answer can be waited for on the screen rather than guessed at.
 WARM_MARK = "warm%d-marker"
 
+# Proof that the foreground tool row is on screen, carried in the Bash *command* because that is
+# the field `tool_render::call_args` draws for `ToolKind::Bash` (see `_tool_hang_turn`).
+TOOL_HOLD_MARK = "hold-the-call-open"
+
 STATES = ("idle", "waiting", "background", "tool", "streaming")
 
 
@@ -126,8 +130,16 @@ def _tool_hang_turn():
     this is the state the turn loop's 100 ms ticker exists for (#437) — the elapsed column
     and the spinner are repainted from the wall clock with no event behind them. It is the
     "elapsed-time counter" suspect, isolated from every other source of frames.
+
+    The wait marker rides in `command`, not `description`: `tool_render::call_args` shapes a
+    `ToolKind::Bash` row from its command (`get_str(input, "command")`), so a description is
+    never drawn for Bash — only `Task` reads it. Waiting on a description here could never
+    match, which is why the `tool` state used to time out without a number.
     """
-    spec = json.dumps({"command": "sleep 600", "description": "hold the call open"})
+    spec = json.dumps({
+        "command": "sleep 600  # " + TOOL_HOLD_MARK,
+        "description": "hold the call open",
+    })
     return b"".join(
         [
             _sse("message_start", {"type": "message_start", "message": {
@@ -425,6 +437,11 @@ class Tui:
     def send(self, data):
         os.write(self.master, data)
 
+    def screen(self):
+        """The raw bytes written to the tty so far, for a failure diagnostic."""
+        with self.lock:
+            return bytes(self.raw)
+
     def snapshot(self):
         with self.lock:
             return self.bytes, self.clears
@@ -480,13 +497,27 @@ def child_cpu_seconds(pid):
 
 
 # ----------------------------------------------------------------------------- one run
-def wait_for(cond, timeout, what):
+def wait_for(cond, timeout, what, screen=None):
+    """Poll `cond` until it holds, or fail loudly.
+
+    `screen` (a callable returning the raw tty bytes captured so far) is appended to the
+    timeout error. A predicate that never matches is otherwise indistinguishable from a
+    slow run, and the rendered screen is what says which.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cond():
             return True
         time.sleep(0.05)
-    raise RuntimeError("timed out after %.0fs waiting for %s" % (timeout, what))
+    detail = ""
+    if screen is not None:
+        try:
+            raw = screen() or b""
+            tail = raw[-600:].decode("utf-8", "replace")
+            detail = "\n--- screen tail ---\n%s\n--- end ---" % tail
+        except Exception as exc:  # a diagnostic must never mask the real failure
+            detail = "\n(screen unavailable: %s)" % exc
+    raise RuntimeError("timed out after %.0fs waiting for %s%s" % (timeout, what, detail))
 
 
 def record_trust(binary, env, cwd):
@@ -553,7 +584,8 @@ def run_state(state, args, workdir):
                 # that is the state the issue names. The agent row is the proof it is there.
                 wait_for(lambda: tui.seen(b"agent:"), 45, "the background agent row")
             if state == "tool":
-                wait_for(lambda: tui.seen(b"hold the call open"), 45, "the running tool row")
+                wait_for(lambda: tui.seen(TOOL_HOLD_MARK.encode()), 45,
+                         "the running tool row", screen=tui.screen)
 
             # A state that only becomes steady after its first frames gets its own settle.
             time.sleep(args.state_settle)
