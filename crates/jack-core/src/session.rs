@@ -714,6 +714,62 @@ impl Session {
         self.write_line(&record)
     }
 
+    /// Append the `custom-title` record that names this session (#693).
+    ///
+    /// The name rides a record of its own rather than rewriting an earlier one: a transcript is
+    /// append-only, so a rename is a new FACT and the LAST `customTitle` in the file is the name in
+    /// force. That is exactly the rule the takeover scan already applies when it harvests a name
+    /// (it keeps whichever record carries the key), so the resume picker, `/resume <name>` and
+    /// `/rename` all read ONE place — there is no second name store to disagree with the
+    /// transcript.
+    ///
+    /// `parse_record` classifies this type as `Record::Other`, so it is never replayed as a model
+    /// message and resume semantics are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_custom_title(&mut self, name: &str) -> io::Result<()> {
+        self.write_line(&json!({
+            "type": "custom-title",
+            "customTitle": name,
+            "sessionId": self.id,
+            "timestamp": now_rfc3339_millis(),
+        }))
+    }
+
+    /// The name this session's transcript records, or `None` when it has never been named (#693).
+    ///
+    /// Read back from the transcript rather than held in memory, so `/rename` with no argument and
+    /// a resumed session answer the same thing: whatever the store says.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript cannot be read.
+    pub fn custom_title(&self) -> io::Result<Option<String>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut title = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(name) = value.get("customTitle").and_then(Value::as_str) {
+                if !name.trim().is_empty() {
+                    title = Some(name.to_string());
+                }
+            }
+        }
+        Ok(title)
+    }
+
     /// Build the shared `user`/`assistant` envelope; `uuid`/tool-result extras are set by callers.
     fn envelope(&self, kind: &str, message: &Message) -> Value {
         json!({

@@ -471,6 +471,10 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
                     session_import(root_arg, &id, false, false, streams)
                 }
                 jack_tui::SessionChoice::Cancel => Outcome::Ok,
+                // Unreachable here: this picker is built in Import mode, which never resolves to
+                // `Resume`. The arm exists because the enum is shared with `/resume` (#693), and a
+                // wildcard would silently swallow a future variant instead of failing to compile.
+                jack_tui::SessionChoice::Resume { .. } => Outcome::Ok,
             };
         }
     }
@@ -520,6 +524,107 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
         });
     }
     Ok(rows)
+}
+
+/// Build the **`/resume`** picker's rows (#693 §6.2), newest first, from THIS folder's own
+/// session store — not from another install's tree.
+///
+/// [`picker_rows`] answers "what can I import from the upstream CLI"; this answers "what have I
+/// already got here", and the two must never share a source. Resume is scoped to the store that
+/// `--resume` and `--continue` already read (§6.2 scoping), so a row offered here is a session
+/// `jack --resume <id>` would find from this directory.
+///
+/// The name, size, time and record count come from the same bounded summary read the listing does,
+/// so a row in the picker and the same row in `session list` cannot disagree. When the transcript
+/// carries no `/rename` title the name falls back to the session's first user prompt — the
+/// operator's own words are the best label a session has — which is why the harvest, not this
+/// function, decides it.
+///
+/// # Errors
+///
+/// A message when the store's project directory cannot be read.
+#[cfg(feature = "tui")]
+pub fn resume_rows(
+    store: &jack_core::session::SessionStore,
+    exclude: Option<&str>,
+) -> Result<Vec<jack_tui::SessionRow>, String> {
+    let dir = store.project_dir();
+    let slug = jack_core::session::project_slug(store.cwd());
+    let mut entries = session::scan_slug(&dir, &slug);
+    // The session this terminal is ALREADY in is not past history: offering it would let
+    // `/resume` "switch" to the session it is switching from, and an empty folder would then
+    // look populated by its own blank transcript (gate109's `no past sessions here`).
+    if let Some(current) = exclude {
+        entries.retain(|entry| entry.id != current);
+    }
+    // Newest first by last activity: the session the operator was in a minute ago is the one they
+    // usually want back, so it sits under the cursor by default (§6.2).
+    session::sort_newest_first(&mut entries);
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let mut probe = entry.clone();
+        // A summary read, never a full scan: a session can hold hundreds of thousands of records.
+        let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+        rows.push(jack_tui::SessionRow {
+            id: probe.id.clone(),
+            name: probe
+                .name
+                .as_deref()
+                .map_or_else(|| "-".to_string(), |n| session::elide(n, 26)),
+            // Every row here is the session's own store, so the cwd is the folder we are in. A
+            // transcript that names a different one was resumed from elsewhere and is shown at
+            // its own word rather than ours.
+            cwd: probe.recorded_cwd.as_ref().map_or_else(
+                || store.cwd().display().to_string(),
+                |c| c.display().to_string(),
+            ),
+            size: session::human_bytes(probe.size),
+            modified: session::format_modified(probe.modified),
+            records: probe.records,
+            first_ts: probe.first_ts.clone(),
+            last_ts: probe.last_ts.clone(),
+            imported: false,
+        });
+    }
+    Ok(rows)
+}
+
+/// Resolve `/resume <word>`'s argument to a session id in THIS folder's store (#693 §6.2).
+///
+/// An **id** is matched exactly when the store holds it — ids are opaque and a prefix match would
+/// resume a session the operator did not name. Otherwise the word is matched **case-insensitively**
+/// against the name this picker DISPLAYS, which is the harvested title elided to one row (a person
+/// types what they can read off the row). A title elided past its visible length therefore has to
+/// be typed as shown: the row is the surface, and a name matched in private would resume a session
+/// whose row read differently.
+///
+/// `None` when nothing matches, which the caller renders as a refusal — never as a resume of
+/// whichever session happened to be nearest.
+// `tui`-gated like `resume_rows`: the ONLY caller is the interactive `/resume <id or name>`
+// dispatch, which does not exist without the renderer. Ungated, the workspace clippy line
+// (which enables only `jack-tui/tui`) sees it as dead code.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn resume_target(store: &jack_core::session::SessionStore, word: &str) -> Option<String> {
+    if store.exists(word) {
+        return Some(word.to_string());
+    }
+    let slug = jack_core::session::project_slug(store.cwd());
+    let mut entries = session::scan_slug(&store.project_dir(), &slug);
+    session::sort_newest_first(&mut entries);
+    for entry in &mut entries {
+        // A summary read, exactly as the picker's rows do, so the name resolved here is the name
+        // that row showed.
+        let _ = session::inspect_bounded(entry, Some(session::SUMMARY_RECORDS));
+        if entry
+            .name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(word))
+        {
+            return Some(entry.id.clone());
+        }
+    }
+    None
 }
 
 fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Streams) -> Outcome {

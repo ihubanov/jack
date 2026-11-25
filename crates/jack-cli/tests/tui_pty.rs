@@ -14526,3 +14526,382 @@ fn gate103_jacks_answer_opens_with_its_own_header_row() {
 
     sess.quit();
 }
+
+// =====================================================================================
+// #693 — in-session /resume, the session picker, and /rename.
+//
+// These gates drive the SHIPPED binary under a real pty, so they observe exactly what the
+// operator sees. They live in THIS file because the pty harness (`Session`, `Grid`,
+// `serve_sse`, `await_or_block!`, `temp_home`, `wait_persisted`) is private to it: a second
+// file would have to re-implement all of that, which is the parallel-harness drift these
+// gates exist to avoid. They are feature-gated with the rest of the file, so
+// `feature-tui`'s non-vacuity guard covers them too.
+//
+// Every gate asserts a POSITIVE discriminator that the un-fixed tree cannot produce:
+// history marker text for a resume, the command's own words for a refusal, the new name on
+// the picker row for a rename.
+// =====================================================================================
+
+/// Type `text` one byte at a time (the composer drops a burst) and submit it with Enter.
+fn type_and_submit(sess: &Session, text: &str) {
+    for b in text.as_bytes() {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+}
+
+/// A dedicated, EMPTY session home for one #693 gate.
+///
+/// `private_home` is the harness's per-tag scratch home (#291), so one gate can neither read
+/// nor pollute the operator's real sessions and two gates cannot see each other's.
+fn resume_home(tag: &str) -> std::path::PathBuf {
+    private_home(&format!("693-{tag}"))
+}
+
+/// Run one persisted turn in `home`: type `prompt`, wait for the reply AND for the turn to
+/// land on disk, then quit. This is gate18's recipe, factored once.
+fn persist_one_turn(home: &std::path::Path, prompt: &str, reply: &str) {
+    let base = serve_sse(reply);
+    let sess = Session::start(&base, home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, prompt);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(&format!("{ASSISTANT_LABEL}{reply}"))),
+        "the reply never rendered:\n{}",
+        sess.grid_text()
+    );
+    // Wait on the OBSERVED on-disk content, not a sleep: the session is persisted
+    // asynchronously and `Drop` SIGKILLs the child (#244).
+    await_or_block!(
+        wait_persisted(home, reply),
+        "the completed turn was never persisted to disk (#244):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 104 (#693) — `/resume` opens a picker of THIS FOLDER's sessions, newest first, and
+/// typing filters it.
+///
+/// Two turns are persisted in one home, then `/resume` is typed. The picker must name BOTH
+/// sessions, and the newest must be the first row (under the cursor). Typing a filter that
+/// matches only the OLDER session's text must then leave exactly that one row.
+#[test]
+fn gate104_resume_opens_a_picker_that_lists_this_folders_sessions_and_filters() {
+    let _serial = pty_lock();
+    let home = resume_home("gate104");
+    persist_one_turn(&home, "FIRSTMARK_111", "FIRSTREPLY_AAA");
+    persist_one_turn(&home, "SECONDMARK_222", "SECONDREPLY_BBB");
+
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, "/resume");
+    await_or_block!(
+        sess.wait_until(
+            |s| s.grid_text().contains("FIRSTMARK_111") && s.grid_text().contains("SECONDMARK_222")
+        ),
+        "the /resume picker did not list both of this folder's sessions:\n{}",
+        sess.grid_text()
+    );
+    // Newest first: the last-active session's row precedes the older one's.
+    let grid = sess.grid_text();
+    let second = row_of_in(&grid, "SECONDMARK_222").expect("the newer session has a row");
+    let first = row_of_in(&grid, "FIRSTMARK_111").expect("the older session has a row");
+    assert!(
+        second < first,
+        "the picker is not newest-first: the newer session is at row {second}, the older at \
+         {first}; grid:\n{grid}"
+    );
+
+    // Type-to-filter: a substring of the OLDER session narrows to just that row.
+    for b in b"FIRSTMARK" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("FIRSTMARK_111") && !g.contains("SECONDMARK_222")
+        }),
+        "typing did not filter the picker down to the matching session:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b"); // Esc cancels (this gate is about the list, not the switch)
+}
+
+/// GATE 105 (#693) — Enter on a picker row switches to that session and renders its history
+/// with the #145 attribution, exactly as `--continue` does.
+#[test]
+fn gate105_enter_resumes_the_chosen_session_with_its_history_rendered() {
+    let _serial = pty_lock();
+    let home = resume_home("gate105");
+    persist_one_turn(&home, "TARGETMARK_333", "TARGETREPLY_CCC");
+    persist_one_turn(&home, "LATESTMARK_444", "LATESTREPLY_DDD");
+
+    // The session being LEFT is a fresh one with nothing on disk yet, so the only thing that can
+    // identify it on screen is the id it was started with. Pin it: the gate is about the switch
+    // notice naming BOTH sessions, and a generated id would make the left half unaddressable.
+    const LEAVING: &str = "11111111-2222-3333-4444-555555555555";
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start_with(&base, &home, &["--session-id", LEAVING]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, "/resume");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("TARGETMARK_333")),
+        "the picker never listed the target session:\n{}",
+        sess.grid_text()
+    );
+    // Filter onto the target, then Enter to resume it.
+    for b in b"TARGETMARK" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("TARGETMARK_333") && !g.contains("LATESTMARK_444")
+        }),
+        "the filter did not narrow to the target session:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    // The resumed session's OWN turn must render on the transcript — attributed, so the model
+    // cannot fake it by quoting.
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{USER_LABEL}TARGETMARK_333"))),
+        "the resumed user turn is not rendered with attribution (#149):\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}TARGETREPLY_CCC"))),
+        "the resumed session's reply did not render (#149):\n{}",
+        sess.grid_text()
+    );
+    // The switch names BOTH sessions: the one left and the one entered. The left one is the
+    // session this terminal started with (nothing was ever written for it, so its id is the only
+    // honest name it has); the entered one is named on the transcript above.
+    // The notice names each side by a SHORT id, not the full uuid: a note is one row and
+    // `notice::shorten` replaces a uuid token with `<id>`, so two full ids would render as
+    // `resumed <id> ... left <id>` and say nothing. The first eight hex characters are the
+    // distinguishable part, so that is what must reach the screen.
+    let leaving_short = &LEAVING[..8];
+    // WAIT for the switch line, do not snapshot for it: the notice is emitted AFTER the resumed
+    // history (the history is what the operator must see first), so a grid read taken the instant
+    // the reply lands can beat the frame that carries the note. That race is exactly how this gate
+    // read red once after reading green — a test that samples instead of waiting is deciding
+    // pass/fail from scheduling. Waiting is also the stronger claim: the note MUST arrive.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("now typing into this session")),
+        "the switch notice never reached the screen. grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains(leaving_short) && !grid.contains("left <id>"),
+        "the switch line does not name the session that was left ({leaving_short}); the operator \
+         cannot tell which session they are typing into now. grid:\n{grid}"
+    );
+    assert!(
+        grid.contains("now typing into this session"),
+        "the switch line does not say which session the terminal is now in. grid:\n{grid}"
+    );
+    sess.quit();
+}
+
+/// GATE 106 (#693) — Esc cancels the picker and leaves the session unchanged.
+///
+/// The discriminator is POSITIVE: after Esc the composer still accepts a turn, and that turn
+/// reaches THIS session (its own history is still the one on screen, and no other session's
+/// text is rendered).
+#[test]
+fn gate106_esc_cancels_the_picker_and_leaves_the_session_unchanged() {
+    let _serial = pty_lock();
+    let home = resume_home("gate106");
+    persist_one_turn(&home, "OTHERMARK_555", "OTHERREPLY_EEE");
+
+    let base = serve_sse("STAYREPLY_FFF");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, "/resume");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("OTHERMARK_555")),
+        "the picker never listed the stored session:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b"); // Esc
+                        // The picker is gone: the footer hint is back and the other session's row is not drawn.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("OTHERMARK_555")),
+        "Esc did not dismiss the picker:\n{}",
+        sess.grid_text()
+    );
+    // …and the session still works: a fresh turn is accepted and answered in place.
+    type_and_submit(&sess, "STAYMARK_666");
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}STAYREPLY_FFF"))),
+        "the session did not accept a turn after Esc — Esc changed it:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains(&format!("{USER_LABEL}OTHERMARK_555")),
+        "Esc resumed the stored session instead of cancelling: its turn is on the \
+         transcript. grid:\n{grid}"
+    );
+    sess.quit();
+}
+
+/// GATE 107 (#693) — `/resume <id>` jumps straight to that session, with no picker.
+#[test]
+fn gate107_resume_by_id_jumps_straight_to_the_session() {
+    let _serial = pty_lock();
+    let home = resume_home("gate107");
+    persist_one_turn(&home, "DIRECTMARK_777", "DIRECTREPLY_GGG");
+    let id = sole_session_id(&home);
+
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, &format!("/resume {id}"));
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}DIRECTREPLY_GGG"))),
+        "`/resume <id>` did not render that session's history:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("sessions:") && !grid.contains("Enter to resume"),
+        "`/resume <id>` opened the picker instead of switching directly. grid:\n{grid}"
+    );
+    sess.quit();
+}
+
+/// GATE 108 (#693) — `jack --resume` with NO id opens the same picker at start-up.
+#[test]
+fn gate108_resume_with_no_id_opens_the_picker_at_startup() {
+    let _serial = pty_lock();
+    let home = resume_home("gate108");
+    persist_one_turn(&home, "STARTUPMARK_888", "STARTUPREPLY_HHH");
+
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start_with(&base, &home, &["--resume"]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STARTUPMARK_888")),
+        "`jack --resume` with no id did not open the picker over this folder's sessions:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+}
+
+/// GATE 109 (#693) — an empty folder says `no past sessions here`, not an empty box.
+#[test]
+fn gate109_an_empty_folder_says_no_past_sessions_here() {
+    let _serial = pty_lock();
+    // A home with no recorded sessions at all.
+    let home = resume_home("gate109");
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start_with(&base, &home, &["--resume"]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("no past sessions here")),
+        "an empty folder did not say `no past sessions here`:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+}
+
+/// GATE 110 (#693) — `/rename <name>` persists, and `jack --resume` lists the new name.
+///
+/// The rename must survive the process: turn 1 renames and exits, turn 2 is a FRESH launch and
+/// reads the name back off the store. A name held only in memory would pass a same-process
+/// assertion and fail here.
+#[test]
+fn gate110_a_renamed_session_shows_its_new_name_after_a_restart() {
+    let _serial = pty_lock();
+    let home = resume_home("gate110");
+    let base = serve_sse("RENAMEREPLY_JJJ");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, "RENAMEMARK_999");
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}RENAMEREPLY_JJJ"))),
+        "the first turn never rendered:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, "/rename picker-witness");
+    // The confirmation is on the transcript before the session is killed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("picker-witness")),
+        "`/rename picker-witness` did not confirm the new name:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        wait_persisted(&home, "picker-witness"),
+        "the new name was never persisted to the session store:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+
+    // Fresh process: the picker must read the persisted name.
+    let base2 = serve_sse("UNUSED_ZZZ");
+    let sess2 = Session::start_with(&base2, &home, &["--resume"]);
+    await_or_block!(
+        sess2.wait_until(|s| s.grid_text().contains("picker-witness")),
+        "a restarted `jack --resume` does not list the session by its new name:\n{}",
+        sess2.grid_text()
+    );
+    sess2.send(b"\x1b");
+
+    // And `/resume <name>` resolves it directly.
+    let base3 = serve_sse("UNUSED_ZZZ");
+    let sess3 = Session::start(&base3, &home);
+    await_or_block!(
+        sess3.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (name leg):\n{}",
+        sess3.grid_text()
+    );
+    type_and_submit(&sess3, "/resume picker-witness");
+    await_or_block!(
+        sess3.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}RENAMEREPLY_JJJ"))),
+        "`/resume <name>` did not resolve the renamed session:\n{}",
+        sess3.grid_text()
+    );
+    sess3.quit();
+}

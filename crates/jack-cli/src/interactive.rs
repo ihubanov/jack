@@ -691,6 +691,9 @@ pub async fn run_interactive(
     plugin_dirs: &[PathBuf],
     worktree: Option<&str>,
     herdr: Option<&jack_herdr::state::StateHandle>,
+    // #693: `jack --resume` with no id. The picker cannot be raised before the terminal exists,
+    // so the flag is carried in and answered once the renderer owns the screen.
+    resume_picker: bool,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -1795,7 +1798,10 @@ pub async fn run_interactive(
     // #290: the transcript handle is shared with the turn's observer, which journals each completed
     // tool round from the TURN thread (synchronously, before the next model call). A `Mutex` keeps
     // the single append handle's chain state coherent across the driver and that seam.
-    let session: Option<Arc<Mutex<Session>>> = if plan.persist {
+    // #693: `mut` because `/resume` REBINDS this to the session it switches into. Everything
+    // downstream already reads it per turn (`session.as_ref()` at the journal seam below), so the
+    // rebinding takes effect on the next turn with no other wiring.
+    let mut session: Option<Arc<Mutex<Session>>> = if plan.persist {
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
             Some(parent) => store.resume(parent),
@@ -2293,6 +2299,29 @@ pub async fn run_interactive(
     let team_inbox = jack_core::TeamInbox::new(config_home.clone());
     let mut inbox_tick = tokio::time::interval(TEAM_INBOX_POLL);
     inbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // #693: `jack --resume` with no id asks for the picker, and the picker needs a screen. The
+    // same rows and the same overlay the `/resume` command raises, so the two entry points are one
+    // behaviour rather than two that could drift. An empty folder is reported here and the session
+    // starts normally — refusing to start because there is no history to choose from would be a
+    // worse answer than an ordinary new session with a note.
+    if resume_picker {
+        match crate::takeover::resume_rows(&store, Some(&plan.id)) {
+            Ok(rows) if rows.is_empty() => {
+                ui.emit(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Info,
+                    message: "no past sessions here".into(),
+                })
+                .await;
+            }
+            Ok(rows) => {
+                session_open = true;
+                ui.render_resume_session(rows);
+            }
+            Err(message) => {
+                ui.emit(UiEvent::Error { message }).await;
+            }
+        }
+    }
     loop {
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
@@ -2661,6 +2690,140 @@ pub async fn run_interactive(
                                     // verbatim — the clap rendering names the offending word.
                                     Err(rendered) => {
                                         ui.emit(UiEvent::Error { message: rendered }).await;
+                                    }
+                                }
+                                None
+                            }
+                            // #693 §6.2: `/resume` — the sessions of THIS folder, or one of
+                            // them by id or name. The picker is the same overlay `/takeover
+                            // session` raises; only the grammar and what a row resolves to
+                            // differ, so a single component serves both (see `session_picker`).
+                            "resume" => {
+                                let arg = slash_arg(cmd, word);
+                                if arg.is_empty() {
+                                    match crate::takeover::resume_rows(&store, Some(&plan.id)) {
+                                        Ok(rows) if rows.is_empty() => {
+                                            // A finding, not a failure (§6.2): an empty folder must
+                                            // say so rather than show an empty box.
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message: "no past sessions here".into(),
+                                            })
+                                            .await;
+                                        }
+                                        Ok(rows) => {
+                                            session_open = true;
+                                            ui.render_resume_session(rows);
+                                        }
+                                        Err(message) => {
+                                            ui.emit(UiEvent::Error { message }).await;
+                                        }
+                                    }
+                                } else {
+                                    match crate::takeover::resume_target(&store, arg) {
+                                        // Already here: a no-op rather than a re-open, because
+                                        // re-reading the file it is writing would drop this
+                                        // terminal's unsaved handle onto its own transcript.
+                                        Some(id) if id == plan.id => {
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message: format!("already in session {id}"),
+                                            })
+                                            .await;
+                                        }
+                                        Some(id) => {
+                                            let left =
+                                                current_session_label(session.as_ref(), &plan.id);
+                                            if let Some((new_session, new_history)) =
+                                                resume_into(&*ui, &store, &id, &left).await
+                                            {
+                                                session = Some(new_session);
+                                                history = new_history;
+                                            }
+                                        }
+                                        // Refused, never guessed: a name that matches nothing
+                                        // must not resume whichever session was nearest.
+                                        None => {
+                                            ui.emit(UiEvent::Error {
+                                                message: format!(
+                                                    "no session here matches `{arg}` \
+                                                     (try /resume for the list)"
+                                                ),
+                                            })
+                                            .await;
+                                        }
+                                    }
+                                }
+                                None
+                            }
+                            // #693 addition: `/rename <name>` names this session, and the name
+                            // persists in the transcript so the `/resume` picker and
+                            // `/resume <name>` address it after a restart. No argument REPORTS
+                            // the current name — asking is not an error.
+                            "rename" => {
+                                let arg = slash_arg(cmd, word);
+                                match session.as_ref() {
+                                    None => {
+                                        // Nothing is written to disk, so there is nothing to name:
+                                        // a title on an unpersisted session would vanish with it.
+                                        ui.emit(UiEvent::Error {
+                                            message: "/rename needs a persisted session; this one \
+                                                      is running with session persistence off"
+                                                .into(),
+                                        })
+                                        .await;
+                                    }
+                                    Some(session) => {
+                                        if arg.is_empty() {
+                                            let current = session.lock_ok().custom_title();
+                                            let message = match current {
+                                                Ok(Some(name)) => format!(
+                                                    "this session is named \
+                                                                           `{name}`"
+                                                ),
+                                                Ok(None) => "this session has no name yet \
+                                                     (/rename <name> to give it one)"
+                                                    .into(),
+                                                Err(err) => {
+                                                    format!("could not read the name: {err}")
+                                                }
+                                            };
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message,
+                                            })
+                                            .await;
+                                        } else {
+                                            // The guard `lock_ok()` returns is a TEMPORARY: in a
+                                            // `match` scrutinee it lives until the whole match
+                                            // ends, and this match spans the `await`s below — a
+                                            // `MutexGuard` held across an await point
+                                            // (clippy::await_holding_lock), which is also a real
+                                            // deadlock hazard for anything else locking this
+                                            // session. Binding the RESULT drops the guard here,
+                                            // before the first await.
+                                            let renamed =
+                                                session.lock_ok().record_custom_title(arg);
+                                            match renamed {
+                                                Ok(()) => {
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message: format!(
+                                                            "renamed this session to `{arg}`"
+                                                        ),
+                                                    })
+                                                    .await;
+                                                }
+                                                Err(err) => {
+                                                    ui.emit(UiEvent::Error {
+                                                        message: format!(
+                                                            "could not rename the session: {err}"
+                                                        ),
+                                                    })
+                                                    .await;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 None
@@ -3478,6 +3641,19 @@ pub async fn run_interactive(
                                 .await;
                             }
                         }
+                        // #693: a `/resume` row was chosen (or `jack --resume` at start-up).
+                        // The switch is the SAME `resume_into` the direct `/resume <id>` uses, so
+                        // a session entered from the picker and one entered by id cannot behave
+                        // differently.
+                        jack_tui::SessionChoice::Resume { id } => {
+                            let left = current_session_label(session.as_ref(), &plan.id);
+                            if let Some((new_session, new_history)) =
+                                resume_into(&*ui, &store, &id, &left).await
+                            {
+                                session = Some(new_session);
+                                history = new_history;
+                            }
+                        }
                         jack_tui::SessionChoice::Cancel => {
                             ui.emit(UiEvent::Notice {
                                 level: jack_tui::NoticeLevel::Info,
@@ -4072,6 +4248,111 @@ impl jack_core::TurnObserver for LiveObserver {
 /// (`no_stream_toolcalls`), a restored history replay, or any turn that produced no streamed
 /// deltas — so those turns render whole. A turn that streamed live renders through
 /// [`LiveObserver`] instead and this is skipped (no double print, #229 req 1).
+/// The argument text of a slash command: everything after the command word (#693).
+///
+/// `cmd` is the text `strip_prefix('/')` produced — **the leading slash is already gone** (see the
+/// dispatch site, `trimmed.strip_prefix('/')`), and `word` is `cmd.split_whitespace().next()`,
+/// measured against that same slashless string. So the argument starts at `word.len()` *bytes* of
+/// the leading-whitespace-trimmed `cmd`.
+///
+/// The `trim_start` before the slice is load-bearing: `/  resume foo` has leading spaces after the
+/// slash, so `word` is found past them and slicing the untrimmed string would cut mid-word (and,
+/// on a multi-byte glyph, panic). The trim after is the documented contract — an argument never
+/// keeps surrounding whitespace, so `/rename  spaced name ` names `spaced name`.
+///
+/// Returns `""` when there is no argument, which is a VALUE (the picker/report form) rather than a
+/// missing one.
+// The returned slice is borrowed from `cmd` only — `word` is used for its LENGTH and never
+// outlives the call — so `cmd` is the one input the output lifetime is tied to.
+fn slash_arg<'a>(cmd: &'a str, word: &str) -> &'a str {
+    let rest = cmd.trim_start();
+    rest.get(word.len()..).unwrap_or("").trim()
+}
+
+/// #693: switch this terminal from the session it is in to the stored session `id`.
+///
+/// Returns the new `(session, history)` for the driver to adopt, or `None` when the store could not
+/// open it — the caller reports that as an error and the session it was in is untouched.
+///
+/// Emits the switch notice itself, naming **both** sessions. §6.4 is explicit that the operator
+/// must be able to tell which session they are typing into now: a switch that silently replaced the
+/// transcript would leave them one keystroke from sending the next prompt to the wrong history.
+///
+/// Nothing here saves the outgoing session. Every record is flushed and fsynced by the `Session`
+/// method that writes it (see the `session.rs` module doc), so by the time a turn has returned the
+/// transcript on disk is already current — there is no dirty buffer for a switch to lose. A turn in
+/// flight cannot reach here: dispatch runs at the top of the loop, between turns.
+async fn resume_into<U: Ui>(
+    ui: &U,
+    store: &SessionStore,
+    id: &str,
+    left: &str,
+) -> Option<(Arc<Mutex<Session>>, Vec<Message>)> {
+    let opened = match store.resume(id) {
+        Ok(session) => session,
+        Err(err) => {
+            ui.emit(UiEvent::Error {
+                message: format!("could not resume {id}: {err}"),
+            })
+            .await;
+            return None;
+        }
+    };
+    let history = match opened.history() {
+        Ok(history) => history,
+        Err(err) => {
+            ui.emit(UiEvent::Error {
+                message: format!("could not read the history of {id}: {err}"),
+            })
+            .await;
+            return None;
+        }
+    };
+    // #149: the restored turns are rendered by the SAME `emit_messages` a `--continue` uses, so a
+    // switched-to session carries the attribution a live one does and the model cannot fake it by
+    // quoting. Emitted before the notice so the notice lands under the history it describes.
+    emit_messages(ui, &history, 0).await;
+    // Name BOTH sides, never the raw id: `notice::shorten` replaces a uuid with `<id>` (that is
+    // the documented one-row form), so an id-only notice would render as `resumed <id> … left
+    // <id>` — which is exactly the "which session am I in?" question §6.4 says it must answer.
+    // A NAME survives shortening, so the operator reads two distinguishable labels.
+    let entered = match opened.custom_title().ok().flatten() {
+        Some(name) => format!("{name} ({})", short_id(id)),
+        None => short_id(id).to_string(),
+    };
+    ui.emit(UiEvent::Notice {
+        level: jack_tui::NoticeLevel::Info,
+        message: format!("resumed {entered} \u{2014} now typing into this session; left {left}"),
+    })
+    .await;
+    Some((Arc::new(Mutex::new(opened)), history))
+}
+
+/// The id and display name of the session this terminal is in, for the switch notice (#693).
+/// A session id shortened to the part that still tells two sessions apart on ONE row (#693).
+///
+/// The full uuid cannot be used in a notice: `notice::shorten` replaces a uuid token with `<id>`
+/// (that is the documented one-row form), so a notice naming two sessions by full id would read
+/// `resumed <id> … left <id>` — the exact "which session am I in?" question §6.4 says the switch
+/// notice must answer. Eight hex characters is the git convention for the same reason: long enough
+/// that a collision in one folder is not a practical concern, short enough to fit beside a name.
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+/// The label the switch notice uses for the session that is being LEFT (#693): its `/rename`
+/// title when it has one, else its short id. Never the bare full uuid — see [`short_id`].
+fn current_session_label(session: Option<&Arc<Mutex<Session>>>, plan_id: &str) -> String {
+    let Some(session) = session else {
+        return short_id(plan_id).to_string();
+    };
+    let guard = session.lock_ok();
+    match guard.custom_title() {
+        Ok(Some(name)) => format!("{name} ({})", short_id(guard.id())),
+        Ok(None) | Err(_) => short_id(guard.id()).to_string(),
+    }
+}
+
 async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     for message in messages {
         match message.role {
@@ -5242,6 +5523,38 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #693: the argument of `/resume <id>` and `/rename <name>`.
+    ///
+    /// The dispatch site hands this function `cmd` = the text AFTER `strip_prefix('/')`, so these
+    /// cases pin the two things that were a guess until they were written down: the leading slash
+    /// is NOT part of `cmd`, and the command word is removed at `word.len()` BYTES of the
+    /// leading-trimmed string. A wrong offset silently renames a session to the tail of its own
+    /// command (`esume foo`) instead of failing, which is why this is a test and not a comment.
+    #[test]
+    fn slash_arguments_are_the_text_after_the_command_word() {
+        // The bare forms: no argument at all, which the callers read as "show me" / "open the
+        // picker" rather than as a malformed command.
+        assert_eq!(slash_arg("resume", "resume"), "");
+        assert_eq!(slash_arg("rename", "rename"), "");
+        // The direct forms, `/resume <id>` and `/rename <name>`.
+        assert_eq!(
+            slash_arg("resume 3f2a1b4c-0000-4000-8000-000000000000", "resume"),
+            "3f2a1b4c-0000-4000-8000-000000000000"
+        );
+        assert_eq!(slash_arg("rename my session", "rename"), "my session");
+        // `/ resume foo` — leading space after the slash. `word` is found past it, so the slice
+        // must start from the TRIMMED string or it cuts mid-word.
+        assert_eq!(slash_arg("  resume foo", "resume"), "foo");
+        // Surrounding whitespace never survives: a name is what the operator meant, not the
+        // paddings around it (a trailing space would make `/resume <name>` unmatchable).
+        assert_eq!(slash_arg("rename  a name  ", "rename"), "a name");
+        // A multi-byte argument must not panic and must not be cut mid-codepoint.
+        assert_eq!(
+            slash_arg("rename caf\u{e9} \u{2014} notes", "rename"),
+            "caf\u{e9} \u{2014} notes"
+        );
+    }
 
     /// #546 §4: an over-budget paste is spilled to disk and replaced by a marker, so the blob is
     /// ABSENT from the request text — the load-bearing assertion, because the pre-existing

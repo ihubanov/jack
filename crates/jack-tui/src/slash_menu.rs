@@ -56,6 +56,17 @@ pub const COMMANDS: &[Command] = &[
         name: "/takeover",
         description: "import agents, skills and sessions from an upstream install",
     },
+    // #693: the session picker as a command, and a name the picker can address it by. Both are
+    // registry entries rather than hidden words, so `/help` and the completion menu advertise the
+    // surface the operator can actually reach.
+    Command {
+        name: "/resume",
+        description: "switch to another session in this folder",
+    },
+    Command {
+        name: "/rename",
+        description: "name this session, for /resume and the window title",
+    },
     Command {
         name: "/quit",
         description: "end the session",
@@ -212,6 +223,11 @@ mod tests {
                 "/effort",
                 "/help",
                 "/model",
+                // #693 added both: `/rename` (r-e-n-a-m-e) and `/resume` (r-e-s-u-m-e) carry an
+                // `e`, so the matcher owes them a match here for the same reason `/takeover`
+                // does. Ranking places each by length, beside the other six-letter `/model`.
+                "/rename",
+                "/resume",
                 "/rewind",
                 "/takeover",
                 "/review-queue"
@@ -253,7 +269,12 @@ mod tests {
     #[test]
     fn model_is_on_the_menu() {
         assert!(COMMANDS.iter().any(|command| command.name == "/model"));
-        assert_eq!(matches("/m"), vec!["/model"]);
+        // `/m` no longer narrows to `/model` alone: #693's `/rename` (r-e-n-a-**m**-e) and
+        // `/resume` (r-e-s-u-**m**-e) both fuzzy-match `m`, and `/model` still ranks FIRST
+        // because it is the only true prefix — which is the guarantee this test is about.
+        assert_eq!(matches("/m"), vec!["/model", "/rename", "/resume"]);
+        // The prefix rule is what keeps Enter-after-`/model` reaching the real dispatch.
+        assert_eq!(matches("/m").first().copied(), Some("/model"));
         assert_eq!(complete("/mo").as_deref(), Some("/model"));
     }
 

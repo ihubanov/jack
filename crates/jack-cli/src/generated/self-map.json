@@ -99,6 +99,8 @@
         "review-queue",
         "rewind",
         "takeover",
+        "resume",
+        "rename",
         "quit",
         "exit"
       ],
