@@ -34,6 +34,12 @@
 #      `v<workspace.version>` (it must name the version it ships). Off a tag this check does not
 #      run at all, so branch/MR/main behaviour is unchanged.
 #
+#   5. A CLEAN tree reports NO `-dirty` in the build stamp (#687). The CI `build` job stages its
+#      own inputs (`sage-gui`, `hunch.pyz`, `python-runtime.tar.gz`, `.cargo/`) into the checkout
+#      root, none gitignored; a predicate counting UNTRACKED files therefore stamped every CI build
+#      `-dirty`. Asserted both ways on a real repo: untracked inputs alone must NOT read dirty, and
+#      a modified TRACKED file still MUST.
+#
 # A check only ever seen to pass is a claim, not a gate (§6.4.1): `--self-test` shows them RED,
 # including the tag arms (the env is SIMULATED — no tag is created).
 set -euo pipefail
@@ -148,6 +154,55 @@ check_tree() {
     fi
   fi
 
+  # 5. A CLEAN tree reports no `-dirty` (#687). The CI `build` job stages its own inputs —
+  #    `sage-gui`, `hunch.pyz`, `python-runtime.tar.gz`, `.cargo/` — into the checkout root before
+  #    calling release.sh, and none of them is gitignored. A dirty predicate that counts UNTRACKED
+  #    files therefore stamped every CI build `-dirty` and the stamp named a build that never
+  #    existed. Measured on a REAL repo with a REAL commit, because the whole distinction is
+  #    git's own (untracked != uncommitted). Both directions are asserted: untracked inputs must
+  #    NOT make it dirty, and a modified TRACKED file still MUST.
+  if [ -f "$rel" ]; then
+    if ! command -v git >/dev/null 2>&1; then
+      echo "FAIL: git is not on PATH, so the build-stamp dirty predicate cannot be verified (#687)." >&2
+      echo "      an unmeasured stamp is not a passing stamp." >&2
+      fails=$((fails + 1))
+    else
+      local gtmp got_clean got_tracked
+      gtmp="$(mktemp -d)"
+      mkdir -p "$gtmp/ops"; cp "$rel" "$gtmp/ops/release.sh"; chmod +x "$gtmp/ops/release.sh"
+      cp "$root/Cargo.toml" "$gtmp/Cargo.toml" 2>/dev/null || printf '[workspace.package]\nversion = "0.0.0"\n' > "$gtmp/Cargo.toml"
+      printf 'tracked\n' > "$gtmp/bundle.lock"
+      ( cd "$gtmp" && git init -q . && git -c user.email=gate@local -c user.name=gate \
+          add Cargo.toml bundle.lock ops/release.sh && git -c user.email=gate@local -c user.name=gate \
+          commit -qm base ) >/dev/null 2>&1 || true
+      # The build job's inputs: UNTRACKED and not gitignored. A clean tree still carrying them.
+      ( cd "$gtmp" && : > sage-gui && : > hunch.pyz && : > python-runtime.tar.gz && mkdir -p .cargo )
+      got_clean="$( cd "$gtmp" && bash ops/release.sh --print-stamp 2>/dev/null || true )"
+      ( cd "$gtmp" && printf 'edited\n' >> bundle.lock )
+      got_tracked="$( cd "$gtmp" && bash ops/release.sh --print-stamp 2>/dev/null || true )"
+      rm -rf "$gtmp" 2>/dev/null || true
+
+      case "$got_clean" in
+        *-dirty*)
+          echo "FAIL: a CLEAN tree reports '-dirty' in its build stamp (#687):" >&2
+          echo "      release.sh --print-stamp said '${got_clean:-<no output>}' with only UNTRACKED" >&2
+          echo "      build inputs present (sage-gui, hunch.pyz, python-runtime.tar.gz, .cargo/)." >&2
+          echo "      those are the build job's INPUTS, not uncommitted work; count only TRACKED" >&2
+          echo "      changes (git status --porcelain --untracked-files=no)." >&2
+          fails=$((fails + 1)) ;;
+        "") echo "FAIL: ops/release.sh --print-stamp emitted nothing (#687); the stamp is unmeasured." >&2
+            fails=$((fails + 1)) ;;
+      esac
+      case "$got_tracked" in
+        *-dirty*) ;;
+        *) echo "FAIL: a MODIFIED TRACKED file does not report '-dirty' (#687):" >&2
+           echo "      release.sh --print-stamp said '${got_tracked:-<no output>}' after editing a" >&2
+           echo "      tracked file. That build is not the commit it names and must say so." >&2
+           fails=$((fails + 1)) ;;
+      esac
+    fi
+  fi
+
   # 4. ON A TAG ONLY (#431): the tag IS the shipped version, so it must be exactly what release.sh
   #    prints and it must name the workspace version it ships. Checks 2 and 3 above deliberately
   #    run with CI_COMMIT_TAG unset; this arm is what actually measures the tag path.
@@ -177,9 +232,9 @@ check_tree() {
 
   if [ "$fails" -eq 0 ]; then
     if [ -n "$tagname" ]; then
-      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; TAG arm: release.sh --print-version and v<workspace.version> both equal CI_COMMIT_TAG=$tagname."
+      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; a clean tree reports no -dirty; TAG arm: release.sh --print-version and v<workspace.version> both equal CI_COMMIT_TAG=$tagname."
     else
-      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; no tag arm (CI_COMMIT_TAG unset)."
+      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; a clean tree reports no -dirty (#687); no tag arm (CI_COMMIT_TAG unset)."
     fi
     return 0
   fi
@@ -190,9 +245,22 @@ check_tree() {
 # it with a CLONE-DEPENDENT sha width (the #359 bug), or DERIVES BUT IGNORES the tag (the #431
 # negative control), for the self-test. The derive modes mirror release.sh's precedence: a tag, when
 # present, IS the version; only `notag` deliberately drops that arm so the tag assertion can RED.
-fake_release() { # <path> <derive|literal|varshort|notag>
+fake_release() { # <path> <derive|literal|varshort|notag|stampdirty>
   local p="$1" mode="$2"
   { printf '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")/.."\n'
+    # The build-stamp seam (#687). Every mode answers it, so check 5 measures the DIRTY PREDICATE
+    # alone and never goes red for a reason belonging to checks 2-4. `stampdirty` is the pre-#687
+    # predicate: plain `git status --porcelain`, which counts UNTRACKED files as uncommitted work.
+    printf 'case " ${1:-} " in\n'
+    printf '  *" --print-stamp "*)\n'
+    if [ "$mode" = stampdirty ]; then
+      printf '    s="$(git status --porcelain 2>/dev/null || true)"\n'
+    else
+      printf '    s="$(git status --porcelain --untracked-files=no 2>/dev/null || true)"\n'
+    fi
+    printf '    d=""; [ -z "$s" ] || d="-dirty"\n'
+    printf '    echo "release: build stamp deadbeefcafe 2026-01-01$d"; exit 0 ;;\n'
+    printf 'esac\n'
     if [ "$mode" = literal ]; then
       printf 'echo "v0.1.0-gself"\n'
     else
@@ -243,6 +311,17 @@ self_test() {
     printf '%s' "$out" | grep -q 'not a fixed width' && ok "clone-dependent sha RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 3 wrong reason: $out"
   fi
 
+  # Negative control for check 5 (#687): a release.sh whose dirty predicate counts UNTRACKED files
+  # — the exact pre-#687 shape — must RED on a clean tree that merely carries the build inputs.
+  mkroot "$tmp/stampdirty" 0.1.0 stampdirty inherit
+  if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/stampdirty" ) 2>&1 )"; then
+    bad "check 5 expected RED (untracked build inputs reported as -dirty)"
+  else
+    printf '%s' "$out" | grep -q 'CLEAN tree reports' \
+      && ok "dirty-stamp RED — $(printf '%s' "$out" | grep -m1 FAIL)" \
+      || bad "check 5 wrong reason: $out"
+  fi
+
   # --- TAG arms (#431): the env is SIMULATED, no tag is created. `derive` mirrors release.sh's
   # precedence, so with CI_COMMIT_TAG exported it prints the tag; `notag` deliberately does not. ----
   mkroot "$tmp/taggood" 0.1.0 derive inherit
@@ -270,7 +349,7 @@ self_test() {
   fi
 
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
-  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; GREEN on a clean tree; TAG arms: PASS with CI_COMMIT_TAG exported, RED when release.sh ignores the tag, RED on a planted mismatched tag."
+  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; check 5 RED on an untracked-counting dirty predicate; GREEN on a clean tree; TAG arms: PASS with CI_COMMIT_TAG exported, RED when release.sh ignores the tag, RED on a planted mismatched tag."
 }
 
 case "${1:-}" in
