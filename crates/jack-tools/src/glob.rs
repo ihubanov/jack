@@ -6,9 +6,17 @@
 //! `data` mirrors the observed `toolUseResult`
 //! (`{filenames, durationMs, numFiles, truncated}`, jack-spec #46).
 //!
-//! ## Not yet pinned (see `docs/spec/tools/read-glob.md`)
+//! ## Ordering (defined by Jack, #625)
 //!
-//! The exact tie-break for equal mtimes and the no-match rendering await the behavior spec;
+//! Results render in a **total** order: mtime descending — the newest-first behaviour §2.3 of
+//! `docs/spec/tools/read-glob.md` records — then path ascending as the tie-break. The spec left ties
+//! unestablished (§3), and equal mtimes are common (a fresh checkout writes hundreds of files in
+//! one clock tick), so without the tie-break the `MAX_RESULTS` cut selected readdir-dependent
+//! entries. The order is stated as *defined* in `docs/spec/tools/read-glob.md`.
+//!
+//! ## Not yet pinned
+//!
+//! The no-match rendering aside from the literal `No files found` awaits the behavior spec;
 //! `durationMs` is wall-clock and non-deterministic (tests must not assert it).
 
 use std::path::{Path, PathBuf};
@@ -211,21 +219,35 @@ impl Tool for Glob {
         // This walks `base` itself, pruning the shared build/VCS names and stopping at a hard
         // entry cap. `glob::glob` had no way to skip a directory, which is why it is not used
         // for the common (pattern-relative-to-base) case.
-        let (mut matched, capped) = collect_matches(&base, pattern);
+        let (matched, capped) = collect_matches(&base, pattern);
 
-        // Sorted by modification time, newest first (the observed capture listed the
-        // later-written file first).
-        matched.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-
-        let filenames: Vec<String> = matched
-            .iter()
-            .map(|(path, _)| {
-                path.strip_prefix(&base)
-                    .unwrap_or(path)
+        // #625: a **total** order, so the `MAX_RESULTS` cut below selects the same entries on every
+        // machine. mtime descending stays the PRIMARY key — it is the newest-first behaviour
+        // `docs/spec/tools/read-glob.md` §2.3 records, worth preserving — and path ascending is the
+        // tie-break that fills the gap §3 lists as unestablished.
+        //
+        // The tie-break is not decoration. Equal mtimes are common rather than rare: a fresh
+        // checkout writes hundreds of files inside one clock tick, and without a second key those
+        // entries fell through to `read_dir` order — filesystem hash order, which differs between
+        // machines and reshuffles as entries are added or removed. That made *which* 1,000 matched
+        // readdir-dependent, not merely the order they were listed in.
+        //
+        // The key is the RENDERED path (relative to `base`, as the model reads it), not `Path`'s
+        // component-wise `Ord`, which would order `sub` and `sub.txt` differently from the strings
+        // the result actually contains.
+        let mut entries: Vec<(String, SystemTime)> = matched
+            .into_iter()
+            .map(|(path, modified)| {
+                let display = path
+                    .strip_prefix(&base)
+                    .unwrap_or(&path)
                     .to_string_lossy()
-                    .into_owned()
+                    .into_owned();
+                (display, modified)
             })
             .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let filenames: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
 
         // #544: `truncated` used to be hardcoded `false` while nothing ever truncated — the field
         // asserted a completeness the tool never checked. It now reports a real cut: the result is
@@ -302,6 +324,55 @@ mod tests {
             Outcome::Ok { content, data } => {
                 assert_eq!(content, "g.txt\nf.txt");
                 assert_eq!(data.unwrap()["numFiles"], 2);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #625: equal mtimes are broken by PATH ASCENDING, so the order is total.
+    ///
+    /// #625 named this case as the untested gap: `matches_and_sorts_newest_first` keeps its two
+    /// mtimes apart with a sleep, so the tie path was never executed. Equal mtimes are the common
+    /// case in practice, not the exotic one — a fresh checkout writes hundreds of files inside one
+    /// clock tick — and without a tie-break those entries fell through to `read_dir` order, which
+    /// is filesystem hash order. So the names here are written in an order that is neither
+    /// alphabetical nor creation-ordered, and the mtime is then forced EQUAL on all three: only the
+    /// path tie-break can produce the expected sequence.
+    #[tokio::test]
+    async fn equal_mtimes_are_ordered_by_path() {
+        let dir = std::env::temp_dir().join(format!("jack-glob-tie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written c, a, b — so neither creation order nor a coincidental readdir order is ascending.
+        for name in ["c.txt", "a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        // Pin one mtime on all three. `set_times` is the only way to make the tie a fact rather
+        // than a timing accident; a sleep can only make mtimes UNequal.
+        let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let times = std::fs::FileTimes::new().set_modified(stamp);
+        for name in ["c.txt", "a.txt", "b.txt"] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_times(times).unwrap();
+        }
+
+        let out = Glob
+            .call(
+                json!({ "pattern": "*.txt", "path": dir.to_str().unwrap() }),
+                &ctx(&dir),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(
+                    content, "a.txt\nb.txt\nc.txt",
+                    "equal mtimes must fall back to the path, so the order is total: {content:?}"
+                );
+                assert_eq!(data.unwrap()["numFiles"], 3);
             }
             other => panic!("expected Ok, got {other:?}"),
         }

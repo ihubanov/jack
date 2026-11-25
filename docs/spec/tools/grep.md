@@ -89,10 +89,33 @@ acceptance beyond what this table establishes.
 - **Ignore precedence / opt-out** — the exact rule when `glob` and `.gitignore` disagree (the glob
   case *included* a gitignored file); whether there is an explicit opt-out param; `.ignore` vs
   `.gitignore` precedence.
-- **`head_limit`**, `offset`, and how they cap/`truncated` the result.
+- **`head_limit`**, `offset`, and how they cap/`truncated` the result. The *cut* semantics are
+  still unobserved; what Jack defines is the order they cut (next bullet).
 - **`-n` / `-A`/`-B`/`-C` context** interplay with `content` mode (the line numbers above may be
   the default, not `-n`).
 - **`type`**, `multiline`, `-i` case-insensitivity.
-- **Ordering** of the matched files (observed order is not obviously sorted; possibly mtime).
+- **Ordering** of the matched files — *observed* as "not obviously sorted; possibly mtime". This
+  remains an **observation**, not a contract: Jack **defines** its own order below.
 - **No-match** output for each mode (only `files_with_matches` no-match was seen for Glob; Grep's
   no-match string is not pinned here).
+
+---
+
+## 6. Result order — **defined by Jack** (#625), not observed
+
+The observed CLI's order is uncharacterized (§5), so this section defines Jack's rather than
+reproducing one. It is a **total** order, applied at collection so that `offset`/`head_limit` slice
+an ordered sequence:
+
+1. **path** ascending — the rendered display string (`path` relative to the search root, as the
+   result prints it), not `Path`'s component-wise `Ord`;
+2. then **line number** ascending;
+3. then **byte offset** within the file ascending.
+
+The third key is what makes the order total: in `multiline` mode two matches can share a line, and
+their text can even be identical, so `(line)` alone still ties. Byte offset is unique per match.
+
+Why this is a definition and not a parity risk: no executed fixture pins order — the
+`invoke-grep-*.meta.json` cases compare with `"contains"` and record that "the full match set is not
+stable", and `grep-tool.json` has no `.meta.json` sidecar so it is never run. A defined order also
+makes `offset` an actual paging cursor, which an offset into an unordered walk never was.

@@ -89,14 +89,16 @@ Input (from `tools.json`): `pattern` (required), `path`.
 ### 2.3 Ordering & nondeterminism
 
 - **Order looks like mtime descending** (`g.txt` was written after `f.txt` and listed first). Ties
-  not established (only two files). `durationMs` is **nondeterministic** — a fixture/driver must
-  **normalize/ignore it**, never assert it.
+  not established by the observation (only two files) — Jack **defines** them (see §3a).
+  `durationMs` is **nondeterministic** — a fixture/driver must **normalize/ignore it**, never
+  assert it.
 
 ---
 
 ## 3. Not reproduced / open questions
 
-- **Glob sort key** (mtime? name?) on ties and across directories; absolute vs relative output paths.
+- **Glob sort key** (mtime? name?) on ties and across directories — the *observation* leaves this
+  open; Jack **defines** the tie as path ascending (§3a). Absolute vs relative output paths.
 - **Read** of a directory, a binary, a **symlink**, and a file > some size (line/token truncation).
 - **Read** `numLines`/`totalLines` off-by-one on a file **without** a trailing newline.
 - **Glob** `path` param, `**` and brace patterns, `truncated:true` threshold.
@@ -107,3 +109,23 @@ Input (from `tools.json`): `pattern` (required), `path`.
   `Read ./f.txt` example. The #46 tool driver still **absolutizes** a relative `file_path` before
   invoking (portable), so this gate does not exercise relative resolution; add a dedicated
   relative-path case once !54 is on `main` if we want it gated.
+
+---
+
+## 3a. Glob result order — **defined by Jack** (#625), not observed
+
+§2.3 observes mtime descending; §3 records the tie as unestablished. Jack keeps the observed primary
+key and defines the rest, so the order is **total**:
+
+1. **mtime descending** (newest first) — the observed behaviour, preserved;
+2. then **path ascending** — the rendered display string (relative to `path`, as the result prints
+   it), not `Path`'s component-wise `Ord`.
+
+Equal mtimes are the common case, not an exotic one: a fresh checkout writes hundreds of files
+inside one clock tick. Before the tie-break those entries fell through to `read_dir` order —
+filesystem hash order, which differs between machines and reshuffles as entries are added or
+removed — so `MAX_RESULTS`' 1,000-entry cut picked a readdir-dependent *membership*, not merely a
+readdir-dependent order. A total order makes the cut reproducible.
+
+This is a definition, not a divergence: §3 lists the tie as an open question and no executed fixture
+pins it, so defining it cannot break parity.

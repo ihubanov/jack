@@ -18,11 +18,21 @@
 //! - an explicit `glob` is a ripgrep **override whitelist** — it can re-include a gitignored
 //!   file (matches the spec's observed `glob` case).
 //!
+//! ## Result order (defined here — NOT observed)
+//!
+//! Results render in a **total order**: path, then line number, then byte offset in the file (see
+//! [`order`]). The spec does not characterize the observed CLI's ordering — §5 records it as "not
+//! obviously sorted; possibly mtime" — so this order is Jack's own definition, not a reproduced
+//! one. It is chosen so that the same search renders the same bytes on every machine and every
+//! filesystem, and so that `offset`/`head_limit` page a stable sequence instead of a
+//! walk-order-dependent one. [`order`] runs inside [`search`], at collection, so every mode's
+//! renderer sees the ordered sequence **before** the `offset`/`head_limit` window is applied.
+//!
 //! ## Not reproduced (spec §5 — do not grade)
 //!
 //! `head_limit`, `offset`, `-n`/`-A`/`-B`/`-C` context interplay, `type`, `-i`, `multiline`,
-//! file ordering, and each mode's **no-match** string are **not** characterized by the spec. The
-//! params are accepted and given reasonable handling, but no test asserts them.
+//! and each mode's **no-match** string are **not** characterized by the spec. The params are
+//! accepted and given reasonable handling, but no test asserts them.
 
 use async_trait::async_trait;
 use grep::regex::RegexMatcherBuilder;
@@ -57,8 +67,13 @@ impl Mode {
 }
 
 /// One matched line.
+///
+/// `byte` is the line's absolute byte offset in its file. It carries no rendered meaning; it exists
+/// to make [`order`] a **total** order. Line number alone does not break every tie: in multiline
+/// mode two matches can share a line, and their text can even be identical.
 struct Hit {
     line: u64,
+    byte: u64,
     text: String,
 }
 
@@ -319,9 +334,33 @@ fn search(
             hits,
         });
     }
+    // #625: the walk's order is the filesystem's, and `ignore` does not promise one — so the same
+    // search returned different bytes on different machines, and an `offset` page picked whatever
+    // happened to be walked first. Order ONCE, here, before any renderer or window sees the result.
+    order(&mut out);
     // #574: the third element is what this walk actually cost. Returned rather than rendered —
     // see `call()` for why it must not reach the tool's `data` payload.
     Ok((out, capped, budget.used()))
+}
+
+/// Put the result in its **defined** total order: files by path, then each file's hits by line, then
+/// by byte offset (`docs/spec/tools/grep.md` §5 leaves the observed CLI's order uncharacterized, so
+/// this is Jack's definition rather than a reproduction).
+///
+/// The third key is not decoration. Line number plus path still admits ties — two matches on one
+/// line in multiline mode — and an unstable tie-break would make an `offset` page depend on the
+/// walk again, which is exactly the bug this order exists to remove. Byte offset within the file is
+/// unique per match, so the key `(line, byte)` is a total order over one file's hits, and the path
+/// is unique per entry.
+///
+/// Ordering here rather than at render time is deliberate: `format_outcome` applies the
+/// `offset`/`head_limit` window per mode, so ordering after that point would page the unordered
+/// result and then sort the page.
+fn order(files: &mut [FileHits]) {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    for f in files {
+        f.hits.sort_by_key(|h| (h.line, h.byte));
+    }
 }
 
 /// A `Sink` that records each matched line's number and text.
@@ -334,10 +373,11 @@ impl Sink for Collector<'_> {
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         let line = mat.line_number().unwrap_or(0);
+        let byte = mat.absolute_byte_offset();
         let text = String::from_utf8_lossy(mat.bytes())
             .trim_end_matches(['\n', '\r'])
             .to_string();
-        self.hits.push(Hit { line, text });
+        self.hits.push(Hit { line, byte, text });
         Ok(true)
     }
 }
@@ -633,6 +673,75 @@ mod tests {
         }
     }
 
+    /// #625: `Grep` renders in a DEFINED total order — path, then line, then byte offset — and the
+    /// `offset`/`head_limit` window is applied to that ordered sequence, not to the walk.
+    ///
+    /// The walk's order belongs to the filesystem and `ignore` promises none, so before this the
+    /// same search could render different bytes on different machines, and an `offset` page could
+    /// show a different set of entries on every run. The files below are written in an order that is
+    /// neither alphabetical nor creation-ordered, so a result that merely happens to match would be
+    /// a coincidence rather than the order being proved.
+    #[tokio::test]
+    async fn results_render_in_a_total_order_and_offset_pages_that_order() {
+        let dir = std::env::temp_dir().join(format!("jack-grep-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Deliberately not creation-ordered, and every file matches, so any ordering shows up.
+        std::fs::write(dir.join("mv-c.txt"), "alpha c1\nalpha c2\n").unwrap();
+        std::fs::write(dir.join("mv-a.txt"), "no\nalpha a2\n").unwrap();
+        std::fs::write(dir.join("mv-b.txt"), "alpha b1\n").unwrap();
+
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "grep-order".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+        };
+
+        // The whole sequence: files by path, then each file's hits by line.
+        let out = run(
+            json!({ "pattern": "alpha", "output_mode": "content" }),
+            &ctx,
+        )
+        .await;
+        let Outcome::Ok { content, data } = out else {
+            panic!("expected Ok, got {out:?}");
+        };
+        assert_eq!(
+            content,
+            "mv-a.txt:2:alpha a2\nmv-b.txt:1:alpha b1\nmv-c.txt:1:alpha c1\nmv-c.txt:2:alpha c2",
+            "the rendered sequence is the defined order, not the walk's"
+        );
+        assert_eq!(data.unwrap()["numLines"], 4);
+
+        // And `offset` is a window onto THAT sequence: skipping the first two entries must yield the
+        // third and fourth of the ordered result, never a re-walk's first entries.
+        let paged = run(
+            json!({ "pattern": "alpha", "output_mode": "content", "offset": 2, "head_limit": 2 }),
+            &ctx,
+        )
+        .await;
+        let Outcome::Ok { content, .. } = paged else {
+            panic!("expected Ok, got {paged:?}");
+        };
+        let entries: Vec<&str> = content
+            .lines()
+            .filter(|l| !l.starts_with("[Grep truncated"))
+            .collect();
+        assert_eq!(
+            entries,
+            ["mv-c.txt:1:alpha c1", "mv-c.txt:2:alpha c2"],
+            "offset pages the ordered sequence, not the walk order: {content:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn missing_pattern_is_an_error() {
         let ctx = fixture_tree();
@@ -654,12 +763,11 @@ mod tests {
             Outcome::Ok { content, data } => {
                 // Count RENDERED ENTRIES, not the literal `:alpha`. The fixture's `.hidden.txt`
                 // holds `hidden alpha`, which renders as `.hidden.txt:1:hidden alpha` — a matched
-                // entry that contains no `:alpha` at all. The page is the first N entries in walk
-                // order, and that walk is unsorted (`docs/spec/tools/grep.md` §5 leaves ordering
-                // unpinned), so WHICH entries land in the first two is not fixed. Counting
-                // `:alpha` therefore asserted the walk ORDER rather than the cap, and went red on
-                // main (jobs 261977/262230/262701) whenever `.hidden.txt` sorted into the page.
-                // Counting entry lines proves the cap itself, and holds in every walk order.
+                // entry that contains no `:alpha` at all. Counting `:alpha` therefore asserted
+                // which entries the page HAPPENED to hold, and went red on main (jobs
+                // 261977/262230/262701) whenever `.hidden.txt` landed in it. The order is now
+                // defined (#625, [`order`]), so which two entries land here IS fixed — but the
+                // subject of this test is the cap, so it counts entry lines and stays about that.
                 let marker_prefix = "[Grep truncated";
                 let entries = content
                     .lines()
@@ -822,6 +930,7 @@ mod tests {
             path: "a.txt".into(),
             hits: vec![Hit {
                 line: 1,
+                byte: 0,
                 text: "alpha".into(),
             }],
         }];
