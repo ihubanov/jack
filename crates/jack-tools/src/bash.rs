@@ -439,7 +439,7 @@ impl Tool for Bash {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Optional timeout in milliseconds (max 600000)"
+                    "description": "Optional timeout in ms (default 120000, max 600000); expiry kills the process group, output still returned."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -1677,6 +1677,52 @@ mod tests {
         }
     }
 
+    /// #680: the `timeout` property is the ONLY place the model can learn the bound, so it must
+    /// state all three facts. The numbers are read from the constants the call path enforces
+    /// (`.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS)`), so a widened or narrowed bound
+    /// cannot leave the prose claiming a value nothing enforces.
+    #[tokio::test]
+    async fn the_timeout_property_states_the_default_the_ceiling_and_what_expiry_does() {
+        let schema = Bash::new().schema();
+        let text = schema["properties"]["timeout"]["description"]
+            .as_str()
+            .expect("the timeout property carries a description");
+        let default = DEFAULT_TIMEOUT_MS.to_string();
+        let ceiling = MAX_TIMEOUT_MS.to_string();
+        assert!(
+            text.contains(&default),
+            "the model is never told the default it will be held to: {text}"
+        );
+        assert!(
+            text.contains(&ceiling),
+            "the model is never told the ceiling: {text}"
+        );
+        assert!(
+            text.contains("process group"),
+            "the model is not told that expiry kills the whole process group: {text}"
+        );
+        assert!(
+            text.contains("still returned"),
+            "the model is not told that the captured output survives the kill: {text}"
+        );
+    }
+
+    /// #680: the description must point at the way OUT of the bound, not just state it. A model
+    /// that only meets the limit by tripping it runs its long builds in the foreground. The whole
+    /// clause is pinned, so a rewrite that keeps the words but loses the instruction (or the
+    /// `Monitor` half of it) fails here rather than shipping unread.
+    #[test]
+    fn the_description_names_the_background_path_for_work_that_cannot_fit() {
+        let text = Bash::new().description().to_string();
+        assert!(
+            text.contains(
+                "outlive that bound — a build, a training run, a download, a long-running \
+                 server — should go to `run_in_background` and be watched with `Monitor`"
+            ),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn runs_in_the_context_cwd() {
         let dir = std::env::temp_dir();
@@ -1763,8 +1809,10 @@ mod tests {
 
     #[test]
     fn description_is_the_verbatim_reference_bytes() {
-        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
-        assert_eq!(Bash::new().description().len(), 10_067);
+        // Pinned from tools.json byte-for-byte after the declared voice substitutions (#680
+        // extends the timeout bullet, so the count carries that row); an edit or re-wrap moves
+        // the count.
+        assert_eq!(Bash::new().description().len(), 10_265);
         assert!(Bash::new()
             .description()
             .starts_with("Executes a given bash command and returns its output."));

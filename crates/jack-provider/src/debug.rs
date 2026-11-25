@@ -28,6 +28,13 @@
 //! `Authorization` header value must never reach this seam: the sink writes straight to a file that
 //! the operator (and any log shipper) can read.
 //!
+//! #680 adds one carve-out, and it is a narrow one: the `tool-call` line carries the run `Bash`
+//! command so an operator can tell a build from a training run from a download. That text is
+//! truncated and redacted by `jack_core::redact::redact_for_log` before it reaches this seam —
+//! credential assignments, `Authorization` values and credentialed URLs are masked there, so the
+//! promise above still holds at THIS boundary: what arrives is already scrubbed. No other tool's
+//! input is logged.
+//!
 //! ## Why process-wide
 //!
 //! The debug file is fixed per process (`<home>/debug/jack-<pid>.txt`), and the layers that emit

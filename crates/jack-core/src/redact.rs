@@ -45,6 +45,25 @@
 //! Two JSON shapes stay out of reach. A value whose text carries spaces is masked only up to its
 //! first space, and a value that is not a string — a nested object or a number — is left alone
 //! rather than have its punctuation removed.
+
+//! ## The debug-log excerpt (`redact_for_log`, #680)
+//!
+//! [`redact_secrets`] answers "what does the MODEL see"; [`redact_for_log`] answers "what may the
+//! OPERATOR's `--debug` file see", and the operator's file is the stricter surface because it
+//! outlives the session and is read by whoever collects the log. Two extra rules apply there.
+//!
+//! **Any credential NOUN, not a fixed key list.** An env-style command spells the same secret with
+//! an arbitrary prefix (`API_KEY=`, `MY_API_KEY=`, `AWS_SECRET_ACCESS_KEY=`, `GH_TOKEN=`,
+//! `DB_PASSWORD=`), and the fixed `key` list in [`redact_secrets`] misses every one of those. A
+//! word ending in `key`/`token`/`secret`/`password`/`passwd` before a `=` is masked whatever comes
+//! in front of it. This over-redacts (`monkey=banana` is masked), which is the intended bias: on a
+//! log excerpt a lost non-secret costs legibility, a leaked one costs a credential.
+//!
+//! **Truncate at a token boundary, and redact after truncating.** A cut at a fixed character count
+//! can land INSIDE a credential and leave `AWS_SECRET_ACCESS_KEY=ab` — no longer a complete
+//! assignment, so no redactor can recognize it. [`redact_for_log`] therefore drops the whole token
+//! that straddles the cap, redacting a complete token list and never a partial value. A single
+//! token longer than the cap is dropped whole, leaving the tokens before it and the ellipsis.
 use serde_json::Value;
 
 /// The replacement written in place of a scrubbed secret. Left un-prefixed so a reader can see a
@@ -59,6 +78,179 @@ pub fn redact_secrets(input: &str) -> String {
     s = scrub_headers(&s);
     s = scrub_assignments(&s);
     scrub_netrc_password(&s)
+}
+
+/// The cap on a redacted command excerpt, in CHARACTERS, and why that number.
+///
+/// A `--debug` line is a human diagnostic: one record per call, greppable, and read by an operator
+/// trying to tell a build from a training run from a download. In this fleet's own transcripts a
+/// `Bash` command is normally well under 100 characters (`cargo test --workspace`, `git status`,
+/// `python3 -m pytest tests/`), and 200 keeps a whole realistic invocation legible — flags, a
+/// path, a target — while still bounding what one call can add to the file. It is a CAP, not a
+/// window: a short command is emitted byte-identical to what the model sent, and a long one is cut
+/// at a token boundary (see [`redact_for_log`]) rather than mid-word.
+pub const LOG_COMMAND_CAP: usize = 200;
+
+/// Characters that end a shell token for the purpose of a SAFE cut.
+///
+/// `=` and `:` are here for one reason: a truncation must never leave `API_KEY=ab`, and a cut that
+/// backs off to the separator drops the whole `=ab…` tail instead. Quoting characters are here so
+/// a quoted value is not left open, and the rest are ordinary shell separators.
+fn is_token_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '='
+            | ':'
+            | ','
+            | ';'
+            | '&'
+            | '|'
+            | '"'
+            | '\''
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+    )
+}
+
+/// Fold ASCII control characters to spaces: one debug record must stay ONE line, and a command with
+/// an embedded newline would otherwise forge a second, un-prefixed record in the operator's file.
+fn fold_control_chars(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+/// Mask a value that follows a credential NOUN, whatever the key's prefix is (#680).
+///
+/// [`redact_secrets`] masks a fixed set of key names (`api_key`, `access_token`, `password`, …).
+/// An env-style command line spells the SAME secret with an arbitrary prefix — `API_KEY=`,
+/// `MY_API_KEY=`, `AWS_SECRET_ACCESS_KEY=`, `GH_TOKEN=`, `DB_PASSWORD=` — and the fixed list misses
+/// every one of those. This rule is name-free: the word immediately before the `=` only has to
+/// END in `key`, `token`, `secret`, `password` or `passwd`, so any prefix is covered.
+///
+/// Deliberate over-redaction: `monkey=banana` is masked too. This runs only on a debug-log excerpt,
+/// where losing the odd non-secret value costs a little legibility and missing one costs a
+/// credential, so the bias is the safe way. The value is scanned inside quotes when it opens with
+/// one — `API_KEY="abc"` would otherwise be read as an empty value and leak `abc` unmasked.
+fn scrub_credential_assignments(s: &str) -> String {
+    const NOUNS: &[&str] = &["key", "token", "secret", "password", "passwd"];
+    let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'=' {
+            i += 1;
+            continue;
+        }
+        // The key-ish word that ends at this `=`.
+        let mut start = i;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'-')
+        {
+            start -= 1;
+        }
+        let word = &lower[start..i];
+        let credential_key = word.len() >= 3
+            && NOUNS.iter().any(|noun| word.ends_with(noun))
+            && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric());
+        if !credential_key {
+            i += 1;
+            continue;
+        }
+        let mut p = skip_spaces(bytes, i + 1);
+        // A quoted value carries its closing quote where the terminator rule would stop, so scan
+        // inside the quotes instead of reading the opening quote as an empty value.
+        let quote = match bytes.get(p) {
+            Some(&b @ (b'"' | b'\'')) => Some(b),
+            _ => None,
+        };
+        if quote.is_some() {
+            p += 1;
+        }
+        let value_start = p;
+        while p < bytes.len()
+            && match quote {
+                Some(q) => bytes[p] != q,
+                None => !is_value_terminator(bytes[p]),
+            }
+        {
+            p += 1;
+        }
+        let value_end = p;
+        let value = &s[value_start..value_end];
+        if value_end > value_start && value != MASK {
+            out.push_str(&s[cursor..value_start]);
+            out.push_str(MASK);
+            cursor = value_end;
+        }
+        i = value_end.max(i + 1);
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+/// Redact a command for a `--debug` line: scrub the credential shapes, then truncate at a TOKEN
+/// boundary so a cut can never show half a secret (#680).
+///
+/// ## Why not a plain `&command[..200]`
+///
+/// A byte (or even char) cut lands wherever the model happened to put the 200th character, which
+/// can be INSIDE a credential: `export AWS_SECRET_ACCESS_KEY=abc…` sliced at an arbitrary point
+/// leaves `AWS_SECRET_ACCESS_KEY=ab`, and redaction never sees that because it is no longer a
+/// complete assignment. So the rule here is **whole tokens only**: the cut backs off to the last
+/// token separator at or before the cap ([`is_token_separator`]), which means every token that
+/// survives is complete — and was therefore redacted as a whole — while every token that straddles
+/// the boundary is dropped WHOLE rather than shown in part.
+///
+/// A single token longer than the cap (a 4 KB base64 argument, a 300-character `glpat-` token) is
+/// dropped whole and not one byte of it is emitted. The tokens BEFORE it still survive — `curl -d`
+/// stays legible while the blob after it is replaced by the ellipsis — so the excerpt still says
+/// what was run even when most of its length was one argument.
+///
+/// Order matters and is deliberate: fold control characters (one record per line), truncate to a
+/// token boundary, and only then redact — so redaction always sees a complete token list and can
+/// never be handed a half-value to fail to recognize.
+///
+/// The ellipsis is appended only when something was dropped, so a short ordinary command comes out
+/// byte-identical to what the model sent — which keeps the debug line readable for the common case.
+#[must_use]
+pub fn redact_for_log(input: &str) -> String {
+    let mut text = fold_control_chars(input);
+    let truncated = text.chars().count() > LOG_COMMAND_CAP;
+    if truncated {
+        let cut = text
+            .char_indices()
+            .nth(LOG_COMMAND_CAP)
+            .map_or(text.len(), |(index, _)| index);
+        // Bound to an OWNED string before the assignment: the slice below borrows `text`, and
+        // reassigning `text` while a borrow of it is still live would not compile.
+        let kept = {
+            let head = &text[..cut];
+            head.rfind(is_token_separator)
+                .map_or("", |index| &head[..index])
+                .to_string()
+        };
+        text = kept;
+    }
+    let mut out = scrub_credential_assignments(&redact_secrets(&text));
+    if truncated {
+        out.push('\u{2026}');
+    }
+    out
 }
 
 /// Redact a tool output's **model-visible** surfaces: the `content` string, the `blocks` array when
@@ -1049,5 +1241,131 @@ mod tests {
         let text = serde_json::to_string(&redacted.blocks).unwrap();
         assert!(!text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "{text}");
         assert!(text.contains(MASK), "{text}");
+    }
+
+    // #680, the acceptance criterion the supervisor named: `API_KEY=abc` must never log `abc`.
+    // `redact_secrets` alone MISSES the PREFIXED forms — `at_word_boundary` rejects a key preceded
+    // by an alphanumeric or `_`, so `MY_API_KEY=` and `SERVICE_ACCOUNT_SECRET=` slip through. The
+    // bare `api_key=` case it already masks (that name is in its fixed list), so this test pins the
+    // credential-NOUN rule that covers every prefix, rather than restating the existing case.
+    #[test]
+    fn a_prefixed_env_assignment_never_logs_its_value() {
+        for (command, secret) in [
+            ("API_KEY=abc cargo test", "abc"),
+            ("MY_API_KEY=abc cargo test", "abc"),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI0K7MDENG cargo run",
+                "wJalrXUtnFEMI0K7MDENG",
+            ),
+            (
+                "GH_TOKEN=gh-token-value-here git push",
+                "gh-token-value-here",
+            ),
+            ("DB_PASSWORD=hunter2psql psql -f load.sql", "hunter2psql"),
+            (
+                "export SERVICE_ACCOUNT_SECRET=s3cr3tvalue ./deploy.sh",
+                "s3cr3tvalue",
+            ),
+        ] {
+            let out = redact_for_log(command);
+            assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+            assert!(out.contains(MASK), "nothing was masked in {out:?}");
+        }
+        // The quoted form is the one a naive terminator scan turns into an EMPTY value and then
+        // leaves the secret in place after the quotes — pinned separately because it fails
+        // differently from the unquoted arms above.
+        let quoted = redact_for_log(r#"API_KEY="abc" cargo test"#);
+        assert!(!quoted.contains("abc"), "{quoted:?}");
+    }
+
+    // The negative control: the noun rule must not swallow an ordinary command. The debug line has
+    // to stay readable for the case it exists for.
+    #[test]
+    fn an_ordinary_command_survives_redaction_byte_identical() {
+        for command in [
+            "cargo test --workspace",
+            "git status --porcelain",
+            "python3 -m pytest tests/ -k network",
+            "grep -rn 'fn main' crates/",
+            "make -j4 release",
+        ] {
+            assert_eq!(
+                redact_for_log(command),
+                command,
+                "an ordinary command was altered: {command:?}"
+            );
+        }
+    }
+
+    // A secret that straddles the cap must not be shown in part: the cut backs off to the last
+    // token separator, so the whole `…KEY=<value>` token is dropped rather than sliced.
+    #[test]
+    fn truncation_cannot_slice_a_secret_in_half() {
+        let padding = "echo ".to_string() + &"a".repeat(LOG_COMMAND_CAP - 20);
+        let command = format!("{padding} API_KEY=abcdefghijklmnopqrstuvwxyz");
+        let out = redact_for_log(&command);
+        assert!(
+            !out.contains("abcdef"),
+            "a sliced secret was emitted: {out:?}"
+        );
+        assert!(
+            out.ends_with('\u{2026}'),
+            "a truncated excerpt must say so: {out:?}"
+        );
+        // The part before the credential is kept, so the line is still useful.
+        assert!(out.starts_with("echo "), "{out:?}");
+    }
+
+    // A single token longer than the cap contributes nothing but its own omission: no partial
+    // value, and no prefix of a 4 KB base64 blob. The tokens before it survive, so the line still
+    // says what was run.
+    #[test]
+    fn an_over_long_single_token_is_dropped_whole() {
+        let blob = "QUJD".repeat(LOG_COMMAND_CAP);
+        let out = redact_for_log(&format!("curl -d {blob} https://example.invalid"));
+        assert!(
+            !out.contains("QUJD"),
+            "a partial token was emitted: {out:?}"
+        );
+        assert_eq!(out, "curl -d\u{2026}", "unexpected excerpt: {out:?}");
+    }
+
+    // One debug record must stay ONE line: an embedded newline would forge a second, un-prefixed
+    // record in the operator's file.
+    #[test]
+    fn a_multiline_command_logs_as_one_line() {
+        let out = redact_for_log("cd /tmp\necho one\nAPI_KEY=abc echo two");
+        assert!(!out.contains('\n'), "a newline survived: {out:?}");
+        assert!(!out.contains("abc"), "the secret leaked: {out:?}");
+        assert!(out.contains("cd /tmp echo one"), "{out:?}");
+    }
+
+    // The two shapes the brief names explicitly, through the LOG path (not just `redact_secrets`).
+    #[test]
+    fn a_credentialed_url_and_an_authorization_header_are_masked_for_the_log() {
+        let url = redact_for_log("git clone https://user:ghp-secretpw@gitlab.invalid/x.git");
+        assert!(!url.contains("ghp-secretpw"), "{url:?}");
+        assert!(url.contains(&format!("user:{MASK}@")), "{url:?}");
+
+        let header = redact_for_log(
+            "curl -H 'Authorization: Bearer tok-abcdef123' https://gitlab.invalid/api",
+        );
+        assert!(!header.contains("tok-abcdef123"), "{header:?}");
+        assert!(header.contains(&format!("Bearer {MASK}")), "{header:?}");
+    }
+
+    // Re-running the log redactor over its own output must not change it: the debug file can be
+    // re-read and re-processed, and a value that kept mutating would be un-greppable.
+    #[test]
+    fn log_redaction_is_idempotent() {
+        let long = "echo ".repeat(80);
+        for command in [
+            "API_KEY=abc cargo test",
+            "git clone https://user:ghp-secretpw@gitlab.invalid/x.git",
+            long.as_str(),
+        ] {
+            let once = redact_for_log(command);
+            assert_eq!(redact_for_log(&once), once, "second pass changed {once:?}");
+        }
     }
 }

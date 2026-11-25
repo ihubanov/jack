@@ -5371,9 +5371,18 @@ impl Agent {
                         String::new()
                     };
                     if let Some(started) = call_started {
+                        // #680: and WHAT was run, for `Bash` only. #501's constraint (a tool input
+                        // can hold a credential) is kept by `redact_for_log`, which masks every
+                        // `*KEY=`/`*TOKEN=`/`*SECRET=`/`*PASSWORD=` assignment, header value and
+                        // credentialed URL, then cuts at a TOKEN boundary so a truncation can never
+                        // leave half a secret standing. No other tool's input is logged: `Read`,
+                        // `Edit`, `Grep` and MCP inputs carry paths and bodies, and a kind is only
+                        // ever asked about a command. Built inside the sink guard so a normal run
+                        // still pays nothing.
+                        let command = log_command_field(&name, &input);
                         jack_provider::debug::log(&format!(
                             "tool-call name={name} call_id={id} outcome={} duration_ms={} \
-                             agent={}{failure}",
+                             agent={}{failure}{command}",
                             if out.is_error { "error" } else { "ok" },
                             started.elapsed().as_millis(),
                             self.config.agent_id.as_deref().unwrap_or("main"),
@@ -10399,6 +10408,34 @@ fn call_changed_state(name: &str, input: &Value) -> bool {
         return true;
     };
     shell_changes_state(command)
+}
+
+/// The ` command=…` field the `tool-call` debug line carries, or `""` for every tool but `Bash`.
+///
+/// #501 deliberately kept the ARGUMENTS out of that line, because a tool input can hold a
+/// credential. #680's benchmark analysis made the cost of that visible: 74 trial directories
+/// carried no record of WHAT timed out, so a build, a training run, a download and a long-lived
+/// server were indistinguishable. A `Bash` command is the one input whose KIND is the whole
+/// question, and its literal text is exactly what answers it.
+///
+/// The two halves of keeping #501's promise:
+///
+/// - **Scope.** Only `Bash`, and only its `command` string. `Read`/`Edit`/`Write`/`Grep`/`WebFetch`
+///   and every MCP tool keep their inputs out of the file entirely — a path or a body is the thing
+///   #501 was protecting.
+/// - **Redaction.** [`crate::redact::redact_for_log`] scrubs the credential shapes and truncates at
+///   a token boundary (see its docs for why a plain slice is not safe here).
+///
+/// A `Bash` call with no readable `command` gets no field at all rather than an empty one: the
+/// absence is honest, and an empty `command=` would read as "ran nothing".
+fn log_command_field(name: &str, input: &Value) -> String {
+    if name != "Bash" {
+        return String::new();
+    }
+    match input.get("command").and_then(Value::as_str) {
+        Some(command) => format!(" command={}", crate::redact::redact_for_log(command)),
+        None => String::new(),
+    }
 }
 
 /// Leading words that only *wrap* a command and say nothing about whether it writes.

@@ -17,11 +17,23 @@
 //! - `subagent-end agent=… label=…` — the existing child-end line, now carrying the agent id, so a
 //!   completion can be attributed to the child it came from.
 //!
+//! ## #680: the `Bash` command, and the #501 constraint it has to survive
+//!
+//! #501's rule is that neither line carries the call's **arguments** or its **result**, because a
+//! tool input can hold a credential and a result can hold a whole file. #680's benchmark analysis
+//! then needed the one thing that rule withholds — WHAT ran — because across 74 trial directories
+//! nothing distinguished a build from a training run from a long-lived server.
+//!
+//! The resolution is scoped, not a reversal: a `Bash` line gains `command=…` (truncated and
+//! redacted, see `jack_core::redact::redact_for_log`), and **every other tool still carries no
+//! input at all**. Both halves are asserted below — the command is present and its credential is
+//! gone, AND the `Read`/`Agent` lines carry no `command=` field.
+//!
 //! ## What must NOT appear
 //!
-//! Neither line carries the call's **arguments** or its **result** (the issue's own constraint: a
-//! tool input can hold a credential and a result can hold a whole file). The fixtures below use a
-//! distinctive path and a distinctive result body so the negative is a real grep, not a claim.
+//! Neither line carries a tool's **arguments** or its **result**, beyond the one redacted `Bash`
+//! command. The fixtures below use a distinctive path and a distinctive result body so the
+//! negative is a real grep, not a claim.
 //!
 //! ## Why this is its own test binary
 //!
@@ -48,6 +60,22 @@ const SECRET_PATH: &str = "/tmp/creds-501/must-not-be-logged.txt";
 
 /// A tool result body that must never reach the debug file either.
 const SECRET_RESULT: &str = "SECRET-RESULT-BODY-501";
+
+/// The `Bash` command run through the stub runner.
+///
+/// It is deliberately BOTH an ordinary, legible command (`cargo test --workspace`, so the line can
+/// be asserted to carry the real thing) AND one that carries a credential in the `*KEY=` shape the
+/// supervisor named. `API_KEY=abc` is the exact acceptance case: `abc` must never reach the file.
+const BASH_COMMAND: &str = "API_KEY=abc cargo test --workspace";
+
+/// The value of that credential. Asserted absent as its own grep, so a line that merely happens to
+/// drop the whole word `API_KEY` is not mistaken for a redaction. Per the supervisor, this is the
+/// acceptance criterion verbatim: `API_KEY=abc` must never log `abc`.
+const BASH_SECRET: &str = "abc";
+
+/// The mask the redactor writes in place of a scrubbed value (`redact.rs`'s `MASK`). Asserted on
+/// the line so "absent" cannot be satisfied by a line that dropped the whole field.
+const MASK: &str = "[REDACTED]";
 
 #[derive(Default)]
 struct LineRecorder(Mutex<Vec<String>>);
@@ -146,14 +174,19 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
          unwitnessed"
     );
 
-    // The lead: Read (a plain tool, which really executes and returns the secret body), then an
-    // Agent dispatch, then a wrap-up.
+    // The lead: Read (a plain tool, which really executes and returns the secret body), then a
+    // Bash call whose command carries a credential (#680), then an Agent dispatch, then a wrap-up.
     let lead = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn(
                 "call-read-501",
                 "Read",
                 serde_json::json!({ "file_path": SECRET_PATH }),
+            ))
+            .with_script(tool_turn(
+                "call-bash-501",
+                "Bash",
+                serde_json::json!({ "command": BASH_COMMAND }),
             ))
             .with_script(tool_turn(
                 "call-agent-501",
@@ -206,7 +239,11 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         },
     )
     .with_tools(
-        vec![tool_definition("Read"), agent_tool_definition()],
+        vec![
+            tool_definition("Read"),
+            tool_definition("Bash"),
+            agent_tool_definition(),
+        ],
         Box::new(runner),
     );
 
@@ -226,6 +263,37 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         .iter()
         .find(|line| line.contains("name=Agent") && line.contains("call_id=call-agent-501"))
         .unwrap_or_else(|| panic!("no tool-call line for the Agent dispatch; saw: {calls:#?}"));
+
+    // 1b. #680: the lead's Bash line carries WHAT ran — legible, but with the credential masked.
+    //     This is the named acceptance criterion: the value of `API_KEY=` must never reach the file.
+    let bash_line = calls
+        .iter()
+        .find(|line| line.contains("name=Bash") && line.contains("call_id=call-bash-501"))
+        .unwrap_or_else(|| panic!("no tool-call line for the lead's Bash; saw: {calls:#?}"));
+    assert!(
+        bash_line.contains("command="),
+        "the Bash line must say what ran, got: {bash_line}"
+    );
+    assert!(
+        bash_line.contains("cargo test --workspace"),
+        "the legible part of the command must survive redaction, got: {bash_line}"
+    );
+    assert!(
+        !bash_line.contains(BASH_SECRET),
+        "a credential value reached the debug log: {bash_line}"
+    );
+    assert!(
+        bash_line.contains(MASK),
+        "the command must show the mask where the value was, got: {bash_line}"
+    );
+
+    // 1c. Every OTHER tool still carries no input at all — #501 scoped, not reversed.
+    for line in [read_line, agent_line] {
+        assert!(
+            !line.contains("command="),
+            "only Bash may carry a command, got: {line}"
+        );
+    }
 
     // 2. The line carries the shape the issue asked for: name, call id, ok/error, duration.
     for line in [read_line, agent_line] {
@@ -253,7 +321,6 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         child_line.contains(&format!("agent={CHILD_ID}")),
         "a child's tool call must be attributed to the child, got: {child_line}"
     );
-
     // 4. `subagent-end` names the child and its terminal state.
     let ends = sink.with_prefix("subagent-end ");
     assert!(

@@ -50,6 +50,11 @@
       "observed": ".claude-local/",
       "shipped": ".jack/",
       "why": "#431: the captured team/skill paths name the observed build's own config home — `.claude-local/agents/`, `~/.claude-local/teams/{team-name}/config.json`, `~/.claude-local/tasks/{team-name}/` (TeamCreate/TeamDelete). Jack's config home is `~/.jack`, which is where `TeamInbox` already writes its `teams/<team>/inboxes/`, so one general pair keeps every captured path true instead of one row per path."
+    },
+    {
+      "observed": " - You may specify an optional timeout in milliseconds (up to 600000ms / 10 minutes). By default, your command will timeout after 120000ms (2 minutes).",
+      "shipped": " - You may specify an optional timeout in milliseconds (up to 600000ms / 10 minutes). By default, your command will timeout after 120000ms (2 minutes). Anything expected to outlive that bound — a build, a training run, a download, a long-running server — should go to `run_in_background` and be watched with `Monitor`, not run in the foreground.",
+      "why": "#680: the capture states the bound but never says what to do with work that cannot fit inside it, so a long build or training run was run in the foreground and the model learned the limit only by tripping it (29 timeouts across 16 of 67 benchmark trials, 5 of 6 Monitors armed only after a first timeout). This row extends the captured timeout bullet rather than adding a row beside it, because the bound and the way out of it are one instruction. The default itself is unchanged — raising it is not the fix, since 9 of those 29 timeouts already ran at the 600 s ceiling."
     }
   ]
 }
