@@ -47,6 +47,20 @@ pub enum DegenerateClass {
 }
 
 impl DegenerateClass {
+    /// Every class, in the ruling's order.
+    ///
+    /// A caller that must **enumerate** them takes them from here rather than restating the six, so
+    /// a seventh class added above cannot leave that list silently short. #640 §5 builds the
+    /// recovery domain's closed situation list from exactly this.
+    pub const ALL: [Self; 6] = [
+        Self::WrongLanguage,
+        Self::RepetitionLoop,
+        Self::StraySpecialTokens,
+        Self::CutOff,
+        Self::InvalidToolCall,
+        Self::Empty,
+    ];
+
     /// The stable tag written to the debug log and carried by the outcome. Deliberately a wire-ish
     /// spelling, because this is diagnostic detail for an operator reading a log — never UI text
     /// (the #145 rule: user-facing prose comes from [`Self::plain_english`]).
@@ -59,6 +73,24 @@ impl DegenerateClass {
             Self::CutOff => "cut-off",
             Self::InvalidToolCall => "invalid-tool-call",
             Self::Empty => "empty",
+        }
+    }
+
+    /// The phrase a **lesson cue** uses when it names this situation (#640 §5.4).
+    ///
+    /// The class is the code-known recovery situation, and the situation-match rule (§5.1) works by
+    /// parsing a cue back to one of this closed list. It lives here, beside [`Self::log_tag`], so the
+    /// vocabulary and the detector cannot drift: a seventh class added above brings its own phrase
+    /// through this match, which the compiler forces rather than a test.
+    #[must_use]
+    pub fn situation_phrase(self) -> &'static str {
+        match self {
+            Self::WrongLanguage => "wrong language",
+            Self::RepetitionLoop => "repetition loop",
+            Self::StraySpecialTokens => "special tokens",
+            Self::CutOff => "cut off",
+            Self::InvalidToolCall => "invalid tool call",
+            Self::Empty => "empty reply",
         }
     }
 

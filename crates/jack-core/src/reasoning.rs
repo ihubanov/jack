@@ -113,6 +113,18 @@ pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RUL
 /// Independent of the other three, for the same attribution reason: with the gate on and this off,
 /// the rewrite spends what it spent before.
 pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
+/// The fifth switch (#640 §5): the **situation-match rule** on the AVOID-removal path.
+///
+/// Off by default and independent of the other four, for the attribution reason every arm here
+/// keeps: the recovery A/B varies the rule and nothing else, so with the gate on and this off the
+/// removal path behaves exactly as it did before the rule existed.
+///
+/// This is a **scope** check and not a similarity threshold (§5.2). An AVOID deletes an option and
+/// the actuator cannot recover it, so a belief generalised outside the case it was learned in does
+/// not merely rank badly — it empties the table. The rule restricts a **situation-named** lesson to
+/// the situation it names; a lesson that names **none** is unscoped and may still remove (§5.1,
+/// "the second clause is load-bearing and easy to drop").
+pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
@@ -130,6 +142,13 @@ pub struct ReasoningSettings {
     /// one-line code rule, `GAIN-IS-THE-FIXED-RULE` is the pre-registered conclusion — so the rule
     /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
     pub fixed_rule: bool,
+    /// #640 §5: the **situation-match rule** on the AVOID-removal path. Off by default and
+    /// independent of the other four, so the recovery A/B varies this rule and nothing else.
+    ///
+    /// A **scope** check (parse-and-compare against a closed list), not a similarity threshold: it
+    /// restricts a situation-named lesson to the situation it names, while a lesson that names no
+    /// situation remains free to remove an option.
+    pub situation_match: bool,
 }
 
 impl ReasoningSettings {
@@ -152,6 +171,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_AGENT_FIXED_RULE) {
             settings.fixed_rule = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_SITUATION_MATCH) {
+            settings.situation_match = truthy(&value);
         }
         settings
     }
@@ -418,6 +440,355 @@ pub const DONE_OR_CONTINUE_ASKED_MANY: u32 = 3;
 /// "better" and adopt it, which is the churn the strict tie rule exists to prevent. The research
 /// track's starting value is 20%.
 pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
+
+// ---------------------------------------------------------------------------------------------
+// #640 stage 1: the RECOVERY domain — the choice after a FAILED tool call (§1.1, §1.3).
+// ---------------------------------------------------------------------------------------------
+
+/// The domain id — the third component of the lesson scope `(project, role, domain)` (§6.1).
+pub const RECOVERY_DOMAIN_ID: &str = "recovery";
+
+/// The **closed** kind list, in the spec's order (§1.3): the four alternatives a run has after a bad
+/// step. Code assigns every kind; a model never chooses one (§3.3), which is what lets a lesson name
+/// them without inventing a vocabulary.
+pub const RECOVERY_KINDS: [&str; 4] = ["retry", "narrow", "change-approach", "stop"];
+
+/// The option labels, in order. [`Choice::validate`] requires `A`, `B`, `C`, `D` in order, so this is
+/// also the option order the per-option match rule depends on.
+pub const RECOVERY_LABELS: [&str; 4] = ["A", "B", "C", "D"];
+
+/// The alternative group all four options belong to: selecting one forecloses the others, which is
+/// what makes this a choice rather than a queue (§2.3).
+pub const RECOVERY_GROUP: &str = "recovery";
+
+/// The domain's noun, as the three prompt strings read it (`You are working a …`).
+pub const RECOVERY_NOUN: &str = "recovery decision";
+
+/// The goal id the call site raises its choice under.
+///
+/// One value for the whole domain, not the task's own wording — the same reason
+/// [`DONE_OR_CONTINUE_GOAL_ID`] is one value: lessons are keyed by domain, and a per-task id would
+/// make every task's history invisible to the next, which is the opposite of what a lesson set is
+/// for.
+pub const RECOVERY_GOAL_ID: &str = "recovery";
+
+/// Where the run's remaining budget stops counting as "high" in the match text. A coarse band, not
+/// the figure, for the reason [`DONE_OR_CONTINUE_BUDGET_HIGH_SHARE`] gives: a lesson can only be
+/// conditional on something a later attempt can repeat.
+pub const RECOVERY_BUDGET_HIGH_SHARE: u32 = 50;
+
+/// How much of one tool's name the rendered description keeps.
+pub const RECOVERY_TOOL_CHARS: usize = 40;
+
+/// How much of the failure text the rendered description keeps. The failure is named by its **class**
+/// wherever a class exists (`crate::tool_failure::classify`), and this bound only applies to the raw
+/// text fallback.
+pub const RECOVERY_FAILURE_CHARS: usize = 60;
+
+/// The recovery domain's [`DomainSpec`] (§1.3).
+///
+/// Built with the existing constructor rather than a new one, so the three prompt strings and the
+/// query prefix come from the one place that already gets them right for every Jack domain.
+#[must_use]
+pub fn recovery_spec() -> DomainSpec {
+    jack_domain_spec(RECOVERY_NOUN, &RECOVERY_KINDS, RECOVERY_DOMAIN_ID)
+}
+
+/// The domains' **closed situation vocabulary** (§5.4) — the list a lesson cue may name from.
+///
+/// This is **projection, not invention**. The closed sets already exist in code
+/// (`crate::degenerate::DegenerateClass` and the `crate::verify::AXIS_*` spelling), and all that was
+/// missing was a way to reach them from the lesson path. Enumerating `DegenerateClass::ALL` rather
+/// than restating its six is what stops the list going silently short when a seventh class lands.
+///
+/// The verify axes are rendered as phrases ("verify axis A") and not as their bare wire letters. The
+/// wire spelling is a single character, and `A` as a situation would match almost any cue by
+/// substring — the rule would then fire on prose it was never about. The set is the same set; only
+/// its spelling is made matchable.
+#[must_use]
+pub fn recovery_situations() -> Vec<&'static str> {
+    let mut situations: Vec<&'static str> = crate::degenerate::DegenerateClass::ALL
+        .iter()
+        .map(|class| class.situation_phrase())
+        .collect();
+    situations.push(VERIFY_SITUATION_VERIFICATION);
+    situations.push(VERIFY_SITUATION_BELIEF);
+    situations.push(VERIFY_SITUATION_STATED);
+    situations.push(VERIFY_SITUATION_UNAVAILABLE);
+    situations
+}
+
+/// The situation phrase for a failed (A) axis — [`crate::verify::AXIS_VERIFICATION`], spelled as a
+/// phrase the situation-match can parse.
+pub const VERIFY_SITUATION_VERIFICATION: &str = "verify axis A";
+/// The situation phrase for a failed (B) axis — [`crate::verify::AXIS_BELIEF`].
+pub const VERIFY_SITUATION_BELIEF: &str = "verify axis B";
+/// The situation phrase for a failed (C) axis — [`crate::verify::AXIS_STATED`].
+pub const VERIFY_SITUATION_STATED: &str = "verify axis C";
+/// The situation phrase for an unavailable judge — [`crate::verify::AXIS_UNAVAILABLE`]. A harness
+/// fault rather than a failed requirement, which is why §5.4 excludes it from the lesson path's
+/// teaching: it must never become a lesson's trigger.
+pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
+
+/// Which member of the **closed** list a failure belongs to, or `""` when none does (§5.4, §5.5).
+///
+/// The search is over [`recovery_situations`], the one projected list, so this function cannot
+/// recognise a situation the rule could not then match. A failure outside the list — a plain nonzero
+/// exit, say — answers `""` and makes the rule **inert** on that decision, which is §5.5's third
+/// state and is recorded rather than silently read as "the rule ran and changed nothing".
+///
+/// Hyphens are normalised to spaces before the search because the two spellings in the tree differ:
+/// [`crate::degenerate::DegenerateClass::log_tag`] writes `invalid-tool-call` while
+/// [`crate::degenerate::DegenerateClass::situation_phrase`] writes `invalid tool call`, and both
+/// reach this function as failure text.
+#[must_use]
+pub fn recovery_situation_for(failure: &str) -> &'static str {
+    let haystack = failure.to_lowercase().replace('-', " ");
+    recovery_situations()
+        .into_iter()
+        .find(|situation| haystack.contains(&situation.to_lowercase()))
+        .unwrap_or("")
+}
+
+/// The steer one recovery verdict becomes, or `None` when the verdict picks nothing.
+///
+/// Built from the **journal record**, not from the live [`Choice`], so the line the model is handed
+/// and the line the journal keeps are read from one object: the seam would otherwise build the same
+/// four options twice and could drift from what it recorded.
+///
+/// The kind is the option's **code-assigned** one, never the model's prose, so the instruction a
+/// lesson produces is one of the four the domain declared (§1.3). A pick that names no offered
+/// option also answers `None`: there would be no kind to instruct, and inventing a fifth would break
+/// the closed list the whole mechanism leans on.
+#[must_use]
+pub fn recovery_steer(record: &jack_graph::choice::ChoiceRecord) -> Option<String> {
+    let label = record.pick.as_deref()?;
+    let kind = record
+        .options
+        .iter()
+        .find(|option| option.label == label)?
+        .kind
+        .as_deref()?;
+    Some(format!(
+        "[recovery] The last call failed. Take the {kind} path: {}. This is a hard instruction for \
+         the next call, not a suggestion.",
+        match kind {
+            "retry" => "run the same call again once",
+            "narrow" => "reduce the call's scope so it can succeed",
+            "change-approach" => "stop repeating this attempt and reach the goal another way",
+            "stop" => "stop attempting this path and report what is complete",
+            _ => "follow the option as described",
+        }
+    ))
+}
+
+///
+/// Every field is something code proved about this round. Nothing here is prose the model supplied,
+/// which is what keeps the situation-match rule (§5) reading a code-known situation rather than a
+/// guess: `current_situation` is projected from [`crate::degenerate::DegenerateClass`] or
+/// [`crate::tool_failure::FailureClass`], never parsed out of a lesson.
+#[derive(Debug, Clone)]
+pub struct RecoveryState<'a> {
+    /// The tool whose call failed. Shown, bounded, in the description.
+    pub tool: &'a str,
+    /// The failure's bounded class or raw text. Shown, bounded; never matched (§7.5).
+    pub failure: &'a str,
+    /// The **closed-list situation** this decision is happening in, from [`recovery_situations`].
+    ///
+    /// Empty means code could not place this failure in the closed list. That is the inert case of
+    /// §5.5: the situation-match rule cannot engage, and says so rather than silently passing or
+    /// silently refusing.
+    pub current_situation: &'a str,
+    /// The run's remaining budget, as a percentage of its start. Values above 100 are clamped.
+    pub budget_share_left: u32,
+    /// How many times this same choice has already come up in this run.
+    pub asked: u32,
+}
+
+/// Raise the recovery choice from the code-known state (§1.2, §1.3).
+///
+/// Returns `None` while `settings` is off, which is the byte-identity guarantee: with the flag off no
+/// choice exists, so nothing is matched, nothing is journalled and no model call can be reached.
+///
+/// The four options are the spec's four alternatives (§1.3) and code assigns every kind (§3.3). None
+/// is `completing`: recovery never finishes a task, it chooses how to continue one, so no option is
+/// exempt from `AVOID` (§7.4.1) and a lesson may avoid any of them.
+#[must_use]
+pub fn recovery_choice(state: &RecoveryState<'_>, settings: ReasoningSettings) -> Option<Choice> {
+    if !settings.is_on() {
+        return None;
+    }
+    let tool: String = state.tool.chars().take(RECOVERY_TOOL_CHARS).collect();
+    let failure: String = state.failure.chars().take(RECOVERY_FAILURE_CHARS).collect();
+    // The situation in fixed wording (§7.5): what failed and where in the allowance the run is. The
+    // target (`tool`) is shown and never matched, because a lesson carries no identifiers.
+    let situation = format!("a call to {tool} failed ({failure})");
+    let match_situation = "a call failed";
+    let share = state.budget_share_left.min(100);
+    let budget_band = if share >= RECOVERY_BUDGET_HIGH_SHARE {
+        "budget high"
+    } else {
+        "budget low"
+    };
+    let asked_band = match state.asked {
+        0 => "first time asked",
+        1..=2 => "asked before",
+        _ => "asked 3+ times",
+    };
+    // The kind leads, then the situation, then the bands — the same order the done-or-continue
+    // producer uses, so one per-option match rule reads both domains.
+    let match_tail = format!("{match_situation}, {asked_band}, {budget_band}");
+
+    let options = RECOVERY_KINDS
+        .iter()
+        .zip(RECOVERY_LABELS)
+        .map(|(kind, label)| ChoiceOption {
+            label: label.to_string(),
+            kind: Some((*kind).to_string()),
+            // The shown description carries the same band phrases as the match text, because the
+            // rewrite prompt asks for `when` worded like the descriptions (§7.5) — a band the model
+            // never sees is a trigger it cannot write.
+            description: format!(
+                "{label}: {kind} - {situation}, {asked_band} (asked {} time(s) already), \
+                 {budget_band} ({share}% of budget left)",
+                state.asked
+            ),
+            match_text: format!("a {RECOVERY_NOUN}, {kind} - {match_tail}"),
+            // §2.3: alternatives — selecting one forecloses the others.
+            relation: Relation::Alternative,
+            group: Some(RECOVERY_GROUP.to_string()),
+        })
+        .collect::<Vec<_>>();
+
+    Some(Choice {
+        domain: recovery_spec(),
+        goal: jack_graph::choice::ChoiceGoal {
+            id: RECOVERY_GOAL_ID.to_string(),
+            summary: format!("how to recover from a failed {tool} call"),
+        },
+        known: vec![
+            format!("the last call to `{tool}` failed"),
+            format!("the failure was: {failure}"),
+            format!("{share}% of the run budget is left"),
+        ],
+        options,
+        // Recovery never completes a task: no option is exempt from AVOID (§7.4.1).
+        completing: None,
+    })
+}
+
+/// What the situation-match rule did on one decision (§5.5) — the three counts, kept apart.
+///
+/// Without them an arm that reports "no effect" is unreadable: it is both the predicted result of an
+/// **inert** rule and the null result of a **live** one. `fired` and `overridden` are counted per
+/// removal candidate; `inert` is a property of the domain (it has no closed list) and is therefore
+/// decided by the caller, not counted here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SituationTally {
+    /// Candidates whose cue named **the current situation**, so the rule allowed the removal — the
+    /// one case in which the rule is actually doing its job.
+    pub fired: u32,
+    /// Candidates whose cue named **another** situation, so the rule refused the removal and the
+    /// option stayed on the table (§5.1).
+    pub overridden: u32,
+    /// Whether the rule was armed but **could not engage** on this decision (§5.5): the domain has no
+    /// closed list, or code proved no current situation. Recorded because an inert arm and a null
+    /// result are different findings, and only this flag tells them apart.
+    pub inert: bool,
+}
+
+impl SituationTally {
+    /// Whether the rule was consulted at all on this decision.
+    #[must_use]
+    pub fn consulted(self) -> bool {
+        self.fired + self.overridden > 0
+    }
+
+    /// Whether this decision proves the rule is live in this domain — the precondition for reading
+    /// any score from the arm.
+    #[must_use]
+    pub fn live(self) -> bool {
+        self.consulted() && !self.inert
+    }
+}
+
+/// What the situation rule decided about ONE candidate lesson (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueScope {
+    /// The cue names no situation in the closed list. Unscoped, and therefore allowed to remove: the
+    /// rule restricts situation-named lessons to the situation they name, it does not require every
+    /// lesson to name one.
+    Unscoped,
+    /// The cue names the situation this decision is happening in. Allowed, and the case the rule
+    /// exists for.
+    Current,
+    /// The cue names a **different** situation. Refused, and the option stays for the decision call.
+    Other,
+}
+
+/// The situation-match rule as the removal path receives it (§5.1).
+///
+/// `Off` is the shipped state and makes [`adjudicate_with`] behave exactly as [`adjudicate`] always
+/// has; the enum exists so the **only** difference between the arms is this one condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SituationRule<'a> {
+    /// The rule is not armed: every checked AVOID removes what it named, as before.
+    Off,
+    /// The rule is armed over a domain's **closed** situation list, with the code-known situation
+    /// this decision is happening in.
+    ///
+    /// An **empty** `situations` list, or an empty `current`, is the "no closed list here" case of
+    /// §5.5: the rule is **inert** rather than falsely permissive or falsely strict, and the caller
+    /// records that as such instead of reading a silent no-op as a working guard.
+    On {
+        /// The domain's closed list, from [`recovery_situations`].
+        situations: &'a [&'a str],
+        /// The situation code has proved this decision is happening in.
+        current: &'a str,
+    },
+}
+
+impl SituationRule<'_> {
+    /// Whether the rule can engage at all on this decision (§5.5).
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On {
+                situations,
+                current,
+            } => !situations.is_empty() && !current.trim().is_empty(),
+        }
+    }
+
+    /// Classify one candidate by its cue. `None` only when the rule is not armed or cannot engage.
+    #[must_use]
+    fn scope(self, cue: &str) -> Option<CueScope> {
+        if !self.is_live() {
+            return None;
+        }
+        let Self::On {
+            situations,
+            current,
+        } = self
+        else {
+            return None;
+        };
+        let cue = cue.to_lowercase();
+        let name = |situation: &str| cue.contains(&situation.to_lowercase());
+        if !situations.iter().any(|situation| name(situation)) {
+            return Some(CueScope::Unscoped);
+        }
+        // A cue that names BOTH the current situation and another one is treated as naming the
+        // current: the removal is what a lesson asked for, and refusing it on an ambiguous cue would
+        // delete the very case the lesson was learned in. The strict reading is kept for the
+        // unambiguous case, which is the one the rule is aimed at.
+        if name(current) {
+            return Some(CueScope::Current);
+        }
+        Some(CueScope::Other)
+    }
+}
 
 /// The five endings, **defined once**, best → worst (review 1a-ii, and the merge condition's new row).
 ///
@@ -1032,6 +1403,58 @@ impl ReasoningWindow {
             &self.model,
             similarity,
             self.settings,
+            // The done-or-continue domain arms no situation rule of its own: §5's rule is the
+            // recovery arm's, and arming it here would make one decision pay for another's test.
+            SituationRule::Off,
+        )
+    }
+
+    /// Consult the domain for one **recovery** decision — the choice after a failed call (§1.2).
+    ///
+    /// Same gate and same store path as [`Self::consult`], and the same "spend nothing" contract:
+    /// `None` when the gate is off, when the scope has no live generation, when that generation
+    /// holds no lessons, or when the store cannot be read. Only the choice and the situation rule
+    /// differ, because the recovery domain is the one §5 arms.
+    ///
+    /// The situation rule is armed from the **same** switch that governs the AVOID-removal path
+    /// ([`ReasoningSettings::situation_match`]) rather than a switch of its own: §5's rule is one
+    /// behaviour, and two switches for it would let a run claim it was on while the removal path
+    /// was not listening.
+    pub fn consult_recovery(&self, seq: u64, state: &RecoveryState<'_>) -> Option<Consultation> {
+        if !self.settings.is_on() {
+            return None;
+        }
+        let live = LessonSet::load_at_session_start(
+            self.store.as_ref(),
+            self.scope.clone(),
+            self.settings,
+        )
+        .ok()
+        .flatten()?;
+        if live.is_empty() {
+            return None;
+        }
+        let choice = recovery_choice(state, self.settings)?;
+        // The closed list is projected from code, never restated here (§5.4).
+        let situations = recovery_situations();
+        let situation = if self.settings.situation_match {
+            SituationRule::On {
+                situations: &situations,
+                current: state.current_situation,
+            }
+        } else {
+            SituationRule::Off
+        };
+        let similarity: &dyn Similarity = self.similarity.as_ref();
+        consult(
+            seq,
+            &choice,
+            live.lessons(),
+            &self.provider,
+            &self.model,
+            similarity,
+            self.settings,
+            situation,
         )
     }
 }
@@ -1395,6 +1818,7 @@ mod done_or_continue_tests {
             gate: true,
             parts: false,
             fixed_rule: false,
+            situation_match: false,
         }
     }
 
@@ -4071,6 +4495,32 @@ pub fn adjudicate(
     proposals: &[Proposal],
     completing: Option<&str>,
 ) -> Verdict {
+    adjudicate_with(
+        options,
+        proposals,
+        completing,
+        SituationRule::Off,
+        &mut SituationTally::default(),
+    )
+}
+
+/// [`adjudicate`] with the #640 §5 **situation-match rule** armed, reporting what it did.
+///
+/// `situation` is the only condition that differs between the rule's two arms, and the tally is
+/// written for §5.5's requirement that the journal say whether the rule **fired** or was
+/// **overridden** rather than leaving an inert arm to be misread as a null result.
+///
+/// The rule can only ever **refuse** a removal. It never adds one, never reorders, and never reaches
+/// the pick: with [`SituationRule::Off`] this function is behaviourally identical to the shipped
+/// path, which is the byte-identity guarantee and is pinned by a test.
+#[must_use]
+pub fn adjudicate_with(
+    options: &[ChoiceOption],
+    proposals: &[Proposal],
+    completing: Option<&str>,
+    situation: SituationRule<'_>,
+    tally: &mut SituationTally,
+) -> Verdict {
     // §7.4.5 / A.2: one option is no choice. The step is recorded, and it spends nothing.
     if let Some(forced) = forced(options) {
         return forced;
@@ -4157,6 +4607,23 @@ pub fn adjudicate(
             let Some(option) = options.iter().find(|o| o.label == proposal.directive.label) else {
                 continue;
             };
+            // #640 §5.1/§5.4: the situation-match guard, **first** in the chain. It is a property
+            // of the LESSON, so testing it before the option-shaped guards costs nothing and keeps
+            // the chain's reading order "is this lesson allowed" then "is this option removable".
+            //
+            // `None` is the rule unarmed or unable to engage (§5.5's inert case, which the caller
+            // records separately); `Some(Other)` is a cue that names another situation, so this
+            // AVOID cannot remove and the option stays for the decision call. Classified on one
+            // call, so a candidate is never tallied twice.
+            match situation.scope(&proposal.lesson.cue) {
+                Some(CueScope::Current) => tally.fired += 1,
+                Some(CueScope::Unscoped) => {}
+                Some(CueScope::Other) => {
+                    tally.overridden += 1;
+                    continue;
+                }
+                None => {}
+            }
             // A PART is ranked later, never removed (§4).
             if option.relation != Relation::Alternative {
                 continue;
@@ -6579,6 +7046,13 @@ pub struct Consultation {
     /// no decision call was made at all. Carried here rather than on the record for the same reason
     /// [`Self::unanswered`] is: widening the journal line is the journal's own decision.
     pub decision_call_error: Option<String>,
+    /// #640 §5.5: what the **situation-match rule** did on this decision — fired, overridden, or
+    /// nothing because the rule is off or could not engage.
+    ///
+    /// Carried on the consultation rather than on the record for the same reason as the two fields
+    /// above, and because §5.5 requires the distinction: an arm that reports no effect is
+    /// unreadable unless the journal says whether the rule was **live**, **inert**, or **absent**.
+    pub situation: SituationTally,
 }
 
 /// The reading of one finished sub-call.
@@ -6936,6 +7410,12 @@ fn build_record(
 /// [`crate::agent`]'s judge path documents (#593) — a bound that could not be enforced without
 /// bringing back an unbounded `join` is not a bound.
 #[must_use]
+// #640 §5.4: the situation rule is the eighth argument and crosses clippy's threshold. Every
+// parameter here is a distinct fact the seam reads — the decision, the recalled lessons, the
+// provider, the model, the matcher, the switches, and the rule — and bundling them into a struct
+// would add a type to thread through the two production call sites for no reader's benefit. This
+// mirrors the same call the file already makes elsewhere (`agent.rs`'s `rung_four`).
+#[allow(clippy::too_many_arguments)]
 pub fn consult(
     seq: u64,
     choice: &Choice,
@@ -6944,6 +7424,7 @@ pub fn consult(
     model: &str,
     similarity: &dyn Similarity,
     settings: ReasoningSettings,
+    situation: SituationRule<'_>,
 ) -> Option<Consultation> {
     if !settings.is_on() {
         return None;
@@ -6974,6 +7455,8 @@ pub fn consult(
             unanswered: Vec::new(),
             // No decision call was reached on this path, so no call-level error to name.
             decision_call_error: None,
+            // No removal was attempted before this exit, so the rule had nothing to decide on.
+            situation: SituationTally::default(),
         });
     }
 
@@ -7003,6 +7486,8 @@ pub fn consult(
             unanswered: Vec::new(),
             // No decision call was reached on this path, so no call-level error to name.
             decision_call_error: None,
+            // No removal was attempted before this exit, so the rule had nothing to decide on.
+            situation: SituationTally::default(),
         });
     }
 
@@ -7026,6 +7511,8 @@ pub fn consult(
                     unanswered: Vec::new(),
                     // The ranking failed before any model call: no call-level error to name.
                     decision_call_error: None,
+                    // Ranking failed before any removal, so the rule decided nothing.
+                    situation: SituationTally::default(),
                 });
             }
         }
@@ -7144,6 +7631,14 @@ pub fn consult(
                     .map(|matched| matched.lesson_id.clone())
                     .collect(),
                 decision_call_error: None,
+                // The join failed before `adjudicate_with` could run, so the rule was never
+                // consulted. `inert` still reports whether it COULD have engaged (§5.5): the
+                // distinction between "off/inert" and "ran and changed nothing" is what keeps an
+                // arm's null result readable.
+                situation: SituationTally {
+                    inert: !situation.is_live(),
+                    ..SituationTally::default()
+                },
             });
         }
     };
@@ -7152,7 +7647,19 @@ pub fn consult(
     // overrun abstention's, the final return, and (by assignment below) the decision call's own.
     // `None` on every path that made no decision call, which is the honest "no call, no error".
     let mut decision_call_error: Option<String> = None;
-    let mut verdict = adjudicate(&choice.options, &proposals, choice.completing.as_deref());
+    // #640 §5.5: the tally is filled by `adjudicate_with`, so the consultation can say whether the
+    // situation-match rule fired, was overridden, or could not engage at all.
+    let mut situation_tally = SituationTally {
+        inert: !situation.is_live(),
+        ..SituationTally::default()
+    };
+    let mut verdict = adjudicate_with(
+        &choice.options,
+        &proposals,
+        choice.completing.as_deref(),
+        situation,
+        &mut situation_tally,
+    );
 
     // --- 5. the decision call (§9.2): the short thinking-off call makes the pick.
     //
@@ -7268,6 +7775,10 @@ pub fn consult(
                 record,
                 unanswered,
                 decision_call_error,
+                // The overrun happened AFTER adjudication, so the tally is the real one: the rule
+                // did whatever it did before the deadline, and reporting it as unconsulted here
+                // would make an overrunning arm look inert.
+                situation: situation_tally,
             });
         }
     }
@@ -7289,6 +7800,7 @@ pub fn consult(
         record,
         unanswered,
         decision_call_error,
+        situation: situation_tally,
     })
 }
 
@@ -11846,6 +12358,7 @@ mod tests {
             gate: true,
             parts: false,
             fixed_rule: false,
+            situation_match: false,
         }
     }
 
@@ -11863,9 +12376,31 @@ mod tests {
         lessons: &[Lesson],
         settings: ReasoningSettings,
     ) -> Option<Consultation> {
+        ask_with_situation(seq, provider, choice, lessons, settings, SituationRule::Off)
+    }
+
+    /// [`ask`] with an explicit situation rule, so the §5 arm can be driven through the real
+    /// `consult` seam instead of only through [`adjudicate_with`].
+    fn ask_with_situation(
+        seq: u64,
+        provider: &Arc<SideProvider>,
+        choice: &Choice,
+        lessons: &[Lesson],
+        settings: ReasoningSettings,
+        situation: SituationRule<'_>,
+    ) -> Option<Consultation> {
         let concrete: Arc<SideProvider> = Arc::clone(provider);
         let seam: Arc<dyn Provider> = concrete;
-        consult(seq, choice, lessons, &seam, "m", &TokenOverlap, settings)
+        consult(
+            seq,
+            choice,
+            lessons,
+            &seam,
+            "m",
+            &TokenOverlap,
+            settings,
+            situation,
+        )
     }
 
     /// The gate is the whole off path: off means no call, no record, nothing to journal.
@@ -13231,6 +13766,7 @@ mod tests {
                     gate: true,
                     parts: false,
                     fixed_rule: false,
+                    situation_match: false,
                 },
                 RunKind::Training,
                 trigger,
@@ -13818,6 +14354,7 @@ mod tests {
                     gate: true,
                     parts: false,
                     fixed_rule: false,
+                    situation_match: false,
                 },
                 RunKind::Evaluation,
                 RewriteTrigger::new(Outcome::Stuck, 0, true),
@@ -16086,6 +16623,385 @@ mod tests {
         assert!(
             fixed_rule_verdict(&[], armed).is_none(),
             "a task with no acceptance surface has no such choice at all"
+        );
+    }
+
+    // --- #640 stage 1: the RECOVERY domain, the steer, and the situation-match rule (§1, §5) ----
+
+    /// The recovery scope, which no shared helper builds: the store namespace is the third
+    /// component, so a done-or-continue scope would silently point these tests at another domain.
+    fn recovery_scope() -> LessonScope {
+        LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        }
+    }
+
+    /// One failed-call state, the shape the agent's seam builds.
+    fn a_recovery_state() -> RecoveryState<'static> {
+        RecoveryState {
+            tool: "bash",
+            failure: "nonzero-exit:2",
+            current_situation: "repetition loop",
+            budget_share_left: 70,
+            asked: 0,
+        }
+    }
+
+    /// A lesson whose kinds are on the recovery table, so it survives the eligibility filter and
+    /// the window can actually reach a consultation.
+    fn a_recovery_lesson(id: &str, cue: &str, prefer: &str, avoid: Option<&str>) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: cue.into(),
+            instruction: format!("prefer {prefer} here ({id})"),
+            prefer: Some(prefer.into()),
+            avoid: avoid.map(Into::into),
+            stored_rank: 0,
+        }
+    }
+
+    /// §5.4's "projection, not invention": the closed list is the two existing enumerations and
+    /// nothing new. Enumerating `DegenerateClass::ALL` is what keeps it from going short when a
+    /// seventh class lands, so the count is asserted against that array rather than hard-coded.
+    #[test]
+    fn the_situation_list_projects_both_existing_enumerations() {
+        let situations = recovery_situations();
+        assert_eq!(
+            situations.len(),
+            crate::degenerate::DegenerateClass::ALL.len() + 4,
+            "the six degenerate classes plus the four verify axes, and nothing else"
+        );
+        assert!(
+            situations.contains(&"repetition loop")
+                && situations.contains(&"invalid tool call")
+                && situations.contains(&"verify axis A"),
+            "the list must carry both families §5.4 names: {situations:?}"
+        );
+        assert!(
+            !situations.contains(&"A"),
+            "a bare wire letter would match almost any cue by substring, so the axes are spelled \
+             as phrases"
+        );
+    }
+
+    /// §5.4/§5.5: a failure is placed in the list or answers `""` — the inert case. The hyphen
+    /// normalisation is asserted because both spellings reach this function in the tree.
+    #[test]
+    fn a_failure_is_placed_in_the_closed_list_or_answers_empty() {
+        assert_eq!(
+            recovery_situation_for("repetition loop detected"),
+            "repetition loop"
+        );
+        assert_eq!(
+            recovery_situation_for("invalid-tool-call"),
+            "invalid tool call",
+            "the log tag's hyphens normalise to the phrase's spaces"
+        );
+        assert_eq!(
+            recovery_situation_for("Exit code 2: command not found"),
+            "",
+            "a failure outside the list makes the rule inert rather than guessing a situation"
+        );
+    }
+
+    /// §13.1: the recovery domain is off by default and off raises **no choice** — so nothing is
+    /// matched, nothing journalled, no call reachable.
+    #[test]
+    fn the_recovery_choice_is_off_by_default_and_lists_the_four_kinds() {
+        let state = a_recovery_state();
+        assert!(
+            recovery_choice(&state, ReasoningSettings::default()).is_none(),
+            "with the gate off there is no recovery choice at all"
+        );
+        let choice = recovery_choice(&state, on()).expect("an armed gate raises the choice");
+        choice
+            .validate()
+            .expect("the choice must pass the graph's own rules");
+        assert_eq!(
+            choice.options.len(),
+            RECOVERY_KINDS.len(),
+            "the four alternatives §1.3 names"
+        );
+        for (option, kind) in choice.options.iter().zip(RECOVERY_KINDS) {
+            assert_eq!(
+                option.kind.as_deref(),
+                Some(kind),
+                "code assigns every kind"
+            );
+        }
+        assert_eq!(choice.completing, None, "recovery never completes a task");
+        assert!(
+            choice.options[0].description.contains("70% of budget left"),
+            "the description carries the code-known budget band: {}",
+            choice.options[0].description
+        );
+    }
+
+    /// The steer is read off the journal record's **pick**, and names the option's code-assigned
+    /// kind — never a fifth kind the model's prose might imply.
+    #[test]
+    fn the_steer_names_the_kind_of_the_picked_option() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("PREFER A: run it again once")),
+            ("Your choice", Ok("A")),
+        ]));
+        let state = a_recovery_state();
+        let choice = recovery_choice(&state, on()).expect("a choice");
+        let lessons = vec![a_recovery_lesson("r0", "a call failed", "retry", None)];
+        let consultation = ask(51, &provider, &choice, &lessons, on()).expect("consulted");
+        assert_eq!(
+            consultation.record.pick.as_deref(),
+            Some(RECOVERY_LABELS[0]),
+            "the fixture must reach a pick, or the steer below is vacuous"
+        );
+        let line = recovery_steer(&consultation.record).expect("a pick must steer");
+        assert!(
+            line.contains(RECOVERY_KINDS[0]),
+            "the line names the picked option's kind: {line}"
+        );
+        assert!(
+            line.contains("[recovery]"),
+            "the line is marked as the harness's own text, not the user's: {line}"
+        );
+    }
+
+    /// §5.1, the strict half: a cue naming **another** situation cannot remove the option.
+    #[test]
+    fn a_cue_naming_another_situation_cannot_remove() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        // The AVOID must name the kind it avoids ("retry"), or check 3 drops it as
+        // `NoKindDeclared` before the situation rule is ever consulted — and then this test would
+        // pass on an empty removal list for a reason that has nothing to do with §5.1.
+        let lesson = a_recovery_lesson("l1", "after a repetition loop", "narrow", Some("retry"));
+        let proposals = vec![proposal(lesson, "A", DirectiveVerb::Avoid)];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &proposals,
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "cut off",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.is_empty(),
+            "a lesson learned in another situation must not delete this escape"
+        );
+        assert_eq!(tally.overridden, 1, "the override is counted, not silent");
+        assert!(
+            tally.consulted(),
+            "the rule engaged, so the arm is readable as live"
+        );
+    }
+
+    /// §5.1, the permissive half: the same AVOID removes when the cue names the **current**
+    /// situation, which is the case the rule exists for.
+    #[test]
+    fn a_cue_naming_the_current_situation_may_remove() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        // Same fixture requirement as the strict half: the AVOID must declare the kind it avoids,
+        // or check 3 drops it before the situation rule runs and the "may remove" half proves
+        // nothing.
+        let lesson = a_recovery_lesson("l1", "after a repetition loop", "narrow", Some("retry"));
+        let proposals = vec![proposal(lesson, "A", DirectiveVerb::Avoid)];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &proposals,
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "repetition loop",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.iter().any(|r| r.label == "A"),
+            "a lesson naming this situation is exactly what the removal path is for"
+        );
+        assert_eq!(tally.fired, 1, "the permitted removal is counted");
+        assert_eq!(tally.overridden, 0);
+    }
+
+    /// §5.1's second clause, which is load-bearing and easy to drop: a cue naming **no** situation
+    /// is unscoped and may still remove. The rule restricts situation-named lessons; it does not
+    /// require every lesson to name one.
+    #[test]
+    fn an_unscoped_cue_may_still_remove() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        // As above: the AVOID needs a declared kind to survive check 3. The CUE is what makes this
+        // the unscoped arm, and it names no situation in the closed list.
+        let lesson = a_recovery_lesson("l1", "the prompt is too long", "narrow", Some("retry"));
+        let proposals = vec![proposal(lesson, "A", DirectiveVerb::Avoid)];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &proposals,
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "repetition loop",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.iter().any(|r| r.label == "A"),
+            "an unscoped lesson must keep its AVOID"
+        );
+        assert!(
+            !tally.consulted(),
+            "an unscoped cue is neither fired nor overridden, so it is not counted as either"
+        );
+    }
+
+    /// §5.5: no code-known situation means the rule cannot engage, and that is a DIFFERENT fact
+    /// from "it engaged and changed nothing". The window records it as inert.
+    #[test]
+    fn no_current_situation_makes_the_rule_inert() {
+        let situations = ["repetition loop"];
+        assert!(
+            !SituationRule::On {
+                situations: &situations,
+                current: "",
+            }
+            .is_live(),
+            "an empty current is the inert case, not a permissive one"
+        );
+        assert!(
+            !SituationRule::Off.is_live(),
+            "an unarmed rule is not live either"
+        );
+    }
+
+    /// The switch itself: off by default, and `JACK_REASONING_SITUATION_MATCH` is the only thing
+    /// that arms it — it is independent of the gate so the A/B varies this rule and nothing else.
+    #[test]
+    fn the_situation_match_switch_is_off_by_default_and_env_armed() {
+        assert!(
+            !ReasoningSettings::default().situation_match,
+            "the rule must ship OFF"
+        );
+        let armed = ReasoningSettings::from_get(|key| {
+            (key == ENV_REASONING_SITUATION_MATCH).then(|| "1".to_string())
+        });
+        assert!(armed.situation_match, "its own switch arms it");
+        assert!(
+            !armed.gate,
+            "arming the rule must not arm the gate: the two switches are independent"
+        );
+    }
+
+    /// The off arm of the recovery seam: no call and no store read, so the byte-identity guarantee
+    /// is measured rather than asserted from a comment (§13.2).
+    #[test]
+    fn the_recovery_window_off_makes_no_call_and_reads_no_store() {
+        let provider = Arc::new(SideProvider::new(vec![("", Ok("PREFER A: retry"))]));
+        let store = Arc::new(CountingStore::default());
+        let concrete: Arc<SideProvider> = Arc::clone(&provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let concrete_store: Arc<CountingStore> = Arc::clone(&store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        let window = ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            recovery_scope(),
+            ReasoningSettings::default(),
+        );
+        let state = a_recovery_state();
+
+        assert!(
+            window.consult_recovery(0, &state).is_none(),
+            "off produces no recovery verdict at all"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "off must spend NO model call — the load-bearing property of the switch"
+        );
+        assert_eq!(store.reads(), 0, "off must not even read the lesson store");
+    }
+
+    /// **The hand-written lesson set the design's first experiment needs** (thinking off, a set a
+    /// human wrote, 3-4 tasks): with the gate on and one live lesson on the recovery scope, the
+    /// window reaches a real consultation. Without this the PUSH would have to be tested against
+    /// the write path, which is the expensive half of the loop.
+    #[test]
+    fn a_hand_written_recovery_lesson_set_reaches_a_consultation() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("AVOID A: retrying this call loops")),
+            ("Your choice", Ok("B")),
+        ]));
+        let store = Arc::new(CountingStore::default());
+        let scope = recovery_scope();
+        let generation = Generation::new(
+            1,
+            vec![a_recovery_lesson(
+                "r0",
+                "after a repetition loop",
+                "narrow",
+                Some("retry"),
+            )],
+            None,
+            JACK_LESSONS_PER_SET,
+        )
+        .expect("one lesson is within the cap");
+        store.put_generation(&scope, &generation).unwrap();
+        store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: 1,
+                    best: 1,
+                },
+                None,
+            )
+            .unwrap();
+        store.reset();
+
+        let concrete: Arc<SideProvider> = Arc::clone(&provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let concrete_store: Arc<CountingStore> = Arc::clone(&store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        let window = ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            scope,
+            on(),
+        );
+
+        let consultation = window
+            .consult_recovery(7, &a_recovery_state())
+            .expect("a live, hand-written lesson must reach a consultation");
+        assert!(
+            !provider.calls().is_empty(),
+            "the on arm with a live lesson MUST spend a call"
+        );
+        assert_eq!(consultation.record.seq, 7, "the seq is the caller's");
+        assert!(
+            store.reads() > 0,
+            "the live set was loaded, so this is not the off path again"
         );
     }
 }

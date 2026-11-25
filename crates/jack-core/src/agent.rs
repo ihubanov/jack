@@ -4231,6 +4231,11 @@ impl Agent {
         // be non-streaming — the retry after a block is forced atomic so a tool call cannot be
         // dropped by a streaming gateway (spec :132, the #290 precedent).
         let mut used: Vec<crate::verify::ToolCall> = Vec::new();
+        // #640 stage 1: how many times the recovery choice has been raised in this RUN, not this
+        // round. Declared at run scope because the match text's "asked N time(s) already" is a
+        // property of the run — a per-round counter would report 0 on every failure and the lesson's
+        // repeat-number would never be addressable.
+        let mut recovery_asked: u32 = 0;
         // #647 (§A.3): how many turn-end refusals this run has already handed back to the model.
         // It replaces the old `blocked_once` bool, which could only say "has it been refused yet":
         // the budget is the run's (`verify.max_refusals`), the refusal text names the counter, and a
@@ -5284,6 +5289,10 @@ impl Agent {
                 let mut stall_round_changed = false;
                 let mut stall_round_predicate_moved = false;
                 let mut results = Vec::with_capacity(calls.len());
+                // #640 stage 1: the recovery seam. `None` unless a call in THIS round failed and the
+                // reasoning agent answered with a pick, so a clean round carries no extra block and a
+                // run with the gate off cannot reach the consult at all.
+                let mut recovery_line: Option<String> = None;
                 for (id, name, input) in calls {
                     // #306 S2: a cancel requested between calls stops the rest of this round. The
                     // skipped call still gets a `tool_result`, so every `tool_use` stays paired.
@@ -5437,6 +5446,56 @@ impl Agent {
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state),
                     );
+                    // #640 stage 1: the recovery choice, raised on a call that FAILED (§1.2). With
+                    // the gate off `self.reasoning` is `None` and this block is skipped whole, so no
+                    // choice is built, nothing is matched or journalled, and the round is identical
+                    // to the run before the domain existed.
+                    //
+                    // It sits HERE rather than at the round's end because this is the only place
+                    // that knows three things at once: which call failed, its model-facing result
+                    // text (what the closed situation list is projected from), and the fact that it
+                    // is one of many in the round.
+                    if out.is_error {
+                        if let Some(window) =
+                            self.reasoning.as_ref().filter(|w| w.settings().is_on())
+                        {
+                            let failure = crate::tool_failure::classify(&out.content).tag();
+                            let state = crate::reasoning::RecoveryState {
+                                tool: &name,
+                                failure: &out.content,
+                                // Projected from code, never parsed out of a lesson (§5.4). `""` is
+                                // the honest "no closed situation" case and makes the rule inert.
+                                current_situation: crate::reasoning::recovery_situation_for(
+                                    &failure,
+                                ),
+                                budget_share_left: self
+                                    .plan_gate
+                                    .lock_ok()
+                                    .budget_share_left(Instant::now()),
+                                // How often this choice has ALREADY come up in this run, read before
+                                // this ask: the first failure reports 0.
+                                asked: recovery_asked,
+                            };
+                            let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+                            if let Some(consultation) = window.consult_recovery(seq, &state) {
+                                // The verdict is honoured by naming the option's KIND to the model,
+                                // never by taking an action itself: the harness cannot retry a call
+                                // on the model's behalf, so the instruction is the actuator. It is
+                                // read off the record, so what the model is told and what the
+                                // journal kept come from one object.
+                                recovery_line =
+                                    crate::reasoning::recovery_steer(&consultation.record);
+                                // The journal is the only thing that outlives the run, so the record
+                                // is written before the verdict is acted on (§10.1).
+                                if let Some(journal) = self.graph_journal.as_ref() {
+                                    let _ = journal.append(&jack_graph::GraphEvent::Choice(
+                                        Box::new(consultation.record.clone()),
+                                    ));
+                                }
+                                recovery_asked = recovery_asked.saturating_add(1);
+                            }
+                        }
+                    }
                     // #680: the stall ruler's two per-round witnesses. `tried_change` engages
                     // the ruler even when the call FAILED — a run whose writes all fail declared
                     // intent and produced nothing, and that is the case the arm exists for.
@@ -5513,6 +5572,12 @@ impl Agent {
                         is_error: out.is_error,
                     });
                     results.extend(events.into_iter().map(ContentBlock::Event));
+                }
+                // #640 stage 1: the recovery steer rides the round as a meta text block, the same
+                // shape the one-shot nudges above use (`MARKUP_RETRY`), so it reaches the model with
+                // the results it answers and is never stored as the user's own words.
+                if let Some(line) = recovery_line {
+                    results.push(ContentBlock::Text { text: line });
                 }
                 messages.push(Message {
                     role: Role::User,
@@ -16560,6 +16625,7 @@ mod tests {
                 gate: false,
                 parts: false,
                 fixed_rule: true,
+                situation_match: false,
             },
         );
         assert!(
@@ -16725,6 +16791,7 @@ mod tests {
                 gate: false,
                 parts: false,
                 fixed_rule: true,
+                situation_match: false,
             },
         );
         let (armed, _armed_provider) = a_run_with(Some(window));
@@ -16826,6 +16893,7 @@ mod tests {
                 gate: true,
                 parts: false,
                 fixed_rule: false,
+                situation_match: false,
             },
         );
         assert!(
@@ -28280,6 +28348,135 @@ mod tests {
         assert!(
             total_api_ms >= 100,
             "the sub-agent's 120 ms must be counted, got {total_api_ms}"
+        );
+    }
+
+    // --- #640 stage 1: the recovery seam's off arm, measured on the transcript it must not move --
+
+    /// **#640 stage 1, the load-bearing guarantee.** With `JACK_REASONING_AGENT` off the run must be
+    /// byte-identical to the run before the recovery domain existed.
+    ///
+    /// Asserted on the **serialized transcript**, not on a call count: the risk this seam introduces
+    /// is not a missing call but an extra block — the steer rides the round as a `Text` block — or a
+    /// round that shifted. A count would pass while the model's context differed, which is exactly
+    /// the failure that would invalidate the A/B.
+    #[tokio::test]
+    async fn the_recovery_seam_is_byte_identical_with_the_gate_off() {
+        /// One round: an `Edit` call the runner fails, which is the only call shape that can reach
+        /// the seam at all. If the gate leaked, THIS is the round it would speak on.
+        fn editing_round(id: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Edit".into()),
+                    arguments_json: r#"{"path":"a.txt","old":"x","new":"y"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+
+        fn the_task() -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "fix it".into(),
+                }],
+                is_meta: false,
+            }
+        }
+
+        /// Each arm gets its own provider, because a `StubProvider`'s scripts are consumed.
+        fn a_run_with(window: Option<crate::reasoning::ReasoningWindow>) -> Agent {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(editing_round("c0"))
+                    .with_script(end_turn_script("done")),
+            );
+            Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![ToolDefinition {
+                    name: "Edit".into(),
+                    description: "Edit a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                }],
+                Box::new(FailingEdit),
+            )
+            .with_reasoning(window)
+        }
+
+        // The control: no window at all.
+        let control = a_run_with(None);
+        let control_result = control
+            .run(vec![the_task()])
+            .await
+            .expect("the run completes");
+        assert!(
+            control_result
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .any(|b| matches!(b, ContentBlock::ToolResult { is_error: true, .. })),
+            "the fixture must actually FAIL a call, or the seam was never reachable and this \
+             comparison proves nothing"
+        );
+
+        // The off arm: a window that WOULD answer, carrying the shipped default settings. A seam
+        // that consulted without checking its gate would inject a steer and show up below.
+        let side = Arc::new(ConsultationCounter::default());
+        let store = Arc::new(CountingLessonStore::default());
+        let seam: Arc<dyn Provider> = {
+            let concrete: Arc<ConsultationCounter> = Arc::clone(&side);
+            concrete
+        };
+        let storage: Arc<dyn crate::reasoning::LessonStorage> = {
+            let concrete: Arc<CountingLessonStore> = Arc::clone(&store);
+            concrete
+        };
+        let window = crate::reasoning::ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(crate::reasoning::TokenOverlap),
+            storage,
+            crate::reasoning::LessonScope {
+                project: "jack".into(),
+                role: "jack-dev".into(),
+                domain: crate::reasoning::RECOVERY_DOMAIN_ID.into(),
+            },
+            crate::reasoning::ReasoningSettings::default(),
+        );
+        assert!(
+            !window.settings().is_on(),
+            "this arm must be the SHIPPED default, or it is not the off arm"
+        );
+
+        let armed = a_run_with(Some(window));
+        let armed_result = armed
+            .run(vec![the_task()])
+            .await
+            .expect("the run completes");
+
+        assert_eq!(
+            serde_json::to_string(&armed_result.messages).unwrap(),
+            serde_json::to_string(&control_result.messages).unwrap(),
+            "the gate is off, so the transcript must be byte-identical to the pre-domain run"
+        );
+        assert_eq!(
+            side.calls(),
+            0,
+            "off must spend no model call on a failed tool call"
+        );
+        assert_eq!(
+            store.reads(),
+            0,
+            "off must not even read the lesson store on a failed tool call"
         );
     }
 }
