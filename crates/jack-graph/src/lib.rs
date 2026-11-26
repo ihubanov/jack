@@ -1172,6 +1172,8 @@ mod tests {
             },
             prompt_tokens: 400,
             output_tokens: 12,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
         };
 
         // Interleave a task-graph record, so the test also proves a choice does not disturb the

@@ -126,6 +126,24 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// "the second clause is load-bearing and easy to drop").
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
+/// The decision call's ceiling, in milliseconds, overriding [`JACK_DECISION_TIMEOUT_MS`] (§8.1).
+///
+/// A **reachability** knob, not a tuning one. The first recovery experiment failed every call
+/// against a 400 ms ceiling because the endpoint answers in 565–600 ms from inside a container, so
+/// the arm measured the parser fallback and not the model. Latency is a property of the deployment
+/// the spec cannot know at compile time, so the operator has to be able to set it per run.
+///
+/// A value that does not parse as a positive `u64` leaves the default in place rather than
+/// silencing the ceiling: an unreadable number is a configuration mistake, and falling back to a
+/// tested value is the safe reading of it. `0` is refused for the same reason — a zero ceiling
+/// would abort every call, which is the exact failure this knob exists to fix.
+pub const ENV_REASONING_DECISION_MS: &str = "JACK_REASONING_DECISION_MS";
+
+/// The directive fan-out's shared ceiling, in milliseconds, overriding
+/// [`JACK_DIRECTIVE_TIMEOUT_MS`] (§8.1). The four directives run in parallel, so this bounds the
+/// group and not each call. Same parsing and same refusal of `0` as [`ENV_REASONING_DECISION_MS`].
+pub const ENV_REASONING_DIRECTIVE_MS: &str = "JACK_REASONING_DIRECTIVE_MS";
+
 /// The switch that says this run is a **scored evaluation**, so it must write nothing (§5.1).
 ///
 /// Default off, which means every ordinary launch is a `Training` run and therefore may write when
@@ -137,7 +155,11 @@ pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// `Default` is written by hand rather than derived because the two ceilings are **not** neutral-at-zero:
+/// a derived default would set both deadlines to 0 ms and abort every call, which is the failure
+/// these fields exist to make visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReasoningSettings {
     /// The agent switch. Off by default and shipped that way: with it off the run is unchanged.
     pub gate: bool,
@@ -158,6 +180,28 @@ pub struct ReasoningSettings {
     /// restricts a situation-named lesson to the situation it names, while a lesson that names no
     /// situation remains free to remove an option.
     pub situation_match: bool,
+    /// The decision call's ceiling in milliseconds ([`ENV_REASONING_DECISION_MS`]).
+    ///
+    /// A latency setting and not an arm, so it is deliberately **not** gated: the default is the
+    /// tested value and an override only ever reports what the endpoint actually did. Without this
+    /// the first recovery experiment could not be diagnosed from the record at all — every call was
+    /// aborted on the ceiling and the journal said only that the parser had fallen back.
+    pub decision_ms: u64,
+    /// The directive fan-out's ceiling in milliseconds ([`ENV_REASONING_DIRECTIVE_MS`]).
+    pub directive_ms: u64,
+}
+
+impl Default for ReasoningSettings {
+    fn default() -> Self {
+        Self {
+            gate: false,
+            parts: false,
+            fixed_rule: false,
+            situation_match: false,
+            decision_ms: JACK_DECISION_TIMEOUT_MS,
+            directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
+        }
+    }
 }
 
 impl ReasoningSettings {
@@ -184,6 +228,12 @@ impl ReasoningSettings {
         if let Some(value) = get(ENV_REASONING_SITUATION_MATCH) {
             settings.situation_match = truthy(&value);
         }
+        if let Some(value) = get(ENV_REASONING_DECISION_MS) {
+            settings.decision_ms = millis_or_default(&value, JACK_DECISION_TIMEOUT_MS);
+        }
+        if let Some(value) = get(ENV_REASONING_DIRECTIVE_MS) {
+            settings.directive_ms = millis_or_default(&value, JACK_DIRECTIVE_TIMEOUT_MS);
+        }
         settings
     }
 
@@ -209,18 +259,46 @@ fn truthy(value: &str) -> bool {
     )
 }
 
+/// A positive millisecond count, or the default when the value is not one.
+///
+/// `0` is refused along with the unparsable spellings: a zero ceiling aborts every call at once,
+/// and the first recovery experiment's failure was exactly that shape (note 36649 on #640 — a 400 ms
+/// ceiling against a 565–600 ms endpoint aborted every decision call and left the parser fallback as
+/// the only pick). An operator writing `0` is likelier to mean "no override" than "abort
+/// everything", and the tested default is the safe reading of both.
+fn millis_or_default(value: &str, default: u64) -> u64 {
+    match value.trim().parse::<u64>() {
+        Ok(ms) if ms > 0 => ms,
+        _ => default,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The Jack domains' DEFAULT VALUES — they fill a `DomainSpec`, and no rule reads them (§2.4).
 // ---------------------------------------------------------------------------------------------
 
 /// The tested whole-choice budget (§8.3, M6): the Jack default for
 /// [`LatencyBound::Budget::choice_ms`].
-pub const JACK_CHOICE_BUDGET_MS: u64 = 2_000;
+///
+/// Raised from 2 000 when [`JACK_DECISION_TIMEOUT_MS`] went to 1 500: the two ceilings are meant to
+/// fit inside this budget with headroom (M6), and 800 + 1 500 does not fit 2 000. Leaving the budget
+/// where it was would have made every choice overrun by construction on a slow endpoint, and the
+/// overrun arm abstains — so the ceiling fix would have read as a *worse* arm rather than a working
+/// one. 3 000 keeps the whole-choice guard above the sum with room for the code half.
+pub const JACK_CHOICE_BUDGET_MS: u64 = 3_000;
 /// One directive call's ceiling (§8.1). The four run **in parallel** against one deadline, so this
-/// is not multiplied by four.
+/// is not multiplied by four. Overridable with [`ENV_REASONING_DIRECTIVE_MS`].
 pub const JACK_DIRECTIVE_TIMEOUT_MS: u64 = 800;
-/// The decision call's ceiling — it follows the directive join.
-pub const JACK_DECISION_TIMEOUT_MS: u64 = 400;
+/// The decision call's ceiling — it follows the directive join. Overridable with
+/// [`ENV_REASONING_DECISION_MS`].
+///
+/// **Raised from 400 to 1 500 after the first recovery experiment** (note 36649 on #640). Every
+/// decision call in that run failed: the endpoint answers in 565–600 ms from inside a container, so
+/// a 400 ms ceiling aborted **every** call and *all* picks were the parser fallback. The arm then
+/// measured the fallback rather than the model, which is the one failure mode a ceiling must not
+/// have. The value is a **reachability** setting and not a quality claim: it is the smallest default
+/// that clears the measured container latency with margin.
+pub const JACK_DECISION_TIMEOUT_MS: u64 = 1_500;
 /// The directive call's output cap (§9.1, tested).
 pub const JACK_DIRECTIVE_MAX_TOKENS: u32 = 32;
 /// The decision call's output cap (§9.2, tested). The answer is one label letter.
@@ -293,6 +371,29 @@ pub const ABSTAIN_INCONCLUSIVE_SHARE: f64 = 0.10;
 /// [`DomainSpec`], not a policy this module enforces.
 #[must_use]
 pub fn jack_bounds() -> Bounds {
+    jack_bounds_with(JACK_DIRECTIVE_TIMEOUT_MS, JACK_DECISION_TIMEOUT_MS)
+}
+
+/// [`jack_bounds`] with the two call ceilings supplied by the caller (#640).
+///
+/// The ceilings are the one part of a [`DomainSpec`] that depends on the **deployment** rather than
+/// on the domain: a container endpoint answered in 565–600 ms against a 400 ms ceiling, so every
+/// decision call in the first recovery experiment was aborted and the arm measured the parser
+/// fallback instead of the model (note 36649 on #640). What a domain "tests" is the prompt, the
+/// caps and the shape of the budget; how long a millisecond is on the wire is not a property of the
+/// domain, which is why this is a parameter and not another constant.
+///
+/// The whole-choice budget is likewise kept at or above the sum so the M6 headroom invariant holds
+/// for any pair an operator sets: a budget below the sum would make every choice overrun by
+/// construction and the overrun arm abstains.
+#[must_use]
+pub fn jack_bounds_with(directive_ms: u64, decision_ms: u64) -> Bounds {
+    // M6: the parallel fan-out plus the decision call must fit the whole-choice budget with
+    // headroom. An override can break that (a very slow endpoint plus a slow decision), and the
+    // honest repair is to widen the budget to the sum rather than to abort choices on arrival:
+    // the budget exists to stop a runaway, not to refuse a run whose ceilings the operator raised
+    // deliberately.
+    let choice_ms = JACK_CHOICE_BUDGET_MS.max(directive_ms.saturating_add(decision_ms));
     Bounds {
         // `Share(1.0)` is the correction recorded at §8.2: the fatal choice is often late, so a
         // count would stop listening exactly where the run goes wrong. The maze overrides this.
@@ -302,9 +403,9 @@ pub fn jack_bounds() -> Bounds {
             decision: JACK_DECISION_MAX_TOKENS,
         },
         latency: LatencyBound::Budget {
-            choice_ms: JACK_CHOICE_BUDGET_MS,
-            directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
-            decision_ms: JACK_DECISION_TIMEOUT_MS,
+            choice_ms,
+            directive_ms,
+            decision_ms,
         },
     }
 }
@@ -501,6 +602,20 @@ pub const RECOVERY_FAILURE_CHARS: usize = 60;
 #[must_use]
 pub fn recovery_spec() -> DomainSpec {
     jack_domain_spec(RECOVERY_NOUN, &RECOVERY_KINDS, RECOVERY_DOMAIN_ID)
+}
+
+/// The recovery domain's [`DomainSpec`] with the two call ceilings supplied by the caller (#640).
+///
+/// Only the latency bounds differ from [`recovery_spec`]: the prompts, kinds, caps and the whole
+/// choice budget are the tested ones, and nothing else about the domain is deployment-dependent.
+/// Kept as a separate function rather than a parameter on [`recovery_spec`] so every existing
+/// caller — including the rewrite path, which spends no directive or decision call — keeps the
+/// tested value with no call-site churn.
+#[must_use]
+pub fn recovery_spec_with(directive_ms: u64, decision_ms: u64) -> DomainSpec {
+    let mut spec = recovery_spec();
+    spec.bounds = jack_bounds_with(directive_ms, decision_ms);
+    spec
 }
 
 /// The domains' **closed situation vocabulary** (§5.4) — the list a lesson cue may name from.
@@ -706,7 +821,9 @@ pub fn recovery_choice(state: &RecoveryState<'_>, settings: ReasoningSettings) -
         .collect::<Vec<_>>();
 
     Some(Choice {
-        domain: recovery_spec(),
+        // #640: the ceilings come from the settings, so an operator overriding them per run gets a
+        // choice whose deadlines are the ones they asked for rather than the compile-time default.
+        domain: recovery_spec_with(settings.directive_ms, settings.decision_ms),
         goal: jack_graph::choice::ChoiceGoal {
             id: RECOVERY_GOAL_ID.to_string(),
             summary: format!("how to recover from a failed {tool} call"),
@@ -1981,6 +2098,10 @@ mod done_or_continue_tests {
             parts: false,
             fixed_rule: false,
             situation_match: false,
+            // The two call ceilings are a deployment setting, not an arm: these tests exercise the
+            // rules, so they take the tested defaults rather than pinning a number that would have
+            // to be edited every time the ceiling is.
+            ..Default::default()
         }
     }
 
@@ -7544,6 +7665,11 @@ struct Spend {
     calls: Calls,
     prompt_tokens: u64,
     output_tokens: u64,
+    /// How long the decision call took, when one was made (#640 note 36649). `None` on a path that
+    /// made no decision call, because "no call" and "a call that took 0 ms" are different facts.
+    decision_ms_actual: Option<u64>,
+    /// Whether that call was abandoned at its ceiling instead of answering.
+    decision_hit_ceiling: bool,
 }
 
 /// The journal line for one choice, built once so no arm of [`consult`] can omit a field.
@@ -7564,6 +7690,8 @@ fn build_record(
         calls,
         prompt_tokens,
         output_tokens,
+        decision_ms_actual,
+        decision_hit_ceiling,
     } = spent;
     ChoiceRecord {
         seq,
@@ -7590,6 +7718,8 @@ fn build_record(
         calls,
         prompt_tokens,
         output_tokens,
+        decision_ms_actual,
+        decision_hit_ceiling,
     }
 }
 
@@ -7734,6 +7864,13 @@ pub fn consult(
     let mut calls = Calls::default();
     let mut prompt_tokens = 0u64;
     let mut output_tokens = 0u64;
+    // #640 note 36649: the decision call's measured latency and whether it was abandoned at its
+    // ceiling. Declared here, beside the spend accumulators, because THREE exits below carry them
+    // (the join failure, the overrun abstention, and the final return) and the join-failure arm runs
+    // before the decision call site. `None` / `false` on every path that made no decision call —
+    // "no call" and "a call that took 0 ms" are different facts.
+    let mut decision_ms_actual: Option<u64> = None;
+    let mut decision_hit_ceiling = false;
 
     // --- 3. the directive calls: one per selected lesson, in PARALLEL under one deadline (§8.1).
     //
@@ -7830,6 +7967,8 @@ pub fn consult(
                     calls,
                     prompt_tokens,
                     output_tokens,
+                    decision_ms_actual,
+                    decision_hit_ceiling,
                 },
             );
             return Some(Consultation {
@@ -7894,6 +8033,7 @@ pub fn consult(
                 }
                 LatencyBound::None => None,
             };
+            let call_started = Instant::now();
             let answer = call_under_deadline(
                 provider,
                 model,
@@ -7903,6 +8043,21 @@ pub fn consult(
                 CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS),
                 deadline,
             );
+            // #640 note 36649: the measured latency, and whether the ceiling is what ended the
+            // call. Both are journaled so the next experiment cannot repeat the first one's
+            // failure silently — a 400 ms ceiling against a 565–600 ms endpoint aborted EVERY
+            // decision call and the record could not say so.
+            //
+            // The ceiling test is on the error TEXT because `call_under_deadline` is the only place
+            // that knows which of its three failures happened, and the message it writes for the
+            // timeout is the one it names in full ("did not answer within its N ms deadline"). A
+            // spawn failure says "could not be started" and a dropped worker says "ended without
+            // reporting", so no other arm contains this phrase.
+            decision_ms_actual = Some(call_started.elapsed().as_millis() as u64);
+            decision_hit_ceiling = answer
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("did not answer within its"));
             calls.decision += 1;
             // A failed decision call still lets the choice proceed: an invalid or missing label
             // takes the first remaining option, which is the same definite fallback the parser
@@ -7979,6 +8134,8 @@ pub fn consult(
                     calls,
                     prompt_tokens,
                     output_tokens,
+                    decision_ms_actual,
+                    decision_hit_ceiling,
                 },
             );
             return Some(Consultation {
@@ -8004,6 +8161,8 @@ pub fn consult(
             calls,
             prompt_tokens,
             output_tokens,
+            decision_ms_actual,
+            decision_hit_ceiling,
         },
     );
     Some(Consultation {
@@ -10314,6 +10473,168 @@ mod tests {
         assert!(settings.parts);
     }
 
+    /// The two call ceilings are overridable per run, and the override is what the choice actually
+    /// carries — the resolver setting a field nothing reads would pass a shape test while leaving
+    /// the first experiment unreproducible (note 36649 on #640).
+    #[test]
+    fn call_ceilings_are_overridable_and_reach_the_choice() {
+        // Unset: the tested defaults.
+        let defaults = ReasoningSettings::from_get(|_| None);
+        assert_eq!(defaults.decision_ms, JACK_DECISION_TIMEOUT_MS);
+        assert_eq!(defaults.directive_ms, JACK_DIRECTIVE_TIMEOUT_MS);
+
+        // The raised decision default must clear the latency measured against the container
+        // endpoint (565–600 ms), or the next experiment aborts every call exactly as the first did.
+        // Written as a branch rather than `assert!`: the comparison is between constants, and
+        // `clippy::assertions_on_constants` is right that the assert macro is the wrong tool for a
+        // compile-time fact — the failure this guards against is a later edit, which arrives as a
+        // build that must not pass silently.
+        if JACK_DECISION_TIMEOUT_MS <= 600 {
+            panic!(
+                "the decision ceiling must exceed the measured 565-600 ms container latency, \
+                 got {JACK_DECISION_TIMEOUT_MS} ms"
+            );
+        }
+
+        // Both set: both honoured. The gate is on because the producer hands back `None` when it is
+        // off — that byte-identity guarantee is a different test's property, not this one's.
+        let overridden = ReasoningSettings::from_get(|key| match key {
+            ENV_REASONING_AGENT => Some("1".to_string()),
+            ENV_REASONING_DECISION_MS => Some("2500".to_string()),
+            ENV_REASONING_DIRECTIVE_MS => Some("900".to_string()),
+            _ => None,
+        });
+        assert_eq!(overridden.decision_ms, 2_500);
+        assert_eq!(overridden.directive_ms, 900);
+
+        // And the bounds a choice is built from carry them rather than the constants.
+        let choice = recovery_choice(&a_recovery_state(), overridden)
+            .expect("an armed gate with a failed call produces a choice");
+        match choice.domain.bounds.latency {
+            LatencyBound::Budget {
+                directive_ms,
+                decision_ms,
+                ..
+            } => {
+                assert_eq!(directive_ms, 900, "the directive ceiling must be the overridden one");
+                assert_eq!(decision_ms, 2_500, "the decision ceiling must be the overridden one");
+            }
+            LatencyBound::None => panic!("the Jack recovery domain always declares a budget"),
+        }
+    }
+
+    /// A ceiling that cannot be read as a positive count leaves the tested default in place.
+    ///
+    /// `0` is the case that matters: a zero ceiling aborts every call at once, which is the exact
+    /// failure the knob exists to fix, so an operator writing `0` must not get one.
+    #[test]
+    fn unreadable_ceilings_keep_the_default() {
+        for value in ["0", "", "  ", "-5", "soon", "1.5", "1500ms"] {
+            let settings = ReasoningSettings::from_get(|key| match key {
+                ENV_REASONING_DECISION_MS | ENV_REASONING_DIRECTIVE_MS => Some(value.to_string()),
+                _ => None,
+            });
+            assert_eq!(
+                settings.decision_ms, JACK_DECISION_TIMEOUT_MS,
+                "{value:?} must leave the decision ceiling at the tested default"
+            );
+            assert_eq!(
+                settings.directive_ms, JACK_DIRECTIVE_TIMEOUT_MS,
+                "{value:?} must leave the directive ceiling at the tested default"
+            );
+        }
+    }
+
+    /// A raised ceiling must not make every choice overrun: the whole-choice budget is the sum of
+    /// the two ceilings or the tested budget, whichever is larger (M6 headroom).
+    #[test]
+    fn raised_ceilings_widen_the_choice_budget() {
+        let bounds = jack_bounds_with(2_000, 3_000);
+        match bounds.latency {
+            LatencyBound::Budget { choice_ms, .. } => assert_eq!(
+                choice_ms, 5_000,
+                "a budget below the sum of the ceilings would abort every choice by construction"
+            ),
+            LatencyBound::None => panic!("jack_bounds always declares a budget"),
+        }
+        // The tested pair still gets the tested budget: no regression for the default run.
+        match jack_bounds().latency {
+            LatencyBound::Budget {
+                choice_ms,
+                directive_ms,
+                decision_ms,
+            } => {
+                assert_eq!(directive_ms, JACK_DIRECTIVE_TIMEOUT_MS);
+                assert_eq!(decision_ms, JACK_DECISION_TIMEOUT_MS);
+                assert_eq!(choice_ms, JACK_CHOICE_BUDGET_MS);
+            }
+            LatencyBound::None => panic!("jack_bounds always declares a budget"),
+        }
+    }
+
+    /// The measured latency and the ceiling verdict are journaled, not only computed.
+    ///
+    /// The first experiment's runs were undiagnosable: every call was aborted on the ceiling and the
+    /// record said only that the parser had fallen back. These two fields are the fix, so their
+    /// round trip through the journal is the property that matters.
+    #[test]
+    fn decision_latency_and_ceiling_are_journaled() {
+        let record = ChoiceRecord {
+            seq: 4,
+            ts: 10,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Option::None,
+            options: Vec::new(),
+            completing: Option::None,
+            prefilter: Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: Option::None,
+            fell_back: true,
+            decision_failed: true,
+            abstained: false,
+            abstain_reason: Option::None,
+            calls: Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+            decision_ms_actual: Some(612),
+            decision_hit_ceiling: true,
+        };
+        let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
+        assert_eq!(
+            parsed.decision_ms_actual,
+            Some(612),
+            "a harness must be able to read the latency it was aborted at"
+        );
+        assert!(
+            parsed.decision_hit_ceiling,
+            "the ceiling verdict must survive the journal, or the arm stays undiagnosable"
+        );
+
+        // A record written before the fields existed reads as "not measured", never as 0 ms.
+        // Both keys are removed: an older writer had neither, and leaving the ceiling verdict in
+        // place would test a hybrid no writer ever produced.
+        let mut value = record.to_value();
+        {
+            let object = value.as_object_mut().expect("the record renders as an object");
+            object.remove("decision_ms_actual");
+            object.remove("decision_hit_ceiling");
+        }
+        let older = ChoiceRecord::from_value(&value).expect("an older record still replays");
+        assert_eq!(
+            older.decision_ms_actual, None,
+            "an unmeasured latency must not read as an instant call"
+        );
+        assert!(
+            !older.decision_hit_ceiling,
+            "a record with no ceiling verdict must not claim one"
+        );
+    }
+
     /// Acceptance 1 (v2): PREFER and AVOID on the same option — AVOID wins, in code.
     #[test]
     fn avoid_beats_prefer_on_the_same_option() {
@@ -11784,9 +12105,14 @@ mod tests {
         assert_eq!(
             spec.bounds.latency,
             LatencyBound::Budget {
-                choice_ms: 2_000,
+                // #640 note 36649: the decision ceiling was 400 ms and the endpoint answers in
+                // 565–600 ms from inside a container, so EVERY decision call was aborted and the
+                // first experiment measured the parser fallback instead of the model. 1 500 ms is
+                // the smallest default that clears that with margin; the whole-choice budget moved
+                // with it so 800 + 1 500 still fits with headroom (the M6 assertion below).
+                choice_ms: 3_000,
                 directive_ms: 800,
-                decision_ms: 400,
+                decision_ms: 1_500,
             }
         );
         // The parallel fan-out plus the decision call must fit the budget with headroom (M6).
@@ -12973,6 +13299,10 @@ mod tests {
             parts: false,
             fixed_rule: false,
             situation_match: false,
+            // The two call ceilings are a deployment setting, not an arm: these tests exercise the
+            // rules, so they take the tested defaults rather than pinning a number that would have
+            // to be edited every time the ceiling is.
+            ..Default::default()
         }
     }
 
@@ -14381,6 +14711,7 @@ mod tests {
                     parts: false,
                     fixed_rule: false,
                     situation_match: false,
+                    ..Default::default()
                 },
                 RunKind::Training,
                 trigger,
@@ -14969,6 +15300,7 @@ mod tests {
                     parts: false,
                     fixed_rule: false,
                     situation_match: false,
+                    ..Default::default()
                 },
                 RunKind::Evaluation,
                 RewriteTrigger::new(Outcome::Stuck, 0, true),

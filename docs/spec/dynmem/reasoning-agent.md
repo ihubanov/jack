@@ -888,7 +888,7 @@ directive calls plus a 400 ms decision call inside a 2 000 ms budget, **sequenti
 fit: 4 × 800 + 400 = 3 600 ms. The four directive calls are independent (each sees the options and
 **one** lesson, §9.1), so they are issued concurrently against one shared deadline, and the decision
 call follows the join. The budget then reads: `max(directives) + decision ≤ CHOICE_BUDGET_MS`, i.e.
-800 + 400 = 1 200 ms, leaving 800 ms of headroom for queueing.
+800 + 1 500 = 2 300 ms against 3 000, leaving 700 ms of headroom for queueing.
 
 **M6's second correction — a slow endpoint must not silently make the on-arm the off-arm.** Because
 overrun abstains, an endpoint that is merely slow turns every choice into "no directive" and the A/B
@@ -903,10 +903,27 @@ then reads **"no effect"** when the truth is **"never ran"**. So the abstain rat
 
 | constant | value | reason |
 |---|---|---|
-| `CHOICE_BUDGET_MS` | 2 000 | the agent's whole contribution to one decision |
+| `CHOICE_BUDGET_MS` | 3 000 | the agent's whole contribution to one decision |
 | `DIRECTIVE_TIMEOUT_MS` | 800 | one ≤32-token thinking-off call; **parallel** |
-| `DECISION_TIMEOUT_MS` | 400 | one ≤4-token call |
+| `DECISION_TIMEOUT_MS` | 1 500 | one ≤4-token call; **raised from 400**, see below |
 | `ABSTAIN_INCONCLUSIVE_SHARE` | 0.10 | above this the run did not test the mechanism (M6) |
+
+**The decision ceiling was raised from 400 ms to 1 500 ms after the first experiment (#640, note
+36649), and the budget with it.** Every decision call in that run failed: the endpoint answers in
+**565–600 ms** from inside a container, so a 400 ms ceiling aborted *every* call and every pick was
+the parser fallback. The arm measured the fallback rather than the model — M6's second correction
+arriving by a route it did not anticipate, where the ceiling is short enough to make the on-arm the
+off-arm. `CHOICE_BUDGET_MS` moved from 2 000 to 3 000 so the M6 invariant
+`max(directives) + decision ≤ CHOICE_BUDGET_MS` still holds with headroom (800 + 1 500 = 2 300
+against 3 000).
+
+Both ceilings are **operator-overridable per run** — `JACK_REASONING_DIRECTIVE_MS` and
+`JACK_REASONING_DECISION_MS` — because latency is a property of the deployment, not of the domain.
+A value that is not a positive count leaves the default in place, and a raised pair widens
+`choice_ms` to at least their sum so the budget cannot abort every choice by construction. The
+record also journals `decision_ms_actual` and `decision_hit_ceiling`, so "the endpoint was too slow
+for the setting" is readable from the journal rather than inferred from a fallback that also looks
+like a bad answer.
 
 The calibration is against Jack's existing side-call timeouts, which are the only comparable numbers in
 the tree: `AXIS_TIMEOUT_MS = 20_000` (`verify.rs:92`), `DEFAULT_JUDGE_TIMEOUT_MS = 20_000`
@@ -1105,7 +1122,7 @@ frozen run; the *explanations* are this page's guesses and are labelled as such.
 | minimum tasks before ranking | **5** (`MIN_TASKS_FOR_COMPARISON`) | §6.3; `[belief]` |
 | "most important first" | asked in the rewrite, **not used by matching**, logged | tested behaviour; the logging is Jack's (§7.2) |
 | `bounds.choices` | `Unlimited` for the maze; **every eligible choice** for Jack | Jack's decision (§8.2), value `[belief]` |
-| `bounds.latency` | `None` for the maze; 2 000 ms per choice for Jack | Jack's decision (§8.3), value `[belief]` |
+| `bounds.latency` | `None` for the maze; 3 000 ms per choice for Jack | Jack's decision (§8.3), value `[belief]` |
 
 `[belief]` rows are parameters for the A/B to tune, not measured laws, and the A/B reports the values it
 actually ran with (§12.2).
@@ -1501,7 +1518,7 @@ not is a value in its `DomainSpec` (§2.4):
 | `match_text` | `"an option leads " + <what is sensed>` | the situation, target dropped (§7.5) |
 | `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > stopped-unproven > stalled-out > stuck > out of budget (`done-or-continue`) |
 | `bounds.choices` | **Unlimited** | every eligible choice |
-| `bounds.latency` | **None** | 2 000 ms per choice |
+| `bounds.latency` | **None** | 3 000 ms per choice |
 | rewrite trigger | **three cases, all supplied by the driver**: (1) the attempt **failed**; (2) it took **> 1.5× the known route**; (3) **any attempt taken while no live lesson set exists** — the **cold-start trigger**, which fires whatever the attempt's outcome | task-end failure only (F1–F4) |
 | `completing_kind` | `goal` (the exit tile) | `None` for done-or-continue (S1) |
 | `when_no_directive` | **`DecisionCall`** — the short call with `(none)` as the instructions, which **is** the tested control arm (N1) | **`TodaysPath`** (§8.1) |
