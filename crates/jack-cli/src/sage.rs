@@ -117,6 +117,121 @@ fn announce_recall_degraded(note: Option<&str>, mode: &str) {
     });
 }
 
+/// The **memory tier** switch (#697), `on` | `off`, **default `on`**.
+///
+/// The tier's problem is the shape of its failure, not its absence: in a container with no
+/// `sage-gui`, the armed adapter attempted a recall every round and logged
+/// `jack-sage-decisions: recall broken (…)` once per turn — 1,296 lines over 41 trials. A launch
+/// that deliberately runs without memory could not say so, so an INTENTIONALLY absent tier was
+/// indistinguishable from a broken one (#322 in reverse).
+///
+/// `off` therefore means **no refresh is attempted at all**: the arming sites ask
+/// [`decision_tier`] once, receive `None`, and never call `with_decision_tier`. `on` is the
+/// pre-#697 behaviour, byte for byte.
+///
+/// Env-only on purpose: the issue family's precedent (#405) ruled a settings key out. `JACK_SAGE_MEMORY_GATE`
+/// is NOT this switch — it controls SAGE's managed local judge, and setting it off leaves the
+/// recall exactly as doomed as before (the TB2 adapter did that and the refreshes still ran).
+///
+/// **Ungated on purpose**, unlike `SageDecisionRecall` and `memory_tier_notice`, which are gated
+/// with their launch-only callers: the switch is read by the UNGATED
+/// [`SageSurface::memory_tier_is_served`] (itself called from `dump.rs`, which every build
+/// compiles), so gating it here would fail a default-feature build outright.
+pub(crate) const MEMORY_TIER_ENV: &str = "JACK_SAGE_MEMORY_TIER";
+
+/// Whether the memory tier is armed (#697).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryTier {
+    /// Default: the tier arms exactly as it did before #697.
+    On,
+    /// `JACK_SAGE_MEMORY_TIER=off`: nothing armed, nothing attempted, said once at launch.
+    Off,
+}
+
+impl MemoryTier {
+    /// The switch as the current process resolves it, read once per call site.
+    pub(crate) fn from_env() -> Self {
+        resolve_memory_tier(std::env::var(MEMORY_TIER_ENV).ok().as_deref()).0
+    }
+}
+
+/// Resolve the switch from its raw env value: the arm, plus the line to say about it (if any).
+///
+/// Pure, so the rule is a test rather than something only a launch can exercise — the same shape
+/// as `recall_dedupe_enabled_from` in `jack-sage`.
+///
+/// Only an explicit `off` disables anything; an unset variable, an explicit `on`, and an
+/// UNREADABLE value are all the default `on`. A typo must never silently switch a whole tier off:
+/// `crate::sage` mirrors `parse_judge_mode`'s reasoning (`crates/jack-dynmem/src/judge.rs`) — "an
+/// unreadable mode never silently disables" — because the failure of a typo in the *disabling*
+/// direction is invisible, while the failure in the *enabling* direction is one recoverable line.
+pub(crate) fn resolve_memory_tier(raw: Option<&str>) -> (MemoryTier, Option<String>) {
+    let Some(value) = raw else {
+        return (MemoryTier::On, None);
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return (
+            MemoryTier::Off,
+            // One line, at launch, with the reason (#322): an absent tier must never look broken,
+            // and a broken one must never look empty. Silence was the defect.
+            Some(format!(
+                "memory tier: OFF — {MEMORY_TIER_ENV}=off, stated by the operator, so this \
+                 session attempts NO SAGE recall: there is no decisions tier and no \
+                 `recall broken` line, and the prompt carries no memory-tier section. The call \
+                 does not fail; the tier is simply not there. Unset {MEMORY_TIER_ENV} or set it \
+                 to `on` to restore it."
+            )),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("on") {
+        return (MemoryTier::On, None);
+    }
+    (
+        MemoryTier::On,
+        Some(format!(
+            "warning: {MEMORY_TIER_ENV}=`{value}` is not a value this build reads (accepted: \
+             `on`, `off`), so the memory tier stays ON. A switch that cannot be read must never \
+             silently remove a tier; set {MEMORY_TIER_ENV}=off if that is what you meant."
+        )),
+    )
+}
+
+/// The launch line for the memory tier (#697): the `off` statement, or the unreadable-value
+/// warning, or `None` on the unchanged default.
+///
+/// Both launches print this at the same moment they announce a withheld tool (#680), so an absent
+/// tier is as visible as an absent backend.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+pub(crate) fn memory_tier_notice() -> Option<String> {
+    resolve_memory_tier(std::env::var(MEMORY_TIER_ENV).ok().as_deref()).1
+}
+
+/// The ONE decision on whether the cross-session decisions tier is armed (#697) — made here so
+/// `turn.rs` and `interactive.rs` cannot disagree.
+///
+/// `None` is a session with no memory tier: no adapter, so no `jack-sage-decisions` thread and no
+/// wire call. The rejected alternative was an always-armed adapter that returns empty when the
+/// switch is off — that leaves a tier-shaped object behind, and the very first thing anyone would
+/// ask of it is "did it break or is it off?".
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+pub(crate) fn decision_tier_for(
+    surface: SageSurface,
+    tier: MemoryTier,
+) -> Option<Box<dyn jack_dynmem::RecallDeps + Send + Sync>> {
+    (tier == MemoryTier::On).then(|| {
+        Box::new(SageDecisionRecall::new(surface)) as Box<dyn jack_dynmem::RecallDeps + Send + Sync>
+    })
+}
+
+/// [`decision_tier_for`] over the process switch — the call both launchers make, once, at start.
+#[cfg(feature = "live-transport")]
+pub(crate) fn decision_tier(
+    surface: SageSurface,
+) -> Option<Box<dyn jack_dynmem::RecallDeps + Send + Sync>> {
+    decision_tier_for(surface, MemoryTier::from_env())
+}
+
 /// The model-facing record tool name, verbatim from `conformance/fixtures/tools/tools.json`.
 pub(crate) const REMEMBER_FACT_NAME: &str = "remember_fact";
 
@@ -1218,7 +1333,13 @@ impl SageSurface {
     /// `cargo clippy --all-targets`) rejects it.
     #[cfg(feature = "live-transport")]
     pub(crate) fn memory_tier_is_live() -> bool {
-        Self::for_session().is_live()
+        // #697: an explicitly DISABLED tier answers "off" here, before the node is asked, so every
+        // consumer of this one fact sees the tier the session will actually run — the prompt's
+        // `Facts::memory_tier` loses its memory-tier section, which is exactly what an absent tier
+        // should look like. The alternative, a second "is it disabled" fact threaded to the
+        // prompt, was rejected: two ways to ask "is there a memory tier" are free to disagree, and
+        // it is the prompt that would read the wrong one.
+        MemoryTier::from_env() == MemoryTier::On && Self::for_session().is_live()
     }
 
     /// **#405** — the same question for a command that has **not** ensured a node
@@ -1228,7 +1349,9 @@ impl SageSurface {
     /// In a session the two agree: tool registration has ensured the surface before the prompt is
     /// built, so the memoised answer is the one the tools use.
     pub(crate) fn memory_tier_is_served() -> bool {
-        crate::sage_node::live_node_url().is_some()
+        // #697: same precedence as [`Self::memory_tier_is_live`], so `--dump-system-prompt` cannot
+        // describe a memory tier that `JACK_SAGE_MEMORY_TIER=off` has disabled for the session.
+        MemoryTier::from_env() == MemoryTier::On && crate::sage_node::live_node_url().is_some()
     }
 
     /// Whether this surface can reach a node (a `Live` wire). `false` means every SAGE call will
@@ -2882,6 +3005,79 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #697: only an explicit `off` switches the memory tier off.
+    ///
+    /// The asymmetry is the whole point: silently REMOVING a tier on a typo is invisible, while
+    /// leaving it on costs one recoverable line.
+    #[test]
+    fn the_memory_tier_switch_reads_only_an_explicit_off() {
+        assert_eq!(
+            resolve_memory_tier(None).0,
+            MemoryTier::On,
+            "unset is the default"
+        );
+        assert_eq!(resolve_memory_tier(Some("on")).0, MemoryTier::On);
+        assert_eq!(
+            resolve_memory_tier(Some("OFF")).0,
+            MemoryTier::Off,
+            "case-insensitive"
+        );
+        assert!(
+            resolve_memory_tier(None).1.is_none(),
+            "the default stays silent"
+        );
+        let off = resolve_memory_tier(Some("off"))
+            .1
+            .expect("off is stated at launch");
+        assert!(
+            off.contains("OFF"),
+            "the launch line must say the tier is off: {off}"
+        );
+        assert!(
+            off.contains(MEMORY_TIER_ENV),
+            "and must name the switch: {off}"
+        );
+        assert!(
+            off.contains("no"),
+            "and must say nothing is attempted: {off}"
+        );
+    }
+
+    /// #697: an unreadable value keeps the tier ON and says so — it never silently disables it.
+    #[test]
+    fn an_unreadable_memory_tier_switch_keeps_the_tier_on_and_warns() {
+        let (tier, line) = resolve_memory_tier(Some(" offf "));
+        assert_eq!(
+            tier,
+            MemoryTier::On,
+            "a typo must never silently remove a tier"
+        );
+        let line = line.expect("a value this build cannot read is warned about");
+        assert!(line.contains("warning"), "{line}");
+        assert!(
+            line.contains("off"),
+            "the warning names the accepted values: {line}"
+        );
+    }
+
+    /// #697: the switch reaches the ARMING, not just the resolver.
+    ///
+    /// The resolver tests above prove how a value is read; they would all pass if the answer were
+    /// then ignored. This pins the wiring: `off` must produce NO adapter (nothing to refresh, so
+    /// nothing can fail per round), and `on` must still produce one.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn the_memory_tier_switch_decides_whether_anything_is_armed() {
+        assert!(
+            decision_tier_for(SageSurface::new(None), MemoryTier::Off).is_none(),
+            "off must arm nothing: an armed-but-empty tier is what makes a refresh fail"
+        );
+        assert!(
+            decision_tier_for(SageSurface::new(None), MemoryTier::On).is_some(),
+            "on must still arm the tier, exactly as before #697"
+        );
+    }
 
     /// #690: a minimal envelope, so the memo tests can build answers without a node.
     fn envelope(query_failed: bool) -> jack_sage::RecallEnvelope {

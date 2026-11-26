@@ -2773,6 +2773,11 @@ async fn prepare(
     for (name, reason) in withheld {
         jack_provider::debug::log(&format!("tool withheld (#680): {name} — {reason}"));
     }
+    // #697: a tier switched off by the operator is stated once, at launch, beside the absent
+    // backends named above — an absent tier must never be read as a broken or empty one.
+    if let Some(line) = crate::sage::memory_tier_notice() {
+        eprintln!("{line}");
+    }
     // #579: `Config` is a capture-less Jack tool, so it is registered HERE rather than in
     // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
     // Same route `Brief` takes at the CLI layer.
@@ -3370,9 +3375,6 @@ async fn prepare(
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
-    .with_decision_tier(Box::new(crate::sage::SageDecisionRecall::new(
-        sage_surface.clone(),
-    )))
     // #221 arming: build the active-thread tier (its done file beside the dynmem store, restored
     // for this session) and the live judge, then arm it. Fail-open — an unreachable judge leaves
     // the tier a quiet no-op.
@@ -3437,6 +3439,18 @@ async fn prepare(
     // consults with one handle mid-run and the driver writes with the other after the run returns.
     // The clone shares provider, similarity and store, so both see one live set.
     .with_reasoning(reasoning.clone());
+    // #201 + #697: the cross-session decisions tier — a short (below-budget) session still sees
+    // SAGE recall. Wraps the transcript store armed above; the adapter is fail-open and bounds the
+    // wire call so an unreachable node can never stall the turn.
+    //
+    // #697 arms it AFTER the chain on purpose: `decision_tier` answers `None` when the memory tier
+    // is off (`JACK_SAGE_MEMORY_TIER=off`), and then `with_decision_tier` is never called —
+    // deliberately no tier-shaped object is left behind for a refresh to talk to. Splitting the
+    // chain to express that is what rustfmt rejected, and the shipped chain reads better whole.
+    let agent = match crate::sage::decision_tier(sage_surface.clone()) {
+        Some(tier) => agent.with_decision_tier(tier),
+        None => agent,
+    };
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
     // path stays byte-identical.

@@ -73,6 +73,7 @@ import os
 import shlex
 import sys
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import override
 
@@ -99,6 +100,160 @@ MIN_LIMIT_FOR_FIXED_MARGIN_SEC = 60
 #: Escape hatch / test seam: an explicit deadline in seconds, bypassing the
 #: per-task lookup. Only for deliberate experiments; unset in normal runs.
 DEADLINE_ENV = "JACK_AGENT_DEADLINE_SEC"
+
+#: Where the release bundle's own installer puts the tree (#697): `jack` and `sage-gui` land in
+#: ``<prefix>/bin``, the judge's `hunch.pyz` and its bundled interpreter under
+#: ``<prefix>/lib/jack``. Jack resolves its node as ``JACK_SAGE_BIN``, then
+#: ``<config home>/bin/sage-gui``, then ``sage-gui`` on ``PATH``
+#: (crates/jack-cli/src/sage_node.rs:2491 `find_bin`), so a prefix whose bin directory is on
+#: ``PATH`` satisfies the last arm for both binaries without pinning an absolute path.
+INSTALL_PREFIX = "/usr/local"
+
+#: Env names by which the caller supplies the **remote embedder**, forwarded verbatim into the
+#: container. Without one Jack has no semantic tier and recall degrades to keyword overlap
+#: (crates/jack-sage/src/embed_tier.rs:30 probes for 1536 dims). Jack's own names (#153 class 2).
+EMBED_ENV_NAMES = ("JACK_EMBED_URL", "JACK_EMBED_MODEL", "JACK_EMBED_API_KEY")
+
+#: The explicit **no-memory** run (#697 item 3). Set truthy and the cell runs with the memory
+#: tier deliberately absent -- quiet, stated once at launch -- instead of attempting, and
+#: failing, a recall on every round. This is the supported way to benchmark Jack without its
+#: memory; it is NOT the same thing as a broken tier, so the smoke check is skipped for it.
+NO_MEMORY_ENV = "JACK_TB2_NO_MEMORY"
+
+#: The product's own switch (crates/jack-cli/src/sage.rs `resolve_memory_tier`, #697).
+MEMORY_TIER_ENV = "JACK_SAGE_MEMORY_TIER"
+
+#: Bound on the post-run recall probe. Generous: it may have to start the node on first use.
+SMOKE_PROBE_TIMEOUT_SEC = 180
+
+
+def no_memory_requested(env: Mapping[str, str] | None = None) -> bool:
+    """Is this run deliberately memory-less (#697 item 3)?
+
+    Only an explicit truthy value enables it; absent, empty and an unreadable value are all
+    "no". The asymmetry mirrors the product switch and is deliberate: silently REMOVING a tier
+    on a typo is invisible, while leaving it on costs one recoverable line.
+    """
+    source = os.environ if env is None else env
+    return (source.get(NO_MEMORY_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The memory-related env for one container run (#697).
+
+    ``JACK_SAGE_MEMORY_GATE`` stays off in every case, for the reason it was first set: with a
+    remote embedder reachable, SAGE's *managed local judge* would otherwise download its sidecar
+    before the first turn (sage_node.rs:2533), and this job already supplies a library-mode
+    judge. That gate is not the tier switch -- ``MEMORY_TIER_ENV`` is.
+
+    With memory ON the caller's embedder settings are forwarded, because a semantic tier with no
+    embedder is the other half of what was broken here. With memory OFF the tier is switched off
+    by name, so the run states its own intent instead of failing a recall every round.
+    """
+    env = {"JACK_SAGE_MEMORY_GATE": "off"}
+    if no_memory:
+        env[MEMORY_TIER_ENV] = "off"
+        return env
+    src = os.environ if source is None else source
+    for name in EMBED_ENV_NAMES:
+        value = (src.get(name) or "").strip()
+        if value:
+            env[name] = value
+    return env
+
+
+def build_install_command(*, prefix: str = INSTALL_PREFIX) -> str:
+    """Install the release bundle's **full tree**, not just the ``jack`` binary (#697).
+
+    The pre-#697 command was ``curl ... | tar -xz -C /usr/local/bin jack``: it extracted one
+    member out of a bundle that also carries ``install.sh``, ``sage-gui``, ``hunch.pyz`` and the
+    judge's interpreter. ``sage-gui`` therefore never reached the image, ``find_bin`` found no
+    node, and every decisions refresh failed while the trial still scored -- the tier was broken
+    silently, in all 1,296 refreshes of the b2-control run.
+
+    So: run the bundle's OWN installer whenever the artifact carries one (it places both
+    binaries and the judge shim exactly as the product expects). A bare single-binary tarball
+    still works -- the fallback installs just ``jack`` and says, loudly, that the memory tier
+    cannot run, so a brainless cell is stated at install time rather than discovered later in a
+    results table.
+    """
+    return (
+        "set -euo pipefail; "
+        'if ! command -v jack >/dev/null 2>&1; then '
+        '  if [ -z "${JACK_INSTALL_URL:-}" ]; then '
+        '    echo "jack: no binary on PATH and JACK_INSTALL_URL unset" >&2; exit 1; fi; '
+        '  _tmp="$(mktemp -d)"; '
+        '  curl -LsSf "$JACK_INSTALL_URL" -o "$_tmp/artifact.tar.gz"; '
+        '  tar -xzf "$_tmp/artifact.tar.gz" -C "$_tmp"; '
+        '  if [ -f "$_tmp/install.sh" ]; then '
+        # The two skip knobs are set ON the command itself rather than passed through
+        # `exec_as_agent(env=...)`: whether that argument REPLACES or MERGES the inherited
+        # environment is harbor's business, and if it replaced then `JACK_INSTALL_URL` above
+        # would vanish. An assignment in the command cannot interfere with it.
+        '    JACK_EMBED_LOCAL=skip JACK_RERANK=skip'
+        f' sh "$_tmp/install.sh" --prefix {shlex.quote(prefix)}; '
+        "  else "
+        f'    mkdir -p {shlex.quote(prefix + "/bin")}; '
+        f'    install -m 0755 "$_tmp/jack" {shlex.quote(prefix + "/bin/jack")}; '
+        '    echo "jack: artifact carries no install.sh, so only the jack binary was'
+        ' installed; sage-gui is ABSENT and the memory tier cannot run (#697). Set'
+        ' JACK_TB2_NO_MEMORY=1 to benchmark without memory on purpose." >&2; '
+        "  fi; "
+        '  rm -rf "$_tmp"; '
+        "fi; "
+        "jack --version"
+    )
+
+
+def memory_prereqs_command() -> str:
+    """Install-time assertion that the memory tier *can* work (#697).
+
+    The historical break was ``sage-gui`` simply not being in the image. This asserts the binary
+    that break depended on and exits non-zero when it is missing, so ``exec_as_agent`` fails the
+    cell instead of scoring a run that had no memory.
+
+    It claims only what it can prove here -- that both binaries resolve. Whether the node then
+    *serves* recall is proved by :func:`memory_smoke_command`, from the product's own answer.
+    """
+    return (
+        "set -uo pipefail; "
+        f'_bin={shlex.quote(INSTALL_PREFIX + "/bin")}; '
+        # `command -v`, then the prefix directly: the installer's target is fixed even when the
+        # image's PATH does not carry it, and a false failure here would sink a good cell.
+        '_missing=""; '
+        'command -v jack >/dev/null 2>&1 || [ -x "$_bin/jack" ] || _missing="$_missing jack"; '
+        'command -v sage-gui >/dev/null 2>&1 || [ -x "$_bin/sage-gui" ]'
+        ' || _missing="$_missing sage-gui"; '
+        '[ -z "$_missing" ] || { echo "jack memory smoke: the memory tier cannot run;'
+        ' missing:$_missing (#697). Install the full release bundle, or set'
+        ' JACK_TB2_NO_MEMORY=1 to benchmark without memory on purpose." >&2; exit 1; }; '
+        'echo "jack memory smoke: jack and sage-gui both resolve"'
+    )
+
+
+def memory_smoke_command(*, probe: str = "jack memory tier smoke probe") -> str:
+    """Post-run proof that the memory tier ANSWERS, using the product's own discriminator (#697).
+
+    Run as a second command because the run's pipeline ``exec``s jack (see the deadline note
+    above), so nothing can follow it in that same shell.
+
+    The check is ``jack --sage-recall <probe>``: Jack's own hidden surface that separates
+    **empty** (prints "no memories matched", exits 0) from **broken** (prints an error, exits 1,
+    crates/jack-cli/src/main.rs:578). Empty is a pass -- a fresh brain legitimately has nothing
+    to recall, and treating that as failure is what would make this check unusable. Only a
+    broken tier fails the cell.
+    """
+    return (
+        "set -uo pipefail; "
+        f'if timeout {SMOKE_PROBE_TIMEOUT_SEC} jack --sage-recall {shlex.quote(probe)} '
+        ">/tmp/jack-memory-smoke.out 2>&1; then "
+        '  echo "jack memory smoke: recall answered (empty is a pass)"; '
+        "else "
+        '  echo "jack memory smoke: the memory tier is BROKEN in this cell (#697):" >&2; '
+        "  tail -n 5 /tmp/jack-memory-smoke.out >&2 || true; "
+        "  exit 1; "
+        "fi"
+    )
 
 
 def deadline_sec(limit_sec: float | None) -> int | None:
@@ -355,6 +510,9 @@ class JackAgent(BaseInstalledAgent):
         # Populated in run(); surfaced in the log so a trial's own output says
         # which deadline governed it.
         self._deadline: int | None = None
+        # #697: read in __init__ so install(), run() and the post-run smoke check all agree on
+        # whether this cell is memory-less on purpose.
+        self._no_memory: bool = no_memory_requested()
 
     @staticmethod
     @override
@@ -369,26 +527,22 @@ class JackAgent(BaseInstalledAgent):
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
-        """Place the Jack binary in the container and trust the workspace.
+        """Place the Jack **bundle** in the container and assert the memory tier's prerequisites.
 
-        The binary is supplied by the caller as a bind mount / pre-baked image
-        path; harbor cannot download it because Jack's releases are not a public
-        package registry. `JACK_INSTALL_URL` overrides with a curl-able artifact.
+        The artifact comes from `JACK_INSTALL_URL`; harbor cannot fetch it itself because Jack's
+        releases are not a public package registry. See :func:`build_install_command` for why
+        the bundle's own installer is run rather than one member being extracted (#697).
+
+        With memory ON, the install then asserts that ``jack`` and ``sage-gui`` both resolve, so
+        a cell whose tier cannot work fails here, naming the cause, instead of scoring a run
+        that silently had no memory.
         """
-        await self.exec_as_agent(
-            environment,
-            command=(
-                "set -euo pipefail; "
-                'if ! command -v jack >/dev/null 2>&1; then '
-                '  if [ -n "${JACK_INSTALL_URL:-}" ]; then '
-                '    curl -LsSf "$JACK_INSTALL_URL" | tar -xz -C /usr/local/bin jack; '
-                "  else "
-                '    echo "jack: no binary on PATH and JACK_INSTALL_URL unset" >&2; exit 1; '
-                "  fi; "
-                "fi; "
-                "jack --version"
-            ),
-        )
+        # The two skip knobs are set inside the command, NOT via `env=`: passing an env here
+        # risks REPLACING the inherited one, which would drop `JACK_INSTALL_URL` and make the
+        # install fail for a reason that has nothing to do with this issue.
+        await self.exec_as_agent(environment, command=build_install_command())
+        if not self._no_memory:
+            await self.exec_as_agent(environment, command=memory_prereqs_command())
 
     # ---------------------------------------------------------------------- run
 
@@ -414,12 +568,16 @@ class JackAgent(BaseInstalledAgent):
         if base_url is not None:
             env["JACK_BASE_URL"] = base_url
 
-        # Jack probes for a semantic memory tier at startup. Left alone it retries
-        # long enough that the agent sits at 0% CPU and the trial makes no progress,
-        # and a *remote* embedder answering would license SAGE's 900 s managed-judge
-        # download before the turn starts (sage_node.rs:2533). A benchmark container
-        # wants neither, so the gate is off and no embedder is supplied.
-        env["JACK_SAGE_MEMORY_GATE"] = "off"
+        # #697: the memory tier is part of what is being benchmarked now, so this run either
+        # arms it (forwarding the caller's remote embedder) or, on request, switches it off by
+        # name. `memory_env` explains why the judge gate stays off in both cases.
+        self._no_memory = no_memory_requested()
+        env.update(memory_env(no_memory=self._no_memory))
+        self.logger.info(
+            "jack memory tier: %s (embedder=%s)",
+            "OFF (JACK_TB2_NO_MEMORY)" if self._no_memory else "on",
+            "absent" if not any(n in env for n in EMBED_ENV_NAMES) else "configured",
+        )
 
         # One stream-json user message, as jack's headless mode expects.
         payload = json.dumps(
@@ -468,6 +626,19 @@ class JackAgent(BaseInstalledAgent):
         )
 
         await self.exec_as_agent(environment, command=command, env=env)
+        if not self._no_memory:
+            # Fail the cell when the tier does not answer, rather than publish a number
+            # from a run that had no memory (#697).
+            #
+            # The SAME memory env as the run. Without it the probe starts the node under a
+            # different configuration than the trial used -- notably with the managed-judge gate
+            # on, whose 900 s sidecar download would time the probe out and report a healthy tier
+            # as BROKEN.
+            await self.exec_as_agent(
+                environment,
+                command=memory_smoke_command(),
+                env=memory_env(no_memory=False),
+            )
 
     # ------------------------------------------------------------------ context
 
@@ -499,6 +670,9 @@ class JackAgent(BaseInstalledAgent):
             **(context.metadata or {}),
             "jack_result": result,
             "jack_deadline_sec": self._deadline,
+            # #697: whether this trial's memory tier was disabled on purpose. A reading of the
+            # RESULTS needs to know which cells were meant to have recall and which were not.
+            "jack_memory_disabled": self._no_memory,
         }
         # Surface the three instruments as siblings of ``jack_result`` (main
         # 87847b6f: usage #657, stop_gate !1676, unanswered_calls !1678) so a

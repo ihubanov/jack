@@ -1021,6 +1021,10 @@
           "path": "crates/jack-sage/src/judge_server.rs"
         },
         {
+          "name": "JACK_SAGE_MEMORY_TIER",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
           "name": "JACK_SAGE_NODE_MEMORY_MAX",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
