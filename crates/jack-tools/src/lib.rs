@@ -374,6 +374,10 @@ pub struct ToolSet {
     /// it without re-registering (see [`ToolSet::set_outside_read_gate`]). `None` for a set built
     /// by hand that has no `Read`/`Grep` to widen.
     outside_read: Option<crate::outside_read::OutsideRead>,
+    /// #696: the shared observer slot this set's `Bash` holds, so a launcher can wire the session's
+    /// observer in without re-registering `Bash` (see [`ToolSet::set_output_observer`]). `None` for
+    /// a set built by hand that has no `Bash` to observe with.
+    observer: Option<crate::observe::ObserverSlot>,
 }
 
 impl ToolSet {
@@ -417,6 +421,33 @@ impl ToolSet {
     #[must_use]
     pub fn outside_read_gate(&self) -> Option<crate::outside_read::OutsideRead> {
         self.outside_read.clone()
+    }
+
+    /// Wire the session's output observer into the `Bash` this set already holds (#696).
+    ///
+    /// This exists for the same reason as [`ToolSet::set_outside_read_gate`]: `jack-cli` builds the
+    /// tool set BEFORE it resolves its judge, and it must not re-register `Bash` to attach one — a
+    /// rebuilt `Bash` would be constructed from scratch and would lose the `#680` created-path
+    /// ledger it shares with `Read`/`Grep`, so a file a command created would stop being readable
+    /// back. Filling the shared slot changes only who is asked at each look.
+    ///
+    /// A set that never calls this leaves every look as
+    /// [`observe::Action::Continue`](crate::observe::Action::Continue), which is the pre-#696
+    /// behaviour: the observer is never asked, so the switch being on costs nothing on its own.
+    pub fn set_output_observer(
+        &self,
+        observer: std::sync::Arc<dyn crate::observe::OutputObserver>,
+    ) {
+        if let Some(slot) = &self.observer {
+            slot.set(observer);
+        }
+    }
+
+    /// The observer slot this set's `Bash` holds (#696), for a caller that must report which arm
+    /// ran or must wire it later.
+    #[must_use]
+    pub fn output_observer_slot(&self) -> Option<crate::observe::ObserverSlot> {
+        self.observer.clone()
     }
 
     /// Look up a tool by name.
@@ -541,6 +572,10 @@ mod notebook;
 mod notebook_edit;
 // #680: read-only `Read`/`Grep` of a path outside the workspace — behind an off-by-default
 // switch, plus the unconditional admission of paths this session's own tools wrote.
+// #696: output observation for long `Bash` calls — a bounded tail plus cheap counts and clocks,
+// looked at on a backing-off schedule and judged by an injected observer (Hunch in a session).
+// Nothing here pattern-matches; code enforces the observer's choice, it never makes one.
+pub mod observe;
 mod outside_read;
 mod read;
 mod runtime;
@@ -656,11 +691,20 @@ pub fn default_set_with_history_in(
     let created = ledger::new_created();
     let gate = crate::outside_read::OutsideRead::closed();
     let scope = crate::outside_read::SessionScope::new(created.clone(), gate.clone());
+    // #696: ONE observer slot, held by the set and shared with the `Bash` registered below. A
+    // session resolves its judge AFTER this set is built, so it wires the observer in through
+    // `ToolSet::set_output_observer` — re-registering `Bash` would lose `created` above.
+    let observer = crate::observe::ObserverSlot::new();
     let mut set = ToolSet {
         outside_read: Some(gate),
+        observer: Some(observer.clone()),
         ..ToolSet::new()
     };
-    set.register(Arc::new(Bash::with_env(env).with_created(created.clone())));
+    set.register(Arc::new(
+        Bash::with_env(env)
+            .with_created(created.clone())
+            .with_observer_slot(observer),
+    ));
     set.register(Arc::new(Read::with_scope(
         ledger.clone(),
         env,

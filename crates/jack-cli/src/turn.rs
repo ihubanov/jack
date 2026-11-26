@@ -2967,6 +2967,17 @@ async fn prepare(
         crate::sage_node::hunch_unavailable_notice(reason);
     }
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
+    // #696 item 1: attach the session's output observer to the `Bash` this set already holds.
+    //
+    // Filled through the shared slot rather than by re-registering `Bash`: a rebuilt `Bash` would
+    // lose the #680 created-path ledger it shares with `Read`/`Grep`, so a file the command created
+    // would stop being readable back. Off unless `JACK_BASH_OBSERVE` is truthy, and an unfilled
+    // slot means every look is `Continue` — the pre-#696 path.
+    if jack_config::bash_observe_from_env() {
+        set.set_output_observer(Arc::new(crate::observe_hunch::HunchObserver::new(
+            judges.transport(),
+        )));
+    }
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it so
     // `--disallowed-tools find_tools` is not silently undone (#348).
     set.disallow(denied.removed());

@@ -80,6 +80,7 @@ use serde_json::{json, Value};
 use jack_sandbox::{Sandbox, SandboxSpec};
 
 use crate::ledger::CreatedPaths;
+use crate::observe::Tail;
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
@@ -375,6 +376,22 @@ pub struct Bash {
     /// #680 fix 2: whether an `exit 127` is rendered as a named missing tool. Resolved once in
     /// [`Self::with_env`] from `jack_config::MISSING_TOOL_HINT_KEYS`; `false` is the pre-#680 path.
     missing_tool_hint: bool,
+    /// #696: whether a long foreground call is **observed** — its live output kept in a bounded
+    /// tail and looked at on a backing-off schedule, with an observer deciding continue / abort /
+    /// steer. Resolved once in [`Self::with_env`] from [`jack_config::BASH_OBSERVE_KEYS`]; `false`
+    /// is the exact pre-#696 path, where only the wall-clock `timeout` can end a call.
+    observe: bool,
+    /// #696: who is asked at each look. `None` means nobody — and a look with nobody to ask is
+    /// [`crate::observe::Action::Continue`], so an armed-but-unwired session behaves exactly like
+    /// an unarmed one.
+    ///
+    /// Held on the tool rather than in a process-global on purpose: a test that installs a fake
+    /// observer would otherwise change what a test running beside it sees, and two sessions in one
+    /// process must not share a judge.
+    observer: crate::observe::ObserverSlot,
+    /// #696: the first look's offset, normally [`crate::observe::FIRST_LOOK`]. A field so a test
+    /// can drive the schedule in milliseconds instead of sleeping through a real 30 s interval.
+    look_first: Duration,
 }
 
 impl Bash {
@@ -398,6 +415,12 @@ impl Bash {
             created: crate::ledger::new_created(),
             // #680 fix 2: OFF unless `JACK_MISSING_TOOL_HINT` says otherwise.
             missing_tool_hint: jack_config::missing_tool_hint_from_env(),
+            // #696: OFF unless `JACK_BASH_OBSERVE` says otherwise. Off is the pre-#696 path: no
+            // tail is kept, no look is scheduled, and no observer is ever asked.
+            observe: jack_config::bash_observe_from_env(),
+            // Wired by the session (`with_observer`); unwired means every look is `Continue`.
+            observer: crate::observe::ObserverSlot::default(),
+            look_first: crate::observe::FIRST_LOOK,
         }
     }
 
@@ -417,6 +440,64 @@ impl Bash {
     #[must_use]
     pub fn with_missing_tool_hint(mut self, enabled: bool) -> Self {
         self.missing_tool_hint = enabled;
+        self
+    }
+
+    /// Override output observation for this tool (#696).
+    ///
+    /// The session resolves it from [`jack_config::BASH_OBSERVE_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_missing_tool_hint`] does.
+    /// `false` is the pre-#696 path: nothing is kept and nothing is looked at.
+    #[must_use]
+    pub fn with_observe(mut self, enabled: bool) -> Self {
+        self.observe = enabled;
+        self
+    }
+
+    /// Wire the session's observer (#696) — in a session, the Hunch-backed one.
+    ///
+    /// `jack-tools` cannot depend on the judge (that would invert the crate graph), so the side
+    /// that CAN reach Hunch hands an [`crate::observe::OutputObserver`] in here at session start,
+    /// through the **shared** [`crate::observe::ObserverSlot`] this tool already holds. Leaving it
+    /// unwired is not an error: every look is then [`crate::observe::Action::Continue`], which is
+    /// the same posture as the switch being off.
+    #[must_use]
+    pub fn with_observer(
+        self,
+        observer: std::sync::Arc<dyn crate::observe::OutputObserver>,
+    ) -> Self {
+        self.observer.set(observer);
+        self
+    }
+
+    /// Share the set's observer slot (#696) — the builder form of [`Self::observer_slot`].
+    ///
+    /// [`crate::ToolSet`] constructs its own slot and hands the same handle to this tool, so a
+    /// launcher that resolves its judge after the set is built writes through
+    /// [`crate::ToolSet::set_output_observer`] and this `Bash` sees it.
+    #[must_use]
+    pub fn with_observer_slot(mut self, slot: crate::observe::ObserverSlot) -> Self {
+        self.observer = slot;
+        self
+    }
+
+    /// The shared observer slot this tool holds (#696), so a session that built the set BEFORE it
+    /// resolved its judge can still wire the observer in without rebuilding `Bash` — rebuilding
+    /// would drop the `#680` created-path ledger this instance shares with `Read`/`Grep`. The same
+    /// idiom, and the same reason, as [`crate::ToolSet::set_outside_read_gate`].
+    #[must_use]
+    pub fn observer_slot(&self) -> crate::observe::ObserverSlot {
+        self.observer.clone()
+    }
+
+    /// Override when the first look happens (#696), for tests that must not sleep 30 s.
+    ///
+    /// The production value is [`crate::observe::FIRST_LOOK`]; this setter exists only so the
+    /// observer's behaviour can be driven end-to-end without a real interval.
+    #[must_use]
+    pub fn with_look_interval(mut self, first: Duration) -> Self {
+        self.look_first = first;
         self
     }
 
@@ -567,6 +648,9 @@ impl Tool for Bash {
                 spec.as_ref(),
                 ctx.cancelled.clone(),
                 self.missing_tool_hint,
+                // `get()` already clones out of the shared slot; a look with nothing wired is
+                // `Continue`, so `None` here is the armed-but-unwired case, not an error.
+                self.observe.then(|| (self.observer.get(), self.look_first)),
             ),
         );
         // #680: the command may have created paths the model will want to read back. Recorded AFTER
@@ -992,6 +1076,14 @@ fn run(
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     // #680 fix 2: name a missing tool on `exit 127`. `false` is the exact pre-#680 rendering.
     missing_tool_hint: bool,
+    // #696: observe the live output and let an injected observer decide continue/abort/steer.
+    // `None` is the exact pre-#696 path: no tail is kept and nothing is looked at. `Some` carries
+    // who to ask (absent means nobody, so every look is `Continue`) and how far into the call the
+    // first look happens.
+    observe: Option<(
+        Option<std::sync::Arc<dyn crate::observe::OutputObserver>>,
+        Duration,
+    )>,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
@@ -1044,12 +1136,23 @@ fn run(
     let mut err = child.stderr.take().expect("stderr piped");
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
+    // #696: the live tail both drain threads feed and the wait loop looks at. `None` when
+    // observation is off, so the pre-#696 path allocates nothing and never takes a lock.
+    //
+    // Shared behind a `Mutex` rather than an atomic byte counter because the observer is asked for
+    // a JUDGEMENT, and a judgement needs the text: "how many bytes arrived" cannot answer "is this
+    // stuck". The lock is held only for the few microseconds it takes to append a chunk, and the
+    // observer is called with a copy taken OUTSIDE the lock.
+    let live: Option<std::sync::Arc<std::sync::Mutex<Tail>>> = observe
+        .is_some()
+        .then(|| std::sync::Arc::new(std::sync::Mutex::new(Tail::new())));
     // #319: each pipe is drained in chunks so a live renderer sees output while the command runs.
     // The same bytes are still accumulated for the final result, so the display seam never changes
     // what the model receives. Chunk boundaries are transport, not content: stdout and stderr are
     // drained on separate threads, so their interleaving is approximate (the final result keeps the
     // stdout-then-stderr order the spec pins).
     let sink_out = output.clone();
+    let live_out = live.clone();
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -1058,6 +1161,11 @@ fn run(
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    if let Some(tail) = &live_out {
+                        if let Ok(mut tail) = tail.lock() {
+                            tail.push(&chunk[..n]);
+                        }
+                    }
                     if let Some(sink) = &sink_out {
                         sink(&String::from_utf8_lossy(&chunk[..n]));
                     }
@@ -1068,6 +1176,7 @@ fn run(
         let _ = out_tx.send(buf);
     });
     let sink_err = output;
+    let live_err = live.clone();
     let t_err = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -1076,6 +1185,11 @@ fn run(
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    if let Some(tail) = &live_err {
+                        if let Ok(mut tail) = tail.lock() {
+                            tail.push(&chunk[..n]);
+                        }
+                    }
                     if let Some(sink) = &sink_err {
                         sink(&String::from_utf8_lossy(&chunk[..n]));
                     }
@@ -1088,6 +1202,27 @@ fn run(
 
     let deadline = Instant::now() + timeout;
     let mut interrupted = false;
+    // #696: observation bookkeeping. `next_look` is when the NEXT look is due, taken from the
+    // backing-off schedule (`observe::look_at`), so a call is looked at on a few intervals rather
+    // than on every chunk. `last_look_bytes` is how much output had arrived at the previous look,
+    // which is what turns "bytes arrived" into "bytes since we last looked" for the observer.
+    let started = Instant::now();
+    let (observer, look_first) = match observe {
+        Some((observer, first)) => (observer, first),
+        None => (None, crate::observe::FIRST_LOOK),
+    };
+    let mut look = 0u32;
+    let mut next_look = crate::observe::look_at(1, look_first, timeout).map(|at| started + at);
+    let mut last_look_bytes = 0u64;
+    let mut seen_bytes = 0u64;
+    // How long since a new line appeared. The STAMP comes from the tail, which records it as the
+    // bytes arrive — a marker this loop set itself would only move when a look happened, and would
+    // read ~0 at the first look on exactly the stalled call this signal is for.
+    let mut since_new_line_since = started;
+    // Set when the OBSERVER (not the wall clock) ended the call, carrying the observer's steer
+    // note when it asked for one — the two need different wording for the model, and a steer needs
+    // to say what was seen.
+    let mut observed: Option<Option<String>> = None;
     // #480 (note 25663): the owning turn was stopped while this command was running. A tool that
     // blocks its thread cannot be reached by dropping its future, so the stop is polled HERE and
     // the whole process group is signalled — a cancelled helper must not finish (or reach) a
@@ -1119,6 +1254,93 @@ fn run(
                     wait_for_group_exit(group);
                     interrupted = true;
                     break None;
+                }
+                // #696: a look is due. Checked AFTER the wall clock so the two can never disagree
+                // about which one fired on the same iteration — a call already out of time is
+                // reported as a timeout, never as an observer decision.
+                if let (Some(due), Some(tail)) = (next_look, live.as_ref()) {
+                    if Instant::now() >= due {
+                        // Snapshot OUTSIDE the lock: the drain threads must never wait on a judge
+                        // call, and the observer must never hold a lock it could deadlock on.
+                        let (text, repeating, total, last_line) = match tail.lock() {
+                            Ok(guard) => (
+                                guard.text(),
+                                guard.repeating(),
+                                guard.len(),
+                                guard.last_line_at(),
+                            ),
+                            // A poisoned tail means a drain thread panicked mid-append. There is no
+                            // observation to make, so skip this look rather than invent one.
+                            Err(_) => (String::new(), false, seen_bytes, None),
+                        };
+                        // An empty stamp means nothing has arrived yet, so the silence is measured
+                        // from the start of the call.
+                        if let Some(at) = last_line {
+                            since_new_line_since = at;
+                        }
+                        seen_bytes = total;
+                        look += 1;
+                        let request = crate::observe::ObserveRequest {
+                            command: command.to_string(),
+                            observation: crate::observe::Observation {
+                                look,
+                                elapsed: started.elapsed(),
+                                tail: text,
+                                bytes_since_last_look: total.saturating_sub(last_look_bytes),
+                                since_new_line: since_new_line_since.elapsed(),
+                                repeating,
+                            },
+                        };
+                        last_look_bytes = total;
+                        // FAIL SAFE: every way the observer can fail to answer — none wired,
+                        // unreachable, timed out — is `Continue`. The wall-clock deadline above
+                        // remains the hard ceiling whatever this returns.
+                        let action = observer
+                            .as_ref()
+                            .map_or(crate::observe::Action::Continue, |observer| {
+                                observer.look(&request)
+                            });
+                        // Logged whether or not it acted: an abort that cannot be accounted for is
+                        // indistinguishable from a bug, and #696's whole point is accounting.
+                        jack_provider::debug::log(&format!(
+                            "jack-bash-observe: look={} elapsed_ms={} bytes_since={} since_line_ms={} \
+                             repeating={} -> {}",
+                            request.observation.look,
+                            request.observation.elapsed.as_millis(),
+                            request.observation.bytes_since_last_look,
+                            request.observation.since_new_line.as_millis(),
+                            request.observation.repeating,
+                            match &action {
+                                crate::observe::Action::Continue => "continue".to_string(),
+                                crate::observe::Action::Abort => "abort".to_string(),
+                                crate::observe::Action::Steer(why) => format!("steer({why})"),
+                            }
+                        ));
+                        // The note is computed BEFORE the action is consumed, so the steer text is
+                        // built from the observation this look actually saw. Matching `action`
+                        // twice would move it once and then read it after the move.
+                        let note = match &action {
+                            crate::observe::Action::Steer(why) => Some(request.steer_note(why)),
+                            _ => None,
+                        };
+                        match action {
+                            crate::observe::Action::Continue => {}
+                            _ => {
+                                let _ = child.kill();
+                                #[cfg(unix)]
+                                kill_group(group);
+                                let _ = child.wait();
+                                #[cfg(unix)]
+                                wait_for_group_exit(group);
+                                observed = Some(note);
+                                break None;
+                            }
+                        }
+                        // Schedule the next look, backing off; `None` once the wall clock would
+                        // end the call first, which stops this loop scheduling pointless work.
+                        next_look = crate::observe::look_at(look + 1, look_first, timeout)
+                            .map(|at| started + at);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1190,6 +1412,21 @@ fn run(
             "Bash: command timed out after {}ms\n{stdout}{stderr}",
             timeout.as_millis()
         ));
+    }
+    // #696: the OBSERVER ended the call (it judged the command stuck, failed, or waiting for
+    // something that has already happened). Said plainly and differently from a wall-clock
+    // timeout, because the two need different corrections: a timeout means "it was too slow", an
+    // abort means "it was not going to finish". A steer carries the observer's note, which names
+    // what was seen so the model can act on it instead of waiting again.
+    if let Some(note) = observed {
+        let what = note.unwrap_or_else(|| {
+            format!(
+                "Bash: stopped after {:.0}s — the command was judged stuck or waiting for \
+                 something that will not happen",
+                started.elapsed().as_secs_f64()
+            )
+        });
+        return Outcome::error(format!("{what}\n{stdout}{stderr}"));
     }
 
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
@@ -2605,5 +2842,210 @@ mod tests {
         // No explicit teardown: `TailScratch::drop` removes the dir on the normal AND the
         // panicking path. A bare `remove_dir_all(&dir)` here would not even compile — `&TailScratch`
         // is not `AsRef<Path>`.
+    }
+
+    /// #696: a scripted observer for these tests — answers from a fixed list in order, repeats the
+    /// last answer once the list runs out, and records what it was shown so a test can assert the
+    /// SIGNALS as well as the action. Stands in for Hunch, which is what a session wires in.
+    struct Scripted {
+        answers: Mutex<std::collections::VecDeque<crate::observe::Action>>,
+        seen: Mutex<Vec<crate::observe::ObserveRequest>>,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<crate::observe::Action>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn looks(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl crate::observe::OutputObserver for Scripted {
+        fn look(&self, request: &crate::observe::ObserveRequest) -> crate::observe::Action {
+            self.seen.lock().unwrap().push(request.clone());
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(crate::observe::Action::Continue)
+        }
+    }
+
+    /// #696: a build that is quiet for a while but still progressing must never be aborted.
+    ///
+    /// This is the property a silence timer gets wrong and observation gets right: the compiler
+    /// between two lines looks identical to a hang to a clock, and the observer is asked with the
+    /// tail in hand. Here the observer says `Continue` and the build runs to completion.
+    #[tokio::test]
+    async fn a_quiet_but_progressing_build_is_not_aborted() {
+        let observer = Scripted::new(vec![crate::observe::Action::Continue]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(
+                json!({
+                    "command": "i=0; while [ $i -lt 20 ]; do echo compiling-$i.o; \
+                                i=$((i+1)); sleep 0.05; done"
+                }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(
+                    stdout.contains("compiling-19.o"),
+                    "a progressing build was cut off: {stdout}"
+                );
+            }
+            other => panic!("a progressing build was aborted: {other:?}"),
+        }
+    }
+
+    /// #696: the shape that burned 1,237.1s across two control trials — a command that prints once
+    /// and then spins forever (`until …`, `while true`). The observer sees the repeating tail with
+    /// nothing new arriving and says `Abort`; code does the killing, promptly, and the model is
+    /// told it was stopped rather than left to the 600s wall clock.
+    #[tokio::test]
+    async fn the_endless_until_loop_is_aborted() {
+        let observer = Scripted::new(vec![crate::observe::Action::Abort]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(150));
+        let started = Instant::now();
+        let out = bash
+            .call(
+                json!({ "command": "echo started; until false; do sleep 0.05; done" }),
+                &ctx(),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("stopped after"),
+                    "the failure does not say it was stopped: {message}"
+                );
+                assert!(
+                    message.contains("started"),
+                    "the output produced before the abort was dropped: {message}"
+                );
+            }
+            other => panic!("an endless loop was not aborted: {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the abort did not fire promptly: {elapsed:?}"
+        );
+        // The observer was shown the repeating signal it needs to reach that verdict, rather than
+        // being asked to guess from a byte count.
+        let seen = observer.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "expected exactly one look, got {}",
+            seen.len()
+        );
+        assert!(
+            seen[0].observation.since_new_line >= Duration::from_millis(100),
+            "the silence signal was not carried: {:?}",
+            seen[0].observation
+        );
+    }
+
+    /// #696: the third action. Output shows the thing being waited for has already happened — a
+    /// server printed its ready line — so waiting longer is the mistake. The model gets the
+    /// observer's note plus the evidence line, which it can act on; a bare "timed out" teaches it
+    /// nothing.
+    #[tokio::test]
+    async fn a_server_ready_line_gives_a_steer() {
+        let observer = Scripted::new(vec![crate::observe::Action::Steer(
+            "the server is already listening".into(),
+        )]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(150));
+        let out = bash
+            .call(
+                json!({ "command": "echo 'listening on :8081'; sleep 30" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("the server is already listening"),
+                    "the observer's note was dropped: {message}"
+                );
+                assert!(
+                    message.contains("listening on :8081"),
+                    "the evidence line was dropped: {message}"
+                );
+            }
+            other => panic!("a ready server did not produce a steer: {other:?}"),
+        }
+    }
+
+    /// #696: Hunch down, slow, or never wired must mean `Continue` — NEVER an abort. A judge
+    /// outage may not kill the operator's build, so the wall-clock timeout stays the only ceiling
+    /// an absent observer can reach.
+    ///
+    /// Here the switch is armed and NO observer is wired, which is exactly the shape of a judge
+    /// that cannot be reached: the looks happen, every one answers `Continue`, and the command
+    /// finishes normally.
+    #[tokio::test]
+    async fn with_no_observer_wired_a_call_continues() {
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(json!({ "command": "sleep 0.4; echo finished" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(stdout.contains("finished"), "{stdout}");
+            }
+            other => panic!("an unreachable observer aborted the call: {other:?}"),
+        }
+    }
+
+    /// #696: with the switch OFF (the default) nothing is observed at all — no tail is kept, no
+    /// look is scheduled, and an observer that WOULD abort is never asked. This is the
+    /// byte-identical pre-#696 path, and the default the A/B has to beat.
+    #[tokio::test]
+    async fn with_observation_off_no_observer_is_ever_asked() {
+        let observer = Scripted::new(vec![crate::observe::Action::Abort]);
+        let bash = Bash::new()
+            .with_observe(false)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(50));
+        let out = bash
+            .call(json!({ "command": "sleep 0.4; echo done" }), &ctx())
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the switch must default to off: {out:?}"
+        );
+        assert_eq!(
+            observer.looks(),
+            0,
+            "an unarmed tool asked the observer anyway"
+        );
     }
 }

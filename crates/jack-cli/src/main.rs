@@ -148,6 +148,12 @@ mod gc;
 // subprocess and prints, so the default build stays green. Gated at runtime behind
 // `JACK_JUDGE_PROVIDER_AUTO`, and never reached from the turn path.
 mod judge_verify_cmd;
+// #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
+// the live tail means. It lives here because this is the only crate that can reach the judge;
+// `jack-tools` owns the trait and the machinery. Gated with the sessions that wire it: both need a
+// transport, and an observer with no judge has nothing to ask.
+#[cfg(feature = "live-transport")]
+mod observe_hunch;
 // #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
