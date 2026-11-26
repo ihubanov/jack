@@ -1506,6 +1506,7 @@ mod tests {
             output_tokens: 0,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: None,
         };
 
         journal
