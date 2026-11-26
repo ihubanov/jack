@@ -126,6 +126,7 @@ use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
 use jack_sage::judge_server;
+use jack_sage::outcome::outcome_ranking_enabled;
 use jack_sage::placement::{
     self, Inventory, ModelKind, ModelRequest, Overrides, Plan as PlacementPlan, Target,
 };
@@ -4954,6 +4955,38 @@ const RERANK_MAX_CANDIDATES_CPU: u32 = 10;
 /// the recorded device tier is a GPU and the operator's sidecar offloads.
 const RERANK_MAX_CANDIDATES_GPU: u32 = 40;
 
+/// The **node** variable Jack's outcome-ranking switch drives at spawn (#695).
+///
+/// The node parses this itself, trimmed and case-insensitively, and accepts `on`/`true`/`1`/`yes`
+/// (`api/rest/memory_outcome.go` `outcomeRankingEnabled`, v11.25.12); anything else — including
+/// unset — is off. Jack sends the canonical `1`, so the two spellings never have to agree beyond
+/// that one value.
+const NODE_OUTCOME_RANKING_ENV: &str = "SAGE_RECALL_OUTCOME_RANKING";
+
+// The switch ITSELF (name + parse) lives in `jack_sage::outcome`, not here: `jack-sage` also
+// decides whether to SEND the reports that feed the ranking, so a second copy of the name in this
+// file could drift from the one the sender reads — the failure mode where a run reports the switch
+// off while reports are being sent. Imported, never redefined (#695).
+
+/// Carry the outcome-ranking decision to the node (#695).
+///
+/// `enabled` is a parameter rather than a process-env read, for the same reason
+/// [`apply_judge_env`]'s is: both arms become a unit test instead of a race under the parallel
+/// harness.
+///
+/// **With the switch OFF the variable is REMOVED, not left absent.** The node inherits the
+/// launcher's environment, so an inherited `SAGE_RECALL_OUTCOME_RANKING=1` would reorder results
+/// behind Jack's back while every surface still reported the switch off — the #436 S3 shape. The
+/// removal is what makes "off" true regardless of how Jack was launched; on an ordinary launch
+/// with nothing set it leaves the child's environment exactly as it was.
+fn apply_outcome_ranking_env(cmd: &mut Command, enabled: bool) {
+    if enabled {
+        cmd.env(NODE_OUTCOME_RANKING_ENV, "1");
+    } else {
+        cmd.env_remove(NODE_OUTCOME_RANKING_ENV);
+    }
+}
+
 /// How long the post-start reconciliation may spend on ONE node request. The node is already up;
 /// a health read that cannot answer in this window is reported unverified rather than stalling the
 /// session behind a wedged listener.
@@ -7647,6 +7680,11 @@ fn spawn_command(
     // node's own Root key) clears it after boot, and the node's report decides the outcome.
     // `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement switch.
     apply_rerank_env(&mut cmd, rerank);
+    // #695: the recall outcome-ranking arm, default OFF. The node records outcomes either way;
+    // this decided whether that feedback may reorder results. Set from THIS process's switch so
+    // the decision is made once, here, and the node gets one canonical value — with the switch off
+    // the variable is REMOVED, so a launcher's inherited value cannot reorder behind Jack's back.
+    apply_outcome_ranking_env(&mut cmd, outcome_ranking_enabled());
     // #335/#523: send the genesis-only companion bootstrap on the serve that CREATES the chain,
     // whoever prepared `config.yaml` (Jack's own first start, a retry, or an installer that only
     // wrote the config). The node mints its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never
@@ -8997,6 +9035,95 @@ mod tests {
             entries[0].1,
             Some(std::ffi::OsStr::new("40")),
             "a GPU tier caps at the full ask"
+        );
+    }
+
+    /// #695: the arm's two spawn arms, asserted on the built command rather than on a running
+    /// node. ON sets the node variable to the canonical `1`; OFF REMOVES it, so an inherited
+    /// launcher value cannot reorder recall results while every surface reports the switch off.
+    #[test]
+    fn the_outcome_ranking_arm_sets_or_removes_the_node_variable() {
+        let key = std::ffi::OsStr::new(NODE_OUTCOME_RANKING_ENV);
+        let mut on = Command::new("/nonexistent/sage-gui");
+        on.env(NODE_OUTCOME_RANKING_ENV, "0"); // a stale inherited value must be overwritten
+        apply_outcome_ranking_env(&mut on, true);
+        let set: Vec<_> = on.get_envs().filter(|(k, _)| *k == key).collect();
+        assert_eq!(
+            set.len(),
+            1,
+            "the arm must leave exactly ONE entry for the key, not a set plus a stale one"
+        );
+        assert_eq!(
+            set[0].1,
+            Some(std::ffi::OsStr::new("1")),
+            "the node gets the canonical truthy value, overwriting any inherited one"
+        );
+
+        let mut off = Command::new("/nonexistent/sage-gui");
+        off.env(NODE_OUTCOME_RANKING_ENV, "1");
+        apply_outcome_ranking_env(&mut off, false);
+        assert!(
+            env_of(&off, NODE_OUTCOME_RANKING_ENV).is_none(),
+            "with the switch OFF an inherited enable must be REMOVED, not passed through"
+        );
+        // Removal is recorded as a removal, not as an absence: the child genuinely loses the
+        // variable even though Jack's own environment still has it.
+        assert!(
+            off.get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new(NODE_OUTCOME_RANKING_ENV) && v.is_none()),
+            "the removal must be on the command, or the wrapper (#603) cannot reproduce it"
+        );
+    }
+
+    /// #695 acceptance: **with the switch OFF the node's environment is byte-identical** to a node
+    /// spawned before this arm existed.
+    ///
+    /// The assertion is on the child's EFFECTIVE environment, not on `get_envs()`. Rust records a
+    /// `env_remove` as a `(key, None)` removal entry, so the raw list carries a marker even when
+    /// nothing was inherited — comparing raw lists would fail for a reason that never reaches the
+    /// node. What the node actually sees is the set-variable map, and that is what must not move.
+    #[test]
+    fn the_switch_off_leaves_the_nodes_environment_byte_identical() {
+        // The effective environment: exactly the variables the child would receive.
+        fn effective(cmd: &Command) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            let mut vars: Vec<_> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|v| (k.to_os_string(), v.to_os_string())))
+                .collect();
+            vars.sort();
+            vars
+        }
+
+        // Bare launch: nothing inherited, so the node must be told nothing either way.
+        let mut off = Command::new("/nonexistent/sage-gui");
+        let before = effective(&off);
+        apply_outcome_ranking_env(&mut off, false);
+        assert_eq!(
+            before,
+            effective(&off),
+            "with nothing inherited, the switch OFF must not add or change a single variable"
+        );
+        assert!(
+            env_of(&off, NODE_OUTCOME_RANKING_ENV).is_none(),
+            "the node must not receive the outcome-ranking variable at all"
+        );
+
+        // Launcher-inherited enable: the ONLY change is that the stale value is taken away. Every
+        // other variable is untouched, so nothing else about the child can drift.
+        let mut stale = Command::new("/nonexistent/sage-gui");
+        stale.env("PATH", "/usr/bin:/bin").env("HOME", "/tmp");
+        let mut expected: Vec<_> = effective(&stale);
+        expected.sort();
+        stale.env(NODE_OUTCOME_RANKING_ENV, "1");
+        apply_outcome_ranking_env(&mut stale, false);
+        assert_eq!(
+            expected,
+            effective(&stale),
+            "removing the inherited enable must leave every OTHER variable byte-identical"
+        );
+        assert!(
+            env_of(&stale, NODE_OUTCOME_RANKING_ENV).is_none(),
+            "and the inherited enable itself must be gone, not merely disabled"
         );
     }
 

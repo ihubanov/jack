@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
 use crate::judge_server;
+use crate::outcome::MemoryOutcome;
 use crate::request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
 };
@@ -76,6 +77,13 @@ pub const MEMORY_PATH: &str = "/v1/memory";
 /// The challenge RPC (`POST /v1/memory/{memory_id}/challenge`). On a personal node one strike is
 /// decisive: the challenge tx deprecates the record as soon as it is included in a block.
 pub const CHALLENGE_SUFFIX: &str = "/challenge";
+/// The recall **outcome feedback** RPC (#695): `POST /v1/memory/{memory_id}/outcome` with
+/// `{"outcome":"helped"|"hurt"|"unused"}` (node v11.25.11+; `api/rest/memory_outcome.go`).
+///
+/// Outcomes are node-LOCAL (one off-chain SQLite table, never in a transaction, the AppHash or a
+/// content hash), so a report can never fork the chain. The node keys them by
+/// `(memory_id, agent_id)` and refuses a repeat inside 10 s with `429` + `Retry-After: 10`.
+pub const OUTCOME_SUFFIX: &str = "/outcome";
 /// The replacement commit poll: the submit is applied asynchronously, so the client reads the new
 /// record back with backoff for about 30 s in total (durations between attempts; the first read
 /// is immediate). After this budget the old record is left live — an uncommitted replacement is
@@ -3934,6 +3942,88 @@ pub enum Enrollment {
     },
 }
 
+/// What the node said about one recall **outcome** report (#695).
+///
+/// A value, not an error: outcome feedback improves ranking and is never worth failing a turn over
+/// (the same contract as [`Enrollment`]). Modelled on the node's own answers — `200` with the
+/// aggregate counts, `429` for the 10 s interval, and the two 4xx cases that say this memory cannot
+/// take feedback at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeReport {
+    /// The node recorded it. `helped`/`hurt`/`unused` are the aggregate counts it echoed back
+    /// (already capped per agent), so a caller can see the feedback landing.
+    Recorded {
+        /// Aggregate `helped` count for this memory after the report.
+        helped: u32,
+        /// Aggregate `hurt` count.
+        hurt: u32,
+        /// Aggregate `unused` count.
+        unused: u32,
+    },
+    /// `429` — this agent reported an outcome for this memory inside the 10 s interval. Jack's
+    /// [`crate::outcome::OutcomeLedger`] normally prevents this, so seeing it means something else
+    /// shares this agent id. Never retried: a retry inside the interval is what the interval is for.
+    RateLimited,
+    /// The memory is a retained copy from another chain (a federated result). Outcomes are
+    /// recorded only for memories that originate on this node, so this is permanent for that id.
+    Federated,
+    /// The node answered with an explicit refusal for any other reason (e.g. `404` memory not
+    /// found, `403` not readable, `501` store without outcome support).
+    Rejected {
+        /// HTTP status the node returned.
+        status: u16,
+        /// The node's own body, verbatim, so the cause is quoted rather than guessed.
+        detail: String,
+    },
+}
+
+/// Classify a `POST /v1/memory/{memory_id}/outcome` answer. Pure, so the rule is a test rather than
+/// something only a live node can exercise.
+///
+/// **This is answer-classification, not attribution.** It decides what the node SAID about a report
+/// (recorded / rate-limited / federated / refused); it never decides what the verdict for a memory
+/// is. The verdict is **choice-level** — one memory, for the choice it was recalled into, never the
+/// attempt as a whole — and is computed once, by [`crate::outcome::attribute`] (#695). There is no
+/// attempt-level model in this tree: the earlier one was removed because it billed `hurt` to every
+/// lesson a failed attempt had merely obeyed, which demoted correct lessons.
+///
+/// The success body is `{"memory_id":…,"outcome":…,"outcomes":{"helped":…,"hurt":…,"unused":…,
+/// "agents":…}}`. A 2xx that does not carry `outcomes` still counts as recorded — the node
+/// recorded it, and the counts are a convenience — so an absent body never reports a refusal that
+/// did not happen.
+pub fn classify_outcome(status: u16, detail: &str) -> OutcomeReport {
+    match status {
+        200..=299 => {
+            let body: serde_json::Value =
+                serde_json::from_str(detail).unwrap_or(serde_json::Value::Null);
+            let counts = body.get("outcomes");
+            OutcomeReport::Recorded {
+                helped: counts
+                    .and_then(|c| c.get("helped"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+                hurt: counts
+                    .and_then(|c| c.get("hurt"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+                unused: counts
+                    .and_then(|c| c.get("unused"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+            }
+        }
+        429 => OutcomeReport::RateLimited,
+        // The node answers `409 Federated memory` for a retained copy, and `400 Federated memory`
+        // for a report that carries a `source_chain_id`. Both mean the same thing to a caller.
+        409 => OutcomeReport::Federated,
+        400 if detail.contains("Federated") => OutcomeReport::Federated,
+        other => OutcomeReport::Rejected {
+            status: other,
+            detail: detail.to_string(),
+        },
+    }
+}
+
 /// Classify a `POST /v1/agent/register` answer. Pure, so the body-reading rule (#523) is a
 /// test rather than something only a live node can exercise.
 ///
@@ -4094,11 +4184,109 @@ impl HttpSageTransport {
         // #260: and compare the name the node holds against the one we asked for.
         Ok(classify_register(response.status, &detail, name))
     }
+
+    /// Report one recall **outcome** (#695): `POST /v1/memory/{memory_id}/outcome`.
+    ///
+    /// This is what gives the node's outcome ranking something to rank on. The BODY is exactly
+    /// `{"outcome": "helped" | "hurt" | "unused"}` — the node's `MemoryOutcomeRequest` has one
+    /// significant field and rejects any other spelling with `400`.
+    ///
+    /// **Best-effort by contract, like [`Self::register_agent`].** Outcome feedback improves
+    /// ranking; it is never worth failing a turn over, so every outcome is a VALUE here, not an
+    /// error: the caller logs it and moves on. The two answers worth telling apart are
+    /// [`OutcomeReport::RateLimited`] (the node's 10 s interval — Jack's ledger normally predicts
+    /// it, so seeing it means a second reporter shares this agent id) and the 4xx refusals that say
+    /// the memory cannot take feedback at all (a federated result, or one not on this node).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Malformed`] when the
+    /// body cannot be encoded. A node *answer* is classified into [`OutcomeReport`].
+    pub fn report_memory_outcome(
+        &self,
+        memory_id: &str,
+        outcome: MemoryOutcome,
+    ) -> Result<OutcomeReport, SageError> {
+        let url = format!(
+            "{}{MEMORY_PATH}/{}{OUTCOME_SUFFIX}",
+            self.config.endpoint,
+            url_encode(memory_id)
+        );
+        let body = serde_json::to_vec(&json!({ "outcome": outcome.as_str() })).map_err(|e| {
+            SageError::Malformed {
+                tool: "sage_outcome".into(),
+                detail: format!("serialize outcome request: {e}"),
+            }
+        })?;
+        let headers = self.auth_headers("POST", signed_path(&url), &body)?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        let detail = response.body_text();
+        Ok(classify_outcome(response.status, &detail))
+    }
 }
 
 #[cfg(test)]
 mod egress_tests {
     use super::*;
+
+    /// #695: the outcome answer is classified by what the node means, not by the bare status.
+    ///
+    /// The three distinctions that decide whether Jack should ever retry: a recorded report carries
+    /// the aggregate counts; a `429` is the interval (never retried — the interval exists precisely
+    /// to stop that); a federated `409`/`400` is permanent for that id. A success body without the
+    /// `outcomes` object must still read as RECORDED, because the node recorded it and an absent
+    /// count is a convenience, not a refusal.
+    #[test]
+    fn an_outcome_answer_is_classified_by_meaning_not_status() {
+        // The node's success body, counts echoed back.
+        assert_eq!(
+            classify_outcome(
+                200,
+                r#"{"memory_id":"m1","outcome":"helped","outcomes":{"helped":3,"hurt":1,"unused":0,"agents":1}}"#
+            ),
+            OutcomeReport::Recorded {
+                helped: 3,
+                hurt: 1,
+                unused: 0
+            }
+        );
+        // A 2xx with no body still means recorded: it must not be reported as a refusal.
+        assert_eq!(
+            classify_outcome(204, ""),
+            OutcomeReport::Recorded {
+                helped: 0,
+                hurt: 0,
+                unused: 0
+            }
+        );
+        assert_eq!(
+            classify_outcome(429, "slow down"),
+            OutcomeReport::RateLimited
+        );
+        // Both federated spellings the node uses for a retained copy from another chain.
+        assert_eq!(
+            classify_outcome(409, "Federated memory"),
+            OutcomeReport::Federated
+        );
+        assert_eq!(
+            classify_outcome(400, r#"{"detail":"Federated memory"}"#),
+            OutcomeReport::Federated
+        );
+        // Anything else is quoted verbatim, never guessed.
+        assert_eq!(
+            classify_outcome(404, r#"{"detail":"memory not found"}"#),
+            OutcomeReport::Rejected {
+                status: 404,
+                detail: r#"{"detail":"memory not found"}"#.to_string()
+            }
+        );
+    }
 
     /// #523: a 2xx register answer is NOT proof of admission. The pinned node answers a newly
     /// registered principal with 201 and a pending body; that must parse to `PendingReview`, or

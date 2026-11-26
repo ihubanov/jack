@@ -105,6 +105,11 @@ mod response;
 mod submit_class;
 mod wire;
 
+// Recall outcome feedback (#695): report helped/hurt/unused for a memory that was recalled into a
+// choice, so the node's outcome ranking has something to rank on. Policy only — the signed POST is
+// on the transport. Default OFF behind `JACK_SAGE_OUTCOME_RANKING`.
+pub mod outcome;
+
 // The REPLACES write audit (#456): a debug-only JSONL of accepted write ids, forwarded
 // replacements, and read-back observations. Data only — no verdicts or thresholds.
 pub mod write_audit;
