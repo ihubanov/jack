@@ -1227,10 +1227,13 @@ pub async fn run_interactive(
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
     let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
+    // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
+    let mut config_eager: Vec<String> = Vec::new();
     let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
         None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
             Ok(connected) => {
+                config_eager.extend(crate::turn::config_eager_specs(cfg));
                 mcp_sessions.extend(connected.sessions);
                 (connected.tools, connected.defs, connected.instructions)
             }
@@ -1252,6 +1255,8 @@ pub async fn run_interactive(
             let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
             match crate::turn::connect_mcp_servers(&cfg).await {
                 Ok(connected) => {
+                    // #694: a settings-level squire entry honours the same `"eager": true` key.
+                    config_eager.extend(crate::turn::config_eager_specs(&cfg));
                     mcp_tools.extend(connected.tools);
                     mcp_defs.extend(connected.defs);
                     mcp_instructions.extend(connected.instructions);
@@ -1298,7 +1303,7 @@ pub async fn run_interactive(
     if let Some(reason) = judges.unavailable_reason() {
         crate::sage_node::hunch_unavailable_notice(reason);
     }
-    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport());
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
     // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
     set.disallow(denied.removed());
     tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
