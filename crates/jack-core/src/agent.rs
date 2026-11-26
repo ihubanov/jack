@@ -5288,6 +5288,10 @@ impl Agent {
                 let mut stall_round_tried_change = false;
                 let mut stall_round_changed = false;
                 let mut stall_round_predicate_moved = false;
+                // #680 brake 3: a round containing ONE call of [`LONG_CALL`] or more measured
+                // something real — a build, a training run, a model load, a service starting up —
+                // and was slow for a reason. Such a round must not advance the streak.
+                let mut stall_round_had_long_call = false;
                 let mut results = Vec::with_capacity(calls.len());
                 // #640 stage 1: the recovery seam. `None` unless a call in THIS round failed and the
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
@@ -5315,6 +5319,10 @@ impl Agent {
                     // invisible — a report that DID arrive read exactly like one that never did.
                     // The clock is taken only when a sink is installed, so a normal run pays nothing.
                     let call_started = jack_provider::debug::enabled().then(Instant::now);
+                    // #680: the stall arm's OWN clock, for the long-call exemption. Separate from
+                    // `call_started` above because that one exists only when the debug sink is
+                    // installed, and the arm may not be a function of a log flag.
+                    let stall_call_started = Instant::now();
                     // #441: a child past its progress bound must not keep working. A call emitted
                     // in the write-up round (the request offered no tools, so this should not
                     // happen) is answered here WITHOUT running, so every `tool_use` keeps its
@@ -5440,6 +5448,11 @@ impl Agent {
                         previous.parse_fault = false;
                         previous.discarded = false;
                     }
+                    if stall_ruler.is_armed()
+                        && stall_call_started.elapsed() >= crate::stall_terminate::LONG_CALL
+                    {
+                        stall_round_had_long_call = true;
+                    }
                     let changed_state = call_changed_state(&name, &input);
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
@@ -5500,9 +5513,15 @@ impl Agent {
                     // the ruler even when the call FAILED — a run whose writes all fail declared
                     // intent and produced nothing, and that is the case the arm exists for.
                     // `changed` requires success, because intent is not progress.
-                    if changed_state {
+                    //
+                    // The effect is taken UNFOLDED (`call_effect`, not the `changed_state` boolean
+                    // above) and that distinction is the entire fix: `changed_state` folds `Unknown`
+                    // into "changed" for #600, so `python3 train.py` would still have reset the
+                    // streak and the ruler would never fire on the exact shape it exists for.
+                    let stall_effect = call_effect(&name, &input);
+                    if stall_effect != CallEffect::Read {
                         stall_round_tried_change = true;
-                        if !out.is_error {
+                        if !out.is_error && stall_effect == CallEffect::Change {
                             stall_round_changed = true;
                         }
                     }
@@ -5572,6 +5591,61 @@ impl Agent {
                         is_error: out.is_error,
                     });
                     results.extend(events.into_iter().map(ContentBlock::Event));
+                }
+                // #680 brake 4: a turn that carried no readable answer at all, or a reply cut off
+                // by the output cap, is the model's output budget saying so — not the run failing to
+                // progress. Handing the ruler such a round is what made a long write-up look like a
+                // stall; the ruler skips it whole.
+                //
+                // Judged with the SAME predicate the blank-reply and empty-capped paths above use,
+                // and deliberately NOT as "this round has no text block": an ordinary tool round
+                // carries a tool call and usually no prose, so that reading would exempt every
+                // round of the run and leave the arm structurally dead.
+                let stall_round_no_text = turn.blocks.is_empty()
+                    || (tool_calls(&turn.blocks).is_empty() && !has_answer_text(&turn.blocks));
+                // Asked HERE, one statement before the round is sealed, and that placement is the
+                // whole reason the warning works. The round boundary proper is already past the
+                // `messages.push` below, where the results have been moved into the transcript and
+                // a steer could only be delivered as a separate, unpaired user message. Deciding
+                // before the seal lets the warning ride the SAME block the model already owes an
+                // answer to.
+                let stall_arm = stall_ruler.observe_round(
+                    crate::stall_terminate::RoundFacts {
+                        tried_change: stall_round_tried_change,
+                        changed: stall_round_changed,
+                        predicate_moved: stall_round_predicate_moved,
+                        had_long_call: stall_round_had_long_call,
+                        no_text: stall_round_no_text,
+                    },
+                    Instant::now(),
+                );
+                // #680 brake 2: the model is TOLD before the run is ended. The first version of
+                // this arm stopped a run silently and lost 5 tasks the control arm passed; a steer
+                // the model can act on costs one round and can save the task. It rides the #640
+                // seam — the same meta text block `recovery_line` uses, beside the results it
+                // answers — so it reaches the model with the tool output and is never stored as
+                // the user's own words.
+                if stall_arm == crate::stall_terminate::StallArm::Warn {
+                    let line = crate::stall_terminate::STALL_WARN_LINE.to_string();
+                    if recovery_line.is_none() {
+                        recovery_line = Some(line);
+                    } else {
+                        // A recovery steer is already riding this round; two meta lines is the
+                        // honest shape (one answers a failed call, one warns about the streak) and
+                        // neither may displace the other.
+                        results.push(ContentBlock::Text { text: line });
+                    }
+                    if let Some(obs) = observer {
+                        obs.notice(
+                            "stall: the last rounds changed nothing — telling the model to change \
+                             course",
+                        );
+                    }
+                    jack_provider::debug::log(&format!(
+                        "jack-stall-warn: warned agent={} floor_ms={} turns={turns}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                        stall_ruler.min_streak().as_millis(),
+                    ));
                 }
                 // #640 stage 1: the recovery steer rides the round as a meta text block, the same
                 // shape the one-shot nudges above use (`MARKUP_RETRY`), so it reaches the model with
@@ -5655,13 +5729,7 @@ impl Agent {
                 // spend its entire budget: #680's cell shows 92% of `Bash` calls following a
                 // SUCCESSFUL predecessor, which is not error recovery — it is working, repeatedly,
                 // and changing nothing.
-                if let crate::stall_terminate::StallArm::Terminating =
-                    stall_ruler.observe_round(crate::stall_terminate::RoundFacts {
-                        tried_change: stall_round_tried_change,
-                        changed: stall_round_changed,
-                        predicate_moved: stall_round_predicate_moved,
-                    })
-                {
+                if stall_arm == crate::stall_terminate::StallArm::Terminating {
                     let rounds = stall_ruler.consecutive_no_progress();
                     // Deliberately NO message is pushed to the model. The run ends here, so a
                     // turn handed to it could never be answered — it would leave the transcript
@@ -10479,15 +10547,29 @@ fn jitter_ms() -> u64 {
 /// `verify`, whose [`crate::verify::MUTATING_TOOLS`] is the tool-level default. A non-`Bash` tool
 /// takes that default; a `Bash` call is decided by its command (see [`shell_changes_state`]).
 fn call_changed_state(name: &str, input: &Value) -> bool {
+    call_effect(name, input) != CallEffect::Read
+}
+
+/// [`call_changed_state`] without the fold: the same classification, keeping `Unknown` distinct.
+///
+/// #600 reads `>= Change` (an undecidable call may have invalidated a citation, so treat it as a
+/// change). The #680 stall ruler reads `== Change` (an undecidable call is not evidence of
+/// progress). Both are conservative in their own direction, which is why the two-value answer could
+/// not serve both.
+fn call_effect(name: &str, input: &Value) -> CallEffect {
     if name != "Bash" {
-        return crate::verify::MUTATING_TOOLS.contains(&name);
+        return if crate::verify::MUTATING_TOOLS.contains(&name) {
+            CallEffect::Change
+        } else {
+            CallEffect::Read
+        };
     }
     let Some(command) = input.get("command").and_then(Value::as_str) else {
-        // A `Bash` call whose arguments we cannot read is assumed to change state: guessing
-        // "write" costs one more cheap re-check, guessing "read" costs a silent pass.
-        return true;
+        // A `Bash` call whose arguments we cannot read may change anything: `Unknown`, which #600
+        // still treats as a change and the stall ruler does not treat as progress.
+        return CallEffect::Unknown;
     };
-    shell_changes_state(command)
+    shell_effect(command)
 }
 
 /// The ` command=…` field the `tool-call` debug line carries, or `""` for every tool but `Bash`.
@@ -10648,27 +10730,99 @@ const SHELL_READERS: &[&str] = &[
     "md5sum",
     "sha1sum",
     "sha256sum",
+    // #680: `cd` changes the shell's own working directory and nothing on disk. Without it here it
+    // fell to the old "unknown means write" fallback, so a run that only moved around the tree was
+    // credited with progress on every round.
+    "cd",
+];
+
+/// Commands whose whole job is to **write**: they are named rather than inferred so a run that
+/// legitimately creates the file it was asked for still registers the change, instead of falling to
+/// [`CallEffect::Unknown`] and being invisible to the stall ruler.
+const SHELL_WRITERS: &[&str] = &[
+    "mkdir", "touch", "cp", "mv", "rm", "rmdir", "ln", "install", "chmod", "chown", "truncate",
+    "dd", "patch", "tar", "unzip", "zip", "rsync", "gzip", "gunzip", "tee", "rustfmt", "black",
+    "prettier",
+];
+
+/// Interpreters. Named so the intent is written down: a script run by one of these is
+/// [`CallEffect::Unknown`], never a read (it may write anything) and never a write (a run that
+/// trains a model or evaluates a notebook changes nothing the classifier can see). Any other
+/// unknown binary lands on the same answer, so this list only documents the common shape — it does
+/// not need to be exhaustive, and a miss costs nothing.
+const SHELL_INTERPRETERS: &[&str] = &[
+    "python", "python3", "pypy", "bash", "sh", "zsh", "fish", "node", "deno", "bun", "ruby",
+    "perl", "lua", "php", "Rscript", "julia", "java", "dotnet",
 ];
 
 /// `cargo` sub-commands that only compile/check, and so do not change the task's state. `cargo
 /// fmt` is NOT here: it rewrites source files.
 const CARGO_READS: &[&str] = &["test", "build", "check", "clippy", "metadata", "tree"];
 
-/// Does one shell command line change files or state?
+/// What one call's effect on the workspace is, as far as its spelling can tell.
+///
+/// Three values rather than two, and the third is the whole point. A binary answer has to say
+/// "wrote" for anything it does not recognise, which is right for #600's freshness rule — a stale
+/// citation passing is the expensive mistake there — and wrong for the #680 stall ruler, where
+/// "wrote" means *progress*. A `Bash` call to `python3 train.py` writes nothing the classifier can
+/// see and may write anything at all; calling that a write let a thrashing run count as progressing
+/// forever, so the arm never fired on exactly the shape it exists for.
+///
+/// The consumers differ deliberately: [`call_changed_state`] folds `Unknown` into "did change"
+/// (preserving #600's conservative direction exactly), while the stall ruler counts only `Change`
+/// as progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallEffect {
+    /// The call can only observe: `cat`, `grep`, `cargo test`, `git status`, a `Read`.
+    Read,
+    /// The call certainly alters files or state: an `Edit`, `cargo fmt`, a redirection, `mkdir`.
+    Change,
+    /// The spelling cannot decide — an interpreter running a script, an unknown binary, a `Bash`
+    /// call whose arguments do not parse. It MAY have changed something; it is not evidence that
+    /// it did.
+    Unknown,
+}
+
+/// Does one shell command line change files or state? (#600's binary question: anything not
+/// provably a read counts as a change.)
+///
+/// Test-only since #680 split the judgement in three. Production reaches the same answer through
+/// [`call_changed_state`], which folds [`shell_effect`] exactly as this function does; keeping the
+/// bool form lets the classifier's own tests assert BOTH consumers side by side — the fold (#600)
+/// and the unfolded effect (#680) — which is the disagreement the split exists to make explicit.
 ///
 /// Split into segments (`;`, `&&`, `||`, `|`, `&`, newlines, quote-aware) and judged per segment;
 /// one writing segment makes the whole call a write.
+#[cfg(test)]
 fn shell_changes_state(command: &str) -> bool {
-    shell_segments(command)
-        .iter()
-        .any(|segment| segment_changes_state(segment))
+    shell_effect(command) != CallEffect::Read
 }
 
-/// Does one command segment change state?
-fn segment_changes_state(segment: &str) -> bool {
+/// The same judgement as `shell_changes_state`, keeping the `Unknown` case distinct.
+///
+/// A command with a writing segment is a `Change` whatever else it does; with no writing segment
+/// but an undecidable one it is `Unknown`; only an all-read command is a `Read`.
+fn shell_effect(command: &str) -> CallEffect {
+    let mut undecided = false;
+    for segment in shell_segments(command) {
+        match segment_effect(&segment) {
+            CallEffect::Change => return CallEffect::Change,
+            CallEffect::Unknown => undecided = true,
+            CallEffect::Read => {}
+        }
+    }
+    if undecided {
+        CallEffect::Unknown
+    } else {
+        CallEffect::Read
+    }
+}
+
+/// Does one command segment change state, and in which of the three ways?
+fn segment_effect(segment: &str) -> CallEffect {
     let words: Vec<&str> = segment.split_whitespace().collect();
     if words.is_empty() {
-        return false;
+        return CallEffect::Read;
     }
     // A redirection writes a file, unless the target is the null device (a common way to silence
     // a read-only check). `2>&1` redirects a descriptor onto another, not into a file — and the
@@ -10687,7 +10841,7 @@ fn segment_changes_state(segment: &str) -> bool {
                 attached
             };
             if !target.contains("/dev/null") {
-                return true;
+                return CallEffect::Change;
             }
         }
     }
@@ -10702,7 +10856,7 @@ fn segment_changes_state(segment: &str) -> bool {
         "tee ",
     ] {
         if joined.contains(marker) {
-            return true;
+            return CallEffect::Change;
         }
     }
     // Drop leading wrappers and `VAR=value` assignments to find the real command word.
@@ -10720,43 +10874,58 @@ fn segment_changes_state(segment: &str) -> bool {
         }
     }
     let Some(first) = words.next() else {
-        return false;
+        return CallEffect::Read;
     };
     let second = words.next();
     if first == "cargo" {
-        return !second.is_some_and(|sub| CARGO_READS.contains(&sub));
+        // `cargo test`/`build`/`check` only compile; `cargo fmt` rewrites source files. Anything
+        // else (`run`, `install`, `add`) runs arbitrary code or touches the lockfile, so it is
+        // undecidable rather than progress.
+        return match second {
+            Some(sub) if CARGO_READS.contains(&sub) => CallEffect::Read,
+            Some("fmt" | "fix") => CallEffect::Change,
+            _ => CallEffect::Unknown,
+        };
     }
     if first == "git" {
         // Only the inspection sub-commands read; everything else (commit, checkout, reset, apply,
         // stash, clean, …) can change the tree.
-        return !second.is_some_and(|sub| {
-            matches!(
-                sub,
-                "status"
-                    | "log"
-                    | "diff"
-                    | "show"
-                    | "rev-parse"
-                    | "blame"
-                    | "describe"
-                    | "ls-files"
-            )
-        });
+        return match second {
+            Some(
+                "status" | "log" | "diff" | "show" | "rev-parse" | "blame" | "describe"
+                | "ls-files",
+            ) => CallEffect::Read,
+            _ => CallEffect::Change,
+        };
     }
     if SHELL_READERS.contains(&first) {
-        return false;
+        return CallEffect::Read;
+    }
+    // A command whose whole job is to write, named rather than inferred. Without this list every
+    // one of them would fall to `Unknown`, and a run that legitimately creates the file it was
+    // asked for would never register the change that keeps it from being judged stalled.
+    if SHELL_WRITERS.contains(&first) {
+        return CallEffect::Change;
     }
     // A test runner is a check: it may write its own cache, never the task's end state.
     if matches!(first, "pytest" | "jest" | "vitest" | "mocha" | "rspec") {
-        return false;
+        return CallEffect::Read;
     }
     if matches!(first, "go" | "npm" | "yarn" | "pnpm") {
         // `go test` / `npm test` are checks; `go build -o` / `npm install` are not.
-        return !second.is_some_and(|sub| matches!(sub, "test" | "run" | "check"));
+        return match second {
+            Some("test" | "run" | "check") => CallEffect::Read,
+            _ => CallEffect::Unknown,
+        };
     }
-    // Unknown command: assume it writes. The conservative direction here is "write", because the
-    // expensive mistake is a stale citation passing, not an extra steer.
-    true
+    // An interpreter runs whatever it was given: undecidable from here, in both directions.
+    if SHELL_INTERPRETERS.contains(&first) {
+        return CallEffect::Unknown;
+    }
+    // Unknown command — a binary nobody listed. It MAY write, and the spelling cannot say. #600 keeps its conservative direction (`shell_changes_state` still
+    // answers "changed"), but the stall ruler must not read this as progress: that fallback is the
+    // #680 defect, because `python3 train.py` is precisely the shape the arm exists to catch.
+    CallEffect::Unknown
 }
 
 /// Split a shell command line into segments at the operators that start a new command, respecting
@@ -18269,7 +18438,7 @@ mod tests {
     /// cell measures.
     #[tokio::test]
     async fn a_run_that_stops_progressing_is_terminated() {
-        use crate::stall_terminate::{TerminateSettings, NO_PROGRESS_ROUNDS};
+        use crate::stall_terminate::{TerminateSettings, STOP_AT_ROUNDS, WARN_AT_ROUNDS};
 
         /// One round: an `Edit` call that the runner will fail.
         fn editing_round(id: &str) -> Vec<Event> {
@@ -18286,8 +18455,11 @@ mod tests {
         }
 
         // A cap far past the threshold: the outcome must be the STALL, never `MaxTurns`.
+        // The budget has to clear the WHOLE redesign now — one engaged round, then the warning at
+        // [`WARN_AT_ROUNDS`], then a fresh window to [`STOP_AT_ROUNDS`] — so the script is sized
+        // from the sum rather than from a single threshold.
         let mut provider = StubProvider::new(Quirks::VANILLA);
-        for i in 0..(NO_PROGRESS_ROUNDS * 4) {
+        for i in 0..((WARN_AT_ROUNDS + STOP_AT_ROUNDS) * 4) {
             provider = provider.with_script(editing_round(&format!("c{i}")));
         }
         let provider = SharedStub::new(provider);
@@ -18307,7 +18479,16 @@ mod tests {
             }],
             Box::new(FailingEdit),
         )
-        .with_stall_terminate(TerminateSettings { terminate: true });
+        // The floor is zeroed BECAUSE this is a unit test: a real run must not be stopped inside
+        // [`TerminateSettings::min_streak`], and the rounds below are driven as fast as the stub
+        // answers. The floor itself is exercised against a fake clock in `stall_terminate`'s own
+        // tests, which is the only place it can be measured honestly.
+        .with_stall_terminate(TerminateSettings {
+            // ARMED, explicitly. Spreading `install_default()` here would carry its `terminate:
+            // false` and quietly un-arm the arm this test exists to exercise.
+            terminate: true,
+            min_streak: std::time::Duration::ZERO,
+        });
 
         let result = agent
             .run_with(
@@ -27797,11 +27978,15 @@ mod tests {
 
     /// DOCUMENTED CHARACTERISATION — this row pins today's behaviour; it does NOT approve of it.
     ///
-    /// `segment_changes_state` ends in `true` for every command it does not recognise, on purpose
-    /// and for the right reason: the expensive mistake is a stale citation passing, not an extra
-    /// steer. The cost is real, though — these commands are all read-only in practice and are
-    /// recorded as WRITES, so each one becomes a freshness boundary and can push an earlier honest
-    /// check stale. That is the self-inflicted-#600 direction, and it costs a run one extra steer.
+    /// `segment_effect` ends in [`CallEffect::Unknown`] for every command it does not recognise,
+    /// and `shell_changes_state` folds that to "changed" on purpose and for the right reason: the
+    /// expensive mistake is a stale citation passing, not an extra steer. The cost is real, though —
+    /// these commands are all read-only in practice and are recorded as WRITES for #600's freshness
+    /// rule, so each one becomes a freshness boundary and can push an earlier honest check stale.
+    /// That is the self-inflicted-#600 direction, and it costs a run one extra steer.
+    ///
+    /// #680 does NOT inherit this: the stall ruler asks `call_effect` and counts only
+    /// [`CallEffect::Change`], which is why this documented defect stays confined to #600.
     ///
     /// Asserted rather than left unwritten so widening `SHELL_READERS` has to move this row
     /// deliberately: if a change makes one of these a read, this row reds and the fix is to move
@@ -27883,6 +28068,110 @@ mod tests {
         assert!(
             call_changed_state("Bash", &serde_json::json!({ "cmd": "cargo test" })),
             "a `Bash` call whose arguments cannot be read is assumed to write"
+        );
+    }
+
+    /// #680, the defect this three-way split exists for: `python3 train.py` and the other
+    /// interpreters were counted as WRITES by the old "unknown means write" fallback, so a run that
+    /// only re-ran the same script accumulated apparent progress every round and the stall arm
+    /// could never fire on exactly the shape it exists for.
+    ///
+    /// The two consumers are asserted side by side for the interpreters, because the whole design
+    /// is that they disagree on `Unknown`: #600 keeps its conservative direction (a stale citation
+    /// passing is the expensive mistake there), while the stall ruler must not read "may have
+    /// written" as "wrote".
+    ///
+    /// `cd` is the other shape and is NOT an `Unknown`: it is a declared reader, so both consumers
+    /// call it a read, `cd`-ing around the tree never counted as progress even before this change.
+    #[test]
+    fn moving_and_interpreting_are_not_progress_though_they_may_change_state() {
+        // A `cd` moves the shell, never the tree: read for BOTH consumers.
+        for command in ["cd crates/jack-core", "cd ..", "cd .. && cd src"] {
+            assert_eq!(
+                shell_effect(command),
+                CallEffect::Read,
+                "{command:?} writes nothing"
+            );
+            assert!(
+                !shell_changes_state(command),
+                "{command:?} must not count as a change for #600 either: it is a declared reader"
+            );
+        }
+        // An interpreter may write anything and is undecidable from its spelling: `Unknown`, which
+        // #600 still folds to "changed" and the stall ruler does not count as progress.
+        for command in [
+            "python3 train.py",
+            "python3 -m pytest -q",
+            "bash scripts/run.sh",
+            "sh -c 'echo hi'",
+            "node build.js",
+        ] {
+            assert_eq!(
+                shell_effect(command),
+                CallEffect::Unknown,
+                "{command:?} is undecidable, not evidence of progress"
+            );
+            assert!(
+                shell_changes_state(command),
+                "{command:?} must still count as a change for #600's freshness rule: an                  undecidable call may have invalidated a citation"
+            );
+        }
+        // `cd` is strictly read-only: it moves the shell, never the tree.
+        assert_eq!(
+            shell_effect("cd src"),
+            CallEffect::Read,
+            "cd writes nothing, so it is neither progress nor a possible change"
+        );
+        // An interpreter is undecidable in BOTH directions, which is why it is not a read either.
+        assert_eq!(
+            shell_effect("python3 train.py"),
+            CallEffect::Unknown,
+            "a script may write anything, so the spelling cannot call it a read"
+        );
+        // And the writes that must still register.
+        for command in [
+            "cargo fmt",
+            "mkdir -p out",
+            "cp a b",
+            "echo x > notes.txt",
+            "git commit -m wip",
+        ] {
+            assert_eq!(
+                shell_effect(command),
+                CallEffect::Change,
+                "{command:?} writes and must count as progress"
+            );
+        }
+    }
+
+    /// The classifier at the call level: a `Bash` call to an interpreter is `Unknown`, so #600
+    /// still treats it as a change while the stall ruler does not treat it as progress.
+    #[test]
+    fn an_interpreter_bash_call_is_unknown_not_a_write() {
+        assert_eq!(
+            call_effect(
+                "Bash",
+                &serde_json::json!({ "command": "python3 train.py" })
+            ),
+            CallEffect::Unknown,
+            "an interpreter run is not evidence of progress"
+        );
+        assert!(
+            call_changed_state(
+                "Bash",
+                &serde_json::json!({ "command": "python3 train.py" })
+            ),
+            "but #600 still treats it as a possible change"
+        );
+        assert_eq!(
+            call_effect("Edit", &serde_json::json!({ "file_path": "src/lib.rs" })),
+            CallEffect::Change,
+            "an Edit is a definite change"
+        );
+        assert_eq!(
+            call_effect("Read", &serde_json::json!({ "file_path": "src/lib.rs" })),
+            CallEffect::Read,
+            "a Read is a definite read"
         );
     }
 
