@@ -4136,6 +4136,13 @@ pub fn maze_domain_spec() -> DomainSpec {
     DomainSpec {
         id: "maze".to_string(),
         kinds: MAZE_KINDS.iter().map(|kind| (*kind).to_string()).collect(),
+        // The maze declares a CLOSED SITUATION LIST (§7.5, §2.4): what each exit leads to is
+        // sensed in code and rendered in fixed wording, which is what `MAZE_MATCH_TEXT` is built
+        // on. Stated explicitly rather than inferred from `kinds`, because a closed KIND list does
+        // not imply a closed SITUATION list (`jack_decisions_spec` has kinds and no situations).
+        // The consequence is that the node's outcome ranking stays OFF at a maze consult (#695) —
+        // the same rule that keeps it off for every domain `jack_domain_spec` builds.
+        situations: Situations::CodeKnown,
         prompts: maze_prompts(),
         match_text: MAZE_MATCH_TEXT.to_string(),
         // The maze's rank has THREE classes (repo spec `reasoning-agent.md` §2.4 / §12.4): reached
