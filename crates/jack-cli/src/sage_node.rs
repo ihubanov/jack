@@ -2503,6 +2503,112 @@ fn find_bin(home: &Path) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// How long the `version` probe may run before the binary is treated as "unknown".
+///
+/// `version` is a trivial read in every real build, so this window is generous. It exists because
+/// the probe runs INSIDE the start path: without a bound, a binary that neither answers nor exits
+/// hangs `start_locked` forever, with no diagnostic and nothing to stop it. That is not
+/// hypothetical — a `sage-gui` stand-in that models only `serve` wedges exactly this way, which is
+/// what turned this MR's first pipeline red. "Unknown" is already a safe answer here, because it
+/// forces the snapshot rather than assuming a first start.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The version the `sage-gui` binary reports about **itself** (`sage-gui version`), or `None` when
+/// it cannot be run or does not answer within [`VERSION_PROBE_TIMEOUT`].
+///
+/// #695 needs this to decide whether a start is an UPGRADE: the same call `ops/sage-pin-check.sh`
+/// makes, so the version recorded here is the one the pin gate already trusts.
+fn node_binary_version(bin: &Path) -> Option<String> {
+    probe_version(bin, VERSION_PROBE_TIMEOUT)
+}
+
+/// [`node_binary_version`] with an explicit bound, so the timeout arm is a unit test rather than a
+/// property only a wedged real binary could exercise.
+fn probe_version(bin: &Path, timeout: Duration) -> Option<String> {
+    // `stdin` closed and both streams piped, so the probe neither inherits the session's terminal
+    // nor writes into it; the answer is a few bytes, so there is no pipe to fill.
+    let mut child = Command::new(bin)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            // Exited: `try_wait` already reaped it, and `wait_with_output` reuses the status.
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if Instant::now() >= deadline {
+            // Never leave a probe running behind the start path: kill it and reap it.
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A build that writes its version to stderr is still reporting it; only an empty answer on
+    // BOTH streams means we do not know.
+    let text = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        stdout
+    };
+    parse_version_output(&text)
+}
+
+/// Pull the version token out of `sage-gui`'s `version` output, which reads
+/// `sage-gui v11.25.12 (commit c0cdc215…, built 2026-11-26T00:16:46Z)`.
+///
+/// Pure, so the token rule is a test rather than a guess: the pin check matches by SUBSTRING, but a
+/// snapshot file name needs the bare tag (and would otherwise be named after the whole line).
+fn parse_version_output(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let rest = token.strip_prefix('v').unwrap_or(token);
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && rest.contains('.') {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// Record which node version last opened the data directory, so the NEXT start knows whether it is
+/// an upgrade (#695).
+///
+/// Written only after a start SUCCEEDS: that is when the binary has actually opened the database
+/// and run its migrations. The snapshot itself was taken before the first attempt, so a run that
+/// dies part-way still leaves a rollback point, and the version stays at the old value until a
+/// start genuinely completes.
+fn record_node_version(home: &Path, version: &str) {
+    let Some(v) = read_sentinel_json(home) else {
+        return;
+    };
+    let mut object = into_object(v);
+    object.insert(
+        crate::sage_db_snapshot::NODE_VERSION_KEY.into(),
+        serde_json::Value::String(version.to_string()),
+    );
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
+}
+
+/// The node version the sentinel records as having last opened the data directory (#695).
+fn recorded_node_version(home: &Path) -> Option<String> {
+    read_sentinel_json(home)?
+        .get(crate::sage_db_snapshot::NODE_VERSION_KEY)?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Ensure Jack's SAGE node is up and return its base URL.
 ///
 /// Attach if **Jack's own** node is listening; refuse a foreign node on Jack's address; otherwise
@@ -7150,6 +7256,43 @@ fn start_locked(
     })?;
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
 
+    // #695: THE MANDATORY PRE-UPGRADE SNAPSHOT, before the child ever opens the database.
+    //
+    // v11.25.12 repacks every embedding vector on first start, and an older binary cannot read the
+    // result — there is no downgrade path. So this runs BEFORE the first spawn, and a failure
+    // ABORTS the start: better a node that did not come up than a brain with no way back.
+    //
+    // The decision needs the version the binary reports and the version the sentinel says last
+    // opened the data dir. An unknown binary version is passed as "unknown", which forces the
+    // snapshot rather than assuming it is a first start: a spare copy costs megabytes, a missing
+    // one costs the whole memory.
+    let incoming_version = node_binary_version(&bin).unwrap_or_else(|| "unknown".to_string());
+    let previous_version = recorded_node_version(home);
+    match crate::sage_db_snapshot::take_before_upgrade(
+        home,
+        previous_version.as_deref(),
+        &incoming_version,
+        unix_now(),
+    ) {
+        Ok(crate::sage_db_snapshot::Snapshot::NotNeeded) => {}
+        Ok(crate::sage_db_snapshot::Snapshot::Taken { path }) => {
+            // Printed, not only logged: the operator must know where the rollback point is without
+            // having to ask, and it is never pruned automatically.
+            let line = format!(
+                "jack: pre-upgrade snapshot of the node database taken at {} (from {} to {}); it is \
+                 never deleted automatically — restore it only with the node stopped",
+                path.display(),
+                previous_version.as_deref().unwrap_or("unknown"),
+                incoming_version
+            );
+            jack_provider::debug::log(&line);
+            if !SCREEN_OWNED.load(Ordering::Relaxed) {
+                eprintln!("{line}");
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
     let mut last = String::new();
     let mut tried = String::new();
     for _ in 0..START_ATTEMPTS {
@@ -7164,7 +7307,13 @@ fn start_locked(
             judge_model,
             rerank,
         ) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // The binary opened (and migrated) the database: that is the fact the NEXT start
+                // reads to decide whether it is an upgrade. Recorded only on success, so a run
+                // that dies part-way keeps the old value and snaps again next time.
+                record_node_version(home, &incoming_version);
+                return Ok(());
+            }
             Err(e) => last = e,
         }
     }
@@ -10945,5 +11094,61 @@ mod tests {
             }
         });
         (addr.to_string(), enabled, captured)
+    }
+    /// #695: the probe reads the version a real `sage-gui` reports about itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_reads_what_the_binary_reports() {
+        let dir = temp_home("version-answers");
+        let bin = dir.join("sage-gui");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho 'sage-gui v11.25.12 (commit c0cdc215, built 2026-11-26T00:16:46Z)'\n",
+        )
+        .unwrap();
+        set_mode(&bin, 0o755).unwrap();
+        assert_eq!(
+            probe_version(&bin, Duration::from_secs(10)).as_deref(),
+            Some("v11.25.12")
+        );
+    }
+
+    /// #695 REGRESSION: a binary that never answers `version` must not hang the start path.
+    ///
+    /// This is the defect that turned this MR's first pipeline red. Every `sage-gui` stand-in in
+    /// the integration tests modelled only `serve`, so the probe waited on a process that would
+    /// never exit, `start_locked` wedged, and four node-start tests in the Linux suite and the
+    /// macOS census went red on a 60-180 s deadline. The probe must give up and answer "unknown" —
+    /// which is the safe answer, because it forces the snapshot rather than assuming a first start.
+    ///
+    /// Bounded on both sides: the deadline shortens the wait, and the elapsed assertion catches the
+    /// failure mode that matters (returning only once the CHILD dies, not at the probe's bound).
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_gives_up_instead_of_hanging_the_start_path() {
+        let dir = temp_home("version-hangs");
+        let bin = dir.join("sage-gui");
+        // `exec` so the pid the probe kills IS the sleeper, not a shell that would leave it behind.
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        set_mode(&bin, 0o755).unwrap();
+        let bound = Duration::from_millis(300);
+        let started = Instant::now();
+        assert_eq!(probe_version(&bin, bound), None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the probe must return at its own bound, not when the child finally exits; took {elapsed:?}"
+        );
+    }
+
+    /// #695: a binary that is simply absent is "unknown", never a panic or a wait.
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_reports_unknown_for_a_binary_that_cannot_be_run() {
+        let dir = temp_home("version-absent");
+        assert_eq!(
+            probe_version(&dir.join("no-such-sage-gui"), Duration::from_millis(300)),
+            None
+        );
     }
 }

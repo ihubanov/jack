@@ -66,6 +66,14 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// `childEnv` does). It never touches the host's 11434 — the stand-in engine's address is passed
 /// in, so the test is hermetic.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
+# #695: the product probes the node binary with `sage-gui version` to decide whether a start
+# is an UPGRADE (and therefore needs a pre-start sage.db snapshot). Answer that one-shot read
+# and exit; only the `serve` shape below binds a port. A stand-in that answered only `serve`
+# hung the start path forever, which is what turned this MR's first pipeline red.
+import sys
+if "version" in sys.argv[1:]:
+    print("sage-gui v11.25.12 (stand-in)")
+    raise SystemExit(0)
 import json, os, socket, subprocess, threading, time
 
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")

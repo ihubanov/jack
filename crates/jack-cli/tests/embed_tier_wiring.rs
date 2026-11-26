@@ -53,6 +53,14 @@ use std::time::{Duration, Instant};
 /// Every request line is appended to `EMBED_TEST_NODE_LEDGER` when that names a file, so a test
 /// can assert which routes Jack never called (the provisioning routes, #448).
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
+# #695: the product probes the node binary with `sage-gui version` to decide whether a start
+# is an UPGRADE (and therefore needs a pre-start sage.db snapshot). Answer that one-shot read
+# and exit; only the `serve` shape below binds a port. A stand-in that answered only `serve`
+# hung the start path forever, which is what turned this MR's first pipeline red.
+import sys
+if "version" in sys.argv[1:]:
+    print("sage-gui v11.25.12 (stand-in)")
+    raise SystemExit(0)
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 ledger = os.environ.get("EMBED_TEST_NODE_LEDGER")
