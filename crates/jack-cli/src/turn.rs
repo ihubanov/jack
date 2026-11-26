@@ -190,6 +190,39 @@ pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf 
     config_home.join(jack_core::reasoning::LESSONS_DIR)
 }
 
+/// The lesson directory for **this run** (#640 stage 4).
+///
+/// Precedence: the `lessons` settings key, else `JACK_LESSONS_DIR`, else [`lessons_root`].
+///
+/// The first two make the directory a property of the **run**, which is the whole point of the
+/// stage. Design note §12.6 rule 1 has a batch mount **one** lesson directory into every trial, and
+/// a trial is a fresh container with no config home of its own — so if the path could only come
+/// from the config home, the mounted lessons would never be found and every arm would be a cold
+/// start that looked like a null result. The last arm of the chain is the config home, which is the
+/// pre-existing location, so an unconfigured launch reads exactly where it read before.
+///
+/// A **relative** path resolves against the workspace rather than the config home: the harness names
+/// its mount relative to the tree it runs in, and resolving it against `~/.jack` would silently
+/// point at a directory nobody mounted.
+fn run_lessons_root(cwd: &std::path::Path, config_home: &std::path::Path) -> std::path::PathBuf {
+    let configured = {
+        let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
+        jack_config::lessons_setting(&layers)
+    };
+    let env = jack_config::env_first_set(jack_config::LESSONS_DIR_KEYS);
+    match configured.or(env) {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            }
+        }
+        None => lessons_root(config_home),
+    }
+}
+
 /// The `(project, role)` a run reads its lessons under (#640).
 ///
 /// Project is the workspace directory's name and role is the lane name when the fleet set one
@@ -201,17 +234,26 @@ pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf 
 /// Design note §3.2 puts the scope in the arm name; until the harness owns that partition, an
 /// ordinary launch must still resolve to ONE predictable scope, or a hand-placed seed is only found
 /// by a name some other document happens to know.
-fn reasoning_scope(cwd: &std::path::Path) -> jack_core::reasoning::LessonScope {
+fn reasoning_scope(
+    cwd: &std::path::Path,
+    config_home: &std::path::Path,
+) -> jack_core::reasoning::LessonScope {
     let project = cwd
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("jack")
         .to_string();
-    let role = std::env::var("JACK_SAGE_ROLE")
-        .ok()
-        .map(|role| role.trim().to_string())
-        .filter(|role| !role.is_empty())
+    // #640 stage 4: the arm wins the `role` slot, because §12.6 mounts ONE directory into every
+    // trial and the arm is what must stay apart inside it. Without this, two arms sharing a mount
+    // would share generations and numbers, and each would score the other's lessons.
+    let configured = {
+        let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
+        jack_config::arm_setting(&layers)
+    };
+    let role = configured
+        .or_else(|| jack_config::env_first_set(jack_config::ARM_KEYS))
+        .or_else(|| jack_config::env_first_set(&["JACK_SAGE_ROLE"]))
         .unwrap_or_else(|| "actor".to_string());
     jack_core::reasoning::LessonScope {
         project,
@@ -247,14 +289,14 @@ pub(crate) fn reasoning_window(
 ) -> Option<jack_core::reasoning::ReasoningWindow> {
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let scope = reasoning_scope(&cwd);
+    let scope = reasoning_scope(&cwd, config_home);
     Some(jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons_root(
-            config_home,
-        ))),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(
+            run_lessons_root(&cwd, config_home),
+        )),
         scope,
         settings,
     ))
