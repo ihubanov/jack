@@ -955,6 +955,10 @@ pub struct OpenAiCompat {
     base_url: String,
     quirks: Quirks,
     transport: Box<dyn Transport>,
+    /// #640 stage 3: this **run's** thinking mode, resolved from the settings layers by the caller.
+    /// `None` means "not configured for this run" and falls back to `JACK_THINKING`, so an ordinary
+    /// launch is byte-identical to the pre-config-field path.
+    thinking: Option<&'static str>,
 }
 
 impl OpenAiCompat {
@@ -966,6 +970,7 @@ impl OpenAiCompat {
             // (tool-one/tool-two are streamed), so the vanilla descriptors apply.
             quirks: Quirks::VANILLA,
             transport,
+            thinking: None,
         }
     }
 
@@ -984,6 +989,19 @@ impl OpenAiCompat {
     /// Override the adapter's declared [`Quirks`].
     pub fn with_quirks(mut self, quirks: Quirks) -> Self {
         self.quirks = quirks;
+        self
+    }
+
+    /// Pin this adapter's thinking mode for the **run** (#640 stage 3), overriding `JACK_THINKING`.
+    ///
+    /// This is the knob that makes the actuator's arm a per-run choice: on this wire the mode is
+    /// the measured `chat_template_kwargs: {"enable_thinking": …}` shape, so pinning it here decides
+    /// whether the run reasons at all — without touching the process environment. The caller has
+    /// already put the value through [`crate::wire::resolve_thinking`], so it is one of the known
+    /// modes or `None`.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<&'static str>) -> Self {
+        self.thinking = thinking;
         self
     }
 }
@@ -1047,7 +1065,14 @@ impl OpenAiCompat {
         // goes through the same body builder with those knobs, so the two cannot drift into
         // different wire shapes.
         let wire = if options == CallOptions::NONE {
-            encode_request(&self.base_url, &request)?
+            // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
+            // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
+            match self.thinking {
+                Some(thinking) => {
+                    encode_request_with_thinking(&self.base_url, &request, Some(thinking))?
+                }
+                None => encode_request(&self.base_url, &request)?,
+            }
         } else {
             encode_request_with_knobs(
                 &self.base_url,

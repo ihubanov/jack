@@ -51,8 +51,8 @@ pub use openai::{
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{
-    base_url_from_env, encode_request, AnthropicWire, ReplayTransport, SseDecoder, SseStream,
-    Transport, WireRequest,
+    base_url_from_env, encode_request, resolve_run_thinking, AnthropicWire, ReplayTransport,
+    SseDecoder, SseStream, Transport, WireRequest, THINKING_KEYS,
 };
 
 /// The stable adapter name for the Messages wire (the default).
@@ -75,10 +75,36 @@ pub fn build_provider(
     base_url: impl Into<String>,
     transport: Box<dyn Transport>,
 ) -> Result<Box<dyn Provider>, ProviderError> {
+    build_provider_with_thinking(name, base_url, transport, None)
+}
+
+/// [`build_provider`] with this **run's** thinking mode pinned (#640 stage 3).
+///
+/// `thinking` is the mode the caller resolved for the run (`None` = not configured, so the adapter
+/// falls back to `JACK_THINKING` exactly as [`build_provider`] does). It has already been through
+/// [`wire::resolve_thinking`], so it is one of the known modes. Both adapters carry it, because the
+/// mode is a property of the run and not of one wire: on the Messages wire it becomes
+/// `thinking: {"type": …}`, on the OpenAI-compatible wire the measured
+/// `chat_template_kwargs: {"enable_thinking": …}`, and a run that names no mode keeps the process
+/// default on both.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] for an unknown adapter name.
+pub fn build_provider_with_thinking(
+    name: &str,
+    base_url: impl Into<String>,
+    transport: Box<dyn Transport>,
+    thinking: Option<&'static str>,
+) -> Result<Box<dyn Provider>, ProviderError> {
     let base_url = base_url.into();
     match name {
-        ADAPTER_ANTHROPIC => Ok(Box::new(AnthropicWire::with_transport(base_url, transport))),
-        ADAPTER_OPENAI => Ok(Box::new(OpenAiCompat::with_transport(base_url, transport))),
+        ADAPTER_ANTHROPIC => Ok(Box::new(
+            AnthropicWire::with_transport(base_url, transport).with_thinking(thinking),
+        )),
+        ADAPTER_OPENAI => Ok(Box::new(
+            OpenAiCompat::with_transport(base_url, transport).with_thinking(thinking),
+        )),
         other => Err(ProviderError::Unsupported(format!(
             "unknown provider `{other}`; expected one of {ADAPTER_NAMES:?}"
         ))),

@@ -86,6 +86,39 @@ pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
 /// list an unrecognised value is told to choose from.
 const THINKING_MODES: &[&str] = &["disabled", "adaptive", "enabled"];
 
+/// The env chain for the process-wide thinking escape hatch (#597). One name, Jack's own.
+pub const THINKING_KEYS: &[&str] = &["JACK_THINKING"];
+
+/// Resolve this **run's** thinking mode (#640 stage 3): `configured` — the `thinking` settings key,
+/// already read from the layers by the caller — wins; otherwise `JACK_THINKING` (`env`, read by the
+/// caller); otherwise nothing.
+///
+/// The precedence is the whole point of the stage. A settings key makes the actuator's mode a
+/// property of the **run**, so an A/B whose arms differ only in the actuator's reasoning is two runs
+/// of one binary instead of two processes — while `JACK_THINKING` stays the process-wide escape
+/// hatch it always was. Configured **nothing** yields `None`, no field on the wire, which is the
+/// pre-existing behaviour byte for byte.
+///
+/// A configured value that is blank is not a value (the [`first_set`] convention), so a blank key
+/// falls through to the env rather than silently turning reasoning off. Every path runs through
+/// [`resolve_thinking`], so a typo from either source is announced and fails safe.
+///
+/// Both inputs are arguments rather than reads, so the precedence is assertable without mutating
+/// process state.
+///
+/// [`first_set`]: jack_config::first_set
+#[must_use]
+pub fn resolve_run_thinking(
+    configured: Option<&str>,
+    env: Option<&str>,
+) -> (Option<&'static str>, Option<String>) {
+    let from_config = configured.map(str::trim).filter(|mode| !mode.is_empty());
+    match from_config {
+        Some(mode) => resolve_thinking(Some(mode)),
+        None => resolve_thinking(env),
+    }
+}
+
 /// Resolve a raw `JACK_THINKING` value into the mode to put on the wire plus, for an unrecognised
 /// value, the warning the operator must see (#597).
 ///
@@ -131,8 +164,7 @@ pub(crate) fn resolve_thinking(raw: Option<&str>) -> (Option<&'static str>, Opti
 /// the whole story, and repeating it every turn would bury the line it has to surface.
 #[must_use]
 pub fn thinking_from_env() -> Option<String> {
-    let (mode, warning) =
-        resolve_thinking(jack_config::env_first_set(&["JACK_THINKING"]).as_deref());
+    let (mode, warning) = resolve_thinking(jack_config::env_first_set(THINKING_KEYS).as_deref());
     if let Some(warning) = warning {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("{warning}"));
@@ -701,6 +733,11 @@ pub struct AnthropicWire {
     base_url: String,
     quirks: Quirks,
     transport: Box<dyn Transport>,
+    /// #640 stage 3: this **run's** thinking mode, resolved from the settings layers by the caller.
+    /// `None` means "not configured for this run", which is not the same as "reasoning off": the
+    /// encoder then resolves `JACK_THINKING` exactly as it did before this field existed, so an
+    /// ordinary launch is byte-identical.
+    thinking: Option<&'static str>,
 }
 
 impl AnthropicWire {
@@ -710,7 +747,19 @@ impl AnthropicWire {
             base_url: base_url.into(),
             quirks: Quirks::VANILLA,
             transport,
+            thinking: None,
         }
+    }
+
+    /// Pin this adapter's thinking mode for the **run** (#640 stage 3), overriding `JACK_THINKING`.
+    ///
+    /// This is what makes the actuator's arm a per-run choice rather than a per-process one: the
+    /// same binary, pointed at a different settings file, sends a different mode. The value has
+    /// already been through [`resolve_thinking`], so it is one of [`THINKING_MODES`] or `None`.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<&'static str>) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     /// An adapter whose base URL comes from the `JACK_BASE_URL` chain (plan §4.4).
@@ -804,7 +853,14 @@ impl AnthropicWire {
         // goes through the same body builder with those knobs, so the two cannot drift into
         // different wire shapes.
         let wire = if options == CallOptions::NONE {
-            encode_request(&self.base_url, &request)
+            // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
+            // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
+            match self.thinking {
+                Some(thinking) => {
+                    encode_request_with_thinking(&self.base_url, &request, Some(thinking))
+                }
+                None => encode_request(&self.base_url, &request),
+            }
         } else {
             encode_request_with_knobs(
                 &self.base_url,
@@ -1683,6 +1739,112 @@ mod tests {
         assert!(
             turn.usage.is_some_and(|usage| usage.output_tokens > 0),
             "the capped turn is still billed: the budget went somewhere"
+        );
+    }
+
+    /// #640 stage 3: the run's thinking mode, as the precedence between the settings key and the
+    /// process env. Pure — both inputs are arguments — so this asserts the rule itself rather than a
+    /// race on process state.
+    #[test]
+    fn a_configured_run_thinking_mode_wins_over_the_process_env() {
+        // Configured wins, and it wins on a value the env contradicts: this is the whole reason the
+        // settings key exists — one binary, two runs, two arms, no second process.
+        assert_eq!(
+            resolve_run_thinking(Some("disabled"), Some("enabled")),
+            (Some("disabled"), None),
+            "the run's own setting must beat the process-wide env"
+        );
+        assert_eq!(
+            resolve_run_thinking(Some("enabled"), Some("disabled")),
+            (Some("enabled"), None),
+        );
+
+        // Not configured -> the env, exactly as before this key existed. This is what makes an
+        // ordinary launch byte-identical: it never takes the new branch.
+        for mode in THINKING_MODES.iter().copied() {
+            assert_eq!(
+                resolve_run_thinking(None, Some(mode)),
+                (Some(mode), None),
+                "unconfigured must fall back to JACK_THINKING verbatim"
+            );
+        }
+
+        // Neither -> no field at all, no warning: the neutral state.
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                resolve_run_thinking(None, unset),
+                (None, None),
+                "nothing configured and nothing exported must emit nothing"
+            );
+        }
+
+        // A blank configured value is not a value: it falls through to the env rather than silently
+        // turning reasoning off, which would be a fail-safe nobody asked for.
+        assert_eq!(
+            resolve_run_thinking(Some("   "), Some("adaptive")),
+            (Some("adaptive"), None),
+            "a blank settings key must not mask the env"
+        );
+
+        // A typo in EITHER source runs the one validator, so it is announced and fails safe.
+        for (configured, env) in [
+            (Some("disable"), None),
+            (None, Some("disable")),
+            (Some("nonsense"), Some("enabled")),
+        ] {
+            let (mode, warning) = resolve_run_thinking(configured, env);
+            assert_eq!(
+                mode,
+                Some("disabled"),
+                "a typo must fail safe (reasoning off): {configured:?}/{env:?}"
+            );
+            assert!(
+                warning.is_some(),
+                "a typo must be announced, never resolved silently: {configured:?}/{env:?}"
+            );
+        }
+    }
+
+    /// #640 stage 3: a run-pinned mode reaches the WIRE on the ordinary `stream` path — not just
+    /// the side-call path — and with nothing pinned the body is exactly the env-resolved one.
+    #[test]
+    fn a_run_pinned_thinking_mode_reaches_the_ordinary_send_path() {
+        let request = probe_request();
+
+        // Pinned: the run's mode reaches the body of an ORDINARY turn, not only a side call.
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded))
+            .with_thinking(Some("disabled"));
+        let _stream = adapter.stream(request.clone()).unwrap();
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "disabled" }),
+            "a pinned run mode must appear on the ordinary turn, not only on a side call: {body}"
+        );
+
+        // Unpinned: the SAME encoder `build_provider` used before this field existed. Compared
+        // against that encoder directly rather than by assuming the env is unset, so the assertion
+        // holds whatever `JACK_THINKING` happens to be.
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        let _stream = adapter.stream(request.clone()).unwrap();
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
+        assert_eq!(
+            sent.body,
+            encode_request("http://127.0.0.1:8789", &request).body,
+            "an unpinned run must encode exactly the pre-existing env-resolved body"
         );
     }
 }
