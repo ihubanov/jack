@@ -82,6 +82,8 @@ mod interactive;
 #[cfg(feature = "tui")]
 mod keybindings;
 #[cfg(feature = "live-transport")]
+mod outcome_wiring;
+#[cfg(feature = "live-transport")]
 mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;

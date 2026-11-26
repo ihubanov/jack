@@ -1105,6 +1105,19 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 eprintln!("error: session: {err}");
                 return ExitCode::from(1);
             }
+            // #695 part B: tell the node what became of each choice this run RESOLVED.
+            //
+            // Here rather than at the choice itself because `progressed` is not known until the
+            // calls after the steer have run: the witness is folded from what happened next, so
+            // only a finished run can say whether an attempt advanced. Best-effort and gated on
+            // `JACK_SAGE_OUTCOME_RANKING` (default OFF) — with the arm off this is one env read and
+            // nothing else, so the shipped default stays byte-identical.
+            if let Some(path) = prep.graph_path.as_deref() {
+                let sent = crate::outcome_wiring::report_resolved_choices(path, &prep.sage);
+                if sent > 0 {
+                    jack_provider::debug::log(&format!("#695: reported {sent} choice outcome(s)"));
+                }
+            }
             // #604 stage 2: the after-turn observation, immediately after `Stop` fired — the turn's
             // messages are recorded and the files are written, so the diff describes a completed
             // turn. OBSERVATION ONLY: one line, no path list, nothing moved. A quiet turn prints
