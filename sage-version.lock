@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.25.9
-SAGE_SHA=3344364f41ddb323f1fbfe294ac23a940e883d7d
+SAGE_TAG=v11.25.12
+SAGE_SHA=c0cdc2158a1b12f8c6f22fb9bada5c667b7d274b
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-11-19
-SAGE_PIN_PREVIOUS=v11.25.4 (dca0a1cd93cfa61633aad886ddfbe37e5b32aba3) — bumped for the app-v25 legacy-adoption-worker park fix (upstream PR #561, first in release v11.25.9)
+SAGE_PINNED_AT=2026-11-25
+SAGE_PIN_PREVIOUS=v11.25.9 (3344364f41ddb323f1fbfe294ac23a940e883d7d) — bumped for the recall outcome-feedback endpoint (POST /v1/memory/{id}/outcome, opt-in SAGE_RECALL_OUTCOME_RANKING) and the domain-continuity backoff fix; first in release v11.25.11 and v11.25.12 (upstream PRs #570, #576)

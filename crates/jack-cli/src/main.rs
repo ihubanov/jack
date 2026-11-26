@@ -55,6 +55,11 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// The MANDATORY pre-upgrade copy of the node's SQLite state (#695). v11.25.12 repacks every
+// embedding vector on first start and an older binary cannot read the result, so the only durable
+// protection is a copy taken before the new version opens the file — and a failed copy ABORTS the
+// start. Never pruned automatically.
+mod sage_db_snapshot;
 // Workspace trust (#188): the first-run decision, the persisted allow-list, and the refusal path.
 mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
