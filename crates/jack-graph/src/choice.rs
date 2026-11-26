@@ -45,6 +45,54 @@ use crate::GraphError;
 /// At most six options may be offered, labelled `A`–`F` (§2.2, §9.6).
 pub const MAX_OPTIONS: usize = 6;
 
+/// A run's inert-consult tally: how many choices produced nothing, and which code each gave
+/// (#640 note 36788).
+///
+/// Derived from the folded [`ChoiceRecord`]s by [`crate::Graph::inert_counts`], never accumulated by
+/// the writer — see that method for why. The shape is the one a harness prints and a person reads:
+/// `inert` over `consults`, then a line per reason. `by_reason` is a `BTreeMap` so the output is
+/// ordered and two runs compare without a sort.
+///
+/// Every number is present even when zero, on the "surface the zero" rule the rest of the journal
+/// follows: `inert: 0` is the measurement that this arm was not diluted, and an absent key could
+/// not say it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InertCounts {
+    /// How many choices this run recorded — the ratio's denominator.
+    pub consults: u32,
+    /// How many of them produced nothing: no pick, no removal, no standing directive.
+    pub inert: u32,
+    /// The inert choices, by the code each recorded.
+    pub by_reason: BTreeMap<String, u32>,
+}
+
+impl InertCounts {
+    /// The inert share of this run's consults, or `None` when it consulted nothing.
+    ///
+    /// `None` rather than `0.0`: a run that never consulted has no share at all, and rendering one
+    /// would read as a perfectly clean arm — the same defect `language_guard`'s `drift_rate` avoids
+    /// by staying `null` until something was checked.
+    #[must_use]
+    pub fn share(&self) -> Option<f64> {
+        if self.consults == 0 {
+            return Option::None;
+        }
+        Some(f64::from(self.inert) / f64::from(self.consults))
+    }
+
+    /// The result-frame shape: every number present, zeros included, and the share as a `null`
+    /// when no choice was recorded.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "consults": self.consults,
+            "inert": self.inert,
+            "share": self.share(),
+            "by_reason": self.by_reason,
+        })
+    }
+}
+
 /// The option labels, in order. The agent is shown nothing but these letters (§9.2).
 pub const OPTION_LABELS: [&str; MAX_OPTIONS] = ["A", "B", "C", "D", "E", "F"];
 
@@ -1436,6 +1484,21 @@ pub struct ChoiceRecord {
     /// ceiling. The first experiment's 400 ms ceiling against a 565–600 ms endpoint made this true
     /// on every call, which is exactly the fact the journal previously could not state.
     pub decision_hit_ceiling: bool,
+    /// Why this choice produced **nothing** — no pick, no removal, no standing directive — or
+    /// `None` when it produced something.
+    ///
+    /// #640 note 36788: 14 of 34 recovery consults (41 %) were INERT. The window fired and the loop
+    /// then took exactly the path it would have taken with the agent off, so the two A/B arms were
+    /// the same run at those points and the experiment was diluted without the journal being able to
+    /// say why. An abstention already had a word for itself (`abstained` + `abstain_reason`); the
+    /// inert choice is the case that had none.
+    ///
+    /// The value is one of [`Self::INERT_CODES`]: a code rather than a sentence
+    /// because a harness aggregates on it, and the count it aggregates is what the next A/B reads.
+    /// Written on **every** record, unconditionally — with the recording behind a switch the next
+    /// run would report the number only when that switch was on, which defeats the point of
+    /// measuring dilution.
+    pub inert_reason: Option<String>,
 }
 
 impl ChoiceRecord {
@@ -1470,7 +1533,69 @@ impl ChoiceRecord {
             "output_tokens": self.output_tokens,
             "decision_ms_actual": self.decision_ms_actual,
             "decision_hit_ceiling": self.decision_hit_ceiling,
+            "inert_reason": self.inert_reason,
         })
+    }
+
+    /// The stable wire code for: no model was addressed, so no call could answer.
+    ///
+    /// A deployment fault rather than a design skip, and the only one of the seven that is not the
+    /// mechanism working as intended — which is exactly why it needs its own code instead of
+    /// reading as "the lessons had nothing to say".
+    pub const INERT_CONFIGURATION: &'static str = "configuration";
+    /// The stable wire code for: the step offers one option, or a code-proved completion pre-empts
+    /// it, so the agent was never asked (§7.4.5 / A.2).
+    pub const INERT_NO_CHOICE: &'static str = "no-choice";
+    /// The stable wire code for: every loaded lesson's declared kind was off the table, so the
+    /// pre-filter selected none and no directive call was made (§7.2: zero cost rather than four
+    /// calls that all answer "not relevant"). Recorded apart from [`Self::INERT_NOTHING_RELEVANT`]
+    /// because the fix differs: this one says the lesson set cannot speak to this choice's kinds,
+    /// that one says the lessons were asked and declined.
+    pub const INERT_PREFILTER: &'static str = "prefilter";
+    /// The stable wire code for: the similarity could not rank the lessons, so the choice abstained
+    /// with that reason (item L). Its own code because the abstention's reason is about the
+    /// **matcher**, not about the lessons.
+    pub const INERT_RANKING_FAILED: &'static str = "ranking-failed";
+    /// The stable wire code for: the directive calls were made and their answers could not be joined
+    /// (two answers for one lesson), so the choice abstained.
+    pub const INERT_JOIN_FAILED: &'static str = "join-failed";
+    /// The stable wire code for: the calls returned, **no directive stood**, and the domain hands a
+    /// directive-less choice back to today's path, so no decision call was made (§8.1 / N1).
+    ///
+    /// **This is the arm #640 note 36788 measured at 41 %** — the recovery domain declares
+    /// `WhenNoDirective::TodaysPath`, so a lesson set whose directives were all refused or
+    /// `not relevant` leaves the loop on exactly its agent-off path. It is the one code that
+    /// `JACK_REASONING_INERT_DECISION_CALL` can convert into a decision call.
+    pub const INERT_NOTHING_RELEVANT: &'static str = "nothing-relevant";
+    /// The stable wire code for: the decision call WAS made and its reply carried no usable label,
+    /// so nothing was picked.
+    ///
+    /// Kept apart from [`Self::INERT_NOTHING_RELEVANT`] because the two need opposite fixes: that
+    /// one is a skip before any call is spent, while this one spent the call and the reply was
+    /// unusable (`decision_failed` / `fell_back` say which way).
+    pub const INERT_DECISION_DECLINED: &'static str = "decision-declined";
+
+    /// Every inert code, in the order a harness reports them.
+    pub const INERT_CODES: [&'static str; 7] = [
+        Self::INERT_CONFIGURATION,
+        Self::INERT_NO_CHOICE,
+        Self::INERT_PREFILTER,
+        Self::INERT_RANKING_FAILED,
+        Self::INERT_JOIN_FAILED,
+        Self::INERT_NOTHING_RELEVANT,
+        Self::INERT_DECISION_DECLINED,
+    ];
+
+    /// Whether this record produced **nothing**: no pick, no removal, no standing directive.
+    ///
+    /// This is the #640 note 36788 metric exactly — it counted a consult inert when
+    /// `calls.decision` was 0, no directive stood, nothing was picked and nothing was removed — so
+    /// an `abstained` record counts when its pick is absent. That is deliberate: an abstention also
+    /// changed nothing, and excluding it would report a diluted arm as a clean one. What the
+    /// abstention adds is a **reason** for itself (`abstain_reason`), not an exemption.
+    #[must_use]
+    pub fn is_inert(&self) -> bool {
+        self.pick.is_none() && self.removed.is_empty() && self.directives.is_empty()
     }
 
     /// Parse one journal line's object back into a record.
@@ -1550,6 +1675,9 @@ impl ChoiceRecord {
                 .get("decision_hit_ceiling")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // Absent on a record written before the reason was reportable, which reads as `None`:
+            // "this writer did not say" rather than "this choice was not inert".
+            inert_reason: opt_str(v, "inert_reason"),
         })
     }
 }
@@ -2004,6 +2132,7 @@ mod tests {
             output_tokens: 0,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: Option::None,
         };
         assert_eq!(record.calls.total(), 0, "a forced step spends no calls");
         assert_eq!(
@@ -2097,6 +2226,7 @@ mod tests {
             output_tokens: 47,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: Option::None,
         };
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(parsed, record);
@@ -2131,6 +2261,7 @@ mod tests {
             output_tokens: 0,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: Option::None,
         };
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(parsed, record);
@@ -2164,6 +2295,7 @@ mod tests {
             output_tokens: 0,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: Option::None,
         }
         .to_value();
         if let Some(map) = value.as_object_mut() {

@@ -758,6 +758,34 @@ impl Graph {
             .map(|outcome| outcome.progressed)
     }
 
+    /// How many of this run's choices were **inert**, and why (#640 note 36788).
+    ///
+    /// The aggregate is derived from the folded records rather than counted by the writer for the
+    /// reason every other journal reader derives rather than trusts: the fold IS the record, so a
+    /// number computed from it cannot disagree with the lines it summarises, and a resumed session
+    /// recounts instead of carrying a total forward.
+    ///
+    /// `consults` is the denominator the ratio is read against, and it is the number of choices
+    /// rather than a second count for the same reason. A record carrying `inert_reason: Some(_)`
+    /// with a code this version does not know is counted under [`Self::UNREPORTED`] rather than
+    /// dropped: silently discarding it would let a writer fault look like a clean arm.
+    #[must_use]
+    pub fn inert_counts(&self) -> InertCounts {
+        let mut counts = InertCounts {
+            consults: self.choices.len() as u32,
+            ..InertCounts::default()
+        };
+        for choice in &self.choices {
+            let Some(reason) = choice.inert_reason.as_deref() else {
+                continue;
+            };
+            counts.inert = counts.inert.saturating_add(1);
+            let slot = counts.by_reason.entry(reason.to_string()).or_insert(0);
+            *slot = slot.saturating_add(1);
+        }
+        counts
+    }
+
     /// The journal's live subtasks, rendered as the checklist a resumed session owes its model —
     /// or `None` when there is nothing to restore.
     ///
@@ -1356,6 +1384,7 @@ mod tests {
             output_tokens: 12,
             decision_ms_actual: None,
             decision_hit_ceiling: false,
+            inert_reason: Option::None,
         };
 
         // Interleave a task-graph record, so the test also proves a choice does not disturb the
