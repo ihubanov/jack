@@ -127,6 +127,38 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// "the second clause is load-bearing and easy to drop").
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
+/// The sixth switch: **how the recovery steer is worded** when a consult produces a pick
+/// ([`recovery_steer`]). `advise` or `order`; **default `order`**, which is byte-identical to the
+/// sentence every run shipped before this switch existed.
+///
+/// An **instrument**, not an arm. The #640 9-trial A/B could not tell two causes apart (architect
+/// note 36788): the "agent on" arm passed 5/9 against the "off" arm's 8/9, and nothing in that run
+/// separated (a) *the reasoning window itself harms* from (b) *the hard order it injects into the
+/// prompt harms*. Flipping this switch from `order` to `advise` holds the window, the consult, the
+/// pick and the record fixed and changes only the register of the sentence the model is handed — so
+/// an A/B over it attributes the difference to the wording alone.
+///
+/// The default is `order` because that is what has been measured: a run that says nothing keeps the
+/// wording every prior trial was run against. Only an operator launching a deliberate arm sets it.
+pub const ENV_REASONING_STEER: &str = "JACK_REASONING_STEER";
+
+/// The register [`recovery_steer`] renders a recovery pick in, from [`ENV_REASONING_STEER`].
+///
+/// [`Self::Order`] is the default and reproduces the shipped sentence byte for byte;
+/// [`Self::Advise`] says the same thing about the same pick as a recommendation the model may
+/// decline. Nothing else about the run changes between them: not what is picked, not when a consult
+/// fires, not what is recorded. That narrowness is the whole point — it is what makes a difference
+/// between the two arms attributable to the wording alone (see [`ENV_REASONING_STEER`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SteerMode {
+    /// The shipped wording: the pick is stated as a hard instruction for the next call.
+    #[default]
+    Order,
+    /// The pick is offered in Jack's own voice as a recommendation the model may decline when the
+    /// evidence in front of it points elsewhere.
+    Advise,
+}
+
 /// The decision call's ceiling, in milliseconds, overriding [`JACK_DECISION_TIMEOUT_MS`] (§8.1).
 ///
 /// A **reachability** knob, not a tuning one. The first recovery experiment failed every call
@@ -181,6 +213,14 @@ pub struct ReasoningSettings {
     /// restricts a situation-named lesson to the situation it names, while a lesson that names no
     /// situation remains free to remove an option.
     pub situation_match: bool,
+    /// The register the recovery steer is worded in ([`ENV_REASONING_STEER`]).
+    ///
+    /// Defaults to [`SteerMode::Order`], which is the shipped sentence byte for byte, so a run that
+    /// sets nothing is unchanged. It is **not** an arm and not a switch that can silence anything:
+    /// it changes only how a pick that already happened is written down for the model, so it can
+    /// never arm the window and never stop one. Setting it to a value that does not parse leaves
+    /// the default in place rather than guessing, exactly as the two ceilings do.
+    pub steer: SteerMode,
     /// The decision call's ceiling in milliseconds ([`ENV_REASONING_DECISION_MS`]).
     ///
     /// A latency setting and not an arm, so it is deliberately **not** gated: the default is the
@@ -199,6 +239,7 @@ impl Default for ReasoningSettings {
             parts: false,
             fixed_rule: false,
             situation_match: false,
+            steer: SteerMode::Order,
             decision_ms: JACK_DECISION_TIMEOUT_MS,
             directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
         }
@@ -228,6 +269,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_SITUATION_MATCH) {
             settings.situation_match = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_STEER) {
+            settings.steer = steer_mode_or_default(&value);
         }
         if let Some(value) = get(ENV_REASONING_DECISION_MS) {
             settings.decision_ms = millis_or_default(&value, JACK_DECISION_TIMEOUT_MS);
@@ -271,6 +315,21 @@ fn millis_or_default(value: &str, default: u64) -> u64 {
     match value.trim().parse::<u64>() {
         Ok(ms) if ms > 0 => ms,
         _ => default,
+    }
+}
+
+/// The steer register a [`ENV_REASONING_STEER`] value names, or the default when it names none.
+///
+/// Matched the way [`truthy`] matches its falsy spellings — trimmed and lower-cased — so the two
+/// switches cannot disagree about what a written value means. Two words are meaningful and every
+/// other spelling falls back to [`SteerMode::Order`]: an operator who writes `advise ` (trailing
+/// space) or `ADVISE` gets the arm they asked for, and one who writes a typo, `0`, `false` or
+/// nothing at all gets the wording that has actually been measured. The fallback is deliberately
+/// **not** `Off`, because there is no off: this switch renders a sentence, it does not gate one.
+fn steer_mode_or_default(value: &str) -> SteerMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "advise" => SteerMode::Advise,
+        _ => SteerMode::Order,
     }
 }
 
@@ -732,8 +791,18 @@ pub const SITUATION_INVALID_TOOL_CALL: &str = "invalid tool call";
 /// lesson produces is one of the four the domain declared (§1.3). A pick that names no offered
 /// option also answers `None`: there would be no kind to instruct, and inventing a fifth would break
 /// the closed list the whole mechanism leans on.
+///
+/// **The wording is a switch and the pick is not.** [`SteerMode`] chooses between two sentences about
+/// one record; it cannot change which option is named, whether a consult ran, or what the journal
+/// holds. That is what makes it usable as an instrument: with `order` (the default, and the shipped
+/// wording byte for byte) the line tells the model what to do, and with `advise` it recommends the
+/// same thing in Jack's own voice and lets the model decline. Both keep the `[recovery]` prefix, so a
+/// downstream grep — and the tests that make it one — still matches either.
 #[must_use]
-pub fn recovery_steer(record: &jack_graph::choice::ChoiceRecord) -> Option<String> {
+pub fn recovery_steer(
+    record: &jack_graph::choice::ChoiceRecord,
+    mode: SteerMode,
+) -> Option<String> {
     let label = record.pick.as_deref()?;
     let kind = record
         .options
@@ -741,17 +810,29 @@ pub fn recovery_steer(record: &jack_graph::choice::ChoiceRecord) -> Option<Strin
         .find(|option| option.label == label)?
         .kind
         .as_deref()?;
-    Some(format!(
-        "[recovery] The last call failed. Take the {kind} path: {}. This is a hard instruction for \
-         the next call, not a suggestion.",
-        match kind {
-            "retry" => "run the same call again once",
-            "narrow" => "reduce the call's scope so it can succeed",
-            "change-approach" => "stop repeating this attempt and reach the goal another way",
-            "stop" => "stop attempting this path and report what is complete",
-            _ => "follow the option as described",
-        }
-    ))
+    let why = match kind {
+        "retry" => "run the same call again once",
+        "narrow" => "reduce the call's scope so it can succeed",
+        "change-approach" => "stop repeating this attempt and reach the goal another way",
+        "stop" => "stop attempting this path and report what is complete",
+        _ => "follow the option as described",
+    };
+    Some(match mode {
+        // The shipped sentence, unchanged to the byte: every prior trial was run against this one.
+        SteerMode::Order => format!(
+            "[recovery] The last call failed. Take the {kind} path: {why}. This is a hard \
+             instruction for the next call, not a suggestion."
+        ),
+        // The same pick, the same reason, one register softer: a recommendation Jack offers and the
+        // model may decline. It names the path and leaves the decision in the model's hands, because
+        // the alternative reading of the #640 trial is that the hard order — not the window — is
+        // what cost the five tasks.
+        SteerMode::Advise => format!(
+            "[recovery] The last call failed. Consider the {kind} path: {why}. This is what I'd \
+             suggest from here, but you can see the round and I can't — if the evidence points \
+             somewhere else, take that instead."
+        ),
+    })
 }
 
 ///
@@ -17831,7 +17912,8 @@ mod tests {
             Some(RECOVERY_LABELS[0]),
             "the fixture must reach a pick, or the steer below is vacuous"
         );
-        let line = recovery_steer(&consultation.record).expect("a pick must steer");
+        let line =
+            recovery_steer(&consultation.record, SteerMode::Order).expect("a pick must steer");
         assert!(
             line.contains(RECOVERY_KINDS[0]),
             "the line names the picked option's kind: {line}"
@@ -17840,6 +17922,127 @@ mod tests {
             line.contains("[recovery]"),
             "the line is marked as the harness's own text, not the user's: {line}"
         );
+    }
+
+    /// #640: the two steer registers are pinned word for word, because the A/B they exist for
+    /// compares an arm that says `order` against one that says `advise` and nothing else.
+    ///
+    /// Three claims, and each is the one a drifted string would break:
+    ///
+    /// 1. `order` is **the shipped sentence to the byte**. The literals below are written out
+    ///    rather than compared to the code, so an edit to either arm has to be made twice.
+    /// 2. `advise` recommends the **same pick** — same kind, same reason — in a register that
+    ///    offers rather than orders.
+    /// 3. `advise` cannot be mistaken for `order`: it does not carry the hard-order phrase, and it
+    ///    is not equal to the order line. Without this the switch could be wired but inert, which
+    ///    is the exact failure mode #640's first wiring shipped.
+    #[test]
+    fn the_steer_renders_either_a_hard_order_or_a_recommendation() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("PREFER A: run it again once")),
+            ("Your choice", Ok("A")),
+        ]));
+        let state = a_recovery_state();
+        let choice = recovery_choice(&state, on()).expect("a choice");
+        let lessons = vec![a_recovery_lesson("r0", "a call failed", "retry", None)];
+        let consultation = ask(52, &provider, &choice, &lessons, on()).expect("consulted");
+        assert_eq!(
+            consultation.record.pick.as_deref(),
+            Some(RECOVERY_LABELS[0]),
+            "the fixture must reach the retry pick, or both wordings below are vacuous"
+        );
+
+        let order =
+            recovery_steer(&consultation.record, SteerMode::Order).expect("a pick must steer");
+        let advise =
+            recovery_steer(&consultation.record, SteerMode::Advise).expect("a pick must steer");
+
+        // (1) `order` is the wording every prior trial was run against, written out in full.
+        assert_eq!(
+            order,
+            "[recovery] The last call failed. Take the retry path: run the same call again once. \
+             This is a hard instruction for the next call, not a suggestion.",
+            "the default register must stay byte-identical to the shipped sentence"
+        );
+
+        // (2) `advise` names the same pick and the same reason, as a recommendation.
+        assert!(
+            advise.starts_with("[recovery] "),
+            "both registers keep the marker a downstream grep keys on: {advise}"
+        );
+        assert!(
+            advise.contains("the retry path"),
+            "the recommendation must name the SAME kind the record picked: {advise}"
+        );
+        assert!(
+            advise.contains("run the same call again once"),
+            "and the same reason, or the two arms would differ in what they say: {advise}"
+        );
+        assert!(
+            advise.to_ascii_lowercase().contains("suggest"),
+            "the recommendation must read as advice, not as an order: {advise}"
+        );
+        assert!(
+            advise.to_ascii_lowercase().contains("instead"),
+            "the model must be free to decline it: {advise}"
+        );
+
+        // (3) The arm is distinguishable, which is what makes an A/B over this switch possible.
+        assert_ne!(
+            advise, order,
+            "the two registers must not render the same line"
+        );
+        assert!(
+            !advise.contains("This is a hard instruction"),
+            "the advise arm must not carry the hard-order phrasing at all: {advise}"
+        );
+    }
+
+    /// The switch itself: `order` by default, `advise` only when asked, and an unreadable value
+    /// keeps the default rather than guessing a register nothing was measured against.
+    #[test]
+    fn the_steer_switch_defaults_to_order_and_env_arms_advise() {
+        assert_eq!(
+            ReasoningSettings::default().steer,
+            SteerMode::Order,
+            "the switch must ship at the wording every prior trial used"
+        );
+        assert_eq!(
+            ReasoningSettings::from_get(|_| None).steer,
+            SteerMode::Order,
+            "an unset environment must leave the shipped wording in place"
+        );
+        let advised = ReasoningSettings::from_get(|key| {
+            (key == ENV_REASONING_STEER).then(|| "advise".to_string())
+        });
+        assert_eq!(advised.steer, SteerMode::Advise, "its own switch arms it");
+        assert_eq!(
+            advised,
+            ReasoningSettings {
+                steer: SteerMode::Advise,
+                ..ReasoningSettings::default()
+            },
+            "the steer register must move nothing else"
+        );
+
+        // Every other spelling — a typo, a falsy value, a blank — keeps the measured wording. In
+        // particular a falsy value must NOT be read as "no steer": the line is still rendered.
+        for value in [
+            "order", "ORDER", " Order ", "advise ", "ADVISE", "0", "false", "", "typo",
+        ] {
+            let settings = ReasoningSettings::from_get(|key| {
+                (key == ENV_REASONING_STEER).then(|| (*value).to_string())
+            });
+            let expected = if value.trim().eq_ignore_ascii_case("advise") {
+                SteerMode::Advise
+            } else {
+                SteerMode::Order
+            };
+            assert_eq!(
+                settings.steer, expected,
+                "{value:?} must resolve to {expected:?}"
+            );
+        }
     }
 
     /// §5.1, the strict half: a cue naming **another** situation cannot remove the option.
