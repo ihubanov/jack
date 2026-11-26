@@ -5607,8 +5607,15 @@ impl Agent {
                                 // on the model's behalf, so the instruction is the actuator. It is
                                 // read off the record, so what the model is told and what the
                                 // journal kept come from one object.
-                                recovery_line =
-                                    crate::reasoning::recovery_steer(&consultation.record);
+                                // The REGISTER is #640's instrument: `order` is the shipped
+                                // hard sentence and `advise` recommends the same pick, so an A/B
+                                // over `JACK_REASONING_STEER` separates "the window hurts" from
+                                // "the order hurts". What was picked, and what the journal below
+                                // keeps, are the same in both modes.
+                                recovery_line = crate::reasoning::recovery_steer(
+                                    &consultation.record,
+                                    window.settings().steer,
+                                );
                                 // The journal is the only thing that outlives the run, so the record
                                 // is written before the verdict is acted on (§10.1).
                                 if let Some(journal) = self.graph_journal.as_ref() {
