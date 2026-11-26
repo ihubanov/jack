@@ -1362,6 +1362,22 @@ pub struct ChoiceRecord {
     /// **Output** tokens — the half capped per call at 32 and 4. A lower bound under the same
     /// abandoned-at-the-deadline condition as [`Self::prompt_tokens`].
     pub output_tokens: u64,
+    /// How long the decision call actually took, in milliseconds, when one was made.
+    ///
+    /// #640 note 36649: the first recovery experiment could not be diagnosed from the journal at
+    /// all. Every call was aborted on a 400 ms ceiling against an endpoint that answers in 565–600
+    /// ms from inside a container, so every pick was the parser fallback and the record said only
+    /// that. The measured latency beside the ceiling it was judged against is what makes "the
+    /// endpoint was too slow for the setting" and "the model answered badly" two findings instead
+    /// of one.
+    pub decision_ms_actual: Option<u64>,
+    /// Whether the decision call was **abandoned at its ceiling** rather than answering.
+    ///
+    /// Kept apart from [`Self::decision_failed`]: a call that hit the ceiling is not a broken unit
+    /// to retry, it is a setting too small for this deployment, and the remedy is to raise the
+    /// ceiling. The first experiment's 400 ms ceiling against a 565–600 ms endpoint made this true
+    /// on every call, which is exactly the fact the journal previously could not state.
+    pub decision_hit_ceiling: bool,
 }
 
 impl ChoiceRecord {
@@ -1394,6 +1410,8 @@ impl ChoiceRecord {
             "calls": self.calls.to_value(),
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
+            "decision_ms_actual": self.decision_ms_actual,
+            "decision_hit_ceiling": self.decision_hit_ceiling,
         })
     }
 
@@ -1467,6 +1485,13 @@ impl ChoiceRecord {
             calls,
             prompt_tokens: opt_u64(v, "prompt_tokens").unwrap_or(0),
             output_tokens: opt_u64(v, "output_tokens").unwrap_or(0),
+            // Absent on a record written before the ceiling was reportable, which is the honest
+            // "not measured" rather than a zero that would read as an instant call.
+            decision_ms_actual: opt_u64(v, "decision_ms_actual"),
+            decision_hit_ceiling: v
+                .get("decision_hit_ceiling")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 }
@@ -1907,6 +1932,8 @@ mod tests {
             calls: Calls::default(),
             prompt_tokens: 0,
             output_tokens: 0,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
         };
         assert_eq!(record.calls.total(), 0, "a forced step spends no calls");
         assert_eq!(
@@ -1998,6 +2025,8 @@ mod tests {
             },
             prompt_tokens: 812,
             output_tokens: 47,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
         };
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(parsed, record);
@@ -2030,6 +2059,8 @@ mod tests {
             calls: Calls::default(),
             prompt_tokens: 0,
             output_tokens: 0,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
         };
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(parsed, record);
@@ -2061,6 +2092,8 @@ mod tests {
             calls: Calls::default(),
             prompt_tokens: 0,
             output_tokens: 0,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
         }
         .to_value();
         if let Some(map) = value.as_object_mut() {

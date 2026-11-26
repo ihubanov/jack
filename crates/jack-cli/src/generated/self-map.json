@@ -905,6 +905,14 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_REASONING_DECISION_MS",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_REASONING_DIRECTIVE_MS",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_REASONING_EVAL",
           "path": "crates/jack-core/src/reasoning.rs"
         },

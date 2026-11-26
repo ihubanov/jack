@@ -16626,6 +16626,9 @@ mod tests {
                 parts: false,
                 fixed_rule: true,
                 situation_match: false,
+                // The two call ceilings are deployment settings, not arms; the tests below exercise
+                // the switches, so they take the tested defaults.
+                ..Default::default()
             },
         );
         assert!(
@@ -16792,6 +16795,9 @@ mod tests {
                 parts: false,
                 fixed_rule: true,
                 situation_match: false,
+                // The two call ceilings are deployment settings, not arms; the tests below exercise
+                // the switches, so they take the tested defaults.
+                ..Default::default()
             },
         );
         let (armed, _armed_provider) = a_run_with(Some(window));
@@ -16894,6 +16900,9 @@ mod tests {
                 parts: false,
                 fixed_rule: false,
                 situation_match: false,
+                // The two call ceilings are deployment settings, not arms; the tests below exercise
+                // the switches, so they take the tested defaults.
+                ..Default::default()
             },
         );
         assert!(
