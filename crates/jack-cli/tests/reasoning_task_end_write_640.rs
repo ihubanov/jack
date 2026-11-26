@@ -122,8 +122,7 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 }
 
 /// A set the domain accepts strictly: one instruction, one declared kind from the closed four.
-const REWRITE_REPLY: &str =
-    r#"[{"when":"a call failed on the first ask","lesson":"PREFER retry: retry once before changing approach","prefer":"retry","avoid":null}]"#;
+const REWRITE_REPLY: &str = r#"[{"when":"a call failed on the first ask","lesson":"PREFER retry: retry once before changing approach","prefer":"retry","avoid":null}]"#;
 
 /// A directive reply in one of the three forms the directive prompt allows: `PREFER <label>`.
 ///
@@ -174,8 +173,10 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// A scratch config home, trusted once so the workspace gate does not refuse the run.
 fn scratch_home(label: &str) -> PathBuf {
-    let home =
-        std::env::temp_dir().join(format!("jack-reasoning-640s5-{}-{label}", std::process::id()));
+    let home = std::env::temp_dir().join(format!(
+        "jack-reasoning-640s5-{}-{label}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
