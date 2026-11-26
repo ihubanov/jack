@@ -114,6 +114,30 @@ INSTALL_PREFIX = "/usr/local"
 #: (crates/jack-sage/src/embed_tier.rs:30 probes for 1536 dims). Jack's own names (#153 class 2).
 EMBED_ENV_NAMES = ("JACK_EMBED_URL", "JACK_EMBED_MODEL", "JACK_EMBED_API_KEY")
 
+#: The operator's remote embedder, supplied on the memory-ON path when the launch names none
+#: (#697 follow-up). MR 1754 made the *bundle* install correctly, but the passthrough below only
+#: copied names the CALLER had already exported -- and this job exports neither -- so every cell
+#: still ran ``remote: not configured`` and recall fell back to keyword overlap.
+#:
+#: The container already reaches this host for the model endpoint (``base_url`` in the job), so
+#: this adds no new network dependency. Measured live: ``/v1/embeddings`` answers HTTP 200 with a
+#: 1536-wide vector, which is the width ``EMBED_DIM`` requires
+#: (crates/jack-sage/src/embed_tier.rs:30).
+DEFAULT_EMBED_ORIGIN = "http://172.30.40.9:9501"
+DEFAULT_EMBED_MODEL = "gte-Qwen2-1.5B-instruct"
+
+#: The width of that embedder's vector; the node rejects/admits a space by it.
+DEFAULT_EMBED_DIM = "1536"
+
+#: What the node calls this kind of embedder. The values here mirror the repo's own conformance
+#: harness, which pins the same triple (conformance/ab/fact-promotion/run_ab.py:152-157).
+NODE_EMBED_PROVIDER = "openai-compatible"
+
+#: This adapter's own override, for a run that must point somewhere else without shadowing the
+#: product's own knob (and vice versa).
+OVERRIDE_EMBED_ORIGIN_ENV = "JACK_TB2_EMBED_ORIGIN"
+OVERRIDE_EMBED_MODEL_ENV = "JACK_TB2_EMBED_MODEL"
+
 #: The explicit **no-memory** run (#697 item 3). Set truthy and the cell runs with the memory
 #: tier deliberately absent -- quiet, stated once at launch -- instead of attempting, and
 #: failing, a recall on every round. This is the supported way to benchmark Jack without its
@@ -138,6 +162,23 @@ def no_memory_requested(env: Mapping[str, str] | None = None) -> bool:
     return (source.get(NO_MEMORY_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _embed_origin(url: str) -> str:
+    """The ORIGIN of an OpenAI-compatible embed endpoint, for the node's base-URL knob.
+
+    ``http://h:9501/v1/embeddings`` -> ``http://h:9501``. The node appends
+    ``/v1/embeddings`` itself, so handing it the full endpoint would double the path. Anything
+    that is not a full endpoint (already an origin, or empty) is returned stripped of a trailing
+    slash, which is the only other shape this file emits.
+    """
+    url = (url or "").strip()
+    if not url:
+        return ""
+    marker = "/v1/embeddings"
+    if url.endswith(marker):
+        return url[: -len(marker)].rstrip("/")
+    return url.rstrip("/")
+
+
 def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> dict[str, str]:
     """The memory-related env for one container run (#697).
 
@@ -146,19 +187,56 @@ def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> d
     before the first turn (sage_node.rs:2533), and this job already supplies a library-mode
     judge. That gate is not the tier switch -- ``MEMORY_TIER_ENV`` is.
 
-    With memory ON the caller's embedder settings are forwarded, because a semantic tier with no
-    embedder is the other half of what was broken here. With memory OFF the tier is switched off
-    by name, so the run states its own intent instead of failing a recall every round.
+    With memory ON the embedder is always supplied to BOTH surfaces, because they are read
+    separately and a cell needs both to be semantic:
+
+    * ``JACK_EMBED_URL``/``JACK_EMBED_MODEL`` -- what Jack's own probe dials. The URL is the FULL
+      ``/v1/embeddings`` endpoint, which ``normalise_embed_endpoint`` accepts verbatim
+      (crates/jack-sage/src/wire.rs:1160).
+    * ``SAGE_EMBEDDING_*`` -- what the *node* reads when it embeds. Verified present in the
+      shipped node binary: ``strings sage-gui`` carries ``SAGE_EMBEDDING_BASE_URL``,
+      ``_MODEL``, ``_DIMENSION``, ``_PROVIDER``, ``_API_KEY``, ``_TIMEOUT``. The node APPENDS
+      ``/v1/embeddings`` itself, so its base URL must be the ORIGIN ONLY -- passing the full
+      endpoint there yields a doubled path.
+
+    Precedence, highest first: the caller's own ``JACK_EMBED_URL``/``JACK_EMBED_MODEL`` (the
+    #489 rule -- an explicit value wins), then this adapter's ``JACK_TB2_EMBED_*`` override,
+    then :data:`DEFAULT_EMBED_ORIGIN`/``_MODEL``. Credentials are pass-through only: there is no
+    default secret, and inventing one would be worse than sending none.
+
+    With memory OFF the tier is switched off by name and NO embedder is forwarded at all, so the
+    run states its own intent instead of failing a recall every round.
     """
     env = {"JACK_SAGE_MEMORY_GATE": "off"}
     if no_memory:
         env[MEMORY_TIER_ENV] = "off"
         return env
     src = os.environ if source is None else source
-    for name in EMBED_ENV_NAMES:
-        value = (src.get(name) or "").strip()
-        if value:
-            env[name] = value
+
+    def first(*names: str) -> str:
+        for name in names:
+            value = (src.get(name) or "").strip()
+            if value:
+                return value
+        return ""
+
+    # The caller's full endpoint wins; otherwise build one from whichever origin is named.
+    full_url = first("JACK_EMBED_URL")
+    origin = _embed_origin(full_url) or first(OVERRIDE_EMBED_ORIGIN_ENV) or DEFAULT_EMBED_ORIGIN
+    model = first("JACK_EMBED_MODEL", OVERRIDE_EMBED_MODEL_ENV) or DEFAULT_EMBED_MODEL
+    origin = origin.rstrip("/")
+
+    env["JACK_EMBED_URL"] = full_url or f"{origin}/v1/embeddings"
+    env["JACK_EMBED_MODEL"] = model
+    env["SAGE_EMBEDDING_BASE_URL"] = origin
+    env["SAGE_EMBEDDING_MODEL"] = model
+    env["SAGE_EMBEDDING_DIMENSION"] = DEFAULT_EMBED_DIM
+    env["SAGE_EMBEDDING_PROVIDER"] = NODE_EMBED_PROVIDER
+    # Pass-through only: no default for a credential.
+    for name in ("JACK_EMBED_API_KEY", "SAGE_EMBEDDING_API_KEY"):
+        key = (src.get(name) or "").strip()
+        if key:
+            env[name] = key
     return env
 
 
@@ -237,22 +315,53 @@ def memory_smoke_command(*, probe: str = "jack memory tier smoke probe") -> str:
     Run as a second command because the run's pipeline ``exec``s jack (see the deadline note
     above), so nothing can follow it in that same shell.
 
-    The check is ``jack --sage-recall <probe>``: Jack's own hidden surface that separates
-    **empty** (prints "no memories matched", exits 0) from **broken** (prints an error, exits 1,
-    crates/jack-cli/src/main.rs:578). Empty is a pass -- a fresh brain legitimately has nothing
-    to recall, and treating that as failure is what would make this check unusable. Only a
-    broken tier fails the cell.
+    The check is ``jack --sage-recall <probe> --json``. Exit 0 alone was NOT enough: a
+    **keyword-only** recall also exits 0, which is exactly how this defect passed silently for
+    a whole b2-control run. The discriminator is the mode the product itself reports
+    (``sage::recall_json``, crates/jack-cli/src/sage.rs:2861): a successful recall carries
+    ``recall_mode`` (``hybrid`` | ``semantic_only`` | ``keyword_only``,
+    crates/jack-sage/src/wire.rs:260-271) plus ``semantic_degraded``, and a failed one carries
+    ``status: broken``.
+
+    So the cell FAILS when the tier is provably not semantic:
+
+    * the probe exits non-zero (transport or node error);
+    * ``keyword_only`` -- recall ran the node's text lane, not a semantic one. This is the
+      measured form of "no embedding tier answered";
+    * ``semantic_degraded: true`` -- the same verdict stated explicitly.
+
+    It PASSES on a semantic lane with zero hits: a fresh brain legitimately has nothing to
+    recall, and ``hybrid``/``semantic_only`` still proves a tier answered. It also passes when
+    the payload carries no ``recall_mode`` at all only if nothing marks it degraded -- an older
+    binary predating the field must not sink a good cell on our account.
+
+    Parsing is ``grep -E`` on the compact JSON serde emits, so the check needs no ``jq`` and no
+    interpreter in the task image.
     """
+    out = "/tmp/jack-memory-smoke.out"
+    # One failure path, so every reason names itself and dumps the same evidence. No `jq`:
+    # `grep -oE` on the compact JSON serde emits is enough, and the task image may have neither.
+    fail = (
+        f"_fail() {{ echo \"jack memory smoke: the memory tier is BROKEN in this cell"
+        f" (#697): $1\" >&2; grep -oE '\"recall_mode\"[[:space:]]*:[[:space:]]*\"[a-z_]+\"'"
+        f" {out} >&2 || true; tail -n 5 {out} >&2 || true; exit 1; }}; "
+    )
     return (
         "set -uo pipefail; "
-        f'if timeout {SMOKE_PROBE_TIMEOUT_SEC} jack --sage-recall {shlex.quote(probe)} '
-        ">/tmp/jack-memory-smoke.out 2>&1; then "
-        '  echo "jack memory smoke: recall answered (empty is a pass)"; '
-        "else "
-        '  echo "jack memory smoke: the memory tier is BROKEN in this cell (#697):" >&2; '
-        "  tail -n 5 /tmp/jack-memory-smoke.out >&2 || true; "
-        "  exit 1; "
-        "fi"
+        + fail
+        + f"if timeout {SMOKE_PROBE_TIMEOUT_SEC} jack --sage-recall {shlex.quote(probe)} --json"
+        f" > {out} 2>&1; then :; else _fail \"the recall probe exited non-zero\"; fi; "
+        # Provably broken: the product itself says recall ran the text lane, or says it degraded.
+        + f"if grep -qE '\"recall_mode\"[[:space:]]*:[[:space:]]*\"keyword_only\"' {out}; then "
+        + '_fail "recall ran on the keyword-only lane, so no semantic tier answered"; fi; '
+        + f"if grep -qE '\"semantic_degraded\"[[:space:]]*:[[:space:]]*true' {out}; then "
+        + '_fail "the node reported semantic_degraded"; fi; '
+        # Positive evidence, so a pass states what it measured rather than only what it lacked.
+        + f"if _m=$(grep -oE '\"recall_mode\"[[:space:]]*:[[:space:]]*\"(hybrid|semantic_only)\"'"
+        f" {out}); then "
+        + 'echo "jack memory smoke: recall answered on a semantic lane (empty is a pass): $_m"; '
+        + "else echo \"jack memory smoke: recall answered, no recall_mode reported"
+        ' (empty is a pass)\"; fi'
     )
 
 
@@ -771,6 +880,73 @@ def _selftest() -> int:
         check("fix-code-vulnerability timeout", seen.get("fix-code-vulnerability"), 900.0)
     else:
         print("skip task.toml checks (set JACK_TB_TASK_CACHE to a harbor task cache to run them)")
+
+    # 5. #697 follow-up: the embedder is supplied, not merely forwarded. These fail on the
+    # pre-fix adapter, where `memory_env` copied only what the CALLER had exported -- and this
+    # job exports nothing -- so every cell ran "remote: not configured".
+    on = memory_env(no_memory=False, source={})
+    check(
+        "#697 memory ON supplies the full endpoint",
+        on.get("JACK_EMBED_URL"),
+        DEFAULT_EMBED_ORIGIN + "/v1/embeddings",
+    )
+    check("#697 memory ON supplies an embedder model", on.get("JACK_EMBED_MODEL"), DEFAULT_EMBED_MODEL)
+    # The node appends /v1/embeddings itself, so its base must be the ORIGIN ONLY.
+    check("#697 node gets the origin, not the endpoint", on.get("SAGE_EMBEDDING_BASE_URL"), DEFAULT_EMBED_ORIGIN)
+    check("SAGE_EMBEDDING_BASE_URL has no doubled path", "/v1/embeddings" in on.get("SAGE_EMBEDDING_BASE_URL", ""), False)
+    check("#697 node gets the model", on.get("SAGE_EMBEDDING_MODEL"), DEFAULT_EMBED_MODEL)
+    check("#697 node gets the dimension", on.get("SAGE_EMBEDDING_DIMENSION"), "1536")
+    check("#697 node gets the provider", on.get("SAGE_EMBEDDING_PROVIDER"), "openai-compatible")
+    check("_embed_origin strips the endpoint path", _embed_origin("http://h:9501/v1/embeddings"), "http://h:9501")
+    check("_embed_origin keeps a bare origin", _embed_origin("http://h:9501/"), "http://h:9501")
+    check(
+        "#697 caller JACK_EMBED_URL still wins",
+        memory_env(no_memory=False, source={"JACK_EMBED_URL": "http://caller/v1/embeddings"}).get(
+            "JACK_EMBED_URL"
+        ),
+        "http://caller/v1/embeddings",
+    )
+    check(
+        "#697 caller beats the TB2 override",
+        memory_env(
+            no_memory=False,
+            source={
+                "JACK_EMBED_URL": "http://caller/v1/embeddings",
+                OVERRIDE_EMBED_ORIGIN_ENV: "http://o",
+            },
+        ).get("JACK_EMBED_URL"),
+        "http://caller/v1/embeddings",
+    )
+    check(
+        "#697 TB2 override beats the default",
+        memory_env(no_memory=False, source={OVERRIDE_EMBED_MODEL_ENV: "other-embed"}).get(
+            "JACK_EMBED_MODEL"
+        ),
+        "other-embed",
+    )
+    # No default credential is invented: an absent key must stay absent.
+    check("#697 no default embedder key", "JACK_EMBED_API_KEY" in on, False)
+
+    off = memory_env(no_memory=True, source={})
+    check("#697 memory OFF switches the tier off", off.get(MEMORY_TIER_ENV), "off")
+    check(
+        "#697 memory OFF forwards no embedder",
+        any(n in off for n in ("JACK_EMBED_URL", "JACK_EMBED_MODEL")),
+        False,
+    )
+    # The managed-judge gate stays off in BOTH cases, or a passing embedder would license the
+    # 900 s sidecar download this job exists to avoid.
+    check("#697 gate off when memory ON", on.get("JACK_SAGE_MEMORY_GATE"), "off")
+    check("#697 gate off when memory OFF", off.get("JACK_SAGE_MEMORY_GATE"), "off")
+
+    # The smoke check must DISTINGUISH a degraded tier from an empty one; exit 0 alone did not.
+    smoke = memory_smoke_command()
+    check("#697 smoke asks for JSON", "--sage-recall" in smoke and "--json" in smoke, True)
+    check("#697 smoke fails on keyword_only", "keyword_only" in smoke, True)
+    check("#697 smoke fails on semantic_degraded", "semantic_degraded" in smoke, True)
+    check("#697 smoke accepts a semantic lane", "hybrid|semantic_only" in smoke, True)
+    # Executable end-to-end against stub binaries is what really proves it; do that against
+    # real `jack` stand-ins in the shell, not here.
 
     print()
     if failures:
