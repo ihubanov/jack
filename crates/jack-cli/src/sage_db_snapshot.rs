@@ -248,6 +248,35 @@ fn copy_one(from: &Path, to: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// #695: a FRESH data dir must make the start path a no-op, never abort it.
+    ///
+    /// The supervisor of the red pipeline flagged this as the suspected cause, so it is pinned at
+    /// the level the start path actually calls: `take_before_upgrade` returns `NotNeeded` and
+    /// creates NO `backups/` directory. `needs_snapshot` alone was not enough — the abort arm lives
+    /// in this function, and a fresh install that refused to start would be far worse than the
+    /// upgrade hazard the snapshot exists to prevent.
+    #[test]
+    fn a_fresh_data_dir_is_a_noop_start_not_an_abort() {
+        for (what, last) in [
+            ("no recorded version", None),
+            ("a recorded version", Some("v11.25.9")),
+        ] {
+            let home = tempfile_dir();
+            // No `sage.db`: this is a first start, exactly what the fresh-install tests drive.
+            let out = take_before_upgrade(&home, last, "v11.25.12", 1_767_225_600);
+            assert_eq!(
+                out,
+                Ok(Snapshot::NotNeeded),
+                "a fresh data dir ({what}) must not abort the start"
+            );
+            assert!(
+                !home.join("backups").exists(),
+                "a fresh start must not create a backups dir ({what})"
+            );
+            std::fs::remove_dir_all(&home).ok();
+        }
+    }
+
     #[test]
     fn a_fresh_install_needs_no_snapshot() {
         let tmp = tempfile_dir();
