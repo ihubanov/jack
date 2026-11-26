@@ -48,6 +48,8 @@ crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("http
 crates/jack-provider/src/wire.rs	            Some("[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)")	Test: expected egress-refusal message text
 crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://example.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress pass-through with a non-denylisted host
 crates/jack-provider/src/wire.rs	        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));	Test: constructs the `AnthropicWire` adapter against a loopback transport for the per-call-options encoder test (#640 B4)
+crates/jack-provider/src/wire.rs	        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));	Test: constructs the `AnthropicWire` adapter (the #640 stage-3 ordinary-turn thinking body check)
+crates/jack-provider/src/wire.rs	        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded))	Test: `AnthropicWire` loopback adapter — the #640 stage-3 run-mode body check
 crates/jack-provider/src/wire.rs	        let _plain_stream = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(plain))	Test: `AnthropicWire` loopback adapter — the `stream` side of the byte-identical body check (#640 B4)
 crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(with_none))	Test: `AnthropicWire` loopback adapter — the `CallOptions::NONE` side of the byte-identical body check (#640 B4)
 crates/jack-provider/src/wire.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter
@@ -68,10 +70,11 @@ crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transpor
 crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_retry_after_header_is_carried_into_the_error_text, #672)
 crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_status_without_a_retry_after_header_carries_no_hint, #672)
 # #398 added `pub mod markup;` to lib.rs; #325 re-landed live.rs. Both are text-stable here now.
-crates/jack-provider/src/lib.rs	    base_url_from_env, encode_request, AnthropicWire, ReplayTransport, SseDecoder, SseStream,	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
+crates/jack-provider/src/lib.rs	    base_url_from_env, encode_request, resolve_run_thinking, AnthropicWire, ReplayTransport,	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter (and the #640 stage-3 per-run mode resolver)
 crates/jack-provider/src/lib.rs	pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
 crates/jack-provider/src/lib.rs	pub const ADAPTER_NAMES: &[&str] = &[ADAPTER_ANTHROPIC, ADAPTER_OPENAI];	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
-crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => Ok(Box::new(AnthropicWire::with_transport(base_url, transport))),	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter
+crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => Ok(Box::new(	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter — #640 stage 3 applies the run's thinking mode
+crates/jack-provider/src/lib.rs	            AnthropicWire::with_transport(base_url, transport).with_thinking(thinking),	The `AnthropicWire` dispatch arm carrying the run's per-run thinking mode (#640 stage 3)
 crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => {	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
 
 crates/jack-sage/src/wire.rs	pub const OBSERVED_PROVIDER: &str = "beast-sage";	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept). External-system identifier, not our naming (#242 ruling 2).
