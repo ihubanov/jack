@@ -685,6 +685,97 @@ const CAP_RETRY_MAX_TOKENS: u32 = 64_000;
 /// says where the real output is.
 const MONITOR_WINDOWS_KEPT: usize = 3;
 
+/// #695: how many tool calls after a recovery steer may still decide whether it worked.
+///
+/// The witness cannot be known at the line that makes the choice, so the verdict is deferred and
+/// bounded. Three is the smallest window that admits both shapes the rule names — the model
+/// **retries** the failed call (one call) and the model **moves on to new work** (a read, then the
+/// write that replaces the one that failed) — while staying small enough that a success later in
+/// the run cannot be credited to a steer it did not follow. A wider window would let an unrelated
+/// win minutes later be booked as this choice's outcome, which is the confound the signal exists
+/// to avoid.
+const RECOVERY_PROGRESS_WINDOW: u32 = 3;
+
+/// #695: the run's open `choice_outcome` witnesses — the deferred half of the recovery choice.
+///
+/// A recovery `Choice` is journalled the instant it is picked, but "did that steer work?" is only
+/// answerable from the calls that FOLLOW it, so the question is carried here and settled on each
+/// later call ([`jack_graph::PendingOutcome::observe`] holds the rule). Every resolution appends
+/// one [`jack_graph::GraphEvent::ChoiceOutcome`] to the same journal the `Choice` went to, beside
+/// it, so a replay reconstructs both halves.
+///
+/// The drop is load-bearing: a run that ends — any of the loop's many exits, including an `?` —
+/// with a witness still open resolves it `progressed: false`, because the rule's second clause is
+/// "or the run ends failed". Without it exactly the runs that failed to act on the steer would be
+/// the ones missing an outcome, biasing the signal toward the choices that happened to be
+/// followed by a success somewhere.
+struct PendingOutcomes {
+    pending: Vec<jack_graph::PendingOutcome>,
+    journal: Option<jack_graph::Journal>,
+}
+
+impl PendingOutcomes {
+    fn new(journal: Option<jack_graph::Journal>) -> Self {
+        Self {
+            pending: Vec::new(),
+            journal,
+        }
+    }
+
+    /// Whether any witness is still open. The per-call classification is skipped when not.
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Start watching a recovery choice. Nothing is written until it resolves.
+    fn watch(&mut self, seq: u64, failure: &str) {
+        self.pending.push(jack_graph::PendingOutcome::new(
+            seq,
+            failure,
+            RECOVERY_PROGRESS_WINDOW,
+        ));
+    }
+
+    /// Judge every open witness against one tool call's failure tag (`None` when it succeeded).
+    fn observe(&mut self, failure: Option<&str>) {
+        let mut resolved = Vec::new();
+        let mut still_open = Vec::with_capacity(self.pending.len());
+        for mut pending in self.pending.drain(..) {
+            match pending.observe(failure) {
+                Some(progressed) => resolved.push(pending.resolved(progressed)),
+                None => still_open.push(pending),
+            }
+        }
+        self.pending = still_open;
+        self.write(&resolved);
+    }
+
+    /// Append one record per resolved outcome, with the same best-effort contract as the `Choice`
+    /// append: a journal that cannot be written must not end the run.
+    fn write(&self, outcomes: &[jack_graph::ChoiceOutcome]) {
+        let Some(journal) = self.journal.as_ref() else {
+            return;
+        };
+        for outcome in outcomes {
+            let _ = journal.append(&jack_graph::GraphEvent::ChoiceOutcome {
+                seq: outcome.seq,
+                progressed: outcome.progressed,
+            });
+        }
+    }
+}
+
+impl Drop for PendingOutcomes {
+    fn drop(&mut self) {
+        let abandoned: Vec<jack_graph::ChoiceOutcome> = self
+            .pending
+            .drain(..)
+            .map(jack_graph::PendingOutcome::abandoned)
+            .collect();
+        self.write(&abandoned);
+    }
+}
+
 /// The prefix that identifies a monitor window's text block in the lead's history (#564).
 ///
 /// Must stay in step with `monitor_relay::render`, which is the only writer of this shape.
@@ -4236,6 +4327,10 @@ impl Agent {
         // property of the run — a per-round counter would report 0 on every failure and the lesson's
         // repeat-number would never be addressable.
         let mut recovery_asked: u32 = 0;
+        // #695: the deferred half of the recovery choice — what became of each steer, judged from
+        // the tool calls that follow it (see `PendingOutcomes`). Run-scoped for the same reason
+        // `recovery_asked` is: a steer issued in one round is settled by a call in the next.
+        let mut recovery_pending = PendingOutcomes::new(self.graph_journal.clone());
         // #647 (§A.3): how many turn-end refusals this run has already handed back to the model.
         // It replaces the old `blocked_once` bool, which could only say "has it been refused yet":
         // the budget is the run's (`verify.max_refusals`), the refusal text names the counter, and a
@@ -5402,6 +5497,22 @@ impl Agent {
                     } else {
                         String::new()
                     };
+                    // #695: settle any recovery steer this call answers. Asked per call, once the
+                    // call's own outcome is known, because the rule is about what FOLLOWS a steer:
+                    // the same failure recurring means the steer did not work, a success means it
+                    // did, and a different failure is no evidence either way — see
+                    // `jack_graph::PendingOutcome::observe`.
+                    //
+                    // The tag is `classify`'s, which is also the one the #640 recovery block below
+                    // records as the steer's failure, so the two sides of the comparison are the
+                    // same function. Guarded by `is_empty` so a run with no recovery choice pays
+                    // nothing, and so the #680 debug field keeps its own stamped-aware class.
+                    if !recovery_pending.is_empty() {
+                        let tag = out
+                            .is_error
+                            .then(|| crate::tool_failure::classify(&out.content).tag());
+                        recovery_pending.observe(tag.as_deref());
+                    }
                     if let Some(started) = call_started {
                         // #680: and WHAT was run, for `Bash` only. #501's constraint (a tool input
                         // can hold a credential) is kept by `redact_for_log`, which masks every
@@ -5505,6 +5616,12 @@ impl Agent {
                                         Box::new(consultation.record.clone()),
                                     ));
                                 }
+                                // #695: the record says what was picked; it cannot say whether
+                                // the pick worked. That question needs the calls that follow, so
+                                // the choice is opened as a pending witness here and settled by
+                                // the loop below — `RECOVERY_PROGRESS_WINDOW` calls, or sooner on
+                                // a recurrence of this same failure, or at the run's end.
+                                recovery_pending.watch(consultation.record.seq, &failure);
                                 recovery_asked = recovery_asked.saturating_add(1);
                             }
                         }

@@ -51,6 +51,13 @@ pub const RESTORED_TODOS_HEADER: &str = "Your task list, restored from the persi
 /// across resumes.
 pub const GOAL_ID: &str = "goal";
 
+/// The journal `t` tag of a [`GraphEvent::ChoiceOutcome`] line (#695).
+///
+/// Spelled once so the writer ([`GraphEvent::to_value`]) and the reader
+/// ([`GraphEvent::from_value`]) cannot drift: a tag that is only ever written is a record that
+/// never replays, and a replay is the whole reason the outcome is journalled at all.
+pub const CHOICE_OUTCOME_TAG: &str = "choice_outcome";
+
 use serde_json::{json, Value};
 
 // §5: claiming a subtask — the CAS that sets `running`, the lease that keeps it alive, and the
@@ -236,6 +243,18 @@ pub enum GraphEvent {
     /// `GraphEvent` — including the hot `Node`/`State` ones — pay for it in both size and
     /// `clippy::large_enum_variant`.
     Choice(Box<ChoiceRecord>),
+    /// What happened AFTER a choice was made (#695): the witness the choice record cannot carry.
+    ///
+    /// A [`ChoiceRecord`] is written at the instant of the pick, and whether that pick actually
+    /// worked only becomes knowable some calls later. Keeping the two records separate is what
+    /// lets the steer be judged at all: a `seq` with **no** outcome is the truthful "we never
+    /// found out", never a `false` counted silently against the lesson.
+    ChoiceOutcome {
+        /// The `seq` of the [`ChoiceRecord`] this resolves.
+        seq: u64,
+        /// Whether the action the choice steered to actually progressed.
+        progressed: bool,
+    },
 }
 
 impl GraphEvent {
@@ -259,6 +278,9 @@ impl GraphEvent {
             // The record renders itself: `ChoiceRecord::to_value` writes the `t` tag, because the
             // choice object IS the journal line and its own parser is the one that reads it back.
             Self::Choice(record) => record.to_value(),
+            Self::ChoiceOutcome { seq, progressed } => {
+                json!({"t": CHOICE_OUTCOME_TAG, "seq": seq, "progressed": progressed})
+            }
         }
     }
 
@@ -343,7 +365,132 @@ impl GraphEvent {
                 Ok(Self::Round { n })
             }
             "choice" => Ok(Self::Choice(Box::new(ChoiceRecord::from_value(v)?))),
+            CHOICE_OUTCOME_TAG => {
+                let seq = v
+                    .get("seq")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| malformed("choice_outcome: no `seq`"))?;
+                let progressed = v
+                    .get("progressed")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| malformed("choice_outcome: no `progressed`"))?;
+                Ok(Self::ChoiceOutcome { seq, progressed })
+            }
             other => Err(malformed(&format!("unknown record `{other}`"))),
+        }
+    }
+}
+
+/// One resolved witness: what happened after the choice at `seq` was made (#695).
+///
+/// Separate from [`ChoiceRecord`] rather than a field on it, because the two facts arrive at
+/// different times: the pick is known the instant it is made, the outcome only after later tool
+/// calls have played out. Folding the outcome back into the choice would mean rewriting a
+/// journalled line, which an append-only journal cannot do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChoiceOutcome {
+    /// The `seq` of the [`ChoiceRecord`] this resolves.
+    pub seq: u64,
+    /// Whether the action the choice steered to actually progressed.
+    pub progressed: bool,
+}
+
+/// How the recovery-progress witness is judged (#695): one pending outcome per recovery choice,
+/// resolved by the tool calls that follow it.
+///
+/// The rule, verbatim: *progressed = the call made after the steer succeeded (or the run moved on
+/// to new work) within the next N tool calls; not progressed = the same failure recurs or the run
+/// ends failed.*
+///
+/// It lives here, in the pure form, so the rule can be unit-tested without driving the agent loop
+/// and so `jack-core`'s loop only has to feed it (call outcome, failure tag) and act on the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOutcome {
+    /// The `seq` of the choice being watched.
+    seq: u64,
+    /// The failure tag that made the choice necessary — the one recurrence of which resolves
+    /// `progressed: false`.
+    failure: String,
+    /// How many more tool calls may still resolve it.
+    calls_left: u32,
+}
+
+impl PendingOutcome {
+    /// Open a witness for `seq`, watching for a recurrence of `failure`.
+    #[must_use]
+    pub fn new(seq: u64, failure: impl Into<String>, window: u32) -> Self {
+        Self {
+            seq,
+            failure: failure.into(),
+            calls_left: window,
+        }
+    }
+
+    /// The choice this witness resolves.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// How many tool calls are still left in the window.
+    #[must_use]
+    pub fn calls_left(&self) -> u32 {
+        self.calls_left
+    }
+
+    /// Feed one observed tool call and say whether this witness is now resolved.
+    ///
+    /// `failure` is the call's failure tag (`None` when it succeeded).
+    ///
+    /// - The **same** failure recurring resolves it at once as `false`: the steer did not work, and
+    ///   waiting out the window would only delay a verdict already known.
+    /// - A **success** resolves it as `true`: the model retried the failed call and it worked, or
+    ///   moved on to new work that worked. Either way an action after the steer made progress.
+    /// - A **different** failure is *not* evidence about the steer. It stays unresolved and only
+    ///   spends a call, because a second unrelated tool failing says nothing about the option the
+    ///   steer named.
+    /// - When the window is spent the verdict is `false`: calls followed and nothing worked.
+    ///
+    /// `None` means "keep waiting" — the caller keeps the witness and asks again next call.
+    pub fn observe(&mut self, failure: Option<&str>) -> Option<bool> {
+        match failure {
+            Some(tag) if tag == self.failure => {
+                self.calls_left = 0;
+                Some(false)
+            }
+            None => {
+                self.calls_left = 0;
+                Some(true)
+            }
+            Some(_) => {
+                self.calls_left = self.calls_left.saturating_sub(1);
+                if self.calls_left == 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The run ended with this witness still open, so its choice never saw a success.
+    ///
+    /// Not a modelled call: this is the *no* branch of "the run moved on to new work", recorded so
+    /// a resolved choice is never indistinguishable from one the run abandoned.
+    #[must_use]
+    pub fn abandoned(self) -> ChoiceOutcome {
+        ChoiceOutcome {
+            seq: self.seq,
+            progressed: false,
+        }
+    }
+
+    /// Consume the witness as a resolved outcome.
+    #[must_use]
+    pub fn resolved(self, progressed: bool) -> ChoiceOutcome {
+        ChoiceOutcome {
+            seq: self.seq,
+            progressed,
         }
     }
 }
@@ -381,6 +528,10 @@ pub struct Graph {
     /// like the rest: appended, folded, and replayed, so a run can answer "which choice did I make
     /// and which lesson pushed it" from the journal alone (§10.1, §10.3).
     choices: Vec<ChoiceRecord>,
+    /// The `choice_outcome` records, in applied order (#695). The witness a `ChoiceRecord` cannot
+    /// carry: what became of the action the choice steered to. One entry per RESOLVED choice, so
+    /// a `seq` with no entry is "not known yet", which is distinct from a resolved `false`.
+    choice_outcomes: Vec<ChoiceOutcome>,
 }
 
 impl Graph {
@@ -426,6 +577,14 @@ impl Graph {
             // edge or a state. Nothing here can fail, which is why an absent pointer and a pick
             // by code need no special record shape.
             GraphEvent::Choice(record) => self.choices.push((**record).clone()),
+            // Same rule as the choice: an outcome is a witness about the graph, never a node, an
+            // edge or a state. It resolves an existing `seq` and nothing else, so it cannot fail.
+            GraphEvent::ChoiceOutcome { seq, progressed } => {
+                self.choice_outcomes.push(ChoiceOutcome {
+                    seq: *seq,
+                    progressed: *progressed,
+                })
+            }
         }
         Ok(())
     }
@@ -574,6 +733,29 @@ impl Graph {
     #[must_use]
     pub fn choices(&self) -> &[ChoiceRecord] {
         &self.choices
+    }
+
+    /// Every resolved `choice-outcome` witness, in the order the journal applied them (#695).
+    ///
+    /// Replayable in the same sense [`Self::choices`] is: the same `choice_outcome` lines fold back
+    /// into the same list. One entry per resolved choice — an unresolved `seq` is simply absent,
+    /// which is what lets part B tell "never found out" from "found out, and it failed".
+    #[must_use]
+    pub fn choice_outcomes(&self) -> &[ChoiceOutcome] {
+        &self.choice_outcomes
+    }
+
+    /// The outcome recorded for `seq`, if that choice has been resolved yet.
+    ///
+    /// The lookup part B needs: "did the steer that produced choice N actually work?". `None` is
+    /// the honest answer while the witness is still pending or the run died before resolving it.
+    #[must_use]
+    pub fn choice_outcome(&self, seq: u64) -> Option<bool> {
+        self.choice_outcomes
+            .iter()
+            .rev()
+            .find(|outcome| outcome.seq == seq)
+            .map(|outcome| outcome.progressed)
     }
 
     /// The journal's live subtasks, rendered as the checklist a resumed session owes its model —
@@ -1202,5 +1384,184 @@ mod tests {
         let mut graph = Graph::default();
         graph.apply(&node("g", NodeKind::Goal)).expect("goal");
         assert!(graph.choices().is_empty());
+    }
+
+    /// #695: the outcome record survives its own wire form in BOTH directions. A `false` is the
+    /// one worth asserting explicitly — a parser that defaulted `progressed` would read every
+    /// failure back as a success.
+    #[test]
+    fn a_choice_outcome_round_trips_through_its_wire_form() {
+        for progressed in [true, false] {
+            let event = GraphEvent::ChoiceOutcome { seq: 7, progressed };
+            let wire = event.to_value();
+            assert_eq!(wire["t"], Value::from(CHOICE_OUTCOME_TAG), "{wire}");
+            assert_eq!(GraphEvent::from_value(&wire).expect("parse"), event);
+        }
+    }
+
+    /// A `choice_outcome` line missing its verdict is malformed, not a defaulted `false`: an
+    /// absent verdict and a failed steer must never read the same.
+    #[test]
+    fn a_choice_outcome_without_its_verdict_is_malformed() {
+        let refused = GraphEvent::from_value(&json!({"t": CHOICE_OUTCOME_TAG, "seq": 1}));
+        assert!(
+            matches!(refused, Err(GraphError::Malformed(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// #695: `apply` records the outcome without touching the task graph, and the accessor both
+    /// returns the log and answers the "outcome for seq N" lookup part B needs.
+    #[test]
+    fn apply_records_a_choice_outcome_and_the_accessor_reads_it_back() {
+        let mut graph = Graph::default();
+        graph.apply(&node("g", NodeKind::Goal)).expect("goal");
+        graph
+            .apply(&GraphEvent::ChoiceOutcome {
+                seq: 3,
+                progressed: true,
+            })
+            .expect("outcome");
+
+        assert_eq!(
+            graph.choice_outcomes(),
+            &[ChoiceOutcome {
+                seq: 3,
+                progressed: true
+            }]
+        );
+        assert_eq!(graph.choice_outcome(3), Some(true));
+        // An unresolved seq is absent, not `false` — "we never found out" stays distinguishable.
+        assert_eq!(graph.choice_outcome(4), None);
+        // And it is not a node, an edge or a state.
+        assert_eq!(graph.nodes().count(), 1);
+        assert!(graph.edges().is_empty());
+        assert_eq!(graph.state("g"), None);
+    }
+
+    /// **#695's load-bearing test: a choice and its outcome both REPLAY.** The pick goes in, then
+    /// the witness about it; a fold of the journal must reproduce each, with the outcome still
+    /// attached to the same `seq`. If only `apply` held them, the "did the steer work?" question
+    /// after a resume would have no answer.
+    #[test]
+    fn a_choice_outcome_survives_the_journal_and_replays_with_its_choice() {
+        let dir = scratch("outcome-replay");
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let record = ChoiceRecord {
+            seq: 3,
+            ts: 1_700_000_000_123,
+            domain: "recovery".to_string(),
+            goal_id: GOAL_ID.to_string(),
+            generation: None,
+            options: Vec::new(),
+            completing: None,
+            prefilter: Prefilter {
+                passed: false,
+                survivors: 0,
+            },
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: Some(PickSource::DecisionCall),
+            fell_back: false,
+            decision_failed: false,
+            abstained: false,
+            abstain_reason: None,
+            calls: Calls {
+                directive: 0,
+                decision: 0,
+            },
+            prompt_tokens: 0,
+            output_tokens: 0,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
+        };
+
+        journal
+            .append(&GraphEvent::Choice(Box::new(record.clone())))
+            .expect("choice");
+        journal
+            .append(&GraphEvent::ChoiceOutcome {
+                seq: 3,
+                progressed: false,
+            })
+            .expect("outcome");
+
+        let folded = journal.replay().expect("replay");
+        assert_eq!(folded.choices(), std::slice::from_ref(&record));
+        assert_eq!(
+            folded.choice_outcomes(),
+            &[ChoiceOutcome {
+                seq: 3,
+                progressed: false
+            }]
+        );
+        assert_eq!(
+            folded.choice_outcome(3),
+            Some(false),
+            "the witness is still attached to the pick it judges"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #695: the progress rule, as a pure unit ------------------------------------------
+
+    /// The supervisor's rule: the SAME failure recurring means the steer did not work, and it is
+    /// known at once rather than after the window.
+    #[test]
+    fn the_same_failure_recurring_resolves_not_progressed() {
+        let mut pending = PendingOutcome::new(1, "nonzero_exit", 3);
+        assert_eq!(pending.observe(Some("nonzero_exit")), Some(false));
+        assert!(!pending.resolved(false).progressed);
+    }
+
+    /// A later SUCCESS is progress: the model retried the call and it worked, or moved on to work
+    /// that worked.
+    #[test]
+    fn a_later_success_resolves_progressed() {
+        let mut pending = PendingOutcome::new(1, "nonzero_exit", 3);
+        assert_eq!(pending.observe(None), Some(true));
+    }
+
+    /// A DIFFERENT tool failing says nothing about the steer, so it must NOT resolve `false`.
+    /// This is the one branch the rule is easy to get wrong: a second unrelated failure has to
+    /// spend a call and leave the verdict open.
+    #[test]
+    fn a_different_failure_does_not_resolve_not_progressed() {
+        let mut pending = PendingOutcome::new(1, "nonzero_exit", 3);
+        assert_eq!(pending.observe(Some("permission")), None);
+        assert_eq!(pending.calls_left(), 2, "the window was spent by one call");
+        assert_eq!(pending.observe(Some("timeout")), None);
+        assert_eq!(
+            pending.observe(Some("not_found")),
+            Some(false),
+            "window spent"
+        );
+    }
+
+    /// Nothing worked inside the window, so the verdict is `false` — a bounded wait, so a
+    /// pending witness can never outlive the run that could still resolve it.
+    #[test]
+    fn window_expiry_resolves_not_progressed() {
+        let mut pending = PendingOutcome::new(9, "nonzero_exit", 3);
+        assert_eq!(pending.observe(Some("other")), None);
+        assert_eq!(pending.observe(Some("other")), None);
+        assert_eq!(pending.observe(Some("other")), Some(false));
+    }
+
+    /// A run that ends with witnesses still open resolves them `false`: it ended without the
+    /// success the rule asks for.
+    #[test]
+    fn a_run_ending_pending_resolves_not_progressed() {
+        let pending = PendingOutcome::new(4, "nonzero_exit", 3);
+        assert_eq!(
+            pending.abandoned(),
+            ChoiceOutcome {
+                seq: 4,
+                progressed: false
+            }
+        );
     }
 }
