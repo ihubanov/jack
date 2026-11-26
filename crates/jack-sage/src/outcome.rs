@@ -42,8 +42,17 @@
 //!
 //! * `hurt` goes **only** to the lesson whose directive removed or picked the option the attempt
 //!   actually took, when the attempt failed;
-//! * `helped` goes **only** to that same lesson, when the attempt progressed;
+//! * `helped` goes **only** to the lesson whose directive **picked** that option — a followed
+//!   `PREFER` naming the option a decision call chose — when the attempt progressed;
 //! * **every** other recalled lesson is [`MemoryOutcome::Unused`] — never `hurt`.
+//!
+//! The two directions are deliberately **asymmetric**: a removal is *blame-capable* but **not
+//! credit-capable**. A removal can explain a failure — when code is left the last remaining option
+//! (§7.4.4) the removals did determine the table — but a success on that survivor is not the
+//! removal's doing, so it earns no credit. Getting this wrong let every honoured `AVOID` collect
+//! `helped` on successes it never picked; the node's ranking then promoted the AVOIDs, the lesson
+//! set degenerated into DON'Ts, and on `claude-local-dev` Qwen's recovery collapsed from 58 to 14
+//! of 120. An honoured `AVOID` may therefore earn `hurt`, and **never** `helped`.
 //!
 //! A failed attempt may have obeyed two lessons; exactly the decisive one is blamed. The decisive
 //! lesson is derived from what the harness already records at resolution time — which lessons were
@@ -106,7 +115,12 @@ pub const PER_AGENT_OUTCOME_CAP: u32 = 5;
 /// and demonstrably did not decide the path taken is what teaches the ranking to stop surfacing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryOutcome {
-    /// This memory's directive decided the option taken, and that choice led on to progress.
+    /// This memory's directive **picked** the option taken — a followed `PREFER` the decision call
+    /// chose — and that choice led on to progress.
+    ///
+    /// Deliberately narrower than [`Self::Hurt`]: a removal is blame-capable but NOT credit-capable.
+    /// A success on the removals' survivor was not the removal's doing, so an honoured `AVOID` never
+    /// earns `helped`; crediting it made the lesson set degenerate into DON'Ts (#695).
     Helped,
     /// This memory's directive decided the option taken, and that choice led to the failure.
     ///
@@ -318,33 +332,59 @@ pub struct ChoiceResolution {
     pub pick: Option<String>,
     /// Who picked it — the one fact that decides whether a lesson can be the cause of the choice.
     pub picked_by: PickedBy,
-    /// Whether the attempt made progress after this choice. `true` earns `helped`, `false` earns
-    /// `hurt`, and either way only for the decisive lesson.
+    /// Whether the attempt made progress after this choice. `true` earns `helped` — but only for a
+    /// lesson that PICKED the option; `false` earns `hurt`, which a deciding removal may also take.
     pub progressed: bool,
 }
 
-/// Who determined the option taken, given the acts the harness recorded.
+/// Which way a verdict points, and therefore which acts of a lesson can carry it (#695).
+///
+/// The two directions are NOT symmetric, and that asymmetry is the whole point of this type:
+///
+/// * [`Self::Credit`] — a success can only be credited to the lesson that **picked** the option a
+///   decision call chose. A removal is not credit-capable: it shaped the table, but the survivor is
+///   precisely the option no removal touched, so it did not pick anything.
+/// * [`Self::Blame`] — a failure may be blamed on the picker OR on a removal when code is left the
+///   last remaining option, because there the removals really did determine the table.
+///
+/// Collapsing the two (one "who was decisive" query for both directions) is exactly the defect this
+/// crate was measured for: an honoured `AVOID` whose removal merely left code the last remaining
+/// option collected `helped` on a success it never picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// The attempt progressed: only a `PREFER` that picked the option can be credited.
+    Credit,
+    /// The attempt failed: a picker or a deciding removal can be blamed.
+    Blame,
+}
+
+/// Who determined the option taken, given the acts the harness recorded, **for `direction`**.
 ///
 /// Returns `None` when nobody can be shown to have caused the pick, and that is deliberate rather
 /// than a gap:
 ///
 /// * **Code decided** ([`PickedBy::CodeCompleted`], [`PickedBy::DomainDefault`]) — no directive
 ///   chose the path, so no lesson is credited for good or ill.
+/// * **A removal under [`Direction::Credit`]** — a removal never picked the option, so a success is
+///   not its doing. Ask for blame and the same removal can be the answer (see [`Direction`]).
 /// * **Two lessons claim the same pick** — the cause is not attributable to one directive. Two
 ///   removals can each drop a different sibling and leave one survivor, so no single directive
 ///   "removed ... the option that led to the failure". Blaming either is a guess, and a guess is
 ///   exactly the defect this requirement exists to remove. Ambiguity is therefore `unused` for
 ///   everyone, which cannot demote a correct lesson.
-fn decisive_lesson(resolution: &ChoiceResolution) -> Option<&ObeyedLesson> {
+fn decisive_lesson(resolution: &ChoiceResolution, direction: Direction) -> Option<&ObeyedLesson> {
     let pick = resolution.pick.as_deref()?;
+    // Only a failed choice may rest on a removal: code took the removals' survivor (§7.4.4), so
+    // the removals determined the table. A success has no such cause — a removal never picked.
+    let removal_explains =
+        direction == Direction::Blame && resolution.picked_by == PickedBy::CodeLastRemaining;
     let mut winners = resolution
         .lessons
         .iter()
         .filter(|lesson| match lesson.effect {
-            // Code was left with the removals' survivor: the removals determined the table.
-            DirectiveEffect::Removed => resolution.picked_by == PickedBy::CodeLastRemaining,
+            DirectiveEffect::Removed => removal_explains,
             // A decision call chose on the merits, so the cause is the lesson that argued FOR the
-            // option taken — never one that argued for another.
+            // option taken — never one that argued for another. The one credit-capable act.
             DirectiveEffect::Preferred => {
                 resolution.picked_by == PickedBy::DecisionCall
                     && lesson.names.as_deref() == Some(pick)
@@ -365,24 +405,32 @@ fn decisive_lesson(resolution: &ChoiceResolution) -> Option<&ObeyedLesson> {
 /// The rule, in the order it is applied:
 ///
 /// 1. **No option was taken** — nothing was caused, so every lesson is `unused`.
-/// 2. **A decisive lesson exists** — the one whose directive removed from, or picked, the option the
-///    attempt took. It alone is `hurt` when the attempt failed, `helped` when it progressed.
-/// 3. **Every other recalled lesson is `unused`** — never `hurt`. A lesson that was merely obeyed,
-///    or that stood without changing anything, did not cause the failure.
+/// 2. **The attempt progressed** — `helped` goes to the lesson that **picked** the option taken: a
+///    followed `PREFER` naming it, under [`PickedBy::DecisionCall`]. A removal is never credited,
+///    even when it narrowed the table to that option: it did not pick it.
+/// 3. **The attempt failed** — `hurt` goes to the decisive lesson, which may be either the picking
+///    `PREFER` or a removal that left code the last remaining option
+///    ([`PickedBy::CodeLastRemaining`]). A removal is blame-capable, unlike in step 2: there the
+///    removals really did determine the table.
+/// 4. **Every other recalled lesson is `unused`** — never `hurt`, never given credit for a choice
+///    it did not pick. A lesson that was merely obeyed, or that stood without changing anything,
+///    did not cause the outcome.
 ///
 /// The result is a [`Report`] per recalled memory, in the resolution's order and with one entry per
 /// memory. It is not filtered by the [`OutcomeLedger`]: that is what `admit` is for, and keeping the
 /// verdict separate from the budget is what lets both halves be tested on their own.
 #[must_use]
 pub fn attribute(resolution: &ChoiceResolution) -> Vec<Report> {
+    // Ask for the kind of cause the outcome can actually support: a success needs a real PICK (a
+    // removal can never earn `helped`), a failure may equally rest on a deciding removal.
+    let (direction, verdict_for_decisive) = if resolution.progressed {
+        (Direction::Credit, MemoryOutcome::Helped)
+    } else {
+        (Direction::Blame, MemoryOutcome::Hurt)
+    };
     // `decisive_lesson` already answers `None` when no option was taken, so a choice that caused
     // nothing needs no special case here: every lesson falls through to `unused`.
-    let decisive = decisive_lesson(resolution);
-    let verdict_for_decisive = if resolution.progressed {
-        MemoryOutcome::Helped
-    } else {
-        MemoryOutcome::Hurt
-    };
+    let decisive = decisive_lesson(resolution, direction);
     resolution
         .lessons
         .iter()
@@ -616,6 +664,119 @@ mod tests {
         let reports = attribute(&resolution);
         assert_eq!(verdict(&reports, "l-decisive"), MemoryOutcome::Helped);
         assert_eq!(verdict(&reports, "l-other"), MemoryOutcome::Unused);
+    }
+
+    /// **The defect this requirement fixes (#695).** An honoured `AVOID` removed X, a `PREFER`
+    /// picked Y, and Y worked. Only the `PREFER` PICKED, so only the `PREFER` is `helped`; the
+    /// `AVOID` is `unused`.
+    ///
+    /// The shape that was measured wrong: the removal left code the last remaining option, so the
+    /// removal was "decisive", and `progressed` then credited it `helped` for a success it never
+    /// picked. AVOIDs collected `helped` that way until they dominated the lesson set — on
+    /// `claude-local-dev` Qwen's recovery fell from 58/120 to 14/120.
+    ///
+    /// The assertions are deliberately discriminating: the `AVOID` is `unused` AND `assert_ne!` to
+    /// `helped`, so an implementation that merely stops blaming cannot pass vacuously; and the
+    /// `PREFER` must be `helped`, not merely "not hurt".
+    #[test]
+    fn a_success_credits_only_the_prefer_that_picked_and_never_the_avoid_that_removed() {
+        let resolution = ChoiceResolution {
+            lessons: vec![
+                obeyed("l-avoid", DirectiveEffect::Removed, Some("X")),
+                obeyed("l-prefer", DirectiveEffect::Preferred, Some("Y")),
+            ],
+            pick: Some("Y".into()),
+            picked_by: PickedBy::DecisionCall,
+            progressed: true,
+        };
+        let reports = attribute(&resolution);
+
+        // The PREFER picked Y and Y worked: it alone is credited.
+        assert_eq!(
+            verdict(&reports, "l-prefer"),
+            MemoryOutcome::Helped,
+            "the PREFER that picked the option that worked is the one credited `helped`"
+        );
+        assert_ne!(
+            verdict(&reports, "l-prefer"),
+            MemoryOutcome::Hurt,
+            "a success must never be reported as `hurt` for the lesson that picked it"
+        );
+        // The AVOID only removed a sibling: a removal is NOT credit-capable.
+        assert_eq!(
+            verdict(&reports, "l-avoid"),
+            MemoryOutcome::Unused,
+            "an honoured AVOID did not pick the option, so a success is not its credit"
+        );
+        assert_ne!(
+            verdict(&reports, "l-avoid"),
+            MemoryOutcome::Helped,
+            "a removal shaped the table but never picked: it must never earn `helped`"
+        );
+    }
+
+    /// **The regression guard for the measured defect (#695).** This is the shape the old code got
+    /// wrong: an honoured `AVOID` removed a sibling, code was left the last remaining option, and the
+    /// attempt then PROGRESSED. The old `decisive_lesson` treated the removal as decisive here and
+    /// `attribute` handed it `helped` — a success the removal did not pick. AVOIDs accumulated
+    /// `helped` that way, the ranking promoted them, and on `claude-local-dev` Qwen's recovery fell
+    /// from 58/120 to 14/120.
+    ///
+    /// The assertion is the minimal one that dies on the old code: on a SUCCESS, a removal is
+    /// `unused`, never `helped`. Flip `progressed` to `false` and the same removal IS blamed — see
+    /// `a_removal_decides_the_choice_when_code_took_the_last_remaining_option`, which must keep
+    /// passing. That pair is the whole asymmetry: blame-capable, not credit-capable.
+    #[test]
+    fn a_success_never_credits_the_removal_that_left_code_the_last_remaining_option() {
+        let resolution = ChoiceResolution {
+            lessons: vec![
+                obeyed("l-avoid", DirectiveEffect::Removed, Some("X")),
+                obeyed("l-silent", DirectiveEffect::Silent, None),
+            ],
+            pick: Some("Y".into()),
+            picked_by: PickedBy::CodeLastRemaining,
+            progressed: true,
+        };
+        let reports = attribute(&resolution);
+        assert_eq!(
+            verdict(&reports, "l-avoid"),
+            MemoryOutcome::Unused,
+            "the removal did not pick the option that worked, so it earns no credit"
+        );
+        assert_ne!(
+            verdict(&reports, "l-avoid"),
+            MemoryOutcome::Helped,
+            "a removal is blame-capable but never credit-capable — this is the measured defect"
+        );
+        assert_eq!(verdict(&reports, "l-silent"), MemoryOutcome::Unused);
+    }
+
+    /// The mirror on failure: the same shape with `progressed: false` blames the `PREFER` that
+    /// picked Y, and leaves the `AVOID` `unused` — it did not pick Y, so it did not cause this
+    /// failure either. (A removal CAN be blamed, but only when it decided the pick itself; see
+    /// `a_removal_decides_the_choice_when_code_took_the_last_remaining_option`.)
+    #[test]
+    fn a_failure_blames_the_prefer_that_picked_and_not_the_avoid_that_removed() {
+        let resolution = ChoiceResolution {
+            lessons: vec![
+                obeyed("l-avoid", DirectiveEffect::Removed, Some("X")),
+                obeyed("l-prefer", DirectiveEffect::Preferred, Some("Y")),
+            ],
+            pick: Some("Y".into()),
+            picked_by: PickedBy::DecisionCall,
+            progressed: false,
+        };
+        let reports = attribute(&resolution);
+        assert_eq!(
+            verdict(&reports, "l-prefer"),
+            MemoryOutcome::Hurt,
+            "the PREFER that picked the failing option takes the blame"
+        );
+        assert_eq!(
+            verdict(&reports, "l-avoid"),
+            MemoryOutcome::Unused,
+            "the AVOID did not pick Y, so it did not lead to this failure"
+        );
     }
 
     /// A `PREFER` that named an option the attempt did NOT take led nowhere: it can be neither
