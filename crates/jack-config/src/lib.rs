@@ -477,6 +477,78 @@ pub fn thinking_setting(layers: &SettingsLayers) -> Option<String> {
     None
 }
 
+/// The env name for the **lesson directory** (#640 stage 4): `JACK_LESSONS_DIR`.
+///
+/// A batch of headless trials is many processes, most in a fresh container (§12.6), so the arm's
+/// lessons must be found at a path the harness gives each run rather than only under the config
+/// home. Jack's own name, like every other knob.
+pub const LESSONS_DIR_KEYS: &[&str] = &["JACK_LESSONS_DIR"];
+
+/// The settings key naming the **lesson directory** (#640 stage 4).
+///
+/// The per-**run** form of [`LESSONS_DIR_KEYS`], for the same reason `thinking` exists: it makes the
+/// arm a property of the run, so two arms can be two runs of one binary against one mounted
+/// directory rather than two differently-provisioned processes. **Absent is the neutral state** — the
+/// run then resolves `JACK_LESSONS_DIR`, else the config home's own `lessons/`, so every existing
+/// invocation reads exactly where it read before.
+///
+/// Design note §12.6's first rule is why a *directory* and not a file: a batch mounts one directory
+/// into every trial, so the path is the only thing that must agree across containers.
+pub const LESSONS_SETTINGS_KEY: &str = "lessons";
+
+/// Resolve [`LESSONS_SETTINGS_KEY`] through the **established** settings precedence
+/// (`docs/spec/config/config-resolution.md` §2.1), highest first: **local**, then **project**, then
+/// **user**.
+///
+/// The managed layer's position is **not established** (§2.1) and is deliberately not consulted,
+/// the same rule `--dump-config` and the session-facts knobs already follow. A value that is empty
+/// or not a string is skipped rather than masking a real setting in the next layer, and a layer
+/// that will not parse contributes nothing: a broken settings file must not be able to relocate a
+/// run's lessons.
+#[must_use]
+pub fn lessons_setting(layers: &SettingsLayers) -> Option<String> {
+    for path in [&layers.local, &layers.project, &layers.user] {
+        if let Ok(Some(value)) = read_layer(path) {
+            if let Some(dir) = value.get(LESSONS_SETTINGS_KEY).and_then(Value::as_str) {
+                let dir = dir.trim();
+                if !dir.is_empty() {
+                    return Some(dir.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The env name for the **arm** a run belongs to (#640 stage 4): `JACK_REASONING_ARM`.
+///
+/// §12.6 rule 1 has a batch mount **one** lesson directory into every trial, so the directory
+/// cannot separate the arms inside it — the scope must. The arm name occupies the scope's `role`
+/// slot (§6.1), which is what keeps two arms' generations and numbers apart in the same file tree.
+pub const ARM_KEYS: &[&str] = &["JACK_REASONING_ARM"];
+
+/// The settings key naming the **arm** (#640 stage 4) — the per-run form of [`ARM_KEYS`].
+///
+/// Absent is the neutral state: the scope then falls back to the lane role (`JACK_SAGE_ROLE`), else
+/// `actor`, exactly as before this key existed.
+pub const ARM_SETTINGS_KEY: &str = "arm";
+
+/// Resolve [`ARM_SETTINGS_KEY`] through the established precedence (local, project, user).
+#[must_use]
+pub fn arm_setting(layers: &SettingsLayers) -> Option<String> {
+    for path in [&layers.local, &layers.project, &layers.user] {
+        if let Ok(Some(value)) = read_layer(path) {
+            if let Some(arm) = value.get(ARM_SETTINGS_KEY).and_then(Value::as_str) {
+                let arm = arm.trim();
+                if !arm.is_empty() {
+                    return Some(arm.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
 /// an empty value is skipped) lives in [`first_set`]; this only supplies the env getter.
