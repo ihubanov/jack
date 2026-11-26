@@ -186,6 +186,20 @@ pub const ENV_REASONING_DIRECTIVE_MS: &str = "JACK_REASONING_DIRECTIVE_MS";
 /// teaches.
 pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
 
+/// #640 note 36788: the BEHAVIOUR switch for the inert consult — arm the decision call on a
+/// directive-less choice. Default **off**, and separate from the recording, which is unconditional.
+///
+/// The 41 % of recovery consults that produced nothing were the `WhenNoDirective::TodaysPath` path:
+/// no directive stood, so the domain handed the choice straight back to today's path and no decision
+/// call was ever made (§8.1 / N1). That skip is cheaper, but it is also why those points of the two
+/// A/B arms were the same run — the memory half was consulted and then did nothing with it.
+///
+/// Arming this makes the decision call on exactly those choices, with `(none)` as the instructions,
+/// which is the control arm the spec already scores. It is a behaviour change — it spends a call
+/// the run did not spend before and can pick where it picked nothing — so it ships **off** and the
+/// A/B that judges it varies this switch and nothing else.
+pub const ENV_REASONING_INERT_DECISION_CALL: &str = "JACK_REASONING_INERT_DECISION_CALL";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -230,6 +244,14 @@ pub struct ReasoningSettings {
     pub decision_ms: u64,
     /// The directive fan-out's ceiling in milliseconds ([`ENV_REASONING_DIRECTIVE_MS`]).
     pub directive_ms: u64,
+    /// #640 note 36788: arm the decision call on a choice where **no directive stood**, instead of
+    /// handing it back to today's path ([`ENV_REASONING_INERT_DECISION_CALL`]).
+    ///
+    /// The one switch in this struct that changes what a choice **picks** rather than what it
+    /// costs, which is why it is separate from `situation_match` and from the gate: the recording
+    /// of an inert consult is unconditional, and only the behaviour that would stop making one is
+    /// behind a switch. Off by default.
+    pub inert_decision_call: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -242,6 +264,7 @@ impl Default for ReasoningSettings {
             steer: SteerMode::Order,
             decision_ms: JACK_DECISION_TIMEOUT_MS,
             directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
+            inert_decision_call: false,
         }
     }
 }
@@ -278,6 +301,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_DIRECTIVE_MS) {
             settings.directive_ms = millis_or_default(&value, JACK_DIRECTIVE_TIMEOUT_MS);
+        }
+        if let Some(value) = get(ENV_REASONING_INERT_DECISION_CALL) {
+            settings.inert_decision_call = truthy(&value);
         }
         settings
     }
@@ -7806,6 +7832,7 @@ fn build_record(
     matched: &[MatchedLesson],
     verdict: &Verdict,
     spent: Spend,
+    named: Option<&'static str>,
 ) -> ChoiceRecord {
     let Spend {
         calls,
@@ -7841,7 +7868,40 @@ fn build_record(
         output_tokens,
         decision_ms_actual,
         decision_hit_ceiling,
+        // The arm that knows WHY names it (`named`); every other arm derives it, and the
+        // derivation answers `None` for a choice that produced something. Written here — one
+        // place, unconditional — rather than at the seven exits, so no arm can forget it and no
+        // arm can disagree with `is_inert`.
+        inert_reason: named
+            .map(str::to_string)
+            .or_else(|| derive_inert_reason(prefilter, verdict, &calls)),
     }
+}
+
+/// Why a choice produced nothing, when the arm itself did not name a reason.
+///
+/// Only reached by the two arms that can end with a decision call: the ordinary finish and the
+/// overrun. A choice made no decision call, and nothing stood, and nothing was picked, is the
+/// `WhenNoDirective::TodaysPath` skip; a choice that DID make the call and still picked nothing had
+/// its reply declined. Any arm that produced something answers `None`.
+///
+/// The recovery domain's measurements live here: #640 note 36788's 41 % is
+/// [`ChoiceRecord::INERT_NOTHING_RELEVANT`] and is exactly the case
+/// `JACK_REASONING_INERT_DECISION_CALL` makes the call for.
+fn derive_inert_reason(prefilter: Prefilter, verdict: &Verdict, calls: &Calls) -> Option<String> {
+    // Nothing was produced, so there is nothing for a reason to explain.
+    if verdict.pick.is_some() || !verdict.removed.is_empty() || !verdict.directives.is_empty() {
+        return Option::None;
+    }
+    // The pre-filter can be the whole answer on a path that reached here: with zero survivors the
+    // matching never ran, so "no directive stood" would name the symptom and not the cause.
+    if !prefilter.passed {
+        return Some(ChoiceRecord::INERT_PREFILTER.to_string());
+    }
+    if calls.decision > 0 {
+        return Some(ChoiceRecord::INERT_DECISION_DECLINED.to_string());
+    }
+    Some(ChoiceRecord::INERT_NOTHING_RELEVANT.to_string())
 }
 
 /// The reasoning agent's whole contribution to **one choice**: match, call, join, decide, record.
@@ -7910,6 +7970,7 @@ pub fn consult(
             &[],
             &verdict,
             Spend::default(),
+            Some(ChoiceRecord::INERT_CONFIGURATION),
         );
         return Some(Consultation {
             verdict,
@@ -7941,6 +8002,7 @@ pub fn consult(
             &[],
             &verdict,
             Spend::default(),
+            Some(ChoiceRecord::INERT_NO_CHOICE),
         );
         return Some(Consultation {
             verdict,
@@ -7966,6 +8028,7 @@ pub fn consult(
                     &[],
                     &verdict,
                     Spend::default(),
+                    Some(ChoiceRecord::INERT_RANKING_FAILED),
                 );
                 return Some(Consultation {
                     verdict,
@@ -8091,6 +8154,7 @@ pub fn consult(
                     decision_ms_actual,
                     decision_hit_ceiling,
                 },
+                Some(ChoiceRecord::INERT_JOIN_FAILED),
             );
             return Some(Consultation {
                 verdict,
@@ -8138,7 +8202,13 @@ pub fn consult(
     // stands or the domain says to ask anyway with `(none)` (§8.1, N1).
     let code_picked = verdict.pick.is_some();
     let standing = shown(&verdict);
-    let asks_without_directive = domain.when_no_directive == WhenNoDirective::DecisionCall;
+    // The domain's own policy, plus #640 note 36788's opt-in. The switch is OR-ed in rather than
+    // written into the domain because it is the ARM and not the domain: the recovery domain's
+    // declared `TodaysPath` is the behaviour the A/B is measuring AGAINST, so a run that wants the
+    // other rule has to say so, and the declaration must keep saying what the shipped default is.
+    // With the switch off this expression is unchanged, character for character in effect.
+    let asks_without_directive =
+        domain.when_no_directive == WhenNoDirective::DecisionCall || settings.inert_decision_call;
     let should_ask = domain.decides == Decides::DecisionCall
         && !code_picked
         && (!standing.is_empty() || asks_without_directive);
@@ -8258,6 +8328,9 @@ pub fn consult(
                     decision_ms_actual,
                     decision_hit_ceiling,
                 },
+                // No named reason: the overrun arm reaches the same two finishes as the ordinary
+                // one, so the derivation answers it exactly as it answers that arm.
+                Option::None,
             );
             return Some(Consultation {
                 verdict,
@@ -8285,6 +8358,7 @@ pub fn consult(
             decision_ms_actual,
             decision_hit_ceiling,
         },
+        Option::None,
     );
     Some(Consultation {
         verdict,
@@ -10730,6 +10804,7 @@ mod tests {
             output_tokens: 0,
             decision_ms_actual: Some(612),
             decision_hit_ceiling: true,
+            inert_reason: Option::None,
         };
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(
