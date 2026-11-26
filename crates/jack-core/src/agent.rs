@@ -2691,6 +2691,20 @@ pub struct Agent {
     shadow_phase: Option<jack_dynmem::ShadowPhase>,
     /// #303 S4: the mid-turn associative recall's once-per-turn latch and memo.
     mid_turn: Mutex<MidTurnRecall>,
+    /// #699 stage 1: the **memory prefetch**'s slot and its coalescing guard. Default-initialised and
+    /// never touched unless [`Self::with_memory_prefetch`] armed it *and* its switch resolved on, so
+    /// an unarmed agent's request assembly does not even take this lock.
+    companion: Mutex<CompanionState>,
+    /// #699 stage 1: the resolved prefetch switch, read **once** at construction
+    /// (`JACK_MEMORY_PREFETCH`, default OFF) — never re-read mid-session, so one session cannot be
+    /// half an arm.
+    memory_prefetch: bool,
+    /// #699 stage 1: whether [`Self::with_memory_prefetch`] was called. A **second**, independent
+    /// gate beside the switch, on purpose: the env var is process-wide, so without an explicit
+    /// arming call one process's environment would silently select the arm for every `Agent` built
+    /// in it — including the tests and sub-agents that must stay on the control path. The prefetch
+    /// is live only when this is set **and** the switch resolved on **and** a recall source exists.
+    prefetch_armed: bool,
     /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
     /// exactly the configured catalogue — the pre-#305 path, byte for byte.
     selector: Option<Arc<dyn ToolSelector>>,
@@ -2940,6 +2954,47 @@ struct MidTurnRecall {
     injected: std::collections::BTreeSet<String>,
 }
 
+/// #699 stage 1: the **memory prefetch**'s slot — the answer to a recall that was computed
+/// *before* the request that needs it was assembled.
+///
+/// The shape is `MidTurnRecall`'s, one level down: the memo there is rebuilt on the request path by
+/// [`Self::mid_turn_recall`]; this is the same answer, produced off the path by a worker thread and
+/// admitted only if it is still about the same cue.
+struct CompanionPrefetch {
+    /// The `cue_change_key` this result was computed for, **as the producer computed it**. The
+    /// reader never trusts it: it recomputes the key from the live messages and requires an exact
+    /// match, so a wrong producer key can only ever cause a miss.
+    key: String,
+    /// When the produce finished. Admission is bounded by age ([`COMPANION_STALE_MS`]).
+    at: Instant,
+    /// The answer, unrendered, exactly as [`Self::mid_turn_recall`] gets it from
+    /// `recall_for_request_anchored` — before the `prefix_ids` filter, which the reader re-applies
+    /// because that set can change between produce and admit.
+    items: Vec<jack_dynmem::RecalledItem>,
+}
+
+/// #699 stage 1: the prefetch's whole state, behind the existing `Mutex` idiom.
+///
+/// Two fields, and the difference between them is the liveness contract:
+///
+/// - `in_flight` is the **coalescing guard** and the latch risk. It is set by the launcher and
+///   cleared by a **publisher** (the thread wrote `ready`) or by the **reader** (`companion_take`)
+///   once the in-flight produce is older than the staleness bound. If it were only ever cleared by
+///   a publisher, a worker that overran, panicked, or was abandoned would leave it set and the
+///   companion would be dead silently for the rest of the session — which is the one real liveness
+///   risk in this design, so the reader owns the clear.
+/// - `ready` is the last completed answer, admitted or not. It is overwritten by the next publish,
+///   dropped at the turn boundary, and never read without a key and age check.
+#[derive(Default)]
+struct CompanionState {
+    /// The `cue_change_key` a worker is currently producing, if any. `None` when idle.
+    in_flight: Option<String>,
+    /// When the in-flight produce was launched, so the reader can age it out. `None` when idle.
+    in_flight_at: Option<Instant>,
+    /// The last completed prefetch. `None` before the first, and after every turn boundary.
+    ready: Option<CompanionPrefetch>,
+}
+
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
@@ -2972,6 +3027,11 @@ impl Agent {
             memory: None,
             shadow_phase: None,
             mid_turn: Mutex::new(MidTurnRecall::default()),
+            companion: Mutex::new(CompanionState::default()),
+            // #699 stage 1: OFF unless the operator armed it. Ending a request-assembly wait is a
+            // latency claim, so the shipped default is the control arm.
+            memory_prefetch: jack_config::memory_prefetch_from_env(),
+            prefetch_armed: false,
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
@@ -3491,6 +3551,27 @@ impl Agent {
     /// session id means the fold is inert.
     pub fn with_dynmem(mut self, recall: Box<dyn jack_dynmem::RecallDeps + Send + Sync>) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// #699 stage 1: arm the **memory prefetch** — move the mid-turn recall off the request-assembly
+    /// path without changing its answer.
+    ///
+    /// Armed beside [`Self::with_dynmem`] / [`Self::with_dynmem_recall`], and inert unless the
+    /// switch resolved on at construction (`JACK_MEMORY_PREFETCH`, default OFF) **and** a recall
+    /// source was armed: with either missing, every prefetch call site returns on its first line and
+    /// the request is byte-identical to the pre-#699 path.
+    ///
+    /// Nothing here changes *what* is recalled. The worker calls the same
+    /// `recall_for_request_anchored` with the same cue, the same anchors and the same
+    /// [`jack_dynmem::RecallOptions`] the sync path builds, and its answer is admitted only behind
+    /// the same filters. The one residual difference is store state between produce and admit, which
+    /// [`COMPANION_STALE_MS`] bounds.
+    pub fn with_memory_prefetch(mut self) -> Self {
+        // Two gates, both required: the operator's switch (resolved at construction) and this call.
+        // `recall` is checked at the call site instead of here, because builder order must not
+        // matter — `with_dynmem` may legitimately be called after this one.
+        self.prefetch_armed = true;
         self
     }
 
@@ -11392,6 +11473,27 @@ const MID_TURN_CAP: usize = 4;
 const MID_TURN_TRANSCRIPT_K: usize = 12;
 const MID_TURN_MIN_CUE_CHARS: usize = 8;
 const MID_TURN_CUE_CHARS: usize = 800;
+
+/// #699 stage 1: how long a prefetched recall may sit in the slot before it is **stale** — at or
+/// past this age the reader rejects it and pays today's sync cost instead.
+///
+/// The prefetch is launched at the round boundary and consumed by the very next request, so a
+/// healthy one is milliseconds to one recall old. A bound *below* the ~1.6 s call it replaces keeps
+/// the worst case at "discard a stale answer and pay today's cost", never "admit an answer about a
+/// meaningfully older store". It is also the **liveness** bound: the reader ages the in-flight
+/// produce out on the same number, so a worker that overran or panicked cannot latch the companion
+/// off for the rest of the session.
+const COMPANION_STALE_MS: u64 = 1_500;
+
+/// #699 stage 1: the wall-clock budget for one prefetch, on the #696 two-budget discipline — a
+/// budget on the attempt and a separate, slightly longer one on the reader's patience. The reader
+/// here never waits at all (it is a `try`-read, not a join), so the join side only has to be
+/// longer than the attempt for the ordinary ordering to hold.
+const COMPANION_LOOK_TIMEOUT_MS: u64 = 8_000;
+/// The reader's belt for a worker that ignores its own budget — see
+/// [`COMPANION_LOOK_TIMEOUT_MS`]. Unused by the non-blocking read, and kept named so the two-budget
+/// discipline is visible rather than implied.
+const COMPANION_JOIN_TIMEOUT_MS: u64 = COMPANION_LOOK_TIMEOUT_MS + 2_000;
 
 /// At most this many typed-link badges per recalled item, so a repetitive transcript cannot blow
 /// up the block (§13.7).
