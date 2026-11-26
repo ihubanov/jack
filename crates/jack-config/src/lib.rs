@@ -434,6 +434,45 @@ pub fn missing_tool_hint_from_env() -> bool {
     missing_tool_hint_enabled(env_first_set(MISSING_TOOL_HINT_KEYS).as_deref())
 }
 
+/// The one switch that arms **output observation** for long `Bash` calls (#696).
+///
+/// #696 measured 41 block-2 control trials: 173 tool calls (9.5%) failed on the wall-clock limit
+/// and burned 1,546.6 s doing so, and two of them were the agent's own `until` loops that sat
+/// silent for the full 600 s tool timeout (1,237.1 s, 4.6% of all wall clock) before failing with
+/// nothing to show. Nothing about waiting those 600 s helped: the command was never going to
+/// produce the thing it waited for.
+///
+/// The operator's ruling on the fix is **observe, do not pattern-match**: no silence timer and no
+/// grep or regex rule decides anything. Jack keeps a bounded tail of the call's live output plus
+/// cheap signals, looks at it on a backing-off schedule (never per chunk), and asks **Hunch** —
+/// Jack's own small judge, on the model route it is already configured with — whether to
+/// `continue`, `abort`, or `steer` the model. Code enforces the action; Hunch only picks it.
+///
+/// Off (unset, empty, or not truthy) is the exact pre-#696 path: no tail is kept, no look is
+/// scheduled and no model is asked.
+pub const BASH_OBSERVE_KEYS: &[&str] = &["JACK_BASH_OBSERVE"];
+
+/// Whether an explicit `JACK_BASH_OBSERVE` value turns output observation on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn bash_observe_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve output observation from the process environment (see [`BASH_OBSERVE_KEYS`]).
+///
+/// Read **once** per [`Bash`] construction, never re-read mid-session (#304's stability rule).
+#[must_use]
+pub fn bash_observe_from_env() -> bool {
+    bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
+}
+
 /// The settings key that selects the **actuator's `thinking` mode for one run** (#640 stage 3).
 ///
 /// Until this existed the mode could only come from `JACK_THINKING`, which is a *process*
@@ -678,6 +717,36 @@ mod tests {
             resolve_config_home(Some("  "), home),
             PathBuf::from("/home/u/.jack")
         );
+    }
+
+    /// #696: output observation is OFF unless explicitly truthy, exactly like every other Jack
+    /// switch. A typo must never enable a behaviour that spends model calls. Pure, so no test
+    /// mutates (or races on) the process environment.
+    #[test]
+    fn bash_observe_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("nonsense"),
+            Some("2"),
+            Some("30s"),
+        ] {
+            assert!(
+                !bash_observe_enabled(off),
+                "{off:?} must leave output observation OFF"
+            );
+        }
+        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+            assert!(
+                bash_observe_enabled(Some(on)),
+                "{on:?} must turn output observation ON"
+            );
+        }
     }
 
     #[test]
