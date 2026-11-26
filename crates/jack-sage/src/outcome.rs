@@ -51,7 +51,7 @@
 //! (§7.4.4) the removals did determine the table — but a success on that survivor is not the
 //! removal's doing, so it earns no credit. Getting this wrong let every honoured `AVOID` collect
 //! `helped` on successes it never picked; the node's ranking then promoted the AVOIDs, the lesson
-//! set degenerated into DON'Ts, and on `claude-local-dev` Qwen's recovery collapsed from 58 to 14
+//! set degenerated into DON'Ts, and in the local recovery harness the score collapsed from 58 to 14
 //! of 120. An honoured `AVOID` may therefore earn `hurt`, and **never** `helped`.
 //!
 //! A failed attempt may have obeyed two lessons; exactly the decisive one is blamed. The decisive
@@ -673,7 +673,7 @@ mod tests {
     /// The shape that was measured wrong: the removal left code the last remaining option, so the
     /// removal was "decisive", and `progressed` then credited it `helped` for a success it never
     /// picked. AVOIDs collected `helped` that way until they dominated the lesson set — on
-    /// `claude-local-dev` Qwen's recovery fell from 58/120 to 14/120.
+    /// in the local recovery harness the score fell from 58/120 to 14/120.
     ///
     /// The assertions are deliberately discriminating: the `AVOID` is `unused` AND `assert_ne!` to
     /// `helped`, so an implementation that merely stops blaming cannot pass vacuously; and the
@@ -719,7 +719,7 @@ mod tests {
     /// wrong: an honoured `AVOID` removed a sibling, code was left the last remaining option, and the
     /// attempt then PROGRESSED. The old `decisive_lesson` treated the removal as decisive here and
     /// `attribute` handed it `helped` — a success the removal did not pick. AVOIDs accumulated
-    /// `helped` that way, the ranking promoted them, and on `claude-local-dev` Qwen's recovery fell
+    /// `helped` that way, the ranking promoted them, and in the local recovery harness the score fell
     /// from 58/120 to 14/120.
     ///
     /// The assertion is the minimal one that dies on the old code: on a SUCCESS, a removal is
