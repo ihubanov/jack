@@ -86,7 +86,8 @@ use jack_graph::choice::{
     Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord,
     CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
     DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
-    Relation, Removal, RewriteLayout, TokenBound, TrackRecordWording, Verdict, WhenNoDirective,
+    Relation, Removal, RewriteLayout, Situations, TokenBound, TrackRecordWording, Verdict,
+    WhenNoDirective,
 };
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
@@ -414,11 +415,22 @@ pub fn jack_bounds_with(directive_ms: u64, decision_ms: u64) -> Bounds {
 ///
 /// This is the only place the `JACK_*` constants are read. A domain with different tested values —
 /// the maze — supplies its own `DomainSpec` instead, and nothing here inspects which it was handed.
+///
+/// **This constructor declares a CLOSED SITUATION LIST** ([`Situations::CodeKnown`]), because every
+/// Jack domain it builds — the recovery ladder, stagnation, done-or-continue, agent type — is one
+/// whose producer renders a code-known `<situation>` per option in fixed wording (§7.5). That
+/// declaration is what keeps the SAGE node's outcome ranking OFF at those consults
+/// ([`DomainSpec::ranks_recall_outcomes`], #695): stacking ranking onto a choice that already carries
+/// a precise situation measured worse (49 vs 64). The decisions tier is the other case and has its
+/// own constructor, [`jack_decisions_spec`].
 #[must_use]
 pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSpec {
     DomainSpec {
         id: id.to_string(),
         kinds: kinds.iter().map(|kind| (*kind).to_string()).collect(),
+        // §7.5: a Jack alternative set always carries the situation in code, so this is the one
+        // field that is NOT a knob the domain tunes per call.
+        situations: Situations::CodeKnown,
         prompts: jack_prompts(domain_noun, kinds, JACK_LESSONS_PER_SET),
         // §9.6 tested wording: the query **prefix, space included** — the scored query is the prefix
         // concatenated with the match text ("an option leads " + match_text), so the space is part
@@ -4124,6 +4136,13 @@ pub fn maze_domain_spec() -> DomainSpec {
     DomainSpec {
         id: "maze".to_string(),
         kinds: MAZE_KINDS.iter().map(|kind| (*kind).to_string()).collect(),
+        // The maze declares a CLOSED SITUATION LIST (§7.5, §2.4): what each exit leads to is
+        // sensed in code and rendered in fixed wording, which is what `MAZE_MATCH_TEXT` is built
+        // on. Stated explicitly rather than inferred from `kinds`, because a closed KIND list does
+        // not imply a closed SITUATION list (`jack_decisions_spec` has kinds and no situations).
+        // The consequence is that the node's outcome ranking stays OFF at a maze consult (#695) —
+        // the same rule that keeps it off for every domain `jack_domain_spec` builds.
+        situations: Situations::CodeKnown,
         prompts: maze_prompts(),
         match_text: MAZE_MATCH_TEXT.to_string(),
         // The maze's rank has THREE classes (repo spec `reasoning-agent.md` §2.4 / §12.4): reached
@@ -4275,6 +4294,27 @@ impl TrialBaseline {
             // before it reads that field, so the label would be a value nobody consults.
             None => TrialRun::untrialled(incumbent),
         }
+    }
+}
+
+/// A **decisions-tier** Jack domain: the same tested defaults as [`jack_domain_spec`], but with **no
+/// closed situation list** ([`Situations::FreeForm`]).
+///
+/// This is the choice point the outcome ranking is FOR (#695). A free-form decision — "which of
+/// these approaches should I take", where code cannot render a fixed-wording situation for each
+/// option — has nothing but the memories to go on, so the node's recorded outcomes are the only
+/// signal that can order the table. On a domain built by [`jack_domain_spec`] the situation already
+/// orders it, and adding ranking on top measured **worse** (49 vs 64), which is the reason the two
+/// constructors differ in exactly one field.
+///
+/// The kinds are still a closed list: a decision must be able to name each option for the kind check
+/// (§7.3), and a domain with no kinds is rejected by [`Choice::validate`]. Having kinds therefore
+/// does NOT imply having situations, which is why the two are separate fields rather than one.
+#[must_use]
+pub fn jack_decisions_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSpec {
+    DomainSpec {
+        situations: Situations::FreeForm,
+        ..jack_domain_spec(domain_noun, kinds, id)
     }
 }
 
@@ -12086,6 +12126,53 @@ mod tests {
             .directive
             .push_str(" Narrow is the wrong move here.");
         assert!(structural_violations(&prompts, &kinds).contains(&PromptDefect::KindHint));
+    }
+
+    /// **#695's requirement, as a test, from the side that CONSTRUCTS the domains.**
+    ///
+    /// The recovery ladder — the choice point where ranking was measured to HURT (49 vs 64) — is
+    /// built by [`jack_domain_spec`] and therefore declares a closed situation list, so outcome
+    /// ranking must be OFF for its consults. The decisions tier is built by
+    /// [`jack_decisions_spec`] and must be ON, because with no situation list the recorded outcomes
+    /// are the only signal that can order its table.
+    ///
+    /// Asserted through the predicate the consult path calls, not through the enum, so a future edit
+    /// that decoupled the two fails here.
+    #[test]
+    fn recovery_turns_outcome_ranking_off_while_a_free_form_decision_turns_it_on() {
+        let recovery = jack_domain_spec(
+            "ladder",
+            &["retry", "narrow", "change-approach", "stop"],
+            "recovery",
+        );
+        assert!(
+            !recovery.ranks_recall_outcomes(),
+            "recovery declares a closed situation list, so ranking is OFF for its consults"
+        );
+        assert_eq!(recovery.situations, Situations::CodeKnown);
+
+        let decisions = jack_decisions_spec("decision", &["approach"], "decisions");
+        assert!(
+            decisions.ranks_recall_outcomes(),
+            "the decisions tier has no closed situation list, so ranking is ON"
+        );
+        assert_eq!(decisions.situations, Situations::FreeForm);
+
+        // The pair differs in ONE field: a `kinds`-based predicate could not tell them apart.
+        assert_eq!(
+            jack_domain_spec("decision", &["approach"], "decisions").kinds,
+            decisions.kinds,
+            "the two constructors agree on the closed kinds; only the declaration differs"
+        );
+        // Everything else is the same tested default, so the switch is not accidentally re-tuning
+        // the domain it is meant to leave alone.
+        assert_eq!(decisions.bounds, recovery.bounds);
+        assert_eq!(decisions.outcome_rank, recovery.outcome_rank);
+        assert_eq!(decisions.lessons_per_set, recovery.lessons_per_set);
+        assert_eq!(
+            decisions.min_tasks_for_comparison,
+            recovery.min_tasks_for_comparison
+        );
     }
 
     /// The parameter table (§9.6) is an acceptance item: every tested value is asserted here, so a

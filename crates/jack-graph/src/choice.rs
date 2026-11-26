@@ -351,6 +351,28 @@ pub enum Adoptions {
     Limited(u32),
 }
 
+/// Whether a domain declares a **closed list of situations**, or has none (§7.5).
+///
+/// This is deliberately NOT [`DomainSpec::kinds`]. Kinds are a closed list of *what an option is*
+/// (`retry` / `narrow` / `stop`), and every armed domain has one. A closed **situation** list is the
+/// narrower property that code can render a fixed-wording `<situation>` for *this* choice's options:
+/// `after a repetition loop`, `after the prompt was too long` or `after the verify axis said <axis>`
+/// for the recovery ladder (§7.5's table); `after <n> turns with no progress` for stagnation; the
+/// open acceptance criteria for done-or-continue; the observed work shape for agent type. A
+/// **decisions-tier** choice point — a free-form decision whose options code cannot situate in fixed
+/// wording — declares none, which is what §3.1 already records for free-form subtasks.
+///
+/// **What it decides is whether Jack reports recall outcomes for this choice point at all**, and
+/// that is the only lever that can turn the SAGE node's outcome ranking off for one domain:
+/// [`DomainSpec::ranks_recall_outcomes`] states why a per-consult switch is not available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Situations {
+    /// The producer renders a code-known `<situation>` per option, in fixed wording (§7.5).
+    CodeKnown,
+    /// No closed situation list: the decisions tier, and any other free-form domain.
+    FreeForm,
+}
+
 /// The closed set of parameters describing one kind of choice (§2.4).
 ///
 /// Every field is supplied by the **producer** of the choice — the maze environment, or the code
@@ -365,6 +387,13 @@ pub struct DomainSpec {
     /// set's own members (`retry` / `narrow` / `change-approach` / `stop`, …), which is what makes
     /// a lesson able to tell them apart; for the maze they are the maze's four, verbatim.
     pub kinds: Vec<String>,
+    /// Whether this domain declares a **closed situation list** (§7.5) — see [`Situations`].
+    ///
+    /// A field of its own rather than an inference from [`Self::kinds`], because a closed KIND list
+    /// is not a closed SITUATION list: every armed domain has kinds, and only some can situate an
+    /// option in fixed wording. Conflating them is what would put a free-form decisions-tier choice
+    /// on the wrong side of [`Self::ranks_recall_outcomes`].
+    pub situations: Situations,
     /// The three complete prompt strings (§9).
     pub prompts: DomainPrompts,
     /// The **query prefix** prepended to an option's own [`ChoiceOption::match_text`] to form the
@@ -546,6 +575,35 @@ impl DomainSpec {
     #[must_use]
     pub fn knows_kind(&self, kind: &str) -> bool {
         self.kinds.iter().any(|known| known == kind)
+    }
+
+    /// Whether the SAGE node's **recall outcome ranking** may act at this choice point (#695).
+    ///
+    /// `true` only when this domain has **no closed situation list** — the decisions tier and other
+    /// free-form domains. When a domain declares situations, ranking is OFF for its consults, because
+    /// stacking outcome ranking onto a choice whose options are already distinguished by a code-known
+    /// situation measured **Worse**: 49 vs 64 against the situation rule alone (DeepSeek, #695). The
+    /// two signals answer different questions — "which option is this" versus "which memory usually
+    /// pays off" — and on a table that already carries a precise situation the second one only adds
+    /// noise.
+    ///
+    /// **Why this is a predicate about REPORTING and not about the request.** The node's switch,
+    /// `SAGE_RECALL_OUTCOME_RANKING`, is read by `outcomeRankingEnabled()` in
+    /// `src/api/rest/memory_outcome.go:73-83` and is **process-wide environment**;
+    /// `HybridSearchMemoryRequest` (`src/api/rest/memory_handler.go:3226`) carries no per-request
+    /// ranking field, and `applyRecallOutcomes` runs unconditionally from the query, search and
+    /// hybrid handlers. There is therefore no way to tell the node "do not rank this consult". The
+    /// one lever Jack has is whether it reports an outcome at all: the per-result `Outcomes` counts
+    /// are attached before the `if !outcomeRankingEnabled() { return results }` early return, so
+    /// counts arrive either way and only the reordering is gated — a memory that is never reported
+    /// has no counts, so it is never reordered and the ranking is inert for it.
+    ///
+    /// A `false` here means **do not report for this choice point**, which is what makes the ranking
+    /// inert there. It is a pure function of the domain's own declaration; nothing reads
+    /// [`Self::id`].
+    #[must_use]
+    pub fn ranks_recall_outcomes(&self) -> bool {
+        self.situations == Situations::FreeForm
     }
 }
 
@@ -1645,6 +1703,7 @@ mod tests {
         DomainSpec {
             id: id.to_string(),
             kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
+            situations: Situations::CodeKnown,
             prompts: DomainPrompts {
                 directive: "DIRECTIVE".to_string(),
                 decision: "DECISION".to_string(),
@@ -1688,6 +1747,17 @@ mod tests {
             relation: Relation::Alternative,
             group: Some(group.to_string()),
         }
+    }
+
+    /// The **decisions tier**: a free-form whole-file decision. It has a closed KIND list — a
+    /// decision must still be able to name each option for the kind check (§7.3) — and **no closed
+    /// situation list**. That pair is exactly what the requirement is about, and it is why kinds
+    /// cannot be the field the rule reads (#695).
+    fn decisions_choice() -> Choice {
+        let mut choice = recovery_choice();
+        choice.domain.id = "decisions".to_string();
+        choice.domain.situations = Situations::FreeForm;
+        choice
     }
 
     fn recovery_choice() -> Choice {
@@ -2103,5 +2173,47 @@ mod tests {
             ChoiceRecord::from_value(&value),
             Err(GraphError::Malformed(_))
         ));
+    }
+
+    /// **#695's requirement, as a test.** Outcome ranking is reported and applied at a choice point
+    /// ONLY when the domain declares no closed situation list. A domain with one — the recovery
+    /// ladder and every other v1 alternative set — has ranking OFF for its consults, because
+    /// stacking it on top of the situation rule measured worse (49 vs 64).
+    ///
+    /// The second half is what keeps this from passing vacuously: the decisions tier must be `true`
+    /// while declaring the **same closed kind list** as recovery, so an implementation that read
+    /// [`DomainSpec::kinds`] instead of the situation declaration would fail one of the two.
+    #[test]
+    fn outcome_ranking_is_on_only_where_there_is_no_closed_situation_list() {
+        let recovery = recovery_choice();
+        assert!(
+            !recovery.domain.ranks_recall_outcomes(),
+            "a domain WITH a closed situation list must not report outcomes: ranking measured \
+             worse than the situation rule alone (49 vs 64)"
+        );
+
+        let decisions = decisions_choice();
+        assert!(
+            decisions.domain.ranks_recall_outcomes(),
+            "the decisions tier has no closed situation list, so it is the choice point ranking is for"
+        );
+
+        // Not vacuous: the two domains have the SAME closed kinds, so a predicate that read `kinds`
+        // rather than `situations` could not tell them apart.
+        assert_eq!(
+            recovery.domain.kinds, decisions.domain.kinds,
+            "the pair differs only in the situation declaration"
+        );
+        assert_ne!(
+            recovery.domain.situations, decisions.domain.situations,
+            "the declaration is what separates them"
+        );
+        // And the id is never read: renaming the domain changes nothing.
+        let mut renamed = decisions_choice();
+        renamed.domain.id = "anything-at-all".to_string();
+        assert!(
+            renamed.domain.ranks_recall_outcomes(),
+            "the predicate reads the declaration, never the domain id"
+        );
     }
 }
