@@ -10516,8 +10516,14 @@ mod tests {
                 decision_ms,
                 ..
             } => {
-                assert_eq!(directive_ms, 900, "the directive ceiling must be the overridden one");
-                assert_eq!(decision_ms, 2_500, "the decision ceiling must be the overridden one");
+                assert_eq!(
+                    directive_ms, 900,
+                    "the directive ceiling must be the overridden one"
+                );
+                assert_eq!(
+                    decision_ms, 2_500,
+                    "the decision ceiling must be the overridden one"
+                );
             }
             LatencyBound::None => panic!("the Jack recovery domain always declares a budget"),
         }
@@ -10620,7 +10626,9 @@ mod tests {
         // place would test a hybrid no writer ever produced.
         let mut value = record.to_value();
         {
-            let object = value.as_object_mut().expect("the record renders as an object");
+            let object = value
+                .as_object_mut()
+                .expect("the record renders as an object");
             object.remove("decision_ms_actual");
             object.remove("decision_hit_ceiling");
         }
