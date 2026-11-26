@@ -7990,6 +7990,153 @@ pub enum TriggerPolicy {
 /// success counts as **wasteful** (§9.3, D1: the tested factor is 1.5).
 pub const WASTEFUL_SUCCESS_FACTOR_TENTHS: u32 = 15;
 
+/// Map a finished run's ending onto the attempt-level [`Outcome`] the trigger ranks, or `None` when
+/// the ending must **never** teach a lesson (§5.1, §5.2).
+///
+/// This is the adapter stage 5 was missing: [`RewriteTrigger`] takes an [`Outcome`], and the loop
+/// ends with a [`crate::stop::TurnOutcome`], so without this the trigger had no production producer
+/// and could only fire from a test that made an `Outcome` up by hand.
+///
+/// ## The F-class mapping, and the two places it is not 1:1
+///
+/// The note's F1–F4 are **not** four `Outcome` variants; they are four *walls*, and `Outcome` is the
+/// rank. [`Outcome::Completed`] is the only non-wall, so the mapping is "which wall, if any":
+///
+/// | note | `TurnOutcome` | `Outcome` |
+/// |---|---|---|
+/// | F1 turn-end verification blocked | `StopGatePrevented` | `StoppedUnproven` |
+/// | F1/F2 unproved end of turn (#649) | `EndTurn` with `verified == false` | `StoppedUnproven` |
+/// | F3 out of budget (#647 refusal budget) | `BudgetExhausted` | `OutOfBudget` |
+/// | F3 harness cap | `MaxTurns`, `ChildBound` | `StalledOut` |
+/// | F4 reply unusable twice | `Degenerate` | `Stuck` |
+/// | F4 arguments never parsed | `MalformedToolCalls` | `Stuck` |
+/// | — a clean end | `EndTurn` with `verified == true` | `Completed` |
+///
+/// `verified` is a **parameter** rather than read off the run because it is what tells the two
+/// `EndTurn`s apart, and that distinction is the whole of F1/F2: `EndTurn` is the word a judged pass
+/// and an unproved rung-1 conclusion both end with (`RunResult::verified_reason` says so), so a
+/// mapping from the outcome alone would record an unproved turn as `Completed` and the run would
+/// teach nothing from exactly the failure §5.1 rates highest.
+///
+/// ## The three endings that teach nothing, each for its own reason (§5.2)
+///
+/// * `Aborted` — the user interrupted. Teaching from it is how a system learns to avoid doing what
+///   it was asked.
+/// * `StopCondition(_)` — a wire/harness fault (`StreamedToolCallLost`, `NarratedToolCall`,
+///   `NoProgress`). The last of those is F6 stagnation, which §5.1 and §5.3 make **evidence the
+///   rewrite is shown, never a trigger**; the first two are not a property of the task at all.
+/// * `JudgeUnreachable` — no judge answered. §5.2 excludes `UNAVAILABLE_MARKER` explicitly: "we
+///   could not tell" and "it was wrong" must not be scored together, and reward or blame here would
+///   be the harness's fault recorded as the task's.
+#[must_use]
+pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Option<Outcome> {
+    use crate::stop::TurnOutcome;
+    match outcome {
+        // The one clean end: the stop gate passed. No lesson (§4.3 — success-only lessons collapse
+        // into one platitude).
+        TurnOutcome::EndTurn if verified => Some(Outcome::Completed),
+        // F1/F2: the turn ended on its own say-so with the acceptance surface unproved.
+        TurnOutcome::EndTurn => Some(Outcome::StoppedUnproven),
+        // F1: the gate blocked twice, so the turn is not verified.
+        TurnOutcome::StopGatePrevented => Some(Outcome::StoppedUnproven),
+        // F3: an allowance was spent. Which allowance (#390's tool budget, #647's refusal budget)
+        // does not change the wall: the run stopped short of finishing with budget gone.
+        TurnOutcome::BudgetExhausted => Some(Outcome::OutOfBudget),
+        // F3: a harness cap. A wall, but not a spent allowance — the run was stopped short.
+        TurnOutcome::MaxTurns | TurnOutcome::ChildBound(_) => Some(Outcome::StalledOut),
+        // F4: the approach produced output the harness had to throw away, twice. `Stuck` is this
+        // domain's word for "no progress and no better explanation", which is what a discarded
+        // reply is.
+        TurnOutcome::Degenerate(_) | TurnOutcome::MalformedToolCalls { .. } => Some(Outcome::Stuck),
+        // §5.2: never a lesson. Each has its reason above.
+        TurnOutcome::Aborted | TurnOutcome::StopCondition(_) | TurnOutcome::JudgeUnreachable => None,
+    }
+}
+
+/// The **recovery** domain's rewrite trigger — Jack's own, and the one stage 5 ships (§5.3, S2).
+///
+/// The difference from [`maze_trigger`] is the policy, and it is the whole of v1's rule: Jack has no
+/// "the route now known" to measure a wasteful success against (§5.3: there is no post-hoc cost
+/// baseline, and inventing one would be inventing a mechanism the experiment did not test), so the
+/// trigger is **task-end failure only**. `Tested` exists for the maze reproduction and arrives there
+/// through [`maze_trigger`]; a Jack driver that reached for it would learn from successes and
+/// reproduce the v4 collapse instead of the run being shipped.
+///
+/// `lessons_held` and the route fields are therefore left at `0`/`None`: under
+/// [`TriggerPolicy::FailedOnly`] they cannot change the answer, and filling them would suggest a
+/// wasteful-success rule is being consulted when it is not.
+///
+/// A **constructor** rather than a caller-assembled [`RewriteTrigger`] for the reason
+/// [`maze_trigger`] is one: policy is the field a driver forgets, and forgetting it here is
+/// silent — `FailedOnly` is the default, so the mistake that would ship (asking for `Tested`) looks
+/// identical to the mistake that would not.
+#[must_use]
+pub fn recovery_trigger(outcome: Outcome, rewrites_this_task: u32, at_task_end: bool) -> RewriteTrigger {
+    RewriteTrigger::new(outcome, rewrites_this_task, at_task_end)
+}
+
+/// What one end-of-task lesson write did, for the caller and the trace (`generation` row, §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LessonWrite {
+    /// Nothing was attempted, and why. The gate, the run kind or the trigger said no.
+    Skipped(LessonSkip),
+    /// The trigger fired and the ladder was walked, but **every rung yielded nothing**, so the old
+    /// set stays live and no generation is numbered. Not an error — a model handed a rewrite it
+    /// cannot perform is an expected outcome (§9.3, D3).
+    KeptOld {
+        /// How many rungs were tried and refused.
+        attempts: usize,
+    },
+    /// A set was accepted, stored and numbered.
+    Stored {
+        /// The generation number the store allocated (§6.3: `max + 1`, never reused).
+        generation: u64,
+        /// Which rung produced it, so the cost of the ladder is readable from the trace.
+        rung: usize,
+        /// Whether the pointer moved to it. `false` means a peer lane had already moved the pointer
+        /// and this set is stored but not live — the §6.4 S4 `rejected-stale` case.
+        adopted: bool,
+    },
+    /// The store refused the write. Lessons are an optimisation, so a caller keeps running; the
+    /// string names what failed so a silent no-learning run can be told from a store fault.
+    StoreFailed(String),
+}
+
+/// Why a lesson write did not happen, named so the four causes are distinguishable in a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LessonSkip {
+    /// `JACK_REASONING_AGENT` is off — the default, and the byte-identical path.
+    GateOff,
+    /// A scored evaluation run: **nothing** is written (§5.1, `RunKind::Evaluation`).
+    NotTraining,
+    /// The trigger did not fire: the task did not end, it already spent its one rewrite, or its
+    /// ending is not a wall.
+    TriggerSilent,
+}
+
+impl LessonSkip {
+    /// The wire word, for the trace and the tests.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GateOff => "gate-off",
+            Self::NotTraining => "not-training",
+            Self::TriggerSilent => "trigger-silent",
+        }
+    }
+}
+
+impl LessonWrite {
+    /// Whether a generation number was allocated, which is the one thing the store records.
+    #[must_use]
+    pub fn stored_generation(&self) -> Option<u64> {
+        match self {
+            Self::Stored { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+}
+
 /// The rewrite trigger: task-**END** failure only (§5.1, §5.3).
 ///
 /// The trigger is the important half of the mechanism: lessons written after a clean success collapse
