@@ -669,6 +669,21 @@ impl CliTransport {
         }
     }
 
+    /// The live wire itself, when this transport has one (#695 part B).
+    ///
+    /// `None` on every non-live mode: an outcome report is a signed write addressed to one specific
+    /// node, so a staging, broken or refused transport has nowhere to send it. The caller reads
+    /// `None` as "no node to tell" and sends nothing, rather than pretending the report landed.
+    #[cfg(feature = "live-transport")]
+    fn live(&self) -> Option<&HttpSageTransport> {
+        match &self.mode {
+            TransportMode::Live(t) => Some(t.as_ref()),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                None
+            }
+        }
+    }
+
     /// The contents this turn staged, read **before** the commit drains them (#448).
     #[cfg(feature = "live-transport")]
     fn staged_contents(&self) -> Vec<String> {
@@ -1359,6 +1374,28 @@ impl SageSurface {
     /// the launch deciding which SAGE tools it may advertise at all.
     pub(crate) fn is_live(&self) -> bool {
         self.sage.client().transport().is_live()
+    }
+
+    /// Send one memory's recalled outcome to the node (#695 part B).
+    ///
+    /// `None` when this surface has no live wire — there is no node to tell, so nothing was sent and
+    /// the caller must not count it as delivered. `Some` carries the node's own answer, including
+    /// its refusals: [`jack_sage::wire::OutcomeReport`] is a value, not an error, because outcome
+    /// feedback is best-effort and must never fail a turn.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn report_outcome(
+        &self,
+        memory_id: &str,
+        outcome: jack_sage::outcome::MemoryOutcome,
+    ) -> Option<Result<String, SageError>> {
+        let live = self.sage.client().transport().live()?;
+        // `OutcomeReport` lives in jack-sage's private `wire` module, so the answer is carried out
+        // as its own debug text rather than leaked as a type this layer cannot name. The caller
+        // logs it; nothing branches on the variant.
+        Some(
+            live.report_memory_outcome(memory_id, outcome)
+                .map(|answer| format!("{answer:?}")),
+        )
     }
 
     fn wrap(transport: CliTransport) -> Self {
