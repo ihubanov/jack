@@ -1525,6 +1525,54 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 capture.record_session_end("other", None);
             }
             jack_core::exit_stage::log_exit("session-end-write", session_end_write_start);
+            // #640 stage 5: the WRITE half — lessons learned from a failed task. This is the one
+            // point in the driver where the run's ending is known, and it is outside the loop that
+            // holds the consulting handle.
+            //
+            // The gate is tested HERE as well as inside `record_task_end`, and the second test is
+            // load-bearing: building the choices replays the graph journal, so without it a
+            // default-off run would still open and read that file. An ordinary launch must touch
+            // nothing, which is what keeps it byte-identical to the run before this block existed.
+            //
+            // `at_task_end` is `true` because a `-p` run IS the task: there is no subtask boundary
+            // above it, so the end of the process is the end of the task. `rewrites_this_task` is 0
+            // because this driver rewrites at most once, here — the trigger's own cap.
+            let lesson_write = prep
+                .reasoning
+                .as_ref()
+                .filter(|window| window.settings().is_on())
+                .map(|window| {
+                    let choices: Vec<jack_core::reasoning::ChoiceLine> = prep
+                        .graph_path
+                        .as_deref()
+                        .and_then(|path| jack_graph::Journal::new(path).replay().ok())
+                        .map(|graph| {
+                            graph
+                                .choices()
+                                .iter()
+                                .map(jack_core::reasoning::ChoiceLine::from_record)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    // A wall with no measured waste answers `not counted` rather than `0`: this
+                    // driver counts no route, and a rendered `0` would read as "nothing was
+                    // wasted", which a failed run cannot claim.
+                    window.record_task_end(
+                        jack_core::reasoning::run_kind_from_env(),
+                        &result.outcome,
+                        result.verified,
+                        true,
+                        0,
+                        final_text(&result.messages),
+                        "not counted".to_string(),
+                        choices,
+                    )
+                });
+            // Reported, never fatal: a lesson write is an optimisation, and a store fault must not
+            // fail the run it was learning from. Silent when the gate is off (the `None` above).
+            if let Some(write) = lesson_write {
+                eprintln!("reasoning agent: {}", write.as_str());
+            }
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
@@ -2464,6 +2512,13 @@ struct Prepared {
     /// run (no session id to name the file after). The drivers read it at session start to restore
     /// a resumed plan; the `TodoWrite` journal points at the same path.
     graph_path: Option<PathBuf>,
+    /// #640 stage 5: the SAME window handed to the agent, kept so the driver can write the lesson
+    /// generation at task end — the one moment the run's ending is known, and a moment that is
+    /// outside the loop. `Clone` shares the `Arc`s (provider, similarity, store), so the write and
+    /// the mid-run consults see one store and one live set. `None` only when the window could not be
+    /// armed at all; with `JACK_REASONING_AGENT` off the window is present but inert, and
+    /// `record_task_end` refuses on the gate, so an ordinary launch writes nothing.
+    reasoning: Option<jack_core::reasoning::ReasoningWindow>,
     tool_names: Vec<String>,
     /// This session's file-edit history (#232), shared with the `Edit`/`Write` tools (each edit
     /// snapshots the file's pre-edit bytes) and closed once per user turn by the driver, which
@@ -3366,7 +3421,11 @@ async fn prepare(
     // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
     // `JACK_REASONING_AGENT` is off — `consult_recovery` returns before reading the store, so an
     // ordinary launch is byte-identical to the one that ran before this line existed.
-    .with_reasoning(reasoning);
+    //
+    // #640 stage 5: `clone()` because the window is shared by two owners on purpose — the loop
+    // consults with one handle mid-run and the driver writes with the other after the run returns.
+    // The clone shares provider, similarity and store, so both see one live set.
+    .with_reasoning(reasoning.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
     // path stays byte-identical.
@@ -3400,6 +3459,10 @@ async fn prepare(
         model,
         session_id: plan.id.clone(),
         graph_path: plan.persist.then(|| store.graph_path(&plan.id)),
+        // #640 stage 5: the handle the driver writes with once the run's ending is known. `agent`
+        // holds the other clone; both share the same store, so a write here is visible to the next
+        // run's read through the stage 4 file store.
+        reasoning,
         tool_names,
         history: file_history,
         peer_identity,

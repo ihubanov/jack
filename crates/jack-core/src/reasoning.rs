@@ -126,6 +126,15 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// "the second clause is load-bearing and easy to drop").
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
+/// The switch that says this run is a **scored evaluation**, so it must write nothing (§5.1).
+///
+/// Default off, which means every ordinary launch is a `Training` run and therefore may write when
+/// the gate is on. The default is the safe one in the direction that matters: a measurement arm is
+/// always launched deliberately by a harness, while a normal session is what runs when nobody says
+/// anything. A harness that wants a clean read sets this and gets a run that consults but never
+/// teaches.
+pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1365,10 +1374,15 @@ impl std::ops::AddAssign for DoneOrContinueCounts {
 /// The zero-extra-call guarantee lives here rather than at the call site, because both of its
 /// halves are properties of this object: with the gate off it spends nothing AND reads no store,
 /// and with the gate on but an empty scope it reads the store and still makes no call (§13.2).
+#[derive(Clone)]
 pub struct ReasoningWindow {
     provider: Arc<dyn Provider>,
     model: String,
-    similarity: Box<dyn Similarity + Send + Sync>,
+    /// An `Arc`, not a `Box`, so the window is `Clone` and a driver can keep a handle after handing
+    /// one to [`crate::Agent::with_reasoning`]. Stage 5 needs exactly that: the **write** happens
+    /// after the run returns, which is the one place the task's ending is known, while the loop
+    /// keeps the handle it consults with mid-run.
+    similarity: Arc<dyn Similarity + Send + Sync>,
     store: Arc<dyn LessonStorage>,
     /// The `(project, role, domain)` namespace the live set is read under. Carried here because the
     /// A.4 site knows the goal and the criteria but not the lane, and a second scope guess there
@@ -1392,11 +1406,89 @@ impl ReasoningWindow {
         Self {
             provider,
             model: model.into(),
-            similarity,
+            // The public constructor keeps taking a `Box` — every existing call site passes one —
+            // and the shareable handle is made here, so the store seam did not change shape for
+            // any caller when stage 5 needed to keep a handle after arming the agent.
+            similarity: Arc::from(similarity),
             store,
             scope,
             settings,
         }
+    }
+
+    /// The lessons the rewrite should be shown as "the set going in" (§9.3), or empty when the
+    /// scope is cold or the gate is off.
+    ///
+    /// A read, never a write: the rewrite input needs the live set so it can be asked what to KEEP
+    /// as well as what to add, and an empty answer is the honest one for a cold scope rather than a
+    /// reason to skip the write — a first failed task is exactly the case stage 5 exists for.
+    #[must_use]
+    pub fn live_lessons(&self) -> Vec<Lesson> {
+        if !self.settings.is_on() {
+            return Vec::new();
+        }
+        LessonSet::load(self.store.as_ref(), self.scope.clone())
+            .map(|set| set.lessons().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// **Write the lessons from a failed task** — stage 5's entry point, called once per run with
+    /// the run's own ending.
+    ///
+    /// This is the write half of the design, and it is deliberately the window's method rather than
+    /// an `Agent` method: the ending is known only after the loop returns, while the loop owns the
+    /// handle it consults with mid-run. Sharing the `Arc`s (see the struct docs) lets the driver hold
+    /// a handle for the write and hand another into [`crate::Agent::with_reasoning`].
+    ///
+    /// `outcome` is the run's [`crate::stop::TurnOutcome`] and `verified` its `RunResult::verified`:
+    /// the mapping to a wall lives in [`attempt_outcome`] and is applied here, so no caller has to
+    /// know the F-class table. An ending that maps to `None` is one of §5.2's three exclusions and
+    /// writes nothing — reported as [`LessonSkip::EndingExcluded`], not as a silent success.
+    ///
+    /// `kind` is the caller's declaration of what this run is for: a scored evaluation writes
+    /// nothing (`RunKind::Evaluation`), which is the switch that keeps a measurement from teaching.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task_end(
+        &self,
+        kind: RunKind,
+        outcome: &crate::stop::TurnOutcome,
+        verified: bool,
+        at_task_end: bool,
+        rewrites_this_task: u32,
+        final_state: String,
+        wasted: String,
+        choices: Vec<ChoiceLine>,
+    ) -> LessonWrite {
+        if !self.settings.is_on() {
+            return LessonWrite::Skipped(LessonSkip::GateOff);
+        }
+        if !kind.may_write() {
+            return LessonWrite::Skipped(LessonSkip::NotTraining);
+        }
+        let Some(ranked) = attempt_outcome(outcome, verified) else {
+            return LessonWrite::Skipped(LessonSkip::EndingExcluded);
+        };
+        // The rewrite is shown the live set so it can be asked what to KEEP as well as what to
+        // add; a cold scope passes an empty list rather than skipping the write, because a first
+        // failed task is exactly the case this exists for.
+        let input = RewriteInput::new(choices, final_state, ranked, wasted, self.live_lessons());
+        record_task_lessons(
+            self.provider.as_ref(),
+            &self.model,
+            &recovery_spec(),
+            self.store.as_ref(),
+            &self.scope,
+            self.settings,
+            kind,
+            ranked,
+            at_task_end,
+            rewrites_this_task,
+            &input,
+            // Jack's own domain parses strictly: one defect refuses the set and the ladder advances
+            // (§9.3, D2). The maze's leniency is the other domain's and must not leak here.
+            ParseStrictness::Strict,
+        )
     }
 
     /// The switches this window was armed with.
@@ -7967,6 +8059,28 @@ impl RunKind {
 /// which is why this is a constant and not a cap the domain tunes.
 pub const MAX_REWRITES_PER_TASK: u32 = 1;
 
+/// Whether this run may learn, from [`ENV_REASONING_EVAL`].
+///
+/// The in-process default is [`RunKind::Training`], and that is a deliberate choice rather than an
+/// oversight: [`RunKind::Evaluation`] is the **opt-out**, because a run that silently stopped
+/// learning because a variable was absent is the confound this whole project exists to avoid, while
+/// a measurement arm is always launched on purpose and can afford one variable. Resolved here
+/// rather than read at the write site so the CLI and a test resolve it the same way.
+#[must_use]
+pub fn run_kind_from_env() -> RunKind {
+    run_kind_from_get(|key| std::env::var(key).ok())
+}
+
+/// [`Self::run_kind_from_env`] over an injected lookup, so the parsing needs no process
+/// environment and a test can pin both spellings.
+#[must_use]
+pub fn run_kind_from_get(get: impl Fn(&str) -> Option<String>) -> RunKind {
+    match get(ENV_REASONING_EVAL) {
+        Some(value) if truthy(&value) => RunKind::Evaluation,
+        _ => RunKind::Training,
+    }
+}
+
 /// When the rewrite fires, as a **domain parameter** (§9.3, review D1).
 ///
 /// Jack's rule is [`Self::FailedOnly`] and stays the default. The tested agent fires on two more
@@ -7989,6 +8103,310 @@ pub enum TriggerPolicy {
 /// How many times the route the attempt actually took may exceed the best route known before a
 /// success counts as **wasteful** (§9.3, D1: the tested factor is 1.5).
 pub const WASTEFUL_SUCCESS_FACTOR_TENTHS: u32 = 15;
+
+/// Map a finished run's ending onto the attempt-level [`Outcome`] the trigger ranks, or `None` when
+/// the ending must **never** teach a lesson (§5.1, §5.2).
+///
+/// This is the adapter stage 5 was missing: [`RewriteTrigger`] takes an [`Outcome`], and the loop
+/// ends with a [`crate::stop::TurnOutcome`], so without this the trigger had no production producer
+/// and could only fire from a test that made an `Outcome` up by hand.
+///
+/// ## The F-class mapping, and the two places it is not 1:1
+///
+/// The note's F1–F4 are **not** four `Outcome` variants; they are four *walls*, and `Outcome` is the
+/// rank. [`Outcome::Completed`] is the only non-wall, so the mapping is "which wall, if any":
+///
+/// | note | `TurnOutcome` | `Outcome` |
+/// |---|---|---|
+/// | F1 turn-end verification blocked | `StopGatePrevented` | `StoppedUnproven` |
+/// | F1/F2 unproved end of turn (#649) | `EndTurn` with `verified == false` | `StoppedUnproven` |
+/// | F3 out of budget (#647 refusal budget) | `BudgetExhausted` | `OutOfBudget` |
+/// | F3 harness cap | `MaxTurns`, `ChildBound` | `StalledOut` |
+/// | F4 reply unusable twice | `Degenerate` | `Stuck` |
+/// | F4 arguments never parsed | `MalformedToolCalls` | `Stuck` |
+/// | — a clean end | `EndTurn` with `verified == true` | `Completed` |
+///
+/// `verified` is a **parameter** rather than read off the run because it is what tells the two
+/// `EndTurn`s apart, and that distinction is the whole of F1/F2: `EndTurn` is the word a judged pass
+/// and an unproved rung-1 conclusion both end with (`RunResult::verified_reason` says so), so a
+/// mapping from the outcome alone would record an unproved turn as `Completed` and the run would
+/// teach nothing from exactly the failure §5.1 rates highest.
+///
+/// ## The three endings that teach nothing, each for its own reason (§5.2)
+///
+/// * `Aborted` — the user interrupted. Teaching from it is how a system learns to avoid doing what
+///   it was asked.
+/// * `StopCondition(_)` — a wire/harness fault (`StreamedToolCallLost`, `NarratedToolCall`,
+///   `NoProgress`). The last of those is F6 stagnation, which §5.1 and §5.3 make **evidence the
+///   rewrite is shown, never a trigger**; the first two are not a property of the task at all.
+/// * `JudgeUnreachable` — no judge answered. §5.2 excludes `UNAVAILABLE_MARKER` explicitly: "we
+///   could not tell" and "it was wrong" must not be scored together, and reward or blame here would
+///   be the harness's fault recorded as the task's.
+#[must_use]
+pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Option<Outcome> {
+    use crate::stop::TurnOutcome;
+    match outcome {
+        // The one clean end: the stop gate passed. No lesson (§4.3 — success-only lessons collapse
+        // into one platitude).
+        TurnOutcome::EndTurn if verified => Some(Outcome::Completed),
+        // F1/F2: the turn ended on its own say-so with the acceptance surface unproved.
+        TurnOutcome::EndTurn => Some(Outcome::StoppedUnproven),
+        // F1: the gate blocked twice, so the turn is not verified.
+        TurnOutcome::StopGatePrevented => Some(Outcome::StoppedUnproven),
+        // F3: an allowance was spent. Which allowance (#390's tool budget, #647's refusal budget)
+        // does not change the wall: the run stopped short of finishing with budget gone.
+        TurnOutcome::BudgetExhausted => Some(Outcome::OutOfBudget),
+        // F3: a harness cap. A wall, but not a spent allowance — the run was stopped short.
+        TurnOutcome::MaxTurns | TurnOutcome::ChildBound(_) => Some(Outcome::StalledOut),
+        // F4: the approach produced output the harness had to throw away, twice. `Stuck` is this
+        // domain's word for "no progress and no better explanation", which is what a discarded
+        // reply is.
+        TurnOutcome::Degenerate(_) | TurnOutcome::MalformedToolCalls { .. } => Some(Outcome::Stuck),
+        // §5.2: never a lesson. Each has its reason above.
+        TurnOutcome::Aborted | TurnOutcome::StopCondition(_) | TurnOutcome::JudgeUnreachable => {
+            None
+        }
+    }
+}
+
+/// The **recovery** domain's rewrite trigger — Jack's own, and the one stage 5 ships (§5.3, S2).
+///
+/// The difference from [`maze_trigger`] is the policy, and it is the whole of v1's rule: Jack has no
+/// "the route now known" to measure a wasteful success against (§5.3: there is no post-hoc cost
+/// baseline, and inventing one would be inventing a mechanism the experiment did not test), so the
+/// trigger is **task-end failure only**. `Tested` exists for the maze reproduction and arrives there
+/// through [`maze_trigger`]; a Jack driver that reached for it would learn from successes and
+/// reproduce the v4 collapse instead of the run being shipped.
+///
+/// `lessons_held` and the route fields are therefore left at `0`/`None`: under
+/// [`TriggerPolicy::FailedOnly`] they cannot change the answer, and filling them would suggest a
+/// wasteful-success rule is being consulted when it is not.
+///
+/// A **constructor** rather than a caller-assembled [`RewriteTrigger`] for the reason
+/// [`maze_trigger`] is one: policy is the field a driver forgets, and forgetting it here is
+/// silent — `FailedOnly` is the default, so the mistake that would ship (asking for `Tested`) looks
+/// identical to the mistake that would not.
+#[must_use]
+pub fn recovery_trigger(
+    outcome: Outcome,
+    rewrites_this_task: u32,
+    at_task_end: bool,
+) -> RewriteTrigger {
+    RewriteTrigger::new(outcome, rewrites_this_task, at_task_end)
+}
+
+/// What one end-of-task lesson write did, for the caller and the trace (`generation` row, §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LessonWrite {
+    /// Nothing was attempted, and why. The gate, the run kind or the trigger said no.
+    Skipped(LessonSkip),
+    /// The trigger fired and the ladder was walked, but **every rung yielded nothing**, so the old
+    /// set stays live and no generation is numbered. Not an error — a model handed a rewrite it
+    /// cannot perform is an expected outcome (§9.3, D3).
+    KeptOld {
+        /// How many rungs were tried and refused.
+        attempts: usize,
+    },
+    /// A set was accepted, stored and numbered.
+    Stored {
+        /// The generation number the store allocated (§6.3: `max + 1`, never reused).
+        generation: u64,
+        /// Which rung produced it, so the cost of the ladder is readable from the trace.
+        rung: usize,
+        /// Whether the pointer moved to it. `false` means a peer lane had already moved the pointer
+        /// and this set is stored but not live — the §6.4 S4 `rejected-stale` case.
+        adopted: bool,
+    },
+    /// The store refused the write. Lessons are an optimisation, so a caller keeps running; the
+    /// string names what failed so a silent no-learning run can be told from a store fault.
+    StoreFailed(String),
+}
+
+/// Why a lesson write did not happen, named so the four causes are distinguishable in a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LessonSkip {
+    /// `JACK_REASONING_AGENT` is off — the default, and the byte-identical path.
+    GateOff,
+    /// A scored evaluation run: **nothing** is written (§5.1, `RunKind::Evaluation`).
+    NotTraining,
+    /// The trigger did not fire: the task did not end, it already spent its one rewrite, or its
+    /// ending is not a wall.
+    TriggerSilent,
+    /// The task's ending is one of the three §5.2 exclusions — an abort, a wire/harness fault, or an
+    /// unreachable judge. Distinct from [`Self::TriggerSilent`] because it is **not** a near miss:
+    /// no change to `rewrites_this_task` or the timing would make this ending teach, and a trace
+    /// that conflated the two would read as "the trigger is too strict".
+    EndingExcluded,
+}
+
+impl LessonSkip {
+    /// The wire word, for the trace and the tests.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GateOff => "gate-off",
+            Self::NotTraining => "not-training",
+            Self::TriggerSilent => "trigger-silent",
+            Self::EndingExcluded => "ending-excluded",
+        }
+    }
+}
+
+impl LessonWrite {
+    /// The wire word for this outcome, for the trace and the driver's one-line notice.
+    ///
+    /// A borrow rather than a `&'static str` because `StoreFailed` carries the fault text with it:
+    /// the caller's notice must name *what* failed, or a store that refuses every write looks
+    /// exactly like a run that simply had nothing to learn.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Skipped(skip) => skip.as_str(),
+            Self::KeptOld { .. } => "kept-old",
+            Self::Stored { .. } => "stored",
+            Self::StoreFailed(_) => "store-failed",
+        }
+    }
+
+    /// Whether a generation number was allocated, which is the one thing the store records.
+    #[must_use]
+    pub fn stored_generation(&self) -> Option<u64> {
+        match self {
+            Self::Stored { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+}
+
+/// Whether this run may spend on a rewrite at all — the **pure** half of the write path.
+///
+/// Split out from [`record_task_lessons`] so the three refusals are testable without a provider, a
+/// store or a model: with the gate off, a scored run and a silent trigger all reach the answer
+/// without touching anything. That is also what makes the byte-identity claim checkable — the gate
+/// refusal is a value, not an early return buried behind two handles.
+///
+/// # Errors
+///
+/// Which of the three refusals applies, as a [`LessonSkip`].
+pub fn lesson_write_permission(
+    settings: ReasoningSettings,
+    kind: RunKind,
+    trigger: RewriteTrigger,
+) -> Result<(), LessonSkip> {
+    if !settings.is_on() {
+        return Err(LessonSkip::GateOff);
+    }
+    if !kind.may_write() {
+        return Err(LessonSkip::NotTraining);
+    }
+    if !trigger.fires() {
+        return Err(LessonSkip::TriggerSilent);
+    }
+    Ok(())
+}
+
+/// Write one generation from a **failed task's** own attempt (§5.1, §5.3) — stage 5's whole job.
+///
+/// ## Where the failure class comes from
+///
+/// The caller does not hand this function a [`Outcome`] it made up: it calls [`attempt_outcome`] on
+/// the run's own [`crate::stop::TurnOutcome`] and `verified` bit, and passes that. The note's F1–F4
+/// are walls, not `Outcome` variants, so the mapping is documented once, in [`attempt_outcome`], and
+/// the three endings that teach nothing (abort, wire fault, unreachable judge) arrive here as
+/// `None` — which the caller turns into "no write" before calling at all. Nothing is guessed here.
+///
+/// ## Why the pointer moves only from a COLD start
+///
+/// §6.3 makes a candidate live only when it wins its paired same-task trial (§9.5), and a task that
+/// cannot be replayed is `rejected-untrialled` with the pointer unmoved. An ordinary CLI run has no
+/// replay harness, so the strict reading would store every set and adopt none — lessons would
+/// accumulate and never be read, which is the one outcome stage 5 exists to end.
+///
+/// The rule taken here is the note's own **cold-start** case (S3: "went live with nothing to beat"):
+/// a generation written while the scope has **no live pointer** is committed, because there is no
+/// incumbent to compare it against and the alternative is a store nobody reads. A generation written
+/// while a set **is** live is stored, numbered and left inert as `candidate` — it becomes live only
+/// through the trial path, which is unchanged. So the first failed task arms the scope and every
+/// later one accumulates without displacing a live set behind the trial's back.
+///
+/// This is a deliberate, stated scope reduction and not the adoption rule being relaxed: the ranking
+/// and pointer discipline below the cold start are exactly as they were.
+///
+/// # Errors
+///
+/// None — every failure is reported in the returned [`LessonWrite`], because a lesson store fault
+/// must not fail the run it was learning from.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn record_task_lessons(
+    provider: &dyn Provider,
+    model: &str,
+    domain: &DomainSpec,
+    store: &dyn LessonStorage,
+    scope: &LessonScope,
+    settings: ReasoningSettings,
+    kind: RunKind,
+    outcome: Outcome,
+    at_task_end: bool,
+    rewrites_this_task: u32,
+    input: &RewriteInput,
+    strictness: ParseStrictness,
+) -> LessonWrite {
+    let trigger = recovery_trigger(outcome, rewrites_this_task, at_task_end);
+    if let Err(skip) = lesson_write_permission(settings, kind, trigger) {
+        return LessonWrite::Skipped(skip);
+    }
+    // The domain's own system half; the user half is built by `rewrite_with_ladder` so a domain's
+    // `rewrite_layout` is honoured at every rung rather than only the default one.
+    let system = domain.prompts.rewrite.clone();
+    let run = rewrite_with_ladder(provider, model, &system, domain, input, strictness);
+    let (rung, lessons) = match run.outcome {
+        LadderOutcome::Accepted { rung, lessons } => (rung, lessons),
+        // D3: a ladder that yielded no usable set writes NOTHING — no generation is numbered, so a
+        // model handed a rewrite it cannot perform leaves the store exactly as it was.
+        LadderOutcome::KeptOld => {
+            return LessonWrite::KeptOld {
+                attempts: run.attempts.len(),
+            };
+        }
+    };
+    let from_failure = Some(outcome.as_str().to_string());
+    let cap = domain.lessons_per_set;
+    let generation = match store.append_generation(scope, lessons, from_failure, cap) {
+        Ok(generation) => generation,
+        Err(error) => return LessonWrite::StoreFailed(format!("{error:?}")),
+    };
+    let gen = generation.gen;
+    let adopted = match store.pointer(scope) {
+        // Cold start: nothing to beat, and a store no reader can see is worse than a stale set (see
+        // the function docs). The pointer write is the commit point, so it goes first.
+        Ok(None) => match store.put_pointer(&LessonPointer {
+            scope: scope.clone(),
+            live: gen,
+            best: gen,
+        }) {
+            Ok(()) => {
+                // A status that could not be written does not un-move the pointer, so this is
+                // deliberately not a failure: the set is live either way.
+                let _ = store.put_status(scope, gen, GenerationStatus::Adopted, None);
+                true
+            }
+            Err(error) => return LessonWrite::StoreFailed(format!("{error:?}")),
+        },
+        // A set is already live, so this one waits for the trial path (§9.5). It is stored and
+        // numbered — kept, never pruned — and nothing reads it until a pointer names it.
+        Ok(Some(_)) => {
+            let _ = store.put_status(scope, gen, GenerationStatus::Candidate, None);
+            false
+        }
+        Err(error) => return LessonWrite::StoreFailed(format!("{error:?}")),
+    };
+    LessonWrite::Stored {
+        generation: gen,
+        rung,
+        adopted,
+    }
+}
 
 /// The rewrite trigger: task-**END** failure only (§5.1, §5.3).
 ///

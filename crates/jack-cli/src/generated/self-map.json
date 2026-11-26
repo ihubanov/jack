@@ -230,6 +230,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
         },
         {
@@ -423,6 +427,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -874,6 +882,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
@@ -891,6 +903,10 @@
         {
           "name": "JACK_REASONING_ARM",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_REASONING_EVAL",
+          "path": "crates/jack-core/src/reasoning.rs"
         },
         {
           "name": "JACK_REASONING_REWRITE_EFFORT",
@@ -1027,6 +1043,10 @@
         {
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
         },
         {
           "name": "JACK_SAGE_ROLE",
@@ -1239,6 +1259,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
