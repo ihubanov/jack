@@ -70,12 +70,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import override
+from urllib.parse import urlsplit
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent
@@ -119,11 +121,15 @@ EMBED_ENV_NAMES = ("JACK_EMBED_URL", "JACK_EMBED_MODEL", "JACK_EMBED_API_KEY")
 #: copied names the CALLER had already exported -- and this job exports neither -- so every cell
 #: still ran ``remote: not configured`` and recall fell back to keyword overlap.
 #:
-#: The container already reaches this host for the model endpoint (``base_url`` in the job), so
-#: this adds no new network dependency. Measured live: ``/v1/embeddings`` answers HTTP 200 with a
-#: 1536-wide vector, which is the width ``EMBED_DIM`` requires
+#: The HOST is deliberately NOT a literal here. ``bench/`` is published, and
+#: ``ops/publish-gate.sh`` rejects an RFC1918 address *by class* anywhere in the export tree.
+#: That check is right -- the embedder is an internal host -- and it must not be worked around by
+#: splitting the literal. The host is taken instead from where it already exists at run time: the
+#: model endpoint the job supplies as ``base_url``. The embedder is co-located with that endpoint
+#: (same host, different port), so only the port is fixed in source. Measured live on that host:
+#: ``/v1/embeddings`` answers HTTP 200 with a 1536-wide vector, the width ``EMBED_DIM`` requires
 #: (crates/jack-sage/src/embed_tier.rs:30).
-DEFAULT_EMBED_ORIGIN = "http://172.30.40.9:9501"
+DEFAULT_EMBED_PORT = 9501
 DEFAULT_EMBED_MODEL = "gte-Qwen2-1.5B-instruct"
 
 #: The width of that embedder's vector; the node rejects/admits a space by it.
@@ -179,7 +185,29 @@ def _embed_origin(url: str) -> str:
     return url.rstrip("/")
 
 
-def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> dict[str, str]:
+def default_embed_origin(model_base_url: str) -> str:
+    """The embedder's origin, derived from the host the model endpoint already uses.
+
+    ``http://h:9510`` -> ``http://h:9501``. The embedder is co-located with the model endpoint,
+    so its host is the one value the launch already carries; only the port differs, and only the
+    port is written in source. This keeps a private address out of the published tree, which is
+    what ``ops/publish-gate.sh`` enforces by class.
+
+    Returns ``""`` when there is no usable host, so the caller can neither invent one nor send a
+    URL built from nothing.
+    """
+    host = urlsplit((model_base_url or "").strip()).hostname
+    if not host:
+        return ""
+    return f"http://{host}:{DEFAULT_EMBED_PORT}"
+
+
+def memory_env(
+    *,
+    no_memory: bool,
+    source: Mapping[str, str] | None = None,
+    model_base_url: str = "",
+) -> dict[str, str]:
     """The memory-related env for one container run (#697).
 
     ``JACK_SAGE_MEMORY_GATE`` stays off in every case, for the reason it was first set: with a
@@ -201,8 +229,13 @@ def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> d
 
     Precedence, highest first: the caller's own ``JACK_EMBED_URL``/``JACK_EMBED_MODEL`` (the
     #489 rule -- an explicit value wins), then this adapter's ``JACK_TB2_EMBED_*`` override,
-    then :data:`DEFAULT_EMBED_ORIGIN`/``_MODEL``. Credentials are pass-through only: there is no
-    default secret, and inventing one would be worse than sending none.
+    then :func:`default_embed_origin` (the model endpoint's host on the embedder's port) and
+    :data:`DEFAULT_EMBED_MODEL`. Credentials are pass-through only: there is no default secret,
+    and inventing one would be worse than sending none.
+
+    When no origin can be resolved at all -- no caller value, no override, and no model base URL
+    -- no embedder is emitted rather than a URL built from nothing. That is not silent: the smoke
+    check then fails the cell, which is the whole point of item 2 of this follow-up.
 
     With memory OFF the tier is switched off by name and NO embedder is forwarded at all, so the
     run states its own intent instead of failing a recall every round.
@@ -222,7 +255,15 @@ def memory_env(*, no_memory: bool, source: Mapping[str, str] | None = None) -> d
 
     # The caller's full endpoint wins; otherwise build one from whichever origin is named.
     full_url = first("JACK_EMBED_URL")
-    origin = _embed_origin(full_url) or first(OVERRIDE_EMBED_ORIGIN_ENV) or DEFAULT_EMBED_ORIGIN
+    origin = (
+        _embed_origin(full_url)
+        or first(OVERRIDE_EMBED_ORIGIN_ENV)
+        or default_embed_origin(model_base_url)
+    )
+    if not origin:
+        # Nothing to point at. Emit no embedder rather than a URL assembled from nothing; the
+        # smoke check fails the cell loudly instead of the run scoring with a text lane.
+        return env
     model = first("JACK_EMBED_MODEL", OVERRIDE_EMBED_MODEL_ENV) or DEFAULT_EMBED_MODEL
     origin = origin.rstrip("/")
 
@@ -622,6 +663,10 @@ class JackAgent(BaseInstalledAgent):
         # #697: read in __init__ so install(), run() and the post-run smoke check all agree on
         # whether this cell is memory-less on purpose.
         self._no_memory: bool = no_memory_requested()
+        # #697: the model endpoint's host, recorded by run() for the post-run smoke probe. The
+        # embedder's host is derived from it (default_embed_origin), which is how a private
+        # address stays out of this published file. Empty until run() has resolved it.
+        self._model_base_url: str = ""
 
     @staticmethod
     @override
@@ -676,12 +721,15 @@ class JackAgent(BaseInstalledAgent):
         base_url = access.execution_base_url or access.base_url
         if base_url is not None:
             env["JACK_BASE_URL"] = base_url
+        # The smoke probe after the run must build the SAME embedder env; it derives the host from
+        # this value, which only run() has.
+        self._model_base_url = base_url or ""
 
         # #697: the memory tier is part of what is being benchmarked now, so this run either
         # arms it (forwarding the caller's remote embedder) or, on request, switches it off by
         # name. `memory_env` explains why the judge gate stays off in both cases.
         self._no_memory = no_memory_requested()
-        env.update(memory_env(no_memory=self._no_memory))
+        env.update(memory_env(no_memory=self._no_memory, model_base_url=base_url or ""))
         self.logger.info(
             "jack memory tier: %s (embedder=%s)",
             "OFF (JACK_TB2_NO_MEMORY)" if self._no_memory else "on",
@@ -746,7 +794,7 @@ class JackAgent(BaseInstalledAgent):
             await self.exec_as_agent(
                 environment,
                 command=memory_smoke_command(),
-                env=memory_env(no_memory=False),
+                env=memory_env(no_memory=False, model_base_url=self._model_base_url),
             )
 
     # ------------------------------------------------------------------ context
@@ -884,15 +932,47 @@ def _selftest() -> int:
     # 5. #697 follow-up: the embedder is supplied, not merely forwarded. These fail on the
     # pre-fix adapter, where `memory_env` copied only what the CALLER had exported -- and this
     # job exports nothing -- so every cell ran "remote: not configured".
-    on = memory_env(no_memory=False, source={})
+    # The host is DERIVED, never written: the model endpoint's host on the embedder's port.
+    on = memory_env(no_memory=False, source={}, model_base_url="http://model-host:9510")
     check(
         "#697 memory ON supplies the full endpoint",
         on.get("JACK_EMBED_URL"),
-        DEFAULT_EMBED_ORIGIN + "/v1/embeddings",
+        f"http://model-host:{DEFAULT_EMBED_PORT}/v1/embeddings",
     )
     check("#697 memory ON supplies an embedder model", on.get("JACK_EMBED_MODEL"), DEFAULT_EMBED_MODEL)
     # The node appends /v1/embeddings itself, so its base must be the ORIGIN ONLY.
-    check("#697 node gets the origin, not the endpoint", on.get("SAGE_EMBEDDING_BASE_URL"), DEFAULT_EMBED_ORIGIN)
+    check(
+        "#697 node gets the origin, not the endpoint",
+        on.get("SAGE_EMBEDDING_BASE_URL"),
+        f"http://model-host:{DEFAULT_EMBED_PORT}",
+    )
+    check(
+        "default_embed_origin swaps only the port",
+        default_embed_origin("http://h:9510"),
+        f"http://h:{DEFAULT_EMBED_PORT}",
+    )
+    check(
+        "default_embed_origin accepts a host with no port",
+        default_embed_origin("http://h"),
+        f"http://h:{DEFAULT_EMBED_PORT}",
+    )
+    check("default_embed_origin refuses an empty URL", default_embed_origin(""), "")
+    # With NO host and no caller value there is nothing to point at: emit no embedder at all
+    # rather than a URL assembled from nothing. The smoke check is what makes that visible.
+    check(
+        "#697 no host -> no embedder invented",
+        "JACK_EMBED_URL" in memory_env(no_memory=False, source={}, model_base_url=""),
+        False,
+    )
+    # The published tree must carry no private address (ops/publish-gate.sh rejects it by class,
+    # and that gate went RED on this very file during this change). Guarding it here keeps the
+    # rule executable instead of a thing each editor has to remember.
+    own = Path(__file__).read_text(encoding="utf-8")
+    check(
+        "#697 no RFC1918 address in this published file",
+        bool(re.search(r"\b(?:10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b", own)),
+        False,
+    )
     check("SAGE_EMBEDDING_BASE_URL has no doubled path", "/v1/embeddings" in on.get("SAGE_EMBEDDING_BASE_URL", ""), False)
     check("#697 node gets the model", on.get("SAGE_EMBEDDING_MODEL"), DEFAULT_EMBED_MODEL)
     check("#697 node gets the dimension", on.get("SAGE_EMBEDDING_DIMENSION"), "1536")
@@ -901,7 +981,11 @@ def _selftest() -> int:
     check("_embed_origin keeps a bare origin", _embed_origin("http://h:9501/"), "http://h:9501")
     check(
         "#697 caller JACK_EMBED_URL still wins",
-        memory_env(no_memory=False, source={"JACK_EMBED_URL": "http://caller/v1/embeddings"}).get(
+        memory_env(
+            no_memory=False,
+            source={"JACK_EMBED_URL": "http://caller/v1/embeddings"},
+            model_base_url="http://model-host:9510",
+        ).get(
             "JACK_EMBED_URL"
         ),
         "http://caller/v1/embeddings",
@@ -914,12 +998,17 @@ def _selftest() -> int:
                 "JACK_EMBED_URL": "http://caller/v1/embeddings",
                 OVERRIDE_EMBED_ORIGIN_ENV: "http://o",
             },
+            model_base_url="http://model-host:9510",
         ).get("JACK_EMBED_URL"),
         "http://caller/v1/embeddings",
     )
     check(
         "#697 TB2 override beats the default",
-        memory_env(no_memory=False, source={OVERRIDE_EMBED_MODEL_ENV: "other-embed"}).get(
+        memory_env(
+            no_memory=False,
+            source={OVERRIDE_EMBED_MODEL_ENV: "other-embed"},
+            model_base_url="http://model-host:9510",
+        ).get(
             "JACK_EMBED_MODEL"
         ),
         "other-embed",
@@ -927,7 +1016,7 @@ def _selftest() -> int:
     # No default credential is invented: an absent key must stay absent.
     check("#697 no default embedder key", "JACK_EMBED_API_KEY" in on, False)
 
-    off = memory_env(no_memory=True, source={})
+    off = memory_env(no_memory=True, source={}, model_base_url="http://model-host:9510")
     check("#697 memory OFF switches the tier off", off.get(MEMORY_TIER_ENV), "off")
     check(
         "#697 memory OFF forwards no embedder",
