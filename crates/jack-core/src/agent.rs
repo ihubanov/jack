@@ -3019,7 +3019,10 @@ impl PrefetchStamps {
     /// One stamp as elapsed milliseconds from `base`, or `-` when the path never took it.
     fn stamp(&self, at: Option<Instant>) -> String {
         match at {
-            Some(at) => at.saturating_duration_since(self.base).as_millis().to_string(),
+            Some(at) => at
+                .saturating_duration_since(self.base)
+                .as_millis()
+                .to_string(),
             None => "-".to_string(),
         }
     }
@@ -3697,9 +3700,10 @@ impl Agent {
             Some(base) => Box::new(base),
             None => Box::new(jack_dynmem::NoRecall),
         };
-        self.recall = Some(Arc::from(Box::new(jack_dynmem::WithDecisions::new(
-            base, decisions,
-        )) as Box<dyn jack_dynmem::RecallDeps + Send + Sync>));
+        self.recall = Some(Arc::from(
+            Box::new(jack_dynmem::WithDecisions::new(base, decisions))
+                as Box<dyn jack_dynmem::RecallDeps + Send + Sync>,
+        ));
         self
     }
 
@@ -9635,12 +9639,7 @@ impl Agent {
         items: usize,
     ) {
         let (t0, t1, t2, t3) = match stamps {
-            Some(s) => (
-                s.stamp(s.t0),
-                s.stamp(s.t1),
-                s.stamp(s.t2),
-                s.stamp(s.t3),
-            ),
+            Some(s) => (s.stamp(s.t0), s.stamp(s.t1), s.stamp(s.t2), s.stamp(s.t3)),
             None => ("-".into(), "-".into(), "-".into(), "-".into()),
         };
         jack_provider::debug::log(&format!(
@@ -9648,7 +9647,6 @@ impl Agent {
             thread.session_id()
         ));
     }
-
 
     /// The `--debug` witness for the mid-turn recall path.
     fn mid_turn_debug(&self, thread: &jack_dynmem::ThreadKey, detail: &str) {
@@ -29499,7 +29497,9 @@ mod tests {
         match agent.companion_take(&asked) {
             CompanionTake::Miss("other-cue") => {}
             CompanionTake::Miss(why) => panic!("expected an other-cue miss, got {why}"),
-            CompanionTake::Hit { .. } => panic!("an answer for a different cue must not be admitted"),
+            CompanionTake::Hit { .. } => {
+                panic!("an answer for a different cue must not be admitted")
+            }
         }
     }
 
@@ -29611,6 +29611,4 @@ mod tests {
             .expect("the fallback still builds the memo");
         assert_eq!(memo.len(), 2, "the sync answer is intact, not truncated");
     }
-
-
 }
