@@ -1467,6 +1467,11 @@ impl SageSurface {
                 // otherwise a repeat query would be served a pre-write answer that no longer
                 // describes the store.
                 self.recall_cache.clear();
+                // #699 stage 2: the same fact, published where the hot set can see it. The memo
+                // above is scoped to THIS turn's dedupe; the hot set is the turn's warm recall, so
+                // a write that lands must drop it too or the next cue is answered from a store
+                // snapshot that no longer exists.
+                jack_dynmem::note_memory_write();
                 Outcome::ok_with_data(note, data)
             }
             Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
@@ -1607,6 +1612,8 @@ impl SageSurface {
             // #690: the store just changed, so nothing recalled before this commit may be
             // replayed from the turn's memo.
             self.recall_cache.clear();
+            // #699 stage 2: and the turn's hot set, which is the same staleness one level out.
+            jack_dynmem::note_memory_write();
         }
         committed
     }
@@ -1623,6 +1630,8 @@ impl SageSurface {
         if staged.is_ok() {
             // #690: see `commit_remember` — a stage can be what a later recall returns.
             self.recall_cache.clear();
+            // #699 stage 2: a staged row is recallable, so it invalidates the warm set too.
+            jack_dynmem::note_memory_write();
         }
         staged
     }
@@ -1638,6 +1647,8 @@ impl SageSurface {
         if committed.is_ok() {
             // #690: the turn's staged facts just became durable, so the memo is stale.
             self.recall_cache.clear();
+            // #699 stage 2: durable means recallable, so the warm set is stale by the same token.
+            jack_dynmem::note_memory_write();
         }
         committed
     }

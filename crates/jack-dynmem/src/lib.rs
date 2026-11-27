@@ -61,6 +61,12 @@ pub mod groups;
 /// Same crate and same gating rationale as [`recall`]: no provider type appears here, so the
 /// redeem path is unit-testable without the `provider-msg` adapter.
 pub mod handle;
+/// #699 stage 2 — the **memory hot set**: a turn-scoped, re-scored slice of what recall already
+/// returned, so a *different* cue inside one turn need not pay the slow distinct search again. It
+/// **replaces** the memo's contents rather than appending to them (the per-turn `injected` filter
+/// would otherwise suppress it), and it is invalidated by the [`write_epoch`] counter so a write
+/// this process can see is never hidden. Ships behind `JACK_MEMORY_HOTSET`, default off.
+pub mod hot_set;
 /// #562 piece C — the **Hunch capability-probe result cache**: one `hunch probe --json` per
 /// `(backend_url, model, hunch_version)`, cached at `<config_home>/hunch-probe`, with the
 /// invocation behind an injectable seam so a Hunch without the `probe` subcommand is a clean
@@ -105,6 +111,12 @@ pub mod thread;
 pub mod thread_judge;
 pub mod vector;
 pub mod virtualize;
+/// #699 stage 2 — the **memory write epoch**: the one signal the hot set is invalidated by. A
+/// process-global counter bumped by every write surface, so the agent's own writes and every
+/// sub-agent's writes are visible (a child shares the parent's process). A **different lane's**
+/// write, and the node's own auto-voter, are not: neither is observable here without a node-side
+/// store revision, which this repo cannot ship. That gap is stated, not papered over with a TTL.
+pub mod write_epoch;
 
 pub use active::{
     shadow_key, CapturePoint, ShadowKind, ShadowLog, ShadowPhase, ShadowPin, ShadowRecord,
@@ -123,6 +135,9 @@ pub use groups::{
 pub use handle::{
     looks_like_handle, malformed_id_message, redeem as redeem_recall, render_redeemed, Redeemed,
     RECALL_TOOL_NAME,
+};
+pub use hot_set::{
+    cue_coverage, HotAdmit, HotMiss, HotSet, HOT_COVERAGE_FLOOR, HOT_SET_CAP, HOT_SET_TTL_MS,
 };
 pub use hunch_probe::{
     cache_root_from, cached_or_probe, classify as classify_probe_output, CommandProbe,
@@ -200,3 +215,5 @@ pub use virtualize::{
     DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_CONTEXT_WINDOW, DEFAULT_DECISIONS_K, DEFAULT_TAIL,
     DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
 };
+
+pub use write_epoch::{epoch as write_epoch_now, note_write as note_memory_write};
