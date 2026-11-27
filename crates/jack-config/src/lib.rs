@@ -473,6 +473,37 @@ pub fn bash_observe_from_env() -> bool {
     bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
 }
 
+/// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
+///
+/// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the
+/// request-assembly path without changing its answer — so it must be measurable as its own arm and
+/// must be inert until the A/B says otherwise. Off is the shipped default and is the exact
+/// pre-#699 path: no thread is spawned, no slot is read, and the request is byte-identical.
+pub const MEMORY_PREFETCH_KEYS: &[&str] = &["JACK_MEMORY_PREFETCH"];
+
+/// Whether an explicit `JACK_MEMORY_PREFETCH` value turns the memory prefetch on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn memory_prefetch_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the memory-prefetch switch from the process environment (see
+/// [`MEMORY_PREFETCH_KEYS`]).
+///
+/// Read **once** at agent construction, never re-read mid-session (#304's stability rule): an arm
+/// whose switch changed halfway through a session would be neither arm.
+#[must_use]
+pub fn memory_prefetch_from_env() -> bool {
+    memory_prefetch_enabled(env_first_set(MEMORY_PREFETCH_KEYS).as_deref())
+}
+
 /// The settings key that selects the **actuator's `thinking` mode for one run** (#640 stage 3).
 ///
 /// Until this existed the mode could only come from `JACK_THINKING`, which is a *process*
@@ -745,6 +776,36 @@ mod tests {
             assert!(
                 bash_observe_enabled(Some(on)),
                 "{on:?} must turn output observation ON"
+            );
+        }
+    }
+
+    /// #699 stage 1: the memory prefetch is OFF unless explicitly truthy, exactly like every other
+    /// Jack switch. It is a *latency* arm, so a typo must never silently select it, and a
+    /// nearly-true value like `enabled` is a typo, not a yes. Pure, so no test mutates (or races
+    /// on) the process environment.
+    #[test]
+    fn memory_prefetch_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("enabled"),
+        ] {
+            assert!(
+                !memory_prefetch_enabled(off),
+                "{off:?} must leave the memory prefetch OFF"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "ON", " true "] {
+            assert!(
+                memory_prefetch_enabled(Some(on)),
+                "{on:?} must turn the memory prefetch ON"
             );
         }
     }

@@ -357,6 +357,32 @@ pub trait RecallDeps {
     fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem>;
 }
 
+/// A shared recall source is itself a recall source (#699 stage 1).
+///
+/// The memory prefetch hands the deps to a worker thread that **outlives the call that spawned it**
+/// (the handle is dropped, never joined), so the worker must own a handle rather than borrow one.
+/// `Arc` is the cheapest way to say "the same source", and this impl keeps it a *delegation*: the
+/// prefetch runs the identical methods against the identical object the sync path uses, which is
+/// what makes its answer admissible at all.
+impl<T: RecallDeps + ?Sized> RecallDeps for std::sync::Arc<T> {
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
+        (**self).embed_one(text)
+    }
+
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem> {
+        (**self).search_transcript(query_vec, query_text, k)
+    }
+
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem> {
+        (**self).recall_decisions(cues, k)
+    }
+}
+
 /// A recall source with **nothing** in either tier.
 ///
 /// The neutral base for [`WithDecisions`] when no transcript store is armed: a session can still

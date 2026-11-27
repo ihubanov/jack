@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::graph_workers::GraphExecute;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jack_dynmem::HistoryItem;
 
@@ -2603,7 +2603,12 @@ pub struct Agent {
     prompts: Option<PromptQueue>,
     /// #220: the dynmem fold's recall source (the transcript tier). `None` until [`Self::with_dynmem`]
     /// arms it, which keeps every request byte-identical to today (fail-open, invariant 3).
-    recall: Option<Box<dyn jack_dynmem::RecallDeps + Send + Sync>>,
+    ///
+    /// `Arc`, not `Box`, since #699 stage 1: the memory prefetch hands the **same** source to a
+    /// worker thread whose handle is dropped rather than joined, so the worker must own a handle
+    /// while the turn path keeps its own. Sharing means the worker reuses the warm store instead of
+    /// reopening it — the same object, not an equivalent one.
+    recall: Option<Arc<dyn jack_dynmem::RecallDeps + Send + Sync>>,
     /// #220: the per-thread fold cache (stable prefix + cue), shared across the turns of one
     /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
     /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
@@ -2691,6 +2696,20 @@ pub struct Agent {
     shadow_phase: Option<jack_dynmem::ShadowPhase>,
     /// #303 S4: the mid-turn associative recall's once-per-turn latch and memo.
     mid_turn: Mutex<MidTurnRecall>,
+    /// #699 stage 1: the **memory prefetch**'s slot and its coalescing guard. Default-initialised and
+    /// never touched unless [`Self::with_memory_prefetch`] armed it *and* its switch resolved on, so
+    /// an unarmed agent's request assembly does not even take this lock.
+    companion: Arc<Mutex<CompanionState>>,
+    /// #699 stage 1: the resolved prefetch switch, read **once** at construction
+    /// (`JACK_MEMORY_PREFETCH`, default OFF) — never re-read mid-session, so one session cannot be
+    /// half an arm.
+    memory_prefetch: bool,
+    /// #699 stage 1: whether [`Self::with_memory_prefetch`] was called. A **second**, independent
+    /// gate beside the switch, on purpose: the env var is process-wide, so without an explicit
+    /// arming call one process's environment would silently select the arm for every `Agent` built
+    /// in it — including the tests and sub-agents that must stay on the control path. The prefetch
+    /// is live only when this is set **and** the switch resolved on **and** a recall source exists.
+    prefetch_armed: bool,
     /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
     /// exactly the configured catalogue — the pre-#305 path, byte for byte.
     selector: Option<Arc<dyn ToolSelector>>,
@@ -2940,6 +2959,97 @@ struct MidTurnRecall {
     injected: std::collections::BTreeSet<String>,
 }
 
+/// #699 stage 1: the **memory prefetch**'s slot — the answer to a recall that was computed
+/// *before* the request that needs it was assembled.
+///
+/// The shape is `MidTurnRecall`'s, one level down: the memo there is rebuilt on the request path by
+/// [`Self::mid_turn_recall`]; this is the same answer, produced off the path by a worker thread and
+/// admitted only if it is still about the same cue.
+struct CompanionPrefetch {
+    /// The `cue_change_key` this result was computed for, **as the producer computed it**. The
+    /// reader never trusts it: it recomputes the key from the live messages and requires an exact
+    /// match, so a wrong producer key can only ever cause a miss.
+    key: String,
+    /// When the produce was **launched** (t0 for the witness, and the base every other stamp is
+    /// reported against). Stored rather than inferred: the reader is on a different stack.
+    launched_at: Instant,
+    /// When the produce finished. Admission is bounded by age ([`COMPANION_STALE_MS`]).
+    at: Instant,
+    /// The answer, unrendered, exactly as [`Self::mid_turn_recall`] gets it from
+    /// `recall_for_request_anchored` — before the `prefix_ids` filter, which the reader re-applies
+    /// because that set can change between produce and admit.
+    items: Vec<jack_dynmem::RecalledItem>,
+}
+
+/// #699 stage 1: what one slot read produced.
+///
+/// A **miss carries its reason** rather than collapsing to "no items": the witness has to tell
+/// "nothing was launched", "the launch produced another cue", and "the answer aged out" apart, or a
+/// dead companion reads exactly like a working one on the log (the #690 lesson).
+enum CompanionTake {
+    /// A fresh answer for the cue that was asked.
+    Hit {
+        items: Vec<jack_dynmem::RecalledItem>,
+        launched_at: Instant,
+        finished_at: Instant,
+    },
+    /// No admissible answer — the reader falls back to today's synchronous recall.
+    Miss(&'static str),
+}
+
+/// #699 stage 1: the four stamps of one recall event, as the witness reports them.
+///
+/// `t0` launch, `t1` produce finished, `t2` admission read, `t3` memo stored. Every stamp is
+/// printed as elapsed milliseconds from `base`, so the line reads as one timeline rather than four
+/// unrelated clock values. A path with no prefetch leaves `t0`/`t1` empty and the witness prints
+/// `-` for them, so a hit is visibly different from a fallback on the line itself — the #690
+/// lesson, where a working hit path was byte-identical to a dead one because its log came after an
+/// early return.
+struct PrefetchStamps {
+    /// The zero of the timeline: the prefetch's launch on a hit, the sync call's own start on a
+    /// fallback, so `t2`/`t3` are comparable across the two arms.
+    base: Instant,
+    t0: Option<Instant>,
+    t1: Option<Instant>,
+    t2: Option<Instant>,
+    t3: Option<Instant>,
+}
+
+impl PrefetchStamps {
+    /// One stamp as elapsed milliseconds from `base`, or `-` when the path never took it.
+    fn stamp(&self, at: Option<Instant>) -> String {
+        match at {
+            Some(at) => at
+                .saturating_duration_since(self.base)
+                .as_millis()
+                .to_string(),
+            None => "-".to_string(),
+        }
+    }
+}
+
+/// #699 stage 1: the prefetch's whole state, behind the existing `Mutex` idiom.
+///
+/// The difference between the two fields is the liveness contract:
+///
+/// - `in_flight` is the **coalescing guard** and the latch risk. It is set by the launcher and
+///   cleared by a **publisher** (the thread wrote `ready`) or by the **reader** (`companion_take`)
+///   once the in-flight produce is older than the staleness bound. If it were only ever cleared by
+///   a publisher, a worker that overran, panicked, or was abandoned would leave it set and the
+///   companion would be dead silently for the rest of the session — which is the one real liveness
+///   risk in this design, so the reader owns the clear.
+/// - `ready` is the last completed answer, admitted or not. It is overwritten by the next publish,
+///   dropped at the turn boundary, and never read without a key and age check.
+#[derive(Default)]
+struct CompanionState {
+    /// The `cue_change_key` a worker is currently producing, if any. `None` when idle.
+    in_flight: Option<String>,
+    /// When the in-flight produce was launched, so the reader can age it out. `None` when idle.
+    in_flight_at: Option<Instant>,
+    /// The last completed prefetch. `None` before the first, and after every turn boundary.
+    ready: Option<CompanionPrefetch>,
+}
+
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
@@ -2972,6 +3082,11 @@ impl Agent {
             memory: None,
             shadow_phase: None,
             mid_turn: Mutex::new(MidTurnRecall::default()),
+            companion: Arc::new(Mutex::new(CompanionState::default())),
+            // #699 stage 1: OFF unless the operator armed it. Ending a request-assembly wait is a
+            // latency claim, so the shipped default is the control arm.
+            memory_prefetch: jack_config::memory_prefetch_from_env(),
+            prefetch_armed: false,
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
@@ -3490,7 +3605,28 @@ impl Agent {
     /// (shared session id, its own agent id) folds and caches under **its own** key (#346), and no
     /// session id means the fold is inert.
     pub fn with_dynmem(mut self, recall: Box<dyn jack_dynmem::RecallDeps + Send + Sync>) -> Self {
-        self.recall = Some(recall);
+        self.recall = Some(Arc::from(recall));
+        self
+    }
+
+    /// #699 stage 1: arm the **memory prefetch** — move the mid-turn recall off the request-assembly
+    /// path without changing its answer.
+    ///
+    /// Armed beside [`Self::with_dynmem`] / [`Self::with_dynmem_recall`], and inert unless the
+    /// switch resolved on at construction (`JACK_MEMORY_PREFETCH`, default OFF) **and** a recall
+    /// source was armed: with either missing, every prefetch call site returns on its first line and
+    /// the request is byte-identical to the pre-#699 path.
+    ///
+    /// Nothing here changes *what* is recalled. The worker calls the same
+    /// `recall_for_request_anchored` with the same cue, the same anchors and the same
+    /// [`jack_dynmem::RecallOptions`] the sync path builds, and its answer is admitted only behind
+    /// the same filters. The one residual difference is store state between produce and admit, which
+    /// [`COMPANION_STALE_MS`] bounds.
+    pub fn with_memory_prefetch(mut self) -> Self {
+        // Two gates, both required: the operator's switch (resolved at construction) and this call.
+        // `recall` is checked at the call site instead of here, because builder order must not
+        // matter — `with_dynmem` may legitimately be called after this one.
+        self.prefetch_armed = true;
         self
     }
 
@@ -3501,7 +3637,7 @@ impl Agent {
     /// [`crate::dynmem::DynmemStore`] memory (the store is `Arc`-backed), so a chunk the session
     /// wrote is recallable by a child spawned after it.
     pub fn with_dynmem_recall(mut self, store: crate::dynmem::DynmemStore) -> Self {
-        self.recall = Some(store.recall_deps(self.recall_scope()));
+        self.recall = Some(Arc::from(store.recall_deps(self.recall_scope())));
         self
     }
 
@@ -3542,7 +3678,7 @@ impl Agent {
     /// recalls what it just wrote — without it, recall would only ever see the file as it was at
     /// startup and the fold could never engage.
     pub fn with_dynmem_store(mut self, store: crate::dynmem::DynmemStore) -> Self {
-        self.recall = Some(store.recall_deps(self.recall_scope()));
+        self.recall = Some(Arc::from(store.recall_deps(self.recall_scope())));
         self.sink = Some(store);
         self
     }
@@ -3560,10 +3696,14 @@ impl Agent {
         decisions: Box<dyn jack_dynmem::RecallDeps + Send + Sync>,
     ) -> Self {
         let base: Box<dyn jack_dynmem::RecallDeps + Send + Sync> = match self.recall.take() {
-            Some(base) => base,
+            // `Arc<dyn RecallDeps>` re-enters the trait through `RecallDeps for Arc<T>` (#699).
+            Some(base) => Box::new(base),
             None => Box::new(jack_dynmem::NoRecall),
         };
-        self.recall = Some(Box::new(jack_dynmem::WithDecisions::new(base, decisions)));
+        self.recall = Some(Arc::from(
+            Box::new(jack_dynmem::WithDecisions::new(base, decisions))
+                as Box<dyn jack_dynmem::RecallDeps + Send + Sync>,
+        ));
         self
     }
 
@@ -5819,6 +5959,12 @@ impl Agent {
                 self.record_cue(&messages);
                 // #303 S4 / #201: the associative recall is refreshed by `request_messages` on the
                 // next model call — the tool batch is part of the transcript it reads.
+                //
+                // #699 stage 1: so START it here instead of waiting for that call to arrive. The
+                // round is complete and in the transcript, which is exactly the input the request
+                // path would compute its cue from, so this produce overlaps the fold that runs
+                // before the next request needs the answer. The handle is dropped, never awaited.
+                self.companion_launch(&messages);
                 // #306 S2: the round is complete, so the transcript is valid — end `Aborted` now
                 // rather than asking the model again.
                 if token_is_cancelled(cancel) {
@@ -7660,7 +7806,10 @@ impl Agent {
         // #346: the standing/pins/done block and the mid-turn recall belong to the MAIN thread
         // only; a sub-agent thread gets an isolated fold and no carrying of the parent's memory.
         if thread.is_main() {
-            self.mid_turn_recall(messages, &cue);
+            // #699 stage 1: the admission path — prefetched or synchronous, whichever the slot
+            // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
+            // request is byte-identical to the pre-#699 path.
+            self.mid_turn_recall_with_prefetch(messages, &cue);
             self.append_memory_blocks(&thread, &cue, &mut out);
         }
         log_rss_step("memory-blocks", messages.len());
@@ -8413,7 +8562,9 @@ impl Agent {
         let (prefix, counts, prefix_ids) = if cached && !refold {
             (None, None, None)
         } else {
-            let deps: &dyn jack_dynmem::RecallDeps = &**recall;
+            // `&recall` reaches the trait through `RecallDeps for Arc<T>` (#699), not by
+            // upcasting the trait object.
+            let deps: &dyn jack_dynmem::RecallDeps = recall;
             let opts = jack_dynmem::RecallOptions::default()
                 .with_expansion(jack_dynmem::qexpand_enabled());
             // #222: anchor the transcript recall on the **resolved** thread — the live cue PLUS each
@@ -9115,6 +9266,12 @@ impl Agent {
         st.memo = None;
         // #324: the once-per-turn cue budget is a TURN property — the next turn re-cues freely.
         st.injected.clear();
+        // #699 stage 1: an answer prefetched for the last round belongs to the last turn. Its cue
+        // key would still match if the new turn's first round happened to end on the same text, so
+        // it must be dropped here rather than left for the key check to miss.
+        drop(st);
+        let mut companion = self.companion.lock_ok();
+        companion.ready = None;
     }
 
     /// #303 S4 / #201: mid-turn **associative recall** — key recall on the tail of what was just
@@ -9130,36 +9287,141 @@ impl Agent {
         let Some(thread) = self.main_thread() else {
             return;
         };
-        let Some(recall) = self.recall.as_ref() else {
+        if self.recall.is_none() {
             return;
-        };
-        // The mid-turn cue is what the turn just learned; on a first request (no tool batch yet)
-        // the live ask is the cue, so a below-budget session still gets a first recall.
-        let cue = mid_turn_cue(messages).unwrap_or_else(|| base_cue.to_string());
-        if cue.chars().count() < MID_TURN_MIN_CUE_CHARS {
+        }
+        let Some((cue, change_key)) = Self::mid_turn_inputs(messages, base_cue) else {
             self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
             return;
+        };
+        if self.mid_turn_cue_unchanged(&change_key) {
+            return;
         }
-        let change_key = cue_change_key(&cue);
-        {
-            let st = self.mid_turn.lock_ok();
-            // #201: the cue alone is the key. A pin write must not cause a second recall — the pin
-            // rides `<memory>` on the next request, and only a subject change invalidates the memo.
-            if st.last_cue.as_deref() == Some(change_key.as_str()) {
-                return;
+        let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
+        self.record_mid_turn_memo(&thread, &cue, change_key, items);
+    }
+
+    /// #699 stage 1: the **admission point** — a prefetched answer, if there is an admissible one,
+    /// otherwise exactly today's recall.
+    ///
+    /// Called from [`Self::append_memory_blocks`] because the memo it fills **is** that function's
+    /// input: the prefetched items then ride the same `prefix_ids` delta and the same per-turn
+    /// `injected` dedupe a synchronous result would, which is the whole quality claim (same
+    /// function, same cue, same anchors, same options, same filters). Nothing downstream changes.
+    ///
+    /// One slot read, the lock held only for a clone. The key is **recomputed here** from the live
+    /// messages — the producer's key is never trusted — so the admitted answer is checked against
+    /// what this request actually asks. A miss, an answer for another cue, or one older than
+    /// [`COMPANION_STALE_MS`] falls through to [`Self::mid_turn_recall`] unchanged.
+    fn mid_turn_recall_with_prefetch(&self, messages: &[Message], base_cue: &str) {
+        let Some(thread) = self.main_thread() else {
+            return;
+        };
+        if self.recall.is_none() {
+            return;
+        }
+        // When the prefetch is not armed this is the pre-#699 path verbatim, and it emits no
+        // witness at all: "with it off, nothing changes" has to hold for the log too.
+        if !self.companion_armed() {
+            self.mid_turn_recall(messages, base_cue);
+            return;
+        }
+        let Some((cue, key)) = Self::mid_turn_inputs(messages, base_cue) else {
+            self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
+            self.companion_witness(&thread, "skip", "cue-too-short", None, 0);
+            return;
+        };
+        // No memo is needed for a cue this turn already recalled, so there is nothing to prefetch
+        // and nothing to admit. Sync would return here too, and this keeps the two in step: a
+        // prefetch must never do work the synchronous path would not.
+        if self.mid_turn_cue_unchanged(&key) {
+            self.companion_witness(&thread, "skip", "cue-unchanged", None, 0);
+            return;
+        }
+        let t2 = Instant::now();
+        match self.companion_take(&key) {
+            CompanionTake::Hit {
+                items,
+                launched_at,
+                finished_at,
+            } => {
+                // Same prefix filter the sync path applies: an item the cached prefix already
+                // carries must not be re-injected just because it arrived on a thread.
+                let items = self.drop_prefix_ids(items);
+                let items = if items.is_empty() {
+                    // Admissible but wholly redundant: this is a miss for injection purposes, so
+                    // take today's path rather than rendering nothing.
+                    self.drop_prefix_ids(self.mid_turn_recall_sync(&cue))
+                } else {
+                    items
+                };
+                let mut stamps = PrefetchStamps {
+                    base: launched_at,
+                    t0: Some(launched_at),
+                    t1: Some(finished_at),
+                    t2: Some(t2),
+                    t3: None,
+                };
+                let n = items.len();
+                self.record_mid_turn_memo(&thread, &cue, key, items);
+                stamps.t3 = Some(Instant::now());
+                self.companion_witness(&thread, "hit", "-", Some(stamps), n);
+            }
+            CompanionTake::Miss(why) => {
+                let mut stamps = PrefetchStamps {
+                    base: t2,
+                    t0: None,
+                    t1: None,
+                    t2: Some(t2),
+                    t3: None,
+                };
+                let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
+                let n = items.len();
+                self.record_mid_turn_memo(&thread, &cue, key, items);
+                stamps.t3 = Some(Instant::now());
+                self.companion_witness(&thread, "fallback", why, Some(stamps), n);
             }
         }
-        let opts = jack_dynmem::RecallOptions {
+    }
+
+    /// The cue and its material-change key, built **once** for both the prefetch and the
+    /// synchronous path so the two cannot diverge. `None` when the cue is too short to spend a
+    /// store query on.
+    fn mid_turn_inputs(messages: &[Message], base_cue: &str) -> Option<(String, String)> {
+        // On a first request (no tool batch yet) the live ask is the cue, so a below-budget session
+        // still gets a first recall.
+        let cue = mid_turn_cue(messages).unwrap_or_else(|| base_cue.to_string());
+        if cue.chars().count() < MID_TURN_MIN_CUE_CHARS {
+            return None;
+        }
+        let key = cue_change_key(&cue);
+        Some((cue, key))
+    }
+
+    /// #201: the cue alone is the material-change key. A pin write must not cause a second recall —
+    /// the pin rides `<memory>` on the next request, and only a subject change invalidates the memo.
+    fn mid_turn_cue_unchanged(&self, change_key: &str) -> bool {
+        let st = self.mid_turn.lock_ok();
+        st.last_cue.as_deref() == Some(change_key)
+    }
+
+    /// The **one** place the associative recall's knobs and anchors are defined, so a prefetched
+    /// answer and a synchronous one are produced from identical inputs (the #699 quality claim).
+    fn mid_turn_options() -> jack_dynmem::RecallOptions {
+        jack_dynmem::RecallOptions {
             transcript_k: MID_TURN_TRANSCRIPT_K,
             // #201: decisions_k = 0 left the cross-session tier with no producer, so a short
             // (below-budget) session never saw SAGE at all. The producer is armed by the CLI
-            // (`with_decision_tier`); the merged list is still capped by `MID_TURN_CAP` below.
+            // (`with_decision_tier`); the merged list is still capped by `MID_TURN_CAP`.
             decisions_k: jack_dynmem::DEFAULT_DECISIONS_K,
             cap: MID_TURN_CAP,
             expansion: false,
-        };
-        // #222: anchor on the resolved pins too — the same anchors the fold uses.
-        let anchors: Vec<String> = match self.thread_state.as_ref() {
+        }
+    }
+
+    /// #222: anchor on the resolved pins too — the same anchors the fold uses.
+    fn mid_turn_anchors(&self) -> Vec<String> {
+        match self.thread_state.as_ref() {
             Some(state) => state
                 .lock_ok()
                 .pins()
@@ -9167,19 +9429,44 @@ impl Agent {
                 .map(|p| p.text.clone())
                 .collect(),
             None => Vec::new(),
+        }
+    }
+
+    /// The synchronous recall — today's call, now shared by the fallback and by the producer's
+    /// equivalent on the worker thread.
+    fn mid_turn_recall_sync(&self, cue: &str) -> Vec<jack_dynmem::RecalledItem> {
+        let Some(recall) = self.recall.as_ref() else {
+            return Vec::new();
         };
-        let deps: &dyn jack_dynmem::RecallDeps = &**recall;
-        let items = jack_dynmem::recall_for_request_anchored(&cue, &anchors, deps, opts);
-        // Never re-inject what the cached prefix already carries. The key is recorded either way:
-        // an empty answer for this cue must not be re-asked on the next request.
+        let anchors = self.mid_turn_anchors();
+        let opts = Self::mid_turn_options();
+        jack_dynmem::recall_for_request_anchored(cue, &anchors, recall, opts)
+    }
+
+    /// Never re-inject what the cached prefix already carries.
+    fn drop_prefix_ids(
+        &self,
+        items: Vec<jack_dynmem::RecalledItem>,
+    ) -> Vec<jack_dynmem::RecalledItem> {
         let prefix_ids = {
             let st = self.mid_turn.lock_ok();
             st.prefix_ids.clone()
         };
-        let items: Vec<jack_dynmem::RecalledItem> = items
+        items
             .into_iter()
             .filter(|item| !prefix_ids.contains(&item.id))
-            .collect();
+            .collect()
+    }
+
+    /// The tail of the old `mid_turn_recall`: latch the key, record the memo, and report. The key is
+    /// latched **either way**, so an empty answer for this cue is not re-asked on the next request.
+    fn record_mid_turn_memo(
+        &self,
+        thread: &jack_dynmem::ThreadKey,
+        cue: &str,
+        change_key: String,
+        items: Vec<jack_dynmem::RecalledItem>,
+    ) {
         {
             let mut st = self.mid_turn.lock_ok();
             st.last_cue = Some(change_key);
@@ -9191,12 +9478,12 @@ impl Agent {
                 let mut st = self.mid_turn.lock_ok();
                 st.memo = None;
             }
-            self.mid_turn_debug(&thread, "skipped reason=empty");
+            self.mid_turn_debug(thread, "skipped reason=empty");
             return;
         }
         let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         self.mid_turn_debug(
-            &thread,
+            thread,
             &format!(
                 "built cue_chars={} items={} ids={}",
                 cue.chars().count(),
@@ -9208,6 +9495,157 @@ impl Agent {
         // transcript before it renders the memo (the #201 no-duplication rule).
         let mut st = self.mid_turn.lock_ok();
         st.memo = Some(items);
+    }
+
+    /// #699 stage 1: is the prefetch live? All three gates, in one place: the operator's switch,
+    /// the explicit arming call, and a recall source to produce from.
+    fn companion_armed(&self) -> bool {
+        self.prefetch_armed && self.memory_prefetch && self.recall.is_some()
+    }
+
+    /// #699 stage 1: the **launch** — start one recall for the round's cue on a plain OS thread.
+    ///
+    /// Called at the tool-round boundary, on the far side of the push, so the produce overlaps the
+    /// next request's fold instead of sitting inside it. The handle is **dropped, never awaited**:
+    /// the answer is collected through [`CompanionState`], and a worker that overruns is abandoned
+    /// (the reader ages it out), so the turn path can never block on this.
+    ///
+    /// Coalescing: a cue already in flight is not produced twice, and a different cue in flight
+    /// means this launch is skipped rather than queued — one worker at a time, because two would
+    /// just contend for the same store.
+    fn companion_launch(&self, messages: &[Message]) {
+        if !self.companion_armed() {
+            return;
+        }
+        let Some(recall) = self.recall.as_ref() else {
+            return;
+        };
+        // The round boundary always has tool results, so the mid-turn cue is the right input; a
+        // round with none has nothing new to key on and the next request decides.
+        let Some(cue) = mid_turn_cue(messages) else {
+            return;
+        };
+        if cue.chars().count() < MID_TURN_MIN_CUE_CHARS {
+            return;
+        }
+        let key = cue_change_key(&cue);
+        // A cue the turn has already recalled needs no producer: admission would skip it anyway.
+        if self.mid_turn_cue_unchanged(&key) {
+            return;
+        }
+        let launched_at = Instant::now();
+        {
+            let mut st = self.companion.lock_ok();
+            // Age out a produce that never published, so one abandoned worker cannot wedge the
+            // coalescing guard for the rest of the session (#699 liveness rule).
+            if let Some(at) = st.in_flight_at {
+                if launched_at.saturating_duration_since(at)
+                    >= Duration::from_millis(COMPANION_STALE_MS)
+                {
+                    st.in_flight = None;
+                    st.in_flight_at = None;
+                }
+            }
+            if st.in_flight.is_some() {
+                return;
+            }
+            st.in_flight = Some(key.clone());
+            st.in_flight_at = Some(launched_at);
+        }
+        let recall = Arc::clone(recall);
+        let companion = Arc::clone(&self.companion);
+        let anchors = self.mid_turn_anchors();
+        let opts = Self::mid_turn_options();
+        let spawned = std::thread::Builder::new()
+            .name("jack-memory-prefetch".to_string())
+            .spawn(move || {
+                // Fail open at the thread boundary: a panicking recall is a miss, never a poisoned
+                // session. `AssertUnwindSafe` is sound because the result crosses as owned data and
+                // the worker touches no state after it.
+                let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    jack_dynmem::recall_for_request_anchored(&cue, &anchors, &recall, opts)
+                }));
+                let finished_at = Instant::now();
+                let mut st = companion.lock_ok();
+                // Publish before clearing, and clear only our own cue: a later launch must not have
+                // its guard wiped by a straggler.
+                if st.in_flight.as_deref() == Some(key.as_str()) {
+                    st.in_flight = None;
+                    st.in_flight_at = None;
+                }
+                if let Ok(items) = items {
+                    st.ready = Some(CompanionPrefetch {
+                        key,
+                        launched_at,
+                        at: finished_at,
+                        items,
+                    });
+                }
+            });
+        if spawned.is_err() {
+            // No thread to produce on: release the guard so the next round can try again.
+            let mut st = self.companion.lock_ok();
+            st.in_flight = None;
+            st.in_flight_at = None;
+        }
+    }
+
+    /// #699 stage 1: the **reader** — one slot read, the lock held only for the clone.
+    ///
+    /// The in-flight guard is aged out here as well as at launch. That is the design's one real
+    /// liveness risk: if only a publisher ever cleared it, a worker that overran or panicked would
+    /// leave it set and the companion would be dead silently for the rest of the session.
+    fn companion_take(&self, key: &str) -> CompanionTake {
+        let now = Instant::now();
+        let mut st = self.companion.lock_ok();
+        if let Some(at) = st.in_flight_at {
+            if now.saturating_duration_since(at) >= Duration::from_millis(COMPANION_STALE_MS) {
+                st.in_flight = None;
+                st.in_flight_at = None;
+            }
+        }
+        let Some(ready) = st.ready.take() else {
+            return CompanionTake::Miss("no-answer");
+        };
+        // Recompute-and-compare: the reader's key is the authority, and a producer key it does not
+        // match is simply not about this request.
+        if ready.key != key {
+            return CompanionTake::Miss("other-cue");
+        }
+        if now.saturating_duration_since(ready.at) > Duration::from_millis(COMPANION_STALE_MS) {
+            return CompanionTake::Miss("stale");
+        }
+        CompanionTake::Hit {
+            items: ready.items,
+            launched_at: ready.launched_at,
+            finished_at: ready.at,
+        }
+    }
+
+    /// #699 stage 1: the **activation witness** — one line per recall event, on **every** path
+    /// including the hit and before any early return.
+    ///
+    /// #690's hit path was invisible by construction (its log sat after an early return), so a
+    /// working prefetch was byte-identical on the log to a dead one. This line is emitted from the
+    /// single admission point, so a hit cannot be silent: `result=hit` with `t0`/`t1` filled is the
+    /// evidence the produce ran off the assembly path, and `result=fallback` with them `-` says it
+    /// did not and the synchronous call carried the request.
+    fn companion_witness(
+        &self,
+        thread: &jack_dynmem::ThreadKey,
+        result: &str,
+        reason: &str,
+        stamps: Option<PrefetchStamps>,
+        items: usize,
+    ) {
+        let (t0, t1, t2, t3) = match stamps {
+            Some(s) => (s.stamp(s.t0), s.stamp(s.t1), s.stamp(s.t2), s.stamp(s.t3)),
+            None => ("-".into(), "-".into(), "-".into(), "-".into()),
+        };
+        jack_provider::debug::log(&format!(
+            "jack-prefetch: recall sid={} result={result} reason={reason} items={items} t0={t0} t1={t1} t2={t2} t3={t3}",
+            thread.session_id()
+        ));
     }
 
     /// The `--debug` witness for the mid-turn recall path.
@@ -11393,6 +11831,26 @@ const MID_TURN_TRANSCRIPT_K: usize = 12;
 const MID_TURN_MIN_CUE_CHARS: usize = 8;
 const MID_TURN_CUE_CHARS: usize = 800;
 
+/// #699 stage 1: how long a prefetched recall may sit in the slot before it is **stale** — at or
+/// past this age the reader rejects it and pays today's sync cost instead.
+///
+/// The prefetch is launched at the round boundary and consumed by the very next request, so a
+/// healthy one is milliseconds to one recall old. A bound *below* the ~1.6 s call it replaces keeps
+/// the worst case at "discard a stale answer and pay today's cost", never "admit an answer about a
+/// meaningfully older store".
+///
+/// This is also the **abandonment point**, and that is the #696 two-budget discipline in its
+/// non-blocking form. Budget one is the recall source's own call budget — `jack-dynmem` already
+/// bounds its embed and judge transports, and this module neither re-derives nor shortens it.
+/// Budget two is this reader's patience. The reader never waits: an overrunning produce is not
+/// joined, it is aged out here, so the turn path can never block on the prefetch at all.
+///
+/// It is finally the **liveness** bound. The reader ages an in-flight produce out on the same
+/// number, so a worker that overran, panicked, or was abandoned cannot leave the coalescing guard
+/// set and silently kill the companion for the rest of the session — the one real liveness risk
+/// in this design.
+const COMPANION_STALE_MS: u64 = 1_500;
+
 /// At most this many typed-link badges per recalled item, so a repetitive transcript cannot blow
 /// up the block (§13.7).
 const MAX_BADGES_PER_ITEM: usize = 3;
@@ -13452,7 +13910,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
 
         let live = "Session 3 findings only: read the reports and write one summary";
         let read = "filler line that stands in for a large file read\n".repeat(120);
@@ -13597,7 +14055,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
 
         let live = "Session 3 findings only: read the reports and write one summary";
         // ~14 KB per round: the transcript clears the 8k fold budget by round three.
@@ -14161,7 +14619,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
 
         let queued = "Supervisor: !981 failed to compile — fix dispatch.rs and push";
         let read = "filler line that stands in for a large file read\n".repeat(120);
@@ -14319,7 +14777,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(TwoPromptRecall {
+        agent.recall = Some(Arc::new(TwoPromptRecall {
             older: older.into(),
             live: live.into(),
         }));
@@ -14469,7 +14927,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
 
         let live = "J1: the export landed — verify the totals and post the summary";
         let read = "filler line that stands in for a large file read\n".repeat(120);
@@ -21052,7 +21510,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
         agent.sufficiency_gate = true;
         agent.dynmem_judge = Some(judge);
         agent
@@ -21718,7 +22176,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        agent.recall = Some(Box::new(OneHitRecall));
+        agent.recall = Some(Arc::new(OneHitRecall));
 
         // The turn opens on the coalesced burst: the transcript's newest row is the brief itself.
         let mut history = vec![
@@ -28900,5 +29358,257 @@ mod tests {
             0,
             "off must not even read the lesson store on a failed tool call"
         );
+    }
+    // ---------------------------------------------------------------------------------------
+    // #699 stage 1 — the memory prefetch's slot, and the admission that reads it.
+    //
+    // These four are deliberately on `companion_take` and on the admission point rather than on a
+    // log line: #690's failure was that a working path and a dead one were indistinguishable, so
+    // each arm is asserted by what the request path actually receives. The reasons (`stale`,
+    // `other-cue`, `no-answer`) are part of the contract, not decoration — they are what the
+    // activation witness prints, and a miss collapsed to a bare "no items" is exactly the reading
+    // that hid the defect.
+    // ---------------------------------------------------------------------------------------
+
+    /// A recall item with nothing but an id and its text, enough for the slot's identity checks.
+    fn prefetch_item(id: &str) -> jack_dynmem::RecalledItem {
+        jack_dynmem::RecalledItem {
+            id: id.to_string(),
+            text: format!("PREFETCHED-{id}"),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: false,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }
+    }
+
+    /// An agent with a recall source and both arming gates satisfied, so `companion_armed()` is
+    /// true. `memory_prefetch` is set directly because it is resolved from the environment at
+    /// construction, and a test must not depend on the operator's shell.
+    fn prefetch_agent(session: &str) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 1,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+        agent
+    }
+
+    /// A history whose last user turn is a tool result: the round-closed shape the prefetch is
+    /// launched from and the cue is computed from.
+    fn tool_round_history(cue: &str) -> Vec<Message> {
+        vec![
+            s4_user("please read the reports and summarise what changed"),
+            s4_assistant("reading the reports"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: Value::String(cue.into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ]
+    }
+
+    /// **Hit.** An answer produced for exactly the cue this request asks is admitted, and the slot
+    /// is consumed: one read, one admission, never the same answer twice.
+    #[test]
+    fn companion_take_hits_the_answer_produced_for_this_cue() {
+        let agent = prefetch_agent("sess-699-hit");
+        let key = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:hit")],
+            });
+        }
+        match agent.companion_take(&key) {
+            CompanionTake::Hit { items, .. } => {
+                assert_eq!(items.len(), 1, "the produced answer is admitted whole");
+                assert_eq!(items[0].id, "recall:hit");
+            }
+            CompanionTake::Miss(why) => {
+                panic!("an answer for this exact cue must hit, but it missed: {why}")
+            }
+        }
+        assert!(
+            matches!(agent.companion_take(&key), CompanionTake::Miss("no-answer")),
+            "the slot is consumed by one admission; a second read must not re-admit it"
+        );
+    }
+
+    /// **Stale.** An answer older than the bound is discarded and the reader falls through to the
+    /// synchronous call: the admitted answer must never be about a meaningfully older store.
+    #[test]
+    fn companion_take_misses_an_answer_older_than_the_staleness_bound() {
+        let agent = prefetch_agent("sess-699-stale");
+        let key = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        {
+            let mut st = agent.companion.lock_ok();
+            let old = Instant::now() - Duration::from_millis(COMPANION_STALE_MS + 1);
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: old,
+                at: old,
+                items: vec![prefetch_item("recall:stale")],
+            });
+        }
+        match agent.companion_take(&key) {
+            CompanionTake::Miss("stale") => {}
+            CompanionTake::Miss(why) => panic!("expected a staleness miss, got {why}"),
+            CompanionTake::Hit { .. } => panic!("an answer past the bound must never be admitted"),
+        }
+    }
+
+    /// **Miss for another cue.** The reader recomputes the key from the live request and never
+    /// trusts the producer's, so an answer about a different ask is not about this request.
+    #[test]
+    fn companion_take_misses_an_answer_produced_for_another_cue() {
+        let agent = prefetch_agent("sess-699-other");
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: cue_change_key("an earlier question about the parser"),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:other")],
+            });
+        }
+        let asked = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        match agent.companion_take(&asked) {
+            CompanionTake::Miss("other-cue") => {}
+            CompanionTake::Miss(why) => panic!("expected an other-cue miss, got {why}"),
+            CompanionTake::Hit { .. } => {
+                panic!("an answer for a different cue must not be admitted")
+            }
+        }
+    }
+
+    /// **Miss with nothing produced.** The shipped default: no worker ran, so the reader must say
+    /// so and take today's path. This is the OFF arm's shape as well as a failed produce's.
+    #[test]
+    fn companion_take_misses_when_no_producer_published_anything() {
+        let agent = prefetch_agent("sess-699-none");
+        match agent.companion_take(&cue_change_key("anything at all")) {
+            CompanionTake::Miss("no-answer") => {}
+            CompanionTake::Miss(why) => panic!("expected a no-answer miss, got {why}"),
+            CompanionTake::Hit { .. } => panic!("nothing was produced, so nothing may be admitted"),
+        }
+    }
+
+    /// **The latency claim, asserted directly:** on a hit the synchronous recall is never called.
+    /// The `NumberedRecall` records every query it is asked, so an empty log after an admission is
+    /// positive evidence that the request-assembly path did not pay for the recall.
+    #[tokio::test]
+    async fn an_admitted_prefetch_keeps_the_sync_recall_off_the_request_path() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0));
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-699-offpath".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: queries.clone(),
+            calls: calls.clone(),
+            items: 2,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+
+        let cue = "NEWFILE src/foo.rs is the report that changed";
+        let history = tool_round_history(cue);
+        let key = cue_change_key(&mid_turn_cue(&history).expect("a tool round has a cue"));
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:offpath")],
+            });
+        }
+
+        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+
+        assert!(
+            queries.lock_ok().is_empty(),
+            "an admitted prefetch must not also run the synchronous recall; it asked: {:?}",
+            queries.lock_ok()
+        );
+        assert_eq!(*calls.lock_ok(), 0, "no sync recall call may be spent");
+        let memo = agent
+            .mid_turn
+            .lock_ok()
+            .memo
+            .clone()
+            .expect("the admitted items are stored as this turn's memo");
+        assert_eq!(memo.len(), 1);
+        assert_eq!(memo[0].id, "recall:offpath");
+    }
+
+    /// **Fallback.** With the arm on but nothing admissible in the slot, the request takes exactly
+    /// today's synchronous recall and the memo is still built — an empty prefetch must be a
+    /// no-op, never a hole in the turn's context.
+    #[tokio::test]
+    async fn an_empty_slot_falls_back_to_the_sync_recall() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0));
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-699-fallback".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: queries.clone(),
+            calls: calls.clone(),
+            items: 2,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+
+        let history = tool_round_history("NEWFILE src/foo.rs is the report that changed");
+        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+
+        assert_eq!(
+            *calls.lock_ok(),
+            1,
+            "with nothing admissible the synchronous recall carries the request exactly once"
+        );
+        let memo = agent
+            .mid_turn
+            .lock_ok()
+            .memo
+            .clone()
+            .expect("the fallback still builds the memo");
+        assert_eq!(memo.len(), 2, "the sync answer is intact, not truncated");
     }
 }

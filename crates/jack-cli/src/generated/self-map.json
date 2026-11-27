@@ -198,6 +198,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
         },
         {
@@ -411,6 +415,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -642,6 +650,10 @@
         },
         {
           "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/sage.rs"
         },
         {
@@ -795,6 +807,14 @@
         {
           "name": "JACK_MEMORY_CEILING_MIB",
           "path": "crates/jack-core/src/mem_ceiling.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_MISSING_TOOL_HINT",
@@ -1150,6 +1170,10 @@
         },
         {
           "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -1323,6 +1347,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
