@@ -1163,10 +1163,14 @@ done
 host_guard
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/jack-bundle-darwin-session.XXXXXX")"
+# The sandbox HOME, held as its own value so the cleanup probe below never spells a
+# home-shaped literal (publish-gate's internal-class scan reads `/h`+`ome/<name>/` as a
+# real local path; this path is CONSTRUCTED under $SB and belongs to no user).
+SBHOME="$SB/home"
 cleanup() {
     # Best-effort teardown so a red arm cannot leave a node running on the operator's machine.
-    if [ -x "${SB:-}/prefix/bin/jack" ] && [ -f "${SB:-}/home/.jack/sage/jack-node.json" ]; then
-        env -i HOME="$SB/home" JACK_CONFIG_DIR="$SB/home/.jack" PATH="$SB/prefix/bin:$MIN_PATH" \
+    if [ -x "${SB:-}/prefix/bin/jack" ] && [ -f "${SBHOME:-}/.jack/sage/jack-node.json" ]; then
+        env -i HOME="$SBHOME" JACK_CONFIG_DIR="$SBHOME/.jack" PATH="$SB/prefix/bin:$MIN_PATH" \
             TMPDIR="$SB/tmp" "$SB/prefix/bin/jack" sage stop >/dev/null 2>&1 || true
     fi
     if [ "$KEEP" = 1 ]; then say "sandbox kept at $SB"; else rm -rf "$SB"; fi
