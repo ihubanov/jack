@@ -5404,7 +5404,8 @@ impl Agent {
             // 第二项…" alongside tool calls — not only final answers. Discarding a tool round is safe
             // here: the calls have not run yet (they run after the push), so a redo loses planned
             // work, never a completed side effect. Hunch makes the call; the same-script skip inside
-            // `check_reply` is the only decision code makes.
+            // `check_reply` decides the free skip and the #710 pure-switch catch; the ambiguous
+            // middle is the judge's.
             if has_answer_text(&turn.blocks) {
                 if let Some(judge) = self.language_judge.as_deref() {
                     let reply = crate::language_guard::reply_text(&turn.blocks);
@@ -18417,6 +18418,11 @@ mod tests {
         }
     }
 
+    /// #710: a reply that MIXES scripts without switching language — Latin-dominant prose quoting
+    /// one Cyrillic term. It is the ambiguous middle the judge still owns, used by the fail-open
+    /// rows so "kept because no judge could answer" stays distinguishable from a caught switch.
+    const AMBIGUOUS_REPLY: &str = "The fix is installed; the log says Поправката.";
+
     /// A judge whose answer is a fixed probability for the language check alone.
     struct LanguageJudge(f64);
 
@@ -18687,10 +18693,15 @@ mod tests {
         assert_eq!(stats.mismatches, 0);
     }
 
-    /// #515: a judge that cannot answer must never cost the user their reply — fail-open, the one
-    /// direction the ruling requires.
+    /// #515/#710: a judge that cannot answer must never cost the user their reply — fail-open, the
+    /// one direction the ruling requires.
+    ///
+    /// #710 narrowed WHEN code decides, not that this ruling holds: the reply here stays
+    /// Latin-dominant and merely quotes a Cyrillic term, so it has not switched language and the
+    /// judge is still the only thing that can call it. A reply that switches language OUTRIGHT is
+    /// no longer this case — it is `a_pure_script_switch_is_redone_with_no_judge` below.
     #[tokio::test]
-    async fn an_unreachable_judge_keeps_the_chinese_reply() {
+    async fn an_unreachable_judge_keeps_an_ambiguous_reply() {
         struct NoJudge;
         impl jack_dynmem::JudgeTransport for NoJudge {
             fn judge(
@@ -18705,7 +18716,7 @@ mod tests {
         }
         let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
             Event::TextDelta {
-                text: "修复已部署。".into(),
+                text: AMBIGUOUS_REPLY.into(),
             },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
@@ -18734,8 +18745,85 @@ mod tests {
                 _ => None,
             })
             .collect::<String>();
-        assert_eq!(shown, "修复已部署。", "fail-open: the answer survives");
+        assert_eq!(
+            shown, AMBIGUOUS_REPLY,
+            "fail-open: a reply that only quoted another script survives"
+        );
         assert_eq!(agent.language_stats().unavailable, 1);
+    }
+
+    /// #710, the fix at agent level: the reported drift was a lane whose visible replies switched to
+    /// Chinese with no Chinese input, and whose Hunch was unreachable. That reply is now discarded
+    /// deterministically and regenerated, so the user is shown English even though NO judge could
+    /// answer. Before this, the guard measured the drift and kept it — the observed bug.
+    #[tokio::test]
+    async fn a_pure_script_switch_is_redone_with_no_judge() {
+        struct NoJudge;
+        impl jack_dynmem::JudgeTransport for NoJudge {
+            fn judge(
+                &self,
+                _context: &Value,
+                _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+                _effort: Option<jack_dynmem::Effort>,
+                _timeout_ms: u64,
+            ) -> Option<std::collections::BTreeMap<String, f64>> {
+                None
+            }
+        }
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "修复已部署。".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "The fix is deployed.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = agent(SharedStub::new(provider)).with_language_guard(Some(Arc::new(NoJudge)));
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Deploy the fix now.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        let shown = result
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            shown, "The fix is deployed.",
+            "#710: the regenerated answer is what the user sees"
+        );
+        assert!(
+            !shown.contains('修'),
+            "#710: the drifted draft must never reach the user"
+        );
+        let stats = agent.language_stats();
+        assert_eq!(stats.mismatches, 1, "the switch was caught");
+        assert_eq!(stats.redos, 1, "exactly one rewrite was spent");
+        assert_eq!(
+            stats.unavailable, 0,
+            "the catch must not depend on the judge being reachable"
+        );
     }
 
     /// #303 S1 acceptance: a scripted provider's FIRST action is an edit. The armed gate refuses
