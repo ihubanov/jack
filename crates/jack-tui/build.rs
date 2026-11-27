@@ -24,7 +24,7 @@
 //!
 //! When git cannot answer (a source tree unpacked without git, or a clone whose tags were never
 //! fetched) this script does NOT invent a number — it forwards nothing, and the crate reports
-//! `unknown` rather than a stale `0.2.0`. The RELEASE path (`ops/release.sh`) is the one that must
+//! `unknown` rather than a stale `0.2.0`. The RELEASE path (`scripts/release.sh`) is the one that must
 //! FAIL LOUDLY, and it does: it derives the tag itself and exits non-zero when the tag is missing,
 //! so a shipped artifact can never come from an un-tagged tree.
 
@@ -90,7 +90,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=JACK_BUILD_VERSION");
 
-    // A well-formed `JACK_BUILD_VERSION` in the environment wins: that is how `ops/release.sh`
+    // A well-formed `JACK_BUILD_VERSION` in the environment wins: that is how `scripts/release.sh`
     // hands over the number it already derived and validated. Otherwise derive it here. If neither
     // is available, forward nothing — the crate prints `unknown`, never a stale `0.2.0`.
     let from_env = env::var("JACK_BUILD_VERSION")
@@ -106,7 +106,7 @@ fn main() {
         Some(version) => println!("cargo:rustc-env=JACK_BUILD_VERSION={version}"),
         // NEVER SILENT (#700). A build with no reachable `vX.Y.0` tag falls back to the manifest
         // literal, and the issue's rule is that this must not happen QUIETLY: the same binary would
-        // call itself `0.2.0` forever. The release path refuses outright (ops/release.sh under
+        // call itself `0.2.0` forever. The release path refuses outright (scripts/release.sh under
         // JACK_REQUIRE_DERIVED_VERSION); a plain `cargo build` cannot refuse, so it says so.
         None => println!(
             "cargo:warning=jack: no reachable vX.Y.0 tag — this build reports the manifest \

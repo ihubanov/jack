@@ -2,7 +2,7 @@
 # Bundle install gate (#269, #271) — the artifact's OWN installer and the artifact's OWN pin
 # check must agree about the installed tree.
 #
-# Why this exists: `ops/bundle-pin-check.sh` reads the installed hunch at
+# Why this exists: `bundle-pin-check.sh` reads the installed hunch at
 # `<prefix>/lib/jack/hunch.pyz`; whether that file EXISTS is decided entirely by `install.sh`.
 # A gate that asked only "did install.sh exit 0?" stays green while the installer writes
 # nothing and the checker never looks — the exact defect this gate was opened for. So this
@@ -11,7 +11,7 @@
 #
 #   artifact-root/
 #     install.sh                the shipped installer
-#     ops/bundle-pin-check.sh   the shipped checker
+#     ops/bundle-pin-check.sh   the shipped checker (artifact path)
 #     bundle.lock               the pins both halves read
 #
 #   1. run      PREFIX=<work>/prefix sh   <root>/install.sh
@@ -40,7 +40,7 @@
 # does not set is a REAL difference and must be added here, not discovered from a green.
 #
 # Health is covered through the installer's EXIT CODE, not its verdict line: install.sh runs
-# ops/bundle-health-check.sh at :294-296 and `die`s on failure, so an unhealthy bundle reds as
+# bundle-health-check.sh at :294-296 and `die`s on failure, so an unhealthy bundle reds as
 # [install] before step 2 runs. The PIN check is re-run because step 3 must inspect its output
 # for non-vacuity; health is not re-run, so a reworded health line cannot red this gate.
 #
@@ -61,13 +61,13 @@
 # Every assertion here is on a VERDICT, not on prose this gate does not own. The installer's
 # die sentences belong to install.sh and may be reworded at any time; the strings this gate
 # anchors on were measured, and are stated by ref so a future red can be told from a rename:
-#   - `ok:   hunch <version>`  — ops/bundle-pin-check.sh:105 at main 67a697d7, blob 81feb489
+#   - `ok:   hunch <version>`  — bundle-pin-check.sh:105 at main 67a697d7, blob 81feb489
 #     (three spaces, column 0). This branch's only change to that file is a +3-line header
 #     comment (blob 0787bf37), so the same string sits at :108 there. install.sh:292 runs the
 #     checker with no pipe or indent, so it arrives here verbatim in the installer's own log.
 #     That provenance is a contract of the INVOCATION, not of the message: anyone who wraps that
 #     call in a pipe or in an `if` that swallows stdout destroys the discriminator silently.
-#   - `FAIL: hunch reports ` — ops/bundle-pin-check.sh:44 at main 67a697d7 (:47 on this branch),
+#   - `FAIL: hunch reports ` — bundle-pin-check.sh:44 at main 67a697d7 (:47 on this branch),
 #     the checker's drift refusal, emitted by check_version as `FAIL: $label reports '...'`.
 #     Used only as a SHAPE marker in the self-test.
 #
@@ -96,8 +96,8 @@
 # so no judge, no embedding endpoint and no network is contacted; the arm sets no JACK_* variable.
 #
 # Usage:
-#   ops/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
-#   ops/bundle-install-gate.sh --self-test
+#   scripts/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
+#   scripts/bundle-install-gate.sh --self-test
 #
 # Exit 0 = installed tree verified end to end. 1 = a named drift class (message on stderr).
 # 2 = usage error.
@@ -120,11 +120,11 @@ fail() {
 
 usage() {
     cat >&2 <<'USAGE'
-usage: ops/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
-       ops/bundle-install-gate.sh --self-test
+usage: scripts/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
+       scripts/bundle-install-gate.sh --self-test
 
 Runs the artifact's own install.sh into a scratch prefix, then the artifact's own
-ops/bundle-pin-check.sh against that prefix, and requires the checker to have
+bundle-pin-check.sh against that prefix, and requires the checker to have
 actually checked hunch. Exit 0 = verified install; 1 = named drift class; 2 = usage.
 USAGE
     exit 2
@@ -291,8 +291,8 @@ CHK
         mkdir -p "$d/ops"
         cp "$SELF_ROOT/install.sh" "$d/install.sh"
         cp "$SELF_ROOT/bundle.lock" "$d/bundle.lock"
-        cp "$SELF_ROOT/ops/bundle-pin-check.sh" "$d/ops/bundle-pin-check.sh"
-        cp "$SELF_ROOT/ops/bundle-health-check.sh" "$d/ops/bundle-health-check.sh"
+        cp "$SELF_ROOT/scripts/bundle-pin-check.sh" "$d/ops/bundle-pin-check.sh"
+        cp "$SELF_ROOT/scripts/bundle-health-check.sh" "$d/ops/bundle-health-check.sh"
         for m in jack sage-gui hunch.pyz; do printf 'fixture-member\n' > "$d/$m"; done
         # #516: the SHIPPED lock names the judge's interpreter, so a COMPLETE bundle must carry
         # `python-runtime.tar.gz` with the pinned digest. Build a tiny stand-in with the real
@@ -409,7 +409,7 @@ CHK
     #    (`FAIL: hunch reports '...'`, measured at c8d6a800:44). The third clause is what makes
     #    this a pin-check refusal and not an unrelated installer bug — and it is the FIXTURE
     #    checker's text (the heredoc below), so this clause pins the invocation contract, not the
-    #    shipped script's prose. A reword of ops/bundle-pin-check.sh leaves this green by design.
+    #    shipped script's prose. A reword of bundle-pin-check.sh leaves this green by design.
     make_artifact "$tmp/self-verify-fail" drift 1 compose
     expect "installer self-verifies and dies on drift -> install" 1 install \
         "$tmp/self-verify-fail" "FAIL: hunch reports '"

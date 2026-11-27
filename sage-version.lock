@@ -11,7 +11,7 @@
 #   BUMP   — take the upstream latest release (SAGE_UPSTREAM below), set SAGE_TAG to
 #            its tag and SAGE_SHA to the FULL commit sha, and re-bundle the sage-gui
 #            that install.sh places beside the binary.
-#   CHECK  — `ops/sage-pin-check.sh` runs `sage-gui version` and compares the
+#   CHECK  — `scripts/sage-pin-check.sh` runs `sage-gui version` and compares the
 #            reported tag + commit against these values.
 #   RED    — a bundle whose version/commit does not match exits NON-ZERO, and
 #            `install.sh` REFUSES to install a drifting bundle. With no bundle

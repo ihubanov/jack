@@ -2,11 +2,11 @@
 # macOS bundle SESSION smoke (#357, final step) — one agent turn through the installed darwin
 # artifact, which starts Jack's OWN SAGE node and answers a `sage_recall` call through it.
 #
-# Why this exists, and why it is not `ops/bundle-smoke-darwin.sh` widened:
+# Why this exists, and why it is not `scripts/bundle-smoke-darwin.sh` widened:
 #   * `bundle-smoke-darwin.sh` proves the ARTIFACT (Mach-O, installs from itself, `--version`,
 #     the shipped pin check). It never runs a turn, so it cannot see the three things the
 #     operator's acceptance names: a turn, Jack's own node, and recall.
-#   * `ops/bundle-session-smoke.sh` proves all three on Linux, but it is host-bound: it reads
+#   * `scripts/bundle-session-smoke.sh` proves all three on Linux, but it is host-bound: it reads
 #     `/proc/net/tcp` for its 8791 preflight (no procfs on darwin) and bounds every shipped-binary
 #     invocation with coreutils `timeout` (absent on macOS — job 112471, rc=127). It also asserts
 #     the hunch/judge shape, and the darwin artifact is deliberately judge-less (install.sh refuses
@@ -32,12 +32,12 @@
 # sentinel), so no port is hardcoded and nothing on the runner's 8791 is touched.
 #
 # Usage:
-#   ops/bundle-darwin-session-smoke.sh <artifact.tar.gz> [--keep]
-#   ops/bundle-darwin-session-smoke.sh --self-test      # fabricated shapes; no bundle, no run
+#   scripts/bundle-darwin-session-smoke.sh <artifact.tar.gz> [--keep]
+#   scripts/bundle-darwin-session-smoke.sh --self-test      # fabricated shapes; no bundle, no run
 # Env: JACK_BUNDLE_ARTIFACT instead of the positional argument.
 # Exit: 0 PASS, 1 FAIL (named arm), 2 usage, 3 PREFLIGHT REFUSED, 4 ARM REFUSED.
 #
-# Token vocabulary is shared with ops/bundle-session-smoke.sh so one CI classifier serves both:
+# Token vocabulary is shared with scripts/bundle-session-smoke.sh so one CI classifier serves both:
 #   SMOKE PREFLIGHT REFUSED <reason>   before any arm — environment/invocation, no verdict (rc 3)
 #   SMOKE ARM <n> FAIL <text>          arm n ran and its assertion did not hold — PRODUCT (rc 1)
 #   SMOKE ARM <n> REFUSED <reason>     arm n never ran — host declined it (rc 4)

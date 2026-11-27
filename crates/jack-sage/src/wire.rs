@@ -3845,7 +3845,7 @@ impl SageTransport for HttpSageTransport {
             // what the model can actually do. It fails LOUDLY with the reason, never a silent
             // success (#185) — an absent write route must be distinguishable from a completed one
             // in the model-visible result. The literal "write RPC" is kept because
-            // `ops/bundle-session-smoke.sh:560` greps the transcript for it.
+            // `scripts/bundle-session-smoke.sh:560` greps the transcript for it.
             "sage_turn" => Err(SageError::Transport(
                 "SAGE tool `sage_turn` is RE-SCOPED (#537): the observed node serves no turn write \
                  RPC (POST /v1/memory/turn -> 405; that path only answers a GET single-memory \

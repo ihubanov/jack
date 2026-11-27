@@ -2,7 +2,7 @@
 # DENY every local compile, test and format run. The operator's laptop is deliberately power-capped
 # and is the machine they are working on; a build pins it and degrades their session.
 #
-# 2026-10-12: `ops/release.sh --out dist` was run from a worktree while working #139. It ran
+# 2026-10-12: `scripts/release.sh --out dist` was run from a worktree while working #139. It ran
 # `cargo build --release --workspace --all-features`, spawned nine rustc processes and took the
 # load average to 23. The operator noticed before any of us did.
 #
@@ -139,7 +139,7 @@ segment_hit() {
     do|then|else|elif|if|fi|while|until|done|!|\{|\() segment_hit "${ws[@]:1}" ;;
     [A-Za-z_]*=*) segment_hit "${ws[@]:1}" ;;     # FOO=bar cargo test
     rustc|rustfmt|rustdoc|cargo-*) printf '%s' "$w" ;;   # direct compiler / cargo-<tool>
-    release.sh|*/release.sh) printf '%s' "$w" ;;  # ./ops/release.sh, in command position only
+    release.sh|*/release.sh) printf '%s' "$w" ;;  # ./scripts/release.sh, in command position only
     cargo) cargo_hit "${ws[@]}" ;;
     env|sudo|time|nohup|command|exec|builtin|nice|stdbuf|xargs|timeout)
       # a wrapper: drop it, its own flags and any assignment it carries, then look again
@@ -166,7 +166,7 @@ segment_hit() {
         case "${ws[k]}" in
           -c|-[a-z]*c) rust_runner "$(unquote_nested "${ws[@]:$((k + 1))}")"; return $? ;;
           -*) k=$((k + 1)) ;;
-          # `bash ops/release.sh` names the build script as the interpreter's own argument.
+          # `bash scripts/release.sh` names the build script as the interpreter's own argument.
           # The `return` is load-bearing: without it this arm neither advances k nor breaks, so
           # the loop re-reads ws[k] forever and the hook HANGS instead of denying. The self-test
           # caught it spinning at 99% CPU — a hang is not a deny, the command still runs.
@@ -330,7 +330,7 @@ check() {
     # release.sh does a full --release --workspace --all-features build, so it gets its own reason
     case "$hit" in
       *release.sh)
-        deny '"ops/release.sh runs a full release build and must NOT run on this machine - it is power-capped and the operator is working on it. Push the branch and let CI build; download the artifact from the build job. If you need to verify release.sh LOGIC, test the version-derivation function in isolation, not by running the build."'
+        deny '"scripts/release.sh runs a full release build and must NOT run on this machine - it is power-capped and the operator is working on it. Push the branch and let CI build; download the artifact from the build job. If you need to verify release.sh LOGIC, test the version-derivation function in isolation, not by running the build."'
         ;;
       cargo|cargo\ *|rustc|rustfmt|rustdoc)
         hit="${hit//[^A-Za-z0-9_. -]/}"
@@ -356,9 +356,9 @@ except Exception:
 print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "deny" else "allow")' 2>/dev/null || echo unparseable; }
   t() { local out got; out="$(check "$3")"; got="$(verdict "$out")"
     if [ "$got" = "$2" ]; then echo "  ok   $1 ($got)"; else echo "  FAIL $1: expected $2, got $got"; fails=1; fi; }
-  t "ops/release.sh"                 deny  "bash ops/release.sh --out dist"
-  t "release.sh via path"            deny  "cd /tmp && ./ops/release.sh"
-  t "release.sh behind sudo"         deny  "sudo ./ops/release.sh --out dist"
+  t "scripts/release.sh"                 deny  "bash scripts/release.sh --out dist"
+  t "release.sh via path"            deny  "cd /tmp && ./scripts/release.sh"
+  t "release.sh behind sudo"         deny  "sudo ./scripts/release.sh --out dist"
   # --- the #412 regression rows: deny without any release/workspace flag at all ---------------
   t "bare cargo build"               deny  "cargo build"
   t "bare cargo test"                deny  "cargo test"
@@ -430,7 +430,7 @@ print("deny" if d.get("hookSpecificOutput", {}).get("permissionDecision") == "de
   t "cargo test after a heredoc closes" deny "$(printf "cat <<'EOF'\ncargo test\nEOF\ncargo test")"
   t "an ordinary command"            allow "git status"
   t "the word release in a message"  allow "git commit -m 'prep release notes'"
-  t "release.sh as an argument"      allow "git log -- ops/release.sh"
+  t "release.sh as an argument"      allow "git log -- scripts/release.sh"
   t "grepping for release.sh"        allow "grep -n 'release.sh' ops/"
   # --- the #425 allow side: a query or a rehearsal builds nothing ------------------------------
   t "clang --version"                allow "clang --version"

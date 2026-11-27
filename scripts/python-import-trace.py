@@ -3,11 +3,11 @@
 Run under the BUNDLED interpreter:
 
     TRACE_ROOT=<runtime>/python <runtime>/python/bin/python3 -I -B \
-        ops/python-import-trace.py <hunch.pyz> --selftest
+        scripts/python-import-trace.py <hunch.pyz> --selftest
 
 Executes the zipapp's ``__main__`` in-process (``runpy`` understands a zipapp) and then
 prints every ``sys.modules[...].__file__`` that resolves under TRACE_ROOT, relative to
-that root. ``ops/release.sh`` refuses to prune a path that appears in this output, so the
+that root. ``scripts/release.sh`` refuses to prune a path that appears in this output, so the
 trace — not a hand-maintained guess about the layout — is the authority.
 
 ``-I`` keeps the run hermetic (no host user site-packages leaking into the module set) and

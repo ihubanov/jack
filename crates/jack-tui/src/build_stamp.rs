@@ -11,9 +11,9 @@
 //!
 //! | variable | value | who sets it |
 //! |---|---|---|
-//! | `JACK_BUILD_COMMIT` | short commit sha (7–40 hex) | `ops/release.sh` (shipped artifact) |
-//! | `JACK_BUILD_DATE` | commit date, `YYYY-MM-DD` | `ops/release.sh` |
-//! | `JACK_BUILD_DIRTY` | truthy when the build tree had uncommitted changes | `ops/release.sh` |
+//! | `JACK_BUILD_COMMIT` | short commit sha (7–40 hex) | `scripts/release.sh` (shipped artifact) |
+//! | `JACK_BUILD_DATE` | commit date, `YYYY-MM-DD` | `scripts/release.sh` |
+//! | `JACK_BUILD_DIRTY` | truthy when the build tree had uncommitted changes | `scripts/release.sh` |
 //!
 //! `crates/jack-tui/build.rs` forwards each of them as `cargo:rustc-env`, and re-runs when one
 //! changes; without that a cached `target/` could keep an EARLIER commit's stamp on a binary built
@@ -36,7 +36,7 @@ const SHA_MAX: usize = 40;
 
 /// Is this a plausible commit sha? Hex only, 7–40 characters.
 ///
-/// This is the check behind *"never a wrong sha"*: `ops/release.sh` passes `unknown` when git is
+/// This is the check behind *"never a wrong sha"*: `scripts/release.sh` passes `unknown` when git is
 /// unavailable, and a hand-set `JACK_BUILD_COMMIT=HEAD` or a full ref name must not reach the wire
 /// dressed up as an object id.
 fn is_sha(value: &str) -> bool {

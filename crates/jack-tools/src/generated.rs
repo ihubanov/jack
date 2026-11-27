@@ -9,7 +9,7 @@
 //!
 //! Only artifacts with a real generator are listed. The guard is deliberately not a suffix list:
 //! `mcp-servers.lock` is an **input** the self-map generator *reads* (a missing one makes it write
-//! nothing), and `bundle.lock` is staged into a release artifact by `ops/release.sh` rather than
+//! nothing), and `bundle.lock` is staged into a release artifact by `scripts/release.sh` rather than
 //! produced from the tree, so neither has a script that could regenerate it. Refusing a hand edit
 //! to those would be a guard with no correct way to comply.
 //!

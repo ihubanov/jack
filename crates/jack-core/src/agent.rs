@@ -28648,7 +28648,7 @@ mod tests {
     fn read_only_shell_commands_are_not_writes() {
         let read: &[&str] = &[
             // The #600 reproduction itself: the research row's own grep.
-            "grep -n archive ops/release.sh",
+            "grep -n archive scripts/release.sh",
             "ls -la src",
             "cat Cargo.toml",
             "rg 'fn main' crates/",

@@ -4,8 +4,8 @@
 # It is MANUAL by nature (CI has no sage-gui bundle): the real check runs when a
 # bundle exists — `install.sh` invokes it against the freshly installed `sage-gui`,
 # and anyone can run it directly:
-#     JACK_SAGE_BIN=/path/to/sage-gui bash ops/sage-pin-check.sh
-#     bash ops/sage-pin-check.sh --self-test
+#     JACK_SAGE_BIN=/path/to/sage-gui bash scripts/sage-pin-check.sh
+#     bash scripts/sage-pin-check.sh --self-test
 #
 # Honesty (the #183 lesson): a pin with no staleness check rots silently. So this
 # exits NON-ZERO on drift, is INDETERMINATE

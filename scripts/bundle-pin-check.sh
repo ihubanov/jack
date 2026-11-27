@@ -2,27 +2,25 @@
 # Bundle pin check (#269) — do the INSTALLED components match bundle.lock?
 #
 # Why this exists, and why it ships INSIDE the artifact:
-#   install.sh's SAGE pin check has never run on a clean machine. `ops/` is excluded from the
-#   export, so `ops/sage-pin-check.sh` is never beside a legacy tarball and install.sh falls
-#   through to its "could not verify it against the pin" note (install.sh:230-231, reached only
-#   when there is no bundle.lock and no ops/sage-pin-check.sh was found). The composition guard
-#   at install.sh:279-297 is entered ONLY when bundle.lock is present — on a lock-less artifact
-#   it is unreached, not passed. This script and ops/sage-pin-check.sh are copied INTO the
-#   artifact by ops/release.sh, so the verification is reachable with no git checkout and no
-#   network — and in a full bundle install.sh enters the guard and dies on any drift.
+#   install.sh's SAGE pin check has never run on a clean machine. This script and
+#   sage-pin-check.sh now live in `scripts/` (public since #709 p2), and `scripts/release.sh`
+#   copies both INTO the artifact under `ops/` — the artifact-internal path is the contract with
+#   install.sh and with already-shipped tarballs, so it does not follow the repo move. The
+#   verification is therefore reachable with no git checkout and no network, and in a full bundle
+#   install.sh enters the guard and dies on any drift.
 #
 # Contract (install.sh and the CI smoke both rely on it):
-#   PREFIX=<prefix> bash ops/bundle-pin-check.sh
+#   PREFIX=<prefix> bash scripts/bundle-pin-check.sh
 #     0  every PRESENT component matches its pin
 #     1  a REQUIRED component is missing, or a present component DRIFTED (stderr names it)
 #     2  usage error (no PREFIX, unreadable lock)
 #   An absent OPTIONAL component is INDETERMINATE and STATED, exit 0 — the same contract as
-#   ops/sage-pin-check.sh. It is never a silent pass.
+#   sage-pin-check.sh. It is never a silent pass.
 #
 # It reads the locks relative to its OWN file, so it works from the artifact root, from a repo
 # checkout, and by absolute path. It reads the INSTALLED tree only through PREFIX.
 #
-#   ops/bundle-pin-check.sh --self-test   # prove every branch on synthetic prefix trees
+#   scripts/bundle-pin-check.sh --self-test   # prove every branch on synthetic prefix trees
 
 set -euo pipefail
 
@@ -253,7 +251,7 @@ case "${PREFIX_DIR}" in
     --prefix=*) PREFIX_DIR="${1#*=}" ;;
 esac
 if [ -z "$PREFIX_DIR" ]; then
-    echo "bundle-pin-check: usage: PREFIX=<install prefix> bash ops/bundle-pin-check.sh" >&2
+    echo "bundle-pin-check: usage: PREFIX=<install prefix> bash scripts/bundle-pin-check.sh" >&2
     exit 2
 fi
 if [ ! -d "$PREFIX_DIR" ]; then

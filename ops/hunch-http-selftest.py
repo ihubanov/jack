@@ -2,7 +2,7 @@
 """Prove the bundled Hunch zipapp serves `POST /v1/judge` over plain HTTP (#436 S3).
 
 The archive deliberately carries no ASGI stack (#269/A3), but SAGE's memory gate speaks HTTP to
-a Hunch service. `ops/hunch-zipapp-main.py serve` therefore falls back to a stdlib server over
+a Hunch service. `scripts/hunch-zipapp-main.py serve` therefore falls back to a stdlib server over
 the same `hunch` library and `HUNCH_CONFIG` file. This drives that path end-to-end with an
 in-process stub backend: no model, no network, no GPU.
 

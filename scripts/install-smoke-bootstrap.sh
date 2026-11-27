@@ -19,8 +19,8 @@
 # unknown; the point is that the next occurrence will name its own cause in the job log.
 #
 # Usage:
-#   ops/install-smoke-bootstrap.sh <artifact.tar.gz> [--prefix DIR]
-#   ops/install-smoke-bootstrap.sh --self-test
+#   scripts/install-smoke-bootstrap.sh <artifact.tar.gz> [--prefix DIR]
+#   scripts/install-smoke-bootstrap.sh --self-test
 #
 # Env: CI_JOB_ID (seeds the port; optional), JACK_SMOKE_PORT (explicit port override)
 # Exit: 0 success; 70 the local registry server did not come up; 1 any other failure.
@@ -197,7 +197,7 @@ fi
 art="${1:-}"
 [ -n "$art" ] || die "usage: $0 <artifact.tar.gz> [--prefix DIR] | --self-test"
 shift
-# #644: honour TMPDIR. On the Jetson `/tmp` IS the root filesystem, so a bootstrap smoke that
+# #644: honour TMPDIR. On hosts where `/tmp` IS the root filesystem, a bootstrap smoke that
 # installs under a literal `/tmp/jack-boot` puts the whole installed tree on the partition that
 # fills. `${TMPDIR:-/tmp}` is the deliberate fallback, not a hard-coded path.
 BOOT_TMP="${TMPDIR:-/tmp}"

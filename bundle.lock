@@ -1,12 +1,12 @@
 # Jack's release BUNDLE — every component the artifact carries, in ONE place (#269).
 #
 # This file EXTENDS sage-version.lock by pointer: SAGE's pin of record stays in that file, so
-# ops/sage-pin-check.sh and ops/sage-bundle-gate.sh keep reading exactly what they always read.
+# scripts/sage-pin-check.sh and ops/sage-bundle-gate.sh keep reading exactly what they always read.
 # Do not copy the SAGE tag/sha here — a second copy is a second truth.
 #
 # It is an INPUT, never an output: hand-authored, committed, and RE-VERIFIED twice —
 #   1. at build, by ops/sage-bundle-gate.sh (artifact contents vs these pins);
-#   2. at install, by ops/bundle-pin-check.sh (the INSTALLED binaries' own version output vs
+#   2. at install, by scripts/bundle-pin-check.sh (the INSTALLED binaries' own version output vs
 #      these pins). A build that rewrote this file would make the pin worthless.
 #
 # Parsing: plain KEY=VALUE, read with the same `sed -n "s/^KEY=//p"` reader as the SAGE pin.
@@ -29,7 +29,7 @@ BUNDLE_SAGE_LOCK=sage-version.lock
 # `answer`/`probability`/`reasoned` result keys are unchanged, so this is an additive bump.
 # The candidate modes are `one_token` / `deliberate` / `sample` / `unsupported`.
 # #224's rule is "latest release + an offline fallback ref", and the pin is by TAG **and** full
-# sha, so ops/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at another commit.
+# sha, so scripts/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at another commit.
 #
 # The SHA is the PEELED commit (`v2.3.0^{commit}`), not the tag object — the same convention the
 # v2.2.0 pin used. `git rev-parse v2.3.0` is the tag object 9bbb9181 and must not be pinned here.
@@ -61,15 +61,15 @@ HUNCH_REQUIRED=1
 # The asset is staged as a gzipped tarball at `<artifact>/python-runtime.tar.gz`; its top-level
 # member is `python/` (hence `python/bin/python3` after extraction). The PSF-2.0 text travels at
 # `python/lib/python3.12/LICENSE.txt` INSIDE that tree (verified against the extracted asset — NOT
-# `python/LICENSE`, which does not exist). `ops/release.sh` extracts it to
+# `python/LICENSE`, which does not exist). `scripts/release.sh` extracts it to
 # `THIRD-PARTY-LICENSES/python.LICENSE`, so the licence obligation travels with the bytes. Re-pin =
 # new release asset, new full sha256, re-build. macOS is deliberately unchanged: its artifact is
 # built `--no-hunch`, so it ships neither the judge nor this interpreter.
 #
 # PRUNE (#516): the install_only asset is a full, UNSTRIPPED development tree (debug_info on both
 # `bin/python3.12` and `lib/libpython3.12.so.1.0`). The judge is a pure-stdlib zipapp, so
-# `ops/release.sh` extracts the VERIFIED tarball, runs `hunch.pyz --selftest` under the bundled
-# interpreter through `ops/python-import-trace.py` to record every `sys.modules[...].__file__`, and
+# `scripts/release.sh` extracts the VERIFIED tarball, runs `hunch.pyz --selftest` under the bundled
+# interpreter through `scripts/python-import-trace.py` to record every `sys.modules[...].__file__`, and
 # deletes a path ONLY when the trace proves nothing under it is loaded (`PYTHON_RUNTIME_PRUNE=1`).
 # The trace, the 15 largest paths and each candidate's before/after `du -sk` are printed in the CI
 # `build` trace; the pruned tree must then pass the same `--selftest`, and `install-smoke` asserts

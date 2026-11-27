@@ -10,7 +10,7 @@ Run it by import path -- no patching of the harbor package is needed:
     model_name  = "Qwen/Qwen3.6-35B-A3B"
     base_url    = "http://host.docker.internal:8081"
 
-The binary is shipped as x86_64-unknown-linux-musl (ops/release.sh), so the
+The binary is shipped as x86_64-unknown-linux-musl (scripts/release.sh), so the
 container must be linux/amd64. On an arm64 Mac that means the task image is run
 under emulation (Docker Desktop Rosetta). See the M1 note in the issue.
 

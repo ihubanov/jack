@@ -48,9 +48,9 @@ jobs:
       # sage-gui IS Jack's SAGE node (the name predates that: it is not a graphics GUI). It is
       # pinned in sage-version.lock, exactly as the Linux/darwin bundles pin it, and built from
       # that pinned source with the SAME `-ldflags -X main.version/main.commit` that
-      # ops/sage-vendor.sh uses — the binary's own `version` reports what it was built from.
+      # scripts/sage-vendor.sh uses — the binary's own `version` reports what it was built from.
       #
-      # It is reproduced here rather than calling ops/sage-vendor.sh because the GitHub mirror is a
+      # It is reproduced here rather than calling scripts/sage-vendor.sh because the GitHub mirror is a
       # PUBLISH-EXPORT tree: it carries sage-version.lock but NOT ops/ (the export excludes it), so
       # the script is not present on the runner. The pin is still READ from the lock, never invented.
       #
@@ -87,7 +87,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "go build ./cmd/sage-gui exited $LASTEXITCODE" }
           } finally { Pop-Location }
 
-          # Verify the BUILT binary reports the pin — the claim ops/sage-pin-check.sh makes, run here
+          # Verify the BUILT binary reports the pin — the claim scripts/sage-pin-check.sh makes, run here
           # because ops/ is not in the export. This also proves the Windows artifact EXECUTES, which a
           # string scan cannot.
           $ver = (& $out version 2>&1 | Out-String)

@@ -13,8 +13,8 @@
 # here". The same shape misreads a FAIL line whose text ENDS in ` PASS` as a runner KILL. Ordering
 # only decides which wrong label wins; the defect is positional.
 #
-# THE CONTRACT (the fields emitted by ops/bundle-session-smoke.sh and
-# ops/bundle-darwin-session-smoke.sh):
+# THE CONTRACT (the fields emitted by scripts/bundle-session-smoke.sh and
+# scripts/bundle-darwin-session-smoke.sh):
 #
 #     SMOKE PASS                          field 2 = PASS
 #     SMOKE ARM <n> PASS                  field 4 = PASS      (arm progress; a kill, not a verdict)

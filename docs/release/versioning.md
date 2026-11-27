@@ -25,7 +25,7 @@ genuinely needs an independent version must say why in a comment and be exempted
 
 ## The artifact name follows the version
 
-`ops/release.sh` **derives** the version; it never hardcodes one:
+`scripts/release.sh` **derives** the version; it never hardcodes one:
 
 1. `--version V` wins (an explicit override);
 2. else `$CI_COMMIT_TAG` (the release trigger — a tag is what cuts a release);
@@ -53,7 +53,7 @@ relied on was removed without a note in `CHANGELOG.md`.
 1. Set `version` in `Cargo.toml` `[workspace.package]`.
 2. Refresh `Cargo.lock` (any `cargo` resolve; e.g. `cargo metadata --format-version 1 >/dev/null`).
 3. Add a `CHANGELOG.md` entry.
-4. Run `ops/version-gate.sh` (and `bash ops/release.sh --print-version`) — both must be green.
+4. Run `ops/version-gate.sh` (and `bash scripts/release.sh --print-version`) — both must be green.
 
 That is the whole bump: one manifest line, the lock, the changelog. The gate fails if that stops
 being true.
@@ -75,7 +75,7 @@ number. Proposed, for the operator to rule on:
 3. **Tag the release commit `v<version>`** — the tag stays the trigger, and it must point at the
    commit whose `Cargo.toml` already carries that version, so the artifact named from the tag and
    the version compiled into the binary can never disagree.
-4. **The release build must not report `unknown`.** `ops/release.sh` sets `JACK_BUILD_COMMIT`,
+4. **The release build must not report `unknown`.** `scripts/release.sh` sets `JACK_BUILD_COMMIT`,
    `JACK_BUILD_DATE` and `JACK_BUILD_DIRTY`; a tagged build additionally exports
    `JACK_BUILD_DIRTY` as unset, so a release that reports `unknown` or `-dirty` is a failed cut,
    not a cosmetic wart. This is the one new mechanical check proposed here, and it belongs in

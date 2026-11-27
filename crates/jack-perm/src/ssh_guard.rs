@@ -44,7 +44,7 @@
 //! `exec`/`sudo`, `scp src user@host:path` (sources and targets), `rsync -e ssh src host:path`,
 //! `ssh://user@host:22`, bracketed IPv6, `ssh -W host:port`, the `-J`/`ProxyJump` jump chain, and
 //! a shell's inline `-c` script. A command merely
-//! **containing** the string "ssh" (`grep -rn ssh src`, `git log -- ops/release.sh`) is not a
+//! **containing** the string "ssh" (`grep -rn ssh src`, `git log -- scripts/release.sh`) is not a
 //! destination and is not refused. An `ssh`/`sftp` invocation whose destination cannot be
 //! proven is refused (default deny), except version/help/query invocations that never connect
 //! (`ssh -V`, `ssh -h`, `ssh -Q cipher`).
@@ -1170,7 +1170,7 @@ mod tests {
     fn innocuous_commands_containing_ssh_are_not_refused() {
         for command in [
             "grep -rn ssh src",
-            "git log -- ops/release.sh",
+            "git log -- scripts/release.sh",
             "echo ssh jetson-agx-orin",
             "rg ssh crates/",
             "cat docs/ssh-notes.md",

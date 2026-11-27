@@ -31,7 +31,7 @@ WHAT IS DERIVED, NOT LISTED
 WHAT IT DOES AND DOES NOT PROVE
     It proves REACHABILITY: some job that is required to pass enables the module's feature. It
     does NOT prove that job ran on this particular pipeline, nor that the module's tests executed.
-    Execution is the separate arm in `ops/ci-test-integrity.py`, which reads the trace. The two
+    Execution is the separate arm in `scripts/ci-test-integrity.py`, which reads the trace. The two
     are complementary and neither subsumes the other; this file says so rather than implying more.
 
 THE DECLARED-GAP FILE is the point, following `ops/surface-coverage-gate.sh`: a threshold rots the

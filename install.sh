@@ -80,7 +80,7 @@ OFFLINE_TIERS=0
 say() { printf '%s\n' "$*" >&2; }
 die() { say "$PROG install: $*"; exit 1; }
 
-# host_slug — the artifact slug for THIS host, using the SAME names `ops/release.sh` gives the
+# host_slug — the artifact slug for THIS host, using the SAME names `scripts/release.sh` gives the
 # artifacts: linux-x64 / linux-arm64 / macos-arm64 / macos-x64. Consulted only on the network
 # path; an offline install (sibling binary, `--from PATH`) never needs it.
 host_slug() {
@@ -1147,7 +1147,7 @@ while [ $# -gt 0 ]; do
 done
 
 # --print-slug: the host→artifact mapping is what the network path depends on, so it must be
-# MEASURABLE on the target host (ops/bundle-smoke-darwin.sh asserts `macos-arm64` on the Mac).
+# MEASURABLE on the target host (scripts/bundle-smoke-darwin.sh asserts `macos-arm64` on the Mac).
 if [ "$PRINT_SLUG" = 1 ]; then
     host_slug; printf '\n'; exit 0
 fi
@@ -1222,6 +1222,25 @@ fi
 
 [ -n "$BINARY" ] && [ -f "$BINARY" ] || die "could not locate the $PROG binary"
 
+# find_shipped <root> <basename> — locate a SHIPPED verification script, printing its path.
+#
+# The scripts live in `scripts/` in the repo (public since #709 p2), but their ARTIFACT-internal
+# home is `ops/`: `scripts/release.sh` stages them there, and every bundle built before the move
+# carries them there. That artifact path is a CONTRACT with already-shipped and in-flight
+# tarballs, so it is checked FIRST and still works. `scripts/` is accepted as well, so a source
+# checkout (and any artifact built from a layout that follows the repo) resolves too. Returns 1
+# when neither exists — callers state that absence in their own words rather than guessing.
+find_shipped() {
+    _fs_root="$1"; _fs_name="$2"
+    for _fs_dir in ops scripts; do
+        if [ -f "$_fs_root/$_fs_dir/$_fs_name" ]; then
+            printf '%s\n' "$_fs_root/$_fs_dir/$_fs_name"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # --- 2a. bundle pins (#269 / #272) — discriminate and preflight BEFORE ANY INSTALL (#82) -----
 # A FULL bundle carries `bundle.lock` next to this script and beside the binaries. Its presence
 # is what makes the pin + health checks MANDATORY; a legacy jack/sage-only artifact has no
@@ -1248,7 +1267,7 @@ done
 if [ -n "$BUNDLE_LOCK" ]; then
     # A full bundle: refuse a composition that could never verify, BEFORE writing anything.
     for c in bundle-pin-check.sh bundle-health-check.sh; do
-        [ -f "$BUNDLE_ROOT/ops/$c" ] ||
+        find_shipped "$BUNDLE_ROOT" "$c" >/dev/null ||
             die "the bundle carries bundle.lock but not ops/$c — refusing an unverifiable bundle (#269 A1)"
     done
     # -s, not -e: release.sh stages each of these with `install -m 0644/0755`, so a release-built
@@ -1291,14 +1310,16 @@ if [ -n "$SAGE_SRC" ]; then
     install -m 0755 "$SAGE_SRC" "$DESTDIR/sage-gui" || die "failed to install sage-gui to $DESTDIR/sage-gui"
     # The bundle must match the pin (#147). A drifting bundle is REFUSED, not installed
     # silently: this is the "what goes red when the bundled version drifts" point.
-    # `sage-pin-check.sh` lives next to this script (repo layout); in a bare release
-    # tarball without ops/, the check is skipped with a note rather than faked — UNLESS this
-    # is a full bundle, where the shipped bundle checks below are mandatory.
+    # `sage-pin-check.sh` ships in `scripts/` (repo layout) and inside the artifact under `ops/`;
+    # `find_shipped` accepts either. In a bare release tarball carrying neither, the check is
+    # skipped with a note rather than faked — UNLESS this is a full bundle, where the shipped
+    # bundle checks below are mandatory.
     PIN_CHECK=""
-    if [ -n "$BUNDLE_ROOT" ] && [ -f "$BUNDLE_ROOT/ops/sage-pin-check.sh" ]; then
-        PIN_CHECK="$BUNDLE_ROOT/ops/sage-pin-check.sh"
-    elif [ -n "$SRCDIR" ] && [ -f "$SRCDIR/ops/sage-pin-check.sh" ]; then
-        PIN_CHECK="$SRCDIR/ops/sage-pin-check.sh"
+    if [ -n "$BUNDLE_ROOT" ]; then
+        PIN_CHECK="$(find_shipped "$BUNDLE_ROOT" sage-pin-check.sh)" || PIN_CHECK=""
+    fi
+    if [ -z "$PIN_CHECK" ] && [ -n "$SRCDIR" ]; then
+        PIN_CHECK="$(find_shipped "$SRCDIR" sage-pin-check.sh)" || PIN_CHECK=""
     fi
     if [ -n "$PIN_CHECK" ]; then
         JACK_SAGE_BIN="$DESTDIR/sage-gui" bash "$PIN_CHECK" ||
@@ -1569,11 +1590,15 @@ fi
 # so a refusal here cannot leave a partial prefix. What remains is the pair that must read the
 # INSTALLED prefix.
 if [ -n "$BUNDLE_LOCK" ]; then
+    PIN_CHK="$(find_shipped "$BUNDLE_ROOT" bundle-pin-check.sh)" ||
+        die "the bundle carries bundle.lock but no shipped bundle-pin-check.sh — refusing an unverifiable bundle (#269 A1)"
     say "$PROG install: verifying the bundle against its pins (shipped ops/bundle-pin-check.sh)"
-    PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-pin-check.sh" ||
+    PREFIX="$PREFIX" bash "$PIN_CHK" ||
         die "bundle pin check FAILED — a component drifts from its lock (see ops/bundle-pin-check.sh); refusing to install a drifting bundle"
+    HEALTH_CHK="$(find_shipped "$BUNDLE_ROOT" bundle-health-check.sh)" ||
+        die "the bundle carries bundle.lock but no shipped bundle-health-check.sh — refusing an unverifiable bundle (#269 A1)"
     say "$PROG install: verifying the installed bundle works (shipped ops/bundle-health-check.sh)"
-    PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-health-check.sh" --prefix "$PREFIX" ||
+    PREFIX="$PREFIX" bash "$HEALTH_CHK" --prefix "$PREFIX" ||
         die "bundle health check FAILED — the failing component is named above; refusing to call this install healthy"
 fi
 

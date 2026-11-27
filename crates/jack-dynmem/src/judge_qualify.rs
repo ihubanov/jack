@@ -52,7 +52,7 @@ use std::path::Path;
 use crate::hunch_probe::{run_child, ChildRun};
 
 /// The upstream verb. Present in the bundled v2.3.0 (`hunch/qualify.py`, dispatched by
-/// `ops/hunch-zipapp-main.py`), and in v2.1.0/v2.2.0 before it — so this does **not** depend on the
+/// `scripts/hunch-zipapp-main.py`), and in v2.1.0/v2.2.0 before it — so this does **not** depend on the
 /// v2.3.0 bump the way `probe` does.
 pub const QUALIFY_VERB: &str = "qualify";
 

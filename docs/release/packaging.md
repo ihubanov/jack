@@ -35,7 +35,7 @@ jack-<version>-linux-x64.tar.gz.sha256 # its digest (sha256sum format)
 | `bundle.lock`, `sage-version.lock`, `ops/*` | the shipped pins and their check scripts |
 
 The judge's interpreter is a release asset pinned by full URL + sha256 in `bundle.lock`
-(`PYTHON_RUNTIME_*`). The `build` job verifies that upstream download; `ops/release.sh`
+(`PYTHON_RUNTIME_*`). The `build` job verifies that upstream download; `scripts/release.sh`
 re-verifies it, prunes the tree (see `docs/provenance/ci/516-bundled-python.md` for the set),
 re-packs it deterministically, and records the derived digest in the artifact's `bundle.lock`
 as `PYTHON_RUNTIME_STAGED_SHA256`. `install.sh` verifies the shipped bytes against that key
@@ -49,7 +49,7 @@ fallback for legacy artifacts — the linux-x64 bundle neither needs nor touches
 `not a dynamic executable` (or `statically linked`); `readelf -d` shows **no `NEEDED`,
 `RPATH`/`RUNPATH` or `SONAME`**; and `readelf -l` shows **no `PT_INTERP`** segment. The
 binary starts on any Linux x86-64 with **no program interpreter, no dynamic loader, and
-no Rust toolchain** on the host. `ops/release.sh` **fails the build** if a `PT_INTERP`
+no Rust toolchain** on the host. `scripts/release.sh` **fails the build** if a `PT_INTERP`
 segment is present, so the contract cannot pass vacuously.
 
 **"No interpreter" is not the same as "self-contained" — the libc matters.**
@@ -57,7 +57,7 @@ segment is present, so the contract cannot pass vacuously.
 - **Shipped route (M8 decision, #99): `x86_64-unknown-linux-musl` — musl-static.** musl has
   its own resolver and `iconv` and never `dlopen`s NSS, so the binary references **no host
   shared object**: `libnss_*` and `ld-linux` are **absent**, `ldd` reports `statically
-  linked`, and `readelf -d` shows no `NEEDED`. `ops/release.sh` defaults to this target and
+  linked`, and `readelf -d` shows no `NEEDED`. `scripts/release.sh` defaults to this target and
   **fails the build** if a musl artifact still contains a `libnss_*`/`ld-linux` string.
 - Non-default option: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static` —
   **glibc-static** (observed: Debian GLIBC 2.36). It has no loader to start, but it still
@@ -75,12 +75,12 @@ musl**; the gnu route is opt-in only.
 Build gap: the musl route needs the rust target (`rustup target add
 x86_64-unknown-linux-musl`) and a musl C cross-compiler for `ring`'s C/asm (`musl-tools` /
 `x86_64-linux-musl-gcc`). `rust:1-bookworm` does not ship one; the CI `build` job installs
-`musl-tools` (`apt-get`) and the target before calling `ops/release.sh`.
+`musl-tools` (`apt-get`) and the target before calling `scripts/release.sh`.
 
 ## 2. How to build it
 
 ```
-ops/release.sh [--version V] [--target TRIPLE] [--out DIR]
+scripts/release.sh [--version V] [--target TRIPLE] [--out DIR]
 ```
 
 - `--version` defaults to `$CI_COMMIT_TAG`, else `v0.1.0-g<short-sha>`.

@@ -169,7 +169,7 @@ has_hits() {
 #     2027-03-01" is the Hunch judge's supplier-sense QUALIFICATION CORPUS. The word IS the fixture:
 #     the pairs exist to test whether the judge keeps a supplier fact, so rewriting them changes what
 #     is measured. `bench/` SHIPS (it is not in ops/publish-exclude.txt).
-#   - `.github/workflows/windows.yml:51,53` — the comments name `ops/sage-vendor.sh` as the build the
+#   - `.github/workflows/windows.yml:51,53` — the comments name `scripts/sage-vendor.sh` as the build the
 #     workflow reproduces, which is how a reader learns why it is written out longhand. The file
 #     SHIPS (`.github/` is not excluded).
 #   - `crates/jack-cli/src/sage_node.rs` — `SAGE_VENDORED_AGENT_KEY_FILE` and

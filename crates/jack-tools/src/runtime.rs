@@ -552,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn ssh_guard_does_not_refuse_an_innocuous_command() {
         let (rt, runs) = stub_runtime("Bash");
-        for command in ["grep -rn ssh src", "git log -- ops/release.sh"] {
+        for command in ["grep -rn ssh src", "git log -- scripts/release.sh"] {
             let out = rt
                 .invoke("Bash", json!({ "command": command }), &ctx())
                 .await;

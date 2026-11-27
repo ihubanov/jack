@@ -116,7 +116,7 @@ The two `--check` jobs are **not** unfiltered. `m8-evidence-drift` inherits `.ev
 12-path `changes:` list (as of `35f87e12`, unchanged through `d8c6f3a0`) — the evidence file,
 `ops/m8-evidence-generate.py`, the
 two gate scripts (`ops/m8_clean_container_gate.py`, `ops/m8-clean-container-gate.sh`), `install.sh`,
-`bootstrap.sh`, `ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `licensing/**/*`, `crates/**/*`, and
+`bootstrap.sh`, `scripts/release.sh`, `Cargo.toml`, `Cargo.lock`, `licensing/**/*`, `crates/**/*`, and
 `.gitlab-ci.yml`. `licensing/**/*` is not an m8 file: it is a release-input surface that
 `SUBJECT_FILES` in `ops/m8-evidence-generate.py` names, so the `gate_sha` axis is derived from it.
 It was the entry whose absence was the defect — until it was added on 2026-10-22 an edit under

@@ -26,7 +26,7 @@ crates/*/Cargo.lock
 # Python bytecode (hook/harness runs)
 __pycache__/
 
-# Release build output (ops/release.sh) — produced by CI/tags, never committed.
+# Release build output (scripts/release.sh) — produced by CI/tags, never committed.
 /dist/
 
 # Raw gate output — unredacted, may carry internal identifiers. NOT committed; public evidence is published redacted under docs/evidence/.

@@ -10,7 +10,7 @@ in all three passes, for the same source tree.
 So 426.5 s (7.11 min) of that job is the same tests passing three times.
 
 The safety argument is *by test name*, never by count (a count comparison is the vacuous-pass shape
-`ops/ci-test-integrity.py` exists to stop):
+`scripts/ci-test-integrity.py` exists to stop):
 
     default   458 (target,test) pairs
     lt        632

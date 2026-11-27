@@ -272,7 +272,7 @@ def main(argv: list[str]) -> int:
 
         # #455: Hunch v2 discovers a backend from the caller's agent environment. Jack's own
         # endpoint must win, and with NO Jack endpoint the judge must fail open — never call
-        # ANTHROPIC_BASE_URL. `ops/hunch-zipapp-main.py::run_child` scrubs those names.
+        # ANTHROPIC_BASE_URL. `scripts/hunch-zipapp-main.py::run_child` scrubs those names.
         agent, agent_url = agent_stub()
         anthropic_managed = os.path.join(tmp, "managed-anthropic.json")
         with open(anthropic_managed, "w", encoding="utf-8") as handle:

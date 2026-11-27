@@ -2,7 +2,7 @@
 # SAGE bundle gate (#147) — does the RELEASE ARTIFACT actually CONTAIN the node?
 #
 # WHY THIS IS NEW WORK. Every existing test passes over a node-less artifact:
-#   * ops/release.sh built `jack` + install.sh + LICENSE + NOTICE and nothing else — no sage-gui;
+#   * scripts/release.sh built `jack` + install.sh + LICENSE + NOTICE and nothing else — no sage-gui;
 #   * install.sh's bundle branch ("if a sage-gui was shipped alongside the artifact") was therefore
 #     NEVER reachable — it was waiting for a file the build never produced;
 #   * the M8 clean-container gate proves install.sh RUNS against an artifact. It says nothing about
@@ -13,7 +13,7 @@
 #   1. the tarball CONTAINS ./sage-gui;
 #   2. the extracted sage-gui is EXECUTABLE;
 #   3. its `sage-gui version` matches sage-version.lock (tag + full sha) — the same pin
-#      ops/sage-pin-check.sh enforces.
+#      scripts/sage-pin-check.sh (staged into the artifact as ops/sage-pin-check.sh) enforces.
 # It is NEGATIVE-CONTROLLED: `--self-test` builds synthetic tarballs and proves it goes RED when the
 # file is REMOVED, when it is not executable, and when the version drifts — so a green cannot mean
 # "the scan matched nothing".
@@ -81,12 +81,15 @@ check_bundle() {
         b_req="$(sed -n 's/^HUNCH_REQUIRED=//p' "$full/bundle.lock" | head -1)"
         b_tag="$(sed -n 's/^HUNCH_TAG=//p' "$full/bundle.lock" | head -1)"
         b_sha="$(sed -n 's/^HUNCH_SHA=//p' "$full/bundle.lock" | head -1)"
+        # These member paths are ARTIFACT-internal and stay `ops/`: already-shipped tarballs
+        # carry them there, and scripts/release.sh still stages them there. Their repo
+        # SOURCES are scripts/bundle-*.sh and scripts/sage-pin-check.sh (#709 p2).
         for member in sage-version.lock ops/sage-pin-check.sh ops/bundle-pin-check.sh \
                       ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
                       THIRD-PARTY-LICENSES/hunch.LICENSE; do
             if [ ! -s "$full/$member" ]; then
                 # Stated as the ARTIFACT's defect: install.sh now performs a composition guard of
-                # its own (install.sh:279-290 — it requires both shipped ops/ checks and a
+                # its own (install.sh — it requires both shipped checks via find_shipped, and a
                 # non-empty jack/sage-gui/hunch.pyz via `-s`), so refusing to install an
                 # incomplete bundle is a mechanism this tree can perform. It does not cover every
                 # member listed here (notably sage-version.lock, ops/sage-pin-check.sh and the
@@ -109,7 +112,7 @@ check_bundle() {
             # Measured before this guard: bundle.lock with HUNCH_REQUIRED=1 and no HUNCH_TAG/SHA
             # (both the absent and the present-but-empty spelling) returned rc 0 on a hunch.pyz
             # printing `hunch x+y` — a green that means "the scan matched nothing". The sibling
-            # consumer, ops/bundle-pin-check.sh:41, already guards this; the artifact-side gate now
+            # consumer, bundle-pin-check.sh:41, already guards this; the artifact-side gate now
             # guards it the same way, so a renamed key in bundle.lock reds instead of passing.
             if [ -z "$b_tag" ] || [ -z "$b_sha" ]; then
                 echo "FAIL: bundle.lock's hunch pin is incomplete (HUNCH_TAG='$b_tag' HUNCH_SHA='$b_sha') — the version comparators would match any output"

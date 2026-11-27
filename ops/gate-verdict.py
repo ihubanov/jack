@@ -802,9 +802,9 @@ def self_test(argv):
     parser_cases = [
         ("old shape",
          '.release-inputs: &release-inputs\n'
-         '  - changes: ["crates/**/*", "ops/release.sh", ".gitlab-ci.yml"]\n'
+         '  - changes: ["crates/**/*", "scripts/release.sh", ".gitlab-ci.yml"]\n'
          'build:\n  rules: *release-inputs\n',
-         ["crates/**/*", "ops/release.sh", ".gitlab-ci.yml"]),
+         ["crates/**/*", "scripts/release.sh", ".gitlab-ci.yml"]),
         ("new per-rule-anchored shape",
          '.release-inputs: &release-inputs\n'
          '  - &release-inputs-rule-draft\n'
@@ -849,7 +849,7 @@ def self_test(argv):
         g("init", "-q")
         (Path(tmp) / ".gitlab-ci.yml").write_text(
             '.release-inputs: &release-inputs\n'
-            '  - changes: ["crates/**/*", "ops/release.sh", ".gitlab-ci.yml"]\n')
+            '  - changes: ["crates/**/*", "scripts/release.sh", ".gitlab-ci.yml"]\n')
         (Path(tmp) / "README.md").write_text("x\n")
         g("add", "-A"); g("commit", "-qm", "v1")
         v1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp, capture_output=True,

@@ -37,7 +37,7 @@ ring = "0.17"
 
 # #489 rule 2: the local embedding server is armed with `PR_SET_PDEATHSIG` in `pre_exec`, so it
 # cannot outlive the process that spawned it. `prctl`/`getppid`/`_exit` are the whole use.
-# TARGET-SCOPED for the same reason `jack-sandbox` scopes its `libc` (#357): `ops/release.sh`
+# TARGET-SCOPED for the same reason `jack-sandbox` scopes its `libc` (#357): `scripts/release.sh`
 # builds `--all-features` on every host, and an unconditional `libc` here would put a Linux-only
 # mechanism into the darwin dependency graph for no reason.
 [target.'cfg(target_os = "linux")'.dependencies]
