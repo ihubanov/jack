@@ -39,20 +39,30 @@
 //!
 //! # The embedding tier
 //!
-//! [`StoreRecall`] uses the **sparse (token-overlap)** ranking only — `embed_one` returns `None`,
-//! which [`jack_dynmem::vector::search`] documents as its degradation path. The dense tier needs an
-//! async `/v1/embeddings` round-trip, which the synchronous [`RecallDeps`] seam does not carry; a
-//! later slice wires it. Sparse-only recall is *a* working recall, not a stub.
+//! [`StoreRecall`] ranks on the **sparse (token-overlap)** signal by default, and fuses a dense
+//! signal when a [`crate::transcript_dense::TranscriptDense`] tier is attached (#706). The seam is
+//! synchronous while the embedder is a `/v1/embeddings` round trip, so the tier is what bridges
+//! them: [`StoreRecall::embed_one`] calls [`crate::transcript_dense::TranscriptDense::embed_cue`],
+//! which **never blocks** — it answers from its cache when this cue was the one the last background
+//! refresh computed, and otherwise starts one refresh and answers `None`. A cold tier therefore
+//! serves one request sparsely and later ones densely, and no request ever waits on the shared
+//! embedder (#696).
+//!
+//! Without an armed tier (`JACK_TRANSCRIPT_DENSE`, default off) `embed_one` returns `None` and the
+//! ranking is sparse — `jack_dynmem::vector::search`'s documented degradation path. Sparse-only
+//! recall is *a* working recall, not a stub.
 //!
 //! [#235]: https://example.invalid/jack/-/issues/235
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
-    add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, Chunk, Edge,
-    Link, RecallDeps, RecallProvenance, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
+    add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, set_vector,
+    Chunk, Edge, Link, QueryVector, RecallDeps, RecallProvenance, RecallSource, RecalledItem,
+    VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -116,6 +126,14 @@ pub fn context_window_from_env() -> Option<usize> {
 /// 50% of the effective window lands at 90k on the shipped 200k window — **10% earlier** than the
 /// `window / 2 = 100k` it replaces, which is the direction #573 asks for.
 const FOLD_THRESHOLD_PERCENT: u32 = 50;
+
+/// The most rows the dense backfill queue holds before `record` stops adding to it (#706).
+///
+/// Bounded so a long-lived session pointed at a dead embedder cannot grow the queue without limit.
+/// It is a **multiple** of one backfill request
+/// ([`crate::transcript_dense::MAX_BACKFILL_INPUTS`]), so a healthy worker draining a full queue
+/// empties it in a handful of batches rather than leaving a residue every later write re-queues.
+const BACKFILL_QUEUE_CAP: usize = 4 * crate::transcript_dense::MAX_BACKFILL_INPUTS;
 
 /// The dynmem fold's limits for a model, with the **engagement point** taken from the §5.1
 /// threshold ruler in `jack-context` (#573) instead of a bare fraction of the window.
@@ -295,11 +313,19 @@ fn chunk_workspace(chunk: &Chunk) -> Option<&str> {
 }
 
 /// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path and a
-/// [`RecallScope`].
+/// [`RecallScope`] — **fused with the dense tier when one is armed** (#706).
 #[derive(Debug, Clone)]
 pub struct StoreRecall {
     store: Arc<Mutex<VectorStore>>,
     scope: RecallScope,
+    /// The dense tier that embeds this reader's cues (#706), or `None` when the switch is off — which
+    /// is the default, and in which case every method takes the sparse path it always took.
+    ///
+    /// This is the read half of the tier. It is an `Arc` so one tier is shared with the write seam
+    /// ([`DynmemStore`]): a cue embedded for the reader and a chunk embedded for the writer must come
+    /// from the same model, or the query vector and the row vectors would live in different spaces
+    /// (#227).
+    dense: Option<Arc<crate::transcript_dense::TranscriptDense>>,
 }
 
 impl StoreRecall {
@@ -317,29 +343,76 @@ impl StoreRecall {
 
     /// Recall over a store **shared with the write seam** (slice 3), under `scope` (slice 4): a
     /// chunk written this session is recallable in the same process, without reopening the file.
+    ///
+    /// The dense tier is **not** armed here; a caller that has one attaches it with
+    /// [`StoreRecall::with_dense`]. That keeps this constructor's contract unchanged for every
+    /// existing caller: no tier means sparse-only, exactly as before #706.
     #[must_use]
     pub fn from_shared(store: Arc<Mutex<VectorStore>>, scope: RecallScope) -> Self {
-        Self { store, scope }
+        Self {
+            store,
+            scope,
+            dense: None,
+        }
+    }
+
+    /// Attach a dense tier to this reader (#706). The seam a caller holding the shared tier uses so
+    /// the read and write halves embed through the same model.
+    #[must_use]
+    pub fn with_dense(mut self, dense: Arc<crate::transcript_dense::TranscriptDense>) -> Self {
+        self.dense = Some(dense);
+        self
+    }
+
+    /// The dense tier's counters, if one is armed — the one line that makes an armed-but-inert tier
+    /// visible rather than a mystery (#322).
+    #[must_use]
+    pub fn dense_summary(&self) -> Option<String> {
+        self.dense.as_ref().map(|dense| dense.summary())
     }
 }
 
 impl RecallDeps for StoreRecall {
-    fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
-        // No dense tier on this synchronous seam: search degrades to token-overlap (see module doc).
-        None
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
+        // #706: the dense tier, when armed. `embed_cue` **never blocks** — it answers from the cache
+        // when this cue was the one the last refresh computed, and otherwise starts one background
+        // refresh and answers `None`. So the synchronous seam carries the async embedder without ever
+        // spending the request's wall clock on it (#696), and a cold tier degrades to the sparse
+        // ranking below for one request rather than stalling.
+        self.dense.as_ref()?.embed_cue(text)
+    }
+
+    /// #706: warm this cue so the later [`Self::embed_one`] look hits. `embed_cue` is itself the
+    /// prepare — on a miss it starts the one background refresh and returns `None`; the answer is
+    /// parked in the cache. Discarding that `None` is the point: the caller is asking for the embed to
+    /// be *started*, not for a vector it cannot have yet.
+    fn prepare_cue(&self, cue: &str) {
+        if let Some(dense) = self.dense.as_ref() {
+            let _ = dense.embed_cue(cue);
+        }
     }
 
     fn search_transcript(
         &self,
-        _query_vec: Option<&[f32]>,
+        query_vec: Option<&[f32]>,
         query_text: &str,
         k: usize,
     ) -> Vec<RecalledItem> {
         let store = self.store.lock_ok();
         let scope = &self.scope;
+        // #706: a vector is only rankable when the model that produced it is *known*, because the
+        // namespace it may draw from is what keeps cosine from comparing two embedding spaces
+        // (#227). Without an armed tier there is no model name, so a stray vector is ignored and the
+        // ranking stays sparse — the fail-open direction, never a cross-space comparison.
+        let query = self.dense.as_ref().and_then(|dense| {
+            query_vec.map(|vec| QueryVector {
+                vec,
+                model: dense.model(),
+            })
+        });
         // Scoped ranking: only this session's chunks (plus live ids) are candidates, while the BM25
         // corpus statistics stay store-wide (see the module doc / #220 slice 4).
-        let hits = search_scoped(&store, None, query_text, k, |chunk| scope.permits(chunk));
+        let hits = search_scoped(&store, query, query_text, k, |chunk| scope.permits(chunk));
         // §13.7's read-path reasoner applies an edge only when **both** endpoints are in the recalled
         // set — which is also what makes the annotation access-control-safe. The reader therefore
         // needs the whole returned id set before it can decide which stored edges survive.
@@ -386,6 +459,13 @@ impl RecallDeps for StoreRecall {
     }
 }
 
+/// Vectors a background backfill has computed but not yet applied: `(chunk id, vector)` (#706).
+///
+/// Named rather than inlined because the field is a `Arc<Mutex<…>>` around it: the triple nesting
+/// is what clippy's `type_complexity` rejects, and the name also says what the pairs mean at the
+/// drain site in [`DynmemStore::record`].
+type PendingVectors = Vec<(String, Vec<f32>)>;
+
 /// The dynmem store **handle** (#220 slice 3, #235) — the write seam and the recall source over one
 /// shared on-disk store.
 ///
@@ -403,6 +483,27 @@ pub struct DynmemStore {
     /// The workspace (folder) stamped on every chunk this store writes (#407); `None` when the
     /// caller did not arm one.
     workspace: Option<String>,
+    /// The dense tier that embeds this store's rows (#706), or `None` when
+    /// `JACK_TRANSCRIPT_DENSE` is off — which is the default, and in which case every write is the
+    /// sparse-only write it has always been.
+    dense: Option<Arc<crate::transcript_dense::TranscriptDense>>,
+    /// At most one backfill in flight. Shared with the worker thread so a turn that writes many
+    /// chunks queues one backfill rather than one per chunk.
+    backfilling: Arc<AtomicBool>,
+    /// Vectors a background backfill has **computed but not yet applied** (#706): `(id, vector)`.
+    ///
+    /// The worker never touches the store. Invariant 1 keeps every store mutation on the thread that
+    /// owns it, so a backfill earns its vector off the turn path and parks it here; the next
+    /// main-thread [`DynmemStore::record`] drains this list into [`set_vector`], which is a local
+    /// append-and-index-update with no network on it.
+    pending: Arc<Mutex<PendingVectors>>,
+    /// Rows written sparsely and **awaiting** a vector, as `(id, text)`, drained by the backfill
+    /// worker ([`DynmemStore::kick_backfill`]).
+    ///
+    /// The queue is what lets one request carry a whole turn's writes: `record` is called per chunk,
+    /// but the worker takes up to [`crate::transcript_dense::MAX_BACKFILL_INPUTS`] at a time, so a
+    /// turn that writes six chunks costs one round trip rather than six.
+    queued: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl DynmemStore {
@@ -415,7 +516,22 @@ impl DynmemStore {
             store: Arc::new(Mutex::new(open_vector_store(&dir))),
             dir,
             workspace: None,
+            // #706: default off. An unarmed switch is "no dense tier", not a misconfiguration —
+            // the store then writes and recalls exactly as it did before this field existed.
+            dense: crate::transcript_dense::TranscriptDense::from_env().map(Arc::new),
+            backfilling: Arc::new(AtomicBool::new(false)),
+            pending: Arc::new(Mutex::new(Vec::new())),
+            queued: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Arm the dense tier explicitly, bypassing `JACK_TRANSCRIPT_DENSE`. The seam the tests use to
+    /// drive a stub embedder through the real write path, and the one a caller holding its own
+    /// config would use.
+    #[must_use]
+    pub fn with_dense(mut self, dense: Arc<crate::transcript_dense::TranscriptDense>) -> Self {
+        self.dense = Some(dense);
+        self
     }
 
     /// Tag every chunk this store **writes** with the workspace (folder) it was produced in, so
@@ -432,7 +548,14 @@ impl DynmemStore {
     /// [`RecallScope::project`] for the whole store.
     #[must_use]
     pub fn recall_deps(&self, scope: RecallScope) -> Box<dyn RecallDeps + Send + Sync> {
-        Box::new(StoreRecall::from_shared(Arc::clone(&self.store), scope))
+        // #706: the reader shares this store's dense tier, so a cue the reader embeds and a row the
+        // writer backfills are in the same model's namespace (#227). Without an armed tier the
+        // reader takes the sparse path, byte-for-byte as before.
+        let reader = StoreRecall::from_shared(Arc::clone(&self.store), scope);
+        match self.dense.as_ref() {
+            Some(dense) => Box::new(reader.with_dense(Arc::clone(dense))),
+            None => Box::new(reader),
+        }
     }
 
     /// The store directory (`<config_home>/dynmem`).
@@ -457,6 +580,10 @@ impl DynmemStore {
             return;
         };
         let mut store = self.store.lock_ok();
+        // #706: apply whatever a finished backfill computed BEFORE this write, on this thread. The
+        // worker never touches the store (invariant 1), so this is the only point a vector joins the
+        // resident rows, and it is a local append with no network on it. A no-op without a tier.
+        self.drain_pending(&mut store);
         // Re-recording is the transcript loop's normal case (every request replays the history).
         // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
         // older turn's relations.
@@ -485,6 +612,12 @@ impl DynmemStore {
         }
         // #574: a new chunk is built *pending* — `add_chunk` writes the text and replaces it with
         // the byte range it landed at, so the writer does not need a resident text field either.
+        //
+        // #706: the row is written **sparse first** even when the dense tier is armed. The embed is
+        // a network round trip and `record` runs on the turn thread, so writing the vector inline
+        // would put the shared embedder back on the request's wall clock — the exact cost #696
+        // measured. The row lands now and the backfill below supersedes it with a vector when one is
+        // ready, which also means an unarmed or broken endpoint degrades to today's behaviour.
         let chunk = Chunk::new(
             id,
             text,
@@ -496,6 +629,100 @@ impl DynmemStore {
             Some(meta),
         );
         let _ = add_chunk(&mut store, chunk);
+        drop(store);
+        // Queue the row for a vector and start (or join) the worker. Both are no-ops without a dense
+        // tier, so an unarmed store takes neither branch and stays byte-for-byte as before.
+        self.queue_for_backfill(id, text);
+    }
+
+    /// Park one row for the backfill worker and start it if it is not already running (#706).
+    ///
+    /// Per-row and cheap: the queue is the only shared state touched here, and the worker coalesces
+    /// whatever it finds into one batch. Without an armed tier this returns before doing anything.
+    fn queue_for_backfill(&self, id: &str, text: &str) {
+        if self.dense.is_none() {
+            return;
+        }
+        if let Ok(mut queued) = self.queued.lock() {
+            // Bounded so a long-lived session with a dead endpoint cannot grow this without limit.
+            // The cap is a multiple of one batch, so a healthy worker drains the whole queue.
+            if queued.len() < BACKFILL_QUEUE_CAP {
+                queued.push((id.to_string(), text.to_string()));
+            }
+        }
+        self.kick_backfill();
+    }
+
+    /// Start one background backfill, if none is in flight (#706).
+    ///
+    /// The same one-at-a-time discipline the dense reader uses (#434): a swap that finds the guard
+    /// already set means a worker is running, and this call joins it instead of queueing a second
+    /// embed of the same shared endpoint. The worker drains the queue, parks the vectors in
+    /// `pending`, and clears the guard on **every** exit path.
+    fn kick_backfill(&self) {
+        let Some(dense) = self.dense.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.backfilling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let queued = Arc::clone(&self.queued);
+        let pending = Arc::clone(&self.pending);
+        let guard = Arc::clone(&self.backfilling);
+        let spawned = std::thread::Builder::new()
+            .name("jack-transcript-backfill".to_string())
+            .spawn(move || {
+                // Take one batch. A store that grew a long queue is handled by the next `record`
+                // kicking again — holding the guard across many batches would starve this session
+                // of the same endpoint the reader needs.
+                let batch: Vec<(String, String)> = match queued.lock() {
+                    // The bound is read BEFORE `drain` borrows the queue mutably: `rows.len()`
+                    // inside the `drain` argument would be an immutable borrow of the same value
+                    // the call is already borrowing mutably (E0502).
+                    Ok(mut rows) => {
+                        let take = rows.len().min(crate::transcript_dense::MAX_BACKFILL_INPUTS);
+                        rows.drain(..take).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                if !batch.is_empty() {
+                    let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+                    if let Some(vectors) = dense.embed_batch(&texts) {
+                        if let Ok(mut slots) = pending.lock() {
+                            for ((id, _), vector) in batch.iter().zip(vectors) {
+                                slots.push((id.clone(), vector));
+                            }
+                        }
+                    }
+                }
+                // Reset on every path, including a failed embed and a poisoned lock: a guard left
+                // set would wedge the tier forever.
+                guard.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            // A failed spawn must not leave the guard set, exactly as the reader's refresh must not.
+            self.backfilling.store(false, Ordering::Release);
+        }
+    }
+
+    /// Apply every vector a finished backfill computed (#706) — **main-thread only**.
+    ///
+    /// Called at the top of [`DynmemStore::record`] so the store is only ever mutated by the thread
+    /// that owns it (invariant 1). `set_vector` appends a superseding line and updates the resident
+    /// row in place, so the text's statistics do not move and the vector is recallable at once.
+    fn drain_pending(&self, store: &mut VectorStore) {
+        let Some(dense) = self.dense.as_ref() else {
+            return;
+        };
+        let ready: Vec<(String, Vec<f32>)> = match self.pending.lock() {
+            Ok(mut slots) => std::mem::take(&mut *slots),
+            Err(_) => return,
+        };
+        for (id, vector) in ready {
+            // A missing row is a no-op, not an error: the worker runs off the turn path against a
+            // store that may have moved on. `set_vector` reports that as `Ok(false)`.
+            let _ = set_vector(store, &id, &vector, dense.model());
+        }
     }
 
     /// Number of chunks currently in the store (diagnostics / tests).

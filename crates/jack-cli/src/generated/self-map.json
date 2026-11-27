@@ -271,6 +271,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
         },
         {
@@ -515,6 +519,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/report_restart_383.rs"
         },
         {
@@ -599,6 +607,10 @@
         },
         {
           "name": "JACK_CONTEXT_WINDOW",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_CONTEXT_WINDOW",
           "path": "crates/jack-core/src/dynmem.rs"
         },
         {
@@ -671,6 +683,10 @@
         },
         {
           "name": "JACK_EMBED_API_KEY",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_EMBED_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -684,6 +700,10 @@
         {
           "name": "JACK_EMBED_GGUF",
           "path": "crates/jack-sage/src/embed_server.rs"
+        },
+        {
+          "name": "JACK_EMBED_MODEL",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
           "name": "JACK_EMBED_MODEL",
@@ -716,6 +736,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -1299,6 +1323,10 @@
         },
         {
           "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage.rs"
         },
         {
@@ -1399,7 +1427,19 @@
         },
         {
           "name": "JACK_TOKEN_LEDGER",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_TOKEN_LEDGER",
           "path": "crates/jack-core/src/token_ledger.rs"
+        },
+        {
+          "name": "JACK_TRANSCRIPT_DENSE",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_TRANSCRIPT_DENSE",
+          "path": "crates/jack-core/src/transcript_dense.rs"
         },
         {
           "name": "JACK_TTFB_SECS",
@@ -1548,6 +1588,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

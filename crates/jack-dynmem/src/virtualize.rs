@@ -345,6 +345,19 @@ pub trait RecallDeps {
     /// Embed the cue text for the dense transcript search. `None` when the embedding is unavailable
     /// (the caller then ranks by the sparse signal alone — the documented degradation path).
     fn embed_one(&self, text: &str) -> Option<Vec<f32>>;
+    /// Warm the dense tier for the cue a request is **about to** use (#706) — the seam an async
+    /// caller uses to move the embed off the request-assembly path entirely.
+    ///
+    /// Where [`RecallDeps::embed_one`] is a *look* that may miss on a cold tier, this is the
+    /// *prepare*: the caller knows the cue before it assembles the request, so it can start the
+    /// embed now and let the later look hit. It returns nothing because there is nothing useful to
+    /// return yet — the answer arrives in the cache, or it does not, and either way the look that
+    /// follows degrades exactly as it always did.
+    ///
+    /// **Default: a no-op.** A recall source with no dense tier (every source before #706, and every
+    /// one with the switch off) has nothing to warm, so adding this seam changes no existing impl and
+    /// no existing behaviour. It is fail-open by construction: no return value, nothing to fail.
+    fn prepare_cue(&self, _cue: &str) {}
     /// Tier A: hybrid search the on-disk transcript store. `query_vec = None` degrades to
     /// token-overlap; an empty store yields an empty vector.
     fn search_transcript(
@@ -367,6 +380,12 @@ pub trait RecallDeps {
 impl<T: RecallDeps + ?Sized> RecallDeps for std::sync::Arc<T> {
     fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
         (**self).embed_one(text)
+    }
+
+    /// Forwarded, **not** left to the default: the prefetch hands out `Arc<dyn RecallDeps>`, so a
+    /// default here would silently drop every prepare on the one path that exists to use it.
+    fn prepare_cue(&self, cue: &str) {
+        (**self).prepare_cue(cue);
     }
 
     fn search_transcript(
@@ -433,6 +452,13 @@ impl WithDecisions {
 impl RecallDeps for WithDecisions {
     fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
         self.base.embed_one(text)
+    }
+
+    /// The prepare belongs to the **transcript** half, like [`Self::embed_one`] and
+    /// [`Self::search_transcript`]: `decisions` cannot warm a transcript tier, and the split here is
+    /// strict so a decisions source can never shape the transcript path.
+    fn prepare_cue(&self, cue: &str) {
+        self.base.prepare_cue(cue);
     }
 
     fn search_transcript(
@@ -1547,6 +1573,130 @@ mod tests {
         assert_eq!(
             out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["d1", "t1"]
+        );
+    }
+
+    /// A deps implementation that **records** every prepare, so a test can tell a forwarded prepare
+    /// from one a default silently swallowed. `tag` names which half saw the cue.
+    struct CountingDeps {
+        tag: &'static str,
+        prepared: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        transcript: Vec<RecalledItem>,
+        decisions: Vec<RecalledItem>,
+    }
+    impl CountingDeps {
+        fn new(
+            tag: &'static str,
+            prepared: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            transcript: Vec<RecalledItem>,
+            decisions: Vec<RecalledItem>,
+        ) -> Self {
+            Self {
+                tag,
+                prepared,
+                transcript,
+                decisions,
+            }
+        }
+    }
+    impl RecallDeps for CountingDeps {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            Some(vec![1.0, 0.0])
+        }
+        fn prepare_cue(&self, cue: &str) {
+            self.prepared
+                .lock()
+                .unwrap()
+                .push(format!("{}:{cue}", self.tag));
+        }
+        fn search_transcript(&self, _qv: Option<&[f32]>, _q: &str, k: usize) -> Vec<RecalledItem> {
+            self.transcript.iter().take(k).cloned().collect()
+        }
+        fn recall_decisions(&self, _cues: &str, k: usize) -> Vec<RecalledItem> {
+            self.decisions.iter().take(k).cloned().collect()
+        }
+    }
+
+    /// #706: `prepare_cue`'s **default is a no-op** — the arm every recall source that has no dense
+    /// tier inherits, including every source written before the seam existed. A source that does
+    /// not override it must still be callable and must not have its recall result changed.
+    #[test]
+    fn prepare_cue_defaults_to_a_noop() {
+        // `StubDeps` deliberately does NOT override `prepare_cue`, so these calls exercise the
+        // trait's default arm.
+        let deps = StubDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            transcript: vec![item("t1", RecallSource::Transcript)],
+            embed_ok: true,
+        };
+        let before = recall_for_request("cue", &deps, RecallOptions::default());
+        // Legal, silent, and idempotent: preparing is not a look and returns nothing to act on.
+        deps.prepare_cue("cue");
+        deps.prepare_cue("cue");
+        let after = recall_for_request("cue", &deps, RecallOptions::default());
+        assert_eq!(
+            before.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"],
+            "the baseline recall must merge both tiers"
+        );
+        assert_eq!(
+            after.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            before.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            "a prepared cue must not alter the recall result on a source with no dense tier"
+        );
+    }
+
+    /// #706: `Arc<T>` **forwards** the prepare rather than falling to the default. This is the
+    /// load-bearing arm: the memory prefetch hands out `Arc<dyn RecallDeps>`, so a default here
+    /// would silently drop every prepare on the one path that exists to use it.
+    #[test]
+    fn arc_forwards_prepare_cue() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps: std::sync::Arc<dyn RecallDeps> = std::sync::Arc::new(CountingDeps::new(
+            "inner",
+            std::sync::Arc::clone(&seen),
+            vec![],
+            vec![],
+        ));
+        deps.prepare_cue("warm me");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["inner:warm me"],
+            "the prepare must reach the wrapped source, not vanish at the Arc"
+        );
+    }
+
+    /// #706: the composite sends the prepare to the **transcript** half only. A decisions source
+    /// cannot warm a transcript tier, and the split is strict so it can never shape that path.
+    #[test]
+    fn with_decisions_prepares_the_transcript_half_only() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = WithDecisions::new(
+            Box::new(CountingDeps::new(
+                "base",
+                std::sync::Arc::clone(&seen),
+                vec![item("t1", RecallSource::Transcript)],
+                vec![],
+            )),
+            Box::new(CountingDeps::new(
+                "decisions",
+                std::sync::Arc::clone(&seen),
+                vec![],
+                vec![item("d1", RecallSource::Decision)],
+            )),
+        );
+        deps.prepare_cue("warm me");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["base:warm me"],
+            "only the transcript half may warm, and it must actually warm"
+        );
+        // The split is a prepare-time rule only: recall still draws both tiers.
+        let out = recall_for_request("cue", &deps, RecallOptions::default());
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"],
+            "forwarding the prepare must not disturb the composite's recall"
         );
     }
 

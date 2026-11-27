@@ -151,6 +151,14 @@ pub mod reasoning;
 // (the wire `jack-dynmem` owns). Failure is loud — every fault is an `Err` naming it, never a
 // fabricated score and never `Ok(vec![])`. Not wired into any Jack choice point.
 pub mod lesson_embed;
+// #706: the dense transcript tier's OFF-PATH embedding worker. Local transcript recall was
+// structurally sparse (every `embed_one` returns `None`, so every fold recorded
+// `recall_path=keyword_only`) because the `RecallDeps` seam is synchronous and the embedder is
+// async. This module is the missing middle: a background worker that turns text into a vector
+// without the request thread ever waiting for it (#696's two-budget rule). Default OFF
+// (`JACK_TRANSCRIPT_DENSE`), fail-open, and — unlike a silent degradation — counted, so an armed
+// but inert tier is visible as `failures`/`refreshes` rather than as a mystery (#322).
+pub mod transcript_dense;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
