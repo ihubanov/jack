@@ -1093,6 +1093,10 @@
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
+          "name": "JACK_SAGE_OUTCOME_CREDIT",
+          "path": "crates/jack-sage/src/outcome.rs"
+        },
+        {
           "name": "JACK_SAGE_OUTCOME_RANKING",
           "path": "crates/jack-sage/src/outcome.rs"
         },
