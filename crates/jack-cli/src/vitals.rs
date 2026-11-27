@@ -547,6 +547,19 @@ fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
 fn check_judge() -> Check {
     let expectation = Expectation::JudgeOffHost;
     let cfg = jack_dynmem::judge_config();
+    // #679: unlike the embedding tier there is ALWAYS a judge config — `url` falls back to
+    // `DEFAULT_JUDGE_URL` (loopback). Without this gate a fresh install that configured no judge
+    // probed that loopback default, got nothing, and reported FAIL — so `jack vitals` exited 1 on
+    // a healthy install, which is the "refuse to start over a cosmetic fault" failure this check
+    // must not have. `configured` separates "the operator named a judge" from "the default address
+    // was assumed", and an assumed default is a SKIP, exactly as an unset node or embedder is.
+    if !cfg.configured {
+        return Check::skip(
+            expectation,
+            "no judge configured (JACK_JUDGE_URL is unset, so the loopback default is assumed \
+             rather than a chosen judge)",
+        );
+    }
     let url = format!("{}/v1/judge", cfg.url);
     let mut checks = BTreeMap::new();
     checks.insert(

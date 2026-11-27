@@ -565,10 +565,13 @@ fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
 #[test]
 fn an_unconfigured_install_reports_skip_not_pass() {
     let scratch = Scratch::new("skip");
-    // No agent key, no store, no embedder, no node. The judge is still pointed at a stub so the run
-    // is judged on the SKIP semantics rather than on an incidental judge-unreachable FAIL.
-    let stub = stack(DIM);
-    let envs = [("JACK_JUDGE_URL", stub.url.as_str())];
+    // No agent key, no store, no embedder, no node, and NO JUDGE. The judge arm belongs in this
+    // list, not outside it: pointing `JACK_JUDGE_URL` at a stub (as an earlier draft did) made the
+    // test pass while hiding a real defect — with no judge configured, `judge_config()` falls back
+    // to the loopback `DEFAULT_JUDGE_URL`, the probe found nothing there, and the check reported
+    // FAIL, so `jack vitals` exited 1 on a healthy fresh install. An unassumed default is a SKIP
+    // (#679's `configured` flag), exactly like an unset node.
+    let envs: [(&str, &str); 0] = [];
 
     let (code, report) = scratch.vitals_json(&envs);
     assert_eq!(code, Some(0), "a SKIP must not gate: {report}");
@@ -579,6 +582,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "embedder-dim",
         "recall-path",
         "transcript-vectors",
+        "judge-off-host",
     ] {
         assert_eq!(
             level(&report, id),
@@ -598,7 +602,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    assert_eq!(report["skipped"], json!(4));
+    assert_eq!(report["skipped"], json!(5));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
