@@ -68,6 +68,120 @@ pub const TOKEN_CEILING_FIELD: &str = "max_tokens";
 /// prompt_tokens` (35 + 1 = 36) with `predicted_n == completion_tokens` (3).
 pub const TIMINGS_FIELD: &str = "timings";
 
+/// #701: the marker this decoder puts on the [`ProviderError::Protocol`] it raises when a body
+/// arrived under a **success status** but carries a provider **error object** instead of a reply.
+///
+/// The :9510 gateway wraps a backend rejection as `HTTP 200` + a JSON error body (observed: the
+/// backend answered `400`, "Unexpected reasoning effort high. Supported: xhigh/medium/low", and the
+/// gateway re-labelled it `200`). Every layer above the status line therefore believed the call had
+/// succeeded — the transport hands over the body, the decoder found no `choices`, and the run was
+/// reported as "the stream ended with zero content blocks". The real cause was hidden entirely.
+///
+/// The sentence carries this marker so a consumer can recognise the shape without re-deriving it,
+/// the same producer/consumer discipline as [`crate::STATUS_LESS_GATEWAY_PAGE`].
+pub const IN_BODY_PROVIDER_ERROR: &str = "provider error in a success body:";
+
+/// #701: the provider error a body holds when it carries an error object instead of a reply.
+///
+/// A decoder only ever sees a body whose status the transport already accepted as successful
+/// (`live.rs` turns a non-2xx into a [`ProviderError::Transport`] before the body is read), so a
+/// non-null `error` key here is never a legitimate reply field: neither wire's reply shape has one.
+/// `error: null` is the exception — some servers send the key with no value — and that is a reply.
+///
+/// Both wire families are recognised, because the wrapping happens in the gateway rather than in an
+/// adapter:
+/// - OpenAI-shaped `{"error": {"message": …, "type": …, "code": …}}`, and the bare string form
+///   `{"error": "…"}`;
+/// - Messages-shaped `{"type": "error", "error": {"type": …, "message": …}}`, which is the body of
+///   that wire's `event: error` frame — a gateway may proxy either shape to a client.
+///
+/// The `message` is preferred because it is the sentence the backend wrote; `type` and `code` are
+/// appended only when they add something the message does not already say. An error object that
+/// carries none of them falls back to a bounded preview of itself, so an unfamiliar gateway shape
+/// still names *something* rather than reading as an empty turn.
+fn in_body_provider_error(value: &Value) -> Option<ProviderError> {
+    // A body that yields choices IS a reply: an `error` field riding beside real content is a
+    // diagnostic, not a rejection, and treating it as fatal would end a turn that succeeded.
+    // The reported defect has no `choices` at all — that is precisely why it decoded to nothing.
+    let has_reply = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| !choices.is_empty());
+    if has_reply {
+        return None;
+    }
+    let detail = match value.get("error").filter(|error| !error.is_null()) {
+        Some(error) => in_body_error_detail(error),
+        // The other spelling the issue names: a bare `{"type": "error", "message": …}` with no
+        // `error` object at all. Only the whole-value `type` counts — a reply's own block or tool
+        // `type` lives deeper, never at the top level of a response.
+        None if value["type"].as_str() == Some("error") => {
+            let message = value["message"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if message.is_empty() {
+                crate::body_preview(&value.to_string())
+            } else {
+                message
+            }
+        }
+        None => return None,
+    };
+    Some(ProviderError::Protocol(format!(
+        "{IN_BODY_PROVIDER_ERROR} the provider answered with a success status but the body holds \
+         an error instead of a reply: {detail}"
+    )))
+}
+
+/// #701: the backend's own words from one error object, preferring its `message`.
+///
+/// `type` and `code` are appended only when they add something the message does not already say
+/// (`code` is a string on the OpenAI shape and a number on some gateways, so both are read as
+/// text). An object carrying none of them falls back to a bounded preview of itself, so an
+/// unfamiliar gateway shape still names *something* rather than reading as an empty turn.
+fn in_body_error_detail(error: &Value) -> String {
+    // The bare string form: `{"error": "model not found"}`.
+    if let Some(text) = error.as_str() {
+        let text = text.trim();
+        return if text.is_empty() {
+            crate::body_preview(&error.to_string())
+        } else {
+            text.to_string()
+        };
+    }
+    let field = |name: &str| {
+        error
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let code = match error.get("code") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    let mut detail = field("message");
+    for (label, part) in [("type", field("type")), ("code", code)] {
+        if part.is_empty() || detail.contains(&part) {
+            continue;
+        }
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(label);
+        detail.push_str(": ");
+        detail.push_str(&part);
+    }
+    if detail.is_empty() {
+        detail = crate::body_preview(&error.to_string());
+    }
+    detail
+}
+
 /// Refuse a neutral field this adapter cannot map to the OpenAI wire, naming the field.
 fn refuse(field: &str, why: &str) -> ProviderError {
     ProviderError::Unsupported(format!("openai-compat: cannot map `{field}`: {why}"))
@@ -616,6 +730,13 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 return;
             }
         };
+        // #701: a success status whose body is a provider error object rather than a reply. This
+        // happens BEFORE `dispatch_chunk`, which would find no `choices` and emit zero events — the
+        // shape that was reported as "the stream ended with zero content blocks".
+        if let Some(err) = in_body_provider_error(&parsed) {
+            self.pending.push_back(Err(err));
+            return;
+        }
         self.dispatch_chunk(&parsed, false);
     }
 
@@ -718,6 +839,14 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 return;
             }
         };
+        // #701: the same wrap can arrive as an SSE FRAME — a gateway that opened the stream, then
+        // sent the backend's rejection as a `data:` payload. Without this the frame carried no
+        // `choices`, so it decoded to zero events and only the tail error surfaced (or none at all).
+        if let Some(err) = in_body_provider_error(&parsed) {
+            self.pending.push_back(Err(err));
+            self.done = true;
+            return;
+        }
         self.dispatch_chunk(&parsed, true);
     }
 
@@ -1230,6 +1359,279 @@ mod tests {
         assert!(
             msg.contains("504 Gateway Time-out"),
             "the canonical status line must survive into the error: {msg}"
+        );
+    }
+
+    // ---- #701: a provider error wrapped in a success (200) body -------------------------------
+    //
+    // The :9510 gateway returns the backend's rejection as `HTTP 200` + a JSON error body. Every
+    // layer above the status line believed the call had succeeded, so the turn ended as "the stream
+    // ended with zero content blocks" and the real cause — the backend's own sentence — was hidden
+    // entirely. These tests pin the cure at the decoder and through a real loopback socket.
+
+    /// The rejection the UAT run actually produced, as the gateway re-labelled it: `200` + this
+    /// body. It is a body FRAGMENT reconstructed from the issue, not a copied vendor capture.
+    const WRAPPED_BACKEND_REJECTION: &str = r#"{"error":{"message":"Unexpected reasoning effort high. Supported: xhigh/medium/low","type":"invalid_request_error","code":400}}"#;
+
+    /// Every frame a body decodes to, so a test can show what surfaced and that nothing else did.
+    fn decode(body: &str) -> Vec<Result<Event, ProviderError>> {
+        OpenAiDecoder::new(Cursor::new(body.as_bytes())).collect()
+    }
+
+    /// The one error `body` must surface, with the shared marker and the backend's own words.
+    fn only_error(body: &str) -> String {
+        let frames = decode(body);
+        assert!(
+            !frames.iter().any(Result::is_ok),
+            "an error body must yield no turn content: {frames:?}"
+        );
+        let err = frames.into_iter().find_map(Result::err).unwrap_or_else(|| {
+            panic!("a 200 carrying an error object must surface, not decode to an empty turn")
+        });
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(
+            msg.contains(IN_BODY_PROVIDER_ERROR),
+            "the error must carry the shared marker: {msg}"
+        );
+        msg
+    }
+
+    #[test]
+    fn a_200_body_holding_an_error_names_the_backend_message() {
+        // The defect: this body decoded to ZERO events, so the run reported "zero content blocks".
+        let msg = only_error(WRAPPED_BACKEND_REJECTION);
+        assert!(
+            msg.contains("Unexpected reasoning effort high. Supported: xhigh/medium/low"),
+            "the backend's own sentence is the whole cure and must survive: {msg}"
+        );
+        // `type`/`code` ride along because they add what the message does not say.
+        assert!(msg.contains("invalid_request_error"), "got: {msg}");
+        assert!(msg.contains("400"), "got: {msg}");
+    }
+
+    #[test]
+    fn the_messages_shaped_error_marker_is_also_recognised() {
+        // A gateway may proxy either wire family to a client, so the Messages wire's own
+        // `type: error` body has to surface too — not just the OpenAI `error` object.
+        let msg = only_error(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"backend is busy"}}"#,
+        );
+        assert!(msg.contains("backend is busy"), "got: {msg}");
+        assert!(msg.contains("overloaded_error"), "got: {msg}");
+    }
+
+    #[test]
+    fn a_bare_error_string_surfaces_verbatim() {
+        // The shortest form some gateways emit: no object, just the sentence.
+        let msg = only_error(r#"{"error":"model `nope` not found"}"#);
+        assert!(msg.contains("model `nope` not found"), "got: {msg}");
+    }
+
+    #[test]
+    fn an_error_object_without_a_message_still_names_itself() {
+        // An unfamiliar shape must not read as an empty turn: with no `message`, the identifiers
+        // are the only evidence, and they are reported rather than dropped.
+        let msg = only_error(r#"{"error":{"type":"server_error","code":500}}"#);
+        assert!(msg.contains("server_error"), "got: {msg}");
+        assert!(msg.contains("500"), "got: {msg}");
+    }
+
+    #[test]
+    fn an_error_wrapped_in_an_sse_frame_is_surfaced_mid_stream() {
+        // A gateway that opens the stream and then sends the backend's rejection as a `data:`
+        // frame: before this, the frame carried no `choices` and decoded to nothing.
+        let body = format!(
+            "data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"par\"}}}}]}}\n\n\
+             data: {WRAPPED_BACKEND_REJECTION}\n\n"
+        );
+        let frames = decode(&body);
+        assert!(
+            frames.iter().any(Result::is_ok),
+            "the healthy frames before the rejection still decode: {frames:?}"
+        );
+        let err = frames
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the wrapped rejection must surface, not be silently skipped");
+        let msg = err.to_string();
+        assert!(msg.contains(IN_BODY_PROVIDER_ERROR), "got: {msg}");
+        assert!(
+            msg.contains("Unexpected reasoning effort high"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_reply_carrying_a_null_error_is_not_an_error() {
+        // The control: the key alone must not be read as a rejection. A server that always sends
+        // `"error": null` still returns working turns, and a reply that carries BOTH choices and an
+        // error field is a reply with a diagnostic — treating either as fatal would end a turn that
+        // succeeded.
+        let reply = r#"{"id":"c1","model":"m","error":null,"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        let frames = decode(reply);
+        assert!(
+            !frames.iter().any(Result::is_err),
+            "a null error is not a failure: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| matches!(f, Ok(Event::TextDelta { text }) if text.as_str() == "hi")),
+            "the reply must decode normally: {frames:?}"
+        );
+    }
+
+    /// A transport that speaks one real HTTP/1.1 POST over loopback and hands back the body — the
+    /// smallest thing that can talk to a stub gateway with no `reqwest` and no `live-transport`
+    /// feature, so this gate runs in the DEFAULT build, where the defect was reported.
+    struct LoopbackTransport;
+
+    impl Transport for LoopbackTransport {
+        fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+            use std::io::{Read, Write};
+            let rest = request
+                .url
+                .strip_prefix("http://")
+                .unwrap_or(&request.url);
+            let (authority, path) = rest
+                .split_once('/')
+                .map(|(authority, path)| (authority, format!("/{path}")))
+                .unwrap_or((rest, "/".to_string()));
+            let mut sock = std::net::TcpStream::connect(authority)
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let mut head = format!(
+                "{} {path} HTTP/1.1\r\nHost: {authority}\r\n",
+                request.method
+            );
+            for (name, value) in &request.headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                request.body.len()
+            ));
+            sock.write_all(head.as_bytes())
+                .and_then(|()| sock.write_all(request.body.as_bytes()))
+                .and_then(|()| sock.flush())
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw)
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            // Split the head off the body. The transport's contract (`live.rs`) is that a non-2xx
+            // becomes a `Transport("HTTP <status>: <body>")` before the decoder ever sees a body.
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| ProviderError::Transport("no header terminator".into()))?;
+            let head_text = String::from_utf8_lossy(&raw[..split]).to_string();
+            let body = raw[split + 4..].to_vec();
+            let status = head_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            if !(200..300).contains(&status) {
+                return Err(ProviderError::Transport(format!(
+                    "HTTP {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )));
+            }
+            Ok(Box::new(Cursor::new(body)))
+        }
+    }
+
+    /// A stub gateway that answers `200 OK` with `body`, on a real loopback socket.
+    fn serve_200(body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // Consume the WHOLE request -- head AND body -- before answering. The client writes the
+            // head and the body as two separate syscalls, so a single `read` here can return after
+            // only the head: the stub then replied and closed while the client was still writing the
+            // body, and the kernel answered that write with a reset (`Connection reset by peer`).
+            // That made the gate fail in SETUP, before the run under test was ever exercised.
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut want = 0usize;
+            loop {
+                let n = match sock.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                seen.extend_from_slice(&chunk[..n]);
+                // Once the head is complete, learn the body length from it.
+                if want == 0 {
+                    if let Some(split) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&seen[..split]).to_ascii_lowercase();
+                        want = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .map_or(split + 4, |len| split + 4 + len);
+                    }
+                }
+                if want > 0 && seen.len() >= want {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    /// GATE (#701): a stub gateway returning **200** with an error body gives a provider error
+    /// naming the backend's message — never "zero content blocks".
+    ///
+    /// This is the issue's own acceptance test, and it goes through the shipped adapter over a real
+    /// socket, so the status/body split the defect depends on is genuinely exercised: the status is
+    /// accepted (so `stream` succeeds and the decoder gets the body), and only the body says the
+    /// request was refused.
+    #[tokio::test]
+    async fn a_stub_gateway_returning_200_with_an_error_body_gives_a_provider_error() {
+        let base_url = serve_200(WRAPPED_BACKEND_REJECTION);
+        let adapter = OpenAiCompat::with_transport(base_url, Box::new(LoopbackTransport));
+        let request = Request {
+            model: "nvidia/Qwen3.8-Flash-Next-NVFP4".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: Some("high".into()),
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        // The status is 200, so setup cannot fail — the error has to come out of the decoder.
+        let mut stream = adapter
+            .stream(request)
+            .expect("a 200 status is a setup success; the body carries the refusal");
+        let mut frames = Vec::new();
+        while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+            frames.push(frame);
+        }
+        let err = frames
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the wrapped rejection must surface as a provider error, not an empty turn");
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(msg.contains(IN_BODY_PROVIDER_ERROR), "got: {msg}");
+        assert!(
+            msg.contains("Unexpected reasoning effort high. Supported: xhigh/medium/low"),
+            "the backend's message is what the operator needs: {msg}"
         );
     }
 

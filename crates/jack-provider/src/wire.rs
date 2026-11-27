@@ -426,6 +426,112 @@ enum Block {
 /// to carry a proxy page's `<title>`, bounded so a large garbage body cannot bloat an error.
 const RAW_PREFIX_LIMIT: usize = 1024;
 
+/// #701: the most bytes of a **whole-JSON** non-SSE body kept for the error-object check.
+///
+/// `RAW_PREFIX_LIMIT` is sized for a human-readable HTML preview, so it truncates in the middle of
+/// most real JSON error bodies — and a truncated object cannot be parsed, which would silently
+/// reinstate the very defect #701 fixes. This bound is separate and generous: it is only ever filled
+/// for a body whose first non-field line opens with `{`, so a normal SSE stream never pays for it,
+/// and `JSON_BODY_LIMIT` still stops a pathological body from being buffered without limit.
+const JSON_BODY_LIMIT: usize = 64 * 1024;
+
+/// #701: the provider error a Messages-wire body holds when it carries an error object instead of a
+/// reply, or `None` when the body is a genuine reply (or carries no error at all).
+///
+/// The :9510 gateway returns a backend rejection as `HTTP 200` + a JSON error body (observed: the
+/// backend answered `400` "Unexpected reasoning effort high. Supported: xhigh/medium/low" and the
+/// gateway re-labelled it `200`). On THIS wire such a body carries no `event:`/`data:` fields, so it
+/// decoded to ZERO events and the run was reported as "the stream ended with zero content blocks" —
+/// the defect #701 names. The same object can also arrive as an `event: error` frame or a bare
+/// `data:` payload, so every dispatch path calls this.
+///
+/// A body that carries real reply content is never an error, and `error: null` is a reply (some
+/// servers send the key with no value). The sentence carries
+/// [`crate::openai::IN_BODY_PROVIDER_ERROR`] — the same marker the OpenAI-compatible adapter uses,
+/// so both wires' consumers can recognise the shape without re-deriving it; the wrapping happens in
+/// the gateway, not in an adapter, so it reaches whichever wire the run selected.
+fn in_body_error(parsed: &Value) -> Option<ProviderError> {
+    let has_reply = parsed
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| !blocks.is_empty())
+        || parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| !choices.is_empty());
+    if has_reply {
+        return None;
+    }
+    let detail = match parsed.get("error").filter(|error| !error.is_null()) {
+        Some(error) => error_detail(error),
+        // The bare `{"type":"error","message":"…"}` spelling. Only the WHOLE-VALUE `type` counts:
+        // a reply's own block or tool `type` lives deeper and must not be read as a rejection.
+        None if parsed["type"].as_str() == Some("error") => {
+            let message = parsed["message"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default();
+            if message.is_empty() {
+                crate::body_preview(&parsed.to_string())
+            } else {
+                message.to_string()
+            }
+        }
+        None => return None,
+    };
+    Some(ProviderError::Protocol(format!(
+        "{} the provider answered with a success status but the body holds an error instead of a \
+         reply: {detail}",
+        crate::openai::IN_BODY_PROVIDER_ERROR
+    )))
+}
+
+/// #701: the backend's own words from one error object, preferring its `message`.
+///
+/// `type` and `code` are appended only when they add something the message does not already say
+/// (`code` is a string on the OpenAI shape and a number on some gateways, so both are read as
+/// text). An object carrying none of them falls back to a bounded preview of itself, so an
+/// unfamiliar gateway shape still names *something* rather than reading as an empty turn.
+fn error_detail(error: &Value) -> String {
+    if let Some(text) = error.as_str() {
+        let text = text.trim();
+        return if text.is_empty() {
+            crate::body_preview(&error.to_string())
+        } else {
+            text.to_string()
+        };
+    }
+    let text_field = |name: &str| {
+        error
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let code = match error.get("code") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    let mut detail = text_field("message");
+    for (label, part) in [("type", text_field("type")), ("code", code)] {
+        if part.is_empty() || detail.contains(&part) {
+            continue;
+        }
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(label);
+        detail.push_str(": ");
+        detail.push_str(&part);
+    }
+    if detail.is_empty() {
+        detail = crate::body_preview(&error.to_string());
+    }
+    detail
+}
+
 /// Parse a Messages **SSE** stream into wire-neutral [`Event`] frames.
 ///
 /// Implements `Iterator`; each item is one [`Event`] or a [`ProviderError`] on malformed
@@ -468,11 +574,32 @@ impl<R: BufRead> SseDecoder<R> {
         if line.trim_start().starts_with('<') {
             self.raw_looks_html = true;
         }
-        if self.raw_prefix.len() < RAW_PREFIX_LIMIT {
-            if !self.raw_prefix.is_empty() {
-                self.raw_prefix.push('\n');
-            }
+        // #701: the bound depends on WHAT is being preserved. An HTML page only needs enough for a
+        // human-readable preview, but a whole-JSON error body must be kept ENTIRE or the
+        // error-object check cannot parse it — and a truncated object would silently reinstate the
+        // very defect this preserves it to detect. The shape is decided by the first byte kept.
+        //
+        // The cap is applied to the BYTES ACTUALLY STORED, not to the size before the push: an
+        // error body commonly arrives as ONE very long line, so testing `raw_prefix.len()` first
+        // would let a single over-limit line through whole and leave this bound decorative.
+        let limit = if self.raw_prefix.trim_start().starts_with('{') {
+            JSON_BODY_LIMIT
+        } else {
+            RAW_PREFIX_LIMIT
+        };
+        let room = limit.saturating_sub(self.raw_prefix.len() + usize::from(!self.raw_prefix.is_empty()));
+        if room == 0 {
+            return;
+        }
+        if !self.raw_prefix.is_empty() {
+            self.raw_prefix.push('\n');
+        }
+        if line.len() <= room {
             self.raw_prefix.push_str(line);
+        } else {
+            // Cut on a char boundary; `char_indices` guarantees the slice is valid UTF-8.
+            let cut = line.char_indices().take_while(|(i, _)| *i <= room).last().map_or(0, |(i, _)| i);
+            self.raw_prefix.push_str(&line[..cut]);
         }
     }
 
@@ -490,6 +617,31 @@ impl<R: BufRead> SseDecoder<R> {
         ))));
     }
 
+    /// #701: raise a provider error when the body is a **whole JSON error object** rather than an
+    /// SSE stream. Called at EOF, before the #297 page check.
+    ///
+    /// This is the exact shape the issue reports: the gateway answers `200` with a bare
+    /// `{"error":{…}}` body and no `event:`/`data:` fields at all, so every line landed in
+    /// `raw_prefix`, `dispatch` was never called, and the run ended as "zero content blocks". The
+    /// parse is attempted only when the preserved text opens like a JSON object AND no `event:`/
+    /// `data:` frame produced anything, so a real stream, a JSON *turn*, and a `data:`-framed
+    /// payload are all untouched — those already dispatch through their own paths.
+    fn report_in_body_error(&mut self) {
+        if self.raw_looks_html || !self.pending.is_empty() {
+            return;
+        }
+        let text = self.raw_prefix.trim();
+        if !text.starts_with('{') {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        if let Some(err) = in_body_error(&parsed) {
+            self.pending.push_back(Err(err));
+        }
+    }
+
     /// Read lines until one complete frame is consumed, dispatching it into `pending`.
     fn read_frame(&mut self) {
         let mut event_name = String::new();
@@ -502,6 +654,10 @@ impl<R: BufRead> SseDecoder<R> {
                     if !data.is_empty() {
                         self.dispatch(&event_name, &data);
                     }
+                    // #701 before #297: a whole-JSON error body and an HTML page are mutually
+                    // exclusive shapes, and each detector ignores the other's, so the order only
+                    // decides which one wins if a body somehow looked like both.
+                    self.report_in_body_error();
                     self.report_status_less_page();
                     return;
                 }
@@ -548,6 +704,16 @@ impl<R: BufRead> SseDecoder<R> {
                 return;
             }
         };
+        // #701: an error OBJECT delivered INSIDE the stream — an `event: error` frame, or a bare
+        // `data:` payload a gateway used to relay the backend's rejection. Before this it matched no
+        // arm below and decoded to ZERO events, so the turn was reported as "zero content blocks"
+        // and the backend's own sentence was lost. Only a frame with no reply content and a
+        // non-null `error` (or whole-value `type: "error"`) reaches here, so no healthy frame is
+        // affected.
+        if let Some(err) = in_body_error(&parsed) {
+            self.pending.push_back(Err(err));
+            return;
+        }
         match event_name {
             "message_start" => {
                 let id = parsed["message"]["id"]
@@ -1209,6 +1375,105 @@ mod tests {
     // #297: SYNTHETIC fixtures (documented as such in the directory README) — a status-less
     // gateway page, and a normal turn that merely *mentions* the same phrases. Together they pin
     // both the parse-path classification and its negative control.
+    // ---- #701: a provider error wrapped in a success (200) body, on THIS wire ------------------
+    //
+    // The OpenAI-compatible adapter had these tests from the start; this wire — the DEFAULT
+    // adapter — had none, so its half of the fix was unproven. Every shape named in the issue is
+    // pinned here, plus the truncation regression the whole-JSON bound exists to prevent.
+
+    /// The rejection the UAT run actually produced, as the gateway re-labelled it: `200` + this
+    /// body. Reconstructed from the issue, not a copied vendor capture.
+    const WRAPPED: &str = r#"{"error":{"message":"Unexpected reasoning effort high. Supported: xhigh/medium/low","type":"invalid_request_error","code":400}}"#;
+
+    /// Every frame `body` decodes to.
+    fn decode(body: &str) -> Vec<Result<Event, ProviderError>> {
+        SseDecoder::new(Cursor::new(body.as_bytes())).collect()
+    }
+
+    /// The single error `body` must surface, carrying the shared marker.
+    fn only_error(body: &str) -> String {
+        let frames = decode(body);
+        assert!(
+            !frames.iter().any(Result::is_ok),
+            "an error body must yield no turn content: {frames:?}"
+        );
+        let err = frames
+            .into_iter()
+            .find_map(Result::err)
+            .expect("a 200 carrying an error must surface, not decode to an empty turn");
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(crate::openai::IN_BODY_PROVIDER_ERROR),
+            "the error must carry the shared marker: {msg}"
+        );
+        msg
+    }
+
+    #[test]
+    fn a_bare_json_error_body_surfaces_with_the_backend_message() {
+        // The reported shape: NO `event:`/`data:` fields at all. Every line landed in the raw
+        // prefix, `dispatch` was never called, and the turn read as "zero content blocks".
+        let msg = only_error(WRAPPED);
+        assert!(
+            msg.contains("Unexpected reasoning effort high. Supported: xhigh/medium/low"),
+            "the backend's own sentence is the whole cure: {msg}"
+        );
+        assert!(msg.contains("invalid_request_error"), "got: {msg}");
+    }
+
+    #[test]
+    fn an_error_frame_mid_stream_is_surfaced() {
+        // The same rejection delivered as the wire's own `event: error` frame after real content.
+        let body = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\"}}}}\n\n\
+             event: error\ndata: {WRAPPED}\n\n"
+        );
+        let frames = decode(&body);
+        assert!(
+            frames.iter().any(Result::is_ok),
+            "the leading frame is a real event and must survive: {frames:?}"
+        );
+        let err = frames
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the error frame must surface");
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(msg.contains("Unexpected reasoning effort high"), "got: {msg}");
+    }
+
+    #[test]
+    fn a_large_json_error_body_is_not_truncated_into_parsing() {
+        // REGRESSION: the raw-prefix bound is sized for an HTML PREVIEW, so a JSON error body
+        // larger than it would be cut mid-object, fail to parse, and silently bring back the
+        // "zero content blocks" defect this preserves the body to detect. The whole-JSON bound
+        // must keep the object intact.
+        let padding = "x".repeat(4_000);
+        let body = format!(r#"{{"error":{{"message":"boom {padding}"}}}}"#);
+        assert!(
+            body.len() > RAW_PREFIX_LIMIT,
+            "the body must exceed the page bound"
+        );
+        let msg = only_error(&body);
+        assert!(msg.contains("boom"), "got: {msg}");
+    }
+
+    #[test]
+    fn a_normal_turn_is_never_read_as_an_error() {
+        // NEGATIVE CONTROL: a body that carries reply content — even with an `error`-looking
+        // string inside its text — stays a turn. Only a body with NO reply and a non-null `error`
+        // (or a whole-value `type: "error"`) is a rejection.
+        let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n\
+                    event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\
+                    \"delta\":{\"type\":\"text_delta\",\"text\":\"the error key is not a rejection\"}}\n\n";
+        let frames = decode(body);
+        assert!(
+            frames.iter().all(Result::is_ok),
+            "a healthy turn must decode cleanly: {frames:?}"
+        );
+    }
+
     #[test]
     fn a_status_less_html_page_is_surfaced_for_the_retry_classifier() {
         // A body with no `event:`/`data:` at all used to decode to an EMPTY turn, silently. It is
