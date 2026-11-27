@@ -83,14 +83,15 @@ deps' own 1.86 is why the plain floor sits one above it.
 Release builds publish a musl-static tarball (`jack-<version>-linux-x64.tar.gz`) with an
 `install.sh`; unpack the tarball and run that script to install.
 
-**Platforms.** Linux x86-64 is the only artifact published to the release registry today. CI also
-builds a macOS arm64 tarball (`jack-<version>-macos-arm64.tar.gz`), which the same `install.sh`
-installs from an unpacked artifact. The Windows build runs in a **GitHub Actions** workflow
-(`.github/workflows/windows.yml`), not GitLab CI: it produces `jack-windows-x86_64.zip` with
-`install.ps1` and uploads it as a **workflow build artifact** (retained 14 days, downloadable from
-the run). Nothing here is a published release — no job creates a GitHub release and neither the
-macOS tarball nor the Windows zip is uploaded to the GitLab registry — so install one from an
-artifact you built or downloaded yourself. Windows support covers build and install only for now —
+**Platforms.** Linux x86-64 and macOS arm64 are the two published artifacts: both are built and
+attached to a GitHub Release by `.github/workflows/release.yml`, each beside its own `.sha256`.
+Neither is uploaded to the GitLab registry, so a release asset is the download path — see
+[`docs/install.md`](docs/install.md) for the asset name, the checksum step and the install.
+
+The Windows build runs in a **GitHub Actions** workflow (`.github/workflows/windows.yml`), not
+GitLab CI: it produces `jack-windows-x86_64.zip` with `install.ps1` and uploads it as a **workflow
+build artifact** only (retained 14 days, downloadable from the run). No release publishes it, so
+there is no published Windows installer — Windows support covers build and install only for now —
 supply an OpenAI-compatible model endpoint. The bundled judge is not in the macOS or Windows
 artifact yet.
 
