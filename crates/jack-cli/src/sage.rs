@@ -95,26 +95,26 @@ use serde_json::{json, Value};
 /// [`crate::sage_node`]'s tier lines are: a line written after the grab lands on the composer row
 /// and overwrites what the user is typing. There the turn-context warning is the visible channel.
 fn announce_recall_degraded(note: Option<&str>, mode: &str) {
-    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
     let Some(reason) = note else {
         return;
     };
-    ANNOUNCED.call_once(|| {
-        let mode = if mode.is_empty() {
-            "unknown lane"
-        } else {
-            mode
-        };
-        let line = format!(
-            "warning: SAGE recall DEGRADED (via {mode}) — recall is answering without its \
-             semantic tier, so an empty result does NOT mean the store is empty. Reason: {reason}"
-        );
-        if crate::sage_node::screen_owned() {
-            jack_provider::debug::log(&line);
-        } else {
-            eprintln!("{line}");
-        }
-    });
+    let mode = if mode.is_empty() {
+        "unknown lane"
+    } else {
+        mode
+    };
+    // #708 layer 3: this is the `recall-path` cause, so it is raised through the ONE watch rather
+    // than a private latch — otherwise a degraded recall and a degraded embedder could each print
+    // their own first line and the "once per cause" rule would hold twice over. The evidence keeps
+    // #603's point (an empty result here does NOT mean the store is empty), because that is the
+    // misreading the line exists to prevent.
+    crate::vitals::warn_cause(
+        crate::vitals::Cause::RecallDegraded,
+        &format!(
+            "recall is answering via {mode} without its semantic tier, so an empty result does \
+             NOT mean the store is empty. Reason: {reason}"
+        ),
+    );
 }
 
 /// The **memory tier** switch (#697), `on` | `off`, **default `on`**.
@@ -1510,6 +1510,14 @@ impl SageSurface {
         // this recall made the node do.
         let watch = crate::sage_node::rerank_watch_start();
         let recalled = self.sage.mid_turn_recall(query);
+        // #708 layer 3: the embedder is a distinct cause from a degraded lane — here recall cannot
+        // run at all rather than running without its semantic tier — so it warns under
+        // `embedder-dim` and names the endpoint the error carries.
+        if let Err(err) = &recalled {
+            if err.is_embedding_unavailable() {
+                crate::vitals::warn_cause(crate::vitals::Cause::EmbedderError, &err.to_string());
+            }
+        }
         let mut outcome = recalled.map_err(|err| match Self::startup_grace_error(&err) {
             Some(msg) => SageError::Rejected {
                 tool: "sage_recall".into(),
@@ -1581,6 +1589,14 @@ impl SageSurface {
         let watch = crate::sage_node::rerank_watch_start();
         match self.sage.recall_request(&request) {
             Ok(mut outcome) => {
+                // #708 layer 3: the model-facing recall is a SECOND path onto the same node state,
+                // and it never went through `recall()` — so before this line a session whose only
+                // recalls were `sage_recall` calls could read a degraded answer in silence. The
+                // cause is shared, so whichever path sees the degradation first raises the one line.
+                announce_recall_degraded(
+                    outcome.degradation_note(),
+                    outcome.envelope().recall_mode.as_str(),
+                );
                 attach_rerank_witness(&mut outcome, watch.as_ref());
                 // #690: memoise AFTER the witness, so a later hit renders byte-identically.
                 // A degraded answer is never memoised (`recall_cacheable`).
@@ -2279,6 +2295,14 @@ impl SageMemorySink {
                             }
                             None => match crate::sage_node::judge_unavailable() {
                                 Some(reason) => {
+                                    // #708 layer 3: a judge that cannot be asked is a STATE of this
+                                    // session, and this path runs on every held write — so it is
+                                    // raised through the once-per-cause watch rather than once per
+                                    // record, which is what the `unjudged` count already reports.
+                                    crate::vitals::warn_cause(
+                                        crate::vitals::Cause::JudgeTimeout,
+                                        &reason,
+                                    );
                                     (vec![format!("judge unavailable: {reason}"); held], held)
                                 }
                                 None => (Vec::new(), 0),

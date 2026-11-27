@@ -806,6 +806,12 @@ pub async fn run_interactive(
     //     runs, depending on which one raced the start. Nothing here is needed to PAINT the first
     //     frame, so it now runs below, once the frame is up (step 3b).
 
+    // #708 layer 2: the startup vitals pass. It runs HERE — before the screen is taken, so the
+    // line lands on the real stderr an operator and a bench gate both read, and after the
+    // slow tier notices above were moved off this path (#442). The subset is local-only, so
+    // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
+    crate::vitals::print_startup_line();
+
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
     let screen = match Screen::enter() {

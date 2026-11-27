@@ -302,6 +302,171 @@ pub fn report_json(checks: &[Check]) -> Value {
     })
 }
 
+// ---- layer 2: the startup pass ---------------------------------------------------------------
+
+/// The checks that need no network and no node: they read local state only.
+///
+/// Layer 2 runs **before the first prompt**, so it may not spend [`PROBE_TIMEOUT`] on a dead
+/// endpoint once, let alone once per check. The split is therefore by COST, not by importance: the
+/// two misses that are purely local — a lane running a replaced binary, and a store whose vectors
+/// never got written — are caught here in microseconds, while the network misses (node, embedder,
+/// recall lane, judge) are exactly the STATES layer 3 watches as they change mid-session. A
+/// startup pass that blocked on the network would trade the operator's first prompt for a report
+/// the in-session watch can deliver anyway.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn run_fast() -> Vec<Check> {
+    let config_home = config_home();
+    vec![
+        check_transcript_vectors(config_home.as_deref()),
+        check_binary(config_home.as_deref()),
+    ]
+}
+
+/// The single line a startup pass prints (#708 layer 2).
+///
+/// **Exactly one line, by contract.** The pass runs while the operator is still typing their first
+/// prompt, so it may not push a wall of rows into the transcript. When everything holds it says so
+/// quietly; when something does not, the line NAMES the broken piece — a startup check that failed
+/// silently would be the very miss (#708) this feature exists to stop.
+///
+/// A `FAIL` outranks a `WARN` because a breakage matters more than a degradation, and the first
+/// offender in registry order is the one named. `None` when nothing ran at all: an install with no
+/// embedder has not passed these checks, and reporting "pass" there is the false assurance #217
+/// forbids.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn startup_line(checks: &[Check]) -> Option<String> {
+    if let Some(check) = checks
+        .iter()
+        .find(|c| matches!(c.level, Level::Fail | Level::Warn))
+    {
+        return Some(format!(
+            "vitals: {}: {} (run `jack vitals` for the full report)",
+            check.expectation.id(),
+            check.evidence
+        ));
+    }
+    let ran = checks.iter().filter(|c| c.level != Level::Skip).count();
+    if ran == 0 {
+        return None;
+    }
+    Some(format!("vitals: {ran} local check(s) pass"))
+}
+
+/// Run the fast subset and print its one line, if there is one to print.
+///
+/// Inline rather than threaded: [`run_fast`] touches only local files, so this cannot delay the
+/// first prompt the way a network probe would — which is the whole requirement of layer 2. The
+/// stderr write is skipped once the TUI owns the screen, for the measured reason
+/// `announce_recall_degraded` documents: a line written after the grab lands on the composer row
+/// and overwrites what the user is typing.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn print_startup_line() {
+    // Once per process, so wiring this into several startup paths (the interactive host and the
+    // two non-interactive drivers) cannot print the same line twice in a run that reaches two.
+    static PRINTED: std::sync::Once = std::sync::Once::new();
+    PRINTED.call_once(|| {
+        let Some(line) = startup_line(&run_fast()) else {
+            return;
+        };
+        if !crate::sage_node::screen_owned() {
+            eprintln!("{line}");
+        }
+        jack_provider::debug::log(&line);
+    });
+}
+
+// ---- layer 3: the in-session watch -----------------------------------------------------------
+
+/// The four in-session causes layer 3 watches (#708).
+///
+/// Each maps to the registry row that declares the same expectation, so a warning always names a
+/// check the operator can run to see the full story — layer 3 does not invent its own vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Recall dropped to the `keyword_only` lane — #603.
+    RecallDegraded,
+    /// The embedder stopped answering — #705.
+    EmbedderError,
+    /// The managed node was reaped or respawned — #697.
+    NodeRestart,
+    /// The judge timed out, or could not be asked at all — #448/#503.
+    ///
+    /// Gated with its only constructor: the judge read-back lives in `sage.rs`'s
+    /// `live-transport`-gated sink, so a default build has no judge at all and this cause could
+    /// never be raised — `-D warnings` rejects an unconstructed variant, which is the correct
+    /// signal rather than a lint to silence.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    JudgeTimeout,
+}
+
+impl Cause {
+    /// The registry id this cause reports under — the string in the `vitals: …` line.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::RecallDegraded => Expectation::RecallNotDegraded.id(),
+            Self::EmbedderError => Expectation::EmbedderAnswers.id(),
+            Self::NodeRestart => Expectation::NodeReachable.id(),
+            #[cfg(any(feature = "tui", feature = "live-transport"))]
+            Self::JudgeTimeout => Expectation::JudgeOffHost.id(),
+        }
+    }
+}
+
+/// Every cause already warned about in this process.
+///
+/// A `Vec` of at most four entries, so the linear `contains` is the whole of the cost and the lock
+/// is never held across anything but that check.
+static WARNED: std::sync::Mutex<Vec<Cause>> = std::sync::Mutex::new(Vec::new());
+
+/// Raise a `vitals: …` warning for `cause`, **at most once per process** (#708 layer 3).
+///
+/// Returns the line to show the first time this cause is seen, and `None` on every later call.
+/// That "once per cause, never per event" rule is the supervisor's, and the reason is mechanical: a
+/// degraded recall or a timing-out judge is a **state** of the session, while `recall` runs on
+/// every turn and the judge on every held write — a per-event line would write one row per turn and
+/// bury the transcript it exists to warn.
+#[must_use]
+pub fn warn_once(cause: Cause, evidence: &str) -> Option<String> {
+    {
+        let mut warned = WARNED.lock().unwrap_or_else(|poison| poison.into_inner());
+        if warned.contains(&cause) {
+            return None;
+        }
+        warned.push(cause);
+    }
+    Some(format!(
+        "vitals: {}: {evidence} (run `jack vitals` for the full report)",
+        cause.id()
+    ))
+}
+
+/// Raise and print a warning for `cause` on the channels a normal run actually shows, honouring
+/// the once-per-cause rule. Returns whether a line was shown, so a caller can gate further work.
+pub fn warn_cause(cause: Cause, evidence: &str) -> bool {
+    let Some(line) = warn_once(cause, evidence) else {
+        return false;
+    };
+    if crate::sage_node::screen_owned() {
+        jack_provider::debug::log(&line);
+    } else {
+        eprintln!("{line}");
+    }
+    true
+}
+
+/// Re-arm the watch. Test-only: a unit test runs several cases inside one process, whereas the
+/// binary's own lifetime is the scope the real [`WARNED`] set describes.
+#[cfg(test)]
+fn reset_watch() {
+    WARNED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
 // ---- the checks ------------------------------------------------------------------------------
 
 /// #697: does the SAGE node answer at all?
@@ -1001,6 +1166,92 @@ mod tests {
         assert_eq!(exit_code(&[pass.clone(), warn, skip]), 0);
         let fail = Check::fail(Expectation::NodeReachable, "down");
         assert_eq!(exit_code(&[pass, fail]), 1);
+    }
+
+    /// The startup pass is exactly ONE line, and a WARN/FAIL names the broken piece (#708 layer 2).
+    #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn the_startup_line_names_the_broken_piece_or_says_it_passed() {
+        let fail = Check::fail(
+            Expectation::TranscriptVectors,
+            "3 chunk(s), none carrying a vector",
+        );
+        let warn = Check::warn(Expectation::BinaryNotReplaced, "the binary was replaced");
+        let pass = Check::pass(Expectation::BinaryNotReplaced, "jack 0.2.0");
+        let skip = Check::skip(Expectation::TranscriptVectors, "no embedder configured");
+
+        // A FAIL is named, with the registry id an operator can grep and the evidence that makes it
+        // a fact rather than a claim — a startup check that failed SILENTLY is the #708 miss.
+        let line = startup_line(&[fail, pass.clone()]).expect("a FAIL must produce a line");
+        assert!(line.starts_with("vitals: transcript-vectors: "), "{line}");
+        assert!(line.contains("none carrying a vector"), "{line}");
+
+        // A WARN is named too, but a PASS never outranks it.
+        let line = startup_line(&[pass.clone(), warn]).expect("a WARN must produce a line");
+        assert!(line.starts_with("vitals: binary-not-replaced: "), "{line}");
+
+        // Everything holds, and the pass says so once — quietly.
+        let line = startup_line(&[pass]).expect("a clean pass says so");
+        assert_eq!(line, "vitals: 1 local check(s) pass");
+
+        // Nothing ran at all (every subsystem unconfigured): no line, because "0 checks pass" would
+        // be the #217 false assurance in its purest form.
+        assert_eq!(startup_line(&[skip]), None);
+        assert_eq!(startup_line(&[]), None);
+    }
+
+    /// A cause warns ONCE per process, never once per event (#708 layer 3).
+    #[test]
+    fn a_cause_warns_exactly_once_per_process() {
+        reset_watch();
+        let first = warn_once(Cause::RecallDegraded, "recall_mode=keyword_only")
+            .expect("the first sighting warns");
+        assert!(first.starts_with("vitals: recall-path: "), "{first}");
+        assert!(first.contains("recall_mode=keyword_only"), "{first}");
+        // The second and third sightings of the SAME cause are silent: `recall` runs every turn and
+        // a per-event line would be one row per turn.
+        assert_eq!(warn_once(Cause::RecallDegraded, "again"), None);
+        assert_eq!(warn_once(Cause::RecallDegraded, "and again"), None);
+
+        // A DIFFERENT cause is still its own first sighting — the latch is per cause, not global.
+        // `EmbedderError` rather than a layer-3-gated variant, so this test holds in the DEFAULT
+        // build: `JudgeTimeout` has no constructor outside `live-transport`, and gating a whole
+        // assertion out of the default build would leave the per-cause rule unproven there.
+        let other = warn_once(
+            Cause::EmbedderError,
+            "embedding step failed: connect refused",
+        )
+        .expect("a second cause warns independently");
+        assert!(other.starts_with("vitals: embedder-dim: "), "{other}");
+        assert_eq!(warn_once(Cause::EmbedderError, "again"), None);
+        reset_watch();
+    }
+
+    /// Every cause reports under a real registry row, so a warning always names a check that
+    /// `jack vitals` can run (#708: layer 3 does not invent its own vocabulary).
+    #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn every_cause_reports_under_a_registry_expectation() {
+        for cause in [
+            Cause::RecallDegraded,
+            Cause::EmbedderError,
+            Cause::NodeRestart,
+            Cause::JudgeTimeout,
+        ] {
+            let id = cause.id();
+            assert!(
+                [
+                    Expectation::NodeReachable.id(),
+                    Expectation::EmbedderAnswers.id(),
+                    Expectation::RecallNotDegraded.id(),
+                    Expectation::TranscriptVectors.id(),
+                    Expectation::JudgeOffHost.id(),
+                    Expectation::BinaryNotReplaced.id(),
+                ]
+                .contains(&id),
+                "{cause:?} reports under {id}, which no registry row declares"
+            );
+        }
     }
 
     #[test]

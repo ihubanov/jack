@@ -731,6 +731,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         herdr_stream,
         ..
     } = launch;
+    // #708 layer 2: the local-only startup pass, same as the interactive host's. It prints at
+    // most one line per process, so a driver reaching two startup paths cannot repeat it.
+    crate::vitals::print_startup_line();
+
     let mut prep = match prepare(
         model,
         mcp_config,
@@ -1745,6 +1749,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
+    // #708 layer 2: the local-only startup pass, same as the interactive host's. It prints at
+    // most one line per process, so a driver reaching two startup paths cannot repeat it.
+    crate::vitals::print_startup_line();
+
     let mut prep = match prepare(
         model,
         mcp_config,
