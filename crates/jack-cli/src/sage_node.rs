@@ -2447,9 +2447,13 @@ fn attach_plan(
 fn reap_stale_node(home: &Path, stale: StaleNode, reason: &str) {
     // Before the TUI takes the screen, so a plain stderr line is the right channel here — the state
     // is exactly what the operator needs to see, and it must not be `--debug`-only (#603).
-    if !SCREEN_OWNED.load(Ordering::Relaxed) {
-        eprintln!("SAGE: {reason}");
-    }
+    //
+    // #708 layer 3: a reap is also the `node-restart` cause, raised through the one watch so the
+    // once-per-cause rule spans the whole session. The reclaim can fire repeatedly for the same
+    // stale record (the sentinel is removed only when the process is provably gone), and a restart
+    // storm must be one line, not one per reap. `warn_cause` owns the channel choice above (plain
+    // stderr before the screen is taken, the debug sink after), so this needs no guard of its own.
+    crate::vitals::warn_cause(crate::vitals::Cause::NodeRestart, reason);
     jack_provider::debug::log(&format!(
         "jack-sage-node: respawn after a stale sentinel: {reason}"
     ));
