@@ -4298,6 +4298,14 @@ hunch-zipapp:
   tags: [macos-arm64]
   before_script: []
   cache: { key: "macos-build", paths: [] }
+  # #700: the shipped version is DERIVED from `git describe --tags --match 'v*.*.0'`, which needs
+  # the tags AND the history behind them. The project default clones at depth 20 with no tags, so
+  # `git describe` fails there — and the obvious repair (`git fetch --tags` on the shallow clone) is
+  # WORSE than failing: it makes `git rev-list --count <tag>..HEAD` return a plausible 60 instead
+  # of the true 1752, exit 0, and ship a wrong PATCH with nothing red. `GIT_DEPTH: "0"` is the
+  # measured-working route (see .evidence-shared, gate-verdict, ci-freshness).
+  variables:
+    GIT_DEPTH: "0"
 
 # sage-gui is pure Go and upstream builds it with CGO_ENABLED=0, so the DARWIN node is a plain
 # cross-build on the ordinary golang image — no Go toolchain is needed on the operator's machine.
@@ -4562,6 +4570,14 @@ build:
       platform: linux/amd64
   extends: .cargo-job
   stage: build
+  # #700: the shipped version is DERIVED from `git describe --tags --match 'v*.*.0'` — `MAJOR.MINOR`
+  # from the tag, `PATCH` from the commits since it. That needs the full history AND the tags: the
+  # project default is a depth-20 clone with no tags, where `git describe` cannot answer, and
+  # fetching tags onto a still-grafted clone silently yields a wrong commit count (60 instead of
+  # 1752, exit 0). Translate a missing tag into a build FAILURE instead of a version.
+  variables:
+    GIT_DEPTH: "0"
+    JACK_REQUIRE_DERIVED_VERSION: "1"
   # `hunch-zipapp` is a NEED, not a dependency: a bundle missing its judge must never build
   # (fail closed at the needs edge; release.sh also refuses under --require-bundle).
   needs: [sage-node, hunch-zipapp]

@@ -1585,8 +1585,11 @@ async fn run(cli: Cli) -> ExitCode {
         if let Err(err) = debug::line(
             &path,
             &format!(
+                // #700: the DERIVED version `build.rs` baked in, so a debug log names the build it
+                // is rather than a manifest literal that froze at 0.2.0. Compile-time, like the
+                // stamp: a run-time env read would describe the machine, not the binary.
                 "jack {} debug mode enabled (filter={filter})",
-                env!("CARGO_PKG_VERSION")
+                jack_tui::build_stamp::version()
             ),
         ) {
             eprintln!("Error: {}: {err}", path.display());

@@ -92,6 +92,27 @@ artifact_sha() { # <root> <short-width>
   case "$got" in *-g*) printf '%s' "${got##*-g}" ;; esac
 }
 
+# derived_version <root> <describe-output|FAIL> -> what release.sh's `--print-derived-version`
+# emits for a clone whose `git describe --tags --match v*.*.0 --long` answers <describe-output>
+# (or fails, for FAIL). Same technique as artifact_sha: copy the REAL release.sh beside a stub git,
+# so the seam is measured as implemented rather than re-implemented here.
+derived_version() { # <root> <describe-output|FAIL>
+  local root="$1" answer="$2" tmp got=""
+  tmp="$(mktemp -d)"
+  cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
+  mkdir -p "$tmp/ops"; cp "$root/ops/release.sh" "$tmp/ops/release.sh"
+  mkdir -p "$tmp/bin"
+  if [ "$answer" = FAIL ]; then
+    printf '#!/usr/bin/env bash\ncase " $* " in\n  *" describe "*) exit 128 ;;\n  *" rev-parse "*) printf "%s\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' "$FULL_OID" > "$tmp/bin/git"
+  else
+    printf '#!/usr/bin/env bash\ncase " $* " in\n  *" describe "*) printf "%%s\\n" "%s" ;;\n  *" rev-parse "*) printf "%%s\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' "$answer" "$FULL_OID" > "$tmp/bin/git"
+  fi
+  chmod +x "$tmp/bin/git"
+  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash ops/release.sh --print-derived-version 2>/dev/null)" || got="!"
+  rm -rf "$tmp" 2>/dev/null || true
+  printf '%s' "$got"
+}
+
 # check_tree <root> -> prints failures on stderr; returns 1 if any check fails.
 check_tree() {
   local root="${1%/}" fails=0
@@ -203,6 +224,39 @@ check_tree() {
     fi
   fi
 
+  # 6. The DERIVED version follows a describe line, and REFUSES to invent one (#700). Proven by
+  #    SIMULATION on the real release.sh, like check 3: a stub git answers `git describe` with a
+  #    known line, and the number release.sh prints must be MAJOR.MINOR.<count> from that line. Then
+  #    the describe FAILS, and `--print-derived-version` must exit non-zero with NO output — the
+  #    issue's rule that a tagless build fails loudly instead of silently falling back to 0.2.0.
+  #    Only a release.sh that carries the seam is measured here: the SELF-TEST fixtures below are
+  #    minimal fakes for checks 1/2/3/5, and the derivation itself is proven separately, both there
+  #    (a following describe line, a missing tag) and by the `fakederived` negative control.
+  if [ -f "$rel" ] && grep -q -- '--print-derived-version' "$rel"; then
+    local dgot
+    dgot="$(derived_version "$root" "v0.2.0-1752-g${FULL_OID:0:9}")"
+    if [ "$dgot" != "0.2.1752" ]; then
+      echo "FAIL: release.sh --print-derived-version does not follow git describe (#700):" >&2
+      echo "      describe answered 'v0.2.0-1752-g${FULL_OID:0:9}'; expected '0.2.1752', got '${dgot:-<no output>}'." >&2
+      echo "      MAJOR.MINOR come from the vX.Y.0 tag and PATCH is the commits since it." >&2
+      fails=$((fails + 1))
+    fi
+    # A tag at HEAD has a zero patch — the milestone itself, not a missing value.
+    dgot="$(derived_version "$root" "v0.2.0-0-g${FULL_OID:0:9}")"
+    if [ "$dgot" != "0.2.0" ]; then
+      echo "FAIL: a tag AT HEAD must derive its own MAJOR.MINOR.0 (#700):" >&2
+      echo "      describe answered 'v0.2.0-0-g${FULL_OID:0:9}'; expected '0.2.0', got '${dgot:-<no output>}'." >&2
+      fails=$((fails + 1))
+    fi
+    dgot="$(derived_version "$root" FAIL)"
+    if [ "$dgot" != "!" ]; then
+      echo "FAIL: with no reachable tag, release.sh --print-derived-version must FAIL, not answer (#700):" >&2
+      echo "      it printed '${dgot:-<no output>}' where '!' means a non-zero exit." >&2
+      echo "      A silent fallback to the workspace literal is the defect (every build was 0.2.0)." >&2
+      fails=$((fails + 1))
+    fi
+  fi
+
   # 4. ON A TAG ONLY (#431): the tag IS the shipped version, so it must be exactly what release.sh
   #    prints and it must name the workspace version it ships. Checks 2 and 3 above deliberately
   #    run with CI_COMMIT_TAG unset; this arm is what actually measures the tag path.
@@ -221,18 +275,25 @@ check_tree() {
       fails=$((fails + 1))
     fi
 
-    # 4b. The tag must name the workspace version it ships: `v<workspace.version>`.
-    local wv; wv="$(manifest_version "$root/Cargo.toml")"
-    if [ "v$wv" != "$tagname" ]; then
-      echo "FAIL: tag '$tagname' does not match the workspace version it names (#431):" >&2
-      echo "      [workspace.package].version is '${wv:-<unreadable>}', so the tag must be 'v${wv}'." >&2
-      fails=$((fails + 1))
-    fi
+    # 4b. The tag must be a MILESTONE tag `vX.Y.0` (#700). The version is no longer bumped by
+    #     hand — MAJOR.MINOR come from the tag and PATCH is the commit count — so the workspace
+    #     literal no longer names a release and comparing the tag to it would measure the old
+    #     model. A `vX.Y.1` tag is refused on purpose: PATCH belongs to the commit count, and a
+    #     hand-cut patch tag would fight it.
+    case "$tagname" in
+      v*.*.0) ;;
+      *)
+        echo "FAIL: tag '$tagname' is not a milestone tag vX.Y.0 (#700):" >&2
+        echo "      PATCH is derived from the commit count since the tag, so a release tag carries" >&2
+        echo "      a zero patch. Tag the next milestone as vX.Y.0." >&2
+        fails=$((fails + 1))
+        ;;
+    esac
   fi
 
   if [ "$fails" -eq 0 ]; then
     if [ -n "$tagname" ]; then
-      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; a clean tree reports no -dirty; TAG arm: release.sh --print-version and v<workspace.version> both equal CI_COMMIT_TAG=$tagname."
+      echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; a clean tree reports no -dirty; the derived version follows a describe line and REFUSES a missing tag; TAG arm: release.sh --print-version equals CI_COMMIT_TAG=$tagname and the tag is a vX.Y.0 milestone."
     else
       echo "version-gate: PASS — every crate inherits; release.sh follows a workspace bump; the artifact sha width is fixed; a clean tree reports no -dirty (#687); no tag arm (CI_COMMIT_TAG unset)."
     fi
@@ -245,7 +306,7 @@ check_tree() {
 # it with a CLONE-DEPENDENT sha width (the #359 bug), or DERIVES BUT IGNORES the tag (the #431
 # negative control), for the self-test. The derive modes mirror release.sh's precedence: a tag, when
 # present, IS the version; only `notag` deliberately drops that arm so the tag assertion can RED.
-fake_release() { # <path> <derive|literal|varshort|notag|stampdirty>
+fake_release() { # <path> <derive|literal|varshort|notag|stampdirty|fakederived>
   local p="$1" mode="$2"
   { printf '#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")/.."\n'
     # The build-stamp seam (#687). Every mode answers it, so check 5 measures the DIRTY PREDICATE
@@ -261,7 +322,12 @@ fake_release() { # <path> <derive|literal|varshort|notag|stampdirty>
     printf '    d=""; [ -z "$s" ] || d="-dirty"\n'
     printf '    echo "release: build stamp deadbeefcafe 2026-01-01$d"; exit 0 ;;\n'
     printf 'esac\n'
-    if [ "$mode" = literal ]; then
+    if [ "$mode" = fakederived ]; then
+      # Advertises `--print-derived-version` but ALWAYS answers `0.2.0` — the pre-#700 shape, where
+      # a build with no reachable tag silently fell back to the workspace literal. Check 6 must RED.
+      printf 'case " ${1:-} " in *" --print-derived-version "*) echo "0.2.0"; exit 0 ;; esac\n'
+      printf 'echo "v0.1.0-gself"\n'
+    elif [ "$mode" = literal ]; then
       printf 'echo "v0.1.0-gself"\n'
     else
       if [ "$mode" != notag ]; then
@@ -322,6 +388,29 @@ self_test() {
       || bad "check 5 wrong reason: $out"
   fi
 
+  # Derivations (#700), measured through the REAL release.sh with a stub git.
+  if [ "$(derived_version "$SELF_DIR/.." "v0.2.0-1752-g${FULL_OID:0:9}")" = "0.2.1752" ]; then
+    ok "derived version follows describe (v0.2.0-1752-… -> 0.2.1752)"
+  else
+    bad "derived version did not follow describe: '$(derived_version "$SELF_DIR/.." "v0.2.0-1752-g${FULL_OID:0:9}")'"
+  fi
+  if [ "$(derived_version "$SELF_DIR/.." FAIL)" = "!" ]; then
+    ok "derived version FAILS loudly with no tag (never falls back to the workspace literal)"
+  else
+    bad "derived version did not FAIL with no tag: '$(derived_version "$SELF_DIR/.." FAIL)'"
+  fi
+
+  # Negative control for check 6 (#700): a release.sh that answers the seam but always says 0.2.0
+  # — the silent fallback the issue forbids — must RED.
+  mkroot "$tmp/dsilent" 0.1.0 fakederived inherit
+  if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/dsilent" ) 2>&1 )"; then
+    bad "check 6 expected RED (release.sh falls back to 0.2.0 with no tag)"
+  else
+    printf '%s' "$out" | grep -q 'does not follow git describe' \
+      && ok "silent 0.2.0 fallback RED — $(printf '%s' "$out" | grep -m1 'does not follow git describe')" \
+      || bad "check 6 wrong reason: $out"
+  fi
+
   # --- TAG arms (#431): the env is SIMULATED, no tag is created. `derive` mirrors release.sh's
   # precedence, so with CI_COMMIT_TAG exported it prints the tag; `notag` deliberately does not. ----
   mkroot "$tmp/taggood" 0.1.0 derive inherit
@@ -340,16 +429,17 @@ self_test() {
     printf '%s' "$out" | grep -q 'must equal the tag' && ok "tag print-version RED (release.sh ignores the tag) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "tag print-version wrong reason: $out"
   fi
 
-  # Negative control for assertion 4b: a PLANTED tag that does not name the workspace version.
+  # Negative control for assertion 4b: a PLANTED tag that is not a milestone `vX.Y.0`. PATCH is
+  # the commit count now, so a hand-cut patch tag must RED rather than race the derivation.
   mkroot "$tmp/tagmismatch" 0.1.0 derive inherit
-  if out="$( ( export CI_COMMIT_TAG=v0.2.0; check_tree "$tmp/tagmismatch" ) 2>&1 )"; then
-    bad "planted mismatched tag expected RED"
+  if out="$( ( export CI_COMMIT_TAG=v0.2.1; check_tree "$tmp/tagmismatch" ) 2>&1 )"; then
+    bad "planted non-milestone tag expected RED"
   else
-    printf '%s' "$out" | grep -q 'does not match the workspace version' && ok "mismatched-tag RED (tag v0.2.0 vs workspace 0.1.0) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "tag mismatch wrong reason: $out"
+    printf '%s' "$out" | grep -q 'not a milestone tag' && ok "non-milestone tag RED (v0.2.1 is not vX.Y.0) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "milestone tag wrong reason: $out"
   fi
 
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
-  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; check 5 RED on an untracked-counting dirty predicate; GREEN on a clean tree; TAG arms: PASS with CI_COMMIT_TAG exported, RED when release.sh ignores the tag, RED on a planted mismatched tag."
+  echo "SELF-TEST PASS: check 1 RED on a hardcoded crate; check 2 RED on a literal release.sh; check 3 RED on a --short-named artifact; check 5 RED on an untracked-counting dirty predicate; GREEN on a clean tree; the derived version follows a describe line and FAILS on a missing tag; TAG arms: PASS with CI_COMMIT_TAG exported, RED when release.sh ignores the tag, RED on a planted non-milestone tag."
 }
 
 case "${1:-}" in

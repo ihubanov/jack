@@ -1164,13 +1164,19 @@ mod tests {
             crate::build_stamp::build_stamp(),
             "init frame must carry the build stamp"
         );
+        // #700: the version is DERIVED (a `vX.Y.0` tag plus a commit count), so the frame no
+        // longer starts with the frozen `CARGO_PKG_VERSION`. Assert the SHAPE — program name, then
+        // a three-field version — so the frame still names a build without pinning a literal that
+        // is supposed to move.
+        let stamp = v["jack_code_version"].as_str().unwrap();
+        let version = stamp
+            .strip_prefix("jack ")
+            .and_then(|rest| rest.split_once(' '))
+            .map(|(version, _)| version)
+            .unwrap_or_default();
         assert!(
-            v["jack_code_version"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("jack {}", env!("CARGO_PKG_VERSION"))),
-            "init frame stamp must name program and version: {}",
-            v["jack_code_version"]
+            crate::version_from_tag::is_derived(version),
+            "init frame stamp must name program and a derived version: {stamp}"
         );
     }
 

@@ -20,7 +20,7 @@
 #
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
-#                  [--print-stamp]
+#                  [--print-derived-version] [--print-stamp]
 #                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
 #                  [--hunch PATH] [--no-hunch] [--require-bundle]
 #                  [--python-runtime PATH] [--no-python-runtime]
@@ -106,6 +106,7 @@ while [ $# -gt 0 ]; do
         --no-python-runtime) NO_PYTHON_RUNTIME=1; shift ;;
         --require-bundle) REQUIRE_BUNDLE=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
+        --print-derived-version) PRINT_DERIVED_VERSION=1; shift ;;
         --print-stamp)   PRINT_STAMP=1; shift ;;
         -h|--help)  sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
@@ -151,14 +152,85 @@ git_short_sha() {
     printf '%s' "${oid:0:$JACK_SHORT_SHA_WIDTH}"
 }
 
+# --- the DERIVED version (#700) -------------------------------------------------------
+# `MAJOR.MINOR` from the latest `vX.Y.0` tag, `PATCH` from the number of commits since it:
+#
+#   git describe --tags --match 'v*.*.0' --long   ->  v0.2.0-1752-ga541fd3ad
+#   derived version                               ->  0.2.1752
+#
+# This is what stops every main build calling itself `0.2.0` because a manifest literal says so.
+# The RULE matches `crates/jack-tui/src/version_from_tag.rs` (the compiled crate's parser): only
+# `vX.Y.0` tags count, so a milestone release stays deliberate and a hand-cut `v0.2.1` cannot fight
+# the commit count. Two implementations exist because one runs in bash and one in a Rust build
+# script; both are driven from the SAME `git describe` line, and `ops/version-gate.sh` asserts the
+# shapes independently.
+#
+# Returns non-zero with no output when git cannot describe: no tags fetched, a shallow clone, or no
+# git at all. What that MEANS is the caller's decision — see JACK_REQUIRE_DERIVED_VERSION below.
+derived_version() {
+    local line head tag res count major minor patch
+    line="$(git describe --tags --match 'v*.*.0' --long 2>/dev/null)" || return 1
+    line="${line%%$'\n'*}"
+    line="${line%-dirty}"
+    # `v0.2.0-1752-ga541fd3ad` -> head `v0.2.0-1752`, count `1752`, tag `v0.2.0`, sha `a541fd3ad`.
+    # From the RIGHT: a tag or a ref may itself contain a dash.
+    case "$line" in
+        *-g*) head="${line%-g*}"; res="${line##*-g}" ;;
+        *) return 1 ;;
+    esac
+    count="${head##*-}"; tag="${head%-*}"
+    case "$count" in ''|*[!0-9]*) return 1 ;; esac
+    case "$res" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    case "$tag" in
+        v*.*.0) ;;
+        *) return 1 ;;
+    esac
+    res="${tag#v}"
+    major="${res%%.*}"; res="${res#*.}"
+    minor="${res%%.*}"; patch="${res#*.}"
+    case "$major" in ''|*[!0-9]*) return 1 ;; esac
+    case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$patch" = "0" ] || return 1
+    printf '%s.%s.%s' "$major" "$minor" "$count"
+}
+
 if [ -z "$VERSION" ]; then
-    VERSION="v$(workspace_version)-g$(git_short_sha)"
+    # Precedence: an explicit --version, else $CI_COMMIT_TAG (a tag release IS its version, and the
+    # publish path under packages/generic/jack/<tag>/ depends on that shape), else the DERIVED
+    # number, else — only when the caller has not demanded strictness — the workspace fallback.
+    if derived="$(derived_version)"; then
+        VERSION="v${derived}-g$(git_short_sha)"
+    elif [ "${JACK_REQUIRE_DERIVED_VERSION:-0}" = 1 ]; then
+        # The issue's central requirement: NEVER silently fall back to 0.2.0. A build that cannot
+        # see the tag has a broken checkout (a depth-limited clone with no tags), and shipping it
+        # labelled `0.2.0` is the exact defect #700 exists to remove. Say why, and fail.
+        echo "release: FATAL: cannot derive the version — no reachable 'vX.Y.0' tag (#700)." >&2
+        echo "release: 'git describe --tags --match v*.*.0 --long' found nothing." >&2
+        echo "release: fetch the tags AND the full history (GIT_DEPTH=0), then retry. Refusing to" >&2
+        echo "release: fall back to the workspace literal — that is how every build became 0.2.0." >&2
+        exit 1
+    else
+        VERSION="v$(workspace_version)-g$(git_short_sha)"
+    fi
 fi
 
 # --print-version: emit the resolved version and exit, no build. This is the seam version-gate.sh
 # uses to prove the version FOLLOWS a workspace bump instead of a literal.
 if [ "${PRINT_VERSION:-0}" = 1 ]; then
     printf '%s\n' "$VERSION"; exit 0
+fi
+
+# --print-derived-version: emit ONLY the derived `MAJOR.MINOR.PATCH` — no `v`, no `-g<sha>`, no
+# build. This is the number a binary BAKES IN and prints as `jack 0.2.1752 (...)`, so it is a
+# separate seam from --print-version, whose `v…-g…` shape the artifact name and #139's perturbation
+# arm both depend on. Exits non-zero with no output when the tag is unreachable, so CI can never
+# mistake "no tag" for a version.
+if [ "${PRINT_DERIVED_VERSION:-0}" = 1 ]; then
+    if d="$(derived_version)"; then
+        printf '%s\n' "$d"; exit 0
+    fi
+    echo "release: cannot derive the version — no reachable 'vX.Y.0' tag (#700)" >&2
+    exit 1
 fi
 
 # --- the BUILD STAMP (#687) -----------------------------------------------------------
@@ -213,6 +285,14 @@ fi
 STAMP_DIRTY="$(git_tree_dirty)"
 if [ -n "$STAMP_DIRTY" ]; then
     export JACK_BUILD_DIRTY="${JACK_BUILD_DIRTY:-$STAMP_DIRTY}"
+fi
+# The DERIVED version travels to the compiler the same way the stamp does (#700): `build.rs`
+# forwards it as `cargo:rustc-env=JACK_BUILD_VERSION`, and `build_stamp()` prints it instead of
+# `CARGO_PKG_VERSION`. NOT written into `Cargo.toml` — that would modify a TRACKED file, and the
+# dirty predicate below would then honestly stamp every CI build `-dirty` while the tree was clean,
+# which is the dishonesty #687 fixed.
+if derived="$(derived_version)"; then
+    export JACK_BUILD_VERSION="${JACK_BUILD_VERSION:-$derived}"
 fi
 STAMP_LINE="release: build stamp ${JACK_BUILD_COMMIT:-unknown} ${JACK_BUILD_DATE:-unknown}${JACK_BUILD_DIRTY:+-dirty}"
 # --print-stamp: emit the stamp and exit, no build. This is the seam ops/version-gate.sh uses to

@@ -60,6 +60,10 @@ pub mod theme;
 pub mod tool_render;
 #[cfg(feature = "tui")]
 pub mod tui;
+// #700: the per-main-build version — `MAJOR.MINOR` from the latest `vX.Y.0` tag, `PATCH` from
+// the commit count since it. `build.rs` includes this SAME file, so the value the build bakes
+// in and the value `cargo test` exercises come from one implementation, not two that drift.
+pub mod version_from_tag;
 
 pub use composer::Composer;
 pub use headless::{HeadlessUi, OutputFormat};
