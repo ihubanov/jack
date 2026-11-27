@@ -22,17 +22,30 @@
 //! reported as a failure nobody observed. That distinction is the whole point of the `Option`
 //! returned by `Graph::choice_outcome`.
 //!
+//! ## Which rule turns a resolution into verdicts (#695)
+//!
+//! [`CreditMode`], read ONCE per batch from [`jack_sage::outcome::credit_mode`]
+//! (`JACK_SAGE_OUTCOME_CREDIT`, default `attempt`). The mode is resolved here and passed down to
+//! [`attribute_in`] rather than letting each call read the environment, so one run cannot send half
+//! its reports under one rule and half under another if the environment were changed mid-run, and so
+//! the decision is visible at the one place that assembles the batch.
+//!
+//! The verdicts themselves are NOT decided here: this module only mirrors the record's vocabulary
+//! into `jack-sage`'s types and hands them over. What each act is worth — the part #695 measured
+//! wrong — stays in `outcome.rs`, where both modes live next to the evidence for the default.
+//!
 //! ## Ranking stays OFF here
 //!
 //! The recovery tier (`CodeKnown`) does not turn ranking on; it only accumulates outcome data. The
 //! send is gated by [`jack_sage::outcome::outcome_ranking_enabled`] (default off), so a launch that
-//! did not opt in sends nothing and behaves exactly as before.
+//! did not opt in sends nothing and behaves exactly as before — in **either** credit mode.
 
 use std::time::Instant;
 
 use jack_graph::choice::{ChoiceRecord, CodePick, DirectiveVerb, PickSource};
 use jack_sage::outcome::{
-    attribute, ChoiceResolution, DirectiveEffect, ObeyedLesson, OutcomeLedger, PickedBy, Report,
+    attribute_in, ChoiceResolution, CreditMode, DirectiveEffect, ObeyedLesson, OutcomeLedger,
+    PickedBy, Report,
 };
 
 /// What one lesson's directive DID at this choice, and the option it named.
@@ -86,6 +99,9 @@ fn effect_of(record: &ChoiceRecord, lesson_id: &str) -> (DirectiveEffect, Option
 ///   freedom to take is exactly the defect #695 removed — so it maps to the "no lesson decided"
 ///   arm, which cannot credit anyone and cannot blame a removal either;
 /// * a record with **no source** did not decide by any rule, so the same arm applies.
+///
+/// Only [`CreditMode::Choice`] reads this at all; [`CreditMode::Attempt`] makes no claim about which
+/// lesson decided the pick, so its verdicts do not change with this field.
 fn picked_by(source: Option<PickSource>) -> PickedBy {
     match source {
         Some(PickSource::DecisionCall) => PickedBy::DecisionCall,
@@ -101,8 +117,11 @@ fn picked_by(source: Option<PickSource>) -> PickedBy {
 ///
 /// The matched list is de-duplicated by lesson id, preserving first-seen order. That is not tidiness:
 /// the matcher selects a lesson **per option**, so one lesson can appear twice on the same record,
-/// and [`attribute`] reads two claimants on the same pick as "not attributable to one directive" and
-/// reports everyone `unused`. De-duplicating is what keeps a single lesson's genuine claim single.
+/// and [`attribute_in`] reads two claimants on the same pick as "not attributable to one directive"
+/// and reports everyone `unused`. De-duplicating is what keeps a single lesson's genuine claim single
+/// — which matters under [`CreditMode::Choice`] — and it is also what stops one lesson being
+/// reported twice under [`CreditMode::Attempt`], where every recalled lesson gets exactly one
+/// verdict.
 #[must_use]
 pub(crate) fn resolution_from_record(record: &ChoiceRecord, progressed: bool) -> ChoiceResolution {
     let mut seen: Vec<&str> = Vec::new();
@@ -135,19 +154,25 @@ pub(crate) fn resolution_from_record(record: &ChoiceRecord, progressed: bool) ->
     }
 }
 
-/// One verdict per recalled memory, for every choice this run resolved.
+/// One verdict per recalled memory, for every choice this run resolved, under `mode`.
 ///
 /// An unresolved `seq` is skipped entirely: the witness is absent, so no claim about progress can be
 /// made, and reporting the absence as `false` would charge `hurt` to a lesson for a failure that was
 /// never observed.
+///
+/// `mode` is a parameter rather than an environment read, so a unit test can prove both modes in one
+/// process without mutating it.
 #[must_use]
-pub(crate) fn reports_for(graph: &jack_graph::Graph) -> Vec<Report> {
+pub(crate) fn reports_for(graph: &jack_graph::Graph, mode: CreditMode) -> Vec<Report> {
     let mut reports = Vec::new();
     for record in graph.choices() {
         let Some(progressed) = graph.choice_outcome(record.seq) else {
             continue;
         };
-        reports.extend(attribute(&resolution_from_record(record, progressed)));
+        reports.extend(attribute_in(
+            mode,
+            &resolution_from_record(record, progressed),
+        ));
     }
     reports
 }
@@ -166,6 +191,8 @@ pub(crate) fn report_resolved_choices(
     if !jack_sage::outcome::outcome_ranking_enabled() {
         return 0;
     }
+    // Resolved once, before any replay: the whole batch is judged by one rule (§695).
+    let mode = jack_sage::outcome::credit_mode();
     let graph = match jack_graph::Journal::new(path).replay() {
         Ok(graph) => graph,
         Err(err) => {
@@ -178,7 +205,7 @@ pub(crate) fn report_resolved_choices(
     };
     let mut ledger = OutcomeLedger::new();
     let mut sent = 0usize;
-    for report in reports_for(&graph) {
+    for report in reports_for(&graph, mode) {
         let Some(admitted) = ledger.admit(&report.memory_id, report.outcome, Instant::now()) else {
             continue;
         };
@@ -186,7 +213,8 @@ pub(crate) fn report_resolved_choices(
             Some(Ok(answer)) => {
                 sent += 1;
                 jack_provider::debug::log(&format!(
-                    "#695: outcome {} for {} -> {answer:?}",
+                    "#695: outcome ({} credit) {} for {} -> {answer:?}",
+                    mode.as_str(),
                     admitted.outcome.as_str(),
                     admitted.memory_id
                 ));
@@ -194,7 +222,8 @@ pub(crate) fn report_resolved_choices(
             Some(Err(err)) => {
                 sent += 1;
                 jack_provider::debug::log(&format!(
-                    "#695: outcome {} for {} failed: {err}",
+                    "#695: outcome ({} credit) {} for {} failed: {err}",
+                    mode.as_str(),
                     admitted.outcome.as_str(),
                     admitted.memory_id
                 ));

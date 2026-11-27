@@ -1,4 +1,5 @@
-//! #695 part B: the SHIPPED CLI tells the node what became of each recalled memory.
+//! #695: the SHIPPED CLI tells the node what became of each recalled memory, under the credit mode
+//! it was configured with.
 //!
 //! Part A merged two halves that met nowhere: `jack_sage::outcome::attribute` turned a
 //! `ChoiceResolution` into one verdict per recalled memory, and `HttpSageTransport::
@@ -10,25 +11,39 @@
 //! ## What is real here, and what is a stub
 //!
 //! Real: the binary (`CARGO_BIN_EXE_jack`), the `--print` driver, the SAGE transport with its
-//! signing and outcome route, and the journal replay that feeds `attribute`. Stub: the model
+//! signing and outcome route, and the journal replay that feeds `attribute_in`. Stub: the model
 //! gateway (one text turn) and the node (a loopback listener that records each POST and answers).
 //!
 //! The node is made **provably Jack's own**, because that is the gate the transport refuses to
 //! bypass: a sentinel in the scratch home records this process's pid and the stub's address, so
 //! `owns_url` attaches instead of refusing.
 //!
-//! ## The measurement
+//! ## The measurement, and why the seed carries TWO lessons
 //!
-//! The journal is seeded with one **resolved** choice — a decision call picked `A` under a lesson
-//! that `PREFER`red `A`, and the witness folded `progressed: true` — which `attribute` credits with
-//! exactly one `helped` report for that lesson. The claims are then paired, because a count alone
-//! proves nothing:
+//! The journal is seeded with one **resolved** choice in which two lessons were recalled and both
+//! issued a directive that STOOD — `l1` `PREFER`red `A`, `l2` `PREFER`red `B` — a decision call
+//! picked `A`, and the witness folded `progressed: true`.
 //!
-//! * `JACK_SAGE_OUTCOME_RANKING=1` sends exactly one report, and it is `helped` for that lesson;
-//! * the same seed with the switch unset sends **none** — the shipped default, which must stay
+//! A single-lesson seed would make the two credit modes agree, and a test where both arms produce
+//! the same output proves nothing about the switch: it would pass just as well if the switch were
+//! ignored entirely. The second, obeyed-but-not-decisive lesson is what makes the modes observably
+//! different on the wire:
+//!
+//! | mode | `l1` (picked A) | `l2` (preferred B, not taken) |
+//! |------|-----------------|-------------------------------|
+//! | `attempt` (default) | `helped` — obeyed in a progressing attempt | `helped` — also obeyed |
+//! | `choice` | `helped` — it picked the option taken | `unused` — it did not decide the path |
+//!
+//! So `attempt` sends two `helped` reports and `choice` sends one `helped` plus one `unused`.
+//!
+//! The claims are then paired, because a count alone proves nothing:
+//!
+//! * ranking on, credit unset (default `attempt`) — exactly two reports: `helped` to BOTH lessons;
+//! * ranking on, credit `choice` — exactly two reports: `helped` to `l1` and `unused` to `l2`;
+//! * ranking unset — **none**, whatever the credit switch says, so the shipped default stays
 //!   byte-identical;
-//! * a choice whose witness never resolved sends none either, so "reported" cannot be produced by
-//!   a run that never found out what happened.
+//! * a choice whose witness never resolved reports none either, in either mode, so "reported"
+//!   cannot be produced by a run that never found out what happened.
 #![cfg(feature = "live-transport")]
 
 use std::io::{Read, Write};
@@ -38,9 +53,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The lesson the seeded choice recalled, and the option it argued for.
-const LESSON: &str = "l1";
-const LABEL: &str = "A";
+/// The two lessons the seeded choice recalled, and the options they argued for.
+const DECISIVE: &str = "l1";
+const DECISIVE_LABEL: &str = "A";
+const OTHER: &str = "l2";
+const OTHER_LABEL: &str = "B";
 
 /// A fixed session id, so the journal path is known BEFORE the run and can be seeded. The CLI
 /// requires a UUID; this one is well-formed and used by no other test.
@@ -205,8 +222,12 @@ fn journal_path(home: &Path) -> PathBuf {
         .join(format!("{SESSION}.graph.ndjson"))
 }
 
-/// The one resolved choice the run must report: a decision call picked `A`, the lesson `PREFER`red
-/// it, and the witness folded `progressed`.
+/// The one resolved choice the run must report, with a SECOND obeyed lesson that did not decide it.
+///
+/// Two lessons are recalled and both issue a directive that stands: `l1` PREFERs `A`, `l2` PREFERs
+/// `B`. A decision call then picks `A`. That asymmetry is what makes the credit modes distinguishable
+/// on the wire — under `attempt` both weren't just recalled, both were OBEYED, so both are `helped`;
+/// under `choice` only `l1` picked the option taken, so `l2` is `unused`. See the module docs.
 ///
 /// `with_witness: false` seeds the choice WITHOUT its outcome record — the run that never found out
 /// what happened to the steer, which must report nothing rather than charge a `hurt` nobody saw.
@@ -220,26 +241,41 @@ fn write_journal(home: &Path, with_witness: bool) {
         "domain": "recovery",
         "goal_id": "g1",
         "generation": 1,
-        "options": [{"label": LABEL, "kind": "alternative", "description": "retry", "match_text": "retry the call"}],
+        "options": [
+            {"label": DECISIVE_LABEL, "kind": "alternative", "description": "retry", "match_text": "retry the call"},
+            {"label": OTHER_LABEL, "kind": "alternative", "description": "rewrite", "match_text": "rewrite the call"},
+        ],
         "completing": null,
-        "prefilter": {"passed": true, "survivors": 1},
-        "matched": [{"lesson_id": LESSON, "similarity": 0.91, "stored_rank": 0}],
-        "directives": [{
-            "label": LABEL,
-            "verb": "prefer",
-            "reason": "the retry is cheaper",
-            "raw": "PREFER A: retry once before changing approach",
-            "lesson_id": LESSON,
-        }],
+        "prefilter": {"passed": true, "survivors": 2},
+        "matched": [
+            {"lesson_id": DECISIVE, "similarity": 0.91, "stored_rank": 0},
+            {"lesson_id": OTHER, "similarity": 0.74, "stored_rank": 1},
+        ],
+        "directives": [
+            {
+                "label": DECISIVE_LABEL,
+                "verb": "prefer",
+                "reason": "the retry is cheaper",
+                "raw": "PREFER A: retry once before changing approach",
+                "lesson_id": DECISIVE,
+            },
+            {
+                "label": OTHER_LABEL,
+                "verb": "prefer",
+                "reason": "the rewrite is safer",
+                "raw": "PREFER B: rewrite the call rather than retry it",
+                "lesson_id": OTHER,
+            },
+        ],
         "dropped": [],
         "removed": [],
-        "pick": LABEL,
+        "pick": DECISIVE_LABEL,
         "source": "decision-call",
         "fell_back": false,
         "decision_failed": false,
         "abstained": false,
         "abstain_reason": null,
-        "calls": {"directive": 1, "decision": 1},
+        "calls": {"directive": 2, "decision": 1},
         "prompt_tokens": 10,
         "output_tokens": 2,
     });
@@ -262,7 +298,15 @@ fn write_journal(home: &Path, with_witness: bool) {
 ///
 /// `ranking` is the `JACK_SAGE_OUTCOME_RANKING` value: `Some("1")` is the arm under test, `None` is
 /// the shipped default and must be indistinguishable from "the wiring is not there".
-fn drive(label: &str, ranking: Option<&str>, with_witness: bool) -> Vec<Request> {
+///
+/// `credit` is the `JACK_SAGE_OUTCOME_CREDIT` value: `None` leaves the switch unset, which must mean
+/// the shipped default `attempt`.
+fn drive(
+    label: &str,
+    ranking: Option<&str>,
+    credit: Option<&str>,
+    with_witness: bool,
+) -> Vec<Request> {
     let home = scratch_home(label);
     let (addr, seen) = stub_node();
     write_sentinel(&home, &addr);
@@ -320,6 +364,14 @@ fn drive(label: &str, ranking: Option<&str>, with_witness: bool) -> Vec<Request>
             command.env_remove(jack_sage::outcome::OUTCOME_RANKING_ENV);
         }
     }
+    match credit {
+        Some(value) => {
+            command.env(jack_sage::outcome::OUTCOME_CREDIT_ENV, value);
+        }
+        None => {
+            command.env_remove(jack_sage::outcome::OUTCOME_CREDIT_ENV);
+        }
+    }
 
     let mut child = command.spawn().expect("spawn jack");
     let deadline = std::time::Instant::now() + RUN_DEADLINE;
@@ -352,73 +404,140 @@ fn drive(label: &str, ranking: Option<&str>, with_witness: bool) -> Vec<Request>
     requests
 }
 
-/// The outcome reports the node received, as `(path, body)`.
+/// The outcome reports the node received, as `(memory id, outcome)` pairs.
+///
+/// The pair is what the claims are stated in: a count alone cannot tell a `helped` to the wrong
+/// lesson from the right one, and the whole point of the switch is WHICH lesson gets the credit.
+/// Each pair is read out of the request path (`/v1/memory/<id>/outcome`) and its JSON body, so an
+/// assertion on it is an assertion on the wire.
 fn outcome_reports(requests: &[Request]) -> Vec<(String, String)> {
     requests
         .iter()
         .filter(|r| r.method.eq_ignore_ascii_case("POST") && r.path.contains("/outcome"))
-        .map(|r| (r.path.clone(), r.body.clone()))
+        .map(|r| {
+            // `/v1/memory/{memory_id}/outcome` — the id is the segment before the last.
+            let memory = r
+                .path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value =
+                serde_json::from_str(&r.body).unwrap_or_else(|_| serde_json::json!({}));
+            let outcome = body
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            (memory, outcome)
+        })
         .collect()
+}
+
+/// The reports as a sorted `(memory, outcome)` list, so an assertion is order-independent and an
+/// extra or missing report is always visible rather than masked by a positional compare.
+fn sorted_pairs(requests: &[Request]) -> Vec<(String, String)> {
+    let mut pairs = outcome_reports(requests);
+    pairs.sort();
+    pairs
 }
 
 // --------------------------------------------------------------------------------------------
 // The claims, each paired with its negative twin
 // --------------------------------------------------------------------------------------------
 
-/// The positive arm: with the switch on, a RESOLVED choice sends exactly the report `attribute`
-/// computed — one `helped` for the lesson that picked the option taken.
+/// **Attempt mode is the default.** With the ranking switch on and the credit switch UNSET, the
+/// resolved choice reports a verdict for BOTH obeyed lessons — that is what "attempt-level" means,
+/// and it is the reading a launch that never heard of `JACK_SAGE_OUTCOME_CREDIT` must get.
+///
+/// Both assertions can fail independently: an implementation that stayed on the merged choice rule
+/// sends `unused` for `l2` and fails the first; one that reports nobody fails both; one that reports
+/// some other lesson fails on the id.
 #[test]
-fn the_switch_on_sends_exactly_the_expected_outcome_report() {
-    let requests = drive("on", Some("1"), true);
-    let reports = outcome_reports(&requests);
+fn the_default_credit_mode_is_attempt_and_credits_both_obeyed_lessons() {
+    let requests = drive("attempt", Some("1"), None, true);
     assert_eq!(
-        reports.len(),
-        1,
-        "one resolved choice with one recalled lesson is exactly one report; got {reports:?}"
-    );
-    let (path, body) = &reports[0];
-    assert_eq!(
-        path,
-        &format!("/v1/memory/{LESSON}/outcome"),
-        "the report must address the recalled lesson's own memory id"
-    );
-    let parsed: serde_json::Value = serde_json::from_str(body).expect("report body is JSON");
-    assert_eq!(
-        parsed.get("outcome").and_then(|v| v.as_str()),
-        Some("helped"),
-        "the attempt progressed under a followed PREFER, so the picking lesson is CREDITED. \
-         body: {body}"
+        sorted_pairs(&requests),
+        vec![
+            (DECISIVE.to_string(), "helped".to_string()),
+            (OTHER.to_string(), "helped".to_string()),
+        ],
+        "with the credit switch unset the default is attempt mode: both OBEYED lessons are credited \
+         with the progressing attempt. reports: {:?}",
+        outcome_reports(&requests)
     );
 }
 
-/// The negative arm: the shipped default sends nothing, so an ordinary launch is unchanged.
+/// **Choice mode is still reachable, and behaves as the merged rule did.** Same seed, same resolved
+/// witness, `JACK_SAGE_OUTCOME_CREDIT=choice`: only the lesson that PICKED the option taken is
+/// credited, and the lesson that was obeyed but argued for another option is `unused`.
+///
+/// This is the assertion that makes the arm above a measurement rather than a coincidence: the two
+/// arms feed identical journals and differ ONLY in the switch, and `l2`'s outcome flips from
+/// `helped` to `unused` between them.
 #[test]
-fn the_switch_off_sends_no_outcome_report() {
-    let requests = drive("off", None, true);
-    let reports = outcome_reports(&requests);
-    assert!(
-        reports.is_empty(),
-        "with JACK_SAGE_OUTCOME_RANKING unset nothing may be sent; got {reports:?}"
+fn choice_credit_mode_credits_only_the_lesson_that_picked() {
+    let requests = drive("choice", Some("1"), Some("choice"), true);
+    assert_eq!(
+        sorted_pairs(&requests),
+        vec![
+            (DECISIVE.to_string(), "helped".to_string()),
+            (OTHER.to_string(), "unused".to_string()),
+        ],
+        "choice mode credits only the lesson whose PREFER picked the option taken; the other obeyed \
+         lesson is `unused`, never `helped`. reports: {:?}",
+        outcome_reports(&requests)
     );
+}
+
+/// The negative arm: the shipped default sends nothing, in EITHER credit mode, so an ordinary launch
+/// is unchanged.
+#[test]
+fn the_switch_off_sends_no_outcome_report_in_either_credit_mode() {
+    for credit in [None, Some("attempt"), Some("choice")] {
+        let requests = drive(
+            &format!("off-{}", credit.unwrap_or("unset")),
+            None,
+            credit,
+            true,
+        );
+        let reports = outcome_reports(&requests);
+        assert!(
+            reports.is_empty(),
+            "with JACK_SAGE_OUTCOME_RANKING unset nothing may be sent (credit={credit:?}); got \
+             {reports:?}"
+        );
+    }
     // A falsy value is off too: an exported `=0` must not arm it either.
-    let requests_zero = drive("zero", Some("0"), true);
+    let requests_zero = drive("zero", Some("0"), None, true);
     assert!(
         outcome_reports(&requests_zero).is_empty(),
         "an explicit falsy switch is off"
     );
 }
 
-/// A choice whose witness never resolved reports NOTHING, even with the switch on.
+/// A choice whose witness never resolved reports NOTHING, even with the switch on — in BOTH credit
+/// modes.
 ///
 /// This is the distinction the whole `Option` exists for: "did the steer work?" was never learned,
 /// and inventing `progressed: false` would charge `hurt` to a lesson for a failure nobody observed.
+/// Attempt mode is the arm that matters here: it credits by the attempt's result, so a mode that
+/// defaulted the missing witness to `false` would blame both lessons — and this test would catch it.
 #[test]
-fn an_unresolved_choice_reports_nothing() {
-    let requests = drive("nowitness", Some("1"), false);
-    let reports = outcome_reports(&requests);
-    assert!(
-        reports.is_empty(),
-        "a choice with no folded witness has no claim about progress, so it must be skipped; got \
-         {reports:?}"
-    );
+fn an_unresolved_choice_reports_nothing_in_either_credit_mode() {
+    for credit in [None, Some("choice")] {
+        let requests = drive(
+            &format!("nowitness-{}", credit.unwrap_or("unset")),
+            Some("1"),
+            credit,
+            false,
+        );
+        let reports = outcome_reports(&requests);
+        assert!(
+            reports.is_empty(),
+            "a choice with no folded witness has no claim about progress, so it must be skipped \
+             (credit={credit:?}); got {reports:?}"
+        );
+    }
 }
