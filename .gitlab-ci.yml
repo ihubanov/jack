@@ -559,6 +559,59 @@ plugin-freshness:
     - python3 ops/jack-plugin-freshness.py --self-test
     - python3 ops/jack-plugin-freshness.py --check --no-cache
 
+# #709 phase 2 — lint the GitHub Actions workflows. `.github/workflows/` is part of the PRODUCT tree
+# that goes public, and on GitLab nothing above touches it: no job compiles it, parses it, or notices
+# it exists. So a workflow rots silently here (a renamed `scripts/` file, a dropped `with:` input, a
+# bumped action) and shows it only after the cutover, on GitHub, where it is expensive to find. This
+# job is the linter that keeps the file honest while it still lives in this repo.
+#
+# PINNED BY IMAGE TAG, never installed at run time. `rhysd/actionlint` publishes the tool's own
+# image, so the version PRINTED in the trace is the version that RAN; an `apt` or `go install` would
+# either need an egress route or silently resolve to something else on a later day. v1.7.12 is
+# current. Linting needs no cargo, so the heavy target/ + registry cache is neither restored nor
+# saved (the same note as plugin-freshness above).
+#
+# Both guards exist for the reason the rest of this file's neighbourhood documents: a linter handed
+# NO files, or a linter that is not really linting, both exit 0 and print nothing. Green-by-absence
+# is the defect this repo keeps clearing, so neither is left to assumption.
+gh-workflow-lint:
+  image:
+    name: rhysd/actionlint:1.7.12
+    entrypoint: [""]
+  stage: lint
+  before_script: []
+  cache: { key: "gh-workflow-lint", paths: [] }
+  rules:
+    # `.gitlab-ci.yml` is in the list so this job's OWN wiring is exercised by the pipeline that adds
+    # it; without that the introducing MR could not run its own gate.
+    - changes:
+        - ".github/workflows/**/*"
+        - ".gitlab-ci.yml"
+  script:
+    - actionlint -version
+    # A linter handed zero files exits 0 and reports nothing. Assert the count FIRST and print the
+    # list, so the trace records what was actually linted instead of leaving it to be assumed.
+    - |
+      files=$(ls -1 .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null || true)
+      n=$(printf '%s\n' "$files" | grep -c . || true)
+      echo "gh-workflow-lint: $n workflow file(s) under .github/workflows/"
+      printf '%s\n' "$files" | grep . || echo "  <none>"
+      [ "$n" -gt 0 ] || { echo "RED: no workflow file to lint — a linter that passed zero files is green by absence"; exit 1; }
+    # Negative control: prove actionlint REJECTS a broken workflow before trusting its verdict on the
+    # real ones. A `needs:` naming a non-existent job is rejected by construction, so if this probe
+    # passes then the tool is not linting and any green below it would be vacuous.
+    - |
+      tmp=$(mktemp -d)
+      printf 'name: probe\non: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    needs: [does-not-exist]\n    steps:\n      - run: "true"\n' > "$tmp/probe.yml"
+      if actionlint "$tmp/probe.yml" >/dev/null 2>&1; then
+        echo "SELFTEST FAILED: actionlint ACCEPTED a workflow whose needs: names a non-existent job — it is not linting, so any green below is vacuous"
+        exit 1
+      fi
+      echo "self-test ok: the linter rejects a broken workflow"
+    - |
+      files=$(ls -1 .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null || true)
+      actionlint -color $files
+
 # needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question one
 # level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but is
 # created on pipelines where X is filtered out does not fail: it makes GitLab reject the WHOLE
