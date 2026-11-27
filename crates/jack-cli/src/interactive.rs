@@ -2611,6 +2611,18 @@ pub async fn run_interactive(
                             // the user will see (#171 adds the skills half of the resolver).
                             "help" => Some(crate::slash::help_text(&plugin_command_names)),
                             "effort" => Some(format!("effort: {effort}")),
+                            // #708: the same registry `jack vitals` runs. One line per check, and a
+                            // FAIL is folded into the reply so the operator sees the cause and its
+                            // fix without leaving the session. The probes are std-only and
+                            // time-bounded, so this does not need the async runtime.
+                            "vitals" => {
+                                let checks = crate::vitals::run_all();
+                                let mut text = crate::vitals::render_lines(&checks).join("\n");
+                                if crate::vitals::exit_code(&checks) != 0 {
+                                    text.push_str("\n\nvitals: at least one check FAILED");
+                                }
+                                Some(text)
+                            }
                             // #507: `/model` with no argument opens the picker; `/model <name>`
                             // switches the session's model for the following turns. The choices
                             // come from the gateway's own `/v1/models` answer (the source of

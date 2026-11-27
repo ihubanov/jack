@@ -1,0 +1,1167 @@
+//! CLI-level integration tests for `jack vitals` (#708, layer 1) — the built-in self-check.
+//!
+//! These run the **shipped binary** (`CARGO_BIN_EXE_jack`) and assert what an operator and a bench
+//! gate actually see: the per-check `render_line` output, the `--json` report, and the exit code.
+//! The whole point of the feature is that a FAIL **names what is broken**, so every injected fault
+//! here is asserted on its message text, never on the exit code alone.
+//!
+//! Two rules hold throughout, both from the repo's own test conventions:
+//!
+//! * **No `std::env::set_var`.** Tests share one process and run in parallel, so the environment is
+//!   set **per spawned child** via `Command::env`/`env_clear`. A test that mutated the harness's own
+//!   environment would race every other test in this file.
+//! * **Every test owns its `JACK_CONFIG_DIR`** (a temp dir, removed in `Drop`), because `vitals`
+//!   reads the transcript store and writes the binary-identity record under it.
+//!
+//! `std::env::set_var` is not merely avoided by preference: `vitals::config_home()` (vitals.rs) also
+//! requires `HOME`, so each child gets a scratch `HOME` too. A child with `HOME` unset would SKIP
+//! the store-backed checks with "no config home could be resolved" and the fixture would silently
+//! stop testing anything.
+//!
+//! # Wiring note
+//!
+//! The registry ([`crates/jack-cli/src/vitals.rs`]) and the dispatch (`run_vitals` in `main.rs`) are
+//! landed by the `vitals-wiring` lane. If the binary in the tree does not yet carry the `vitals`
+//! subcommand, every test here fails at the clap parse with a usage error rather than silently
+//! passing — which is the correct signal, not something to work around.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// The vector width everything healthy agrees on. It is SAGE's observed 1536
+/// (`OBSERVED_EMBEDDING_PROVIDER` in `jack-sage/src/wire.rs`), and it is what `check_embedder`
+/// compares the probe's width against the store's.
+const DIM: usize = 1536;
+
+/// The embedder model name. Arbitrary — `check_embedder` only echoes it into the evidence — but it
+/// must be **set**, because `jack_dynmem::embed_config()` requires both `JACK_EMBED_URL` and
+/// `JACK_EMBED_MODEL` before the embedder checks run at all.
+const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
+
+/// The check ids, in the registry order `run_all()` returns them
+/// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
+const CHECK_IDS: [&str; 6] = [
+    "node-reachable",
+    "embedder-dim",
+    "recall-path",
+    "transcript-vectors",
+    "judge-off-host",
+    "binary-not-replaced",
+];
+
+// ---- a stub HTTP service ---------------------------------------------------------------------
+
+/// A blocking HTTP/1.1 stub on an ephemeral loopback port, answered by a `target → (status, body)`
+/// closure.
+///
+/// One stub deliberately serves every role in a healthy stack (embedder, the SAGE node's embed and
+/// query steps, and the judge): they are distinguished by request target, exactly as they would be
+/// on one host, and one address means one port to keep alive. Faults are injected by pointing a
+/// knob somewhere else (a dead port) or by changing the closure.
+struct Stub {
+    /// The base URL, `http://127.0.0.1:<port>` with no trailing slash.
+    url: String,
+    running: Arc<AtomicBool>,
+}
+
+impl Stub {
+    fn serve(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let port = listener.local_addr().expect("stub addr").port();
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&running);
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let (target, body) = read_request(&mut sock);
+                        let (status, payload) = handler(&target, &body);
+                        let _ = sock.write_all(response_bytes(status, &payload).as_bytes());
+                        let _ = sock.flush();
+                    }
+                    // A non-blocking accept with nothing pending. Poll rather than block, so
+                    // `Drop` can stop the thread instead of leaking it for the whole run.
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}"),
+            running,
+        }
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// One `HTTP/1.1` response with a JSON body and `Connection: close` (the probes read to EOF).
+fn response_bytes(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Read one whole request: the request line, headers, and exactly `Content-Length` body bytes.
+///
+/// Reading the head alone would be a bug, not an optimisation: `vitals`'s probe writes the head and
+/// the body as two `write_all` calls (`http_call`), so a single `read()` can return the head only.
+/// Writing the response and closing then leaves the unread body in the receive queue, and the kernel
+/// answers with an RST that the client's `read_to_end` surfaces as `Connection reset by peer` instead
+/// of the canned response. (`jack-sage/src/wire.rs` documents the same hazard for its own stub.)
+fn read_request(sock: &mut TcpStream) -> (String, String) {
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 2048];
+    // `(header_end, total_len)` once the head is complete.
+    let mut framed: Option<(usize, usize)> = None;
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if framed.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                framed = Some((pos + 4, pos + 4 + len));
+            }
+        }
+        if let Some((_, total)) = framed {
+            if buf.len() >= total {
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let target = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let body = framed
+        .map(|(start, total)| {
+            String::from_utf8_lossy(&buf[start..total.min(buf.len())]).into_owned()
+        })
+        .unwrap_or_default();
+    (target, body)
+}
+
+/// A loopback port that nothing is listening on: bind, take the port, drop the listener.
+///
+/// A connection to it is an immediate `ECONNREFUSED`, which is the "unreachable endpoint" case the
+/// probes must report. (`http://127.0.0.1:1` is the repo's other idiom for this; a fresh ephemeral
+/// port is used here so a root-privileged CI runner cannot have something on port 1.)
+fn dead_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = listener.local_addr().expect("probe addr").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// A healthy stack: every probe route answers 200 with the shape its caller parses.
+///
+/// The embedder body is deliberately **combined**. Two callers read the same knob with two different
+/// shapes, and the combined body satisfies both:
+///
+/// * `check_embedder` posts to `JACK_EMBED_URL` **verbatim** and decodes `data[].embedding`
+///   (`jack-dynmem::embed::decode_embeddings`);
+/// * the SAGE recall step posts to `JACK_EMBED_URL + "/v1/embed"` and deserialises a top-level
+///   `{embedding, len}` (`EmbedResponse` in `jack-sage/src/wire.rs`).
+///
+/// See `jack_embed_url_is_read_as_a_full_endpoint_and_as_a_base` for why one value cannot satisfy
+/// both without a body that carries both keys.
+fn stack(dim: usize) -> Stub {
+    let embed_body = json!({
+        // The SAGE wire's `EmbedResponse` (`jack-sage/src/wire.rs`).
+        "embedding": vec![0.25f64; dim],
+        "len": dim,
+        // The OpenAI-compatible shape `decode_embeddings` reads.
+        "data": [{ "embedding": vec![0.25f64; dim] }],
+    })
+    .to_string();
+    let query_body = json!({
+        // `WireQueryResponse`: every field is `#[serde(default)]`, so this is the honest full shape.
+        "results": [],
+        "total_count": 0,
+        "filtered": {
+            "by": ["confidence_floor"],
+            "confidence_floor": 0.7,
+            "hidden_by_confidence_floor": 0,
+        },
+    })
+    .to_string();
+    let judge_body = json!({
+        // `parse_yes_no_results`: `{results: {id: {p_yes}}}`.
+        "results": { "vitals-canary": { "p_yes": 0.97 } },
+    })
+    .to_string();
+    Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, query_body.clone())
+        } else if target.contains("/v1/judge") {
+            (200, judge_body.clone())
+        } else {
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    })
+}
+
+// ---- the scratch tree ------------------------------------------------------------------------
+
+/// One isolated config home plus `HOME`, so `vitals::config_home()` resolves and nothing leaks in
+/// from the developer's or CI's own Jack install.
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "jack-vitals-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        for dir in ["", "home", "cfg", "cfg/dynmem", "cfg/vitals", "cwd"] {
+            std::fs::create_dir_all(root.join(dir)).expect("create scratch dir");
+        }
+        Self { root }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn cfg(&self) -> PathBuf {
+        self.root.join("cfg")
+    }
+
+    /// Write the 32-byte Ed25519 seed the SAGE transport requires, and return its path.
+    ///
+    /// `read_agent_seed` in `jack-sage/src/wire.rs` never guesses a key location: it reads the path
+    /// from `SAGE_AGENT_KEY` and nothing else, so the seed is useless unless `run()` points that
+    /// variable at it (see `key_path`). It rejects any length but 32 as a config error, so a
+    /// placeholder would be the wrong fixture — a real (if all-zero) seed is required.
+    fn agent_key(&self) -> PathBuf {
+        let path = self.root.join("sage-agent.key");
+        std::fs::write(&path, [0u8; 32]).expect("write agent key");
+        path
+    }
+
+    /// The seed path `agent_key()` writes, if the test configured a node at all.
+    fn key_path(&self) -> PathBuf {
+        self.root.join("sage-agent.key")
+    }
+
+    /// Seed `<JACK_CONFIG_DIR>/dynmem/chunks.jsonl` — the store `check_embedder` reads the existing
+    /// vector width from and `check_transcript_vectors` counts vectors in.
+    fn chunks(&self, lines: &[Value]) {
+        let body: String = lines.iter().map(|chunk| format!("{chunk}\n")).collect();
+        std::fs::write(self.cfg().join("dynmem").join("chunks.jsonl"), body).expect("write chunks");
+    }
+
+    /// Seed the binary-identity record `check_binary` compares against
+    /// (`<JACK_CONFIG_DIR>/vitals/binary.json`, shape `{dev, ino, version}`).
+    fn binary_record(&self, dev: u64, ino: u64) {
+        let record = json!({ "dev": dev, "ino": ino, "version": "0.0.0-prior" });
+        std::fs::write(
+            self.cfg().join("vitals").join("binary.json"),
+            record.to_string(),
+        )
+        .expect("write binary record");
+    }
+
+    /// Run the shipped binary with a **hermetic** environment.
+    ///
+    /// `env_clear()` is deliberate: the harness process may itself have `JACK_SAGE_URL`,
+    /// `JACK_EMBED_URL`, `JACK_JUDGE_URL` or `SAGE_AGENT_KEY` exported, and inheriting any of them
+    /// would silently change which checks run. Only this test's own knobs are passed through.
+    fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
+        command
+            .args(args)
+            .current_dir(self.root.join("cwd"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.home())
+            .env("JACK_CONFIG_DIR", self.cfg())
+            .stdin(Stdio::null());
+        // The wire reads the signing seed from `SAGE_AGENT_KEY` and nowhere else, so a test that
+        // seeded one must name it here — `env_clear()` above removes any inherited value.
+        let key = self.key_path();
+        if key.exists() {
+            command.env("SAGE_AGENT_KEY", &key);
+        }
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let out = command.output().expect("run jack vitals");
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// `jack vitals --json`, parsed. A usage error (the subcommand missing from the binary) fails the
+    /// test with the child's stderr, rather than being mistaken for a report.
+    fn vitals_json(&self, envs: &[(&str, &str)]) -> (Option<i32>, Value) {
+        let run = self.run(&["vitals", "--json"], envs);
+        assert!(
+            !run.stdout.trim().is_empty(),
+            "`jack vitals --json` printed nothing (exit {:?}); stderr: {}",
+            run.code,
+            run.stderr
+        );
+        let report: Value = serde_json::from_str(run.stdout.trim()).unwrap_or_else(|err| {
+            panic!(
+                "`jack vitals --json` did not print one JSON object ({err}); \
+                 exit {:?}; stdout: {}; stderr: {}",
+                run.code, run.stdout, run.stderr
+            )
+        });
+        (run.code, report)
+    }
+
+    /// `jack vitals` (plain mode) — the one-line-per-check rendering.
+    fn vitals_text(&self, envs: &[(&str, &str)]) -> (Option<i32>, String) {
+        let run = self.run(&["vitals"], envs);
+        (run.code, format!("{}\n{}", run.stdout, run.stderr))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+// ---- report helpers --------------------------------------------------------------------------
+
+/// The `checks[]` row for one check id.
+fn row<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("report has no `checks` array: {report}"))
+        .iter()
+        .find(|check| check["check"] == id)
+        .unwrap_or_else(|| panic!("no `{id}` check in the report: {report}"))
+}
+
+/// The `level` label (`PASS`/`WARN`/`FAIL`/`SKIP`) for one check.
+fn level<'a>(report: &'a Value, id: &str) -> &'a str {
+    row(report, id)["level"]
+        .as_str()
+        .unwrap_or_else(|| panic!("`{id}` has no string level: {report}"))
+}
+
+/// The `evidence` string for one check — what a FAIL must name.
+fn evidence<'a>(report: &'a Value, id: &str) -> &'a str {
+    row(report, id)["evidence"]
+        .as_str()
+        .unwrap_or_else(|| panic!("`{id}` has no string evidence: {report}"))
+}
+
+/// Assert the report's own counters agree with its `checks[]` rows, and that the JSON row carries the
+/// documented field set (`check`, `expectation`, `level`, `evidence`, `fix`).
+///
+/// This is the local equivalent of "the report is self-consistent": a counter that disagrees with the
+/// rows would make every bench gate that reads `failed` lie about the run.
+fn assert_report_is_self_consistent(report: &Value) {
+    let checks = report["checks"].as_array().expect("checks array");
+    assert_eq!(checks.len(), CHECK_IDS.len(), "registry size changed");
+    for check in checks {
+        for field in ["check", "expectation", "level", "evidence"] {
+            assert!(
+                check.get(field).is_some(),
+                "row is missing `{field}`: {check}"
+            );
+        }
+        assert!(
+            check["check"]
+                .as_str()
+                .is_some_and(|id| CHECK_IDS.contains(&id)),
+            "unknown check id: {}",
+            check["check"]
+        );
+        // `fix` is present as a key, `null` when the expectation declares no fix line.
+        assert!(check.get("fix").is_some(), "row is missing `fix`: {check}");
+    }
+    let count = |want: &str| checks.iter().filter(|check| check["level"] == want).count();
+    assert_eq!(
+        report["failed"],
+        json!(count("FAIL")),
+        "`failed` disagrees with the rows"
+    );
+    assert_eq!(
+        report["warned"],
+        json!(count("WARN")),
+        "`warned` disagrees with the rows"
+    );
+    assert_eq!(
+        report["skipped"],
+        json!(count("SKIP")),
+        "`skipped` disagrees with the rows"
+    );
+}
+
+// ---- 1. the healthy stack --------------------------------------------------------------------
+
+/// A healthy stub stack: every check that can pass does, the loopback judge WARNs, nothing FAILs, and
+/// the exit code is 0.
+///
+/// `judge-off-host` is asserted as **WARN**, not PASS, because that is the contract: the check warns
+/// when the judge answers from Jack's own host (`is_loopback` in vitals.rs), and a test can only bind
+/// a stub on loopback. Claiming a PASS here would be asserting the opposite of the source.
+#[test]
+fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
+    let scratch = Scratch::new("healthy");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": vec![0.5f32; DIM] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": vec![0.5f32; DIM] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(0), "a healthy stack must not gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    // The exact registry order, so a check silently disappearing from `run_all` is caught.
+    let ids: Vec<&str> = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .map(|check| check["check"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, CHECK_IDS, "the registry order or contents changed");
+
+    assert_eq!(level(&report, "node-reachable"), "PASS");
+    assert!(
+        evidence(&report, "node-reachable").contains("recall_mode=semantic_only"),
+        "{}",
+        evidence(&report, "node-reachable")
+    );
+
+    assert_eq!(level(&report, "embedder-dim"), "PASS");
+    assert!(
+        evidence(&report, "embedder-dim").contains("matching the store"),
+        "a matching width must be reported as matching: {}",
+        evidence(&report, "embedder-dim")
+    );
+
+    assert_eq!(level(&report, "recall-path"), "PASS");
+    assert!(
+        evidence(&report, "recall-path").contains("recall_mode=semantic_only"),
+        "{}",
+        evidence(&report, "recall-path")
+    );
+
+    assert_eq!(level(&report, "transcript-vectors"), "PASS");
+    assert!(
+        evidence(&report, "transcript-vectors").contains("2 of 2 chunk(s) carry a vector"),
+        "{}",
+        evidence(&report, "transcript-vectors")
+    );
+
+    // The stub answers on 127.0.0.1: reachable, but co-located — a WARN, never a PASS.
+    assert_eq!(level(&report, "judge-off-host"), "WARN");
+    assert!(
+        evidence(&report, "judge-off-host").contains("Jack's own host"),
+        "{}",
+        evidence(&report, "judge-off-host")
+    );
+
+    assert_eq!(level(&report, "binary-not-replaced"), "PASS");
+    assert!(
+        evidence(&report, "binary-not-replaced").contains("identity recorded for the next run"),
+        "the first run records the identity: {}",
+        evidence(&report, "binary-not-replaced")
+    );
+
+    assert_eq!(report["failed"], json!(0));
+    assert_eq!(report["warned"], json!(1));
+
+    // The plain rendering: a PASS line per check, and NO `vitals:` prefix on any of them — a healthy
+    // run stays quiet and greppable (`render_line`).
+    let (code, text) = scratch.vitals_text(&envs);
+    assert_eq!(code, Some(0), "text mode: {text}");
+    for id in CHECK_IDS {
+        assert!(
+            text.contains(id),
+            "`{id}` missing from the text report: {text}"
+        );
+    }
+    assert!(
+        text.contains("PASS  node-reachable"),
+        "a PASS line must be the bare label plus the id: {text}"
+    );
+    assert!(
+        text.contains("vitals: judge-off-host: "),
+        "a WARN must be prefixed with `vitals:` so it is greppable: {text}"
+    );
+    assert!(
+        text.contains("fix: point JACK_JUDGE_URL"),
+        "a WARN must carry its fix line: {text}"
+    );
+}
+
+// ---- 2. SKIP is not PASS (#217) ---------------------------------------------------------------
+
+/// With no embedder and no node configured, those checks must report **SKIP** — never PASS — and the
+/// exit code must stay 0.
+///
+/// This is the #217 rule the whole four-outcome design exists for: a check that could not run is not
+/// a check that passed. The assertion is on the *label*, which is the thing an operator reads.
+#[test]
+fn an_unconfigured_install_reports_skip_not_pass() {
+    let scratch = Scratch::new("skip");
+    // No agent key, no store, no embedder, no node. The judge is still pointed at a stub so the run
+    // is judged on the SKIP semantics rather than on an incidental judge-unreachable FAIL.
+    let stub = stack(DIM);
+    let envs = [("JACK_JUDGE_URL", stub.url.as_str())];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(0), "a SKIP must not gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    for id in [
+        "node-reachable",
+        "embedder-dim",
+        "recall-path",
+        "transcript-vectors",
+    ] {
+        assert_eq!(
+            level(&report, id),
+            "SKIP",
+            "an unconfigured check must be SKIP, not {}: {report}",
+            level(&report, id)
+        );
+    }
+    assert!(
+        evidence(&report, "node-reachable").contains("no node configured"),
+        "{}",
+        evidence(&report, "node-reachable")
+    );
+    assert!(
+        evidence(&report, "embedder-dim")
+            .contains("no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)"),
+        "{}",
+        evidence(&report, "embedder-dim")
+    );
+    assert_eq!(report["skipped"], json!(4));
+    assert_eq!(report["failed"], json!(0));
+
+    // …and the text rendering makes the skip legible as a skip, with its reason.
+    let (code, text) = scratch.vitals_text(&envs);
+    assert_eq!(code, Some(0), "text mode: {text}");
+    assert!(
+        text.contains("SKIP  embedder-dim  not checked: no embedder configured"),
+        "a SKIP must say what was not checked: {text}"
+    );
+    assert!(
+        !text.contains("PASS  embedder-dim"),
+        "SKIP must never read as PASS (#217): {text}"
+    );
+}
+
+// ---- 3. the injected faults, each naming its cause --------------------------------------------
+
+/// #697: a configured-but-dead node is a FAIL that names the node.
+#[test]
+fn an_unreachable_node_fails_naming_the_node() {
+    let scratch = Scratch::new("node-down");
+    scratch.agent_key();
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let dead = dead_url();
+    let envs = [
+        ("JACK_SAGE_URL", dead.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a dead node must gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "node-reachable"), "FAIL");
+    let node_evidence = evidence(&report, "node-reachable");
+    assert!(
+        node_evidence.contains("node unreachable"),
+        "the FAIL must say the node is unreachable: {node_evidence}"
+    );
+    // …and it must name WHICH node, or the operator has to guess.
+    assert!(
+        node_evidence.contains(&dead),
+        "the FAIL must name the configured endpoint `{dead}`: {node_evidence}"
+    );
+
+    // The recall path depends on that same node, so it is a FAIL too, and it says so rather than
+    // reporting a clean "keyword_only".
+    assert_eq!(level(&report, "recall-path"), "FAIL");
+    assert!(
+        evidence(&report, "recall-path").contains("recall could not be read"),
+        "{}",
+        evidence(&report, "recall-path")
+    );
+
+    let (_, text) = scratch.vitals_text(&envs);
+    assert!(
+        text.contains("vitals: node-reachable: "),
+        "the operator-facing line must be prefixed and named: {text}"
+    );
+}
+
+/// #109: an unreachable embedder is a FAIL that names the embedder and its URL — distinct from a
+/// dead SAGE node, which is the distinction the `EmbeddingUnavailable`/`Transport` split exists for.
+#[test]
+fn an_unreachable_embedder_fails_naming_the_embedder() {
+    let scratch = Scratch::new("embed-down");
+    scratch.agent_key();
+    let stub = stack(DIM);
+    let dead = dead_url();
+    let dead_embed = format!("{dead}/v1/embeddings");
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", dead_embed.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a dead embedder must gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "embedder-dim"), "FAIL");
+    let embed_evidence = evidence(&report, "embedder-dim");
+    assert!(
+        embed_evidence.contains("embedder unreachable"),
+        "the FAIL must say the embedder is unreachable: {embed_evidence}"
+    );
+    assert!(
+        embed_evidence.contains(&dead_embed),
+        "the FAIL must name the endpoint `{dead_embed}`: {embed_evidence}"
+    );
+}
+
+/// #705: the dim-blindness behind the Oct 18 regression. A stub returning 8-dim vectors against a
+/// store holding 1536-dim ones is a FAIL that names **both** widths — the numbers are the evidence an
+/// operator needs to see which side changed.
+#[test]
+fn an_embedder_width_mismatch_fails_naming_both_widths() {
+    let scratch = Scratch::new("width");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] }),
+        json!({ "id": "c2", "text": "another chunk", "vec": vec![0.5f32; DIM] }),
+    ]);
+
+    // The stub models a swapped-in 8-dim model; the store was built at 1536.
+    let stub = stack(8);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a width mismatch must gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "embedder-dim"), "FAIL");
+    let mismatch = evidence(&report, "embedder-dim");
+    assert!(
+        mismatch.contains("embedder returns 8-dim vectors but the store holds 1536-dim vectors"),
+        "the FAIL must name both widths: {mismatch}"
+    );
+    assert!(
+        mismatch.contains(EMBED_MODEL),
+        "the FAIL must name the model that answered: {mismatch}"
+    );
+
+    // The store's own chunks DO carry vectors, so the transcript check is unaffected: this fixture
+    // isolates the width disagreement rather than the missing-vector one.
+    assert_eq!(level(&report, "transcript-vectors"), "PASS");
+}
+
+/// #603: `recall_path` reports the mode the **client derived from its own env**, not any flag the
+/// node puts on the wire.
+///
+/// `WireQueryResponse::into_envelope` (jack-sage/src/wire.rs) takes `semantic_degraded` as an
+/// argument supplied by `HttpSageConfig::semantic_degraded()` (`!embedder_configured`), so it is
+/// **synthesised client-side**. A node that *says* `"semantic_degraded": true` in its body cannot
+/// make recall look degraded: those keys are not fields of `WireQueryResponse` at all, and serde
+/// ignores unknown fields. So this degraded-looking body still reads as `recall_mode=semantic_only`.
+///
+/// This is the "cannot be faked" half of the check — the node's own honesty is not trusted. The
+/// reachable FAIL is the next test, via the one env shape where the two predicates disagree.
+#[test]
+fn recall_path_derives_the_mode_from_the_env_not_the_wire() {
+    let scratch = Scratch::new("degraded-wire");
+    scratch.agent_key();
+    // Answer the query with a body that claims degradation in every spelling a node might use.
+    let query_body = json!({
+        "results": [],
+        "total_count": 0,
+        "filtered": { "by": ["confidence_floor"], "confidence_floor": 0.7,
+                      "hidden_by_confidence_floor": 0 },
+        "recall_mode": "keyword_only",
+        "semantic_degraded": true,
+    })
+    .to_string();
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, query_body.clone())
+        } else if target.contains("/v1/judge") {
+            (
+                200,
+                json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "an env-derived semantic mode must not gate: {report}"
+    );
+    assert_eq!(level(&report, "recall-path"), "PASS");
+    assert!(
+        evidence(&report, "recall-path").contains("recall_mode=semantic_only"),
+        "the mode must come from the configured embedder, not the node's body: {}",
+        evidence(&report, "recall-path")
+    );
+}
+
+/// A whitespace-only `JACK_EMBED_URL` does NOT degrade recall on this node, and the two sides of
+/// `check_recall_path` read the knob through two different emptiness tests:
+///
+/// * the check's gate is `jack_dynmem::embed_config().is_some()`, via `jack_config::first_set`,
+///   which filters `!value.is_empty()` and **does not trim** — so `" "` counts as configured;
+/// * `HttpSageConfig::from_env` sets `embedder_configured` from `!s.trim().is_empty()`, so the same
+///   value counts as **not** configured and recall runs the node's OWN embed step (`/v1/embed`).
+///
+/// The earlier reading of this state was that the transport then reports `keyword_only` and the
+/// check FAILs. It does not: `recall_embed` (#364) falls back to `embed_node`, the node's own embeds
+/// answer over the same stub, the lane is not `keyword_only`, and `check_recall_path` PASSes. Pinned
+/// here because that is the shipped behaviour — if either predicate starts (or stops) trimming, this
+/// test fails and the two sides must be reconciled rather than silently disagreeing.
+///
+/// `JACK_EMBED_MODEL` must still be set, because `embed_config` requires **both** knobs.
+#[test]
+fn a_whitespace_embed_url_leaves_recall_on_the_nodes_own_embed_step() {
+    let scratch = Scratch::new("degraded-whitespace");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack(DIM);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        // Whitespace only: non-empty to `first_set`, empty after `trim()`.
+        ("JACK_EMBED_URL", " "),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    // The gate is still non-zero: `embedder-dim` FAILs, because it posts to the knob verbatim and a
+    // space is not a URL. That FAIL is the honest report of a broken knob.
+    assert_eq!(code, Some(1), "a whitespace embed URL must gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "embedder-dim"), "FAIL");
+    assert!(
+        evidence(&report, "embedder-dim").contains("not an http url"),
+        "{}",
+        evidence(&report, "embedder-dim")
+    );
+
+    // But recall itself is NOT degraded: the node's own `/v1/embed` served it (#364), so the check
+    // must report the lane that actually ran rather than claiming a degradation that did not occur.
+    assert_eq!(level(&report, "recall-path"), "PASS");
+    let recall_evidence = evidence(&report, "recall-path");
+    assert!(
+        !recall_evidence.contains("keyword_only"),
+        "recall ran on the node's embed step, not the text lane: {recall_evidence}"
+    );
+}
+
+/// The reachable `recall-path` FAIL: the node answers, and answers with an error. The message must
+/// name the failure rather than reporting a mode.
+#[test]
+fn recall_path_fails_and_names_a_node_that_answers_with_an_error() {
+    let scratch = Scratch::new("recall-error");
+    scratch.agent_key();
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            // A non-200 from the query RPC is `SageError::Rejected` — an answered error, not an
+            // unreachable node, and the check must say so.
+            (
+                500,
+                json!({ "title": "recall engine unavailable" }).to_string(),
+            )
+        } else if target.contains("/v1/judge") {
+            (
+                200,
+                json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "an errored recall must gate: {report}");
+    assert_eq!(level(&report, "recall-path"), "FAIL");
+    let recall_evidence = evidence(&report, "recall-path");
+    assert!(
+        recall_evidence.contains("recall could not be read"),
+        "the FAIL must name the recall read failure: {recall_evidence}"
+    );
+    assert!(
+        recall_evidence.contains("500"),
+        "the FAIL must carry the node's status: {recall_evidence}"
+    );
+}
+
+/// #705, the Oct 18 shape: chunks on disk, none carrying a vector. That is BM25-only recall, and the
+/// message must say so in those terms.
+#[test]
+fn a_store_of_vectorless_chunks_fails_as_bm25_only() {
+    let scratch = Scratch::new("vectorless");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a vector-less store must gate: {report}");
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "transcript-vectors"), "FAIL");
+    let store_evidence = evidence(&report, "transcript-vectors");
+    assert!(
+        store_evidence.contains("2 chunk(s) in the store, none carrying a vector"),
+        "the FAIL must name how many chunks and that none has a vector: {store_evidence}"
+    );
+    assert!(
+        store_evidence.contains("BM25-only"),
+        "the FAIL must name the consequence: {store_evidence}"
+    );
+
+    // With no vector in the store there is no width to disagree with, so the embedder check passes
+    // and reports the observed width rather than inventing a mismatch.
+    assert_eq!(level(&report, "embedder-dim"), "PASS");
+    assert!(
+        evidence(&report, "embedder-dim").contains("store holds no vectors yet"),
+        "{}",
+        evidence(&report, "embedder-dim")
+    );
+}
+
+// ---- 4. the judge ----------------------------------------------------------------------------
+
+/// A judge answering on loopback is a **WARN**, and a WARN does not change the exit code.
+///
+/// This is the "judge on the laptop CPU" miss: the check can observe that the address is Jack's own
+/// host, and cannot observe whether a remote judge has a GPU. So it warns, and CI keeps passing.
+#[test]
+fn a_loopback_judge_warns_without_changing_the_exit_code() {
+    let scratch = Scratch::new("judge-loopback");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a WARN must not gate CI — only a FAIL does: {report}"
+    );
+
+    assert_eq!(level(&report, "judge-off-host"), "WARN");
+    assert_eq!(report["failed"], json!(0));
+    assert_eq!(report["warned"], json!(1));
+
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("Jack's own host"),
+        "the WARN must name the co-location: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("competing for the local CPU"),
+        "the WARN must name why it matters: {judge_evidence}"
+    );
+}
+
+/// An unreachable judge is a FAIL: the check declares the judge *answers*, and it did not.
+#[test]
+fn an_unreachable_judge_fails_naming_the_judge() {
+    let scratch = Scratch::new("judge-down");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let dead = dead_url();
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", dead.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "an unreachable judge must gate: {report}");
+
+    assert_eq!(level(&report, "judge-off-host"), "FAIL");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("judge unreachable"),
+        "the FAIL must say the judge is unreachable: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains(&format!("{dead}/v1/judge")),
+        "the FAIL must name the probe URL: {judge_evidence}"
+    );
+}
+
+// ---- 5. the stale binary ---------------------------------------------------------------------
+
+/// A prior `vitals/binary.json` recording a different `dev`/`ino` than the running binary: the binary
+/// was replaced after that run, so this process is no longer what a fresh `jack` would start.
+///
+/// `check_binary` reports this as a **WARN** (it never FAILs), so the exit code stays 0 while the
+/// message names the replacement and both identities. The prior record is built from the *real*
+/// identity of `CARGO_BIN_EXE_jack` with the inode nudged by one, so the mismatch is guaranteed
+/// rather than depending on a magic number that a real filesystem might collide with.
+///
+/// Unix-gated because `identity_of` in vitals.rs is: off-unix it returns `None`, which makes the check
+/// FAIL ("cannot stat the running binary") rather than compare anything.
+#[cfg(unix)]
+#[test]
+fn a_replaced_binary_warns_naming_the_replacement() {
+    let scratch = Scratch::new("stale-binary");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(env!("CARGO_BIN_EXE_jack")).expect("stat the test binary");
+        (meta.dev(), meta.ino())
+    };
+
+    scratch.binary_record(dev, ino.wrapping_add(1));
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a replaced binary is a WARN, not a FAIL: {report}"
+    );
+
+    assert_eq!(level(&report, "binary-not-replaced"), "WARN");
+    let binary_evidence = evidence(&report, "binary-not-replaced");
+    assert!(
+        binary_evidence.contains("the binary was replaced since the last vitals run"),
+        "the WARN must name the replacement: {binary_evidence}"
+    );
+    // Both identities, so an operator can tell which one moved.
+    assert!(
+        binary_evidence.contains(&format!("was dev {dev}, ino {}", ino.wrapping_add(1))),
+        "the WARN must record the PRIOR identity: {binary_evidence}"
+    );
+    assert!(
+        binary_evidence.contains(&format!("now dev {dev}, ino {ino}")),
+        "the WARN must record the CURRENT identity: {binary_evidence}"
+    );
+}
+
+/// The two readings of `JACK_EMBED_URL` in the shipped sources, pinned so a change to either side is
+/// noticed.
+///
+/// `check_embedder` (vitals.rs) POSTs to the knob **verbatim** and decodes `data[].embedding`, i.e. it
+/// assumes the documented full endpoint (`http://host:9501/v1/embeddings`, see
+/// `jack-dynmem/src/embed.rs`). The SAGE recall step (`HttpSageTransport::embed` in
+/// `jack-sage/src/wire.rs`) appends `/v1/embed` to the same knob, i.e. it assumes a **base** URL, and
+/// deserialises a top-level `{embedding, len}`. With the documented value, recall's embed step
+/// therefore requests `…/v1/embeddings/v1/embed`.
+///
+/// Both checks pass only because this fixture's stub answers any target containing `embed` with a body
+/// carrying **both** shapes. This test exists so that disagreement is recorded rather than discovered
+/// by an operator whose embedder a real service has pointed at exactly one of the two paths.
+#[test]
+fn jack_embed_url_is_read_as_a_full_endpoint_and_as_a_base() {
+    let scratch = Scratch::new("embed-url-shape");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    // Record what the SAGE recall step actually requests.
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        sink.lock().expect("seen").push(target.to_string());
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (
+                200,
+                json!({ "results": [], "total_count": 0,
+                          "filtered": { "confidence_floor": 0.7 } })
+                .to_string(),
+            )
+        } else if target.contains("/v1/judge") {
+            (
+                200,
+                json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(level(&report, "embedder-dim"), "PASS");
+    assert_eq!(level(&report, "recall-path"), "PASS");
+
+    let targets = seen.lock().expect("seen").clone();
+    assert!(
+        targets.iter().any(|t| t == "/v1/embeddings"),
+        "`check_embedder` posts to JACK_EMBED_URL verbatim: {targets:?}"
+    );
+    // …and it must NOT append `/v1/embed` to an endpoint that is already `/v1/embeddings`.
+    // That concatenation produced `…/v1/embeddings/v1/embed` (404) on the live wiring, and an
+    // empty decisions tier hid it; `normalise_embed_endpoint` in `jack-sage/src/wire.rs` exists
+    // precisely to prevent it, so this is a regression guard, not a description.
+    assert!(
+        !targets.iter().any(|t| t.contains("/v1/embeddings/v1/")),
+        "the same knob must not have its path appended twice: {targets:?}"
+    );
+}

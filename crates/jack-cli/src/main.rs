@@ -55,6 +55,10 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// Jack's built-in self-check (#708, layer 1): the check registry behind `jack vitals` and the
+// TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
+// and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
+mod vitals;
 // The MANDATORY pre-upgrade copy of the node's SQLite state (#695). v11.25.12 repacks every
 // embedding vector on first start and an older binary cannot read the result, so the only durable
 // protection is a copy taken before the new version opens the file — and a failed copy ABORTS the
@@ -939,6 +943,15 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: SageCommand,
     },
+    // (#708, layer 1). Jack's OWN command: it ACTS rather than refuses. VISIBLE in `--help` — it
+    // inspects the subsystems Jack really ships, which is exactly what the sibling `doctor` refusal
+    // does NOT do (that one health-checks a native auto-updater Jack does not have). See `run`.
+    /// Check Jack's own subsystems and report what is broken
+    Vitals {
+        /// Emit the machine-readable report (one JSON object) instead of one line per check.
+        #[arg(long = "json", action = ArgAction::SetTrue)]
+        json: bool,
+    },
     // (#170, surface parity S8). Jack's OWN command: it ACTS (`mcp list` reports server health)
     // rather than refuses. VISIBLE in `--help` — `mcp` is advertised as a top-level command with its
     // own subtree, a core surface item, not a #155 refusal; see the dispatch in `run`.
@@ -1075,6 +1088,12 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`agents` acts; refused_reason is never called with TopSubcommand::Agents")
+        }
+        TopSubcommand::Vitals { .. } => {
+            // #708: `vitals` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
+            // rather than print a refusal for a command that is supposed to work.
+            unreachable!("`vitals` acts; refused_reason is never called with TopSubcommand::Vitals")
         }
         #[cfg(feature = "live-transport")]
         TopSubcommand::Mcp { .. } => {
@@ -1304,6 +1323,23 @@ async fn run(cli: Cli) -> ExitCode {
         )));
         roots
     };
+    // #708 (layer 1): Jack's OWN `vitals` command ACTS. It sits BELOW the plugin-dir guard with
+    // the other acting arms — it reads config and probes endpoints, and a supplied `--plugin-dir`
+    // must still refuse (#280) rather than be silently discarded by an earlier `return`.
+    if let Some(TopSubcommand::Vitals { json }) = &cli.command {
+        let checks = vitals::run_all();
+        if *json {
+            println!("{}", vitals::report_json(&checks));
+        } else {
+            for line in vitals::render_lines(&checks) {
+                println!("{line}");
+            }
+        }
+        // A FAIL is a real finding, so it exits non-zero; a WARN does not, because a warning is
+        // advice about something Jack tolerates (a degraded-but-working embedder) and a session
+        // that treated it as fatal would refuse to start over a cosmetic fault.
+        return ExitCode::from(vitals::exit_code(&checks));
+    }
     // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
     // TopSubcommand that is not a #155 bucket-D refusal, so it must never reach `refused_reason`.
     // It sits BELOW the plugin-dir guard: `sage wipe` is destructive, so a supplied `--plugin-dir`

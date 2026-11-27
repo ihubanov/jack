@@ -45,6 +45,13 @@ pub const COMMANDS: &[Command] = &[
         name: "/review-queue",
         description: "list and decide memories the gate holds (formerly /review)",
     },
+    // #708: Jack's built-in self-check — the same registry `jack vitals` runs. It belongs in the
+    // registry because it is SERVED: an entry that does nothing is the fabrication this module's
+    // note forbids (T-51), and `/vitals` runs the real checks and shows the real lines.
+    Command {
+        name: "/vitals",
+        description: "check Jack's own subsystems and report what is broken",
+    },
     Command {
         name: "/rewind",
         description: "restore the files of an earlier turn",
