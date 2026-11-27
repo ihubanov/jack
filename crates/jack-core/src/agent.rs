@@ -2672,6 +2672,11 @@ pub struct Agent {
     /// the two failures are not alike: a status says the service answered and is limiting us, a
     /// connection failure says the path is gone.
     connection_retry_budget_ms: u64,
+    /// #702: the effort level this model was measured to accept, learned from a rejection that
+    /// stated its own supported set. Shared across turns (and sub-agents) of one agent so a mapping
+    /// costs one rejected call per model, not one per turn. Empty until a rejection teaches it, so
+    /// a model that accepts what was asked is never touched.
+    effort_memory: Arc<crate::effort::EffortMemory>,
     /// §11.5 auto-dispatch (#303 S1): this turn's armed directive and gate counters. Interior
     /// mutable because the turn path borrows the agent, and because a hand-off must stand the
     /// directive down mid-turn.
@@ -3075,6 +3080,8 @@ impl Agent {
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             connection_retry_budget_ms: CONNECTION_RETRY_BUDGET_MS,
+            // #702: nothing learned yet, so the first request states exactly the configured effort.
+            effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
@@ -7028,7 +7035,10 @@ impl Agent {
             tools: advertised.to_vec(),
             max_tokens,
             stream: streamed,
-            effort: self.config.effort.clone(),
+            // #702: an effort this model REJECTED in an earlier call is replaced by the level it
+            // stated it accepts. With nothing learned this is `config.effort` unchanged, so a model
+            // that accepts what was asked — and every pre-#702 caller — sends a byte-identical body.
+            effort: self.effort_for(model),
             logprobs: false,
             top_logprobs: None,
             output_format: None,
@@ -7258,6 +7268,10 @@ impl Agent {
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
         // must not spew a notice for every attempt.
         let mut idle_noticed = false;
+        // #702: the effort remap is spent at most ONCE per logical call. A model that answers the
+        // mapped level with another effort rejection has no second nearest level to offer, so the
+        // rejection stands rather than becoming a loop.
+        let mut effort_retried = false;
         // #297: the logical clock for the retry budget — the time this call has spent WAITING
         // between attempts. The sleep is the only unbounded cost on this path, so accumulating it
         // is exactly the budget the loop abandons at. The sleeper is injectable, so a unit test
@@ -7325,6 +7339,33 @@ impl Agent {
                         spent_ms = spent_ms.saturating_add(wait);
                         continue;
                     }
+                    // #702: the model rejected the effort level, and said which ones it accepts.
+                    // This is a DETERMINISTIC answer, not a transient fault — so it must be handled
+                    // BEFORE the transient classifier (which would otherwise return it as a plain
+                    // terminal error) and must not spend the retry budget. The set is read from the
+                    // provider's own sentence, the nearest accepted level is chosen, and the call
+                    // is re-sent exactly once with it.
+                    if !effort_retried {
+                        if let Some(remap) = self.effort_remap(&err, model) {
+                            effort_retried = true;
+                            jack_provider::debug::log(&format!(
+                                "model effort remap model={model} from={} to={remap}",
+                                self.config.effort.as_deref().unwrap_or("(none)")
+                            ));
+                            if let Some(obs) = observer {
+                                // A once-only remap is `2/2`, not a rung of the transient ladder —
+                                // saying `TRANSIENT_ATTEMPTS` here would promise retries that this
+                                // path deliberately does not have.
+                                obs.model_retry(
+                                    &format!("effort `{remap}` for this model"),
+                                    attempt + 1,
+                                    attempt + 1,
+                                    0,
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     if !is_transient_error(&err) {
                         return Err(err);
                     }
@@ -7382,6 +7423,36 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// #702: the effort to send for `model` — the level this model was measured to accept, or the
+    /// configured one when nothing has been learned.
+    ///
+    /// This is the ONLY place the effort override is applied, so a remap cannot leak into any other
+    /// field of the request. With an empty memory it returns `config.effort` untouched, which is
+    /// what keeps a model that accepts the requested level byte-identical to before #702.
+    fn effort_for(&self, model: &str) -> Option<String> {
+        let requested = self.config.effort.as_deref()?;
+        self.effort_memory
+            .remap_for(model, requested)
+            .or_else(|| self.config.effort.clone())
+    }
+
+    /// #702: read an effort rejection and remember the nearest level this model accepts.
+    ///
+    /// Returns the replacement level when `err` is the model's own effort rejection AND it states a
+    /// supported set to map into — which is the only evidence this path is allowed to act on. Any
+    /// other error, or a rejection that names no usable set, returns `None` and is left to the
+    /// ordinary paths, so a schema or prompt rejection is never retried here.
+    fn effort_remap(&self, err: &ProviderError, model: &str) -> Option<String> {
+        let requested = self.config.effort.as_deref()?;
+        let message = err.to_string();
+        if !crate::effort::is_effort_rejection(&message, requested) {
+            return None;
+        }
+        let level = crate::effort::nearest_supported(&message, requested)?;
+        self.effort_memory.remember(model, &level);
+        Some(level)
     }
 
     /// #611 Stage 2: how many planner inferences this run has already committed. Bounded, like
@@ -20565,6 +20636,98 @@ mod tests {
                 stop_reason: StopReason::EndTurn,
             },
         ]
+    }
+
+    /// #702, end to end over the REAL loop: a model that rejects `high` and states its supported
+    /// set gets exactly one re-send carrying the nearest accepted level, and the turn completes.
+    ///
+    /// The first scripted call is the model's own rejection; the second is a healthy turn. The
+    /// assertion is on the requests the provider actually received, so this fails if the remap is
+    /// computed but never reaches the wire.
+    #[tokio::test]
+    async fn a_rejected_effort_is_resent_once_with_the_nearest_accepted_level() {
+        let rejection =
+            "Unexpected reasoning effort `high`. Supported effort levels: xhigh, medium, low";
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport(format!(
+                    "HTTP 400: {rejection}"
+                )))])
+                .with_script(end_turn_script("answered on the second call")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "qwen-flash-next".into(),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the remapped retry completes the turn");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "exactly one re-send: the rejection, then the accepted level"
+        );
+        assert_eq!(
+            requests[0].effort.as_deref(),
+            Some("high"),
+            "the first call must state the configured effort unchanged"
+        );
+        assert_eq!(
+            requests[1].effort.as_deref(),
+            Some("xhigh"),
+            "the retry must carry the nearest accepted level, on the wire"
+        );
+    }
+
+    /// #702: a model that accepts `high` is untouched — the body states `high` on every call, with
+    /// no remap and no extra round trip. This is the control that makes the arm above meaningful.
+    #[tokio::test]
+    async fn a_model_that_accepts_the_requested_effort_is_unchanged() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "gpt-accepts-high".into(),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "no extra call when nothing was rejected");
+        assert_eq!(requests[0].effort.as_deref(), Some("high"));
     }
 
     /// Whether `message` is a user turn carrying the #253 resume note for `spawn-7`.
