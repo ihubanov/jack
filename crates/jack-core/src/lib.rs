@@ -104,6 +104,9 @@ pub mod exit_stage;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;
+// #702: never send an effort level a model has just rejected. Reads the supported set out of the
+// provider's own message, maps to the nearest accepted level, and remembers it per model.
+pub mod effort;
 // #515: bound one oversized item in the folded tail. The whole payload is spilled to disk and the
 // cut is named in the model's text, so a request over the window is never also a silent cut-off.
 mod elide;
