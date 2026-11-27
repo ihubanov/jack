@@ -577,17 +577,25 @@ impl<R: BufRead> SseDecoder<R> {
         // #701: the bound depends on WHAT is being preserved. An HTML page only needs enough for a
         // human-readable preview, but a whole-JSON error body must be kept ENTIRE or the
         // error-object check cannot parse it — and a truncated object would silently reinstate the
-        // very defect this preserves it to detect. The shape is decided by the first byte kept.
+        // very defect this preserves it to detect.
         //
-        // The cap is applied to the BYTES ACTUALLY STORED, not to the size before the push: an
-        // error body commonly arrives as ONE very long line, so testing `raw_prefix.len()` first
-        // would let a single over-limit line through whole and leave this bound decorative.
-        let limit = if self.raw_prefix.trim_start().starts_with('{') {
+        // Two details are load-bearing. The shape is decided from the bytes being preserved — on
+        // the first line nothing is stored yet, so deciding from the (empty) prefix would classify
+        // every body as a page and cut the JSON at the preview bound. And the cap is applied to the
+        // bytes ACTUALLY STORED: an error body commonly arrives as ONE very long line, so testing
+        // the stored length before the push would let a single over-limit line through whole.
+        let head = if self.raw_prefix.is_empty() {
+            line
+        } else {
+            self.raw_prefix.as_str()
+        };
+        let limit = if head.trim_start().starts_with('{') {
             JSON_BODY_LIMIT
         } else {
             RAW_PREFIX_LIMIT
         };
-        let room = limit.saturating_sub(self.raw_prefix.len() + usize::from(!self.raw_prefix.is_empty()));
+        let room =
+            limit.saturating_sub(self.raw_prefix.len() + usize::from(!self.raw_prefix.is_empty()));
         if room == 0 {
             return;
         }
@@ -598,7 +606,11 @@ impl<R: BufRead> SseDecoder<R> {
             self.raw_prefix.push_str(line);
         } else {
             // Cut on a char boundary; `char_indices` guarantees the slice is valid UTF-8.
-            let cut = line.char_indices().take_while(|(i, _)| *i <= room).last().map_or(0, |(i, _)| i);
+            let cut = line
+                .char_indices()
+                .take_while(|(i, _)| *i <= room)
+                .last()
+                .map_or(0, |(i, _)| i);
             self.raw_prefix.push_str(&line[..cut]);
         }
     }
@@ -1440,7 +1452,10 @@ mod tests {
             .expect("the error frame must surface");
         let msg = err.to_string();
         assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
-        assert!(msg.contains("Unexpected reasoning effort high"), "got: {msg}");
+        assert!(
+            msg.contains("Unexpected reasoning effort high"),
+            "got: {msg}"
+        );
     }
 
     #[test]

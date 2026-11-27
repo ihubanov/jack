@@ -1475,7 +1475,9 @@ mod tests {
             "a null error is not a failure: {frames:?}"
         );
         assert!(
-            frames.iter().any(|f| matches!(f, Ok(Event::TextDelta { text }) if text.as_str() == "hi")),
+            frames
+                .iter()
+                .any(|f| matches!(f, Ok(Event::TextDelta { text }) if text.as_str() == "hi")),
             "the reply must decode normally: {frames:?}"
         );
     }
@@ -1488,10 +1490,7 @@ mod tests {
     impl Transport for LoopbackTransport {
         fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
             use std::io::{Read, Write};
-            let rest = request
-                .url
-                .strip_prefix("http://")
-                .unwrap_or(&request.url);
+            let rest = request.url.strip_prefix("http://").unwrap_or(&request.url);
             let (authority, path) = rest
                 .split_once('/')
                 .map(|(authority, path)| (authority, format!("/{path}")))
