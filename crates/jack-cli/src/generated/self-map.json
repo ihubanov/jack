@@ -119,6 +119,10 @@
         },
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
@@ -196,6 +200,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -432,6 +440,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -727,6 +739,10 @@
         },
         {
           "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/planner_split_611.rs"
         },
         {
@@ -791,6 +807,10 @@
         },
         {
           "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
@@ -808,6 +828,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -900,6 +924,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1424,6 +1452,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
