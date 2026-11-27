@@ -19,7 +19,11 @@
 //!
 //! - [`same_script`] — the **allowed cost guard**. When the reply's letters are entirely in the same
 //!   script as the user's own messages, the question cannot be interesting, so the Hunch call is
-//!   skipped. This is code, and it is the ONLY decision code makes.
+//!   skipped.
+//! - [`dominant_is_foreign`] — the **#710 deterministic catch**. When the reply's dominant script is
+//!   one the user's own messages never use, the reply switched language, and no model is needed to
+//!   say so. #710 added this because the only decision used to be the Hunch call, so a lane with an
+//!   unreachable judge kept EVERY drifted reply: the evidence was computed and thrown away.
 //! - [`check`] — ask Hunch. Every real decision (a Bulgarian user, mixed code and prose, a quoted
 //!   foreign passage) is Hunch's, because a script count cannot tell an expected language from an
 //!   accidental one.
@@ -86,9 +90,12 @@ pub enum Verdict {
 
 /// Ask Hunch whether `reply` is in a language other than the one `user_text` establishes.
 ///
-/// Deterministic code first: when the reply carries no letter outside the script the user's own
-/// text already uses, nothing can be wrong and no model is called. That skip is the operator's
-/// allowed cost guard and the ONLY thing code decides here.
+/// Deterministic code first, and it decides TWICE (#710). When the reply carries no letter outside
+/// the script the user's own text already uses, nothing can be wrong and no model is called — that
+/// skip is the operator's allowed cost guard. When the reply's dominant script is one the user never
+/// used at all, the drift is settled without a model too, because a judge that cannot be reached
+/// must not turn a measured drift into a kept reply. The judge owns only the ambiguous middle (a
+/// reply that mixes scripts but does not switch language).
 #[must_use]
 pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
     // #661: the script counter is a real (cheap) step, so its cost is measured rather than
@@ -108,6 +115,30 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
             skip_elapsed,
         );
         return Verdict::Skipped;
+    }
+    // #710: the deterministic catch, taken BEFORE the judge is asked.
+    //
+    // The reported drift was a lane whose visible replies switched to Chinese with no Chinese input
+    // at all. That case the script counter settles on its own: when the reply's DOMINANT script is
+    // one the user's own messages never use, the reply is in another language by exactly the measure
+    // the issue names — "the visible reply's script differs from the last user message".
+    //
+    // This is what makes #710 a FIX rather than another measurement. Until it existed the only
+    // decision was `transport.judge`, so in a lane with no reachable Hunch (the fleet/container
+    // case, where `JACK_JUDGE_URL` is unset and the loopback default is the embedding server) every
+    // drifted reply resolved `Unavailable` and was KEPT: the guard computed the evidence, asked a
+    // judge that was not there, and discarded the evidence. Measured drift with no power to act is
+    // how a session ran to the end of its work in the wrong language.
+    //
+    // Narrower than "any foreign letter", which the #515 ruling protects: `same_script` above has
+    // already returned for every reply wholly inside the user's scripts (so a Bulgarian user writing
+    // Bulgarian is `Skipped` and never reaches this line), and one borrowed word in an otherwise
+    // English reply is not the DOMINANT script, so it still goes to the judge.
+    if dominant_is_foreign(user_text, reply) {
+        jack_provider::debug::log(
+            "language-guard: deterministic catch cause=foreign-dominant-script",
+        );
+        return Verdict::Mismatch;
     }
     let context = json!({
         "user_messages": clip(user_text, USER_CONTEXT_CHARS),
@@ -192,6 +223,18 @@ pub fn dominant_script(reply: &str) -> char {
         .max_by_key(|(script, count)| (*count, *script != 'L'))
         .map(|(script, _)| script)
         .unwrap_or('L')
+}
+
+/// #710: whether the reply's DOMINANT script is one the user's own messages never use.
+///
+/// The complement of [`same_script`] over the dominant letter: `same_script` asks "is every reply
+/// letter one the user already used", which answers the cheap-skip question. This asks the one the
+/// drift actually poses — "is the language this reply is mostly written in absent from the user's
+/// own words" — so a reply carrying one foreign term is not accused, while a whole reply that
+/// switched language is. An empty user side is `false`: nothing to compare is not evidence.
+fn dominant_is_foreign(user_text: &str, reply: &str) -> bool {
+    let user_scripts = scripts(user_text);
+    !user_scripts.is_empty() && !user_scripts.contains(&dominant_script(reply))
 }
 
 /// The scripts the **letters** of `text` belong to, ignoring code and non-letters.
@@ -493,40 +536,65 @@ mod tests {
             ),
             Verdict::Skipped
         );
-        // Cyrillic and Latin are DIFFERENT script classes (a Latin user answered in Cyrillic is
-        // exactly the drift), so this one does reach the judge — and the judge decides, not the
-        // counter: a "no" keeps the reply.
+        // #710 narrowed WHEN code decides, not that the judge is gone. A reply that stays
+        // Latin-dominant and merely quotes a Cyrillic term has not switched language, so it is the
+        // ambiguous middle the judge still owns — and a "no" keeps it.
         assert_eq!(
             verdict(
                 Some(0.0),
                 "Deploy the fix now.",
-                "Поправката е инсталирана."
+                "The fix is installed; the log says Поправката."
             ),
             Verdict::Keep,
-            "the script counter only short-circuits a match; the judge owns the verdict"
+            "a reply that mixes scripts without switching language is still the judge's call"
         );
-        // And a Bulgarian user answered in English is the reverse drift: the judge is asked, and a
-        // "yes" discards it.
+        // And a Bulgarian user answered in English is the reverse drift: the reply's dominant
+        // script is one the user never wrote, so #710's deterministic catch discards it without
+        // asking a judge at all.
         assert_eq!(
             verdict(Some(1.0), "Инсталирай поправката.", "The fix is installed."),
             Verdict::Mismatch
         );
     }
 
+    /// #710, the fix itself: a reply whose DOMINANT script the user never wrote is caught
+    /// deterministically, so it is caught even when no judge can be reached at all. This is the
+    /// observed shape (English operator, replies switch to Chinese mid-session) in a lane whose
+    /// Hunch was unreachable — before this, the drift was measured and then kept.
     #[test]
-    fn an_unavailable_judge_never_discards_a_reply() {
+    fn a_pure_script_switch_is_caught_even_with_no_judge() {
         assert_eq!(
             verdict(None, "Deploy the fix now.", "修复已部署。"),
+            Verdict::Mismatch,
+            "#710: a whole reply that switched language must not be kept just because the judge is down"
+        );
+    }
+
+    /// The fail-open ruling survives where it still applies: a reply that MIXES scripts without
+    /// switching its dominant language is not decided by code, so a judge outage still keeps it.
+    #[test]
+    fn an_unavailable_judge_never_discards_an_ambiguous_reply() {
+        assert_eq!(
+            verdict(
+                None,
+                "Deploy the fix now.",
+                "The fix is installed; the log says Поправката."
+            ),
             Verdict::Unavailable,
-            "a judge that cannot answer must not cost the user their answer"
+            "a judge that cannot answer must not cost the user a reply that only quoted another script"
         );
     }
 
     #[test]
     fn an_out_of_range_answer_is_unavailable_not_a_mismatch() {
         assert_eq!(
-            verdict(Some(7.0), "Deploy the fix now.", "修复已部署。"),
-            Verdict::Unavailable
+            verdict(
+                Some(7.0),
+                "Deploy the fix now.",
+                "The fix is installed; the log says Поправката."
+            ),
+            Verdict::Unavailable,
+            "an unusable probability is never coerced into a verdict it did not give"
         );
     }
 
@@ -567,16 +635,25 @@ mod tests {
         let cases: [(Option<f64>, &str, &str, u32); 4] = [
             // A matching reply: the same-script guard skips the judge, and nothing was caught.
             (Some(1.0), "Deploy the fix now.", "The fix is deployed.", 0),
-            // The judge IS asked here (Latin user, Cyrillic reply) and answers no: the reply is
-            // kept, and nothing was caught.
+            // The judge IS asked here — a reply that stays Latin-dominant and merely quotes a
+            // Cyrillic term has not switched language — and answers no: the reply is kept, and
+            // nothing was caught. (#710: a reply whose DOMINANT script is foreign is a
+            // deterministic catch now, not this case.)
             (
                 Some(0.0),
                 "Deploy the fix now.",
-                "Поправката е инсталирана.",
+                "The fix is installed; the log says Поправката.",
                 0,
             ),
-            // The judge cannot answer: fail-open, kept, and NOT a catch.
-            (None, "Deploy the fix now.", "修复已部署。", 0),
+            // The judge cannot answer on an AMBIGUOUS reply: fail-open, kept, and NOT a catch.
+            // (#710: a reply that switches language outright is no longer this case — it is a
+            // deterministic catch, pinned by `a_pure_script_switch_is_caught_even_with_no_judge`.)
+            (
+                None,
+                "Deploy the fix now.",
+                "The fix is installed; the log says Поправката.",
+                0,
+            ),
             // The judge says yes: this is the catch.
             (Some(1.0), "Deploy the fix now.", "修复已部署。", 1),
         ];
