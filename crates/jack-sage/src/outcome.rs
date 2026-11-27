@@ -1,7 +1,8 @@
 //! Recall **outcome feedback** (#695): report `helped` / `hurt` / `unused` for a memory that was
-//! recalled into a choice, **about that choice** — not about the attempt as a whole. The verdict for
-//! each memory is chosen once, by [`attribute`], and this module is the only place in the tree that
-//! decides it.
+//! recalled into an attempt. The verdict for each memory is chosen by [`attribute_in`] (or its
+//! env-reading wrapper [`attribute`]), and this module is the only place in the tree that decides
+//! it. HOW MUCH of the attempt that verdict covers — the whole attempt, or the single choice — is
+//! [`CreditMode`], selected by [`OUTCOME_CREDIT_ENV`]; see "Two credit modes" below.
 //!
 //! Why this exists: SAGE ranks recall results by their recorded outcomes (`POST
 //! /v1/memory/{memory_id}/outcome`, node v11.25.11+), and only when an operator opts in to
@@ -30,15 +31,34 @@
 //! ever" cap here would suppress the `hurt` report that matters just because five `helped` ones
 //! were sent first.
 //!
-//! ## Credit the CHOICE, not the attempt (#695)
+//! ## Two credit modes (#695)
 //!
-//! A report is about **one memory and the result of the choice it was recalled into**. The first
-//! version of this module got the granularity wrong: it reported an attempt-level verdict for every
-//! recalled memory, so a failed attempt charged `hurt` to every lesson it had followed. That was
-//! measured to demote **correct** lessons, because a lesson that was merely obeyed got billed for an
-//! attempt that someone else's advice ruined.
+//! A report is about **one memory and the attempt it was recalled into**, and there are two
+//! defensible granularities for saying what that memory was worth:
 //!
-//! The rule this module implements ([`attribute`]):
+//! * [`CreditMode::Attempt`] — **the default.** A lesson whose directive was OBEYED is credited
+//!   with what the attempt did: `helped` if the attempt progressed, `hurt` if it failed. A lesson
+//!   recalled but not obeyed — no directive issued, or the checks refused it
+//!   ([`DirectiveEffect::Silent`]) — is [`MemoryOutcome::Unused`].
+//! * [`CreditMode::Choice`] — only the **decisive** lesson at the choice is credited; every other
+//!   recalled lesson is [`MemoryOutcome::Unused`].
+//!
+//! **Attempt is the default because it MEASURED better.** On the recovery domain, attempt-level
+//! credit scored higher than choice-level for **both** models tested: choice-level credit v2 came
+//! out about **10 points worse**. The finer-grained rule sounds more principled and it loses, so
+//! the measured winner ships as the behaviour and the finer rule stays reachable rather than
+//! default.
+//!
+//! Choice mode is **demoted, not deleted**: the decisions-tier reporting (the free-form choice point
+//! where ranking is ON) is built on it, so it must stay available and behave exactly as it does
+//! today. Selecting it is [`OUTCOME_CREDIT_ENV`] (`JACK_SAGE_OUTCOME_CREDIT=choice`).
+//!
+//! ### What choice mode's rule is (the merged decisive-only rule, unchanged)
+//!
+//! The first version of this module got the granularity wrong: it reported an attempt-level verdict
+//! for every recalled memory, so a failed attempt charged `hurt` to every lesson it had followed.
+//! That measured as demoting **correct** lessons, because a lesson that was merely obeyed got billed
+//! for an attempt that someone else's advice ruined. Choice mode is the answer to that, and it is:
 //!
 //! * `hurt` goes **only** to the lesson whose directive removed or picked the option the attempt
 //!   actually took, when the attempt failed;
@@ -46,19 +66,39 @@
 //!   `PREFER` naming the option a decision call chose — when the attempt progressed;
 //! * **every** other recalled lesson is [`MemoryOutcome::Unused`] — never `hurt`.
 //!
-//! The two directions are deliberately **asymmetric**: a removal is *blame-capable* but **not
+//! Its two directions are deliberately **asymmetric**: a removal is *blame-capable* but **not
 //! credit-capable**. A removal can explain a failure — when code is left the last remaining option
-//! (§7.4.4) the removals did determine the table — but a success on that survivor is not the
-//! removal's doing, so it earns no credit. Getting this wrong let every honoured `AVOID` collect
-//! `helped` on successes it never picked; the node's ranking then promoted the AVOIDs, the lesson
-//! set degenerated into DON'Ts, and in the local recovery harness the score collapsed from 58 to 14
-//! of 120. An honoured `AVOID` may therefore earn `hurt`, and **never** `helped`.
+//! (§7.4.4) the removals did determine the table — but a success on that survivor was not the
+//! removal's doing, so it earns no credit.
 //!
-//! A failed attempt may have obeyed two lessons; exactly the decisive one is blamed. The decisive
-//! lesson is derived from what the harness already records at resolution time — which lessons were
-//! matched, what each directive did, which option was taken and by which rule — plus whether the
-//! attempt progressed, and from nothing else. See [`attribute`] for the precedence, and for the
-//! **ambiguous** case, which blames nobody rather than guessing.
+//! ### The AVOID guard: choice mode keeps it, attempt mode as specified does not — FLAGGED
+//!
+//! That asymmetry is the AVOID guard, and it exists because of a measurement: crediting honoured
+//! `AVOID`s on successes let them collect `helped` they had never picked, the node's ranking then
+//! promoted them, the lesson set degenerated into DON'Ts, and in the local recovery harness the
+//! score collapsed from **58 to 14 of 120**.
+//!
+//! [`CreditMode::Attempt`] as specified does **not** carry that guard: an honoured `AVOID` is an
+//! OBEYED act, so attempt mode credits it with the attempt's result exactly like any other obeyed
+//! directive — `helped` included, when the attempt progresses.
+//!
+//! That is the literal rule, implemented as specified and deliberately not silently "fixed":
+//! re-adding the guard would contradict the specification, and dropping the concern would hide the
+//! 58→14 measurement. **Whether attempt mode should keep the guard is an open question**, and the
+//! test `attempt_mode_credits_an_obeyed_avoid_on_success_as_specified` pins
+//! the current literal behaviour so a future change to it is a visible, deliberate edit rather than
+//! an accident.
+//!
+//! ### Where each mode's facts come from
+//!
+//! Choice mode derives its decisive lesson from what the harness already records at resolution time
+//! — which lessons were matched, what each directive did, which option was taken and by which rule
+//! — plus whether the attempt progressed, and from nothing else. Its **ambiguous** case blames
+//! nobody rather than guessing.
+//!
+//! Attempt mode needs one fact only: what each recalled lesson's directive did, and whether the
+//! attempt progressed. It never inspects the pick, because it makes no claim about which lesson
+//! decided it.
 //!
 //! The attribution lives here even though the choice record lives in `jack-graph`: this crate does
 //! not depend on `jack-graph` (the dependency runs `jack-core` → both), so the act is classified by
@@ -74,6 +114,17 @@ use std::time::{Duration, Instant};
 /// node at spawn, and this crate decides whether to send reports. One constant, imported by both,
 /// so the switch a run reports can never be a different switch from the one the node was given.
 pub const OUTCOME_RANKING_ENV: &str = "JACK_SAGE_OUTCOME_RANKING";
+
+/// Jack's switch for the **granularity** of a recalled memory's outcome credit (#695), **default
+/// `attempt`**.
+///
+/// Values are `attempt` | `choice`. Anything else — unset, empty, whitespace, or a typo — falls back
+/// to `attempt`, which is also the mode the measurement chose, so a misconfiguration can only ever
+/// land on the shipped default rather than on the mode that scored worse.
+///
+/// Defined here for the same reason as [`OUTCOME_RANKING_ENV`]: `jack-cli` reads it to decide what
+/// to report, and this crate owns the parser both halves agree on.
+pub const OUTCOME_CREDIT_ENV: &str = "JACK_SAGE_OUTCOME_CREDIT";
 
 /// The outcome-ranking switch as a pure function of an env value, split out so it is testable
 /// without mutating the process environment.
@@ -98,6 +149,63 @@ pub fn outcome_ranking_enabled() -> bool {
     outcome_ranking_enabled_from(std::env::var(OUTCOME_RANKING_ENV).ok().as_deref())
 }
 
+/// How much of the attempt a lesson's verdict covers (#695).
+///
+/// See the module docs, "Two credit modes", for the measurement that made [`Self::Attempt`] the
+/// default, for what [`Self::Choice`] is still needed by, and for the AVOID-guard question that is
+/// flagged there rather than resolved here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreditMode {
+    /// **The default.** Every lesson whose directive was OBEYED is credited with the attempt's
+    /// result: `helped` if the attempt progressed, `hurt` if it failed. A lesson recalled but not
+    /// obeyed is [`MemoryOutcome::Unused`].
+    ///
+    /// Measured about **10 points better** than [`Self::Choice`] on the local recovery harness, for
+    /// both models — which is why it, and not the finer rule, ships as the behaviour.
+    #[default]
+    Attempt,
+    /// The merged decisive-only rule: only the DECISIVE lesson at the choice is credited, and every
+    /// other recalled lesson is [`MemoryOutcome::Unused`]. Carries the AVOID guard — a removal is
+    /// blame-capable but never credit-capable.
+    ///
+    /// Not the default (it measured worse), but kept because the decisions-tier reporting is built
+    /// on it.
+    Choice,
+}
+
+impl CreditMode {
+    /// The spelling an operator writes (`attempt` | `choice`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attempt => "attempt",
+            Self::Choice => "choice",
+        }
+    }
+}
+
+/// The credit switch as a pure function of an env value, split out so it is testable without
+/// mutating the process environment.
+///
+/// Only the exact word `choice` selects choice mode, case-insensitively and trimmed. **Everything
+/// else is [`CreditMode::Attempt`]** — unset, empty, whitespace, `attempt` itself, and any typo.
+/// That is deliberate: the default is the measured-better mode, so the failure direction of a
+/// misconfiguration is the safe one, and no input can panic.
+#[must_use]
+pub fn credit_mode_from(raw: Option<&str>) -> CreditMode {
+    match raw {
+        Some(value) if value.trim().eq_ignore_ascii_case("choice") => CreditMode::Choice,
+        _ => CreditMode::Attempt,
+    }
+}
+
+/// Which credit mode this process is configured for — [`CreditMode::Attempt`] unless
+/// [`OUTCOME_CREDIT_ENV`] says `choice`.
+#[must_use]
+pub fn credit_mode() -> CreditMode {
+    credit_mode_from(std::env::var(OUTCOME_CREDIT_ENV).ok().as_deref())
+}
+
 /// The node's minimum interval between two reports for the same memory by the same agent
 /// (`outcomeMinInterval`). A report inside it is a `429`, so Jack never sends one.
 pub const MIN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -108,28 +216,33 @@ pub const MIN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// is not sent. It is not a reason to stop reporting another kind for the same memory.
 pub const PER_AGENT_OUTCOME_CAP: u32 = 5;
 
-/// What Jack learned about one recalled memory, **for the choice it was recalled into** — not for
-/// the attempt as a whole (#695).
+/// What Jack learned about one recalled memory, for **the attempt it was recalled into** (#695).
 ///
 /// The node's own vocabulary. `Unused` is a real signal, not an absence: a memory that was recalled
-/// and demonstrably did not decide the path taken is what teaches the ranking to stop surfacing it.
+/// and demonstrably did not take part in the attempt is what teaches the ranking to stop surfacing
+/// it.
+///
+/// Which lessons receive [`Self::Helped`] / [`Self::Hurt`] depends on the [`CreditMode`]; the docs
+/// on each variant say how the two modes differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryOutcome {
-    /// This memory's directive **picked** the option taken — a followed `PREFER` the decision call
-    /// chose — and that choice led on to progress.
+    /// The attempt went on to progress, and this memory was obeyed in it.
     ///
-    /// Deliberately narrower than [`Self::Hurt`]: a removal is blame-capable but NOT credit-capable.
-    /// A success on the removals' survivor was not the removal's doing, so an honoured `AVOID` never
-    /// earns `helped`; crediting it made the lesson set degenerate into DON'Ts (#695).
+    /// In [`CreditMode::Attempt`] that is every OBEYED lesson — a directive that stood, preferred or
+    /// removed. In [`CreditMode::Choice`] deliberately narrower: only the lesson whose directive
+    /// **picked** the option taken — a followed `PREFER` the decision call chose. A removal is
+    /// blame-capable but NOT credit-capable there, because a success on the removals' survivor was
+    /// not the removal's doing; crediting it made the lesson set degenerate into DON'Ts (#695).
     Helped,
-    /// This memory's directive decided the option taken, and that choice led to the failure.
+    /// The attempt failed, and this memory was obeyed in it.
     ///
-    /// Only ever the DECISIVE directive (§7.4: it removed from, or picked, the option taken). A
-    /// lesson that was merely obeyed is [`Self::Unused`] — blaming it is what demoted correct
-    /// lessons and is the defect this rule removes.
+    /// In [`CreditMode::Attempt`] that is every OBEYED lesson. In [`CreditMode::Choice`] only ever
+    /// the DECISIVE directive (§7.4: it removed from, or picked, the option taken) — a lesson that
+    /// was merely obeyed is [`Self::Unused`] there.
     Hurt,
-    /// The memory was recalled but did not decide the path taken: it was obeyed without being
-    /// decisive, it stood without changing the table, or its directive was refused.
+    /// The memory was recalled but was not obeyed: it issued no directive, or the checks refused it
+    /// ([`DirectiveEffect::Silent`]). [`Self::Unused`] in **both** credit modes, for the same
+    /// reason — recalling a lesson is not obeying it.
     Unused,
 }
 
@@ -263,18 +376,39 @@ impl OutcomeLedger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectiveEffect {
     /// The lesson's checked `AVOID` **removed** an option from the table (§4, §7.4.2).
+    ///
+    /// An OBEYED act, so [`CreditMode::Attempt`] credits it with the attempt's result like any
+    /// other directive. Under [`CreditMode::Choice`] it is blame-capable but never credit-capable.
     Removed,
     /// The lesson's checked `PREFER` stood and named some option (§7.4.1). Whether it named the
-    /// option the attempt actually took is decided in [`attribute`], against the pick — a `PREFER`
-    /// for an option nobody took did not lead anywhere.
+    /// option the attempt actually took is decided in choice mode against the pick — a `PREFER` for
+    /// an option nobody took did not lead anywhere. (That test is choice mode's; attempt mode
+    /// credits a `PREFER` for being obeyed, not for winning.)
     Preferred,
     /// A directive stood but changed nothing on the path taken — a `PREFER` for an option that was
     /// not taken, or an `AVOID` that was spared (a PART is ranked later, never removed; the last
     /// option is never removed, §4/§7.4.2).
+    ///
+    /// Still an OBEYED act — the checks honoured it — so [`CreditMode::Attempt`] credits it. Choice
+    /// mode ignores it, because it did not decide the pick.
     Stood,
     /// No directive was issued, or the check refused it, with its check (§7.3). Recalled, and
-    /// nothing more — this is the case the attempt-level model used to blame for free.
+    /// nothing more — this is the case the attempt-level model used to blame for free, and the one
+    /// case that is [`MemoryOutcome::Unused`] in BOTH credit modes.
     Silent,
+}
+
+impl DirectiveEffect {
+    /// Whether the lesson's directive was OBEYED — issued and honoured by the checks.
+    ///
+    /// "Not obeyed" is exactly `Silent`, which is how [`CreditMode::Attempt`] draws its `unused`
+    /// line: a lesson whose directive neither stood nor removed anything (no directive, or one the
+    /// checks refused) did not take part in the attempt and cannot be credited with it. A `Stood`
+    /// directive WAS obeyed even though it changed nothing on the path taken.
+    #[must_use]
+    fn obeyed(self) -> bool {
+        !matches!(self, Self::Silent)
+    }
 }
 
 /// One recalled lesson and what its directive did at the choice.
@@ -297,6 +431,9 @@ pub struct ObeyedLesson {
 /// the mirror earns its keep: collapsing them to a single "was it the last survivor?" bool would
 /// lose the code-proved completion, where code took the option after its own proof and no directive
 /// decided anything.
+///
+/// Only [`CreditMode::Choice`] reads this. [`CreditMode::Attempt`] makes no claim about which
+/// lesson decided the pick, so it never consults it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickedBy {
     /// The short decision call chose among the survivors (§9.2). The one case where a `PREFER` can
@@ -320,6 +457,9 @@ pub enum PickedBy {
 /// choice record the agent journals (§10.1), `picked_by` is that record's own `source`, and
 /// `progressed` is whether the attempt did better after this choice than before it. Nothing here is
 /// invented for the attribution to consume.
+///
+/// [`CreditMode::Attempt`] reads `lessons` and `progressed`; the other three fields exist for
+/// [`CreditMode::Choice`], which is the mode that makes a claim about the pick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceResolution {
     /// Every lesson the matcher recalled for this choice (the record's `matched`), with what its
@@ -327,19 +467,19 @@ pub struct ChoiceResolution {
     /// they were recalled, so they must be reported — and they must be reported `unused`.
     pub lessons: Vec<ObeyedLesson>,
     /// The option the attempt actually took, or `None` when nothing was taken (an abstention, or a
-    /// choice that failed before acting). `None` makes every lesson `unused`, because nothing was
-    /// caused.
+    /// choice that failed before acting). Read only by [`CreditMode::Choice`].
     pub pick: Option<String>,
     /// Who picked it — the one fact that decides whether a lesson can be the cause of the choice.
+    /// Read only by [`CreditMode::Choice`].
     pub picked_by: PickedBy,
-    /// Whether the attempt made progress after this choice. `true` earns `helped` — but only for a
-    /// lesson that PICKED the option; `false` earns `hurt`, which a deciding removal may also take.
+    /// Whether the attempt made progress after this choice — the fact both credit modes key on.
+    /// `true` earns `helped`; `false` earns `hurt`.
     pub progressed: bool,
 }
 
 /// Which way a verdict points, and therefore which acts of a lesson can carry it (#695).
 ///
-/// The two directions are NOT symmetric, and that asymmetry is the whole point of this type:
+/// This asymmetry belongs to [`CreditMode::Choice`] alone, and is the whole point of the type:
 ///
 /// * [`Self::Credit`] — a success can only be credited to the lesson that **picked** the option a
 ///   decision call chose. A removal is not credit-capable: it shaped the table, but the survivor is
@@ -350,6 +490,8 @@ pub struct ChoiceResolution {
 /// Collapsing the two (one "who was decisive" query for both directions) is exactly the defect this
 /// crate was measured for: an honoured `AVOID` whose removal merely left code the last remaining
 /// option collected `helped` on a success it never picked.
+///
+/// [`CreditMode::Attempt`] does not consult this type at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
     /// The attempt progressed: only a `PREFER` that picked the option can be credited.
@@ -359,6 +501,8 @@ enum Direction {
 }
 
 /// Who determined the option taken, given the acts the harness recorded, **for `direction`**.
+///
+/// Used by [`CreditMode::Choice`] only.
 ///
 /// Returns `None` when nobody can be shown to have caused the pick, and that is deliberate rather
 /// than a gap:
@@ -400,7 +544,73 @@ fn decisive_lesson(resolution: &ChoiceResolution, direction: Direction) -> Optio
     Some(winner)
 }
 
-/// Credit the **choice**, not the attempt (#695): one verdict per recalled memory.
+/// One verdict per recalled memory, under `mode` (#695).
+///
+/// Pure in both the mode and the resolution, so every unit test states the mode it means instead of
+/// depending on (or mutating) the process environment. [`attribute`] is the thin env-reading
+/// wrapper production calls.
+///
+/// * [`CreditMode::Attempt`] (the default) — `helped` / `hurt` for every OBEYED lesson according to
+///   whether the attempt progressed, `unused` for every recalled lesson that was not obeyed. See
+///   `attribute_attempt`.
+/// * [`CreditMode::Choice`] — only the decisive lesson is credited, everyone else `unused`. See
+///   `attribute_choice`.
+///
+/// The result is a [`Report`] per recalled memory, in the resolution's order and with one entry per
+/// memory. It is not filtered by the [`OutcomeLedger`]: that is what `admit` is for, and keeping the
+/// verdict separate from the budget is what lets both halves be tested on their own.
+#[must_use]
+pub fn attribute_in(mode: CreditMode, resolution: &ChoiceResolution) -> Vec<Report> {
+    match mode {
+        CreditMode::Attempt => attribute_attempt(resolution),
+        CreditMode::Choice => attribute_choice(resolution),
+    }
+}
+
+/// One verdict per recalled memory under the [`CreditMode`] **this process is configured for**.
+///
+/// A thin wrapper over [`attribute_in`] reading [`OUTCOME_CREDIT_ENV`]; all the policy lives in
+/// [`attribute_in`], so no test has to touch the environment.
+#[must_use]
+pub fn attribute(resolution: &ChoiceResolution) -> Vec<Report> {
+    attribute_in(credit_mode(), resolution)
+}
+
+/// Attempt-level credit, the DEFAULT (#695): credit every lesson the attempt OBEYED.
+///
+/// Implemented literally as specified, with no carve-out of its own:
+///
+/// * **The attempt progressed** — every obeyed lesson is `helped`.
+/// * **The attempt failed** — every obeyed lesson is `hurt`.
+/// * **The lesson was recalled but not obeyed** ([`DirectiveEffect::Silent`]) — `unused`.
+///
+/// "Obeyed" is `DirectiveEffect::obeyed`: a directive that stood, preferred or removed. This does
+/// NOT consult the pick or how it was made, so it makes no claim about which lesson decided
+/// anything — that is choice mode's claim. A consequence to be aware of, deliberately not hidden: an
+/// honoured `AVOID` earns `helped` on a progressing attempt (see the module docs' flagged open
+/// question).
+fn attribute_attempt(resolution: &ChoiceResolution) -> Vec<Report> {
+    let verdict_for_obeyed = if resolution.progressed {
+        MemoryOutcome::Helped
+    } else {
+        MemoryOutcome::Hurt
+    };
+    resolution
+        .lessons
+        .iter()
+        .map(|lesson| Report {
+            memory_id: lesson.memory_id.clone(),
+            outcome: if lesson.effect.obeyed() {
+                verdict_for_obeyed
+            } else {
+                MemoryOutcome::Unused
+            },
+        })
+        .collect()
+}
+
+/// Credit the **choice**, not the attempt (#695) — [`CreditMode::Choice`], behaviour unchanged from
+/// the merged rule.
 ///
 /// The rule, in the order it is applied:
 ///
@@ -415,12 +625,7 @@ fn decisive_lesson(resolution: &ChoiceResolution, direction: Direction) -> Optio
 /// 4. **Every other recalled lesson is `unused`** — never `hurt`, never given credit for a choice
 ///    it did not pick. A lesson that was merely obeyed, or that stood without changing anything,
 ///    did not cause the outcome.
-///
-/// The result is a [`Report`] per recalled memory, in the resolution's order and with one entry per
-/// memory. It is not filtered by the [`OutcomeLedger`]: that is what `admit` is for, and keeping the
-/// verdict separate from the budget is what lets both halves be tested on their own.
-#[must_use]
-pub fn attribute(resolution: &ChoiceResolution) -> Vec<Report> {
+fn attribute_choice(resolution: &ChoiceResolution) -> Vec<Report> {
     // Ask for the kind of cause the outcome can actually support: a success needs a real PICK (a
     // removal can never earn `helped`), a failure may equally rest on a deciding removal.
     let (direction, verdict_for_decisive) = if resolution.progressed {
@@ -470,6 +675,55 @@ mod tests {
                 "{on:?} must enable the arm"
             );
         }
+    }
+
+    /// The credit switch: **default `attempt`** for every value that is not the word `choice`, and
+    /// `choice` only for that word, case-insensitively and trimmed (#695).
+    ///
+    /// The table is the assertion: an unset, empty, whitespace, `attempt`, or unrecognised value all
+    /// select attempt mode — so a typo can only ever land on the measured-better mode and can never
+    /// panic or arm `choice` by accident.
+    #[test]
+    fn the_credit_switch_defaults_to_attempt_and_selects_choice_by_name() {
+        for attempt in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("attempt"),
+            Some("ATTEMPT"),
+            Some(" attempt "),
+            // Unrecognised values must fall back to the DEFAULT: not panic, and not arm `choice`.
+            Some("choise"),
+            Some("decision"),
+            Some("choicey"),
+            Some("0"),
+            Some("1"),
+            Some("true"),
+        ] {
+            assert_eq!(
+                credit_mode_from(attempt),
+                CreditMode::Attempt,
+                "{attempt:?} must select attempt mode"
+            );
+        }
+        for choice in ["choice", "CHOICE", "Choice", "  choice  ", "\tchoice\n"] {
+            assert_eq!(
+                credit_mode_from(Some(choice)),
+                CreditMode::Choice,
+                "{choice:?} must select choice mode"
+            );
+        }
+        assert_eq!(
+            CreditMode::default(),
+            CreditMode::Attempt,
+            "the type's own default must agree with the switch's"
+        );
+    }
+
+    #[test]
+    fn the_credit_mode_spellings_are_the_ones_an_operator_writes() {
+        assert_eq!(CreditMode::Attempt.as_str(), "attempt");
+        assert_eq!(CreditMode::Choice.as_str(), "choice");
     }
 
     #[test]
@@ -574,7 +828,7 @@ mod tests {
         );
     }
 
-    // --- #695: the attribution credits the CHOICE, not the attempt ------------------------------
+    // --- #695: attribution, in BOTH credit modes -------------------------------------------------
 
     /// A lesson recalled at the choice: its id, what its directive did, and the option it named.
     fn obeyed(id: &str, effect: DirectiveEffect, names: Option<&str>) -> ObeyedLesson {
@@ -585,7 +839,7 @@ mod tests {
         }
     }
 
-    /// The verdict `attribute` gave one memory, or a failure naming the memory so a missing entry
+    /// The verdict the reports gave one memory, or a failure naming the memory so a missing entry
     /// can never read as "correctly unused".
     fn verdict(reports: &[Report], id: &str) -> MemoryOutcome {
         reports
@@ -595,12 +849,163 @@ mod tests {
             .outcome
     }
 
+    /// The reports for `resolution` under **choice** mode: the merged decisive-only rule.
+    ///
+    /// Every choice-mode test goes through here rather than [`attribute`], so none of them can
+    /// depend on — or be perturbed by — the process environment.
+    fn choice_mode(resolution: &ChoiceResolution) -> Vec<Report> {
+        attribute_in(CreditMode::Choice, resolution)
+    }
+
+    /// The reports for `resolution` under **attempt** mode, the default.
+    ///
+    /// Same reason as `choice_mode`: the mode is stated in every test, never read from the
+    /// environment.
+    fn attempt_mode(resolution: &ChoiceResolution) -> Vec<Report> {
+        attribute_in(CreditMode::Attempt, resolution)
+    }
+
+    // --- attempt mode: the default ---------------------------------------------------------------
+
+    /// **The default's rule, on success.** Two OBEYED lessons and one recalled-but-refused lesson:
+    /// both obeyed lessons are `helped`, and the refused one is `unused`.
+    ///
+    /// This is what distinguishes attempt from choice, and each assertion can fail: a "credits
+    /// nobody" implementation fails the two `helped` assertions, and a "credits everybody" one fails
+    /// the `unused` one (which names the silent lesson by id).
+    #[test]
+    fn attempt_mode_credits_every_obeyed_lesson_when_the_attempt_progressed() {
+        let resolution = ChoiceResolution {
+            lessons: vec![
+                obeyed("l-preferred", DirectiveEffect::Preferred, Some("B")),
+                obeyed("l-removed", DirectiveEffect::Removed, Some("C")),
+                obeyed("l-refused", DirectiveEffect::Silent, None),
+            ],
+            pick: Some("B".into()),
+            picked_by: PickedBy::DecisionCall,
+            progressed: true,
+        };
+        let reports = attempt_mode(&resolution);
+
+        assert_eq!(reports.len(), 3, "every recalled memory is reported");
+        // Both OBEYED lessons are credited — not just the one that picked the option.
+        assert_eq!(
+            verdict(&reports, "l-preferred"),
+            MemoryOutcome::Helped,
+            "an obeyed PREFER is credited on a progressing attempt"
+        );
+        assert_eq!(
+            verdict(&reports, "l-removed"),
+            MemoryOutcome::Helped,
+            "an obeyed AVOID is credited too: attempt mode has no credit-capability guard"
+        );
+        // The lesson with no directive was recalled but not obeyed: unused, never credited.
+        assert_eq!(
+            verdict(&reports, "l-refused"),
+            MemoryOutcome::Unused,
+            "a refused (or absent) directive was not obeyed, so it earns no credit"
+        );
+        assert_ne!(
+            verdict(&reports, "l-refused"),
+            MemoryOutcome::Helped,
+            "recalling a lesson is not obeying it — 'credits everybody' must fail here"
+        );
+    }
+
+    /// The mirror on failure: the same shape with `progressed: false` blames every obeyed lesson and
+    /// still leaves the refused one `unused`.
+    #[test]
+    fn attempt_mode_blames_every_obeyed_lesson_when_the_attempt_failed() {
+        let resolution = ChoiceResolution {
+            lessons: vec![
+                obeyed("l-preferred", DirectiveEffect::Preferred, Some("B")),
+                obeyed("l-stood", DirectiveEffect::Stood, Some("D")),
+                obeyed("l-refused", DirectiveEffect::Silent, None),
+            ],
+            pick: Some("B".into()),
+            picked_by: PickedBy::DecisionCall,
+            progressed: false,
+        };
+        let reports = attempt_mode(&resolution);
+
+        assert_eq!(
+            verdict(&reports, "l-preferred"),
+            MemoryOutcome::Hurt,
+            "an obeyed PREFER is blamed for a failed attempt"
+        );
+        // A directive that STOOD without changing anything was still obeyed, so attempt mode may
+        // blame it — unlike choice mode, which ignores it entirely.
+        assert_eq!(
+            verdict(&reports, "l-stood"),
+            MemoryOutcome::Hurt,
+            "a standing directive was obeyed, so a failure is its blame in attempt mode"
+        );
+        assert_eq!(
+            verdict(&reports, "l-refused"),
+            MemoryOutcome::Unused,
+            "a refused directive was never obeyed, so a failure is not its blame"
+        );
+        assert_ne!(
+            verdict(&reports, "l-refused"),
+            MemoryOutcome::Hurt,
+            "a lesson that was merely recalled must not take blame"
+        );
+    }
+
+    /// **The AVOID-guard question, pinned as the specified literal behaviour.**
+    ///
+    /// In attempt mode an honoured `AVOID` (a removal) is an obeyed act, so a progressing attempt
+    /// credits it `helped`. That is exactly what choice mode forbids, because crediting honoured
+    /// AVOIDs on successes once let them dominate the lesson set and collapsed the local recovery
+    /// score from 58/120 to 14/120 (see the module docs).
+    ///
+    /// This test exists so the consequence is visible and cannot be changed quietly in either
+    /// direction: if attempt mode must keep the guard, this test flips to
+    /// `Unused` — a one-line, deliberate edit rather than an accident.
+    #[test]
+    fn attempt_mode_credits_an_obeyed_avoid_on_success_as_specified() {
+        let resolution = ChoiceResolution {
+            lessons: vec![obeyed("l-avoid", DirectiveEffect::Removed, Some("X"))],
+            pick: Some("Y".into()),
+            picked_by: PickedBy::CodeLastRemaining,
+            progressed: true,
+        };
+        assert_eq!(
+            verdict(&attempt_mode(&resolution), "l-avoid"),
+            MemoryOutcome::Helped,
+            "attempt mode as specified credits an obeyed AVOID on success — the open guard question"
+        );
+    }
+
+    /// Attempt mode never consults the pick: a choice that took no option still credits what was
+    /// obeyed, because the ATTEMPT progressed or failed regardless of how this one choice resolved.
+    ///
+    /// This is a real behavioural difference from choice mode, which makes such a choice blame
+    /// nobody (see `a_choice_that_took_no_option_blames_nobody`).
+    #[test]
+    fn attempt_mode_does_not_depend_on_the_pick() {
+        let resolution = ChoiceResolution {
+            lessons: vec![obeyed("l-preferred", DirectiveEffect::Preferred, Some("B"))],
+            pick: None,
+            picked_by: PickedBy::DecisionCall,
+            progressed: true,
+        };
+        assert_eq!(
+            verdict(&attempt_mode(&resolution), "l-preferred"),
+            MemoryOutcome::Helped,
+            "attempt mode makes no claim about the pick, so an abstention does not void the credit"
+        );
+    }
+
+    // --- choice mode: the merged decisive-only rule, unchanged ------------------------------------
+
     /// **The requirement's test (#695).** A failed attempt obeyed TWO lessons; only the decisive one
     /// is blamed, and the other is `unused`.
     ///
     /// The shape that was measured wrong: `l-decisive` said PREFER B and B is what the attempt did,
-    /// so it led to the failure; `l-other` said PREFER C, which was not taken. Under the old
-    /// attempt-level model BOTH got `hurt`, which demoted a lesson that had done nothing wrong.
+    /// so it led to the failure; `l-other` said PREFER C, which was not taken. Under an
+    /// attempt-level rule BOTH get `hurt` — which is what attempt mode does, and why choice mode is
+    /// kept as a separate, selectable rule.
     ///
     /// The second half is the assertion that keeps this from passing vacuously: the decisive lesson
     /// must NOT also appear as `unused` (a "blame nobody" implementation would pass the first half
@@ -616,7 +1021,7 @@ mod tests {
             picked_by: PickedBy::DecisionCall,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
 
         assert_eq!(
             reports.len(),
@@ -661,23 +1066,27 @@ mod tests {
             picked_by: PickedBy::DecisionCall,
             progressed: true,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(verdict(&reports, "l-decisive"), MemoryOutcome::Helped);
         assert_eq!(verdict(&reports, "l-other"), MemoryOutcome::Unused);
     }
 
-    /// **The defect this requirement fixes (#695).** An honoured `AVOID` removed X, a `PREFER`
-    /// picked Y, and Y worked. Only the `PREFER` PICKED, so only the `PREFER` is `helped`; the
-    /// `AVOID` is `unused`.
+    /// **The defect this rule fixes (#695).** An honoured `AVOID` removed X, a `PREFER` picked Y,
+    /// and Y worked. Only the `PREFER` PICKED, so only the `PREFER` is `helped`; the `AVOID` is
+    /// `unused`.
     ///
     /// The shape that was measured wrong: the removal left code the last remaining option, so the
     /// removal was "decisive", and `progressed` then credited it `helped` for a success it never
-    /// picked. AVOIDs collected `helped` that way until they dominated the lesson set — on
-    /// in the local recovery harness the score fell from 58/120 to 14/120.
+    /// picked. AVOIDs collected `helped` that way until they dominated the lesson set — in the local
+    /// recovery harness the score fell from 58/120 to 14/120.
     ///
     /// The assertions are deliberately discriminating: the `AVOID` is `unused` AND `assert_ne!` to
     /// `helped`, so an implementation that merely stops blaming cannot pass vacuously; and the
     /// `PREFER` must be `helped`, not merely "not hurt".
+    ///
+    /// Note this is the exact opposite of
+    /// `attempt_mode_credits_an_obeyed_avoid_on_success_as_specified`: the guard lives in choice
+    /// mode only, and that pair is the open question recorded in the module docs.
     #[test]
     fn a_success_credits_only_the_prefer_that_picked_and_never_the_avoid_that_removed() {
         let resolution = ChoiceResolution {
@@ -689,7 +1098,7 @@ mod tests {
             picked_by: PickedBy::DecisionCall,
             progressed: true,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
 
         // The PREFER picked Y and Y worked: it alone is credited.
         assert_eq!(
@@ -716,16 +1125,16 @@ mod tests {
     }
 
     /// **The regression guard for the measured defect (#695).** This is the shape the old code got
-    /// wrong: an honoured `AVOID` removed a sibling, code was left the last remaining option, and the
-    /// attempt then PROGRESSED. The old `decisive_lesson` treated the removal as decisive here and
-    /// `attribute` handed it `helped` — a success the removal did not pick. AVOIDs accumulated
-    /// `helped` that way, the ranking promoted them, and in the local recovery harness the score fell
-    /// from 58/120 to 14/120.
+    /// wrong: an honoured `AVOID` removed a sibling, code was left the last remaining option, and
+    /// the attempt then PROGRESSED. The old `decisive_lesson` treated the removal as decisive here
+    /// and handed it `helped` — a success the removal did not pick. AVOIDs accumulated `helped` that
+    /// way, the ranking promoted them, and in the local recovery harness the score fell from 58/120
+    /// to 14/120.
     ///
     /// The assertion is the minimal one that dies on the old code: on a SUCCESS, a removal is
     /// `unused`, never `helped`. Flip `progressed` to `false` and the same removal IS blamed — see
     /// `a_removal_decides_the_choice_when_code_took_the_last_remaining_option`, which must keep
-    /// passing. That pair is the whole asymmetry: blame-capable, not credit-capable.
+    /// passing. That pair is the whole asymmetry of choice mode: blame-capable, not credit-capable.
     #[test]
     fn a_success_never_credits_the_removal_that_left_code_the_last_remaining_option() {
         let resolution = ChoiceResolution {
@@ -737,7 +1146,7 @@ mod tests {
             picked_by: PickedBy::CodeLastRemaining,
             progressed: true,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(
             verdict(&reports, "l-avoid"),
             MemoryOutcome::Unused,
@@ -766,7 +1175,7 @@ mod tests {
             picked_by: PickedBy::DecisionCall,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(
             verdict(&reports, "l-prefer"),
             MemoryOutcome::Hurt,
@@ -790,7 +1199,7 @@ mod tests {
             progressed: false,
         };
         assert_eq!(
-            verdict(&attribute(&resolution), "l-elsewhere"),
+            verdict(&choice_mode(&resolution), "l-elsewhere"),
             MemoryOutcome::Unused,
             "a directive for an untaken option did not cause the failure"
         );
@@ -809,7 +1218,7 @@ mod tests {
             picked_by: PickedBy::CodeLastRemaining,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(verdict(&reports, "l-remover"), MemoryOutcome::Hurt);
         assert_eq!(verdict(&reports, "l-silent"), MemoryOutcome::Unused);
     }
@@ -828,7 +1237,7 @@ mod tests {
             picked_by: PickedBy::DecisionCall,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(
             verdict(&reports, "l-remover"),
             MemoryOutcome::Unused,
@@ -850,7 +1259,7 @@ mod tests {
             picked_by: PickedBy::CodeLastRemaining,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(verdict(&reports, "l-a"), MemoryOutcome::Unused);
         assert_eq!(verdict(&reports, "l-b"), MemoryOutcome::Unused);
     }
@@ -866,7 +1275,7 @@ mod tests {
             progressed: false,
         };
         assert_eq!(
-            verdict(&attribute(&resolution), "l-decisive"),
+            verdict(&choice_mode(&resolution), "l-decisive"),
             MemoryOutcome::Unused
         );
     }
@@ -887,7 +1296,7 @@ mod tests {
             picked_by: PickedBy::CodeCompleted,
             progressed: false,
         };
-        let reports = attribute(&resolution);
+        let reports = choice_mode(&resolution);
         assert_eq!(
             verdict(&reports, "l-named-it"),
             MemoryOutcome::Unused,
@@ -908,7 +1317,7 @@ mod tests {
             progressed: false,
         };
         assert_eq!(
-            verdict(&attribute(&resolution), "l-remover"),
+            verdict(&choice_mode(&resolution), "l-remover"),
             MemoryOutcome::Unused
         );
     }

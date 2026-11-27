@@ -206,6 +206,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/planner_split_611.rs"
         },
         {
@@ -419,6 +423,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -914,6 +922,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
         },
         {
@@ -1101,6 +1113,10 @@
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
+          "name": "JACK_SAGE_OUTCOME_CREDIT",
+          "path": "crates/jack-sage/src/outcome.rs"
+        },
+        {
           "name": "JACK_SAGE_OUTCOME_RANKING",
           "path": "crates/jack-sage/src/outcome.rs"
         },
@@ -1119,6 +1135,10 @@
         {
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
           "name": "JACK_SAGE_ROLE",
@@ -1151,6 +1171,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -1331,6 +1355,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

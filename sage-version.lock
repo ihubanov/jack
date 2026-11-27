@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.25.12
-SAGE_SHA=c0cdc2158a1b12f8c6f22fb9bada5c667b7d274b
+SAGE_TAG=v11.25.13
+SAGE_SHA=3167b816444b10d19328063e2925d34699ea3441
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-11-25
-SAGE_PIN_PREVIOUS=v11.25.9 (3344364f41ddb323f1fbfe294ac23a940e883d7d) — bumped for the recall outcome-feedback endpoint (POST /v1/memory/{id}/outcome, opt-in SAGE_RECALL_OUTCOME_RANKING) and the domain-continuity backoff fix; first in release v11.25.11 and v11.25.12 (upstream PRs #570, #576)
+SAGE_PINNED_AT=2026-11-26
+SAGE_PIN_PREVIOUS=v11.25.12 (c0cdc2158a1b12f8c6f22fb9bada5c667b7d274b) — a plain patch on the same packed-vector format, so no repack: a text query with no searchable term now matches nothing instead of failing, and recall stops on a cancelled caller instead of returning a cut-short vector scan as complete (upstream PRs #580, #581)
