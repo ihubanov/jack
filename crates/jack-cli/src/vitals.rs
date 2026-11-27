@@ -971,8 +971,23 @@ mod tests {
 
     #[test]
     fn decode_chunked_reassembles_and_stops_at_the_terminator() {
-        let raw = b"4\r\n{\"a\"\r\n1\r\n:\r\n2\r\n0\r\n\r\n";
+        // Two chunks ("4" -> `{"a"`, "1" -> `:`) then the zero-length terminator. The earlier
+        // literal carried a stray `2\r\n` header just before the terminator, so the decoder
+        // correctly read two more bytes (`0\r`) into the body: CI caught it as
+        // left [.., 58, 48, 13] vs right [.., 58]. The test was wrong, not the decoder.
+        let raw = b"4\r\n{\"a\"\r\n1\r\n:\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(raw), b"{\"a\":".to_vec());
+    }
+
+    #[test]
+    fn decode_chunked_keeps_the_extension_and_the_truncated_stream_honest() {
+        // `;name=value` after the size is an extension, not hex.
+        assert_eq!(decode_chunked(b"5;x=y\r\nhello\r\n0\r\n\r\n"), b"hello".to_vec());
+        // A stream that stops before its terminator yields what was decoded: a probe reports the
+        // breakage rather than failing to report it.
+        assert_eq!(decode_chunked(b"4\r\n{\"a\"\r\n"), b"{\"a\"".to_vec());
+        // A non-hex size ends decoding instead of looping.
+        assert_eq!(decode_chunked(b"zz\r\nabc\r\n"), Vec::<u8>::new());
     }
 
     #[test]
