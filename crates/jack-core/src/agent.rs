@@ -7009,6 +7009,15 @@ impl Agent {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
         self.record_transcript(messages);
+        // #706: start the dense embed of this request's cue HERE, on the async path, before the
+        // (synchronous) request assembly asks recall for it. `prepare_cue` only *starts* the work —
+        // it moves the embed onto the tier's worker thread and returns at once — so nothing is
+        // waited on, and a cold cache simply leaves `embed_one` answering `None` behind the sparse
+        // ranking. Preparing it one seam earlier is what lets the live cue be dense in the SAME
+        // request that first asks, instead of one request late.
+        if let Some(recall) = self.recall.as_ref() {
+            recall.prepare_cue(&jack_dynmem::last_user_text(messages));
+        }
         // #547: the fixed-overhead preflight runs on the SAME artifacts that are about to go on the
         // wire — this `system_for_request` output and this `request_messages` list — because a
         // preflight computed from different inputs reports a number the request does not honour

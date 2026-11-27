@@ -177,6 +177,51 @@ impl CorpusStats {
         self.n += 1;
     }
 
+    /// Replace document `index`'s text in the statistics: undo the old text's contribution and apply
+    /// the new one's, so a corpus that supersedes a row counts **one** document — the surviving text
+    /// — not two.
+    ///
+    /// `index` is the row's persistent position (its `len` slot is overwritten, never moved), so the
+    /// statistics stay index-aligned with the store's chunk list. `n` is unchanged: one document
+    /// replaced another. A term that no document carries any more leaves `df` rather than sitting
+    /// there at zero, so a long-lived store does not accumulate dead entries.
+    ///
+    /// Used by the store's last-wins dedupe (#706): a later line for the same chunk id supersedes an
+    /// earlier one, and if the two lines carry different text the corpus statistics must follow the
+    /// surviving text.
+    ///
+    /// `old_text` must be the text the statistics currently hold for `index`. An `index` past the end
+    /// is ignored for the `len` slot but still has its `df`/`total_len` contribution corrected, which
+    /// is the shape a caller gets if it passes a stale index.
+    pub fn replace_doc(&mut self, index: usize, old_text: &str, new_text: &str) {
+        let old_toks = tokenize(old_text);
+        let new_toks = tokenize(new_text);
+        let mut old_terms: HashSet<&str> = HashSet::new();
+        for tok in &old_toks {
+            old_terms.insert(tok.as_str());
+        }
+        for term in old_terms {
+            if let Some(count) = self.df.get_mut(term) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.df.remove(term);
+                }
+            }
+        }
+        self.total_len = self.total_len.saturating_sub(old_toks.len());
+        if let Some(slot) = self.len.get_mut(index) {
+            *slot = new_toks.len();
+        }
+        self.total_len += new_toks.len();
+        let mut new_terms: HashSet<&str> = HashSet::new();
+        for tok in &new_toks {
+            new_terms.insert(tok.as_str());
+        }
+        for term in new_terms {
+            *self.df.entry(term.to_string()).or_insert(0) += 1;
+        }
+    }
+
     /// Average document length over the whole corpus (0.0 for an empty corpus).
     #[must_use]
     pub fn avgdl(&self) -> f64 {
@@ -437,5 +482,51 @@ mod tests {
         let present = Bm25Query::new("tabs", &stats, 1.5, 0.75);
         assert!(!present.is_empty());
         assert!(present.score("the convention is tabs", 4) > 0.0);
+    }
+
+    /// #706: superseding a row's text must leave the statistics **exactly** as a corpus built fresh
+    /// from the surviving texts — one document, not two, and no term left behind at `df = 0`.
+    ///
+    /// A backfill normally re-writes the *same* text, where this is a no-op; the test uses different
+    /// text because that is the case that would silently inflate `n` and dilute every IDF.
+    #[test]
+    fn replace_doc_counts_one_document_where_a_fresh_corpus_would() {
+        let old = "the deploy port is 8080";
+        let new = "the convention is tabs";
+        let neighbour = "unrelated filler about weather";
+        let mut stats = CorpusStats::from_docs(&[old.into(), neighbour.into()]);
+        stats.replace_doc(0, old, new);
+
+        let fresh = CorpusStats::from_docs(&[new.into(), neighbour.into()]);
+        assert_eq!(stats.n, fresh.n, "one document replaced another");
+        assert_eq!(
+            stats.len, fresh.len,
+            "the length slot is overwritten in place"
+        );
+        assert_eq!(stats.total_len, fresh.total_len);
+        assert_eq!(stats.df, fresh.df, "no superseded term may survive in df");
+        assert_eq!(stats.avgdl(), fresh.avgdl());
+        // The superseded text's terms are gone, so a query for them finds nothing.
+        assert!(!stats.df.contains_key("8080"), "{:?}", stats.df);
+        assert_eq!(stats.df.get("tabs"), Some(&1));
+
+        // Re-writing the SAME text is a no-op — the backfill's normal case.
+        let before = (
+            stats.len.clone(),
+            stats.df.clone(),
+            stats.total_len,
+            stats.n,
+        );
+        stats.replace_doc(0, new, new);
+        assert_eq!(
+            (
+                stats.len.clone(),
+                stats.df.clone(),
+                stats.total_len,
+                stats.n
+            ),
+            before,
+            "an unchanged text must not move the statistics"
+        );
     }
 }

@@ -51,7 +51,9 @@
 //! their presence reportable rather than inferred.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -228,6 +230,60 @@ impl MetaInterner {
     }
 }
 
+/// An id → chunk-index index over the load, so a **duplicate** line can supersede the row before it
+/// instead of becoming a second row (#706).
+///
+/// # Why a hash and not a `HashMap<String, usize>`
+///
+/// A production store is ~1.2M rows (#574). Keying by an owned id `String` would retain a second
+/// copy of every id — ~24 B of header plus the id itself per row, well over 100 MB during the load —
+/// which is the resident-memory regression #574 exists to prevent. So the key is the id's **hash**
+/// (8 bytes per slot) and the entry is confirmed by comparing the stored chunk's real id, which is
+/// already resident: the hash only selects the bucket, the comparison is the source of truth.
+///
+/// A hash collision between two *different* ids cannot be allowed to hide a duplicate, so a second
+/// id under an occupied hash spills into `collisions` and is found by a linear scan. Collisions are
+/// vanishingly rare for real ids, so that list stays empty in practice.
+#[derive(Debug, Default)]
+struct IdIndex {
+    /// id hash → index of the chunk carrying that id.
+    slots: HashMap<u64, usize>,
+    /// `(hash, index)` for ids whose hash was already taken by a different id.
+    collisions: Vec<(u64, usize)>,
+}
+
+impl IdIndex {
+    fn hash_of(id: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
+    }
+
+    /// Record `id` at `index`, or return the index it is **already** filed at.
+    ///
+    /// The comparison against `chunks` is what makes a hash collision harmless: an occupied bucket
+    /// with a different id is a collision, not a duplicate.
+    fn claim(&mut self, id: &str, index: usize, chunks: &[Chunk]) -> Option<usize> {
+        let hash = Self::hash_of(id);
+        if let Some(&held) = self.slots.get(&hash) {
+            if chunks.get(held).is_some_and(|chunk| chunk.id == id) {
+                return Some(held);
+            }
+            if let Some(&(_, other)) = self
+                .collisions
+                .iter()
+                .find(|(h, i)| *h == hash && chunks.get(*i).is_some_and(|c| c.id == id))
+            {
+                return Some(other);
+            }
+            self.collisions.push((hash, index));
+            return None;
+        }
+        self.slots.insert(hash, index);
+        None
+    }
+}
+
 /// One parsed `chunks.jsonl` line, borrowed from the line buffer it was parsed out of (#574).
 ///
 /// The borrow is the point: a `Cow::Borrowed` text points **into** the line, so the store can
@@ -383,6 +439,18 @@ fn read_at(f: &mut std::fs::File, off: u64, len: u32) -> Option<String> {
 /// The same pass builds the store-wide BM25 statistics ([`CorpusStats`]) — one tokenization of every
 /// document, exactly as the old whole-store index did — so **open cost is unchanged in order** while
 /// nothing proportional to the text is retained.
+///
+/// # Last-wins dedupe (#706)
+///
+/// A store may hold more than one line for the same id: [`set_vector`] appends a new line rather than
+/// rewriting the file, so a vector backfill can supersede a row without a whole-file rewrite. The
+/// **later** line is the authoritative one and replaces the earlier row **in place** (its position is
+/// kept, so insertion order — and every index-aligned structure — is unchanged), and the corpus
+/// statistics are moved from the superseded text to the surviving one.
+///
+/// In-memory position therefore differs between the two writers by design: [`add_chunk`] refuses to
+/// write a second line at all, so the only duplicate a store can hold is the deliberate supersede
+/// append that this pass resolves.
 #[must_use]
 pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     let dir = dir.as_ref().to_path_buf();
@@ -400,6 +468,9 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
         // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
         // one tree instead of parsing ~770 B of it each.
         let mut metas = MetaInterner::new();
+        // #706: id → row, so a repeated line supersedes instead of appending a second row.
+        let mut ids = IdIndex::default();
+        let mut superseded: usize = 0;
         // The byte offset of the line about to be read. A line's contents begin at `line_start`
         // plus however much leading whitespace `trim` removes, which is what makes the recorded
         // range address the text field and not the indentation before it.
@@ -417,12 +488,31 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
             if !trimmed.is_empty() {
                 let indent = line.len() - line.trim_start().len();
                 let row_start = line_start + indent as u64;
-                if let Some(chunk) = parse_row(trimmed, row_start, &mut store.stats, &mut metas) {
-                    store.chunks.push(chunk);
+                if let Some((chunk, text)) = parse_row(trimmed, row_start, &mut metas) {
+                    match ids.claim(&chunk.id, store.chunks.len(), &store.chunks) {
+                        // The later line wins. The row keeps its position, so nothing index-aligned
+                        // has to be rebuilt; only the statistics move to the surviving text.
+                        Some(held) => {
+                            superseded += 1;
+                            let old_text = chunk_text_of(&store, held).unwrap_or_default();
+                            store.stats.replace_doc(held, &old_text, &text);
+                            store.chunks[held] = chunk;
+                        }
+                        None => {
+                            store.stats.add_doc(&text);
+                            store.chunks.push(chunk);
+                        }
+                    }
                 }
                 // else: skip a corrupt line — never let the store fail to open.
             }
             line_start += read as u64;
+        }
+        if superseded > 0 {
+            crate::debug::emit(
+                crate::debug::sink().as_deref(),
+                &format!("[store] superseded_rows={superseded}"),
+            );
         }
     }
     // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
@@ -438,63 +528,75 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     store
 }
 
-/// Parse one trimmed line into a [`Chunk`] whose text is a locator, or `None` for a corrupt row.
+/// Parse one trimmed line into a [`Chunk`] whose text is a locator, plus that text as a **borrow of
+/// the line buffer** so the caller can feed the corpus statistics without copying it, or `None` for a
+/// corrupt row.
 ///
 /// `row_start` is the line's first content byte in the file, so a borrowed text's offset is
 /// `row_start + (its position in the line)`.
 ///
-/// `stats` is fed here, from the **borrowed** text, before it is dropped: the store-wide BM25
-/// statistics are the only thing the open retains about a document's wording (#574).
-fn parse_row(
-    line: &str,
+/// The returned text carries the buffer's lifetime, not the chunk's: the caller uses it immediately
+/// (one [`CorpusStats::add_doc`] or [`CorpusStats::replace_doc`] call) and then drops it with the
+/// buffer. That is what keeps the load off the #574 allocation path — the returned `Cow` borrows in
+/// the common case and only the JSON-escaped minority needs an owned copy.
+fn parse_row<'a>(
+    line: &'a str,
     row_start: u64,
-    stats: &mut CorpusStats,
     metas: &mut MetaInterner,
-) -> Option<Chunk> {
-    let row: Row<'_> = serde_json::from_str(line).ok()?;
-    let text = match row.text {
+) -> Option<(Chunk, Cow<'a, str>)> {
+    let row: Row<'a> = serde_json::from_str(line).ok()?;
+    let (text, stats_text) = match row.text {
         // No unescaping happened: the decoded text IS the bytes at this position in the line, so
         // record its range and let the bytes go with the buffer. `u32` is ample for one chunk
         // (a 4 GiB single chunk is not a transcript turn); a longer one falls back to resident text
         // rather than a wrong offset.
-        Cow::Borrowed(text) => {
-            let offset_in_line = text.as_ptr() as usize - line.as_ptr() as usize;
+        Cow::Borrowed(borrowed) => {
+            let offset_in_line = borrowed.as_ptr() as usize - line.as_ptr() as usize;
             // Guard the arithmetic rather than trust it: a borrow that somehow does not point into
             // the line would otherwise record an offset into the wrong part of the file.
             match (
-                line.get(offset_in_line..offset_in_line + text.len()),
-                u32::try_from(text.len()),
+                line.get(offset_in_line..offset_in_line + borrowed.len()),
+                u32::try_from(borrowed.len()),
             ) {
-                (Some(found), Ok(len)) if found == text => {
-                    // Feed the statistics from the borrow, then record only its range.
-                    stats.add_doc(text);
+                (Some(found), Ok(len)) if found == borrowed => (
                     ChunkText::OnDisk {
                         off: row_start + offset_in_line as u64,
                         len,
-                    }
-                }
-                _ => {
-                    stats.add_doc(text);
-                    ChunkText::Resident(text.to_string())
-                }
+                    },
+                    Cow::Borrowed(borrowed),
+                ),
+                _ => (
+                    ChunkText::Resident(borrowed.to_string()),
+                    Cow::Owned(borrowed.to_string()),
+                ),
             }
         }
         // Escaped text is longer on disk than decoded, so no `(offset, len)` describes it. Keep the
         // decoded string: exact, and the only rows it touches are ones containing a character JSON
-        // must escape.
-        Cow::Owned(text) => {
-            stats.add_doc(&text);
-            ChunkText::Resident(text)
-        }
+        // must escape. This is the one arm that copies, and only because the chunk must own bytes
+        // the line buffer cannot outlive.
+        Cow::Owned(owned) => (
+            ChunkText::Resident(owned.clone()),
+            Cow::Owned(owned.clone()),
+        ),
     };
-    Some(Chunk {
+    let chunk = Chunk {
         id: row.id.into_owned(),
         text,
         vec: row.vec,
         model: row.model.map(str::to_string),
         producer: row.producer.map(str::to_string),
         meta: row.meta.map(|m| metas.intern(m)),
-    })
+    };
+    Some((chunk, stats_text))
+}
+
+/// The text the statistics currently hold for the chunk at `index` — used to move a superseded row's
+/// contribution across to the surviving text (#706). `None` when the chunk's bytes cannot be read
+/// back, in which case the supersede still lands and only the statistics under-count.
+fn chunk_text_of(store: &VectorStore, index: usize) -> Option<String> {
+    let chunk = store.chunks.get(index)?;
+    store.text(chunk).map(Cow::into_owned)
 }
 
 /// Append one chunk to memory and disk (durable + recallable next turn). Dedupes by id.
@@ -520,18 +622,7 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
     if chunk.producer.is_none() {
         chunk.producer = chunk.model.clone();
     }
-    // #475: the recorded namespace is the CANONICAL one, so the two interchangeable spellings of
-    // the same gte space (the Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
-    // `gte-Qwen2-1.5B-instruct`) never write into two namespaces. `in_namespace` canonicalises the
-    // QUERY side too, so rows written before this change still match.
-    if let Some(model) = chunk.model.take() {
-        chunk.model = Some(crate::embed::canonical_namespace(&model));
-    }
-    // A blank model is "no namespace", not a model named "": one on-disk representation, so a
-    // blank row and a pre-#227 row are the same wildcard on read.
-    if chunk.model.as_deref() == Some("") {
-        chunk.model = None;
-    }
+    chunk.model = canonical_or_null(chunk.model);
     if !chunk.vec.is_empty() && chunk.model.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -549,13 +640,124 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
             "#574: refusing to append a chunk whose text is already on disk",
         ));
     };
+    chunk.text = write_row(
+        store,
+        &chunk.id,
+        &text,
+        &chunk.vec,
+        chunk.model.as_deref(),
+        chunk.producer.as_deref(),
+        chunk.meta.as_deref(),
+    )?;
+    store.stats.add_doc(&text);
+    store.chunks.push(chunk);
+    Ok(())
+}
+
+/// Give the chunk `id` a vector — the **write path a backfill uses** to supersede a row that was
+/// stored sparse-only (#706).
+///
+/// A vector-less row (every `DynmemStore::record` writes one: the sparse-only path) can be embedded
+/// later, off the turn's critical path, but the row is already in the file. Rewriting the file in
+/// place would mean a whole-store copy per row; instead this **appends a superseding line** and the
+/// loader's last-wins dedupe ([`open_vector_store`]) collapses the two at the next open — the same
+/// row position, the surviving line's vector, the text's statistics untouched.
+///
+/// `model` is the model that produced `vec`, as the embedder reported it; it is canonicalised like
+/// [`add_chunk`]'s, and the name as supplied is kept as [`Chunk::producer`] (#475 provenance). Moving
+/// a row to a new namespace is the point here and is **not** the silent relabel #227 forbids: the
+/// vector was re-produced by that model, so the namespace describes it truthfully. A row that already
+/// carries a vector is re-pointed, not duplicated — a re-embed supersedes the old vector.
+///
+/// Returns `Ok(false)` when there is no row with that id: a backfill runs off the turn path against a
+/// store that may have moved on, and a missing row is a no-op rather than a failure. The in-memory
+/// index is updated in the same call, so the new vector is recallable immediately, not only at the
+/// next open.
+///
+/// # Errors
+/// Propagates any I/O error from appending to the JSONL file; returns
+/// [`std::io::ErrorKind::InvalidInput`] for an empty `vec`, a blank `model` (an unattributable
+/// vector, #227), or a row whose text cannot be read back — there is nothing to re-emit for it, and
+/// writing a row without its text would corrupt the store.
+pub fn set_vector(
+    store: &mut VectorStore,
+    id: &str,
+    vec: &[f32],
+    model: &str,
+) -> std::io::Result<bool> {
+    if vec.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#706: refusing to set an empty vector",
+        ));
+    }
+    let Some(namespace) = canonical_or_null(Some(model.to_string())) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#227: refusing to persist a vector with no producing model",
+        ));
+    };
+    let Some(index) = store.chunks.iter().position(|c| c.id == id) else {
+        return Ok(false);
+    };
+    // The text is already on disk and the superseding line must repeat it verbatim, or the next open
+    // would rank the row on different words than the ones it was written with.
+    let Some(text) = store.text(&store.chunks[index]).map(Cow::into_owned) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#706: refusing to supersede a row whose text cannot be read back",
+        ));
+    };
+    let meta = store.chunks[index].meta.clone();
+    let text_locator = write_row(
+        store,
+        id,
+        &text,
+        vec,
+        Some(&namespace),
+        Some(model),
+        meta.as_deref(),
+    )?;
+    // Update the resident row in place: same position (insertion order is what every index-aligned
+    // structure depends on) and the same statistics — the text did not change, so only the vector,
+    // its namespace and its provenance move.
+    let chunk = &mut store.chunks[index];
+    chunk.text = text_locator;
+    chunk.vec = vec.to_vec();
+    chunk.model = Some(namespace);
+    chunk.producer = Some(model.to_string());
+    Ok(true)
+}
+
+/// The namespace a write records: the **canonical** space id (#475), with a blank name collapsed to
+/// `NULL` — one on-disk representation, so a blank row and a pre-#227 row read as the same wildcard.
+///
+/// #475: canonicalising at write also covers rows written before this change, because
+/// `in_namespace` canonicalises the QUERY side too.
+fn canonical_or_null(model: Option<String>) -> Option<String> {
+    let model = model.map(|m| crate::embed::canonical_namespace(&m));
+    model.filter(|m| !m.is_empty())
+}
+
+/// Serialise one `chunks.jsonl` line and append it, returning the [`ChunkText`] locator for the text
+/// as it landed on disk. Shared by [`add_chunk`] and [`set_vector`], so the two writers cannot
+/// disagree about the row shape or about where the text is.
+fn write_row(
+    store: &VectorStore,
+    id: &str,
+    text: &str,
+    vec: &[f32],
+    model: Option<&str>,
+    producer: Option<&str>,
+    meta: Option<&Value>,
+) -> std::io::Result<ChunkText> {
     let line = serde_json::to_string(&RowOut {
-        id: &chunk.id,
-        text: &text,
-        vec: &chunk.vec,
-        model: chunk.model.as_deref(),
-        producer: chunk.producer.as_deref(),
-        meta: chunk.meta.as_deref(),
+        id,
+        text,
+        vec,
+        model,
+        producer,
+        meta,
     })
     .unwrap_or_default();
     let mut f = OpenOptions::new()
@@ -571,16 +773,13 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
     // disagree about where a text starts. `serde_json` escapes the field for a text containing a
     // quote/backslash/control char; then the bytes in the line are not the bytes of the string and
     // the row is addressed the resident way — exactly how the next open will read it back.
-    chunk.text = match located_text_range(&line, &text) {
+    Ok(match located_text_range(&line, text) {
         Some((offset_in_line, len)) => ChunkText::OnDisk {
             off: base + offset_in_line as u64,
             len,
         },
-        None => ChunkText::Resident(text.clone()),
-    };
-    store.stats.add_doc(&text);
-    store.chunks.push(chunk);
-    Ok(())
+        None => ChunkText::Resident(text.to_string()),
+    })
 }
 
 /// Where `text`'s contents begin inside the one-line JSON `row` that carries it, and how many bytes
@@ -1251,5 +1450,180 @@ mod tests {
             "A1",
             "the subset-local ranking would put A1 first: {local:?}"
         );
+    }
+
+    /// #706: the id index must find a duplicate by the id itself, not by the hash alone — a hash
+    /// collision between two different ids is filed separately and can never hide a duplicate, and
+    /// never reports a different id as one.
+    #[test]
+    fn the_id_index_returns_the_row_already_holding_an_id() {
+        let chunks = vec![
+            mk("taken", "x", vec![]),
+            mk("other", "y", vec![]),
+            mk("collider", "z", vec![]),
+            mk("collider", "z again", vec![]),
+        ];
+        let mut ids = IdIndex::default();
+        assert_eq!(ids.claim("taken", 0, &chunks), None);
+        assert_eq!(ids.claim("other", 1, &chunks), None);
+        assert_eq!(
+            ids.claim("taken", 2, &chunks),
+            Some(0),
+            "a repeated id must resolve to the row already holding it"
+        );
+
+        // Force the colliding case: two different ids share a bucket. The second is filed in
+        // `collisions` rather than reported as a duplicate of the first.
+        let shared = IdIndex::hash_of("taken");
+        ids.slots.insert(shared, 0);
+        // Pretend "collider" hashed into the bucket "taken" already occupies.
+        ids.slots.insert(IdIndex::hash_of("collider"), 0);
+        assert_eq!(
+            ids.claim("collider", 2, &chunks),
+            None,
+            "a different id in an occupied bucket is a collision, not a duplicate"
+        );
+        assert_eq!(
+            ids.claim("collider", 3, &chunks),
+            Some(2),
+            "the collided id is found through the collision list on a later repeat"
+        );
+    }
+
+    /// #706 + #574: a vector-less row (what `DynmemStore::record` writes) can be given a vector
+    /// later, and the superseding line must **collapse to the same single row** at the next open —
+    /// not become a second row, not move the row's position, and not disturb the text or the corpus
+    /// statistics.
+    #[test]
+    fn a_backfilled_vector_supersedes_the_row_without_duplicating_it() {
+        let d = tmpdir("set-vector");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
+        add_chunk(&mut s, mk("b", "unrelated filler about weather", vec![])).unwrap();
+        add_chunk(&mut s, mk("c", "another note", vec![])).unwrap();
+        assert_eq!(unnamespaced_rows(&s), 3, "all three start sparse-only");
+
+        let v = [0.0f32, 1.0];
+        assert!(set_vector(&mut s, "a", &v, TEST_MODEL).unwrap());
+        // Recallable immediately, not only at the next open.
+        assert_eq!(s.chunks[0].model.as_deref(), Some(TEST_MODEL));
+        assert_eq!(s.chunks[0].vec, v);
+        assert_eq!(s.chunks[0].producer.as_deref(), Some(TEST_MODEL));
+        assert_eq!(size(&s), 3, "a supersede is not an append");
+
+        // The next open must collapse the two lines for "a" into one row, in place.
+        let s2 = open_vector_store(&d);
+        assert_eq!(size(&s2), 3, "the superseded line must not become a row");
+        let order: Vec<&str> = s2.chunks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c"], "row order is preserved");
+        assert_eq!(s2.chunks[0].vec, v, "the surviving line carries the vector");
+        assert_eq!(s2.chunks[0].model.as_deref(), Some(TEST_MODEL));
+        assert_eq!(
+            s2.text(&s2.chunks[0]).as_deref(),
+            Some("the convention is tabs"),
+            "the superseded row keeps its text"
+        );
+        assert_eq!(unnamespaced_rows(&s2), 2, "only 'a' gained a namespace");
+
+        // …and the statistics count the surviving text once, exactly as a fresh corpus would.
+        let fresh = open_vector_store(tmpdir("set-vector-fresh"));
+        let _ = fresh;
+        let mut reference = CorpusStats::new();
+        for text in [
+            "the convention is tabs",
+            "unrelated filler about weather",
+            "another note",
+        ] {
+            reference.add_doc(text);
+        }
+        assert_eq!(s2.stats().n, reference.n, "one document, not two");
+        assert_eq!(s2.stats().df, reference.df);
+        assert_eq!(s2.stats().len, reference.len);
+        assert_eq!(s2.stats().total_len, reference.total_len);
+        assert_eq!(s2.stats().avgdl(), reference.avgdl());
+
+        // The backfilled row is now dense-scored: it can win a query on its vector alone.
+        let q = [0.0f32, 1.0];
+        let hits = search(
+            &s2,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "nothing lexical matches",
+            3,
+        );
+        assert_eq!(
+            hits.first().map(SearchHit::id),
+            Some("a"),
+            "the superseded vector must rank: {hits:?}"
+        );
+    }
+
+    /// #706: a later line for the same id wins even when both lines carry different text — the shape
+    /// a store can hold after an interrupted or hand-edited write. The row keeps its position and the
+    /// statistics follow the surviving text rather than counting both.
+    #[test]
+    fn the_last_line_for_an_id_wins_on_open() {
+        let d = tmpdir("last-wins");
+        std::fs::create_dir_all(&d).unwrap();
+        let older = row_json("dup", "the deploy port is 8080", &[1.0, 0.0]);
+        let newer = row_json("dup", "the convention is tabs", &[0.0, 1.0]);
+        let neighbour = row_json("n", "unrelated filler about weather", &[]);
+        std::fs::write(
+            d.join("chunks.jsonl"),
+            format!("{older}\n{neighbour}\n{newer}\n"),
+        )
+        .unwrap();
+
+        let s = open_vector_store(&d);
+        assert_eq!(
+            size(&s),
+            2,
+            "the duplicate must collapse to one row: {:?}",
+            s.chunks
+        );
+        assert_eq!(s.chunks[0].id, "dup");
+        assert_eq!(
+            s.text(&s.chunks[0]).as_deref(),
+            Some("the convention is tabs"),
+            "the later line is the authoritative one"
+        );
+        assert_eq!(s.chunks[0].vec, vec![0.0, 1.0]);
+
+        let mut reference = CorpusStats::new();
+        for text in ["the convention is tabs", "unrelated filler about weather"] {
+            reference.add_doc(text);
+        }
+        assert_eq!(
+            s.stats().n,
+            reference.n,
+            "the superseded text is not a document"
+        );
+        assert_eq!(s.stats().df, reference.df, "{:?}", s.stats().df);
+
+        // The superseded text's own terms must no longer be in the corpus at all.
+        assert!(
+            !s.stats().df.contains_key("8080"),
+            "a superseded line's terms must not survive: {:?}",
+            s.stats().df
+        );
+    }
+
+    /// #706: a backfill runs off the turn path against a store that may have moved on, so a row that
+    /// is gone is a no-op; an unattributable or empty vector is refused (#227) rather than written.
+    #[test]
+    fn set_vector_is_a_no_op_for_a_missing_row_and_refuses_a_bad_vector() {
+        let d = tmpdir("set-vector-refuse");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
+        assert!(
+            !set_vector(&mut s, "absent", &[1.0], TEST_MODEL).unwrap(),
+            "a missing row is a no-op, not a failure"
+        );
+        assert_eq!(size(&s), 1);
+        assert!(set_vector(&mut s, "a", &[], TEST_MODEL).is_err());
+        assert!(set_vector(&mut s, "a", &[1.0], "").is_err());
+        assert_eq!(s.chunks[0].model, None, "a refused write must not relabel");
     }
 }
