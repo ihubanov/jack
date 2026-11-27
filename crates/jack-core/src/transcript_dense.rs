@@ -162,20 +162,53 @@ pub struct DenseSnapshot {
     pub backfills: u64,
 }
 
-/// The last vector a refresh computed, and the one-at-a-time guard (#434's shape).
+/// How many cue vectors the tier remembers at once.
+///
+/// More than one, because the tier serves **two callers with different cues inside the same turn**:
+/// the fold asks with its cue (the last user text) and the mid-turn recall asks with the tool
+/// batch's tail. With a single slot those two evict each other, so whether the FOLD found its
+/// vector depended on which background refresh happened to finish last — the folded request was
+/// dense only *sometimes*, which is the intermittency #705 exists to remove (it passed on the
+/// Jetson and failed the same commit in CI).
+///
+/// A handful of slots keeps both live without unbounded growth: one turn's cue set is small.
+const DENSE_CACHE_CUES: usize = 4;
+
+/// The vectors recent refreshes computed, newest first, and the one-at-a-time guard (#434's shape).
 ///
 /// Interior mutability so [`TranscriptDense::embed_cue`] can read the cache and start a refresh
 /// through `&self` — the sync [`jack_dynmem::RecallDeps`] seam hands out shared references only, so
 /// a mutation through `&mut self` would be unreachable from the call site that needs it.
 #[derive(Debug, Default)]
 struct DenseCache {
-    /// The cue text the vector was computed for, with the vector. Storing the text beside it is what
-    /// lets a hit be exact: a vector from a *different* cue is not a cached answer, it is a stale
-    /// one, and serving it would rank the candidates against the wrong query.
-    cue: std::sync::Mutex<Option<(String, Vec<f32>)>>,
+    /// The cue text beside each vector it produced. Storing the text is what lets a hit be exact: a
+    /// vector from a *different* cue is not a cached answer, it is a stale one, and serving it would
+    /// rank the candidates against the wrong query.
+    recent: std::sync::Mutex<Vec<(String, Vec<f32>)>>,
     /// At most one refresh in flight. Reset on every exit path, including a failed spawn — a flag
     /// left set would wedge the tier forever, and a wedged tier reports `refreshes=1` forever.
     refreshing: AtomicBool,
+}
+
+impl DenseCache {
+    /// Remember `vector` for `cue`, newest first, dropping the oldest past [`DENSE_CACHE_CUES`].
+    ///
+    /// A repeat cue is moved to the front rather than duplicated, so the bound counts distinct cues.
+    fn remember(&self, cue: String, vector: Vec<f32>) {
+        let mut recent = self.recent.lock_ok();
+        recent.retain(|(c, _)| c != &cue);
+        recent.insert(0, (cue, vector));
+        recent.truncate(DENSE_CACHE_CUES);
+    }
+
+    /// The vector this tier already computed for exactly `cue`, if it still remembers it.
+    fn lookup(&self, cue: &str) -> Option<Vec<f32>> {
+        let recent = self.recent.lock_ok();
+        recent
+            .iter()
+            .find(|(c, _)| c == cue)
+            .map(|(_, v)| v.clone())
+    }
 }
 
 /// The dense transcript tier: a background worker over Jack's existing embedder.
@@ -274,14 +307,9 @@ impl TranscriptDense {
             return None;
         }
         self.stats.looks.fetch_add(1, Ordering::Relaxed);
-        {
-            let cache = self.cache.cue.lock_ok();
-            if let Some((cached_cue, vector)) = cache.as_ref() {
-                if cached_cue == cue {
-                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(vector.clone());
-                }
-            }
+        if let Some(vector) = self.cache.lookup(cue) {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(vector);
         }
         self.kick_refresh(cue);
         None
@@ -299,7 +327,7 @@ impl TranscriptDense {
         }
         match embed_once(&self.config, self.timeout, self.transport.as_ref(), cue) {
             Some(vector) => {
-                *self.cache.cue.lock_ok() = Some((cue.to_string(), vector.clone()));
+                self.cache.remember(cue.to_string(), vector.clone());
                 Some(vector)
             }
             // Counted, not just returned: a caller switching from the worker to this path must not
@@ -375,7 +403,7 @@ impl TranscriptDense {
             .name("jack-transcript-dense".to_string())
             .spawn(move || {
                 match embed_once(&config, timeout, transport.as_ref(), &cue) {
-                    Some(vector) => *cache.cue.lock_ok() = Some((cue, vector)),
+                    Some(vector) => cache.remember(cue, vector),
                     // #322: fail open, but count it. A broken endpoint and a cold tier must not
                     // both read as "the store had nothing".
                     None => {
@@ -482,8 +510,16 @@ mod tests {
 
     /// A transport that answers a canned reply and records what it was asked, so the wire body is
     /// asserted rather than assumed.
+    ///
+    /// It answers **once** by default, which is what the single-embed tests want: a second request
+    /// means the cache was bypassed, and failing loudly is how that shows up.
+    /// [`Self::answering_repeatedly`] is the mode for the multi-cue tests, which legitimately make
+    /// one round trip per distinct cue.
     struct Canned {
+        /// The one-shot reply, taken by the first request.
         reply: std::sync::Mutex<Option<Result<Reply, String>>>,
+        /// The reply served on **every** request (the repeated mode), or `None` for one-shot.
+        always: Option<Result<Reply, String>>,
         sent: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
     }
 
@@ -494,6 +530,19 @@ mod tests {
                     status,
                     body: body.as_bytes().to_vec(),
                 }))),
+                always: None,
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Answer this same reply to every request — for tests that embed more than one cue.
+        fn answering_repeatedly(status: u16, body: &str) -> Self {
+            Self {
+                reply: std::sync::Mutex::new(None),
+                always: Some(Ok(Reply {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                })),
                 sent: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -501,6 +550,7 @@ mod tests {
         fn broken() -> Self {
             Self {
                 reply: std::sync::Mutex::new(Some(Err("connection refused".to_string()))),
+                always: None,
                 sent: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -521,11 +571,12 @@ mod tests {
             if let Ok(mut sent) = self.sent.lock() {
                 sent.push((url.to_string(), body.to_vec()));
             }
-            self.reply
-                .lock()
-                .ok()
-                .and_then(|mut reply| reply.take())
-                .unwrap_or_else(|| Err("the canned transport answers once".to_string()))
+            let one_shot = self.reply.lock().ok().and_then(|mut reply| reply.take());
+            match (one_shot, self.always.clone()) {
+                (Some(reply), _) => reply,
+                (None, Some(reply)) => reply,
+                (None, None) => Err("the canned transport answers once".to_string()),
+            }
         }
     }
 
@@ -670,6 +721,54 @@ mod tests {
         assert!(
             tier.embed_cue("cue b").is_none(),
             "a different cue must miss and refresh, never serve cue a's vector"
+        );
+    }
+
+    #[test]
+    fn two_live_cues_are_both_remembered_so_the_fold_cannot_be_evicted() {
+        // The defect this pins (#705): the tier serves the FOLD (cue = last user text) and the
+        // mid-turn recall (cue = the tool batch's tail) in the same turn. With a single slot those
+        // evicted each other, so whether the fold found its vector depended on which background
+        // refresh finished last — the folded request came out dense only sometimes, which passed
+        // on one runner and failed the same commit on another.
+        let (tier, _transport) = tier(Canned::answering_repeatedly(
+            200,
+            r#"{"data":[{"embedding":[1.0]}]}"#,
+        ));
+        assert!(tier.embed_now("the fold's cue").is_some());
+        assert!(tier.embed_now("the mid-turn tool tail").is_some());
+        assert_eq!(
+            tier.embed_cue("the fold's cue"),
+            Some(vec![1.0]),
+            "the fold's cue must survive the mid-turn cue being cached after it"
+        );
+        assert_eq!(
+            tier.embed_cue("the mid-turn tool tail"),
+            Some(vec![1.0]),
+            "and the mid-turn cue is a hit in its own right"
+        );
+    }
+
+    #[test]
+    fn the_cache_is_bounded_so_a_churning_cue_cannot_grow_it() {
+        // The other half of the trade: remembering more than one cue must not mean remembering
+        // every cue. Past the bound the oldest is dropped, and a dropped cue is a MISS (a refresh),
+        // never a wrong answer — the exactness rule still holds.
+        let (tier, _transport) = tier(Canned::answering_repeatedly(
+            200,
+            r#"{"data":[{"embedding":[1.0]}]}"#,
+        ));
+        for i in 0..=super::DENSE_CACHE_CUES {
+            assert!(tier.embed_now(&format!("cue {i}")).is_some());
+        }
+        assert!(
+            tier.embed_cue("cue 0").is_none(),
+            "the oldest cue is dropped once the bound is passed"
+        );
+        assert_eq!(
+            tier.embed_cue(&format!("cue {}", super::DENSE_CACHE_CUES)),
+            Some(vec![1.0]),
+            "the newest cue is still a hit"
         );
     }
 
