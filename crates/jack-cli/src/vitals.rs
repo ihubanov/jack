@@ -982,7 +982,10 @@ mod tests {
     #[test]
     fn decode_chunked_keeps_the_extension_and_the_truncated_stream_honest() {
         // `;name=value` after the size is an extension, not hex.
-        assert_eq!(decode_chunked(b"5;x=y\r\nhello\r\n0\r\n\r\n"), b"hello".to_vec());
+        assert_eq!(
+            decode_chunked(b"5;x=y\r\nhello\r\n0\r\n\r\n"),
+            b"hello".to_vec()
+        );
         // A stream that stops before its terminator yields what was decoded: a probe reports the
         // breakage rather than failing to report it.
         assert_eq!(decode_chunked(b"4\r\n{\"a\"\r\n"), b"{\"a\"".to_vec());
