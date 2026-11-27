@@ -2710,6 +2710,15 @@ pub struct Agent {
     /// in it — including the tests and sub-agents that must stay on the control path. The prefetch
     /// is live only when this is set **and** the switch resolved on **and** a recall source exists.
     prefetch_armed: bool,
+    /// #699 stage 2: the resolved hot-set switch, read **once** at construction
+    /// (`JACK_MEMORY_HOTSET`, default OFF).
+    memory_hotset: bool,
+    /// #699 stage 2: whether [`Self::with_memory_hotset`] was called — a second gate beside the
+    /// switch, for the same reason `prefetch_armed` exists: the env var is process-wide.
+    hotset_armed: bool,
+    /// #699 stage 2: the turn-scoped, re-scored set of what recall already bought this turn. Filled
+    /// at the memo seam, read at the next cue change, invalidated by the write epoch and the turn.
+    hot_set: Mutex<Option<jack_dynmem::HotSet>>,
     /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
     /// exactly the configured catalogue — the pre-#305 path, byte for byte.
     selector: Option<Arc<dyn ToolSelector>>,
@@ -2957,6 +2966,14 @@ struct MidTurnRecall {
     /// turn restated the same recalled items on every round (168 in the observed session), and a
     /// finished instruction read as a live one each time. An item is cued once per turn.
     injected: std::collections::BTreeSet<String>,
+    /// #699 stage 2: the **turn id** the hot set is stamped with. Bumped at every turn boundary in
+    /// [`Self::reset_mid_turn`], so an answer a previous turn warmed is a clean `other-turn` miss
+    /// rather than something the cue check has to catch.
+    turn_id: u64,
+    /// #699 stage 2: this memo is a **replacement set** from the hot set, not a fresh recall. It is
+    /// injected even for ids the turn has already cued — that bypass is the whole point of stage 2 —
+    /// and the flag is consumed by the first append that uses it, so a replacement is said once.
+    replacement: bool,
 }
 
 /// #699 stage 1: the **memory prefetch**'s slot — the answer to a recall that was computed
@@ -3087,6 +3104,9 @@ impl Agent {
             // latency claim, so the shipped default is the control arm.
             memory_prefetch: jack_config::memory_prefetch_from_env(),
             prefetch_armed: false,
+            memory_hotset: jack_config::memory_hotset_from_env(),
+            hotset_armed: false,
+            hot_set: Mutex::new(None),
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
@@ -3627,6 +3647,17 @@ impl Agent {
         // `recall` is checked at the call site instead of here, because builder order must not
         // matter — `with_dynmem` may legitimately be called after this one.
         self.prefetch_armed = true;
+        self
+    }
+
+    /// #699 stage 2: arm the **memory hot set** for this agent.
+    ///
+    /// Same two-gate shape as [`Self::with_memory_prefetch`]: the operator's `JACK_MEMORY_HOTSET`
+    /// (resolved at construction) **and** this call. Stage 2 changes *what* the model is told — a
+    /// warm set answers a cue recall was not run for — so it must not be reachable from an
+    /// environment variable alone.
+    pub fn with_memory_hotset(mut self) -> Self {
+        self.hotset_armed = true;
         self
     }
 
@@ -9123,10 +9154,20 @@ impl Agent {
             // restated on every round. Cue each id once; the set is cleared at the turn boundary.
             let (fresh, already) = {
                 let mut st = self.mid_turn.lock_ok();
+                // #699 stage 2: a hot-set answer is a **replacement** for the memo, so the
+                // once-per-turn cue budget does not apply to it. Without this bypass the filter
+                // would drop exactly the items the warm set exists to restate, and stage 2 would be
+                // a no-op on any item the turn had already said. Consumed once: the flag is cleared
+                // here so the next request is ordinary again.
+                let replacing = std::mem::take(&mut st.replacement);
                 let mut already = 0usize;
                 let fresh: Vec<jack_dynmem::RecalledItem> = items
                     .into_iter()
                     .filter(|item| {
+                        if replacing {
+                            st.injected.insert(item.id.clone());
+                            return true;
+                        }
                         if st.injected.contains(&item.id) {
                             already += 1;
                             false
@@ -9269,7 +9310,12 @@ impl Agent {
         // #699 stage 1: an answer prefetched for the last round belongs to the last turn. Its cue
         // key would still match if the new turn's first round happened to end on the same text, so
         // it must be dropped here rather than left for the key check to miss.
+        // #699 stage 2: and the hot set belongs to the turn that filled it. The id moves so an old
+        // set can never be admitted, and the slot is cleared outright rather than left to the check.
+        st.turn_id = st.turn_id.wrapping_add(1);
+        st.replacement = false;
         drop(st);
+        *self.hot_set.lock_ok() = None;
         let mut companion = self.companion.lock_ok();
         companion.ready = None;
     }
@@ -9295,6 +9341,11 @@ impl Agent {
             return;
         };
         if self.mid_turn_cue_unchanged(&change_key) {
+            return;
+        }
+        // #699 stage 2: a cue the turn's warm set already covers is answered from it instead of
+        // paying the distinct search. This sits BEFORE the recall, which is the whole saving.
+        if self.admit_hot_set(&thread, &cue, change_key.clone()) {
             return;
         }
         let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
@@ -9336,6 +9387,11 @@ impl Agent {
         // prefetch must never do work the synchronous path would not.
         if self.mid_turn_cue_unchanged(&key) {
             self.companion_witness(&thread, "skip", "cue-unchanged", None, 0);
+            return;
+        }
+        // #699 stage 2: the warm set is tried first on this path too. It answers a DIFFERENT cue,
+        // so it is not a prefetch competitor: if it hits there is nothing left to produce for.
+        if self.admit_hot_set(&thread, &cue, key.clone()) {
             return;
         }
         let t2 = Instant::now();
@@ -9478,6 +9534,10 @@ impl Agent {
                 let mut st = self.mid_turn.lock_ok();
                 st.memo = None;
             }
+            // #699 stage 2: a recall that returned nothing for this cue is not a warm set to keep —
+            // a later cue must pay the real search rather than be answered from a pool that just
+            // proved it has nothing.
+            *self.hot_set.lock_ok() = None;
             self.mid_turn_debug(thread, "skipped reason=empty");
             return;
         }
@@ -9491,10 +9551,97 @@ impl Agent {
                 ids.join(",")
             ),
         );
+        // #699 stage 2: this is also the **fill** seam. A recall just produced `items` for this cue,
+        // so exactly those items are what a later, different cue in this turn may be answered from.
+        // Stamped with the turn id and the write epoch read at the same moment, so a write or a new
+        // turn invalidates it with no further bookkeeping.
+        if self.hotset_live() {
+            let (turn, epoch) = {
+                let st = self.mid_turn.lock_ok();
+                (st.turn_id, jack_dynmem::write_epoch_now())
+            };
+            *self.hot_set.lock_ok() = Some(jack_dynmem::HotSet::fill(
+                items.clone(),
+                epoch,
+                turn,
+                Instant::now(),
+            ));
+        }
         // Stored unrendered: `append_memory_blocks` drops any item already verbatim in the
         // transcript before it renders the memo (the #201 no-duplication rule).
         let mut st = self.mid_turn.lock_ok();
         st.memo = Some(items);
+        st.replacement = false;
+    }
+
+    /// #699 stage 2: is the hot set live? The same three gates as the prefetch — switch, explicit
+    /// arming, and a recall source (a set can only ever hold what recall returned).
+    fn hotset_live(&self) -> bool {
+        self.hotset_armed && self.memory_hotset && self.recall.is_some()
+    }
+
+    /// #699 stage 2: the **admission point**. Ask the turn's warm set to answer `cue`; on a hit,
+    /// record it as the memo's **replacement** contents and return true.
+    ///
+    /// This is the one place stage 2 can change what the model is told, so every gate lives here:
+    /// the set must be for this turn, inside its TTL, filled at the current write epoch, and actually
+    /// cover the new cue. Anything else is a miss and the caller takes the synchronous path — which
+    /// is why a `false` return is not an error, it is the pre-#699 behaviour.
+    fn admit_hot_set(
+        &self,
+        thread: &jack_dynmem::ThreadKey,
+        cue: &str,
+        change_key: String,
+    ) -> bool {
+        if !self.hotset_live() {
+            return false;
+        }
+        // Locked one at a time, never nested: `hot_set` is taken, released, then `mid_turn`. A
+        // nested acquisition here would put a second lock order on the request path for no gain —
+        // both reads are a clone and a copy.
+        let held = self.hot_set.lock_ok().clone();
+        let turn = self.mid_turn.lock_ok().turn_id;
+        let epoch = jack_dynmem::write_epoch_now();
+        // No set filled this turn is the ordinary first-cue case: not a witness worth writing on
+        // every request, and not a reason to spend a store query either.
+        let Some(set) = held else { return false };
+        let admit = set.admit(
+            cue,
+            epoch,
+            turn,
+            Instant::now(),
+            Duration::from_millis(jack_dynmem::HOT_SET_TTL_MS),
+        );
+        let result = admit.result();
+        // Only a hit changes the request, so only a hit and an INVALIDATION are logged: a `no-match`
+        // on every cue change would bury the two lines an operator actually reads.
+        if result == "hit" || matches!(result, "written" | "stale" | "other-turn") {
+            let ids: Vec<&str> = admit.items().iter().map(|item| item.id.as_str()).collect();
+            jack_provider::debug::log(&format!(
+                "jack-hotset: recall sid={} result={} items={} ids={}",
+                thread.session_id(),
+                result,
+                admit.items().len(),
+                ids.join(",")
+            ));
+        }
+        let jack_dynmem::HotAdmit::Hit { items } = admit else {
+            return false;
+        };
+        let items = self.drop_prefix_ids(items);
+        if items.is_empty() {
+            return false;
+        }
+        {
+            let mut st = self.mid_turn.lock_ok();
+            st.last_cue = Some(change_key);
+            st.memo = Some(items);
+            // The bypass `append_memory_blocks` reads: this memo is a REPLACEMENT set, so the
+            // turn's already-cued ids must not suppress it (that filter is what would make stage 2
+            // a no-op the moment the turn had said these items once).
+            st.replacement = true;
+        }
+        true
     }
 
     /// #699 stage 1: is the prefetch live? All three gates, in one place: the operator's switch,

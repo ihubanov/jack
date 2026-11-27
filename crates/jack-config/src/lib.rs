@@ -504,6 +504,41 @@ pub fn memory_prefetch_from_env() -> bool {
     memory_prefetch_enabled(env_first_set(MEMORY_PREFETCH_KEYS).as_deref())
 }
 
+/// The switch for #699 stage 2, the **memory hot set**: `JACK_MEMORY_HOTSET`.
+///
+/// Stage 1 is latency-only: it moves a recall off the request path and admits only an answer
+/// produced for the **same** cue, so it cannot change what the model is told. Stage 2 is the first
+/// stage that **can** — it keeps a warm, re-scored pool of already-recalled items for the length of
+/// one turn, so a *different* cue inside that turn can be answered from what recall already
+/// returned instead of paying the slow distinct search again. That is a quality change, not a
+/// latency one, so it ships behind its own switch and its A/B waits for stage 1's read-out.
+///
+/// Off is the shipped default and is the exact pre-#699 path: no pool is filled, nothing is
+/// re-scored, the memo is built by the synchronous recall alone, and the request is byte-identical.
+pub const MEMORY_HOTSET_KEYS: &[&str] = &["JACK_MEMORY_HOTSET"];
+
+/// Whether an explicit `JACK_MEMORY_HOTSET` value turns the memory hot set on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn memory_hotset_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the memory-hot-set switch from the process environment (see [`MEMORY_HOTSET_KEYS`]).
+///
+/// Read **once** at agent construction, never re-read mid-session (#304's stability rule): an arm
+/// whose switch changed halfway through a session would be neither arm.
+#[must_use]
+pub fn memory_hotset_from_env() -> bool {
+    memory_hotset_enabled(env_first_set(MEMORY_HOTSET_KEYS).as_deref())
+}
+
 /// The settings key that selects the **actuator's `thinking` mode for one run** (#640 stage 3).
 ///
 /// Until this existed the mode could only come from `JACK_THINKING`, which is a *process*
@@ -806,6 +841,36 @@ mod tests {
             assert!(
                 memory_prefetch_enabled(Some(on)),
                 "{on:?} must turn the memory prefetch ON"
+            );
+        }
+    }
+
+    /// #699 stage 2: the memory hot set is OFF unless explicitly truthy, exactly like every other
+    /// Jack switch. Unlike the prefetch, this switch *can* change what the model is told, so a typo
+    /// must never silently select it and a nearly-true value like `enabled` is a typo, not a yes.
+    /// Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn memory_hotset_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("enabled"),
+        ] {
+            assert!(
+                !memory_hotset_enabled(off),
+                "{off:?} must leave the memory hot set OFF"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "ON", " true "] {
+            assert!(
+                memory_hotset_enabled(Some(on)),
+                "{on:?} must turn the memory hot set ON"
             );
         }
     }

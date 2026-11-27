@@ -3391,6 +3391,11 @@ async fn prepare(
     // `prefetch_armed` would stay false for every Agent the CLI builds, so the arm would be
     // unreachable from the binary and the A/B could only ever be driven from a unit test.
     .with_memory_prefetch()
+    // #699 stage 2: arm the turn-scoped hot set. Same two gates as above — this call and the
+    // `JACK_MEMORY_HOTSET` switch resolved at construction (default OFF) — because stage 2 is the
+    // first stage that can change WHAT the model is told, so an environment variable alone must
+    // never select it for every Agent the process builds.
+    .with_memory_hotset()
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
