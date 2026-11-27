@@ -95,6 +95,24 @@ pub fn format_stamp(
     }
 }
 
+/// The version this binary carries (#700): the DERIVED `MAJOR.MINOR.PATCH` when the build could
+/// see a `vX.Y.0` tag, else the manifest literal.
+///
+/// Compile-time, like the rest of the stamp — `option_env!` bakes the value `build.rs` forwarded,
+/// so this names the BINARY's build rather than whatever checkout is being run.
+#[must_use]
+pub fn version() -> &'static str {
+    // A malformed `JACK_BUILD_VERSION` is NOT trusted: `is_derived` is the same guard `build.rs`
+    // applies before forwarding, so a stale or hand-set value cannot reach the wire dressed as a
+    // version — the "never confidently wrong" rule this module already applies to shas.
+    match option_env!("JACK_BUILD_VERSION") {
+        Some(v) if crate::version_from_tag::is_derived(v.trim()) => v.trim(),
+        // Only reachable when the value was rejected, so trimming here cannot mask a bad value: the
+        // guard above already decided. A rejected value falls back rather than printing nonsense.
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
 /// The build this binary came from, read from the values `build.rs` baked in at compile time.
 ///
 /// Compile-time constants are the point: a run-time lookup would name whatever checkout the caller
@@ -102,7 +120,7 @@ pub fn format_stamp(
 #[must_use]
 pub fn build_stamp() -> String {
     format_stamp(
-        env!("CARGO_PKG_VERSION"),
+        version(),
         option_env!("JACK_BUILD_COMMIT"),
         option_env!("JACK_BUILD_DATE"),
         option_env!("JACK_BUILD_DIRTY").is_some_and(is_truthy),
@@ -214,9 +232,17 @@ mod tests {
             stamp.starts_with("jack "),
             "live stamp must name the program: {stamp}"
         );
+        // #700: the version is now DERIVED (a tag plus a commit count), so it no longer equals
+        // the manifest literal. Assert the shape instead of the frozen string: a version field
+        // that is three numeric parts, so the stamp actually names a build.
+        let version = stamp
+            .strip_prefix("jack ")
+            .and_then(|rest| rest.split_once(' '))
+            .map(|(v, _)| v)
+            .unwrap_or_default();
         assert!(
-            stamp.contains(env!("CARGO_PKG_VERSION")),
-            "live stamp must carry the version: {stamp}"
+            crate::version_from_tag::is_derived(version),
+            "live stamp must carry a derived MAJOR.MINOR.PATCH version, got {version:?} in {stamp}"
         );
         assert!(
             stamp.ends_with(')'),
