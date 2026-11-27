@@ -50,8 +50,7 @@
 # Output:  <out>/jack-<version>-<artifact-slug>.tar.gz  and  ...tar.gz.sha256, where the slug
 # follows the TARGET: `linux-x64` (default), `linux-arm64`, `macos-arm64`, `macos-x64` (#357).
 #
-# The packaging itself reproduces no reference behavior (plan §6.2/§13): Jack's own
-# artifact contract, pinned by docs/release/packaging.md.
+# The packaging is Jack's own artifact contract, pinned by docs/release/packaging.md.
 
 set -euo pipefail
 
