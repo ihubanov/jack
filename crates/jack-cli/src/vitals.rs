@@ -935,7 +935,9 @@ mod tests {
     fn is_loopback_covers_the_observed_spellings() {
         assert!(is_loopback("http://127.0.0.1:8791"));
         assert!(is_loopback("http://localhost:8791"));
-        assert!(!is_loopback("http://172.30.40.9:8791"));
+        // A documentation-range address (RFC 5737 TEST-NET-3): non-loopback, and not an
+        // internal-class value — the publish gate reds on those, and it is right to.
+        assert!(!is_loopback("http://203.0.113.10:8791"));
         assert!(!is_loopback("not a url"));
     }
 
