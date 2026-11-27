@@ -1,6 +1,6 @@
 name: pr-gate
 
-# The GitHub Actions PR gate (#709 phase 2). This is the PUBLIC-tree port of the merge-blocking
+# The GitHub Actions PR gate (#709 phase 2). It runs the same merge-blocking checks as the
 # jobs in `.gitlab-ci.yml`: fmt, clippy (all four scoped commands), the required test suite, the
 # MSRV floor, the seven feature-gated builds, the shipped linux-x64 musl artifact, the macOS arm64
 # artifact, and the bundle smokes that run against those artifacts.
