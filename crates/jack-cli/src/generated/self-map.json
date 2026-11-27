@@ -198,6 +198,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
         },
         {
@@ -423,6 +427,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -655,6 +663,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/judge_single_instance.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -1178,6 +1190,10 @@
         },
         {
           "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
         },
         {
@@ -1274,6 +1290,10 @@
         },
         {
           "name": "JACK_TOKEN_LEDGER",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
+        },
+        {
+          "name": "JACK_TOKEN_LEDGER",
           "path": "crates/jack-core/src/token_ledger.rs"
         },
         {
@@ -1355,6 +1375,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

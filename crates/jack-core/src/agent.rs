@@ -8574,8 +8574,19 @@ impl Agent {
         let (out, folded) = self.shape_request_inner(messages, thread, cue);
         // #675: the inner body prices the memory block while its items still exist; the fold flag
         // is only known once it has decided, so it is stamped here.
-        if let Some(facts) = self.last_shape.lock_ok().as_mut() {
-            facts.folded = folded;
+        //
+        // #703: the record is CREATED here when the inner body did not write one, rather than
+        // stamped only if it happened to exist. Three real paths reach this point with nothing
+        // written — a request below the fold budget, a **continued** fold (which reuses the cached
+        // prefix and builds no new block), and a fold whose recall came back empty — and every one
+        // of them is still assembled by this function. The blocks `append_memory_blocks` appends
+        // next have to be priced somewhere, and with no record they had nowhere to land: that is
+        // exactly how an appended SAGE recall came to be counted as `other` (#703).
+        {
+            let mut shape = self.last_shape.lock_ok();
+            shape
+                .get_or_insert_with(crate::token_ledger::ShapeFacts::default)
+                .folded = folded;
         }
         (out, folded)
     }
@@ -9115,6 +9126,32 @@ impl Agent {
         st.prefix_ids = ids.into_iter().collect();
     }
 
+    /// #703: price a block the read side appends, **by the source of its items**, into the same
+    /// record [`Self::shape_request`] opened for this request.
+    ///
+    /// Pricing has to happen here, not at the snapshot, because this is the last point where a
+    /// recalled item still exists as an item: after `attachment_with_context` it is one opaque
+    /// string with headers, and splitting it back into "recall" versus "decisions" would mean
+    /// parsing the renderer's output (the same reason `shape_request_inner` prices its own block
+    /// before rendering). Without this the appended SAGE recall — the `<memory>` delta and the
+    /// `<mid-turn-recall>` memo — reached the wire priced by nothing, and the ledger reported it
+    /// as `other` beside a `recall` of zero.
+    ///
+    /// Additive, never a replace: one request can carry several appended blocks (the tier delta
+    /// and the memo), and the fold's own block was already counted at shape time. Items are
+    /// disjoint by construction — `append_memory_blocks` filters `prefix_ids` and the per-turn
+    /// `injected` set before appending — so summing cannot double-count one item.
+    fn accrue_appended_block(&self, items: &[jack_dynmem::RecalledItem]) {
+        let (recall, decisions) = crate::token_ledger::split_recalled(items);
+        if recall == 0 && decisions == 0 {
+            return;
+        }
+        let mut shape = self.last_shape.lock_ok();
+        let facts = shape.get_or_insert_with(crate::token_ledger::ShapeFacts::default);
+        facts.recall += recall;
+        facts.decisions += decisions;
+    }
+
     /// #303 S4 / #201: the **read side**, injected on every request, fold or no fold.
     ///
     /// The tier block is the standing slots (identity first), the live pins and the done ledger —
@@ -9176,6 +9213,10 @@ impl Agent {
                     delta.len(),
                     ids.join(",")
                 ));
+                // #703: priced at the append, where `delta` is still items rather than rendered
+                // text. A non-folded request reaches here with no fold block of its own, so this
+                // is the only place its SAGE recall can be counted as recall/decisions.
+                self.accrue_appended_block(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -9235,6 +9276,9 @@ impl Agent {
                     already,
                     source_mix(&fresh)
                 ));
+                // #703: the mid-turn memo is the second appended block, and it rides the same
+                // accrual so a request carrying only recall (no tier delta) still reports it.
+                self.accrue_appended_block(&fresh);
                 out.push(memo);
             }
         }
