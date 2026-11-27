@@ -21,7 +21,7 @@
 //! # Running it
 //!
 //! `#[ignore]` because it needs a built `hunch.pyz`, which the unit-test job does not have. CI runs
-//! it explicitly after `ops/build-hunch-zipapp.sh`:
+//! it explicitly after `scripts/build-hunch-zipapp.sh`:
 //!
 //! ```text
 //! JACK_HUNCH_E2E="$CI_PROJECT_DIR/hunch.pyz" \

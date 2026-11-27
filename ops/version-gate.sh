@@ -5,13 +5,13 @@
 #   ops/version-gate.sh --self-test   # prove each check FAILS on a tree that violates it
 #
 # WHY. A version bump was a NO-OP: 10 crates hardcoded `version = "0.1.0"` instead of inheriting,
-# and `ops/release.sh` named the shipped artifact from a literal `v0.1.0-g<sha>`. Bumping the
+# and `scripts/release.sh` named the shipped artifact from a literal `v0.1.0-g<sha>`. Bumping the
 # workspace moved 5 crates, left 10, and still shipped `jack-v0.1.0-…`. Two checks make that
 # impossible:
 #
 #   1. Every crate inherits — no `crates/*/Cargo.toml` carries a hardcoded `version = "…"`.
 #      (Failed on the pre-#139 tree: 10 crates.)
-#   2. `ops/release.sh` DERIVES its version from the workspace, proven by PERTURBATION: copy the
+#   2. `scripts/release.sh` DERIVES its version from the workspace, proven by PERTURBATION: copy the
 #      tree, set `[workspace.package].version` to a sentinel, and assert release.sh's computed
 #      version follows it. A value-comparison would pass by coincidence today (the literal happens
 #      to equal the manifest); perturbation cannot. (Failed on the pre-#139 tree: the literal
@@ -83,11 +83,11 @@ artifact_sha() { # <root> <short-width>
   local root="$1" width="$2" tmp got=""
   tmp="$(mktemp -d)"
   cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
-  mkdir -p "$tmp/ops"; cp "$root/ops/release.sh" "$tmp/ops/release.sh"
+  mkdir -p "$tmp/scripts"; cp "$root/scripts/release.sh" "$tmp/scripts/release.sh"
   fake_git "$tmp" "$width"
   # The sha field is an OFF-TAG property: in a tag pipeline the environment carries CI_COMMIT_TAG,
   # and release.sh would return the tag instead of deriving a name (the #431 defect). Drop it here.
-  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash ops/release.sh --print-version 2>/dev/null || true)"
+  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash scripts/release.sh --print-version 2>/dev/null || true)"
   rm -rf "$tmp" 2>/dev/null || true
   case "$got" in *-g*) printf '%s' "${got##*-g}" ;; esac
 }
@@ -100,7 +100,7 @@ derived_version() { # <root> <describe-output|FAIL>
   local root="$1" answer="$2" tmp got=""
   tmp="$(mktemp -d)"
   cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
-  mkdir -p "$tmp/ops"; cp "$root/ops/release.sh" "$tmp/ops/release.sh"
+  mkdir -p "$tmp/scripts"; cp "$root/scripts/release.sh" "$tmp/scripts/release.sh"
   mkdir -p "$tmp/bin"
   if [ "$answer" = FAIL ]; then
     printf '#!/usr/bin/env bash\ncase " $* " in\n  *" describe "*) exit 128 ;;\n  *" rev-parse "*) printf "%s\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' "$FULL_OID" > "$tmp/bin/git"
@@ -108,7 +108,7 @@ derived_version() { # <root> <describe-output|FAIL>
     printf '#!/usr/bin/env bash\ncase " $* " in\n  *" describe "*) printf "%%s\\n" "%s" ;;\n  *" rev-parse "*) printf "%%s\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' "$answer" "$FULL_OID" > "$tmp/bin/git"
   fi
   chmod +x "$tmp/bin/git"
-  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash ops/release.sh --print-derived-version 2>/dev/null)" || got="!"
+  got="$(cd "$tmp" && PATH="$tmp/bin:$PATH" env -u CI_COMMIT_TAG bash scripts/release.sh --print-derived-version 2>/dev/null)" || got="!"
   rm -rf "$tmp" 2>/dev/null || true
   printf '%s' "$got"
 }
@@ -132,23 +132,23 @@ check_tree() {
   fi
 
   # 2. release.sh DERIVES its version — proven by perturbing the workspace version.
-  local rel="$root/ops/release.sh"
+  local rel="$root/scripts/release.sh"
   if [ ! -f "$rel" ]; then
     echo "FAIL: $rel is missing" >&2; fails=$((fails + 1))
   else
     local tmp; tmp="$(mktemp -d)"
     cp "$root/Cargo.toml" "$tmp/Cargo.toml" 2>/dev/null || true
-    mkdir -p "$tmp/ops"; cp "$rel" "$tmp/ops/release.sh"
+    mkdir -p "$tmp/scripts"; cp "$rel" "$tmp/scripts/release.sh"
     sed -i "s/^version[[:space:]]*=[[:space:]]*\"[^\"]*\"/version = \"$SENTINEL\"/" "$tmp/Cargo.toml"
     local got=""
     if [ -f "$tmp/Cargo.toml" ]; then
       # Perturbation is an OFF-TAG property (#431): on a tag release.sh returns $CI_COMMIT_TAG and
       # the sentinel never reaches the output, so the derivation check would not be exercised.
-      got="$(cd "$tmp" && env -u CI_COMMIT_TAG bash ops/release.sh --print-version 2>/dev/null || true)"
+      got="$(cd "$tmp" && env -u CI_COMMIT_TAG bash scripts/release.sh --print-version 2>/dev/null || true)"
     fi
     rm -rf "$tmp" 2>/dev/null || true
     if ! printf '%s' "$got" | grep -q "$SENTINEL"; then
-      echo "FAIL: ops/release.sh does not derive its version from [workspace.package] (#139):" >&2
+      echo "FAIL: scripts/release.sh does not derive its version from [workspace.package] (#139):" >&2
       echo "      with the workspace version set to $SENTINEL it produced '${got:-<no output>}'." >&2
       local lit; lit="$(grep -nE 'VERSION=["'"'"']?v[0-9]' "$rel" 2>/dev/null || true)"
       [ -n "$lit" ] && echo "      hardcoded literal — $lit" >&2
@@ -164,7 +164,7 @@ check_tree() {
     local want="${FULL_OID:0:$EXPECTED_SHA_WIDTH}" small large
     small="$(artifact_sha "$root" 7)"; large="$(artifact_sha "$root" 11)"
     if [ -z "$small" ] && [ -z "$large" ]; then
-      echo "FAIL: ops/release.sh emitted no -g<sha> field at all (#359); cannot verify its width." >&2
+      echo "FAIL: scripts/release.sh emitted no -g<sha> field at all (#359); cannot verify its width." >&2
       fails=$((fails + 1))
     elif [ "$small" != "$want" ] || [ "$large" != "$want" ] || [ "$small" != "$large" ]; then
       echo "FAIL: the artifact name's sha field is not a fixed width (#359):" >&2
@@ -190,17 +190,17 @@ check_tree() {
     else
       local gtmp got_clean got_tracked
       gtmp="$(mktemp -d)"
-      mkdir -p "$gtmp/ops"; cp "$rel" "$gtmp/ops/release.sh"; chmod +x "$gtmp/ops/release.sh"
+      mkdir -p "$gtmp/scripts"; cp "$rel" "$gtmp/scripts/release.sh"; chmod +x "$gtmp/scripts/release.sh"
       cp "$root/Cargo.toml" "$gtmp/Cargo.toml" 2>/dev/null || printf '[workspace.package]\nversion = "0.0.0"\n' > "$gtmp/Cargo.toml"
       printf 'tracked\n' > "$gtmp/bundle.lock"
       ( cd "$gtmp" && git init -q . && git -c user.email=gate@local -c user.name=gate \
-          add Cargo.toml bundle.lock ops/release.sh && git -c user.email=gate@local -c user.name=gate \
+          add Cargo.toml bundle.lock scripts/release.sh && git -c user.email=gate@local -c user.name=gate \
           commit -qm base ) >/dev/null 2>&1 || true
       # The build job's inputs: UNTRACKED and not gitignored. A clean tree still carrying them.
       ( cd "$gtmp" && : > sage-gui && : > hunch.pyz && : > python-runtime.tar.gz && mkdir -p .cargo )
-      got_clean="$( cd "$gtmp" && bash ops/release.sh --print-stamp 2>/dev/null || true )"
+      got_clean="$( cd "$gtmp" && bash scripts/release.sh --print-stamp 2>/dev/null || true )"
       ( cd "$gtmp" && printf 'edited\n' >> bundle.lock )
-      got_tracked="$( cd "$gtmp" && bash ops/release.sh --print-stamp 2>/dev/null || true )"
+      got_tracked="$( cd "$gtmp" && bash scripts/release.sh --print-stamp 2>/dev/null || true )"
       rm -rf "$gtmp" 2>/dev/null || true
 
       case "$got_clean" in
@@ -211,7 +211,7 @@ check_tree() {
           echo "      those are the build job's INPUTS, not uncommitted work; count only TRACKED" >&2
           echo "      changes (git status --porcelain --untracked-files=no)." >&2
           fails=$((fails + 1)) ;;
-        "") echo "FAIL: ops/release.sh --print-stamp emitted nothing (#687); the stamp is unmeasured." >&2
+        "") echo "FAIL: scripts/release.sh --print-stamp emitted nothing (#687); the stamp is unmeasured." >&2
             fails=$((fails + 1)) ;;
       esac
       case "$got_tracked" in
@@ -266,10 +266,10 @@ check_tree() {
     #     shape checks 2/3 use) could false-positive on a tag whose name contains one.
     local tgot=""
     if [ -f "$rel" ]; then
-      tgot="$(cd "$root" && bash ops/release.sh --print-version 2>/dev/null || true)"
+      tgot="$(cd "$root" && bash scripts/release.sh --print-version 2>/dev/null || true)"
     fi
     if [ "$tgot" != "$tagname" ]; then
-      echo "FAIL: on tag '$tagname', ops/release.sh --print-version must equal the tag (#431):" >&2
+      echo "FAIL: on tag '$tagname', scripts/release.sh --print-version must equal the tag (#431):" >&2
       echo "      it printed '${tgot:-<no output>}'." >&2
       echo "      the shipped artifact is named from the tag, so the seam must agree with it." >&2
       fails=$((fails + 1))
@@ -351,11 +351,11 @@ self_test() {
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
   mkroot() { # <dir> <manifest-version> <derive|literal|varshort|notag> <inherit|hardcode>
-    mkdir -p "$1/crates/jack-x/ops" "$1/ops"
+    mkdir -p "$1/crates/jack-x/ops" "$1/ops" "$1/scripts"
     printf '[workspace]\nmembers = ["crates/jack-x"]\n[workspace.package]\nversion = "%s"\n' "$2" > "$1/Cargo.toml"
     if [ "$4" = inherit ]; then printf '[package]\nname = "jack-x"\nversion.workspace = true\n' > "$1/crates/jack-x/Cargo.toml"
     else printf '[package]\nname = "jack-x"\nversion = "%s"\n' "$2" > "$1/crates/jack-x/Cargo.toml"; fi
-    fake_release "$1/ops/release.sh" "$3"
+    fake_release "$1/scripts/release.sh" "$3"
   }
 
   # --- OFF-TAG arms: CI_COMMIT_TAG UNSET (the existing contract, unchanged). -------------------

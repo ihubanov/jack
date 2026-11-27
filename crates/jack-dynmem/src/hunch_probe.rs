@@ -12,7 +12,7 @@
 //! (verified: a bundled v2.3.0 returns a payload carrying `mode`, `env` and `capabilities`).
 //!
 //! One trap cost a rediscovery, and it is Jack's, not Hunch's: the zipapp's entry point is our OWN
-//! `ops/hunch-zipapp-main.py`, which dispatches a fixed list of subcommands. It did not list
+//! `scripts/hunch-zipapp-main.py`, which dispatches a fixed list of subcommands. It did not list
 //! `probe`, so a correct v2.3.0 still fell through to the help banner and exited 2 — the upstream
 //! module was present and unreachable. Any new upstream subcommand needs an arm there. When the
 //! child genuinely has no `probe`, [`CommandProbe`] still reports [`Unsupported`] and the caller

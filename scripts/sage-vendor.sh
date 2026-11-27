@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ops/sage-vendor.sh <dest> — obtain the PINNED sage-gui for the release artifact (#147).
+# scripts/sage-vendor.sh <dest> — obtain the PINNED sage-gui for the release artifact (#147).
 #
 # SOURCING DECISION (defended in the #147 bundle MR): BUILD FROM THE PINNED UPSTREAM SOURCE by
 # default. Reasons: the binary's provenance is then VERIFIABLE — it is built AT the recorded full
@@ -8,19 +8,19 @@
 # (upstream publishes goreleaser assets; a tag can move, so a fetched asset must be pinned by a
 # recorded checksum to be as trustworthy as a source build).
 #
-#   ops/sage-vendor.sh <dest>                       # build from source at SAGE_SHA (needs go; clones
+#   scripts/sage-vendor.sh <dest>                       # build from source at SAGE_SHA (needs go; clones
 #                                                   #   SAGE_UPSTREAM unless SAGE_SRC_DIR is set)
-#   SAGE_SRC_DIR=/path/checkout ops/sage-vendor.sh <dest>
-#   ops/sage-vendor.sh <dest> --from /path/sage-gui # use a prebuilt binary (verified vs the pin)
-#   GOOS=darwin GOARCH=arm64 ops/sage-vendor.sh <dest> --cross
+#   SAGE_SRC_DIR=/path/checkout scripts/sage-vendor.sh <dest>
+#   scripts/sage-vendor.sh <dest> --from /path/sage-gui # use a prebuilt binary (verified vs the pin)
+#   GOOS=darwin GOARCH=arm64 scripts/sage-vendor.sh <dest> --cross
 #                                                   # build for ANOTHER platform (#357): verify the
 #                                                   #   pin by the tag+sha strings `-ldflags -X`
 #                                                   #   embeds, because this host cannot EXECUTE a
 #                                                   #   foreign binary. The executable check runs on
 #                                                   #   the target (bundle smoke on the mac runner).
-#   ops/sage-vendor.sh --self-test
+#   scripts/sage-vendor.sh --self-test
 #
-# The result is ALWAYS verified by ops/sage-pin-check.sh. A mismatch is fatal: no drifting node is
+# The result is ALWAYS verified by scripts/sage-pin-check.sh. A mismatch is fatal: no drifting node is
 # ever staged into the artifact.
 set -euo pipefail
 
@@ -30,7 +30,7 @@ LOCK="$ROOT/sage-version.lock"
 read_pin() { sed -n "s/^$1=//p" "$LOCK" | head -1; }
 
 verify() {
-    JACK_SAGE_BIN="$1" bash "$ROOT/ops/sage-pin-check.sh" ||
+    JACK_SAGE_BIN="$1" bash "$ROOT/scripts/sage-pin-check.sh" ||
         { echo "FAIL: $1 does not match the pin in $LOCK"; exit 1; }
 }
 
@@ -71,7 +71,7 @@ build_from_source() {
     }
     # CGO_ENABLED=0 matches upstream's goreleaser build (sage-gui is pure Go — no GUI/native deps),
     # so it builds in a plain golang image. The ldflags embed the PINNED tag + FULL sha into the
-    # binary's own `version` output, so ops/sage-pin-check.sh can confirm what it was built from
+    # binary's own `version` output, so scripts/sage-pin-check.sh can confirm what it was built from
     # (upstream's goreleaser embeds only the SHORT commit; we embed the full sha).
     local tag
     tag="$(read_pin SAGE_TAG)"
@@ -106,7 +106,7 @@ if [ "${1:-}" = "--self-test" ]; then
 fi
 
 DEST="${1:-}"
-[ -n "$DEST" ] || { echo "usage: ops/sage-vendor.sh <dest> [--from <binary>] | --self-test" >&2; exit 2; }
+[ -n "$DEST" ] || { echo "usage: scripts/sage-vendor.sh <dest> [--from <binary>] | --self-test" >&2; exit 2; }
 FROM=""
 CROSS=0
 shift

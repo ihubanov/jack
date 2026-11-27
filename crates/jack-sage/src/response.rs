@@ -357,7 +357,7 @@ impl RecallOutcome {
                 // The predicate is `query_failed`, NOT `semantic_degraded`: the latter is true on
                 // a healthy hash-lane recall, so keying on it made every empty answer from a node
                 // without a semantic embedder claim its result meant nothing (#603).
-                // Arm 4 of `ops/bundle-session-smoke.sh` accepts ONLY a record sentinel or this
+                // Arm 4 of `scripts/bundle-session-smoke.sh` accepts ONLY a record sentinel or this
                 // exact phrase; an answer carrying neither reads as "the tool said nothing", a
                 // different failure from "the store holds no such record". So the phrase must
                 // appear in BOTH arms. What must not appear in the degraded arm is the CLAIM it

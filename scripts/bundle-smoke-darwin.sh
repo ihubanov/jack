@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # macOS bundle smoke (#357) — the darwin artifact ALONE is the subject.
 #
-# Same discipline as ops/bundle-smoke.sh (#269/#272): unpack the tarball, run the TARBALL'S OWN
+# Same discipline as scripts/bundle-smoke.sh (#269/#272): unpack the tarball, run the TARBALL'S OWN
 # install.sh under `env -i`, then assert the installed tree really runs ON THIS PLATFORM. It builds
 # nothing: an artifact argument is REQUIRED, so "no artifact" fails instead of testing target/.
 #
@@ -19,8 +19,8 @@
 # that macOS actually loads.
 #
 # Usage:
-#   ops/bundle-smoke-darwin.sh <artifact.tar.gz> [--keep]
-#   ops/bundle-smoke-darwin.sh --self-test      # fabricated tarballs; no bundle, no build
+#   scripts/bundle-smoke-darwin.sh <artifact.tar.gz> [--keep]
+#   scripts/bundle-smoke-darwin.sh --self-test      # fabricated tarballs; no bundle, no build
 # Exit: 0 PASS, 1 FAIL (named step), 2 usage.
 
 set -euo pipefail
@@ -31,8 +31,8 @@ die() { say "$1"; exit "${2:-1}"; }
 
 usage() {
     printf '%s\n' \
-        "usage: ops/bundle-smoke-darwin.sh <artifact.tar.gz> [--keep]" \
-        "       ops/bundle-smoke-darwin.sh --self-test"
+        "usage: scripts/bundle-smoke-darwin.sh <artifact.tar.gz> [--keep]" \
+        "       scripts/bundle-smoke-darwin.sh --self-test"
 }
 
 # A minimal PATH, stated rather than inherited: sh/tar/install/mktemp/file live in these.

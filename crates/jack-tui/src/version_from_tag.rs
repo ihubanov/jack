@@ -32,7 +32,7 @@
 //! `build.rs` pulls in the SAME file via `#[path] mod` (so the value the build bakes in is produced
 //! by the same code, not a second parser that drifts). Nothing here touches the environment or the filesystem: [`derive_version`] turns a
 //! `git describe` line into a version and returns `None` for anything else, and the CALLERS decide
-//! what a missing tag means. In `build.rs` and `ops/release.sh` that answer is "fail loudly", not
+//! what a missing tag means. In `build.rs` and `scripts/release.sh` that answer is "fail loudly", not
 //! "print 0.2.0" — the silent fallback is the exact defect #700 exists to remove.
 
 /// Derive the version from a `git describe --tags --match 'v*.*.0' --long` line.

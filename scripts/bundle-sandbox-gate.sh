@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Shipped-bundle sandbox proof (#428, release half) — the SHIPPED binary must CONFINEE, not refuse.
 #
-#   ops/bundle-sandbox-gate.sh <artifact.tar.gz> [--keep]
-#   ops/bundle-sandbox-gate.sh --self-test
+#   scripts/bundle-sandbox-gate.sh <artifact.tar.gz> [--keep]
+#   scripts/bundle-sandbox-gate.sh --self-test
 #
-# WHY THIS EXISTS. #428 wired the native Linux backend into `Bash`, OFF by default. `ops/release.sh`
+# WHY THIS EXISTS. #428 wired the native Linux backend into `Bash`, OFF by default. `scripts/release.sh`
 # builds with `--workspace --all-features`, so `linux-sandbox` IS compiled into the shipped musl
 # artifact — but NOTHING proved it on the artifact a user installs. Every confinement assertion
 # lives in `crates/jack-tools/tests/` and `crates/jack-sandbox/tests/`, i.e. against a FRESH
@@ -272,7 +272,7 @@ assert_arms() {
     # The specific regression first: a pass-through refusal means the FEATURE is absent from the
     # shipped build. Naming it separately is the whole point of this gate.
     if printf '%s' "$per" | grep -qF -- "$NOOP_REASON"; then
-        say "RED — the shipped binary refused '$NOOP_REASON': the release build did not compile linux-sandbox (ops/release.sh must keep --all-features)"
+        say "RED — the shipped binary refused '$NOOP_REASON': the release build did not compile linux-sandbox (scripts/release.sh must keep --all-features)"
         return 1
     fi
     status="$(field "$per" status)"

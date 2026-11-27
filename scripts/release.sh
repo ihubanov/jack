@@ -19,15 +19,15 @@
 # NSS/ld-linux reference. See docs/release/packaging.md §1.2.
 #
 # Usage:
-#   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
+#   scripts/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
 #                  [--print-derived-version] [--print-stamp]
 #                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
 #                  [--hunch PATH] [--no-hunch] [--require-bundle]
 #                  [--python-runtime PATH] [--no-python-runtime]
-#   SAGE node bundling (#147): the artifact carries the pinned sage-gui, sourced by ops/sage-vendor.sh
+#   SAGE node bundling (#147): the artifact carries the pinned sage-gui, sourced by scripts/sage-vendor.sh
 #   (build from the pinned source) or --sage-gui <verified binary>. --no-sage omits it (dev only);
 #   --require-sage-bundle makes a missing node a FAILURE (the shipping path sets this). The
-#   artifact's CONTENTS are checked independently by ops/sage-bundle-gate.sh.
+#   artifact's CONTENTS are checked independently by scripts/sage-bundle-gate.sh.
 #   Bundle composition (#269): --hunch <zipapp> adds the dynmem judge; the artifact also carries
 #   sage-version.lock, bundle.lock and the check scripts that consume them, so the install can
 #   verify itself on a clean machine. --require-bundle makes an incomplete bundle a FAILURE (the
@@ -50,8 +50,7 @@
 # Output:  <out>/jack-<version>-<artifact-slug>.tar.gz  and  ...tar.gz.sha256, where the slug
 # follows the TARGET: `linux-x64` (default), `linux-arm64`, `macos-arm64`, `macos-x64` (#357).
 #
-# The packaging itself reproduces no reference behavior (plan §6.2/§13): Jack's own
-# artifact contract, pinned by docs/release/packaging.md.
+# The packaging is Jack's own artifact contract, pinned by docs/release/packaging.md.
 
 set -euo pipefail
 
@@ -65,10 +64,10 @@ TRIPLE="x86_64-unknown-linux-musl"
 OUT="$ROOT/dist"
 DO_SHA=1
 # SAGE node bundling (#147). The artifact MUST carry the pinned node, else install.sh's
-# `$SRCDIR/sage-gui` branch is unreachable and Jack ships brainless. Sourced by ops/sage-vendor.sh
+# `$SRCDIR/sage-gui` branch is unreachable and Jack ships brainless. Sourced by scripts/sage-vendor.sh
 # (build from the pinned source, or --sage-gui <verified binary>). A missing node WARNS by default;
 # the SHIPPING path sets --require-sage-bundle (or JACK_REQUIRE_SAGE_BUNDLE=1) to FAIL, and
-# ops/sage-bundle-gate.sh independently inspects the artifact's contents.
+# scripts/sage-bundle-gate.sh independently inspects the artifact's contents.
 SAGE_GUI="${JACK_SAGE_GUI:-}"
 NO_SAGE=0
 REQUIRE_SAGE="${JACK_REQUIRE_SAGE_BUNDLE:-0}"
@@ -411,21 +410,25 @@ for extra in LICENSE NOTICE; do
 done
 
 # --- the bundle's OWN record and checks (#269) ------------------------------------------
-# Both locks, and the check scripts that consume them. `ops/` is excluded from the publish
-# export, so without this the installer on a clean machine cannot verify anything it just
-# installed — the exact gap this artifact exists to close.
+# Both locks, and the check scripts that consume them. The check scripts live in scripts/
+# (public), but their ARTIFACT-side home stays ops/ (see the stage loop below), so an installer
+# with no git checkout can still verify what it just installed — the gap this artifact closes.
 install -m 0644 "$ROOT/sage-version.lock" "$STAGE/sage-version.lock"
 # bundle.lock is staged at the END, and ONLY when the bundle is complete: its mere presence
 # switches install.sh into "every member is mandatory" mode. A half-built artifact carrying it
 # would refuse to install (correctly) and red install-smoke for a reason nobody can act on.
 BUNDLE_OPS_OK=1
+# SOURCE is scripts/ (repo side, public since #709 p2); DESTINATION is ops/ (artifact side).
+# The artifact-internal path is a CONTRACT with already-shipped bundles and with install.sh's
+# lookups, so it does not follow the repo move: moving it here would strand every installed and
+# in-flight tarball. install.sh accepts both locations for the repo-checkout case.
 mkdir -p "$STAGE/ops"
 for script in sage-pin-check.sh bundle-pin-check.sh bundle-health-check.sh; do
-    if [ -f "$ROOT/ops/$script" ]; then
-        install -m 0755 "$ROOT/ops/$script" "$STAGE/ops/$script"
+    if [ -f "$ROOT/scripts/$script" ]; then
+        install -m 0755 "$ROOT/scripts/$script" "$STAGE/ops/$script"
     else
         BUNDLE_OPS_OK=0
-        echo "release: WARNING: ops/$script missing — the bundle cannot be completed without it" >&2
+        echo "release: WARNING: scripts/$script missing — the bundle cannot be completed without it" >&2
     fi
 done
 
@@ -450,10 +453,10 @@ if [ "$NO_SAGE" = 1 ]; then
     echo "release: --no-sage: the artifact will NOT contain sage-gui (dev build only)" >&2
 elif [ -n "$SAGE_GUI" ]; then
     install -m 0755 "$SAGE_GUI" "$GUI_DEST"
-    JACK_SAGE_BIN="$GUI_DEST" bash "$ROOT/ops/sage-pin-check.sh" ||
+    JACK_SAGE_BIN="$GUI_DEST" bash "$ROOT/scripts/sage-pin-check.sh" ||
         { echo "release: ERROR: --sage-gui does not match sage-version.lock" >&2; exit 1; }
     echo "release: bundled sage-gui from $SAGE_GUI"
-elif bash "$ROOT/ops/sage-vendor.sh" "$GUI_DEST"; then
+elif bash "$ROOT/scripts/sage-vendor.sh" "$GUI_DEST"; then
     echo "release: bundled the pinned sage-gui (built from source at the pinned sha)"
 else
     WARN="release: WARNING: no sage-gui bundled — the artifact installs with NO SAGE node. Provide a Go toolchain, or --sage-gui <verified binary>."
@@ -566,7 +569,7 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         # TRACE-DRIVEN PRUNE (#516 follow-up). The previous hard-coded set under-matched this
         # layout (it removed 5,888 KiB of 226,664 KiB). The set below is deleted ONLY when the
         # Hunch self-test import trace proves nothing under it is loaded: the bundled interpreter
-        # runs `hunch.pyz --selftest` in-process (ops/python-import-trace.py) and dumps every
+        # runs `hunch.pyz --selftest` in-process (scripts/python-import-trace.py) and dumps every
         # `sys.modules[...].__file__`. `-I` keeps the trace hermetic (no host user site-packages)
         # and `-B` stops bytecode writes into the tree, which the deterministic re-pack forbids.
         #
@@ -609,7 +612,7 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         PY_TRACE_ERR="$PY_WORK/.import-trace.err"
         PY_TRACE_RC=0
         TRACE_ROOT="$PY_WORK/python" "$PY_WORK/python/bin/python3" -I -B \
-            "$ROOT/ops/python-import-trace.py" "$STAGE/hunch.pyz" --selftest \
+            "$ROOT/scripts/python-import-trace.py" "$STAGE/hunch.pyz" --selftest \
             > "$PY_TRACE" 2> "$PY_TRACE_ERR" || PY_TRACE_RC=$?
         [ "$PY_TRACE_RC" -eq 0 ] || {
             echo "release: ERROR: hunch --selftest failed under the bundled interpreter (rc=$PY_TRACE_RC) — refusing to prune a runtime that cannot run the judge (#516)" >&2
@@ -796,7 +799,7 @@ if [ "$BUNDLE_COMPLETE" = 1 ]; then
         # while leaving the upstream PYTHON_RUNTIME_SHA256 untouched as the pin of record (#516).
         {
             cat "$ROOT/bundle.lock"
-            printf '\n# Generated by ops/release.sh (#516): sha256 of the PRUNED python-runtime.tar.gz\n'
+            printf '\n# Generated by scripts/release.sh (#516): sha256 of the PRUNED python-runtime.tar.gz\n'
             printf '# actually shipped in this artifact. PYTHON_RUNTIME_SHA256 above pins the upstream asset.\n'
             printf 'PYTHON_RUNTIME_STAGED_SHA256=%s\n' "$PY_STAGED_SHA"
         } > "$STAGE/bundle.lock"

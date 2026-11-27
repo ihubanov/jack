@@ -61,7 +61,7 @@ rule naming a path the tree always has. A check that stops at the subset test re
 (measured: the trailing-catch-all shape and the `.cargo-job` `exists:` shape, 2026-10-21).
 
 That last clause is why this is not satisfied by "they look similar": `install-smoke` COPIED
-build's `changes:` list and then drifted (it added `ops/install-smoke-bootstrap.sh`), so a commit
+build's `changes:` list and then drifted (it added `scripts/install-smoke-bootstrap.sh`), so a commit
 touching only that file creates `install-smoke` with no `build` — the same uncreatable pipeline,
 armed and waiting. A copy of a rule list is a second source of truth; the shared anchor is one.
 

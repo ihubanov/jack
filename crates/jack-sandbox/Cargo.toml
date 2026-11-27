@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 # stays dependency-light (plan §6.3 lists the sandbox backend as the heaviest platform risk).
 # It stays behind `linux-sandbox`, not yet promoted to the default (M2/#44 did not promote it).
 #
-# TARGET-SCOPED as well as feature-gated (#357): `ops/release.sh` builds with
+# TARGET-SCOPED as well as feature-gated (#357): `scripts/release.sh` builds with
 # `--workspace --all-features`, which enables `linux-sandbox` on EVERY host. These crates are
 # Linux-only — `seccompiler` has no target gating of its own and fails to compile against
 # darwin `libc` (no SECCOMP_*, no `prctl`, `c_long` width differs) — so declaring them

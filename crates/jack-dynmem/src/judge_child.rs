@@ -786,7 +786,7 @@ impl LibraryTransport {
     /// Carry the session's configured model (#272). The record's decision is *"model from the
     /// session's own config"*, so when the judge override named nothing the managed file names the
     /// session's model instead of leaving the child model-less — which measurably produces no
-    /// constrained call at all (`ops/bundle-session-smoke.sh` arm 6 cells: child + managed config
+    /// constrained call at all (`scripts/bundle-session-smoke.sh` arm 6 cells: child + managed config
     /// with no model ⇒ 0 `JUDGED`; the identical turn with the model ⇒ 3, in ~6s). A blank value is
     /// absent, and an explicit [`JudgeConfig::model`] always wins.
     #[must_use]

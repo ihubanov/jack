@@ -26,7 +26,7 @@ base_url    = "http://host.docker.internal:8081"
 
 Put this directory on `PYTHONPATH` (or copy `jack_agent.py` next to the job file) so the
 import path resolves. The container must be `linux/amd64` — the Jack binary is built
-`x86_64-unknown-linux-musl` by `ops/release.sh`. On an arm64 Mac that means the task image
+`x86_64-unknown-linux-musl` by `scripts/release.sh`. On an arm64 Mac that means the task image
 runs under emulation.
 
 ## The in-container deadline (#621)

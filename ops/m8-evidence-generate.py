@@ -24,7 +24,7 @@ present. `ci_wiring_ok()` gates that wiring.
 **ON A TAG THE COMMITTED ARTIFACT TRIO IS UNSATISFIABLE (#431), so the tag path changes its truth
 source for that axis only.** `derive()` records `artifact_source_sha = $CI_COMMIT_SHA`, and the
 evidence is committed IN that commit — a SHA-1 fixed point no commit can contain; and
-`ops/release.sh` names the tag artifact deterministically but `tar -czf` is not byte-reproducible, so
+`scripts/release.sh` names the tag artifact deterministically but `tar -czf` is not byte-reproducible, so
 `artifact_sha256` cannot be known before the build either. Therefore, on a tag this script compares
 the **git pair against the committed file** (exactly as `--only git` does) and the **three artifact
 keys against the tag's OWN pipeline artifact**: deterministic name vs the tarball `release.sh` wrote,
@@ -97,7 +97,7 @@ HEADER = """# #97 clean-container gate — last PASS evidence. REGENERATED, not 
 """
 
 # Axis 1: the release surface whose newest change `gate_sha` must descend from.
-SUBJECT_FILES = ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing"]
+SUBJECT_FILES = ["install.sh", "bootstrap.sh", "scripts/release.sh", "Cargo.toml", "licensing"]
 # Axis 2: the gate runner whose newest commit is the `gate_runner_sha` value.
 RUNNER_FILES = ["ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh"]
 # The five fields this script owns. `nonce`, `container_image` (both MEASURED by the gate — see
@@ -146,7 +146,7 @@ def shipping_pipeline() -> bool:
     """Is THIS pipeline the one whose artifact SHIPS (the default branch, a tag, or a local run)?
 
     The artifact-bound fields describe the SHIPPING artifact. A branch/MR pipeline rebuilds the
-    tarball from its OWN commit (`version = v<ver>-g<short-sha>`, ops/release.sh:92), so its artifact
+    tarball from its OWN commit (`version = v<ver>-g<short-sha>`, scripts/release.sh:92), so its artifact
     is a throwaway that can NEVER equal the committed one — comparing it there would red every code
     MR, which is the wall #196 removed. Only the default branch and tags produce the artifact the
     evidence is about; everywhere else the check is the git-derived fields alone.
@@ -266,7 +266,7 @@ GIT_AXES = ("gate_sha", "gate_runner_sha")
 # The ARTIFACT AXIS, in the only form that is satisfiable on a TAG (#431): the claim is asserted
 # against the pipeline's OWN release product, not the committed trio.
 ART_AXES = ("artifact", "artifact_sha256", "artifact_source_sha")
-# `ops/release.sh`'s default target is x86_64-unknown-linux-musl, whose slug is "linux-x64"
+# `scripts/release.sh`'s default target is x86_64-unknown-linux-musl, whose slug is "linux-x64"
 # (`artifact_slug()` there); `build` is the only release job a tag creates, and it uses that default.
 TAG_ARTIFACT_SLUG = "linux-x64"
 

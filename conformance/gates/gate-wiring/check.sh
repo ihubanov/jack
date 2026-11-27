@@ -20,8 +20,8 @@
 # to spot than the original, because the check is green and specific. Enumerate the CLASS, not the
 # instance that prompted you.
 #
-# So the invariant, mechanically: every directory under conformance/gates/ AND every ops/*gate*
-# script must be named in `.gitlab-ci.yml`, or declared in `manual-only.txt` WITH A REASON. A new
+# So the invariant, mechanically: every directory under conformance/gates/ AND every `*gate*`
+# script under ops/ or scripts/ must be named in `.gitlab-ci.yml`, or declared in `manual-only.txt` WITH A REASON. A new
 # gate that nothing runs FAILS this check at the moment it is added.
 #
 #   check.sh              # PASS(0) / FAIL(1)
@@ -81,10 +81,14 @@ _scan() {
         grep -E '^[[:space:]]*exec[[:space:]]' "$1" 2>/dev/null \
             | grep -oE 'conformance/gates/[A-Za-z0-9_.-]+' | head -1 | sed 's|^conformance/||'
     }
-    # #203: ops/*gate* scripts are gates too.
-    for f in "$root"/ops/*gate*.sh "$root"/ops/*gate*.py; do
+    # #203: ops/*gate* scripts are gates too. #709 p2 moved the artifact/smoke gates to
+    # scripts/, so that root is enumerated as well — otherwise the move would silently drop
+    # bundle-install-gate.sh and bundle-sandbox-gate.sh from this invariant, which is exactly
+    # the one-of-two-places defect the #203 widening exists to prevent.
+    for f in "$root"/ops/*gate*.sh "$root"/ops/*gate*.py \
+             "$root"/scripts/*gate*.sh "$root"/scripts/*gate*.py; do
         [ -e "$f" ] || continue
-        rel="ops/$(basename "$f")"
+        rel="${f#"$root"/}"
         found=$((found + 1))
         if grep -q "$(basename "$f")" "$ci"; then
             echo "  ok        $rel is run by $CI_REL"

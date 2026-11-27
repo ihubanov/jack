@@ -11,7 +11,7 @@
 # and ops/ip-provenance-gate.sh resolved as a thin alias of a target CI already runs), not
 # because the reason got easier to write. `ops/plugin-confinement-gate.sh` (#161) left the list the
 # same way — it is now run by the `plugin-confinement` job over the shipped artifact.
-# `ops/bundle-install-gate.sh` (#82) left the list the same way: the `bundle-install-gate-selftest`
+# `scripts/bundle-install-gate.sh` (#82) left the list the same way: the `bundle-install-gate-selftest`
 # job now runs its `--self-test`, including the fail-clean arm against the shipped install.sh. The
 # one entry below names a measured obstacle.
 ops/m3-mcp-gate.sh                # needs the LIVE gateway (JACK_BASE_URL + JACK_MODEL) and npx; the shared runner gets 403 from the endpoint (#198). Hand-run for M3 evidence.

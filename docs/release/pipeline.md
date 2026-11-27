@@ -3,7 +3,7 @@
 The CI that turns a tagged commit into **one shippable artifact**, and the jobs that prove it.
 
 ```
-build ──▶ dist/jack-<version>-linux-x64.tar.gz (+ .sha256)      [packaging: ops/release.sh, #99]
+build ──▶ dist/jack-<version>-linux-x64.tar.gz (+ .sha256)      [packaging: scripts/release.sh, #99]
            │
            ├─▶ install-smoke   installs + runs it with NO cargo/rustc on PATH, ldd = static
            └─▶ publish         (tags only) uploads it to the generic package registry
@@ -13,7 +13,7 @@ build ──▶ dist/jack-<version>-linux-x64.tar.gz (+ .sha256)      [packaging
 
 | Job | When | What |
 |---|---|---|
-| `build` | default branch, tags, or an MR that changes a packaging input | `bash ops/release.sh --out dist` → the tarball + digest |
+| `build` | default branch, tags, or an MR that changes a packaging input | `bash scripts/release.sh --out dist` → the tarball + digest |
 | `install-smoke` | same rules as `build` | extracts the tarball, runs `install.sh`, runs `jack --version` under `env -i` (no toolchain), asserts `ldd` = not dynamic |
 | `publish` | **tags only** | uploads the tarball + `.sha256` to the **generic package registry** |
 
@@ -54,7 +54,7 @@ The registry fetch itself was exercised against the **real** registry once, with
 
 ## Relationship to #97 and #99
 
-- **#99** owns the *packaging* (`install.sh`, `ops/release.sh`, the tarball layout). This
+- **#99** owns the *packaging* (`install.sh`, `scripts/release.sh`, the tarball layout). This
   pipeline consumes it — it does not reimplement it.
 - **#97** is the authoritative clean-container gate (a real `debian:bookworm-slim`, no
   toolchain ever installed). `install-smoke` is the cheap in-repo proxy so a broken tarball is

@@ -2517,7 +2517,7 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The version the `sage-gui` binary reports about **itself** (`sage-gui version`), or `None` when
 /// it cannot be run or does not answer within [`VERSION_PROBE_TIMEOUT`].
 ///
-/// #695 needs this to decide whether a start is an UPGRADE: the same call `ops/sage-pin-check.sh`
+/// #695 needs this to decide whether a start is an UPGRADE: the same call `scripts/sage-pin-check.sh`
 /// makes, so the version recorded here is the one the pin gate already trusts.
 fn node_binary_version(bin: &Path) -> Option<String> {
     probe_version(bin, VERSION_PROBE_TIMEOUT)

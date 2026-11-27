@@ -8,7 +8,7 @@
 #
 # That anchor is a claim about BYTE POSITION, and the trace is a MERGED stream: libtest's own
 # stdout and the raw fd-2 `witness()` output of the tests under it land in the same file
-# (`stderr=subprocess.STDOUT` in `ops/ci-test-integrity.py`). libtest announces a test before it
+# (`stderr=subprocess.STDOUT` in `scripts/ci-test-integrity.py`). libtest announces a test before it
 # runs — `test <name> ... ` with NO newline — and the test body then writes its witness. Those are
 # separate syscalls from separate threads, so the order is not fixed. On pipeline 10539 (job
 # 254048) the witness's payload, libtest's `test ...` prefix and the witness's own `\n` landed as

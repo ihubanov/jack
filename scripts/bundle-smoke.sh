@@ -9,14 +9,15 @@
 #   2. run the TARBALL'S OWN install.sh, offline (sibling binaries, no network);
 #   3. assert every component landed (jack, sage-gui, hunch.pyz, the jack-hunch shim);
 #   4. run the TARBALL'S OWN ops/bundle-health-check.sh against the installed prefix —
-#      the check that install.sh could not reach before #269 because ops/ was never shipped.
+#      the check install.sh could not reach before #269. The member's ARTIFACT path is `ops/`
+#      (a contract with shipped tarballs); its repo source is `scripts/bundle-health-check.sh`.
 #
 # This script is the job body slice A wires into CI (#270); it never edits .gitlab-ci.yml.
 # It builds nothing: an artifact argument is REQUIRED, so "no artifact" fails instead of
 # silently testing this host's target/ tree.
 #
 # Usage:
-#   ops/bundle-smoke.sh <artifact.tar.gz> [--keep]
+#   scripts/bundle-smoke.sh <artifact.tar.gz> [--keep]
 #
 # Env: JACK_BUNDLE_ARTIFACT (alternative to the positional argument)
 # Exit: 0 PASS, 1 FAIL (named step), 2 usage.

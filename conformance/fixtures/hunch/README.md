@@ -16,7 +16,7 @@ it cannot reproduce.
 
 The archive must be the real pin (`HUNCH_TAG=v2.1.0`, `HUNCH_SHA=ebf19740…` in `bundle.lock`).
 There is no prebuilt pyz upstream; take CI's `hunch-zipapp` artifact (or build it on the Jetson
-with `ops/build-hunch-zipapp.sh` — never on the laptop).
+with `scripts/build-hunch-zipapp.sh` — never on the laptop).
 
 ```sh
 # CI: hunch-zipapp job artifact -> hunch.pyz, then from the repo root:

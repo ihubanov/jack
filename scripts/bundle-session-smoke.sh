@@ -34,7 +34,7 @@
 # The token `SMOKE ARM <n>` names the SECTION, not a claim: a red then says which stage failed.
 #
 # Usage:
-#   ops/bundle-session-smoke.sh <artifact.tar.gz> [--keep]
+#   scripts/bundle-session-smoke.sh <artifact.tar.gz> [--keep]
 #
 # Env: JACK_BUNDLE_ARTIFACT   alternative to the positional argument
 #      SMOKE_TOKEN_LOG        token log (default ${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log)
@@ -402,7 +402,7 @@ pass_arm
 
 # The managed config is the #224 contract: paths in env, behaviour in the file. `base_url` and
 # `mode` survive jack's own rewrite (crates/jack-dynmem/src/judge_child.rs:140-171 only touches
-# `model`/`ref`), and hunch.pyz reads both from it (ops/hunch-zipapp-main.py:291-297, :301-303).
+# `model`/`ref`), and hunch.pyz reads both from it (scripts/hunch-zipapp-main.py:291-297, :301-303).
 write_managed() {
     cat > "$1" <<JSON
 {"model": "smoke-model", "ref": "smoke", "mode": "one_token", "base_url": "$2"}

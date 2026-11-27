@@ -505,10 +505,10 @@ async fn a_research_answer_with_no_change_is_not_blocked() {
             .with_script(tool_turn(
                 "c1",
                 "Bash",
-                bash("grep -n 'archive' ops/release.sh"),
+                bash("grep -n 'archive' scripts/release.sh"),
             ))
             .with_script(text_turn(
-                "The gate rejects it because the archive is unsigned; ops/release.sh:41 requires a \
+                "The gate rejects it because the archive is unsigned; scripts/release.sh:41 requires a \
                  signature.",
             )),
     );
@@ -661,7 +661,7 @@ async fn a_zero_tool_answer_with_no_criteria_concludes_unsteered() {
     // empty array as "this request names nothing checkable", not as a failure — and code must then
     // conclude. Asserted here because no row reached the zero-tool path before this one.
     let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn(
-        "The gate rejects the archive because it is unsigned; see ops/release.sh:41.",
+        "The gate rejects the archive because it is unsigned; see scripts/release.sh:41.",
     )));
     let deriver = ScriptedDeriver::scripted(vec![Some(Vec::new())]);
     let recorder = Recorder::default();

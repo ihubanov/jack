@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Bundle health check (#269 A3, #272) — does an INSTALLED bundle actually WORK?
 #
-# Shipped INSIDE the release artifact under `ops/`, because `ops/` is excluded from the GitHub
-# export: from a clone `install.sh` could never find a checker (#269's own defect). In the
-# artifact the checker sits next to `bundle.lock`, `sage-version.lock` and the installed tree.
+# This script lives in `scripts/` (public since #709 p2) and is STAGED into the release artifact
+# under `ops/` — that artifact-internal path is the contract with install.sh and with already
+# shipped tarballs, so it does not follow the repo move. In the artifact the checker sits next to
+# `bundle.lock`, `sage-version.lock` and the installed tree.
 #
 # Checks, IN ORDER, naming the failing component:
 #   1. jack      — `jack --version` runs and prints something
@@ -16,8 +17,8 @@
 # "a hunch built from another commit turns the install RED, with the component named" acceptance.
 #
 # Usage:
-#   ops/bundle-health-check.sh [--prefix DIR]
-#   ops/bundle-health-check.sh --self-test    # CI-safe: stub components + pin files, no bundle
+#   scripts/bundle-health-check.sh [--prefix DIR]
+#   scripts/bundle-health-check.sh --self-test    # CI-safe: stub components + pin files, no bundle
 #
 # Env: PREFIX (default ~/.local), JACK_BIN, JACK_SAGE_BIN, JACK_HUNCH
 # Exit: 0 healthy, 1 a named component failed, 2 usage, 3 INDETERMINATE (no bundle installed)
