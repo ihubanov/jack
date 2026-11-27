@@ -1060,6 +1060,58 @@ fn read_tail(path: &Path) -> String {
     lines[skip..].join("\n")
 }
 
+/// #696: one look that has been handed to the observer and whose answer has not arrived yet.
+///
+/// The request is kept alongside the handle because the model's note and the debug line are both
+/// built from the observation the judgement was made on — not from a later snapshot, which by then
+/// describes output the judge never saw.
+struct InFlight {
+    look: crate::observe::Look,
+    request: crate::observe::ObserveRequest,
+}
+
+/// #696: log one look's decision and turn it into the note the model will read.
+///
+/// Logged whether or not it acted: an abort that cannot be accounted for is indistinguishable from
+/// a bug, and #696's whole point is accounting. Called with the request the look was ASKED with, so
+/// a steer's note quotes the output the judgement was actually made on.
+fn log_look(
+    action: &crate::observe::Action,
+    request: &crate::observe::ObserveRequest,
+) -> Option<String> {
+    jack_provider::debug::log(&format!(
+        "jack-bash-observe: look={} elapsed_ms={} bytes_since={} since_line_ms={} \
+         repeating={} -> {}",
+        request.observation.look,
+        request.observation.elapsed.as_millis(),
+        request.observation.bytes_since_last_look,
+        request.observation.since_new_line.as_millis(),
+        request.observation.repeating,
+        match action {
+            crate::observe::Action::Continue => "continue".to_string(),
+            crate::observe::Action::Abort => "abort".to_string(),
+            crate::observe::Action::Steer(why) => format!("steer({why})"),
+        }
+    ));
+    match action {
+        crate::observe::Action::Steer(why) => Some(request.steer_note(why)),
+        _ => None,
+    }
+}
+
+/// #696: record a look that was taken and then decided nothing, because the call ended first.
+///
+/// Every look the schedule fires leaves exactly one line in the debug sink: an answered one says
+/// what it decided, and this says plainly that it was abandoned rather than silently vanishing. An
+/// abandoned look is [`crate::observe::Action::Continue`] — the fail-safe — so no decision is lost
+/// that the observer had actually reached.
+fn log_abandoned(pending: &InFlight) {
+    jack_provider::debug::log(&format!(
+        "jack-bash-observe: look={} abandoned (the call ended first) -> continue",
+        pending.request.observation.look
+    ));
+}
+
 /// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
 /// timeout.
 #[allow(clippy::too_many_arguments)]
@@ -1228,7 +1280,43 @@ fn run(
     // the whole process group is signalled — a cancelled helper must not finish (or reach) a
     // write and push after the lead stopped it.
     let mut stopped_by_caller = false;
+    // #696: the look that has been asked and whose answer has not arrived yet — at most one at a
+    // time, so the schedule keeps its serial shape (a look is only ever taken after the previous
+    // answer came back).
+    let mut pending: Option<InFlight> = None;
     let status = loop {
+        // #696: a look that was asked on an earlier iteration may have answered. Polled FIRST and
+        // WITHOUT waiting, which is the whole point of asking asynchronously: the child is still
+        // reaped and its output still read on this iteration however long the judge takes. It is
+        // also polled BEFORE the exit checks, so an `Abort` that arrived while the child was
+        // finishing is applied instead of being lost behind the exit — which is the decision the
+        // synchronous version would have reached too, having asked the same question at the same
+        // moment on the schedule.
+        //
+        // `take` owns the in-flight look for the length of the check and puts it back when the
+        // answer has still not arrived.
+        if let Some(mut in_flight) = pending.take() {
+            if let Some(action) = in_flight.look.take() {
+                // Logged against the request the look was ASKED with, so a steer's note quotes the
+                // output the judgement was actually made on.
+                let note = log_look(&action, &in_flight.request);
+                match action {
+                    crate::observe::Action::Continue => {}
+                    _ => {
+                        let _ = child.kill();
+                        #[cfg(unix)]
+                        kill_group(group);
+                        let _ = child.wait();
+                        #[cfg(unix)]
+                        wait_for_group_exit(group);
+                        observed = Some(note);
+                        break None;
+                    }
+                }
+            } else {
+                pending = Some(in_flight);
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
@@ -1258,7 +1346,12 @@ fn run(
                 // #696: a look is due. Checked AFTER the wall clock so the two can never disagree
                 // about which one fired on the same iteration — a call already out of time is
                 // reported as a timeout, never as an observer decision.
-                if let (Some(due), Some(tail)) = (next_look, live.as_ref()) {
+                //
+                // One look is in flight at a time, so a due look waits for an unanswered one to
+                // return first. That keeps the serial shape the schedule was designed around: a
+                // look can only be asked after the previous answer arrived, never on top of it.
+                if let (Some(due), Some(tail), None) = (next_look, live.as_ref(), pending.as_ref())
+                {
                     if Instant::now() >= due {
                         // Snapshot OUTSIDE the lock: the drain threads must never wait on a judge
                         // call, and the observer must never hold a lock it could deadlock on.
@@ -1291,51 +1384,19 @@ fn run(
                                 repeating,
                             },
                         };
+                        // Counted at the moment the look is TAKEN — the bytes the observer is told
+                        // about and the total later looks are measured against are the same
+                        // snapshot, even though the answer arrives some time afterwards.
                         last_look_bytes = total;
-                        // FAIL SAFE: every way the observer can fail to answer — none wired,
-                        // unreachable, timed out — is `Continue`. The wall-clock deadline above
-                        // remains the hard ceiling whatever this returns.
-                        let action = observer
-                            .as_ref()
-                            .map_or(crate::observe::Action::Continue, |observer| {
-                                observer.look(&request)
-                            });
-                        // Logged whether or not it acted: an abort that cannot be accounted for is
-                        // indistinguishable from a bug, and #696's whole point is accounting.
-                        jack_provider::debug::log(&format!(
-                            "jack-bash-observe: look={} elapsed_ms={} bytes_since={} since_line_ms={} \
-                             repeating={} -> {}",
-                            request.observation.look,
-                            request.observation.elapsed.as_millis(),
-                            request.observation.bytes_since_last_look,
-                            request.observation.since_new_line.as_millis(),
-                            request.observation.repeating,
-                            match &action {
-                                crate::observe::Action::Continue => "continue".to_string(),
-                                crate::observe::Action::Abort => "abort".to_string(),
-                                crate::observe::Action::Steer(why) => format!("steer({why})"),
-                            }
-                        ));
-                        // The note is computed BEFORE the action is consumed, so the steer text is
-                        // built from the observation this look actually saw. Matching `action`
-                        // twice would move it once and then read it after the move.
-                        let note = match &action {
-                            crate::observe::Action::Steer(why) => Some(request.steer_note(why)),
-                            _ => None,
-                        };
-                        match action {
-                            crate::observe::Action::Continue => {}
-                            _ => {
-                                let _ = child.kill();
-                                #[cfg(unix)]
-                                kill_group(group);
-                                let _ = child.wait();
-                                #[cfg(unix)]
-                                wait_for_group_exit(group);
-                                observed = Some(note);
-                                break None;
-                            }
-                        }
+                        // Asked on its own thread: same observer, same request, same
+                        // continue/abort/steer semantics — only the thread it runs on differs, so
+                        // the reaping above never waits for a judgement. FAIL SAFE is unchanged:
+                        // none wired, unreachable, timed out, or panicked all mean `Continue`, and
+                        // the wall-clock deadline above remains the hard ceiling.
+                        pending = Some(InFlight {
+                            look: crate::observe::ask_async(observer.clone(), request.clone()),
+                            request,
+                        });
                         // Schedule the next look, backing off; `None` once the wall clock would
                         // end the call first, which stops this loop scheduling pointless work.
                         next_look = crate::observe::look_at(look + 1, look_first, timeout)
@@ -1354,6 +1415,15 @@ fn run(
             }
         }
     };
+
+    // #696: a look that was asked and never answered before the call ended decided nothing. It is
+    // recorded rather than silently dropped, so every look the schedule fired leaves exactly one
+    // line: an answered one says what it decided, this one says it was abandoned. The observer
+    // thread is left to finish on its own — its send finds the channel closed — which is the same
+    // treatment a look had when its own timeout expired, and it never blocks this return.
+    if let Some(in_flight) = pending.take() {
+        log_abandoned(&in_flight);
+    }
 
     // #396: BOUNDED drain. EOF normally arrives the instant the shell exits; it never arrives when
     // a descendant inherited the pipe. Waiting on `recv()` there blocked the tool call — and with it
@@ -2874,6 +2944,144 @@ mod tests {
                 .pop_front()
                 .unwrap_or(crate::observe::Action::Continue)
         }
+    }
+
+    /// #696: an observer that THINKS for `after` before answering — the shape of a real judge,
+    /// which is a network round trip rather than an instant. This is what makes the cost of an
+    /// inline look measurable: the wait loop used to be unable to reap its child for this long.
+    struct Slow {
+        after: Duration,
+        action: crate::observe::Action,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Slow {
+        fn new(after: Duration, action: crate::observe::Action) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                after,
+                action,
+                looks: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn looks(&self) -> usize {
+            self.looks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::observe::OutputObserver for Slow {
+        fn look(&self, _request: &crate::observe::ObserveRequest) -> crate::observe::Action {
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.after);
+            self.action.clone()
+        }
+    }
+
+    /// #696: the cost this change removes. A call that finishes WHILE the judge is still thinking
+    /// must not wait for that judgement, and must not be ended by it either.
+    ///
+    /// The scheduling is unchanged — the look is taken on the same backing-off schedule — so the
+    /// only thing under test is where the judge call happens. Inline, this call cannot return before
+    /// the observer's `after` elapses (the wait loop was blocked inside it), and the `Abort` it then
+    /// answers is applied to a command that had already exited: the model gets "stopped after" for a
+    /// call that in fact succeeded. With the look asked asynchronously the child is reaped on the
+    /// next poll, the call returns at its own exit, and the judgement that arrived too late is not
+    /// applied to it.
+    #[tokio::test]
+    async fn a_call_that_finishes_mid_look_does_not_wait_for_the_judge() {
+        // Far longer than the command lives, so any wait for it is unmistakable.
+        let judge_takes = Duration::from_secs(2);
+        let observer = Slow::new(judge_takes, crate::observe::Action::Abort);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let started = Instant::now();
+        let out = bash
+            .call(json!({ "command": "sleep 0.25; echo finished" }), &ctx())
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(stdout.contains("finished"), "{stdout}");
+            }
+            other => panic!("a late judgement ended a call that had finished: {other:?}"),
+        }
+        // The look really was taken (the case is not vacuous), and the call still returned without
+        // waiting for it: a synchronous look could not return inside its own thinking time.
+        assert_eq!(observer.looks(), 1, "the scheduled look was never taken");
+        assert!(
+            elapsed < judge_takes,
+            "the call waited for the judge: {elapsed:?} (the judge takes {judge_takes:?})"
+        );
+    }
+
+    /// #696: an `Abort` is still ACTED ON while the command is running — the asynchronous look
+    /// changed when the judge is asked, not what is done with its answer.
+    #[tokio::test]
+    async fn an_abort_that_arrives_while_the_command_runs_is_applied() {
+        let observer = Slow::new(Duration::from_millis(200), crate::observe::Action::Abort);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(50));
+        let started = Instant::now();
+        let out = bash
+            .call(
+                json!({ "command": "echo started; until false; do sleep 0.05; done" }),
+                &ctx(),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("stopped after"),
+                    "the failure does not say it was stopped: {message}"
+                );
+                assert!(
+                    message.contains("started"),
+                    "output produced before the abort was dropped: {message}"
+                );
+            }
+            other => panic!("an endless loop was not aborted: {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the abort did not fire promptly: {elapsed:?}"
+        );
+    }
+
+    /// #696: a command that keeps producing output while a SLOW judge is deciding still runs to
+    /// completion, and its output is still collected.
+    ///
+    /// This is the "does not finish mid-look" case, where the asynchronous look must behave exactly
+    /// as the inline one did: the look is answered while the command is still running, the answer is
+    /// `Continue`, and nothing about the call is disturbed by the judge's latency.
+    #[tokio::test]
+    async fn a_slow_judge_does_not_disturb_a_running_command() {
+        let observer = Slow::new(Duration::from_millis(150), crate::observe::Action::Continue);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(
+                json!({ "command": "echo one; sleep 0.2; echo two; sleep 0.2; echo three" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        // The command outlives its first look by enough to be sure the look was answered while it
+        // was still running, so this asserts the real path rather than a race.
+        assert!(
+            observer.looks() >= 1,
+            "no look was taken, so nothing was asserted"
+        );
     }
 
     /// #696: a build that is quiet for a while but still progressing must never be aborted.

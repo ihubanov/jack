@@ -22,7 +22,19 @@
 //! Fail-safe is part of the contract, not an afterthought: an observer that cannot answer — none
 //! installed, unreachable, or too slow — means [`Action::Continue`], and the wall-clock timeout
 //! remains the hard ceiling whatever this module decides.
+//!
+//! # Why a look is asked asynchronously
+//!
+//! A judgement costs a network round trip to the judge (~1 s). Asking for it INLINE, from the loop
+//! that reaps the child, held that loop hostage for the whole round trip: the call could not even
+//! notice its child had exited. On a call that finished while a look was in flight, the call's
+//! completion — which gates the next model request — waited for a judgement that had just become
+//! moot; that was #696's entire measured cost on tasks that finished on their own. [`ask_async`]
+//! therefore moves the judge call onto its own thread while [`Look`] lets the caller keep reaping,
+//! reading output, and scheduling the next look.
 
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The default first look into a call.
@@ -123,13 +135,112 @@ impl ObserveRequest {
 
 /// Decides what a look means. Implemented over Hunch in a session; a fake in a test.
 ///
-/// Synchronous on purpose: the caller is `Bash`'s wait loop, which blocks its thread anyway, so a
-/// future here would only add a runtime requirement to the one tool that must work everywhere.
-/// The implementation owns its own timeout — the contract is that it always returns, and returns
+/// Synchronous on purpose: a future here would only add a runtime requirement to the one tool that
+/// must work everywhere, so [`ask_async`] runs this on a plain thread instead of awaiting it. The
+/// implementation owns its own timeout — the contract is that it always returns, and returns
 /// [`Action::Continue`] when it cannot form an opinion.
 pub trait OutputObserver: Send + Sync {
     /// Look at one observation and decide.
     fn look(&self, request: &ObserveRequest) -> Action;
+}
+
+/// One in-flight look: a judge call happening on its own thread while the caller keeps working.
+///
+/// [`OutputObserver::look`] is synchronous and, in a session, is a network round trip, so asking it
+/// from the wait loop stopped the reaping of the child for as long as the judge took. This handle is
+/// how that call is taken off the critical path: the thread runs the same [`OutputObserver::look`]
+/// with the same [`ObserveRequest`], and the caller polls [`Self::take`] between jobs.
+///
+/// Dropping an unfinished look abandons it — the thread finishes and its send is dropped, exactly
+/// the behaviour the observer already had when its own timeout expired. No unwind can escape the
+/// thread ([`ask_async`] catches it), and an observer that panics or never answers is
+/// [`Action::Continue`], the fail-safe the whole feature is held to.
+pub struct Look {
+    /// Where the answer arrives once the observer returns. Empty if no thread could be started.
+    rx: Option<mpsc::Receiver<Action>>,
+    /// Set once the answer has been taken, so a look is applied exactly once.
+    answered: bool,
+}
+
+impl std::fmt::Debug for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The channel carries no `Debug`, and what a reader wants to know is whether an answer is
+        // still coming or has already been taken.
+        match (&self.rx, self.answered) {
+            (Some(_), false) => f.write_str("Look(pending)"),
+            (Some(_), true) => f.write_str("Look(done)"),
+            (None, _) => f.write_str("Look(no-thread)"),
+        }
+    }
+}
+
+impl Look {
+    /// The action if the observer has answered, WITHOUT waiting a moment for it.
+    ///
+    /// Never blocks, which is the property that makes it usable in the wait loop: a look that is
+    /// still in flight simply stays in flight and the call keeps being reaped. A look with no
+    /// thread behind it (no observer wired, or none could be started) has nothing to wait for, so
+    /// it answers [`Action::Continue`] here — the same value the inline path produced.
+    pub fn take(&mut self) -> Option<Action> {
+        if self.answered {
+            return None;
+        }
+        let action = match &self.rx {
+            None => Action::Continue,
+            Some(rx) => rx.try_recv().ok()?,
+        };
+        self.answered = true;
+        Some(action)
+    }
+}
+
+/// Ask `observer` for a judgement **without blocking the caller**.
+///
+/// Identical questions, identical [`ObserveRequest`], identical action semantics to
+/// [`OutputObserver::look`] — the only change is where the call happens. One look is still exactly
+/// one observer call, so the judge's cost per look is unchanged; what changes is that the caller may
+/// keep reaping its child, reading output, and scheduling while the answer is on its way.
+///
+/// An absent observer is answered here rather than on a thread: there is nothing to ask, so the
+/// answer is [`Action::Continue`] — the same value the inline path produced — and no thread is
+/// spawned for a call that costs nothing.
+#[must_use]
+pub fn ask_async(observer: Option<Arc<dyn OutputObserver>>, request: ObserveRequest) -> Look {
+    let Some(observer) = observer else {
+        // Nothing to ask, so nothing to wait for: this look is `answered` on the next `take`, and
+        // no thread is started for a call that costs nothing.
+        return Look {
+            rx: None,
+            answered: false,
+        };
+    };
+    // Nothing is left to race: `catch_unwind` guarantees the `send` in the thread always runs, so
+    // `recv` can never observe a close without an answer — `None` means "no thread was started".
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("jack-bash-look".to_string())
+        .spawn(move || {
+            // `catch_unwind` so a panicking observer cannot unwind into this thread: a panic would
+            // otherwise skip the send below, and the caller would read the closed channel as a
+            // silent `Continue` with no record of why. The panic's own message still reaches stderr
+            // through the default hook.
+            let action =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.look(&request)))
+                    .unwrap_or(Action::Continue);
+            let _ = tx.send(action);
+        });
+    if spawned.is_err() {
+        // No thread to ask on — unreachable in practice, and `Continue` like any other failure.
+        // Left unanswered so `take` hands that `Continue` back exactly once.
+        return Look {
+            rx: None,
+            answered: false,
+        };
+    }
+    Look {
+        rx: Some(rx),
+        answered: false,
+    }
 }
 
 /// A type-erased, **shared** observer slot, so a session can wire an observer into a tool that was
@@ -389,6 +500,7 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     /// The schedule backs off and never looks per chunk, and its looks are cumulative so two
     /// consecutive looks can never land at the same moment.
@@ -458,6 +570,151 @@ mod tests {
         let mut brief = Tail::new();
         brief.push(b"waiting\nwaiting\n");
         assert!(!brief.repeating());
+    }
+
+    /// A look asked with nothing wired answers `Continue` at once and starts no thread.
+    ///
+    /// This is the armed-but-unwired shape, and it is the pre-existing fail-safe: the switch can be
+    /// on with no judge behind it, and such a call must behave exactly like an unarmed one.
+    #[test]
+    fn a_look_with_no_observer_continues_without_a_thread() {
+        let mut look = ask_async(None, request_for("building\n"));
+        assert_eq!(look.take(), Some(Action::Continue));
+        // Exactly once: a second take has nothing left, so an action can never be applied twice.
+        assert_eq!(look.take(), None);
+    }
+
+    /// A look asked asynchronously runs the SAME observer with the SAME request, and hands its
+    /// action back — the judge call moved to a thread, not changed.
+    #[test]
+    fn an_async_look_asks_the_observer_and_returns_its_action() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observer = Recording {
+            action: Action::Abort,
+            seen: Arc::clone(&seen),
+        };
+        let request = request_for("waiting\nwaiting\n");
+        let mut look = ask_async(
+            Some(Arc::new(observer) as Arc<dyn OutputObserver>),
+            request.clone(),
+        );
+        // The thread may not have answered yet; waiting for it is what the exit path's own
+        // bookkeeping relies on a caller NOT doing, but a test needs the answer to assert on.
+        let action = loop {
+            if let Some(action) = look.take() {
+                break action;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(action, Action::Abort);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the observer was asked {} times", seen.len());
+        // The observation reaches the observer intact — a move to another thread must not drop or
+        // re-shape it.
+        assert_eq!(seen[0].observation.look, request.observation.look);
+        assert_eq!(seen[0].observation.tail, "waiting\nwaiting\n");
+    }
+
+    /// An observer that PANICS is `Continue`, not a silent abandonment and not a propagated panic.
+    ///
+    /// The panic escapes on a thread of `ask_async`'s own, so without the catch it would unwind
+    /// there and close the channel with no answer — which a caller cannot tell apart from a judge
+    /// that never replied. The fail-safe value is what the caller must see either way.
+    #[test]
+    fn an_observer_that_panics_means_continue() {
+        let mut look = ask_async(
+            Some(Arc::new(Panicking) as Arc<dyn OutputObserver>),
+            request_for("building\n"),
+        );
+        let action = loop {
+            if let Some(action) = look.take() {
+                break action;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(action, Action::Continue);
+    }
+
+    /// A look that has not answered yet yields `None` immediately — it never blocks.
+    ///
+    /// This is the property the wait loop depends on: asking must not stop the child being reaped,
+    /// however long the judge takes.
+    #[test]
+    fn an_unanswered_look_never_blocks_the_caller() {
+        let (release, gate) = mpsc::channel::<()>();
+        let observer = Gated {
+            gate: Mutex::new(gate),
+        };
+        let started = std::time::Instant::now();
+        let mut look = ask_async(
+            Some(Arc::new(observer) as Arc<dyn OutputObserver>),
+            request_for("building\n"),
+        );
+        // Polled as the wait loop would, while the observer is deliberately still thinking.
+        assert_eq!(look.take(), None, "an unanswered look invented an action");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "polling an unanswered look blocked for {:?}",
+            started.elapsed()
+        );
+        // Release it so the thread can finish rather than outliving the test.
+        let _ = release.send(());
+        let action = loop {
+            if let Some(action) = look.take() {
+                break action;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(action, Action::Continue);
+    }
+
+    /// A test request carrying `tail`, at the shape a first look has.
+    fn request_for(tail: &str) -> ObserveRequest {
+        ObserveRequest {
+            command: "./serve.sh".into(),
+            observation: Observation {
+                look: 1,
+                elapsed: Duration::from_secs(45),
+                tail: tail.into(),
+                bytes_since_last_look: 27,
+                since_new_line: Duration::from_secs(30),
+                repeating: false,
+            },
+        }
+    }
+
+    /// An observer that records what it was asked and answers a fixed action.
+    struct Recording {
+        action: Action,
+        seen: Arc<Mutex<Vec<ObserveRequest>>>,
+    }
+
+    impl OutputObserver for Recording {
+        fn look(&self, request: &ObserveRequest) -> Action {
+            self.seen.lock().unwrap().push(request.clone());
+            self.action.clone()
+        }
+    }
+
+    /// An observer that panics, to prove the panic cannot escape the look's thread.
+    struct Panicking;
+
+    impl OutputObserver for Panicking {
+        fn look(&self, _request: &ObserveRequest) -> Action {
+            panic!("the observer blew up");
+        }
+    }
+
+    /// An observer that blocks until the test releases it, so "still thinking" is observable.
+    struct Gated {
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl OutputObserver for Gated {
+        fn look(&self, _request: &ObserveRequest) -> Action {
+            let _ = self.gate.lock().unwrap().recv();
+            Action::Continue
+        }
     }
 
     /// The steer note carries what was actually seen, so the model can act on it.
