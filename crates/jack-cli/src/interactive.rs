@@ -1767,6 +1767,12 @@ pub async fn run_interactive(
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
     // the fold recalls what this session has written (#235). Fail-open until memory exists.
     .with_dynmem_store(dynmem)
+    // #699 stage 1: arm the memory prefetch for this session. Two gates are required and
+    // both are unchanged — this call, and the `JACK_MEMORY_PREFETCH` switch resolved at
+    // construction (default OFF). Without this line the switch could never arm anything:
+    // `prefetch_armed` would stay false for every Agent the CLI builds, so the arm would be
+    // unreachable from the binary and the A/B could only ever be driven from a unit test.
+    .with_memory_prefetch()
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.

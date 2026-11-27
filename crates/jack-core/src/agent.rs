@@ -29361,4 +29361,256 @@ mod tests {
             "off must not even read the lesson store on a failed tool call"
         );
     }
+    // ---------------------------------------------------------------------------------------
+    // #699 stage 1 — the memory prefetch's slot, and the admission that reads it.
+    //
+    // These four are deliberately on `companion_take` and on the admission point rather than on a
+    // log line: #690's failure was that a working path and a dead one were indistinguishable, so
+    // each arm is asserted by what the request path actually receives. The reasons (`stale`,
+    // `other-cue`, `no-answer`) are part of the contract, not decoration — they are what the
+    // activation witness prints, and a miss collapsed to a bare "no items" is exactly the reading
+    // that hid the defect.
+    // ---------------------------------------------------------------------------------------
+
+    /// A recall item with nothing but an id and its text, enough for the slot's identity checks.
+    fn prefetch_item(id: &str) -> jack_dynmem::RecalledItem {
+        jack_dynmem::RecalledItem {
+            id: id.to_string(),
+            text: format!("PREFETCHED-{id}"),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: false,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }
+    }
+
+    /// An agent with a recall source and both arming gates satisfied, so `companion_armed()` is
+    /// true. `memory_prefetch` is set directly because it is resolved from the environment at
+    /// construction, and a test must not depend on the operator's shell.
+    fn prefetch_agent(session: &str) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 1,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+        agent
+    }
+
+    /// A history whose last user turn is a tool result: the round-closed shape the prefetch is
+    /// launched from and the cue is computed from.
+    fn tool_round_history(cue: &str) -> Vec<Message> {
+        vec![
+            s4_user("please read the reports and summarise what changed"),
+            s4_assistant("reading the reports"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: Value::String(cue.into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ]
+    }
+
+    /// **Hit.** An answer produced for exactly the cue this request asks is admitted, and the slot
+    /// is consumed: one read, one admission, never the same answer twice.
+    #[test]
+    fn companion_take_hits_the_answer_produced_for_this_cue() {
+        let agent = prefetch_agent("sess-699-hit");
+        let key = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:hit")],
+            });
+        }
+        match agent.companion_take(&key) {
+            CompanionTake::Hit { items, .. } => {
+                assert_eq!(items.len(), 1, "the produced answer is admitted whole");
+                assert_eq!(items[0].id, "recall:hit");
+            }
+            CompanionTake::Miss(why) => {
+                panic!("an answer for this exact cue must hit, but it missed: {why}")
+            }
+        }
+        assert!(
+            matches!(agent.companion_take(&key), CompanionTake::Miss("no-answer")),
+            "the slot is consumed by one admission; a second read must not re-admit it"
+        );
+    }
+
+    /// **Stale.** An answer older than the bound is discarded and the reader falls through to the
+    /// synchronous call: the admitted answer must never be about a meaningfully older store.
+    #[test]
+    fn companion_take_misses_an_answer_older_than_the_staleness_bound() {
+        let agent = prefetch_agent("sess-699-stale");
+        let key = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        {
+            let mut st = agent.companion.lock_ok();
+            let old = Instant::now() - Duration::from_millis(COMPANION_STALE_MS + 1);
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: old,
+                at: old,
+                items: vec![prefetch_item("recall:stale")],
+            });
+        }
+        match agent.companion_take(&key) {
+            CompanionTake::Miss("stale") => {}
+            CompanionTake::Miss(why) => panic!("expected a staleness miss, got {why}"),
+            CompanionTake::Hit { .. } => panic!("an answer past the bound must never be admitted"),
+        }
+    }
+
+    /// **Miss for another cue.** The reader recomputes the key from the live request and never
+    /// trusts the producer's, so an answer about a different ask is not about this request.
+    #[test]
+    fn companion_take_misses_an_answer_produced_for_another_cue() {
+        let agent = prefetch_agent("sess-699-other");
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: cue_change_key("an earlier question about the parser"),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:other")],
+            });
+        }
+        let asked = cue_change_key("NEWFILE src/foo.rs is the report that changed");
+        match agent.companion_take(&asked) {
+            CompanionTake::Miss("other-cue") => {}
+            CompanionTake::Miss(why) => panic!("expected an other-cue miss, got {why}"),
+            CompanionTake::Hit { .. } => panic!("an answer for a different cue must not be admitted"),
+        }
+    }
+
+    /// **Miss with nothing produced.** The shipped default: no worker ran, so the reader must say
+    /// so and take today's path. This is the OFF arm's shape as well as a failed produce's.
+    #[test]
+    fn companion_take_misses_when_no_producer_published_anything() {
+        let agent = prefetch_agent("sess-699-none");
+        match agent.companion_take(&cue_change_key("anything at all")) {
+            CompanionTake::Miss("no-answer") => {}
+            CompanionTake::Miss(why) => panic!("expected a no-answer miss, got {why}"),
+            CompanionTake::Hit { .. } => panic!("nothing was produced, so nothing may be admitted"),
+        }
+    }
+
+    /// **The latency claim, asserted directly:** on a hit the synchronous recall is never called.
+    /// The `NumberedRecall` records every query it is asked, so an empty log after an admission is
+    /// positive evidence that the request-assembly path did not pay for the recall.
+    #[tokio::test]
+    async fn an_admitted_prefetch_keeps_the_sync_recall_off_the_request_path() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0));
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-699-offpath".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: queries.clone(),
+            calls: calls.clone(),
+            items: 2,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+
+        let cue = "NEWFILE src/foo.rs is the report that changed";
+        let history = tool_round_history(cue);
+        let key = cue_change_key(&mid_turn_cue(&history).expect("a tool round has a cue"));
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:offpath")],
+            });
+        }
+
+        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+
+        assert!(
+            queries.lock_ok().is_empty(),
+            "an admitted prefetch must not also run the synchronous recall; it asked: {:?}",
+            queries.lock_ok()
+        );
+        assert_eq!(*calls.lock_ok(), 0, "no sync recall call may be spent");
+        let memo = agent
+            .mid_turn
+            .lock_ok()
+            .memo
+            .clone()
+            .expect("the admitted items are stored as this turn's memo");
+        assert_eq!(memo.len(), 1);
+        assert_eq!(memo[0].id, "recall:offpath");
+    }
+
+    /// **Fallback.** With the arm on but nothing admissible in the slot, the request takes exactly
+    /// today's synchronous recall and the memo is still built — an empty prefetch must be a
+    /// no-op, never a hole in the turn's context.
+    #[tokio::test]
+    async fn an_empty_slot_falls_back_to_the_sync_recall() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(0));
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-699-fallback".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: queries.clone(),
+            calls: calls.clone(),
+            items: 2,
+        }))
+        .with_memory_prefetch();
+        agent.memory_prefetch = true;
+
+        let history = tool_round_history("NEWFILE src/foo.rs is the report that changed");
+        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+
+        assert_eq!(
+            *calls.lock_ok(),
+            1,
+            "with nothing admissible the synchronous recall carries the request exactly once"
+        );
+        let memo = agent
+            .mid_turn
+            .lock_ok()
+            .memo
+            .clone()
+            .expect("the fallback still builds the memo");
+        assert_eq!(memo.len(), 2, "the sync answer is intact, not truncated");
+    }
+
+
 }
