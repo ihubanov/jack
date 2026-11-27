@@ -1,0 +1,1013 @@
+//! `jack vitals` — Jack's built-in self-check, **layer 1** of #708.
+//!
+//! One check registry, one declared expectation per check, each tied to the issue or design
+//! section that established it. A check is a *declared expectation*, so "wired per the latest
+//! design" becomes testable instead of something a human notices days late. The fortnight this
+//! exists to prevent (#708): transcript recall BM25-only since Oct 18 (#705), SAGE recall silently
+//! degraded to `keyword_only` after the node was OOM-killed (#603), the judge running on the
+//! laptop CPU, the memory node unreachable inside bench containers (#697), and a lane running a
+//! stale binary.
+//!
+//! Layer 1 is the CLI verb (also `/vitals` in the TUI). The startup fast-subset and the
+//! event-driven in-session watch are layers 2 and 3; they share this registry, so a check added
+//! here is available to all three.
+//!
+//! # Four outcomes, deliberately
+//!
+//! `PASS`, `WARN`, `FAIL`, and `SKIP`. The last one exists because of the rule this repo already
+//! states (#217): **a skipped gate and a passing gate must not read identically.** An install with
+//! no SAGE node configured has not passed a node-reachability check — it has not run one. Printing
+//! `PASS` there would be the volunteered false assurance that rule forbids.
+//!
+//! The exit code is non-zero iff some check **FAILs** (not on `WARN` or `SKIP`), so CI, the bench
+//! gates and fleet scripts can gate on it.
+//!
+//! # Naming (operator, 2026-11-27)
+//!
+//! This is `vitals`, not `doctor`. `jack doctor` already exists in [`crate::TopSubcommand`] as a
+//! #155 bucket-D **refusal** (it health-checks an auto-updater Jack does not have) and must keep
+//! refusing; `vitals` is a separate, acting subcommand. Diagnostics read `vitals: <what is
+//! broken>`.
+//!
+//! # No new dependencies and no feature gate
+//!
+//! Every probe here must work in the **default** build — the one a user and the fleet actually
+//! run. `jack-dynmem`'s embedding client and `jack-sage`'s HTTP client are behind `live-transport`
+//! and `pub(crate)` respectively, so this module carries a small blocking HTTP/1.1 client of its
+//! own ([`http_call`]), in the same `std::net` style as `jack-sage`'s. It speaks `http://` only
+//! and refuses `https://` rather than half-supporting it.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// The connect/read timeout for one probe. A vitals run must not hang on a wedged endpoint — the
+/// whole point is to *report* breakage, and a probe that blocks for a minute is itself breakage.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The canary query for the recall-path check. Deliberately a fixed, memorable string: the check
+/// is about *which recall mode the path reports*, not about what is recalled, so the query content
+/// only needs to be stable across runs.
+const CANARY_QUERY: &str = "jack vitals canary";
+
+/// The declared expectation each check holds Jack to.
+///
+/// A new design decision adds one row here in the same MR (#708's design rule), which is what keeps
+/// "wired per the current design" checkable rather than aspirational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expectation {
+    /// The SAGE node answers at `JACK_SAGE_URL` — #697 (node unreachable inside bench containers).
+    NodeReachable,
+    /// The embedding endpoint answers, and its width agrees with the vectors already in the store —
+    /// the dim-blindness behind the Oct 18 regression (#705).
+    EmbedderAnswers,
+    /// With an embedder configured, recall does **not** report `keyword_only` — #603 (silent
+    /// degradation after the node was OOM-killed).
+    RecallNotDegraded,
+    /// When an embedder is configured, the transcript store actually holds vectors — #705.
+    TranscriptVectors,
+    /// The judge answers, and is not co-located on Jack's own host — the "judge on the laptop CPU"
+    /// miss.
+    JudgeOffHost,
+    /// The running binary still matches the one on disk — the stale-binary miss.
+    BinaryNotReplaced,
+}
+
+impl Expectation {
+    /// The stable machine id (JSON key and log field) for this expectation.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NodeReachable => "node-reachable",
+            Self::EmbedderAnswers => "embedder-dim",
+            Self::RecallNotDegraded => "recall-path",
+            Self::TranscriptVectors => "transcript-vectors",
+            Self::JudgeOffHost => "judge-off-host",
+            Self::BinaryNotReplaced => "binary-not-replaced",
+        }
+    }
+
+    /// The one-line expectation, phrased as the thing that must be true, with the issue that
+    /// established it. This is what `vitals --json` publishes and what a FAIL is measured against.
+    #[must_use]
+    pub fn expectation(self) -> &'static str {
+        match self {
+            Self::NodeReachable => "the SAGE node answers at JACK_SAGE_URL (#697)",
+            Self::EmbedderAnswers => {
+                "the embedder answers and its width matches the store's vectors (#705)"
+            }
+            Self::RecallNotDegraded => {
+                "recall is not keyword_only while an embedder is configured (#603)"
+            }
+            Self::TranscriptVectors => {
+                "the transcript store holds vectors when an embedder is configured (#705)"
+            }
+            Self::JudgeOffHost => "the judge answers and does not share Jack's host",
+            Self::BinaryNotReplaced => "the running binary still matches the one on disk",
+        }
+    }
+
+    /// The fix line shown with a WARN or FAIL. `None` when there is nothing to say beyond the
+    /// expectation (the binary check's fix is the evidence itself).
+    #[must_use]
+    pub fn fix(self) -> Option<&'static str> {
+        match self {
+            Self::NodeReachable => Some("start or repoint the node with JACK_SAGE_URL"),
+            Self::EmbedderAnswers => Some(
+                "point JACK_EMBED_URL/JACK_EMBED_MODEL at the embedder the store was built with",
+            ),
+            Self::RecallNotDegraded => {
+                Some("check the node's embedding service, then re-run `jack vitals`")
+            }
+            Self::TranscriptVectors => {
+                Some("re-run a turn with the embedder reachable to backfill transcript vectors")
+            }
+            Self::JudgeOffHost => {
+                Some("point JACK_JUDGE_URL at the GPU host rather than the loopback default")
+            }
+            Self::BinaryNotReplaced => {
+                Some("restart Jack so the process matches the binary on disk")
+            }
+        }
+    }
+}
+
+/// The outcome of running one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// The expectation holds.
+    Pass,
+    /// The expectation holds but something is off enough to name.
+    Warn,
+    /// The expectation does not hold.
+    Fail,
+    /// The check could not run because its subsystem is not configured (#217: never reported as a
+    /// pass).
+    Skip,
+}
+
+impl Level {
+    /// The uppercase label, as printed.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
+        }
+    }
+}
+
+/// One check's result: which expectation it holds, what happened, and the evidence.
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// The expectation this result is measured against.
+    pub expectation: Expectation,
+    /// What happened.
+    pub level: Level,
+    /// The observed evidence — the concrete thing that makes this PASS/FAIL rather than a claim.
+    pub evidence: String,
+}
+
+impl Check {
+    fn pass(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Pass,
+            evidence: evidence.into(),
+        }
+    }
+
+    fn warn(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Warn,
+            evidence: evidence.into(),
+        }
+    }
+
+    fn fail(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Fail,
+            evidence: evidence.into(),
+        }
+    }
+
+    fn skip(expectation: Expectation, why: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Skip,
+            evidence: why.into(),
+        }
+    }
+}
+
+/// Run every check against the live environment and return the results in registry order.
+///
+/// This is the whole of layer 1: the registry is a plain list, so layer 2 can run a named fast
+/// subset of it and layer 3 can re-run one check on an event, without a second implementation.
+#[must_use]
+pub fn run_all() -> Vec<Check> {
+    let config_home = config_home();
+    vec![
+        check_node_reachable(),
+        check_embedder(config_home.as_deref()),
+        check_recall_path(),
+        check_transcript_vectors(config_home.as_deref()),
+        check_judge(),
+        check_binary(config_home.as_deref()),
+    ]
+}
+
+/// Render one result as the `vitals: …` line the operator sees (#708's naming).
+///
+/// PASS lines carry no `vitals:` prefix — only the things that need attention do, so a healthy run
+/// stays quiet and a warning is findable with a single grep.
+#[must_use]
+pub fn render_line(check: &Check) -> String {
+    let label = check.level.label();
+    match check.level {
+        Level::Pass => format!("{label}  {}", check.expectation.id()),
+        Level::Skip => format!(
+            "{label}  {}  not checked: {}",
+            check.expectation.id(),
+            check.evidence
+        ),
+        Level::Warn | Level::Fail => {
+            let mut line = format!("vitals: {}: {}", check.expectation.id(), check.evidence);
+            if let Some(fix) = check.expectation.fix() {
+                line.push_str(&format!("\n       fix: {fix}"));
+            }
+            // Keep the machine-greppable level on the same line as the cause.
+            format!("{label}  {line}")
+        }
+    }
+}
+
+/// The whole report as one line per check — what `jack vitals` prints, and the exact lines the TUI's
+/// `/vitals` shows.
+///
+/// [`render_line`] may itself carry an embedded newline (the `fix:` line under a WARN/FAIL), and a
+/// TUI `Notice` event is ONE row (#186: an embedded `\n` gets welded into that row), so the split
+/// happens here rather than at each call site — the CLI and the TUI cannot drift.
+#[must_use]
+pub fn render_lines(checks: &[Check]) -> Vec<String> {
+    checks
+        .iter()
+        .flat_map(|check| {
+            render_line(check)
+                .split('\n')
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
+/// The exit code for a set of results: non-zero iff something FAILed.
+#[must_use]
+pub fn exit_code(checks: &[Check]) -> u8 {
+    if checks.iter().any(|c| c.level == Level::Fail) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The whole report as JSON — the machine-readable half for CI, the bench gates and fleet scripts.
+#[must_use]
+pub fn report_json(checks: &[Check]) -> Value {
+    let rows: Vec<Value> = checks
+        .iter()
+        .map(|c| {
+            json!({
+                "check": c.expectation.id(),
+                "expectation": c.expectation.expectation(),
+                "level": c.level.label(),
+                "evidence": c.evidence,
+                "fix": c.expectation.fix(),
+            })
+        })
+        .collect();
+    json!({
+        "checks": rows,
+        "failed": checks.iter().filter(|c| c.level == Level::Fail).count(),
+        "warned": checks.iter().filter(|c| c.level == Level::Warn).count(),
+        "skipped": checks.iter().filter(|c| c.level == Level::Skip).count(),
+    })
+}
+
+// ---- the checks ------------------------------------------------------------------------------
+
+/// #697: does the SAGE node answer at all?
+///
+/// Uses the real typed client and a real recall over the transport Jack would actually use, so a
+/// PASS means the signed request path works — not merely that a socket accepted a connection. An
+/// unconfigured node is a `SKIP`: Jack ships without one by default.
+fn check_node_reachable() -> Check {
+    let expectation = Expectation::NodeReachable;
+    let Some(node_url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS) else {
+        return Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)");
+    };
+    match jack_sage::HttpSageTransport::from_env() {
+        Ok(None) => Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)"),
+        // The transport needs a 32-byte agent key. Its absence is a real, named breakage: the node
+        // is configured but cannot be asked, which is exactly the "unreachable" class of miss.
+        Err(err) => Check::fail(expectation, format!("node configured but unusable: {err}")),
+        Ok(Some(transport)) => {
+            let client = jack_sage::SageClient::new(transport);
+            match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+                // #345: a recall whose QUERY never ran comes back as an Ok envelope carrying
+                // `query_failed`, not as an Err — the degrade path exists so a failed query does
+                // not abort the caller's tool call. For a reachability probe that signal is the
+                // failure: reporting PASS here would call a dead node healthy, which is precisely
+                // the class of miss this check exists to catch.
+                Ok(envelope) if envelope.query_failed => Check::fail(
+                    expectation,
+                    format!(
+                        "node configured at {node_url} but the query did not run: {}",
+                        envelope
+                            .filter_note
+                            .as_deref()
+                            .unwrap_or("recall degraded with no reason given")
+                    ),
+                ),
+                Ok(envelope) => Check::pass(
+                    expectation,
+                    format!(
+                        "answered; {} result(s), recall_mode={}",
+                        envelope.memories.len(),
+                        envelope.recall_mode
+                    ),
+                ),
+                Err(err) if err.is_transport() => {
+                    Check::fail(expectation, format!("node unreachable: {err}"))
+                }
+                Err(err) => Check::fail(expectation, format!("node answered with an error: {err}")),
+            }
+        }
+    }
+}
+
+/// #705: does the embedder answer, and does its width agree with the vectors already stored?
+///
+/// The width is checked against the **store's** existing vectors rather than a hard-coded
+/// dimension, because the store is the thing that would be corrupted by a silent model swap. When
+/// the store has no vectors yet there is nothing to disagree with, so the observed width is
+/// reported as evidence and the check passes.
+fn check_embedder(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::EmbedderAnswers;
+    let Some(cfg) = jack_dynmem::embed_config() else {
+        return Check::skip(
+            expectation,
+            "no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)",
+        );
+    };
+    let body = json!({ "model": cfg.model, "input": [CANARY_QUERY] });
+    let response = match http_call(&cfg.url, "POST", &[], body.to_string().as_bytes()) {
+        Ok(response) => response,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("embedder unreachable at {}: {err}", cfg.url),
+            )
+        }
+    };
+    if !(200..300).contains(&response.status) {
+        return Check::fail(
+            expectation,
+            format!(
+                "embedder at {} answered HTTP {}: {}",
+                cfg.url,
+                response.status,
+                first_line(&response.body)
+            ),
+        );
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&response.body) else {
+        return Check::fail(
+            expectation,
+            format!("embedder at {} returned a non-JSON body", cfg.url),
+        );
+    };
+    let Some(width) =
+        jack_dynmem::embed::decode_embeddings(&parsed).and_then(|v| v.first().map(Vec::len))
+    else {
+        return Check::fail(
+            expectation,
+            format!("embedder at {} returned no usable vector", cfg.url),
+        );
+    };
+    if width == 0 {
+        return Check::fail(expectation, "embedder returned a zero-width vector");
+    }
+    match config_home.and_then(store_width) {
+        Some(store) if store != width => Check::fail(
+            expectation,
+            format!(
+                "embedder returns {width}-dim vectors but the store holds {store}-dim vectors \
+                 (model {})",
+                cfg.model
+            ),
+        ),
+        Some(_store) => Check::pass(
+            expectation,
+            format!(
+                "{width}-dim vectors from model {}, matching the store",
+                cfg.model
+            ),
+        ),
+        None => Check::pass(
+            expectation,
+            format!(
+                "{width}-dim vectors from model {} (store holds no vectors yet)",
+                cfg.model
+            ),
+        ),
+    }
+}
+
+/// #603: with an embedder configured, does the recall path still report a degraded mode?
+///
+/// This is the check for the miss that prompted #708 — SAGE recall silently falling back to
+/// `keyword_only` after the node was OOM-killed. `semantic_degraded` is derived by the transport
+/// from whether an embedder is genuinely wired, so it cannot be faked on this side.
+fn check_recall_path() -> Check {
+    let expectation = Expectation::RecallNotDegraded;
+    let embedder_configured = jack_dynmem::embed_config().is_some();
+    if !embedder_configured {
+        return Check::skip(
+            expectation,
+            "no embedder configured, so keyword-only recall is the honest report",
+        );
+    }
+    let transport = match jack_sage::HttpSageTransport::from_env() {
+        Ok(Some(transport)) => transport,
+        Ok(None) => return Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)"),
+        Err(err) => return Check::fail(expectation, format!("node unusable: {err}")),
+    };
+    let client = jack_sage::SageClient::new(transport);
+    match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+        // The #345 degraded arm: the query never reached the index, so this is not a lane
+        // property to report but a read failure to name. Checked BEFORE `semantic_degraded`
+        // because the degrade envelope sets both flags, and "could not be read" is the more
+        // actionable of the two.
+        Ok(envelope) if envelope.query_failed => Check::fail(
+            expectation,
+            format!(
+                "recall could not be read: {}",
+                envelope
+                    .filter_note
+                    .as_deref()
+                    .unwrap_or("the node returned a degraded, empty result")
+            ),
+        ),
+        Ok(envelope) if envelope.semantic_degraded => Check::fail(
+            expectation,
+            format!(
+                "recall_mode={} while an embedder is configured — recall has silently degraded",
+                envelope.recall_mode
+            ),
+        ),
+        Ok(envelope) => Check::pass(expectation, format!("recall_mode={}", envelope.recall_mode)),
+        Err(err) => Check::fail(expectation, format!("recall could not be read: {err}")),
+    }
+}
+
+/// #705: when an embedder is configured, does the transcript store actually hold vectors?
+///
+/// The Oct 18 regression was transcript recall running BM25-only: chunks on disk, no vectors in
+/// them, nothing reporting it. A store full of vector-less chunks is exactly that state.
+fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::TranscriptVectors;
+    if jack_dynmem::embed_config().is_none() {
+        return Check::skip(
+            expectation,
+            "no embedder configured, so vector-less chunks are expected",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let store = home.join("dynmem").join("chunks.jsonl");
+    let contents = match std::fs::read_to_string(&store) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A fresh install has no store yet. That is not evidence of the regression, but it is
+            // also not a pass — there is nothing to have vectors.
+            return Check::skip(
+                expectation,
+                format!("no transcript store yet at {}", store.display()),
+            );
+        }
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("transcript store unreadable at {}: {err}", store.display()),
+            )
+        }
+    };
+    let (chunks, with_vectors) = count_chunks(&contents);
+    if chunks == 0 {
+        return Check::skip(
+            expectation,
+            format!("transcript store at {} is empty", store.display()),
+        );
+    }
+    if with_vectors == 0 {
+        return Check::fail(
+            expectation,
+            format!("{chunks} chunk(s) in the store, none carrying a vector — recall is BM25-only"),
+        );
+    }
+    if with_vectors < chunks {
+        return Check::warn(
+            expectation,
+            format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
+    )
+}
+
+/// The judge answers, and is not on Jack's own host.
+///
+/// The observed miss was the judge running on the laptop's CPU. Whether a *remote* judge is on a
+/// GPU is not knowable from here — the service exposes no such field — so this check asserts the
+/// two things it can observe: the judge answers, and its address is not loopback (which is what
+/// "co-located with Jack" means). Claiming more would be the volunteered assurance the repo's #217
+/// rule forbids.
+fn check_judge() -> Check {
+    let expectation = Expectation::JudgeOffHost;
+    let cfg = jack_dynmem::judge_config();
+    // #679: unlike the embedding tier there is ALWAYS a judge config — `url` falls back to
+    // `DEFAULT_JUDGE_URL` (loopback). Without this gate a fresh install that configured no judge
+    // probed that loopback default, got nothing, and reported FAIL — so `jack vitals` exited 1 on
+    // a healthy install, which is the "refuse to start over a cosmetic fault" failure this check
+    // must not have. `configured` separates "the operator named a judge" from "the default address
+    // was assumed", and an assumed default is a SKIP, exactly as an unset node or embedder is.
+    if !cfg.configured {
+        return Check::skip(
+            expectation,
+            "no judge configured (JACK_JUDGE_URL is unset, so the loopback default is assumed \
+             rather than a chosen judge)",
+        );
+    }
+    let url = format!("{}/v1/judge", cfg.url);
+    let mut checks = BTreeMap::new();
+    checks.insert(
+        "vitals-canary".to_string(),
+        jack_dynmem::YesNoCheck::new("Is this a health probe?", "yes", "no"),
+    );
+    let body = jack_dynmem::judge_request_body(&json!({}), &checks, None, None);
+    let response = match http_call(&url, "POST", &[], body.to_string().as_bytes()) {
+        Ok(response) => response,
+        Err(err) => return Check::fail(expectation, format!("judge unreachable at {url}: {err}")),
+    };
+    if !(200..300).contains(&response.status) {
+        return Check::fail(
+            expectation,
+            format!(
+                "judge at {url} answered HTTP {}: {}",
+                response.status,
+                first_line(&response.body)
+            ),
+        );
+    }
+    if is_loopback(&cfg.url) {
+        return Check::warn(
+            expectation,
+            format!(
+                "judge answers at {} but that is Jack's own host — it is competing for the local \
+                 CPU rather than running on the GPU box",
+                cfg.url
+            ),
+        );
+    }
+    Check::pass(expectation, format!("judge answers at {}", cfg.url))
+}
+
+/// Is the running binary the one on disk?
+///
+/// A lane ran a stale binary and nothing said so. This compares the binary's `dev`+`ino` against
+/// the identity recorded by the previous `vitals` run: if they differ, the file on disk was
+/// replaced after that run, and this process is no longer what a fresh `jack` would start. The
+/// first run records the identity and passes.
+fn check_binary(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::BinaryNotReplaced;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("cannot resolve the running binary: {err}"),
+            )
+        }
+    };
+    let Some((dev, ino)) = identity_of(&exe) else {
+        return Check::fail(
+            expectation,
+            format!("cannot stat the running binary at {}", exe.display()),
+        );
+    };
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let record_path = home.join("vitals").join("binary.json");
+    let previous = std::fs::read_to_string(&record_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let record = json!({ "dev": dev, "ino": ino, "version": env!("CARGO_PKG_VERSION") });
+    // Record this run's identity regardless of the verdict, so the NEXT run compares against the
+    // binary that was actually exercised here.
+    if let Some(dir) = record_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&record_path, record.to_string());
+
+    let Some(previous) = previous else {
+        return Check::pass(
+            expectation,
+            format!(
+                "jack {} (dev {dev}, ino {ino}); identity recorded for the next run",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+    };
+    let same = previous.get("dev").and_then(Value::as_u64) == Some(dev)
+        && previous.get("ino").and_then(Value::as_u64) == Some(ino);
+    if same {
+        return Check::pass(
+            expectation,
+            format!("jack {} (dev {dev}, ino {ino})", env!("CARGO_PKG_VERSION")),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "the binary was replaced since the last vitals run (was dev {}, ino {}; now dev {dev}, \
+             ino {ino})",
+            previous.get("dev").and_then(Value::as_u64).unwrap_or(0),
+            previous.get("ino").and_then(Value::as_u64).unwrap_or(0),
+        ),
+    )
+}
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+/// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
+/// the CLI uses, so `vitals` inspects the store the session would actually write.
+fn config_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
+    Some(jack_config::resolve_config_home(
+        config_dir.as_deref(),
+        Path::new(&home),
+    ))
+}
+
+/// The vector width already present in the transcript store, if any chunk carries a vector.
+fn store_width(config_home: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(config_home.join("dynmem").join("chunks.jsonl")).ok()?;
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter_map(|chunk| chunk.get("vec").and_then(Value::as_array).map(Vec::len))
+        .find(|width| *width > 0)
+}
+
+/// Count `(total chunks, chunks carrying at least one vector component)` in a JSONL store.
+fn count_chunks(contents: &str) -> (usize, usize) {
+    let mut total = 0;
+    let mut with_vectors = 0;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        total += 1;
+        let carries = chunk
+            .get("vec")
+            .and_then(Value::as_array)
+            .is_some_and(|vec| !vec.is_empty());
+        if carries {
+            with_vectors += 1;
+        }
+    }
+    (total, with_vectors)
+}
+
+/// The `dev`+`ino` identity of a file, for staleness comparison. `None` when the metadata cannot be
+/// read.
+fn identity_of(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Whether a URL's host is the local machine (loopback).
+fn is_loopback(url: &str) -> bool {
+    match parse_url(url) {
+        Ok(parsed) => {
+            let host = parsed.host.to_ascii_lowercase();
+            host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        }
+        Err(_) => false,
+    }
+}
+
+/// The first line of a body, trimmed — enough of an error page to name the cause.
+fn first_line(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// A parsed `http://host[:port]/path[?query]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    /// The request target, never empty.
+    path: String,
+    host_header: String,
+}
+
+/// Parse an `http://` URL. `https://` is refused explicitly rather than half-supported — the same
+/// choice `jack-sage`'s client makes, and for the same reason: a silent downgrade would report a
+/// healthy stack while reaching nothing.
+fn parse_url(url: &str) -> Result<ParsedUrl, String> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        if url.starts_with("https://") {
+            return Err(format!("https is not supported by this probe: {url}"));
+        }
+        return Err(format!("not an http url: {url}"));
+    };
+    let (authority, target) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("no host in url: {url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|e| format!("bad port in url {url}: {e}"))?;
+            (host.to_string(), port)
+        }
+        _ => (authority.to_string(), 80),
+    };
+    if host.is_empty() {
+        return Err(format!("no host in url: {url}"));
+    }
+    let host_header = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ParsedUrl {
+        host,
+        port,
+        path: if target.is_empty() {
+            "/".to_string()
+        } else {
+            target.to_string()
+        },
+        host_header,
+    })
+}
+
+/// One HTTP status code and body.
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Perform one blocking HTTP/1.1 round-trip over `std::net`.
+///
+/// Deliberately minimal and dependency-free: this must work in the default build, where
+/// `jack-dynmem`'s embedding client and `jack-sage`'s HTTP client are not reachable. Handles
+/// `Content-Length` and chunked bodies, because the observed node uses both.
+fn http_call(
+    url: &str,
+    method: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HttpResponse, String> {
+    let parsed = parse_url(url)?;
+    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?;
+    stream
+        .set_read_timeout(Some(PROBE_TIMEOUT))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(PROBE_TIMEOUT))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        parsed.path, parsed.host_header
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write request: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    parse_response(&raw)
+}
+
+/// Split a raw HTTP response into its status code and decoded body.
+fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "response has no header terminator".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut body = raw[split + 4..].to_vec();
+
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("no status line in response: {head}"))?;
+
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if chunked {
+        body = decode_chunked(&body);
+    }
+    Ok(HttpResponse { status, body })
+}
+
+/// Decode a `Transfer-Encoding: chunked` body. A malformed stream yields what was decoded so far —
+/// a probe must report the breakage, not fail to report it.
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(newline) = rest.windows(2).position(|w| w == b"\r\n") {
+        let Ok(size_text) = std::str::from_utf8(&rest[..newline]) else {
+            break;
+        };
+        let size_text = size_text.split(';').next().unwrap_or_default().trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let start = newline + 2;
+        let end = start.saturating_add(size);
+        if end > rest.len() {
+            out.extend_from_slice(&rest[start..]);
+            break;
+        }
+        out.extend_from_slice(&rest[start..end]);
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_reads_host_port_and_target() {
+        let parsed = parse_url("http://127.0.0.1:8791/v1/judge").expect("parse");
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8791);
+        assert_eq!(parsed.path, "/v1/judge");
+        // The default port is applied and dropped from the Host header.
+        let parsed = parse_url("http://node/v1/embed").expect("parse");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.path, "/v1/embed");
+        assert_eq!(parsed.host_header, "node");
+    }
+
+    #[test]
+    fn parse_url_refuses_https_rather_than_downgrading() {
+        let err = parse_url("https://example.invalid/v1/embed").expect_err("must refuse");
+        assert!(err.contains("https"), "{err}");
+        assert!(parse_url("ftp://x/y").is_err());
+    }
+
+    #[test]
+    fn is_loopback_covers_the_observed_spellings() {
+        assert!(is_loopback("http://127.0.0.1:8791"));
+        assert!(is_loopback("http://localhost:8791"));
+        // A documentation-range address (RFC 5737 TEST-NET-3): non-loopback, and not an
+        // internal-class value — the publish gate reds on those, and it is right to.
+        assert!(!is_loopback("http://203.0.113.10:8791"));
+        assert!(!is_loopback("not a url"));
+    }
+
+    #[test]
+    fn count_chunks_separates_vectorless_chunks() {
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n",
+            r#"{"id":"b","text":"two","vec":[]}"#,
+            "\n",
+            "corrupt line\n",
+            r#"{"id":"c","text":"three","vec":[0.3]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(contents), (3, 2));
+        assert_eq!(count_chunks(""), (0, 0));
+    }
+
+    #[test]
+    fn a_store_with_no_vectors_is_what_the_check_fails_on() {
+        // The Oct 18 shape: chunks present, none carrying a vector.
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"id":"b","text":"two","vec":[]}"#,
+            "\n"
+        );
+        let (total, with_vectors) = count_chunks(contents);
+        assert_eq!((total, with_vectors), (2, 0));
+    }
+
+    #[test]
+    fn decode_chunked_reassembles_and_stops_at_the_terminator() {
+        // Two chunks ("4" -> `{"a"`, "1" -> `:`) then the zero-length terminator. The earlier
+        // literal carried a stray `2\r\n` header just before the terminator, so the decoder
+        // correctly read two more bytes (`0\r`) into the body: CI caught it as
+        // left [.., 58, 48, 13] vs right [.., 58]. The test was wrong, not the decoder.
+        let raw = b"4\r\n{\"a\"\r\n1\r\n:\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw), b"{\"a\":".to_vec());
+    }
+
+    #[test]
+    fn decode_chunked_keeps_the_extension_and_the_truncated_stream_honest() {
+        // `;name=value` after the size is an extension, not hex.
+        assert_eq!(
+            decode_chunked(b"5;x=y\r\nhello\r\n0\r\n\r\n"),
+            b"hello".to_vec()
+        );
+        // A stream that stops before its terminator yields what was decoded: a probe reports the
+        // breakage rather than failing to report it.
+        assert_eq!(decode_chunked(b"4\r\n{\"a\"\r\n"), b"{\"a\"".to_vec());
+        // A non-hex size ends decoding instead of looping.
+        assert_eq!(decode_chunked(b"zz\r\nabc\r\n"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn exit_code_is_non_zero_only_on_fail() {
+        let pass = Check::pass(Expectation::NodeReachable, "ok");
+        let warn = Check::warn(Expectation::JudgeOffHost, "loopback");
+        let skip = Check::skip(Expectation::EmbedderAnswers, "unset");
+        assert_eq!(exit_code(&[pass.clone(), warn, skip]), 0);
+        let fail = Check::fail(Expectation::NodeReachable, "down");
+        assert_eq!(exit_code(&[pass, fail]), 1);
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_break_url_parsing() {
+        let parsed = parse_url("http://127.0.0.1:9501/v1/embeddings").expect("parse");
+        assert_eq!(parsed.path, "/v1/embeddings");
+        let parsed = parse_url("http://127.0.0.1:9501").expect("parse");
+        assert_eq!(parsed.path, "/");
+    }
+}

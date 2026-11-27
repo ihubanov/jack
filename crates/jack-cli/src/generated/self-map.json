@@ -97,6 +97,7 @@
         "effort",
         "model",
         "review-queue",
+        "vitals",
         "rewind",
         "takeover",
         "resume",
@@ -566,6 +567,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -662,6 +667,10 @@
         },
         {
           "name": "JACK_EMBED_MODEL",
+          "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
+          "name": "JACK_EMBED_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -691,6 +700,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -799,6 +812,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -1235,6 +1252,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_SAGE_URL",
