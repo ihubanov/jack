@@ -43,11 +43,11 @@
 //! * [`CreditMode::Choice`] — only the **decisive** lesson at the choice is credited; every other
 //!   recalled lesson is [`MemoryOutcome::Unused`].
 //!
-//! **Attempt is the default because it MEASURED better.** `claude-local-dev` compared the two on the
-//! local recovery harness: choice-level credit v2 came out about **10 points worse** than
-//! attempt-level, for **both** models tested. The finer-grained rule sounds more principled and it
-//! loses, so the measured winner ships as the behaviour and the finer rule stays reachable rather
-//! than default.
+//! **Attempt is the default because it MEASURED better.** On the recovery domain, attempt-level
+//! credit scored higher than choice-level for **both** models tested: choice-level credit v2 came
+//! out about **10 points worse**. The finer-grained rule sounds more principled and it loses, so
+//! the measured winner ships as the behaviour and the finer rule stays reachable rather than
+//! default.
 //!
 //! Choice mode is **demoted, not deleted**: the decisions-tier reporting (the free-form choice point
 //! where ranking is ON) is built on it, so it must stay available and behave exactly as it does
@@ -84,8 +84,8 @@
 //!
 //! That is the literal rule, implemented as specified and deliberately not silently "fixed":
 //! re-adding the guard would contradict the specification, and dropping the concern would hide the
-//! 58→14 measurement. **Whether attempt mode should keep the guard is an open question for the
-//! supervisor**, and the test `attempt_mode_credits_an_obeyed_avoid_on_success_as_specified` pins
+//! 58→14 measurement. **Whether attempt mode should keep the guard is an open question**, and the
+//! test `attempt_mode_credits_an_obeyed_avoid_on_success_as_specified` pins
 //! the current literal behaviour so a future change to it is a visible, deliberate edit rather than
 //! an accident.
 //!
@@ -960,7 +960,7 @@ mod tests {
     /// score from 58/120 to 14/120 (see the module docs).
     ///
     /// This test exists so the consequence is visible and cannot be changed quietly in either
-    /// direction: if the supervisor decides attempt mode must keep the guard, this test flips to
+    /// direction: if attempt mode must keep the guard, this test flips to
     /// `Unused` — a one-line, deliberate edit rather than an accident.
     #[test]
     fn attempt_mode_credits_an_obeyed_avoid_on_success_as_specified() {
