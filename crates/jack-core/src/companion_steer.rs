@@ -494,6 +494,13 @@ impl SteerDesk {
         };
         if action == Action::Steer {
             inner.directive = Some(note.clone());
+            // Delivery is settled HERE, when the steer is put on the wire for the next request —
+            // not when an assembly takes it. The model can reach the repeat that proves this steer
+            // was ignored without the assembly having got to the take (measured: one run in five),
+            // and an escalation decided on `take_directive` alone then reads "never delivered" and
+            // is suppressed. A steer queued here IS delivered: it rides the very request the repeat
+            // is judged in.
+            inner.directive_delivered = true;
         }
         // Which interrupt, if any. A child is the only cancellable subject; the lead's own turn is
         // not, so a lead-attributed escalation still needs the text carried.
@@ -530,18 +537,19 @@ impl SteerDesk {
     pub fn take_directive(&self) -> Option<String> {
         let mut inner = self.inner.lock_ok();
         let directive = inner.directive.take();
-        // Taking it is delivery: from here the steer can be judged ignored (S4's escalation).
-        //
-        // A LATCH, not an assignment. The bus is asynchronous, so delivery is not tied to the call
-        // that follows it: the first assembly after a steer takes it and this becomes true, but
-        // every later assembly of the turn takes `None` and an assignment would clear it again. A
-        // repeat judged after one of those assemblies then reads "never delivered" and is
-        // suppressed, which is the S3 verdict an ignored steer is meant to have graduated out of.
-        // That is why this only ever showed up as load-dependent reds, never a straight failure.
-        if directive.is_some() {
-            inner.directive_delivered = true;
-        }
+        // Delivery is already recorded at the queue site; taking it here must not clear or re-set
+        // it. A LATCH, not an assignment: later assemblies of the turn all get `None`, and an
+        // assignment would un-deliver the steer under the repeat that is judging it.
         directive
+    }
+
+    /// Record or revoke the delivery of the current directive.
+    ///
+    /// Delivery is set at the queue site, because a steer queued for the next request has ridden
+    /// it. This exists for callers that know a steer was dropped before it was sent, and for tests
+    /// that need the never-sent case stated exactly.
+    pub fn set_delivered(&self, delivered: bool) {
+        self.inner.lock_ok().directive_delivered = delivered;
     }
 
     /// Take the turn's ONE interrupt for the assembly seam. `None` when none fired, or when the
@@ -1278,10 +1286,13 @@ mod tests {
     /// The escalation is once per turn, and only a DELIVERED directive can be ignored.
     #[test]
     fn the_escalation_is_once_per_turn_and_needs_a_delivered_directive() {
-        // A steer spent but never taken was not ignored, so nothing escalates.
+        // A steer spent but never SENT was not ignored, so nothing escalates. Queuing alone now
+        // counts as delivery (it is how a race with the model is closed), so "never sent" is stated
+        // explicitly rather than implied by the absence of a take.
         let undelivered = SteerDesk::new();
         undelivered.arm_interrupt(true);
         fire_repeated_failure(&undelivered);
+        undelivered.set_delivered(false);
         undelivered.observe(&call("a4", "Glob"));
         undelivered.observe(&result("a4", true));
         undelivered.observe(&call("a5", "Bash"));
@@ -1314,6 +1325,25 @@ mod tests {
             "the turn's one interrupt is spent"
         );
         assert_eq!(once.counts().2, 1);
+    }
+
+    /// A steer queued for the next request counts as delivered there — the model may reach the
+    /// repeat before any assembly has taken it (measured: one run in five), so escalation must not
+    /// wait for the take.
+    #[test]
+    fn a_queued_steer_escalates_even_if_no_assembly_has_taken_it_yet() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        // Deliberately NO `take_directive()` here.
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        assert_eq!(
+            desk.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "the steer is on the wire for this request, so ignoring it escalates"
+        );
     }
 
     /// Delivery is a LATCH: further assemblies of the same turn must not un-deliver the steer.
