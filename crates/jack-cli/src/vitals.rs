@@ -75,6 +75,9 @@ pub enum Expectation {
     JudgeOffHost,
     /// The running binary still matches the one on disk — the stale-binary miss.
     BinaryNotReplaced,
+    /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
+    /// spent a whole batch against a store that never loaded, and nothing said so).
+    LessonStoreLoads,
 }
 
 impl Expectation {
@@ -88,6 +91,7 @@ impl Expectation {
             Self::TranscriptVectors => "transcript-vectors",
             Self::JudgeOffHost => "judge-off-host",
             Self::BinaryNotReplaced => "binary-not-replaced",
+            Self::LessonStoreLoads => "lesson-store-loads",
         }
     }
 
@@ -108,6 +112,9 @@ impl Expectation {
             }
             Self::JudgeOffHost => "the judge answers and does not share Jack's host",
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
+            Self::LessonStoreLoads => {
+                "the reasoning agent's lesson store loads when the agent is on (#640)"
+            }
         }
     }
 
@@ -131,6 +138,9 @@ impl Expectation {
             }
             Self::BinaryNotReplaced => {
                 Some("restart Jack so the process matches the binary on disk")
+            }
+            Self::LessonStoreLoads => {
+                Some("fix the seed under jack-lessons/<project>/<role>/recovery, or re-seed it")
             }
         }
     }
@@ -246,6 +256,7 @@ pub fn run_all() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_judge(),
         check_binary(config_home.as_deref()),
+        check_lesson_store(config_home.as_deref()),
     ]
 }
 
@@ -344,6 +355,7 @@ pub fn run_fast() -> Vec<Check> {
     vec![
         check_transcript_vectors(config_home.as_deref()),
         check_binary(config_home.as_deref()),
+        check_lesson_store(config_home.as_deref()),
     ]
 }
 
@@ -998,6 +1010,95 @@ fn check_binary(config_home: Option<&Path>) -> Check {
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
+
+/// Does the reasoning agent's lesson store actually load? — #640.
+///
+/// The miss this exists to catch: an agent-on arm scored a whole batch, failed every task, and
+/// taught its store nothing, while the store it was meant to read had never loaded. Nothing said
+/// so — the consult path is silent by design (lessons are an optimisation), so the run read as a
+/// null result rather than as a broken arm.
+///
+/// It resolves the scope and the store root through **the run's own helpers**
+/// ([`crate::turn::reasoning_scope`], [`crate::turn::run_lessons_root`]) rather than re-deriving
+/// them. That is deliberate: a second derivation is how a check comes to inspect a different
+/// directory than the run reads, which would make it report PASS while the arm starved.
+///
+/// `SKIP` when the agent is off — an install that is not running the agent has not passed this
+/// expectation, it has not asked (the repo's #217 rule). A cold scope with no pointer and no
+/// generations is the ordinary starting state, not a fault, and it too is a `SKIP`.
+///
+/// Gated with the module it reads: the scope and store-root helpers live in `crate::turn`, which
+/// only exists behind `live-transport`, while this registry is unconditional so `jack vitals` works
+/// in the default build a user and the fleet run. Without that build the window is never armed in
+/// production at all, so there is genuinely nothing to check — and saying so is honest, where a
+/// PASS would be the volunteered assurance #217 forbids.
+#[cfg(feature = "live-transport")]
+fn check_lesson_store(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonStoreLoads;
+    let settings = jack_core::reasoning::ReasoningSettings::from_env();
+    if !settings.is_on() {
+        return Check::skip(
+            expectation,
+            "the reasoning agent is off, so it reads no lesson store",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let scope = crate::turn::reasoning_scope(&cwd, home);
+    let store = jack_core::reasoning::LessonFileStore::open(crate::turn::run_lessons_root(
+        &cwd, home,
+    ));
+    match jack_core::reasoning::LessonSet::load_seeded(&store, scope.clone()) {
+        // A store that LOADS but holds nothing is not a pass: it is the silent cold start this
+        // check exists to expose. `#640`'s batch mounted a seeded directory and still recorded no
+        // choices, and an empty set here is exactly what that looks like from inside -- the run
+        // and its "agent on, zero lessons, no effect" verdict are indistinguishable from a null
+        // result. It stays WARN rather than FAIL because a genuinely fresh install has no lessons
+        // and that is legitimate; the evidence names the scope AND the root, so a scope or mount
+        // mismatch is visible rather than inferred.
+        Ok(lessons) if lessons.lessons().is_empty() => Check::warn(
+            expectation,
+            format!(
+                "the store loads but holds no lessons for {} at {} -- a run here would read as \
+                 'the agent is on and had nothing to say'; check the seed, the arm scope, and \
+                 JACK_LESSONS_DIR",
+                scope.lesson_domain(),
+                store.root().display()
+            ),
+        ),
+        Ok(lessons) => Check::pass(
+            expectation,
+            format!(
+                "{} lesson(s) loaded for {} at {}",
+                lessons.lessons().len(),
+                scope.lesson_domain(),
+                store.root().display()
+            ),
+        ),
+        // The loader refuses a generation with no pointer rather than guessing which one is live,
+        // and this is the check that makes that refusal visible instead of a silent cold start.
+        Err(err) => Check::fail(
+            expectation,
+            format!("the lesson store failed to load for {}: {err}", scope.lesson_domain()),
+        ),
+    }
+}
+
+/// Without `live-transport` there is no `crate::turn`, so neither the helpers this check reads nor
+/// the production window exist — and nothing to report.
+///
+/// `SKIP`, never `PASS`: a check that could not run has not been passed (#217). This arm exists so
+/// the unconditional registry above still compiles in the default build, which is the one `jack
+/// vitals` is meant to serve.
+#[cfg(not(feature = "live-transport"))]
+fn check_lesson_store(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::LessonStoreLoads,
+        "built without `live-transport`, so no reasoning window is armed to check",
+    )
+}
 
 /// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
 /// the CLI uses, so `vitals` inspects the store the session would actually write.

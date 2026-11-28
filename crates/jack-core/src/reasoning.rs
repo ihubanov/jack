@@ -1814,6 +1814,12 @@ impl ReasoningWindow {
     /// holds no lessons, or when the store cannot be read. Only the choice and the situation rule
     /// differ, because the recovery domain is the one §5 arms.
     ///
+    /// **A store that cannot be read is now SAID, not swallowed** (#640). It still answers `None`
+    /// — lessons are an optimisation and must never fail the run that was learning from them — but
+    /// the error is printed through [`store_problem_line`] first. The `.ok()` that used to be here
+    /// made a broken store and a store with nothing to say produce the same silence, which is how
+    /// an agent-on arm spent a whole batch recording zero choices while looking like a null result.
+    ///
     /// The situation rule is armed from the **same** switch that governs the AVOID-removal path
     /// ([`ReasoningSettings::situation_match`]) rather than a switch of its own: §5's rule is one
     /// behaviour, and two switches for it would let a run claim it was on while the removal path
@@ -1822,13 +1828,22 @@ impl ReasoningWindow {
         if !self.settings.is_on() {
             return None;
         }
-        let live = LessonSet::load_at_session_start(
+        let live = match LessonSet::load_at_session_start(
             self.store.as_ref(),
             self.scope.clone(),
             self.settings,
-        )
-        .ok()
-        .flatten()?;
+        ) {
+            // `Ok(None)` is the gate-off case this function already answered above; a scope with no
+            // live generation is the ordinary cold start and stays silent.
+            Ok(live) => live?,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    store_problem_line(&self.scope.lesson_domain(), &error.to_string())
+                );
+                return None;
+            }
+        };
         if live.is_empty() {
             return None;
         }
@@ -7817,6 +7832,19 @@ struct Spend {
     decision_ms_actual: Option<u64>,
     /// Whether that call was abandoned at its ceiling instead of answering.
     decision_hit_ceiling: bool,
+    /// At least one selected lesson's **directive call never came back**: the request failed at the
+    /// call level, or it was abandoned at the group ceiling before it answered.
+    ///
+    /// Carried here because an absent directive has two opposite readings the record could not tell
+    /// apart before: a lesson that ANSWERED `not relevant` (a spent call that declined — the
+    /// mechanism working) and a lesson that was never heard from (a provider fault, a thread that
+    /// never started, or a `JACK_REASONING_DIRECTIVE_MS` too small for the deployment). The second
+    /// is a broken unit, and counting it as the first is exactly the dilution this record exists to
+    /// refuse: the A/B would read a dead endpoint as "the lessons had nothing to say".
+    ///
+    /// One flag rather than two because the RECORD's question is "was this lesson ever heard from";
+    /// which of the two causes it was is printed at the site that knows, with its own reason.
+    directive_unanswered: bool,
 }
 
 /// The journal line for one choice, built once so no arm of [`consult`] can omit a field.
@@ -7840,6 +7868,7 @@ fn build_record(
         output_tokens,
         decision_ms_actual,
         decision_hit_ceiling,
+        directive_unanswered,
     } = spent;
     ChoiceRecord {
         seq,
@@ -7874,7 +7903,7 @@ fn build_record(
         // arm can disagree with `is_inert`.
         inert_reason: named
             .map(str::to_string)
-            .or_else(|| derive_inert_reason(prefilter, verdict, &calls)),
+            .or_else(|| derive_inert_reason(prefilter, verdict, &calls, directive_unanswered)),
     }
 }
 
@@ -7888,7 +7917,16 @@ fn build_record(
 /// The recovery domain's measurements live here: #640 note 36788's 41 % is
 /// [`ChoiceRecord::INERT_NOTHING_RELEVANT`] and is exactly the case
 /// `JACK_REASONING_INERT_DECISION_CALL` makes the call for.
-fn derive_inert_reason(prefilter: Prefilter, verdict: &Verdict, calls: &Calls) -> Option<String> {
+///
+/// `directive_unanswered` is the one input that is not derivable from the verdict: a choice whose
+/// lessons were never heard from looks EXACTLY like a choice whose lessons declined, and it is the
+/// reason [`INERT_DIRECTIVE_UNANSWERED`] is answered ahead of that reading.
+fn derive_inert_reason(
+    prefilter: Prefilter,
+    verdict: &Verdict,
+    calls: &Calls,
+    directive_unanswered: bool,
+) -> Option<String> {
     // Nothing was produced, so there is nothing for a reason to explain.
     if verdict.pick.is_some() || !verdict.removed.is_empty() || !verdict.directives.is_empty() {
         return Option::None;
@@ -7898,10 +7936,58 @@ fn derive_inert_reason(prefilter: Prefilter, verdict: &Verdict, calls: &Calls) -
     if !prefilter.passed {
         return Some(ChoiceRecord::INERT_PREFILTER.to_string());
     }
+    // Ahead of the two "the lessons had nothing to say" readings, because a call that never came
+    // back is not a lesson declining: it is a broken unit, and the two need opposite remedies.
+    if directive_unanswered {
+        return Some(INERT_DIRECTIVE_UNANSWERED.to_string());
+    }
     if calls.decision > 0 {
         return Some(ChoiceRecord::INERT_DECISION_DECLINED.to_string());
     }
     Some(ChoiceRecord::INERT_NOTHING_RELEVANT.to_string())
+}
+
+/// The inert code for: a selected lesson's directive call **never came back** — the request failed
+/// at the call level, or it was abandoned at the group ceiling before it answered.
+///
+/// A deployment fault, not a design skip, and the **only** inert code this module declares: the
+/// seven in [`jack_graph::ChoiceRecord::INERT_CODES`] are the substrate's and stay the substrate's,
+/// and this one is a fact the substrate never sees (it holds no provider). Kept in this module
+/// because it is where the fact is established, and a `by_reason` tally reports it as-is rather than
+/// remapping it, so a reader can count it beside the seven.
+///
+/// It exists because the alternative is a lie the record used to tell: without it, a choice whose
+/// four directive calls all died at the transport wrote `nothing-relevant`, which is the code for
+/// "the lessons were asked and declined". An A/B that read a dead endpoint as a declining lesson
+/// set would report the arm as diluted when it was never run — the exact confusion
+/// #640 note 36788 counted at 41 %.
+pub const INERT_DIRECTIVE_UNANSWERED: &str = "directive-unanswered";
+
+/// The one diagnostic line for a directive call that produced no answer (#640 item 3b).
+///
+/// A function rather than three inline `eprintln!`s because this line **is** half the deliverable:
+/// the `Err` used to leave through `.ok()` and be printed nowhere, so a provider outage and a lesson
+/// with nothing to say wrote the same silent choice. Naming the choice, the lesson and the cause is
+/// what makes a diluted arm attributable afterwards.
+///
+/// Tested here rather than at a captured stderr, because a unit test in this file cannot read the
+/// diagnostics of the process it runs in without serialising every other test's output.
+fn directive_problem_line(seq: u64, lesson_id: &str, cause: &str) -> String {
+    format!("jack: reasoning: choice {seq}: the directive call for lesson {lesson_id} {cause}")
+}
+
+/// The one diagnostic line for a lesson store that could not be LOADED (#640).
+///
+/// The sibling of [`directive_problem_line`], for the other half of the same silence: the consult
+/// path is silent by design (lessons are an optimisation), so a store that failed to load made an
+/// agent-on arm run identically to an empty one. This names the scope that failed and the error,
+/// so "the agent was on and learned nothing" becomes attributable to a broken store rather than to
+/// a lesson set with nothing to say.
+///
+/// A function for the same reason as its sibling: the line is part of the deliverable, and naming
+/// it here lets a test assert on its exact shape without capturing the process's own stderr.
+fn store_problem_line(domain: &str, cause: &str) -> String {
+    format!("jack: reasoning: the lesson store for {domain} failed to load: {cause}")
 }
 
 /// The reasoning agent's whole contribution to **one choice**: match, call, join, decide, record.
@@ -8062,9 +8148,24 @@ pub fn consult(
     // a deadline inside it could not abandon a call that never answers. The provider is held behind
     // an `Arc`, which is how the core already holds it, so a worker can own its handle.
     let mut answers: Vec<(String, ParsedDirective)> = Vec::new();
+    // #640 item 3b, the directive half: a call that FAILED and a call that was ABANDONED at the
+    // group ceiling are two different absences from a lesson that answered `not relevant`, and both
+    // used to arrive at the join as nothing but an id in `unanswered` — the `Err` left through
+    // `.ok()` and was never printed, so a provider outage and a lesson with nothing to say wrote
+    // the same record and the same silence.
+    //
+    // One flag, because the record's question is "was this lesson ever heard from"; WHICH of the
+    // two it was is printed at the site that knows, with the reason it got.
+    //
+    // Declared here, beside the spend accumulators, because the join-failure exit below carries it
+    // too and it runs before the decision call site.
+    let mut directive_unanswered = false;
     if !matched.is_empty() {
         let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Answer, String>)>();
         let mut spawned: u32 = 0;
+        // Every id that reported anything, an answer OR an error. A call still missing at the end
+        // of the join can then be attributed without keeping a second dispatch table.
+        let mut reported: Vec<String> = Vec::new();
         for record in &matched {
             let Some(lesson) = lessons.iter().find(|l| l.id == record.lesson_id).cloned() else {
                 continue;
@@ -8076,6 +8177,8 @@ pub fn consult(
             let user = directive_user_text(choice, &lesson);
             let cap = domain.bounds.tokens.directive;
             let lesson_id = lesson.id.clone();
+            // Kept for the spawn-failure arm: `lesson_id` itself is moved into the worker.
+            let report_id = lesson_id.clone();
             let options = CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS);
             let worker = std::thread::Builder::new()
                 .name("jack-reasoning-directive".to_string())
@@ -8083,37 +8186,68 @@ pub fn consult(
                     let outcome = one_call(provider.as_ref(), &model, &system, &user, cap, options);
                     let _ = sender.send((lesson_id, outcome));
                 });
-            if worker.is_ok() {
-                spawned += 1;
-                // The call is **spent** at dispatch, not at answer (§8.1): a request that was made
-                // and then failed or timed out still cost the provider a request, and a record that
-                // counted only answers would report an overrun as a free choice.
-                calls.directive += 1;
+            match worker {
+                Ok(_) => {
+                    spawned += 1;
+                    // The call is **spent** at dispatch, not at answer (§8.1): a request that was
+                    // made and then failed or timed out still cost the provider a request, and a
+                    // record that counted only answers would report an overrun as a free choice.
+                    calls.directive += 1;
+                }
+                // A thread that could not spawn is an unanswered lesson, not a silent zero: it
+                // sends nothing, so `proposals_in_selection_order` reports it among the unanswered
+                // ids. It also spends nothing, because no request was ever made.
+                //
+                // Logged and recorded as a failure all the same: the lesson was selected and never
+                // heard from, and a record that summarised that as "the lessons declined" would
+                // report thread exhaustion as the mechanism working.
+                Err(error) => {
+                    directive_unanswered = true;
+                    let cause = format!("could not be started: {error}");
+                    eprintln!("{}", directive_problem_line(seq, &report_id, &cause));
+                }
             }
-            // A thread that could not spawn is an unanswered lesson, not a silent zero: it sends
-            // nothing, so `proposals_in_selection_order` reports it among the unanswered ids. It
-            // also spends nothing, because no request was ever made.
         }
         drop(tx);
 
-        let budget = match domain.bounds.latency {
-            LatencyBound::Budget { directive_ms, .. } => Some(Duration::from_millis(directive_ms)),
+        let budget_ms = match domain.bounds.latency {
+            LatencyBound::Budget { directive_ms, .. } => Some(directive_ms),
             LatencyBound::None => None,
         };
+        let budget = budget_ms.map(Duration::from_millis);
         let join_start = Instant::now();
         let mut outstanding = spawned;
+        // Whether the join stopped because its ceiling was spent, as opposed to running out of
+        // workers. Only the first is an ABANDONMENT: the request was made, is billed, and nothing
+        // was learned from it.
+        let mut deadline_spent = false;
         while outstanding > 0 {
             let received = match budget {
                 Some(budget) => match budget.checked_sub(join_start.elapsed()) {
-                    Some(remaining) if !remaining.is_zero() => rx.recv_timeout(remaining).ok(),
+                    Some(remaining) if !remaining.is_zero() => {
+                        match rx.recv_timeout(remaining) {
+                            Ok(report) => Ok(report),
+                            // A worker that died without sending: distinguishable from the clock
+                            // by the error, and it is a FAILED call rather than an abandoned one.
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                deadline_spent = true;
+                                Err(())
+                            }
+                        }
+                    }
                     // The deadline is spent: stop collecting. Whatever never reported is
                     // unanswered.
-                    _ => None,
+                    _ => {
+                        deadline_spent = true;
+                        Err(())
+                    }
                 },
-                // No bound declared: wait for each call without a deadline.
-                None => rx.recv().ok(),
+                // No bound declared: wait for each call without a deadline. A channel that emptied
+                // without a report is the same worker death as above.
+                None => rx.recv().map_err(|_| ()),
             };
-            let Some((lesson_id, outcome)) = received else {
+            let Ok((lesson_id, outcome)) = received else {
                 break;
             };
             // A call that FAILED produced no answer, so its lesson is reported in `unanswered`
@@ -8126,12 +8260,51 @@ pub fn consult(
             // a choice that overran; `calls.directive` still counts the request. Stated in the
             // record's doc rather than guessed at, because an A/B that read the counts as exact
             // would under-report exactly the overrunning choices it is meant to price.
-            if let Ok(answer) = outcome {
-                prompt_tokens += answer.prompt_tokens;
-                output_tokens += answer.output_tokens;
-                answers.push((lesson_id, parse_directive(&answer.text)));
+            match outcome {
+                Ok(answer) => {
+                    prompt_tokens += answer.prompt_tokens;
+                    output_tokens += answer.output_tokens;
+                    answers.push((lesson_id.clone(), parse_directive(&answer.text)));
+                    reported.push(lesson_id);
+                }
+                // #640 item 3b: this `Err` is the fact the record was missing. It is printed with
+                // its own reason here rather than dropped at the join, and the choice's inert code
+                // names the fault, so a diluted arm is attributable instead of reading as "the
+                // lessons had nothing to say".
+                Err(reason) => {
+                    directive_unanswered = true;
+                    let cause = format!("failed: {reason}");
+                    eprintln!("{}", directive_problem_line(seq, &lesson_id, &cause));
+                    reported.push(lesson_id);
+                }
             }
             outstanding -= 1;
+        }
+        // A selected lesson that never reported is a lesson never heard from, whatever ended the
+        // join. Named per lesson because the operator's remedy depends on WHICH cause it was: a
+        // ceiling that cut the calls off is a number in the environment, while a worker that died
+        // without sending either an answer or an error is a bug — and the two leave different
+        // diagnostics so the log says which.
+        //
+        // This runs for EVERY unreported lesson, not only when the clock was spent. The earlier
+        // shape left a worker death (a disconnected channel, or the `None`-budget `recv` failing)
+        // with no flag at all, so that fault reached the record as `nothing-relevant` — the same
+        // misreading of a broken unit as a declining lesson set that this whole change exists to
+        // refuse.
+        for record in &matched {
+            if reported.contains(&record.lesson_id) {
+                continue;
+            }
+            directive_unanswered = true;
+            let cause = if deadline_spent {
+                let ceiling = budget_ms.map_or_else(|| "its ceiling".to_string(), |ms| {
+                    format!("its {ms} ms group ceiling")
+                });
+                format!("was abandoned at {ceiling} before it answered")
+            } else {
+                "ended without reporting an answer or a failure".to_string()
+            };
+            eprintln!("{}", directive_problem_line(seq, &record.lesson_id, &cause));
         }
     }
 
@@ -8153,6 +8326,7 @@ pub fn consult(
                     output_tokens,
                     decision_ms_actual,
                     decision_hit_ceiling,
+                    directive_unanswered,
                 },
                 Some(ChoiceRecord::INERT_JOIN_FAILED),
             );
@@ -8327,6 +8501,7 @@ pub fn consult(
                     output_tokens,
                     decision_ms_actual,
                     decision_hit_ceiling,
+                    directive_unanswered,
                 },
                 // No named reason: the overrun arm reaches the same two finishes as the ordinary
                 // one, so the derivation answers it exactly as it answers that arm.
@@ -8357,6 +8532,7 @@ pub fn consult(
             output_tokens,
             decision_ms_actual,
             decision_hit_ceiling,
+            directive_unanswered,
         },
         Option::None,
     );
@@ -13420,6 +13596,11 @@ mod tests {
     struct SideProvider {
         routes: Vec<(&'static str, Result<&'static str, &'static str>)>,
         usage: Option<(u32, u32)>,
+        /// How long every call takes to answer, for the arm whose subject is the CLOCK.
+        ///
+        /// Only the abandonment test sets it: a call that is slow on purpose is the only way to
+        /// reach the group ceiling without depending on a provider that happens to be down.
+        delay: Option<Duration>,
         seen: Mutex<Vec<(String, u32, CallOptions)>>,
     }
 
@@ -13428,6 +13609,7 @@ mod tests {
             Self {
                 routes,
                 usage: None,
+                delay: None,
                 seen: Mutex::new(Vec::new()),
             }
         }
@@ -13435,6 +13617,12 @@ mod tests {
         /// Report token usage on every answering call.
         fn reporting_usage(mut self, input: u32, output: u32) -> Self {
             self.usage = Some((input, output));
+            self
+        }
+
+        /// Take `delay` before answering, so a ceiling below it ABANDONS the call.
+        fn sleeping(mut self, delay: Duration) -> Self {
+            self.delay = Some(delay);
             self
         }
 
@@ -13460,6 +13648,9 @@ mod tests {
             self.seen
                 .lock_ok()
                 .push((user.clone(), request.max_tokens, options));
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
             let route = self
                 .routes
                 .iter()
@@ -13970,6 +14161,146 @@ mod tests {
         assert_eq!(
             consultation.record.prompt_tokens, 0,
             "a call that produced no answer billed no tokens"
+        );
+    }
+
+    /// #640 item 3b: **a failed directive call is recorded as its own code**, never as
+    /// `nothing-relevant`.
+    ///
+    /// This is the whole point of the change. `nothing-relevant` is the code for "the lessons were
+    /// asked and declined" — the mechanism working, the 41 % #640 note 36788 measured. A call that
+    /// died at the transport is the opposite fact: a broken unit whose arm measured nothing. The two
+    /// used to write the same record, so an A/B on a dead endpoint reported a diluted arm instead of
+    /// a void run.
+    #[test]
+    fn a_failed_directive_call_is_recorded_as_unanswered_not_as_declined() {
+        let provider = Arc::new(SideProvider::new(vec![(
+            "retry later",
+            Err("the transport refused"),
+        )]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            consultation.verdict.directives.is_empty(),
+            "the call produced nothing, so nothing stands"
+        );
+        assert_eq!(
+            consultation.record.inert_reason.as_deref(),
+            Some(INERT_DIRECTIVE_UNANSWERED),
+            "the code must name the unanswered call, not the declining lesson set. record: {}",
+            consultation.record.to_value()
+        );
+        assert_ne!(
+            consultation.record.inert_reason.as_deref(),
+            Some(ChoiceRecord::INERT_NOTHING_RELEVANT),
+            "a dead endpoint must never read as a lesson set that had nothing to say"
+        );
+        // The other half of item 3b: the Err is PRINTED with its reason rather than dropped at the
+        // join. The line function is exercised directly because a unit test cannot read its own
+        // process's stderr without serialising every other test's output.
+        let line = directive_problem_line(0, "l1", "failed: the transport refused");
+        assert!(
+            line.contains("choice 0") && line.contains("l1") && line.contains("the transport"),
+            "the diagnostic must name the choice, the lesson and the cause; got {line:?}"
+        );
+    }
+
+    /// The other half of the same silence: a store that could not be LOADED now says so.
+    ///
+    /// #640's scored run recorded zero choices while the agent was on, and nothing in the output
+    /// distinguished "the store failed to load" from "the store holds nothing to say". The consult
+    /// path is deliberately silent (a lesson is an optimisation), so the error used to leave through
+    /// `.ok()` and be printed nowhere. `consult_recovery` still answers `None` — it must not fail a
+    /// run it is meant to serve — but it prints this line first, which is what makes the breakage
+    /// attributable after the fact.
+    #[test]
+    fn a_store_that_cannot_be_loaded_is_named_not_swallowed() {
+        let line = store_problem_line(
+            "jack-lessons/app/A1/recovery",
+            "the lesson seed for jack-lessons/app/A1/recovery holds a generation but no pointer",
+        );
+        assert!(
+            line.contains("jack-lessons/app/A1/recovery"),
+            "the line must name the scope that failed, or an operator cannot tell WHICH store broke; \
+             got {line:?}"
+        );
+        assert!(
+            line.contains("failed to load"),
+            "it must say the store failed to LOAD rather than reading as a lesson that declined; \
+             got {line:?}"
+        );
+        assert!(
+            line.contains("pointer"),
+            "the underlying reason must survive into the line, not be summarised away; got {line:?}"
+        );
+    }
+
+    /// The other direction of the same distinction: an ANSWERED `not relevant` keeps the
+    /// `nothing-relevant` code, so the new code does not swallow the measurement it was built for.
+    #[test]
+    fn an_answered_not_relevant_still_reads_as_declined() {
+        let provider = Arc::new(SideProvider::new(vec![(
+            "retry later",
+            Ok("this lesson does not apply"),
+        )]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
+        assert_eq!(
+            consultation.record.inert_reason.as_deref(),
+            Some(ChoiceRecord::INERT_NOTHING_RELEVANT),
+            "a lesson that WAS heard from and declined is the note's 41 %, not a fault. record: {}",
+            consultation.record.to_value()
+        );
+    }
+
+    /// A call ABANDONED at the group ceiling is recorded as unanswered too, and is named apart from
+    /// a failed one **in its diagnostic**, because the remedies are opposite: retry the endpoint, or
+    /// raise `JACK_REASONING_DIRECTIVE_MS`.
+    #[test]
+    fn an_abandoned_directive_call_is_unanswered_and_says_which_ceiling() {
+        let provider = Arc::new(
+            SideProvider::new(vec![("retry later", Ok("PREFER A: it loops"))])
+                // Slower than the ceiling below, so the join abandons it rather than waiting.
+                .sleeping(Duration::from_millis(250)),
+        );
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let mut choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        // A whole-choice budget large enough that the choice is not overrun, while the DIRECTIVE
+        // ceiling is far below the call's 250 ms. That isolates the abandonment from the separate
+        // whole-choice overrun arm.
+        choice.domain.bounds.latency = LatencyBound::Budget {
+            choice_ms: 60_000,
+            directive_ms: 5,
+            decision_ms: 60_000,
+        };
+        // The gate is on and the domain declares `TodaysPath`, so no decision call is made and the
+        // record is inert — the state in which the code is read.
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            !consultation.verdict.abstained,
+            "the directive ceiling was cut off, not the whole choice: this is the abandonment arm"
+        );
+        assert_eq!(
+            consultation.record.calls.directive, 1,
+            "the abandoned call is still spent — the provider was asked and did the work"
+        );
+        assert_eq!(
+            consultation.unanswered,
+            vec!["l1".to_string()],
+            "nothing arrived, so the lesson was never heard from"
+        );
+        assert_eq!(
+            consultation.record.inert_reason.as_deref(),
+            Some(INERT_DIRECTIVE_UNANSWERED),
+            "an abandoned call is a broken unit, not a lesson set with nothing to say. record: {}",
+            consultation.record.to_value()
+        );
+        let line = directive_problem_line(0, "l1", "was abandoned at its 5 ms group ceiling");
+        assert!(
+            line.contains("5 ms group ceiling"),
+            "the diagnostic must name the number the operator has to raise; got {line:?}"
         );
     }
 
