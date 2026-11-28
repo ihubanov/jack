@@ -1191,6 +1191,10 @@
         },
         {
           "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/src/self_heal.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
         },
         {
@@ -1222,6 +1226,10 @@
           "path": "crates/jack-cli/tests/sage_setup.rs"
         },
         {
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
           "name": "JACK_SAGE_DOMAIN",
           "path": "crates/jack-sage/src/wire.rs"
         },
@@ -1247,6 +1255,10 @@
         },
         {
           "name": "JACK_SAGE_MEMORY_GATE",
+          "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
+          "name": "JACK_SAGE_MEMORY_GATE",
           "path": "crates/jack-sage/src/judge_server.rs"
         },
         {
@@ -1260,6 +1272,10 @@
         {
           "name": "JACK_SAGE_NODE_NO_SCOPE",
           "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_SAGE_NODE_NO_SCOPE",
+          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_SAGE_NODE_OOM_POLICY",
@@ -1331,6 +1347,10 @@
         },
         {
           "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/src/vitals.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
         },
         {
@@ -1398,6 +1418,14 @@
           "path": "crates/jack-core/src/scratch.rs"
         },
         {
+          "name": "JACK_SELF_HEAL",
+          "path": "crates/jack-cli/src/self_heal.rs"
+        },
+        {
+          "name": "JACK_SELF_HEAL",
+          "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
           "name": "JACK_SQUIRE_ENDPOINT",
           "path": "crates/jack-tools/src/websearch.rs"
         },
@@ -1460,6 +1488,10 @@
         {
           "name": "JACK_TRANSCRIPT_DENSE",
           "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
+        },
+        {
+          "name": "JACK_TRANSCRIPT_DENSE",
+          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_TRANSCRIPT_DENSE",
@@ -2040,12 +2072,6 @@
           "kind": "builtin",
           "name": "Glob",
           "summary": "- Fast file pattern matching tool that works with any codebase size"
-        },
-        {
-          "eager": true,
-          "kind": "builtin",
-          "name": "Grep",
-          "summary": "A powerful search tool built on ripgrep"
         },
         {
           "eager": false,

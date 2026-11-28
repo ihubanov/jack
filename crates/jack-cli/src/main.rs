@@ -59,6 +59,12 @@ mod sage_node;
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
 mod vitals;
+// Jack's opt-in self-repair (#708, layer 4): behind `JACK_SELF_HEAL`, default OFF. When a vitals
+// check FAILs it may run ONE fixed, reversible repair tied to that check — today, respawning a dead
+// managed SAGE node — and then re-runs the check to confirm. Everything it may touch is inside
+// Jack's own install and state dirs; it never edits user config and never deletes data. Kept
+// separate from `vitals` so the registry stays a set of observations with no power to act.
+mod self_heal;
 // The MANDATORY pre-upgrade copy of the node's SQLite state (#695). v11.25.12 repacks every
 // embedding vector on first start and an older binary cannot read the result, so the only durable
 // protection is a copy taken before the new version opens the file — and a failed copy ABORTS the
@@ -1327,7 +1333,13 @@ async fn run(cli: Cli) -> ExitCode {
     // the other acting arms — it reads config and probes endpoints, and a supplied `--plugin-dir`
     // must still refuse (#280) rather than be silently discarded by an earlier `return`.
     if let Some(TopSubcommand::Vitals { json }) = &cli.command {
-        let checks = vitals::run_all();
+        let config_home = vitals::config_home();
+        let mut checks = vitals::run_all();
+        // #708 layer 4: repair what the allowlist permits and what the run just observed broken.
+        // Disarmed (the default) this returns `checks` untouched, so the reported surface is
+        // byte-identical to layer 1 until an operator opts in. A healed check is reported at its
+        // POST-repair level, because the repair re-ran it.
+        checks = self_heal::heal_failures(checks, config_home.as_deref());
         if *json {
             println!("{}", vitals::report_json(&checks));
         } else {
