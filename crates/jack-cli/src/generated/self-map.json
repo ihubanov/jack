@@ -219,6 +219,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/memory_hotset_699.rs"
         },
         {
@@ -499,6 +503,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/memory_hotset_699.rs"
         },
         {
@@ -651,6 +659,10 @@
         },
         {
           "name": "JACK_CONTEXT_WINDOW",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_CONTEXT_WINDOW",
           "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
@@ -682,6 +694,14 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_DYN_MEM_CUELESS_BOUND",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_CUELESS_BOUND",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_DYN_MEM_DEBUG",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -700,6 +720,10 @@
         {
           "name": "JACK_DYN_MEM_REPORTBACK",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_SUFFICIENCY_GATE",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
           "name": "JACK_DYN_MEM_SUFFICIENCY_GATE",
@@ -776,6 +800,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -979,6 +1007,10 @@
         },
         {
           "name": "JACK_MEMORY_HOTSET",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-cli/tests/memory_hotset_699.rs"
         },
         {
@@ -988,6 +1020,10 @@
         {
           "name": "JACK_MEMORY_PREFETCH",
           "path": "crates/jack-cli/tests/companion_memory_711.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
           "name": "JACK_MEMORY_PREFETCH",
@@ -1423,6 +1459,10 @@
         },
         {
           "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/memory_hotset_699.rs"
         },
         {
@@ -1660,6 +1700,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

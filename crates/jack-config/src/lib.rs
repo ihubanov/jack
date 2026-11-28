@@ -344,6 +344,14 @@ pub const DYN_MEM_REPORTBACK_KEYS: &[&str] = &["JACK_DYN_MEM_REPORTBACK"];
 /// withhold context must win an A/B before it is on for anyone, so absent means off and only an
 /// explicit truthy value arms it.
 pub const DYN_MEM_SUFFICIENCY_GATE_KEYS: &[&str] = &["JACK_DYN_MEM_SUFFICIENCY_GATE"];
+/// The env name for the **cue-less bound** switch (#707): `JACK_DYN_MEM_CUELESS_BOUND`.
+///
+/// Over budget with no cue to recall against, the request is exactly the history, so nothing bounds
+/// it and it grows to the window. Arming this caps the verbatim tail to the same token cap a fold
+/// uses and lets the older history out of the request **without** a recalled attachment. Default
+/// OFF: the flag changes what the model is shown — the oldest turns leave and nothing replaces them
+/// — so it wins an A/B before it is on for anyone, and an off build is byte-identical.
+pub const DYN_MEM_CUELESS_BOUND_KEYS: &[&str] = &["JACK_DYN_MEM_CUELESS_BOUND"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
 /// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.
@@ -1045,6 +1053,7 @@ mod tests {
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,
             DYN_MEM_SUFFICIENCY_GATE_KEYS,
+            DYN_MEM_CUELESS_BOUND_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
