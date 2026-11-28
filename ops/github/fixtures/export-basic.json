@@ -1,0 +1,47 @@
+{
+  "issues": [
+    {
+      "iid": 11,
+      "title": "ready thing",
+      "description": "the fold writes a receipt; see #12 for why",
+      "labels": ["state::ready", "by-jack"],
+      "state": "opened",
+      "author": "alice",
+      "created_at": "2026-01-01T03:04:05Z",
+      "notes": [
+        {"id": 1, "author": "bob", "created_at": "2026-01-02T03:04:05Z", "body": "first thought"},
+        {"id": 2, "author": "carol", "created_at": "2026-01-03T03:04:05Z", "body": "second thought, cf #11"}
+      ]
+    },
+    {
+      "iid": 12,
+      "title": "the why",
+      "description": "because of #11",
+      "labels": ["state::in-progress"],
+      "state": "opened",
+      "author": "dave",
+      "created_at": "2026-01-04T03:04:05Z",
+      "notes": []
+    },
+    {
+      "iid": 13,
+      "title": "closed already",
+      "description": "done",
+      "labels": ["bug"],
+      "state": "closed",
+      "author": "erin",
+      "created_at": "2026-01-05T03:04:05Z",
+      "notes": [{"id": 3, "author": "frank", "created_at": "2026-01-06T03:04:05Z", "body": "x"}]
+    },
+    {
+      "iid": 14,
+      "title": "another open one",
+      "description": "no labels at all",
+      "labels": [],
+      "state": "opened",
+      "author": "gina",
+      "created_at": "2026-01-07T03:04:05Z",
+      "notes": []
+    }
+  ]
+}

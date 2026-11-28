@@ -498,6 +498,14 @@ lint-gates:
     - bash ops/github/gh-merge-pr.sh --self-test
     - bash ops/github/gh-watch.sh --self-test
     - bash ops/github/gh-labels.sh --self-test
+    #
+    # #709 phase 4 - the issue migration. Wired here for the same reason as the three above: the
+    # filename is not `*-gate.sh`, so `gate-wiring` cannot see it. `-I` is how the tool is MEANT to
+    # run (no site-packages, no cwd on sys.path), so the self-test uses it too - that keeps the
+    # script's own `sys.path` fix honest instead of letting it work only because Python happened to
+    # carry the directory. Offline: every case comes from recorded export JSON in
+    # `ops/github/fixtures/` and a stub in place of `gh`, as with the three above.
+    - python3 -I ops/github/migrate-issues.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
