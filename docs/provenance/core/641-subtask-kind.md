@@ -1,0 +1,18 @@
+# Provenance — core / a closed subtask kind, assigned by code (#641)
+
+Observation-backed provenance for the closed WORK kind a subtask carries. This behaviour is
+**Jack's own design**: nothing here is a reference-CLI surface, so the observation is the spec ruling
+at `docs/spec/dynmem/reasoning-agent.md` §3.3 plus the record's own failure that motivated it.
+**No reference source was read.**
+
+The one structural note worth recording: the kind is assigned by a **pure function**, not a model
+call, because #640 validates a directive's target kind against the option's declared kind — if the
+same model chose the kind, the check is self-certification.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-28 | **A subtask carries one of six WORK kinds from a closed list.** `SubtaskKind` (`crates/jack-graph/src/subtask_kind.rs:38`) is `Investigate \| Edit \| Check \| Delegate \| Ask \| DeclareDone`. It is orthogonal to `NodeKind`, which stays structural (`goal`/`subtask`/`observation`/`artifact`): one subtask node carries both, the structural one fixed by the record type | `docs/spec/dynmem/reasoning-agent.md` §3.1–§3.3; `crates/jack-graph/src/subtask_kind.rs:1-25` (the module note separating the two) | `docs/spec/dynmem/reasoning-agent.md` §3.2, §3.3 | `crates/jack-graph/src/subtask_kind.rs` (unit tests) |
+| 2026-11-28 | **Assignment is a pure function of the subtask's own text and its declared write set** — no model call, no `async`, no I/O. `SubtaskKind::assign(text, write_set)` (`crates/jack-graph/src/subtask_kind.rs:96`) walks the §3.3 rules in their numbered order, first match wins, and the order is load-bearing: `"fix the failing acceptance script"` is `Check` because the criterion outranks the repair verb | `docs/spec/dynmem/reasoning-agent.md` §3.3 (`:282-295`, the ordered rule table and its worked example); the arms at `crates/jack-graph/src/subtask_kind.rs:165-240` each name their rule | §3.3 | `crates/jack-graph/src/subtask_kind.rs` `the_criterion_outranks_the_repair_verb`, `each_rule_assigns_its_kind` |
+| 2026-11-28 | **Every path that creates a subtask sets the field in code.** `TodoWrite` writes it through at creation (`crates/jack-tools/src/todo.rs:162`) and the planner's option proposal does the same (`crates/jack-core/src/planner.rs:1399`), so the closed list has no `unknown` member and no path can leave it unset | the two call sites re-read after the change; `crates/jack-cli/tests/subtask_kind_641.rs` fails if a written subtask has no kind or a kind outside the six | §3.3 | `crates/jack-cli/tests/subtask_kind_641.rs` |
+| 2026-11-28 | **An option with no kind makes the validation layer abstain for that option.** It is its own drop check (`DropCheck::NoKindDeclared`, `crates/jack-graph/src/choice.rs:960`), not a branch of the kind-mismatch check, because an unkinded option is one about which nothing can be asserted while a wrong kind is a positive disagreement — leaving it inside check 2 reported `KindMismatch`, making the two causes unprovable from the record | `crates/jack-core/src/reasoning.rs:5116-5135` (check 2b and the comment saying why it is separate); `crates/jack-graph/src/choice.rs:2129` | §3.3, §3.4 | `crates/jack-core/src/reasoning.rs:11627`, `:11641` |
+| 2026-11-28 | **Every wire word round-trips through serialisation**, so a kind survives persistence and reload; `parse` returns `None` for anything outside the six | `crates/jack-graph/src/subtask_kind.rs:262-274` (`every_wire_word_round_trips`, all six kinds plus a negative arm) | §3.3 | `crates/jack-graph/src/subtask_kind.rs` |
