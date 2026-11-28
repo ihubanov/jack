@@ -5126,8 +5126,21 @@ pub fn adjudicate_with(
             });
             continue;
         };
+        // Check 2b (#641): the OPTION carries no kind, so no directive may name it. This is its own
+        // check rather than a branch of check 2, because the two facts are different: an unkinded
+        // option is one about which nothing can be asserted (an abstention), while a kinded option
+        // of the wrong kind is a positive disagreement. Leaving it inside check 2 made the drop an
+        // accident of `!=` — it reported `KindMismatch`, the same word a real mismatch gets, so the
+        // reason was unprovable from the record and the two causes could not be told apart.
+        let Some(option_kind) = option.kind.as_deref() else {
+            result.dropped.push(DroppedDirective {
+                directive: directive.clone(),
+                check: DropCheck::OptionKindUnassigned,
+            });
+            continue;
+        };
         // Check 2: the named option's kind is the kind the lesson declared for this verb.
-        if option.kind.as_deref() != Some(declared) {
+        if option_kind != declared {
             result.dropped.push(DroppedDirective {
                 directive: directive.clone(),
                 check: DropCheck::KindMismatch,
@@ -11428,6 +11441,65 @@ mod tests {
         assert!(verdict.removed.is_empty());
         assert_eq!(verdict.dropped.len(), 1);
         assert_eq!(verdict.dropped[0].check, DropCheck::KindMismatch);
+    }
+
+    /// #641: an option carrying **no** kind abstains under its own check, not under `KindMismatch`.
+    ///
+    /// The shape here is the one the old code got wrong: `option.kind (None) != Some(declared)` is
+    /// true, so before #641 this fell through the mismatch comparison and reported `KindMismatch` —
+    /// the same word a genuine disagreement gets. Both lessons below declare a real kind, so the
+    /// ONLY reason either is dropped is the unkinded option.
+    #[test]
+    fn an_unkinded_option_is_dropped_under_its_own_check() {
+        let mut unkinded = alternative("A", "retry");
+        unkinded.kind = None;
+        let options = vec![unkinded, alternative("B", "narrow")];
+        let proposals = vec![
+            proposal(lesson("l", None, Some("retry")), "A", DirectiveVerb::Avoid),
+            proposal(lesson("m", Some("retry"), None), "A", DirectiveVerb::Prefer),
+        ];
+        let verdict = adjudicate(&options, &proposals, None);
+        assert!(verdict.removed.is_empty(), "nothing may be removed");
+        assert!(verdict.directives.is_empty(), "nothing may stand");
+        assert_eq!(verdict.dropped.len(), 2);
+        assert!(
+            verdict
+                .dropped
+                .iter()
+                .all(|d| d.check == DropCheck::OptionKindUnassigned),
+            "got {:?}",
+            verdict.dropped.iter().map(|d| d.check).collect::<Vec<_>>()
+        );
+        // And the reason is distinguishable from a real mismatch on the SAME table: `B` is
+        // `narrow`, so a lesson declaring `retry` against `B` is a genuine `KindMismatch`.
+        let mismatched = adjudicate(
+            &options,
+            &[proposal(
+                lesson("n", None, Some("retry")),
+                "B",
+                DirectiveVerb::Avoid,
+            )],
+            None,
+        );
+        assert_eq!(mismatched.dropped[0].check, DropCheck::KindMismatch);
+    }
+
+    /// A kinded option beside an unkinded one is judged on its own kind: the abstention is per
+    /// OPTION, not a blanket effect on the table.
+    #[test]
+    fn an_unkinded_option_does_not_disable_its_kinded_siblings() {
+        let mut unkinded = alternative("A", "retry");
+        unkinded.kind = None;
+        let options = vec![unkinded, alternative("B", "retry")];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("retry")),
+            "B",
+            DirectiveVerb::Avoid,
+        )];
+        let verdict = adjudicate(&options, &proposals, None);
+        assert!(verdict.dropped.is_empty());
+        assert_eq!(verdict.removed.len(), 1);
+        assert_eq!(verdict.removed[0].label, "B");
     }
 
     /// Acceptance 4 (v5a): an AVOID from a lesson with a prefer-kind stands only if an option of

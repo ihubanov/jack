@@ -44,7 +44,7 @@ use crate::progress_ledger::ActionEvidence;
 /// The graph store, reached through one seam so this module never names the crate's path itself —
 /// the move to `jack-graph` (!1597) is a one-line edit here and nothing else.
 pub mod store {
-    pub use jack_graph::{EdgeKind, Graph, GraphEvent as Event, NodeKind, NodeState};
+    pub use jack_graph::{EdgeKind, Graph, GraphEvent as Event, NodeKind, NodeState, SubtaskKind};
 }
 
 /// How long a burst of graph writes is allowed to settle before it is evaluated (§3's debounce).
@@ -1394,6 +1394,13 @@ impl Decomposition {
             if let Some(files) = &node.files {
                 fields["write_set"] = serde_json::json!(files);
             }
+            // #641: the work kind, code-derived from the planned node's own summary and declared
+            // surface. Total and pure, so a decomposition can never emit an unkinded row.
+            fields["kind"] = serde_json::json!(store::SubtaskKind::assign(
+                &node.summary,
+                node.files.as_deref().unwrap_or(&[])
+            )
+            .as_str());
             events.push(store::Event::Node {
                 id: id.clone(),
                 kind: store::NodeKind::Subtask,
@@ -2951,6 +2958,44 @@ mod tests {
         assert!(
             silent.fields.get("write_set").is_none(),
             "an undeclared node must carry NO field, so the width reads it as 'did not say'"
+        );
+    }
+
+    /// #641: the decomposition path assigns a kind on the creating record too, so a planner-made
+    /// node is never unkinded — and the kind is the rule's answer, not a constant on every row.
+    #[test]
+    fn the_kind_rides_the_creating_record() {
+        let decomposition = Decomposition {
+            nodes: vec![
+                planned("run the acceptance suite", None),
+                planned("Tidy the module", Some(&["crates/a.rs"])),
+                planned("Write the changelog", None),
+            ],
+            steer: None,
+        }
+        .validated();
+        let mut graph = store::Graph::default();
+        graph
+            .apply(&node("goal", store::NodeKind::Goal))
+            .expect("goal");
+        for event in &decomposition.to_events(&graph, "goal", 7) {
+            graph.apply(event).expect("apply");
+        }
+        let mut kinds: Vec<String> = graph
+            .nodes()
+            .filter(|node| node.kind == store::NodeKind::Subtask)
+            .map(|node| {
+                node.fields["kind"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{} has no kind: {:?}", node.id, node.fields))
+                    .to_string()
+            })
+            .collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec!["check".to_string(), "edit".into(), "edit".into()],
+            "the criterion is a check, the declared target and the write verb are edits"
         );
     }
 

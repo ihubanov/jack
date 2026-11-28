@@ -813,14 +813,23 @@ impl Choice {
         }
 
         for option in &self.options {
-            if let Some(kind) = &option.kind {
-                if !self.domain.knows_kind(kind) {
-                    return Err(ChoiceError::KindNotInDomain {
-                        label: option.label.clone(),
-                        kind: kind.clone(),
-                        domain: self.domain.id.clone(),
-                    });
-                }
+            // An unkinded option is an explicit **skip of the kind rule only**, not a pass (§3.3,
+            // #641). `None` is not "any kind": no directive may name this option, so there is no
+            // domain membership to check. The skip covers this rule alone — the structural group
+            // check below runs for every option whatever its kind, because a group-less
+            // alternative has no siblings to be an alternative against either way. "Accepted" and
+            // "abstained for" stay distinguishable to a reader, and to the drop check that mirrors
+            // this in §7.3.
+            if let Some(kind) = option
+                .kind
+                .as_ref()
+                .filter(|kind| !self.domain.knows_kind(kind))
+            {
+                return Err(ChoiceError::KindNotInDomain {
+                    label: option.label.clone(),
+                    kind: kind.clone(),
+                    domain: self.domain.id.clone(),
+                });
             }
             if option.relation == Relation::Alternative && option.group.is_none() {
                 return Err(ChoiceError::AlternativeWithoutGroup(option.label.clone()));
@@ -952,6 +961,12 @@ pub enum DropCheck {
     KindMismatch,
     /// Check 3: the lesson declared no kind at all, so it can issue neither verb.
     NoKindDeclared,
+    /// Check 2b (#641): the **option** carries no kind, so no directive may name it. Distinct from
+    /// [`Self::KindMismatch`] so the abstention is a stated reason rather than a coincidence of the
+    /// comparison: an unkinded option is not "a kind that disagrees with the lesson", it is an
+    /// option about which nothing can be asserted. Keeping them apart also means a later real
+    /// mismatch still reports as one.
+    OptionKindUnassigned,
     /// Check 4: an `AVOID` from a lesson that also declares a `prefer` kind was dropped because no
     /// option of that preferred kind is on offer — without the check, "prefer beacon, avoid
     /// unexplored" would remove the only safe exit when no beacon exit exists.
@@ -968,18 +983,20 @@ impl DropCheck {
             Self::UnknownLabel => "unknown-label",
             Self::KindMismatch => "kind-mismatch",
             Self::NoKindDeclared => "no-kind-declared",
+            Self::OptionKindUnassigned => "option-kind-unassigned",
             Self::PreferredKindAbsent => "preferred-kind-absent",
             Self::NamesRemovedOption => "names-removed-option",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the five checks.
+    /// Parse a wire word; `None` for anything outside the six checks.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "unknown-label" => Some(Self::UnknownLabel),
             "kind-mismatch" => Some(Self::KindMismatch),
             "no-kind-declared" => Some(Self::NoKindDeclared),
+            "option-kind-unassigned" => Some(Self::OptionKindUnassigned),
             "preferred-kind-absent" => Some(Self::PreferredKindAbsent),
             "names-removed-option" => Some(Self::NamesRemovedOption),
             _ => None,
@@ -1969,6 +1986,43 @@ mod tests {
         );
     }
 
+    /// #641: an option carrying no kind is an explicit **skip**, not a silent pass and not a
+    /// default. There is no domain membership to check, so validation must still succeed — and the
+    /// choice must remain otherwise fully validated, which is the half that says "skip" rather than
+    /// "accept anything". A bad label on the *unkinded* option still fails below, proving the skip
+    /// does not short-circuit the loop.
+    #[test]
+    fn an_unkinded_option_is_skipped_by_the_kind_rule_and_nothing_else() {
+        let mut choice = recovery_choice();
+        choice.options[0].kind = Option::None;
+        assert_eq!(
+            choice.validate(),
+            Ok(()),
+            "the closed list cannot reject a kind the option does not carry"
+        );
+        // The skip is per OPTION: a kinded sibling of a bad kind still fails.
+        choice.options[1].kind = Some("goal".to_string());
+        assert_eq!(
+            choice.validate(),
+            Err(ChoiceError::KindNotInDomain {
+                label: "B".to_string(),
+                kind: "goal".to_string(),
+                domain: "recovery".to_string(),
+            }),
+            "the unkinded A must not exempt B"
+        );
+        // And the other rules still run on the unkinded option: a group-less alternative is a bug
+        // whatever its kind.
+        let mut ungrouped = recovery_choice();
+        ungrouped.options[0].kind = Option::None;
+        ungrouped.options[0].group = Option::None;
+        assert_eq!(
+            ungrouped.validate(),
+            Err(ChoiceError::AlternativeWithoutGroup("A".to_string())),
+            "the skip covers the kind rule alone"
+        );
+    }
+
     /// Labels must run A–F in order: that one rule carries the range, uniqueness and the option
     /// order the per-option match rule depends on.
     #[test]
@@ -2076,6 +2130,7 @@ mod tests {
             DropCheck::UnknownLabel,
             DropCheck::KindMismatch,
             DropCheck::NoKindDeclared,
+            DropCheck::OptionKindUnassigned,
             DropCheck::PreferredKindAbsent,
             DropCheck::NamesRemovedOption,
         ] {

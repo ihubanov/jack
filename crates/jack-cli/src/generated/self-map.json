@@ -323,6 +323,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/tool_results_660.rs"
         },
         {
@@ -664,6 +668,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/squire_stub_431.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1876,6 +1884,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/squire_stub_431.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

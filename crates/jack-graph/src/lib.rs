@@ -72,6 +72,13 @@ pub mod choice;
 
 pub use choice::*;
 
+// #641 — the closed WORK kind a subtask carries, assigned by code from the subtask's own shape at
+// creation time. Orthogonal to `NodeKind` below: that says what a node *is* in the record, this
+// says what its work asks for, and #640's safety check compares a directive against it.
+pub mod subtask_kind;
+
+pub use subtask_kind::SubtaskKind;
+
 // §8 Stage 3: N workers over one graph — the loop that turns the CAS on, and the knob that sets
 // the pool size. One worker runs this same code, so there is no second "mode" behind a flag.
 pub mod workers;
@@ -1232,6 +1239,72 @@ mod tests {
             .expect("the goal anchors the subtask");
         let graph = journal.replay().expect("replay");
         assert_eq!(graph.edges().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #641 acceptance: every one of the six work kinds survives the whole persistence path —
+    /// append, replay and a **reload through a new `Journal` over the same file**, which is what a
+    /// resumed process actually does. A kind that only survived the in-process fold would satisfy
+    /// nothing, because nothing reads a graph except a replay.
+    ///
+    /// All six, not one: the field is a closed list and #640's check compares against it, so a
+    /// member that silently failed to serialise would be a kind the check can never match.
+    #[test]
+    fn every_subtask_kind_survives_append_replay_and_reload() {
+        let kinds = [
+            SubtaskKind::Investigate,
+            SubtaskKind::Edit,
+            SubtaskKind::Check,
+            SubtaskKind::Delegate,
+            SubtaskKind::Ask,
+            SubtaskKind::DeclareDone,
+        ];
+        let dir = scratch("kinds");
+        let path = dir.join("s.graph.jsonl");
+        let journal = Journal::new(&path);
+        journal.seed_goal("ship #641", 1).expect("seed");
+        for kind in kinds {
+            let id = format!("k-{}", kind.as_str());
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.clone(),
+                    kind: NodeKind::Subtask,
+                    ts: 2,
+                    fields: json!({ "content": id, "kind": kind.as_str() }),
+                })
+                .expect("subtask");
+            journal
+                .append(&edge(GOAL_ID, &id, EdgeKind::Spawns))
+                .expect("anchored");
+            // In-process replay already says it.
+            let graph = journal.replay().expect("replay");
+            assert_eq!(
+                SubtaskKind::of_fields(&graph.node(&id).expect("node").fields),
+                Some(kind),
+                "{kind:?} survives the replay"
+            );
+        }
+
+        // The reload: a fresh handle over the same bytes, which is the resume case.
+        let reloaded = Journal::new(&path).replay().expect("reload");
+        for kind in kinds {
+            let id = format!("k-{}", kind.as_str());
+            assert_eq!(
+                SubtaskKind::of_fields(&reloaded.node(&id).expect("node").fields),
+                Some(kind),
+                "{kind:?} survives the reload"
+            );
+        }
+
+        // And the wire form is what carries it: the field is a plain string, so a record cannot
+        // round-trip through a shape only this binary understands.
+        let line = std::fs::read_to_string(&path).expect("read");
+        let first = line
+            .lines()
+            .find(|l| l.contains("\"kind\":\"edit\""))
+            .expect("the edit record is on disk");
+        let value: Value = serde_json::from_str(first).expect("json");
+        assert_eq!(value["fields"]["kind"], json!("edit"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
