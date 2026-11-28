@@ -402,6 +402,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_COMPANION_MEMORY",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
