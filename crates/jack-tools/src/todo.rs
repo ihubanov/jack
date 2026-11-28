@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
+use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState, SubtaskKind};
 
 use crate::{Outcome, Tool, ToolContext};
 
@@ -154,6 +154,12 @@ impl TodoWrite {
                 if let Some(files) = &item.files {
                     fields["write_set"] = json!(files);
                 }
+                // #641: the work kind, derived by code from THIS item's own wording and its
+                // declared surface — never asked of the model, because #640 validates a
+                // directive's kind against it and a model-assigned kind would make that check
+                // circular. `assign` is pure and total, so the field is never left unset.
+                let declared = item.files.as_deref().unwrap_or(&[]);
+                fields["kind"] = json!(SubtaskKind::assign(&item.content, declared).as_str());
                 journal.append(&GraphEvent::Node {
                     id: id.clone(),
                     kind: NodeKind::Subtask,
@@ -751,6 +757,47 @@ mod tests {
         assert_eq!(edges.len(), 1, "{edges:?}");
         assert_eq!(edges[0].from, "goal");
         assert_eq!(edges[0].kind, jack_graph::EdgeKind::Spawns);
+    }
+
+    /// #641: the model-facing creation path writes a kind on the creating record, derived from the
+    /// item's own wording and declared surface — never asked of the model.
+    ///
+    /// The three items are chosen so a rule, the declared-surface rule and the residual each fire:
+    /// if any arm of `assign` were skipped on this path, one of these asserts fails.
+    #[tokio::test]
+    async fn every_written_subtask_carries_a_code_assigned_kind() {
+        let journal = Journal::new(scratch("kinds").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Run the acceptance script", "status": "pending",
+                  "activeForm": "Running the acceptance script" },
+                { "content": "Tidy the module", "status": "pending",
+                  "activeForm": "Tidying the module", "files": ["src/lib.rs"] },
+                { "content": "Tidy it again", "status": "pending",
+                  "activeForm": "Tidying it again" },
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let mut kinds: Vec<String> = graph
+            .nodes()
+            .filter(|n| n.kind == jack_graph::NodeKind::Subtask)
+            .map(|n| {
+                n.fields["kind"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{} has no kind: {:?}", n.id, n.fields))
+                    .to_string()
+            })
+            .collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec!["edit".to_string(), "investigate".into(), "check".into()],
+            "criterion, declared surface and residual each assign their own kind"
+        );
     }
 
     /// An unwritable journal must surface as a tool error, not as a silent success — a durability
