@@ -4493,6 +4493,30 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
+        // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
+        // last turn must be able to fire again in this one. The counters survive by design; only
+        // the evidence buffer and the two counting rules are per-turn.
+        if let Some(desk) = self.companion_steer.as_ref() {
+            desk.reset_turn();
+            // T3 needs the plan the turn STATED. A scripted or a plan-shaped prompt is the only
+            // place one appears before any call, so it is read here rather than guessed later.
+            // Zero (no plan in the words) leaves T3 disabled, which is the honest state.
+            let opening = messages
+                .iter()
+                .find(|m| m.role == Role::User)
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            desk.set_plan_steps(crate::companion_steer::plan_steps_in(&opening));
+        }
         // #577: the typed result belongs to the run that produced it. Cleared HERE — once per run,
         // at the one seam every entry point passes through — so a continuation on the same agent
         // (a `SendMessage` reply, or the nudge pass in `agents.rs`) that never calls `Brief`
@@ -7935,6 +7959,20 @@ impl Agent {
         }
     }
 
+    /// #711 S3: report each admitted recall to the steer desk, with T5's contradiction verdict.
+    ///
+    /// Lead-only: a child's recall is about the child's own cue, and T5's note is read by the lead.
+    /// No-op unless the stage is armed, so an unarmed session pays one `Option` check per item.
+    fn note_recall_verdicts(&self, items: &[jack_dynmem::RecalledItem], cue: &str) {
+        let Some(desk) = self.companion_steer.as_ref() else {
+            return;
+        };
+        for item in items {
+            let contradicts = crate::companion_steer::contradicts_path(&item.text, cue);
+            desk.note_recall(&item.id, contradicts);
+        }
+    }
+
     /// #433: an **interruptible** between-attempt wait.
     ///
     /// jack-core carries no runtime, so there is no timer: a short-lived monitor thread runs the
@@ -9420,6 +9458,10 @@ impl Agent {
                 // text. A non-folded request reaches here with no fold block of its own, so this
                 // is the only place its SAGE recall can be counted as recall/decisions.
                 self.accrue_appended_block(&delta);
+                // #711 S3: T5's first half. The verdict is taken HERE, at injection, because the
+                // write that T5 waits for arrives LATER in the same request's tool round — a
+                // verdict computed at the write would have nothing to be armed by.
+                self.note_recall_verdicts(&delta, cue);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -9463,6 +9505,9 @@ impl Agent {
                     .collect();
                 (fresh, already)
             };
+            if !fresh.is_empty() {
+                self.note_recall_verdicts(&fresh, cue);
+            }
             if fresh.is_empty() {
                 // Nothing left to say that this turn has not already said. Log the reason: an
                 // absent attachment must not read as "the recall returned nothing".
