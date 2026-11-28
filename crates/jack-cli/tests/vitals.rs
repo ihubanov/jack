@@ -60,6 +60,7 @@ const CHECK_IDS: [&str; 7] = [
     "recall-path",
     "transcript-vectors",
     "judge-off-host",
+    "managed-judge",
     "binary-not-replaced",
     "lesson-store-loads",
 ];
@@ -81,21 +82,34 @@ struct Stub {
 
 impl Stub {
     fn serve(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::serve_with_url(move |target, body, _own_url| handler(target, body))
+    }
+
+    /// Like [`Stub::serve`], but the handler also receives the stub's OWN base URL.
+    ///
+    /// The node's `start-ollama` route answers with the endpoint the engine came back on (#509), so a
+    /// stub standing in for that route has to be able to name itself — which it cannot do before the
+    /// listener is bound, hence this variant rather than a pre-computed URL.
+    fn serve_with_url(
+        handler: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let port = listener.local_addr().expect("stub addr").port();
+        let url = format!("http://127.0.0.1:{port}");
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
         let handler = Arc::new(handler);
+        let own = url.clone();
         std::thread::spawn(move || {
             while flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_nonblocking(false);
                         let (target, body) = read_request(&mut sock);
-                        let (status, payload) = handler(&target, &body);
+                        let (status, payload) = handler(&target, &body, &own);
                         let _ = sock.write_all(response_bytes(status, &payload).as_bytes());
                         let _ = sock.flush();
                     }
@@ -108,10 +122,7 @@ impl Stub {
                 }
             }
         });
-        Self {
-            url: format!("http://127.0.0.1:{port}"),
-            running,
-        }
+        Self { url, running }
     }
 }
 
@@ -337,6 +348,37 @@ impl Scratch {
             json!({ "addr": addr }).to_string(),
         )
         .expect("write node sentinel");
+    }
+
+    /// Record a managed node AND the `judge` block the node writes when it provisions its engine
+    /// (#708 layer 4).
+    ///
+    /// Written as the product writes it (`judge_report_record` in `sage_node.rs`): `mode`, `model`,
+    /// `enabled`, and — only for a running gate — `url`. The `model` here is the tag the probe must
+    /// ask for, so a fixture that omitted it would still pass while proving nothing about #505.
+    fn managed_judge(&self, node_url: &str, judge_url: &str, model: &str) {
+        std::fs::create_dir_all(self.sage_home()).expect("create sage dir");
+        let addr = node_url
+            .trim_end_matches('/')
+            .trim_start_matches("http://")
+            .to_string();
+        std::fs::write(
+            self.sage_home().join("jack-node.json"),
+            json!({
+                "addr": addr,
+                "judge": {
+                    "mode": "managed-ollama",
+                    "model": model,
+                    "enabled": true,
+                    "device": "cpu",
+                    "placement": "cpu",
+                    "reason": "test fixture",
+                    "url": judge_url,
+                },
+            })
+            .to_string(),
+        )
+        .expect("write node sentinel with a judge block");
     }
 
     /// Seed the companion key a default install signs with
@@ -628,6 +670,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "recall-path",
         "transcript-vectors",
         "judge-off-host",
+        // #708: no sentinel records a managed node here, so there is no managed judge to ask. The
+        // row still exists and still SKIPs — the check is in the registry on every install, which
+        // is what makes the managed judge visible on the default install at all.
+        "managed-judge",
     ] {
         assert_eq!(
             level(&report, id),
@@ -1720,4 +1766,89 @@ fn a_backfill_with_a_dead_embedder_writes_nothing_and_reports_the_failure() {
         after, before,
         "a failed backfill must write nothing at all; store:\n{after}"
     );
+}
+
+/// Behind `JACK_SELF_HEAL=1`, an unreachable managed judge is RESTARTED through the node's own
+/// route, and the check flips to PASS (#708 layer 4, repair 1).
+///
+/// The fault is injected where the product records it: the sentinel's `judge.url` names an engine
+/// that has died, while the node itself is healthy. The repair is the node's `start-ollama` route —
+/// the same route a session uses, which is what places the engine in the node's own scope rather
+/// than the session's — so the stub answers that route with its OWN address and then serves a loaded
+/// model on the chat route `probe_judge` asks.
+///
+/// Both assertions matter. The `vitals: healed` line is the action; the PASS row is the
+/// CONFIRMATION, and a repair that ran but could not be confirmed is `Attempted`, not `Healed` — so
+/// asserting only the log line would pass on a restart that fixed nothing.
+#[test]
+fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
+    let scratch = Scratch::new("heal-judge");
+    scratch.managed_agent_key();
+
+    // A dead address is the fault the check exists to catch, injected in the sentinel because that
+    // is where the product records the engine it provisioned.
+    //
+    // `dead_url()` is taken AFTER the stub is bound, not before: it picks a free port by binding and
+    // closing, so if it ran first the OS could hand that very port to the stub — and the injected
+    // fault would silently vanish while the test still passed for the wrong reason.
+    let stub = Stub::serve_with_url(|target, _body, own| {
+        if target.contains("start-ollama") {
+            // The route reports the endpoint the engine came back on (#509): here, itself.
+            (200, json!({ "url": own }).to_string())
+        } else if target.contains("/v1/chat/completions") {
+            // Exactly what `probe_judge` reads: a non-empty `choices`.
+            (200, json!({ "choices": [{ "message": { "content": "Y" } }] }).to_string())
+        } else if target.contains("/v1/memory/query") {
+            // The same full `WireQueryResponse` shape `stack` serves, deliberately: `node-reachable`
+            // must PASS here, or self-heal would spend its ONE repair on the node instead of the
+            // judge and this test would prove nothing about the judge.
+            (
+                200,
+                json!({
+                    "results": [],
+                    "total_count": 0,
+                    "filtered": {
+                        "by": ["confidence_floor"],
+                        "confidence_floor": 0.7,
+                        "hidden_by_confidence_floor": 0,
+                    },
+                })
+                .to_string(),
+            )
+        } else {
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let dead = dead_url();
+    scratch.managed_judge(&stub.url, &dead, "sage-memory-judge:test");
+
+    let envs = [
+        // NO `JACK_SAGE_URL` and NO `JACK_JUDGE_URL`. The managed node and the managed judge are
+        // the two things under test, and an operator-named judge would make `managed-judge` SKIP.
+        ("JACK_SELF_HEAL", "1"),
+        // No embedder on purpose: `embedder-dim`, `recall-path` and `transcript-vectors` then SKIP,
+        // so the judge is the only row that can gate. Self-heal's permission is ONE repair tied to
+        // ONE check, and a second configured check failing from the same dead engine would blur
+        // which repair this test proved.
+    ];
+
+    let (code, text) = scratch.vitals_text(&envs);
+    assert!(
+        text.contains("vitals: healed the managed judge"),
+        "the repair must be logged in the `vitals: healed …` shape; text:\n{text}"
+    );
+    assert!(
+        text.contains("managed-judge is now PASS"),
+        "the heal line must report the CONFIRMATION, not the attempt; text:\n{text}"
+    );
+    assert!(
+        text.contains("PASS  managed-judge"),
+        "a restarted managed judge must report PASS in the run that healed it; text:\n{text}"
+    );
+    assert!(
+        !text.contains("FAIL  managed-judge"),
+        "the FAIL row must be replaced by the post-repair result; text:\n{text}"
+    );
+    // The exit code follows the repaired report: the fault that gated the run is gone.
+    assert_eq!(code, Some(0), "a healed run must not gate; text:\n{text}");
 }

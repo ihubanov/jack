@@ -43,11 +43,18 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jack_sage::judge_server;
 use serde_json::{json, Value};
 
 /// The connect/read timeout for one probe. A vitals run must not hang on a wedged endpoint — the
 /// whole point is to *report* breakage, and a probe that blocks for a minute is itself breakage.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the managed-judge probe may take. Longer than [`PROBE_TIMEOUT`] because a healthy but
+/// cold engine LOADS the model on the first call, which is seconds even on a GPU box and tens of
+/// seconds on a CPU one. Bounded well under `sage_node`'s 60 s startup health budget: a request that
+/// is still unanswered after this has stopped being "warming up" and become something to report.
+const JUDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The canary query for the recall-path check. Deliberately a fixed, memorable string: the check
 /// is about *which recall mode the path reports*, not about what is recalled, so the query content
@@ -73,6 +80,14 @@ pub enum Expectation {
     /// The judge answers, and is not co-located on Jack's own host — the "judge on the laptop CPU"
     /// miss.
     JudgeOffHost,
+    /// The managed judge Jack's own node runs answers — the engine the node provisions and records
+    /// in `sage/jack-node.json` (#708).
+    ///
+    /// Deliberately a separate expectation from [`Expectation::JudgeOffHost`]: a managed engine is
+    /// loopback **by design** (it runs inside the node's own scope, #603), so co-location is not a
+    /// fault to warn about here — there is no "move it to the GPU box" advice to give for an engine
+    /// Jack itself provisioned. The only observable fact is that it answers.
+    ManagedJudgeAnswers,
     /// The running binary still matches the one on disk — the stale-binary miss.
     BinaryNotReplaced,
     /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
@@ -90,6 +105,7 @@ impl Expectation {
             Self::RecallNotDegraded => "recall-path",
             Self::TranscriptVectors => "transcript-vectors",
             Self::JudgeOffHost => "judge-off-host",
+            Self::ManagedJudgeAnswers => "managed-judge",
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
         }
@@ -111,6 +127,9 @@ impl Expectation {
                 "the transcript store holds vectors when an embedder is configured (#705)"
             }
             Self::JudgeOffHost => "the judge answers and does not share Jack's host",
+            Self::ManagedJudgeAnswers => {
+                "the managed judge Jack's own node runs answers when asked (#708)"
+            }
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
             Self::LessonStoreLoads => {
                 "the reasoning agent's lesson store loads when the agent is on (#640)"
@@ -136,6 +155,10 @@ impl Expectation {
             Self::JudgeOffHost => {
                 Some("point JACK_JUDGE_URL at the GPU host rather than the loopback default")
             }
+            Self::ManagedJudgeAnswers => Some(
+                "start the managed judge through the node's own start-ollama route (an armed \
+                 `jack vitals` does this once)",
+            ),
             Self::BinaryNotReplaced => {
                 Some("restart Jack so the process matches the binary on disk")
             }
@@ -255,6 +278,7 @@ pub fn run_all() -> Vec<Check> {
         check_recall_path(config_home.as_deref()),
         check_transcript_vectors(config_home.as_deref()),
         check_judge(),
+        check_managed_judge(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
     ]
@@ -574,7 +598,7 @@ fn node_target(config_home: Option<&Path>) -> NodeTarget {
 ///
 /// Read-only by design: `vitals` looks at the record, it never starts, reaps or repairs a node
 /// (that is layer 4, and only behind `JACK_SELF_HEAL`).
-fn managed_node_addr(sage_home: &Path) -> Option<String> {
+pub(crate) fn managed_node_addr(sage_home: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(sage_home.join("jack-node.json")).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     value
@@ -941,6 +965,142 @@ fn check_judge() -> Check {
         );
     }
     Check::pass(expectation, format!("judge answers at {}", cfg.url))
+}
+
+/// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
+/// reported it (#708 layer 4).
+///
+/// Consulted before the sentinel's recorded `judge.url`, for the reason #509 gives on the node side:
+/// a route answer is evidence about the engine running NOW, while the sentinel records what the node
+/// measured at BOOT. After a self-heal restart the two differ by construction — the sentinel still
+/// names the endpoint that died — so reading only the sentinel would report a judge this process
+/// just brought back as still dead, and the repair could never be confirmed.
+///
+/// It is keyed by node address rather than held as one bare value so a restarted judge can only ever
+/// be consulted for the node that restarted it: a second managed node's sentinel must not inherit
+/// another node's endpoint, which would report one node's engine as proof about another's.
+static MANAGED_JUDGE_URL: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// The endpoint a restart reported **for this node**, when one has run in this process.
+fn managed_judge_url_override(node_addr: &str) -> Option<String> {
+    MANAGED_JUDGE_URL
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .filter(|(addr, url)| addr.as_str() == node_addr && !url.trim().is_empty())
+        .map(|(_, url)| url)
+}
+
+/// Record the endpoint the node's own restart route reported, so the confirming re-run probes the
+/// engine that is running rather than the one that died.
+pub(crate) fn record_managed_judge_url(node_addr: &str, url: &str) {
+    if let Ok(mut slot) = MANAGED_JUDGE_URL.lock() {
+        *slot = Some((node_addr.trim().to_string(), url.trim().to_string()));
+    }
+}
+
+/// Does the judge Jack's own node runs answer? (#708 layer 4)
+///
+/// The sibling of [`check_judge`], and a separate check for one reason: a managed engine is reached
+/// through the address the **node** recorded (`sage/jack-node.json`), while `check_judge` only ever
+/// looks at `JACK_JUDGE_URL`. Every default install and every fleet lane leaves that variable unset
+/// and runs a node Jack started, so before this check the managed judge was never probed at all —
+/// it read SKIP, and a dead judge was invisible.
+///
+/// The probe is the engine's own chat route ([`judge_server::probe_judge`]), not `/v1/judge`: the
+/// managed engine is Ollama's OpenAI-compatible server, and asking it for the hunch route would
+/// report a perfectly healthy engine as broken (it answers 404 there).
+///
+/// SKIP, never FAIL, for every state where there is no managed judge to ask: no config home, no
+/// sentinel, a node that recorded no judge, a gate the node reports off, or an operator-named judge
+/// that `check_judge` already owns. #217 is the rule — a check that could not run is not a check
+/// that passed, and it is not a failure either.
+pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::ManagedJudgeAnswers;
+    // An operator-named judge is `check_judge`'s to measure. Measuring it here too would report the
+    // same fault twice under a name that promises an engine it is not.
+    if jack_dynmem::judge_config().configured {
+        return Check::skip(
+            expectation,
+            "JACK_JUDGE_URL names a judge, so the managed engine is not the judge in use",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let sentinel_path = home.join("sage").join("jack-node.json");
+    let Some(sentinel) = std::fs::read_to_string(&sentinel_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Check::skip(
+            expectation,
+            format!(
+                "no managed node is recorded at {} — there is no managed judge to ask",
+                sentinel_path.display()
+            ),
+        );
+    };
+
+    let judge = sentinel.get("judge");
+    // `enabled: false` is the node SAYING it runs no judge (the memory gate is off). That is a
+    // policy, not a fault, so it is a SKIP with the node's own answer as the evidence.
+    if judge
+        .and_then(|j| j.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Check::skip(
+            expectation,
+            "the managed node reports its judge is off (the memory gate is not enabled)",
+        );
+    }
+    // The address the sentinel was written for: the override is consulted only for that node, so a
+    // restarted engine can never be reported as proof about a different node's judge.
+    let node_addr = sentinel
+        .get("addr")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let Some(url) = managed_judge_url_override(&node_addr)
+        .or_else(|| {
+            judge
+                .and_then(|j| j.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+        })
+    else {
+        // An enabled judge with no recorded endpoint means the engine never got as far as being
+        // started for this boot. Absence of a start is not evidence of a break, so this is the
+        // not-yet-configured arm — the fix line tells the operator how to make it exist.
+        return Check::skip(
+            expectation,
+            "the managed node recorded no judge endpoint, so no managed judge was started for \
+             this boot",
+        );
+    };
+    // The tag the node was ACTUALLY booted with (#505), so the probe asks for the model being
+    // served rather than a hard-coded stock tag that this build may no longer ship.
+    let model = judge
+        .and_then(|j| j.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(judge_server::JUDGE_MODEL);
+
+    match judge_server::probe_judge(&url, model, JUDGE_PROBE_TIMEOUT) {
+        judge_server::JudgeHealth::Ready => Check::pass(
+            expectation,
+            format!("the managed judge {model} answered at {url}"),
+        ),
+        judge_server::JudgeHealth::Unavailable(reason) => Check::fail(
+            expectation,
+            format!("the managed judge {model} at {url} did not answer: {reason}"),
+        ),
+    }
 }
 
 /// Is the running binary the one on disk?

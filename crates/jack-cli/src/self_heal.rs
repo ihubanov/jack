@@ -2,8 +2,9 @@
 //!
 //! Layers 1 to 3 made Jack *notice* a broken subsystem. This layer lets it fix the breakages where
 //! the repair is unambiguous, reversible and entirely inside Jack's own state: a managed SAGE node
-//! that Jack started and that has since died, and a transcript store that has chunks but no vectors
-//! while the dense tier is armed.
+//! that Jack started and that has since died, a transcript store that has chunks but no vectors
+//! while the dense tier is armed, and a managed judge engine the node provisioned that has stopped
+//! answering.
 //!
 //! # The shape of the permission
 //!
@@ -88,20 +89,28 @@ pub enum Repair {
     /// (`jack_dynmem::set_vector`), which appends a superseding line rather than rewriting the
     /// store, so nothing is deleted and the sparse text is preserved.
     BackfillTranscriptVectors,
+    /// A judge Jack's own node runs has stopped answering. The repair asks the **node's own**
+    /// `start-ollama` route to start it again, so the engine lands in the node's scope (#603) and
+    /// inherits the planned runner library (#505) — see `sage_node::restart_managed_judge`. Only the
+    /// managed engine is repairable: an operator-named judge lives on a host this layer cannot
+    /// reach, so `JACK_JUDGE_URL` stays advice.
+    RestartManagedJudge,
 }
 
 impl Repair {
     /// The repair allowed for `check`, if any.
     ///
-    /// `node-reachable` and `transcript-vectors` have one. A FAIL of any other check is reported,
-    /// never touched: the embedder, the judge, the recall path and the binary identity all have
-    /// remedies that depend on facts this layer cannot verify (which embedder the operator meant,
-    /// whether a restart would lose work), so they stay advice.
+    /// `node-reachable`, `managed-judge` and `transcript-vectors` have one. A FAIL of any other
+    /// check is reported, never touched: the embedder, the recall path, the operator's own judge and
+    /// the binary identity all have remedies that depend on facts this layer cannot verify (which
+    /// embedder the operator meant, which host their judge is on, whether a restart would lose
+    /// work), so they stay advice.
     #[must_use]
     pub fn for_check(check: Expectation) -> Option<Self> {
         match check {
             Expectation::NodeReachable => Some(Self::RespawnManagedNode),
             Expectation::TranscriptVectors => Some(Self::BackfillTranscriptVectors),
+            Expectation::ManagedJudgeAnswers => Some(Self::RestartManagedJudge),
             _ => None,
         }
     }
@@ -117,6 +126,10 @@ impl Repair {
             Self::BackfillTranscriptVectors => (
                 "the transcript store's missing vectors",
                 "backfilled them through the dense tier's own write path",
+            ),
+            Self::RestartManagedJudge => (
+                "the managed judge",
+                "started it again through the node's own start-ollama route",
             ),
         }
     }
@@ -202,6 +215,7 @@ fn heal_with(repair: Repair, config_home: Option<&Path>) -> Outcome {
     let expectation = match repair {
         Repair::RespawnManagedNode => Expectation::NodeReachable,
         Repair::BackfillTranscriptVectors => Expectation::TranscriptVectors,
+        Repair::RestartManagedJudge => Expectation::ManagedJudgeAnswers,
     };
     if !take_attempt(expectation) {
         return Outcome::AlreadyTried(expectation);
@@ -213,12 +227,14 @@ fn heal_with(repair: Repair, config_home: Option<&Path>) -> Outcome {
         // ("N of M chunk(s) carry a vector"), so carrying it separately would be a second, weaker
         // copy of a fact the check already measured.
         Repair::BackfillTranscriptVectors => backfill_missing_vectors(config_home).err(),
+        Repair::RestartManagedJudge => restart_managed_judge(config_home).err(),
     };
     // The confirmation is the point: the same check, run again, is the only thing that turns a
     // repair into a fix.
     let after = match repair {
         Repair::RespawnManagedNode => vitals::check_node_reachable(config_home),
         Repair::BackfillTranscriptVectors => vitals::check_transcript_vectors(config_home),
+        Repair::RestartManagedJudge => vitals::check_managed_judge(config_home),
     };
     log_healed(what, how, reason.as_deref(), &after);
     if after.level == Level::Pass {
@@ -405,6 +421,31 @@ fn start_managed_node(config_home: Option<&Path>) -> Result<(), String> {
     crate::sage_node::ensure().map(|_| ())
 }
 
+/// Restart the managed judge through the NODE's own route, and record where it came back.
+///
+/// The address asked is the node's, not the judge's: the route belongs to the node (`sage_node`),
+/// which is what places the engine in the node's scope (#603) and hands it the planned runner
+/// library (#505). Jack never spawns the engine itself, so this cannot place a judge inside the
+/// session diagnosing it.
+fn restart_managed_judge(config_home: Option<&Path>) -> Result<(), String> {
+    let home = match config_home {
+        Some(home) => home.join("sage"),
+        None => return Err("no config home could be resolved".to_string()),
+    };
+    let Some(addr) = vitals::managed_node_addr(&home) else {
+        return Err(format!(
+            "no managed node address is recorded at {} — there is no route to ask",
+            home.join("jack-node.json").display()
+        ));
+    };
+    let url = crate::sage_node::restart_managed_judge(&addr)?;
+    // Seed the confirming re-run with the endpoint the route REPORTED: the sentinel still names the
+    // engine that died, so without this the re-check would probe the dead address and report a judge
+    // this process just restarted as still down.
+    vitals::record_managed_judge_url(&addr, &url);
+    Ok(())
+}
+
 /// Is there a node binary Jack could start? Mirrors `sage_node`'s own search order.
 fn node_binary_present(sage_home: &Path) -> bool {
     if let Ok(p) = std::env::var("JACK_SAGE_BIN") {
@@ -561,6 +602,10 @@ mod tests {
         assert_eq!(
             Repair::for_check(Expectation::TranscriptVectors),
             Some(Repair::BackfillTranscriptVectors)
+        );
+        assert_eq!(
+            Repair::for_check(Expectation::ManagedJudgeAnswers),
+            Some(Repair::RestartManagedJudge)
         );
         for other in [
             Expectation::EmbedderAnswers,

@@ -4148,6 +4148,33 @@ fn start_managed_ollama(addr: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// #708 layer 4: restart the managed judge engine through the node's own route, reporting where it
+/// came back.
+///
+/// This is deliberately [`start_managed_ollama`] and not a second spawn path. That route is what
+/// puts the engine **in the node's own scope** (#603): the node spawns it, so it lands in
+/// `jack-sage-node-<id>.scope` under the node's `MemoryMax`, never in the attacher's session cgroup.
+/// A self-heal that ran `ollama` itself would place the judge inside the very session diagnosing it,
+/// and a judge sharing the session's memory limit is what starves the turn it is supposed to judge.
+/// Going through the route also means the replacement inherits the node's planned
+/// `OLLAMA_LLM_LIBRARY` (#505), so a repaired judge is the engine the fit calculation chose.
+///
+/// `Ok(url)` is the endpoint `start_managed_ollama` recorded from the route's own answer, so the
+/// caller probes the engine that is running rather than the address that died.
+pub(crate) fn restart_managed_judge(addr: &str) -> Result<String, String> {
+    start_managed_ollama(addr)?;
+    // #509: `start_managed_ollama` records the endpoint the route itself reported, so this returns
+    // the engine that is running NOW rather than the address that died. A body without a URL (an
+    // older node) keeps the pinned default, exactly as the health probe does.
+    Ok(MANAGED_OLLAMA_URL
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| judge_server::DEFAULT_OLLAMA_URL.to_string()))
+}
+
 /// The managed-Ollama endpoint the judge health probe uses (#509).
 ///
 /// The URL the node's own `start-ollama` route reported for THIS process wins; an attacher then
