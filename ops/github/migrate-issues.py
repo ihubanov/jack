@@ -43,11 +43,22 @@ outright on an unknown label.
 Auth is the caller's `gh` login. No token is read or written. Stdlib only; `--self-test` is offline
 and drives a stub in place of `gh`.
 
+TWO TARGETS. By default the run is the PUBLIC move: scrub on, no repo flag (the tool runs in the
+repo it writes to). `--target-internal` is the second move, for the issues the scrub refuses: the
+scrub is SKIPPED entirely and every call carries `-R ihubanov/jack-internal`, so the internal
+research issues travel unredacted. The two must never share a map — an iid already in the public map
+is skipped, so a shared map would silently drop the whole internal run. The map therefore defaults
+differently per mode, and asking for the public default map in internal mode is an INPUT ERROR
+rather than a quiet surprise. Skipping the scrub also skips loading its pattern, so an internal run
+does not depend on the scanner being present.
+
 Exit codes: 0 all created (or a dry run) | 1 some issue(s) refused for scrub | 2 bad input or scrub
 unavailable | 5 gh failed outright.
 """
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import os
 import re
@@ -66,6 +77,10 @@ EXIT_OK = 0
 EXIT_REFUSED = 1
 EXIT_INPUT = 2
 EXIT_GH = 5
+
+INTERNAL_REPO = "ihubanov/jack-internal"
+PUBLIC_MAP = os.path.join(ROOT, "gitlab-issue-map.json")
+INTERNAL_MAP = os.path.join(ROOT, "gitlab-issue-map.internal.json")
 
 # A `#N` reference. The lookbehind skips the second `#` of a `##11` heading; the trailing `\b` skips
 # `#12a`. `owner/repo#11` IS rewritten, because the number is stale after a move — but an unmapped
@@ -217,9 +232,18 @@ def note_body(note, mapping):
 class LiveGh:
     """The real `gh`. One whitelist of calls, no shell, no token on a command line."""
 
+    def __init__(self, repo=None):
+        # `-R` is only carried for the internal move: the public move runs in the repo it writes to,
+        # exactly like the other tools, so it needs no flag.
+        self.repo = repo
+
+    def _argv(self, args):
+        return ["gh"] + list(args) + (["-R", self.repo] if self.repo else [])
+
     def run(self, *args):
+        argv = self._argv(args)
         try:
-            out = subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=120)
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         except (OSError, subprocess.SubprocessError) as exc:
             raise G.GhError("gh %s failed: %s" % (" ".join(args), exc))
         if out.returncode != 0:
@@ -242,9 +266,9 @@ class LiveGh:
         return int(m.group(1))
 
     def run_writing(self, args, body):
+        argv = self._argv(args)
         try:
-            out = subprocess.run(["gh"] + list(args), input=body, capture_output=True,
-                                 text=True, timeout=120)
+            out = subprocess.run(argv, input=body, capture_output=True, text=True, timeout=120)
         except (OSError, subprocess.SubprocessError) as exc:
             raise G.GhError("gh %s failed: %s" % (" ".join(args), exc))
         if out.returncode != 0:
@@ -261,7 +285,11 @@ class LiveGh:
 
 # -- the run -------------------------------------------------------------------------------------
 def select(issues, mapping, scrub):
-    """-> (todo, refused, skipped_closed). Pure: every decision is taken before any write."""
+    """-> (todo, refused, skipped_closed). Pure: every decision is taken before any write.
+
+    `scrub` is None for the internal target — nothing is refused there, because the internal repo is
+    where the unredacted text is wanted in the first place.
+    """
     todo, refused, closed = [], [], []
     seen = set()
     for issue in issues:
@@ -273,7 +301,7 @@ def select(issues, mapping, scrub):
         seen.add(issue["iid"])
         if issue["iid"] in mapping:
             continue
-        hits = scrub.hits(issue_text(issue))
+        hits = [] if scrub is None else scrub.hits(issue_text(issue))
         (refused if hits else todo).append((issue, sorted(set(hits))))
     return todo, refused, closed
 
@@ -346,24 +374,42 @@ def report(refused, dropped, closed, say):
 
 def main(argv):
     dry = "--dry-run" in argv
+    internal = "--target-internal" in argv
     args = [a for a in argv if not a.startswith("-")]
     if not args:
-        print("usage: migrate-issues.py EXPORT.json --map MAP.json [--dry-run] | --self-test",
-              file=sys.stderr)
+        print("usage: migrate-issues.py EXPORT.json [--map MAP.json] [--target-internal] "
+              "[--dry-run] | --self-test", file=sys.stderr)
         return EXIT_INPUT
     export_path = args[0]
-    map_path = args[1] if len(args) > 1 else os.path.join(ROOT, "gitlab-issue-map.json")
+    map_path = args[1] if len(args) > 1 else (INTERNAL_MAP if internal else PUBLIC_MAP)
+
+    # The two moves must not share a map: an iid already in the map is SKIPPED, so a public-mapped
+    # iid would be silently dropped from an internal run (and the reverse), and nothing would go red.
+    public = os.path.abspath(PUBLIC_MAP)
+    internal_map = os.path.abspath(INTERNAL_MAP)
+    if internal and os.path.abspath(map_path) == public:
+        print("migrate-issues: --target-internal must not use the public map (%s); the internal run "
+              "would skip every iid the public run already recorded" % PUBLIC_MAP, file=sys.stderr)
+        return EXIT_INPUT
+    if not internal and os.path.abspath(map_path) == internal_map:
+        print("migrate-issues: the public target must not use the internal map (%s); it would skip "
+              "every iid the internal run already recorded" % INTERNAL_MAP, file=sys.stderr)
+        return EXIT_INPUT
 
     try:
-        scrub = Scrub(load_redaction(), [org_host(), org_name()])
+        # Internal skips the scrub, because the internal repo is where the unredacted text belongs —
+        # so it also skips loading the pattern, and cannot fail on a missing scanner.
+        scrub = None if internal else Scrub(load_redaction(), [org_host(), org_name()])
         issues = load_export(export_path)
         mapping = load_map(map_path)
     except (OSError, ValueError) as exc:
         print("migrate-issues: %s" % exc, file=sys.stderr)
         return EXIT_INPUT
 
-    gh = LiveGh()
+    gh = LiveGh(repo=INTERNAL_REPO if internal else None)
     gh.map_path = map_path
+    if internal:
+        print("targeting %s (separate map: %s); scrub skipped" % (INTERNAL_REPO, map_path))
     out = []
     say = out.append
     try:
@@ -522,6 +568,94 @@ def self_test():
     check("a refused issue is not mapped", 21 not in load_map(gh3.map_path),
           str(load_map(gh3.map_path)))
 
+    # ---- internal target: the same dirty issues must go through, unredacted
+    gh3i = StubGh()
+    quiet.clear()
+    created3i, refused3i, _, _ = migrate(dirty, {}, None, gh3i, quiet.append)
+    check("--target-internal creates what the scrub refused",
+          accepted_iids(gh3i) == [21, 22], str(accepted_iids(gh3i)))
+    check("--target-internal refuses nothing", refused3i == [], str(refused3i))
+    check("the internal run maps the internal iid", 21 in load_map(gh3i.map_path),
+          str(load_map(gh3i.map_path)))
+
+    # ---- the repo flag: carried on every call for internal, on none for public
+    argv_internal = LiveGh(repo=INTERNAL_REPO)._argv(["issue", "create"])
+    argv_public = LiveGh()._argv(["issue", "create"])
+    check("internal calls carry -R", argv_internal[-2:] == ["-R", INTERNAL_REPO], str(argv_internal))
+    check("public calls carry no -R", "-R" not in argv_public, str(argv_public))
+
+    # ---- the two moves must not share a map
+    exported = os.path.join(tempfile.mkdtemp(prefix="mexp2-"), "e.json")
+    with open(exported, "w") as fh:
+        json.dump({"issues": []}, fh)
+    quiet.clear()
+    rc = main([exported, PUBLIC_MAP, "--target-internal"])
+    check("internal mode rejects the public map", rc == EXIT_INPUT, "rc=%d" % rc)
+    rc2 = main([exported, INTERNAL_MAP])
+    check("public mode rejects the internal map", rc2 == EXIT_INPUT, "rc=%d" % rc2)
+    # A map that is neither default is allowed either way — the guard is about the known pair.
+    other = os.path.join(tempfile.mkdtemp(prefix="mother-"), "other.json")
+    with open(other, "w") as fh:
+        json.dump({}, fh)
+    rc3 = main([exported, other, "--target-internal", "--dry-run"])
+    check("a custom map is accepted in internal mode", rc3 == EXIT_OK, "rc=%d" % rc3)
+
+    # ---- main must actually WIRE the repo in; asserting _argv alone would miss a wiring bug
+    real_gh = globals()["LiveGh"]
+    recorded, assigned = [], []
+
+    class _Rec(real_gh):
+        def __init__(self, repo=None):
+            super().__init__(repo=repo)
+            recorded.append(repo)
+            self._map = None
+
+        # `main` assigns map_path AFTER constructing the transport, so a plain attribute would
+        # record only this class's own default and never what main actually chose.
+        @property
+        def map_path(self):
+            return self._map
+
+        @map_path.setter
+        def map_path(self, value):
+            self._map = value
+            assigned.append(value)
+
+    def through_main(argv):
+        """main prints through its own local list, so capture stdout rather than reusing `quiet`."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(argv)
+        return rc, buf.getvalue()
+
+    try:
+        globals()["LiveGh"] = _Rec
+        through_main([exported, other, "--target-internal", "--dry-run"])
+        through_main([exported, other, "--dry-run"])
+
+        # The default map must differ per mode. With no --map, internal must land on the internal
+        # map — an explicit-map guard test alone would not notice the default being shared.
+        assigned.clear()
+        through_main([exported, "--target-internal", "--dry-run"])
+        through_main([exported, "--dry-run"])
+        check("internal defaults to the internal map",
+              [os.path.abspath(p) for p in assigned] == [os.path.abspath(INTERNAL_MAP),
+                                                         os.path.abspath(PUBLIC_MAP)],
+              str([os.path.basename(p) for p in assigned]))
+
+        # ...and main itself must pass no scrub in internal mode: the dirty fixture, which refuses
+        # in public mode, has to be created here.
+        dirty_path = os.path.join(FIXTURES, "export-dirty.json")
+        rc_dirty, said = through_main([dirty_path, other, "--target-internal", "--dry-run"])
+        check("internal mode creates what public refuses, through main",
+              rc_dirty == EXIT_OK and said.count("CREATE") == 2, "rc=%d %r" % (rc_dirty, said))
+        hurt, _ = through_main([dirty_path, other, "--dry-run"])
+        check("public mode still refuses it through main", hurt == EXIT_REFUSED, "rc=%d" % hurt)
+    finally:
+        globals()["LiveGh"] = real_gh
+    check("internal mode wires the internal repo into the transport",
+          recorded[:2] == [INTERNAL_REPO, None], str(recorded[:2]))
+
     # ---- label filtering
     gh4 = StubGh()
     quiet.clear()
@@ -592,7 +726,8 @@ def self_test():
     print("SELF-TEST PASS: refs rewritten (heads/paths/unmapped untouched); scrub refuses IP, host, "
           "path and private name and lists them; notes keep author and date in order; the map is "
           "idempotent and its write failure is loud; unknown labels drop visibly; --dry-run writes "
-          "nothing; gh failures raise.")
+          "nothing; gh failures raise; --target-internal skips the scrub, carries -R, defaults to "
+          "its own map and refuses to share the public one.")
     return 0
 
 
