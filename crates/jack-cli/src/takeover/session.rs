@@ -278,11 +278,18 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
 /// Collapse a candidate name to one trimmed line, or `None` when it holds no text.
 ///
 /// A title is a display field, and the sources are not display-clean: `aiTitle` and a first user
-/// message both carry newlines, and the latter can be a whole paragraph. Collapsing whitespace and
-/// capping the length is what keeps one row one line.
+/// message both carry newlines, and the latter can be a whole paragraph. Collapsing whitespace is
+/// what keeps one row one line.
+///
+/// The cap here is only a backstop against a pathological paragraph. It used to be 48 — a width
+/// chosen when the table itself elided, which made it the FIRST of three cuts: this one, then the
+/// caller's elide, then the render's. A name cut here can never be recovered by a view that has
+/// more room, so the picker's detail view and `session info` showed the marker too. The row now
+/// elides to its column and the picker holds the name whole, so this only has to bound the
+/// paragraph case.
 fn trim_name(raw: &str) -> Option<String> {
-    /// Wide enough for a real sentence, narrow enough that the table stays a table.
-    const MAX: usize = 48;
+    /// Far past any real title, short enough that one absurd first message cannot fill a row file.
+    const MAX: usize = 200;
     let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return None;
@@ -576,6 +583,26 @@ mod tests {
     fn elide_leaves_a_fitting_name_alone() {
         assert_eq!(elide("fix parser", 30), "fix parser");
         assert_eq!(elide("exactly-this-long", 17), "exactly-this-long");
+    }
+
+    /// An ordinary title survives `trim_name` with no marker. This cap used to be 48 and was the
+    /// FIRST of three cuts, so a name inside the row's own column still reached the detail view
+    /// pre-shortened and `session info` printed the `…`. A sentence well past 48 must come through
+    /// whole; only a pathological paragraph is still bounded.
+    #[test]
+    fn trim_name_keeps_an_ordinary_title_whole() {
+        let title = "deploy the staging cluster to the far east region";
+        assert_eq!(trim_name(title).as_deref(), Some(title));
+        // Whitespace still collapses — the one-line rule is what the cap is not responsible for.
+        assert_eq!(
+            trim_name("  deploy\nthe   staging  ").as_deref(),
+            Some("deploy the staging")
+        );
+        // Only the paragraph case is bounded, and at the word boundary.
+        let paragraph = "word ".repeat(200);
+        let capped = trim_name(&paragraph).expect("a paragraph still names the session");
+        assert!(capped.chars().count() <= 200, "bounded: {capped}");
+        assert!(capped.ends_with('\u{2026}'), "and marked: {capped}");
     }
 
     /// One unspaced token has no boundary to honour, so it is cut at the width rather than
