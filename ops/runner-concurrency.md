@@ -87,9 +87,9 @@ MR pipelines whose slowness was being diagnosed. The saturation was blamed twice
 jobs" without counting this.
 
 **Rule: a commit that touches nothing but `ops/shift-log.md` (or similar prose) gets `[skip ci]`.**
-Nothing that runs on `main` can be affected by a markdown file in `ops/`, and `arm-mrs` is
+Nothing that runs on `main` can be affected by a markdown file in `ops/`, and `board-sync` is
 `schedule`-only so it is unaffected. Do **not** make this a blanket habit: the moment such a commit
-also touches a script (`ops/arm-eligible-mrs.sh`, `ops/provenance-build.sh`) or anything under
+also touches a script (`ops/board-sync.sh`, `ops/provenance-build.sh`) or anything under
 `conformance/`, `crates/` or `docs/provenance/`, it must run CI like anything else.
 
 `build` running on every `main` commit is a deliberate choice — main should always have a current

@@ -286,7 +286,7 @@ at all).
 **This is the one arm not scoped to the Jack project, and it is stated rather than hidden:** the
 file that would name the project is exactly what the guard refuses to read. It fires only on a curl
 whose target is unreadable. That is safe in this tree because **every in-tree `-K` call passes its
-URL on argv, after the flag** — `ops/ci-watch.py`, `ops/jack_ops.py`, `ops/arm-eligible-mrs.sh`,
+URL on argv, after the flag** — `ops/ci-watch.py`, `ops/jack_ops.py`, `hooks/mr-automerge.sh`,
 `tasks/standup.sh`, `tasks/ci-watch.sh` and `/tmp/jack-fleet/glapi` all do — so the fleet's own
 credential shape stays allowed, and two allow cases pin exactly that (`curl -sk -K <cfg> <URL>`).
 Two limits remain, and **neither is closable without reading the file**: a config that carries its

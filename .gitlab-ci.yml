@@ -53,10 +53,11 @@ workflow:
   # project-wide `auto_cancel_pending_pipelines` switch, which can only be all-or-nothing and must stay
   # DISABLED so a main commit is never left unverified (the 3930/3931/3933/3941 window).
   #
-  # `interruptible` (default `true`) must be set on the jobs for this to bite. `publish` and `arm-mrs`
-  # carry `interruptible: false` — they are the jobs that must survive a cancel because a half-cancelled
-  # publish half-ships a tag and a cancelled arm-mrs half-merges other MRs. That is a happy accident, not
-  # an oversight — do NOT "tidy" those two to `true`. A SECOND reason now joins them: the artifact chain
+  # `interruptible` (default `true`) must be set on the jobs for this to bite. `publish` carries
+  # `interruptible: false` — it must survive a cancel because a half-cancelled publish half-ships a
+  # tag. That is a happy accident, not an oversight — do NOT "tidy" it to `true`. (Until #712 `arm-mrs`
+  # was the second such job, because a cancelled reconciler half-merged other MRs; the job is deleted,
+  # so lane auto-merge can no longer race a cancel at all.) A SECOND reason now stands: the artifact chain
   # `sage-node` → `build` → {`surface-coverage-gate`, `vendor-voice-gate`} is also `interruptible: false`,
   # because a canceled job is not a gate (#156/#154). Main took a push every few minutes while that build
   # ran ~9 min, so on every release-inputs merge the gates were created and then canceled with the build
@@ -80,7 +81,7 @@ workflow:
     # artifact chain is deliberately allowed to FINISH on it (see `interruptible:` below).
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     # Sources that must still be able to create a pipeline from a branch that has no MR yet:
-    # `schedule` (arm-mrs), `web` (Run pipeline / manual re-run) and `api`.
+    # `schedule` (board-sync), `web` (Run pipeline / manual re-run) and `api`.
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
     # #309: an `api` branch build is DUPLICATE WORK when that branch already has an open MR.
@@ -112,7 +113,7 @@ default:
   # superseded push ran a full ~18-job pipeline for a commit nobody will merge (jack-tui pushed 4x
   # and jack-core 2x in one hour). A job is interruptible by default; the FEW jobs where a mid-run
   # cancel leaves something INCONSISTENT set `interruptible: false` — named individually below
-  # (`publish`, `arm-mrs`), never applied wholesale. The artifact chain is the same list for the same
+  # (`publish`, `board-sync`), never applied wholesale. The artifact chain is the same list for the same
   # reason one step removed: a cancel leaves NO verdict at all, and an unrun gate is not evidence.
   interruptible: true
   before_script:
@@ -216,7 +217,7 @@ runner-smoke:
 # changes; the runner gate — script + `--self-test` — lands with !189.
 licence-coherence:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "licence-coherence", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -259,7 +260,7 @@ licence-coherence:
 # wiring meta-gate stays green; `ci-needs-coherence` has no `needs:` referencing these names.
 lint-gates:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   # One key for the merged job; the six per-job keys are gone with it.
   cache: { key: "lint-gates", paths: [] }
   image: rust:1-bookworm
@@ -488,7 +489,7 @@ lint-gates:
 # on a DNS-less runner and exits 0 without it.
 tool-descriptions-gate:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "tool-descriptions-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -539,7 +540,7 @@ tool-descriptions-gate:
 # extra cache file each have to go RED before the live check is worth anything.
 plugin-freshness:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "plugin-freshness", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -664,7 +665,7 @@ ci-freshness:
 # move by STATUS — a task is never deleted, the trail is the point.
 task-board-gate:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "task-board-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -774,7 +775,7 @@ worktree-gc-live:
 # 2026-10-17 in 75de40e). Runs on MR pipelines (the predefined vars exist only there).
 mr-closing-guard:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "mr-closing-guard", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -830,7 +831,7 @@ fact-promotion-gate:
 # No Cargo.toml guard: provenance is independent of the workspace landing, so it runs now.
 provenance:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "provenance", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -857,7 +858,7 @@ provenance:
 # free-lead property; no fleet runtime; no divergence clause). Stdlib-only; no Cargo.toml guard.
 docs-gate:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "docs-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -878,7 +879,7 @@ docs-gate:
 # Cargo.toml guard — it must run even to report that a manifest is wrong.
 version-gate:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "version-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -898,7 +899,7 @@ version-gate:
 # Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
 ip-publication:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "ip-publication", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -930,7 +931,7 @@ ip-publication:
 #      now REDS the MR that adds it, which is the whole point of a publish gate.
 publish-surface:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "publish-surface", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -969,7 +970,7 @@ publish-surface:
 # judgement this grep cannot make. Stdlib-only; no Cargo.toml guard.
 anthropic-trace:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "anthropic-trace", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -993,7 +994,7 @@ anthropic-trace:
 # runs in CI. Mirrors the ip-publication job. Stdlib-only; no Cargo.toml guard.
 publish-push-selftest:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "publish-push-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1009,7 +1010,7 @@ publish-push-selftest:
 # Stdlib-only python3; no Cargo.toml guard.
 ip-provenance:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "ip-provenance", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1028,7 +1029,7 @@ ip-provenance:
 # verdict that cannot be written by hand can only be what the scan produced. Stdlib-only python3.
 ip-provenance-report:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "ip-provenance-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1048,7 +1049,7 @@ ip-provenance-report:
 # liveness precondition) fails CI instead of standing. Stdlib-only python3; no Cargo.toml guard.
 m5-report:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "m5-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1074,52 +1075,6 @@ m5-report:
         exit 1
       fi
 
-# Scheduled MR-arm reconciler. GitLab CI has no "MR created" event, so a SCHEDULED pipeline is the
-# reliable trigger: this job arms every non-draft, conflict-free, unarmed open MR — the work the
-# Architect did by hand each sweep. A reconciler cannot miss a creation path a hook does not
-# enumerate (a creation-time hook declined the curl/push/glab shapes silently once). Requires a
-# MASKED project CI variable `ARM_MRS_TOKEN` with `api` scope — `CI_JOB_TOKEN` cannot merge MRs —
-# and FAILS LOUDLY (non-zero) if it is absent, so a schedule that silently does nothing is
-# impossible. Create the pipeline schedule (e.g. every 3 min) pointing at the default branch.
-#
-# The by-jack hard filter (operator rule: only the supervisor reviews and merges Jack's own MRs)
-# lives in the reconciler: it never arms a by-jack MR and DISARMS one already armed — a creation-
-# time hook cannot label-check, so skipping alone would still let it merge on green (!681 and !698
-# both landed before the supervisor's review on 2026-10-24). `--self-test` proves both directions
-# of the filter on every MR pipeline: a labelled MR is refused, an unlabelled one is not. A skip
-# nobody watches fire is not a hard filter.
-arm-mrs-eligibility:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
-  cache: { key: "arm-mrs-eligibility", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-  script:
-    - bash ops/arm-eligible-mrs.sh --self-test
-
-arm-mrs:
-  image: rust:1-bookworm
-  stage: lint
-  # NOT interruptible (#150): this RECONCILES/MERGES other open MRs (it arms merge-when-succeeds).
-  # A mid-run cancel could leave an MR armed-but-unverified or a batch half-processed, and the
-  # reconciler is schedule-only — cancelling it gains nothing and a partial pass is worse than none.
-  interruptible: false
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-  before_script: []
-  cache: { key: "arm-mrs", paths: [] }
-  script:
-    - |
-      if [ -z "${ARM_MRS_TOKEN:-}" ]; then
-        echo "ERROR: ARM_MRS_TOKEN (masked, api scope) is not set — cannot arm MRs from CI." >&2
-        exit 1
-      fi
-    # Prove the by-jack filter both ways BEFORE reconciling: a schedule whose filter silently
-    # stop matching would arm Jack's MRs again, and a green reconciler would not show it.
-    - bash ops/arm-eligible-mrs.sh --self-test
-    - bash ops/arm-eligible-mrs.sh
 
 # Issue-board reconciler (operator ask 2026-11-18). MRs say "Relates to #N", so GitLab never
 # moves or closes an issue; this job recomputes every open issue's state:: label from the MRs on
@@ -1160,7 +1115,7 @@ board-sync:
 # generated gate output is the same drift hazard these jobs exist to prevent.
 m7-crown-jewels-report:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "m7-crown-jewels-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1194,7 +1149,7 @@ m7-crown-jewels-report:
 # pinning — proving the gate cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
 m6-peer-gate-selftest:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "m6-peer-gate-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1258,7 +1213,7 @@ peer-gate-two-jack:
 # itself when its own file moves is one indirect break away from silent again.
 clean-room-guard-selftest:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "clean-room-guard-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1270,11 +1225,13 @@ clean-room-guard-selftest:
       changes:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
         - "run-jack-session.sh"
     - changes:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
         - "run-jack-session.sh"
   script:
@@ -1290,6 +1247,14 @@ clean-room-guard-selftest:
     # numeric-id, URL-encoded-path and unencoded-path spellings and ALLOW for read-only GETs, so
     # it cannot pass vacuously. Run here so a guard is never again tracked but unentered.
     - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh --self-test
+    # #712 — lane auto-merge is DELETED, and this is the gate that keeps it deleted. The hook now
+    # LABELS an unlabelled lane MR instead of arming it, so there are two ways to regress: it stops
+    # labelling (an MR sits outside the supervisor's review path, how !1446 and !1785 merged
+    # themselves) or it starts arming again. The self-test asserts BOTH — an unlabelled create gets
+    # `add_labels=by-jack` and NOT ARMED, and no call carries `merge_when_pipeline_succeeds` at all.
+    # It is negative-controlled: re-introducing either defect turns it RED (verified locally: a
+    # never-labels mutant fails 5 cases, a re-arms mutant fails 2).
+    - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh --self-test
     # The guard is only reached if the runner can EXECUTE it. Two sibling hooks were committed
     # mode 100644 and were therefore never entered at all (verified 2026-10-12 with an entry
     # probe) while the pane reported only an opaque "hook error". Assert the mode in git, not on
@@ -1392,7 +1357,7 @@ bundle-install-gate-selftest:
 # cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
 m8-clean-container-gate-selftest:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "m8-clean-container-gate-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1421,7 +1386,7 @@ m8-clean-container-gate-selftest:
 # recall is NOT parity) — proving the gate cannot pass vacuously. Stdlib-only python3; no guard.
 m7-crown-jewels-selftest:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "m7-crown-jewels-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -1472,7 +1437,7 @@ m7-crown-jewels-selftest:
 # pass is a claim, not a gate (§6.4.1). Stdlib-only python3; no Cargo.toml guard.
 system-prompt:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "system-prompt", paths: [] }
   image: rust:1-bookworm
   stage: lint
@@ -4249,7 +4214,7 @@ sage-node:
   # `needs: []` the protected chain begins the moment the pipeline exists.
   needs: []
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "sage-node", paths: [] }
   # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
   image:
@@ -4741,7 +4706,7 @@ bundle-session-smoke-macos:
 # the plain-manifest listing as the human-readable evidence line.
 sage-bundle:
   # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
   cache: { key: "sage-bundle", paths: [] }
   # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
   image:

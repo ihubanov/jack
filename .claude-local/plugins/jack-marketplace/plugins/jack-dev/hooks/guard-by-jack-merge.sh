@@ -35,7 +35,7 @@
 #      is the ONE arm not scoped to the Jack project, because the file that would name
 #      the project is exactly what the guard refuses to read; it fires only on a curl
 #      whose target is unreadable, a shape no script in this tree issues (every in-tree
-#      `-K` call — ops/ci-watch.py, ops/jack_ops.py, ops/arm-eligible-mrs.sh,
+#      `-K` call — ops/ci-watch.py, ops/jack_ops.py, hooks/mr-automerge.sh,
 #      /tmp/jack-fleet/glapi — passes its URL on argv, and those take the URL-decides
 #      path, so the fleet's own credential shape stays allowed). Two limits remain, and
 #      neither is closable without reading the file: a config file that carries its OWN
