@@ -2518,6 +2518,32 @@ fn find_bin(home: &Path) -> Option<PathBuf> {
 /// forces the snapshot rather than assuming a first start.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `ETXTBSY` from `execve` — a write fd still open on the very inode being executed.
+const ETXTBSY: i32 = 26;
+
+/// How many times the probe retries a **transient** `ETXTBSY` before reporting "unknown". With the
+/// doubling backoff below that is five sleeps (~155 ms), far inside [`VERSION_PROBE_TIMEOUT`].
+const ETXTBSY_RETRIES: u32 = 5;
+
+/// Bumped on every REFUSED probe attempt, so a test can order its release on the product's own
+/// first refusal instead of guessing a wall-clock delay.
+static BUSY_REFUSALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a spawn error is the transient `ETXTBSY` ("Text file busy") of #713, and only that.
+///
+/// `execve` refuses a target that still has a write end open somewhere — `install.sh` replacing
+/// `sage-gui`, or a sibling `fork` inheriting the write descriptor `std::fs::write` still holds
+/// before its own `exec`. The refusal clears the moment the last reference to the open file is
+/// released (`__fput` on `f_count == 0`), so it is a retry signal and nothing else. Every other
+/// error (a missing binary, an absent interpreter, a denial) is a real answer and must surface on
+/// the FIRST attempt — that is what keeps the absent-binary arm honest.
+///
+/// This mirrors `crates/jack-sage/src/rerank_server.rs`, which solved the identical refusal for the
+/// engine spawn (#575). It cannot be reused: that copy is private to its crate.
+fn is_transient_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ETXTBSY)
+}
+
 /// The version the `sage-gui` binary reports about **itself** (`sage-gui version`), or `None` when
 /// it cannot be run or does not answer within [`VERSION_PROBE_TIMEOUT`].
 ///
@@ -2530,16 +2556,41 @@ fn node_binary_version(bin: &Path) -> Option<String> {
 /// [`node_binary_version`] with an explicit bound, so the timeout arm is a unit test rather than a
 /// property only a wedged real binary could exercise.
 fn probe_version(bin: &Path, timeout: Duration) -> Option<String> {
-    // `stdin` closed and both streams piped, so the probe neither inherits the session's terminal
-    // nor writes into it; the answer is a few bytes, so there is no pipe to fill.
-    let mut child = Command::new(bin)
-        .arg("version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
     let deadline = Instant::now() + timeout;
+    // #713: the spawn is RETRIED, and this is the whole fix. The deadline starts above so the retry
+    // is clamped to the caller's own budget rather than added to it — the timeout arm is unchanged.
+    let mut child = {
+        let mut delay = Duration::from_millis(5);
+        let mut attempt = 0_u32;
+        loop {
+            // Rebuilt each attempt: `Command` hands its configured fds to `spawn`.
+            let mut command = Command::new(bin);
+            // `stdin` closed and both streams piped, so the probe neither inherits the session's
+            // terminal nor writes into it; the answer is a few bytes, so there is no pipe to fill.
+            command
+                .arg("version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(e) => {
+                    if !is_transient_busy(&e) {
+                        return None;
+                    }
+                    attempt += 1;
+                    BUSY_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Out of retries, or the next sleep would overrun the caller's deadline: report
+                    // "unknown" exactly like any other un-runnable binary.
+                    if attempt > ETXTBSY_RETRIES || Instant::now() + delay >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+            }
+        }
+    };
     loop {
         match child.try_wait() {
             // Exited: `try_wait` already reaped it, and `wait_with_output` reuses the status.
@@ -11268,6 +11319,57 @@ mod tests {
         assert_eq!(
             probe_version(&bin, Duration::from_secs(10)).as_deref(),
             Some("v11.25.12")
+        );
+    }
+
+    /// #713: WHY THIS USED TO FLAKE, and the plant that proves the retry is what fixes it.
+    ///
+    /// `std::fs::write` keeps its write descriptor open past the call, and a sibling `fork` copies
+    /// it into a child that holds it until its own `execve` — so the next `execve` of that inode is
+    /// refused with `ETXTBSY` and the probe answered `None` (the WRONG version) rather than the
+    /// version the binary reports. #695's start path decides an UPGRADE on exactly that answer.
+    ///
+    /// The plant is chosen over `std::fs::write` alone because it is deterministic: a handle held
+    /// HERE is refused on every run, whereas the sibling race needs the right interleaving. The
+    /// releaser is ordered on the product's own first refusal (`BUSY_REFUSALS`), not a wall clock,
+    /// so the refusal is transient *because the retry is already under way* and a descheduled
+    /// runner cannot spend the whole budget before the handle drops.
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_outlives_a_writer_that_still_holds_the_binary() {
+        let dir = temp_home("version-busy");
+        let bin = dir.join("sage-gui");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho 'sage-gui v11.25.12 (commit c0cdc215, built 2026-11-26T00:16:46Z)'\n",
+        )
+        .unwrap();
+        set_mode(&bin, 0o755).unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bin)
+            .expect("open the binary for writing");
+
+        let seen = BUSY_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
+        let releaser = std::thread::spawn(move || {
+            // Bounded, so a probe that is never refused reports that instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while BUSY_REFUSALS.load(std::sync::atomic::Ordering::Relaxed) == seen {
+                if Instant::now() > deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            drop(holder);
+        });
+
+        let got = probe_version(&bin, Duration::from_secs(10));
+        releaser.join().expect("the releaser thread must not panic");
+        assert_eq!(
+            got.as_deref(),
+            Some("v11.25.12"),
+            "a probe refused only because a writer held the binary must answer once it closes"
         );
     }
 
