@@ -281,6 +281,11 @@ const TEARDOWN_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// How long a NON-signal caller may wait for the start lock ([`ensure`], [`stop`], [`wipe`]).
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
+/// #696: how long a caller may park on an in-flight [`ensure`] before giving up and running its
+/// own attempt. Equal to [`LOCK_WAIT`]: a follower should never be worse off than it would have
+/// been taking the lock itself, and this only bites if the leader wedges or panics.
+const FLIGHT_WAIT: Duration = LOCK_WAIT;
+
 // --- #603: the managed node runs in its OWN scope, never the attacher's cgroup. ---
 
 /// Unit-name prefix for the scope the node runs in. The install id ([`install_id`]) is appended so
@@ -322,6 +327,18 @@ const NODE_SCOPE_OOM_POLICY_ENV: &str = "JACK_SAGE_NODE_OOM_POLICY";
 /// silent-degradation half is what SURFACES that rather than letting it be quiet.
 #[cfg(unix)]
 const NODE_SCOPE_OOM_POLICY: &str = "continue";
+
+/// The argv [`oom_policy_supported`] asks `systemd-run` with: the cheapest REAL invocation. It has
+/// to actually run something — `--version` exits 0 without parsing a single property, so it can
+/// never answer whether this host accepts `--property=OOMPolicy`.
+#[cfg(unix)]
+const SCOPE_OOM_PROBE: &[&str] = &["--property=OOMPolicy=continue", "--", "/bin/true"];
+
+/// Prefix for the probe's scope unit. It is given the pid as a suffix: two Jacks probing at the
+/// same moment would otherwise collide on one unit name, and a colliding `systemd-run` fails —
+/// which reads as "unsupported" and silently drops the policy.
+#[cfg(unix)]
+const SCOPE_OOM_PROBE_UNIT: &str = "jack-sage-oom-probe";
 
 /// Set this to run the node in the attacher's cgroup, the pre-#603 behaviour. A named opt-out,
 /// not a silent fallback: on a host with no user systemd manager or no `systemd-run` the wrap is
@@ -2665,6 +2682,30 @@ fn recorded_node_version(home: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// #696: in-process single-flight state for [`ensure`] — see its note. Kept as a plain
+/// mutex+condvar rather than pulling in a dependency: this is one boolean and one slot.
+#[cfg(unix)]
+static FLIGHT: Mutex<FlightState> = Mutex::new(FlightState {
+    busy: false,
+    waiters: 0,
+    last: None,
+});
+#[cfg(unix)]
+static FLIGHT_LANDED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// [`FLIGHT`]'s payload.
+#[cfg(unix)]
+struct FlightState {
+    /// An attempt is in flight on another thread.
+    busy: bool,
+    /// Callers currently parked behind the in-flight attempt. Not consulted by the flight itself;
+    /// it exists so a test can observe "the follower is parked" instead of guessing at a schedule.
+    waiters: usize,
+    /// The most recent answer, so a follower is handed the SAME result as the leader rather than
+    /// starting a second attempt (which would re-open the very race being avoided).
+    last: Option<Result<String, String>>,
+}
+
 /// Ensure Jack's SAGE node is up and return its base URL.
 ///
 /// Attach if **Jack's own** node is listening; refuse a foreign node on Jack's address; otherwise
@@ -2673,6 +2714,14 @@ fn recorded_node_version(home: &Path) -> Option<String> {
 ///
 /// The whole check-then-attach runs under the start lock, so two Jacks racing on one config home
 /// converge on ONE node with both claims recorded — never two nodes, never a lost claim.
+///
+/// #696: within ONE process, a second caller JOINS the attempt already in flight instead of
+/// racing it to the start lock. That is not an optimisation — under `JACK_SESSION_SETUP_OVERLAP`
+/// the notice thread and the session's own surface resolve concurrently BY DESIGN, and the loser
+/// of the lock used to block for its full `LOCK_WAIT` (30 s) and then report recall as broken, on
+/// top of a start that had already succeeded. Single-flight makes the second caller wait only for
+/// the first's answer and hands it exactly that answer, so the overlap saves what it promises
+/// instead of paying the lock twice.
 ///
 /// # Errors
 ///
@@ -2684,6 +2733,78 @@ pub(crate) fn ensure() -> Result<String, String> {
     if cfg!(test) {
         return Err("SAGE node lifecycle is disabled under unit tests".into());
     }
+    ensure_single_flight(ensure_leading)
+}
+
+/// Run `attempt` at most once at a time: the first caller leads, any concurrent caller waits for
+/// that answer and returns the same value. Split from [`ensure`] so the rule is a unit test
+/// without a node.
+#[cfg(unix)]
+fn ensure_single_flight(attempt: impl Fn() -> Result<String, String>) -> Result<String, String> {
+    let mut state = match FLIGHT.lock() {
+        Ok(s) => s,
+        // A poisoned flight mutex must not take recall down with it: just run the attempt.
+        Err(_) => return attempt(),
+    };
+    if state.busy {
+        // `wait_timeout` releases the lock, so a leader that is context-switched here is never held
+        // out. LOOP rather than trust a single wake: condvars may return spuriously, and falling
+        // through on one would start the second attempt this exists to prevent. The deadline also
+        // covers a leader that panics mid-flight, which would otherwise park recall forever.
+        state.waiters += 1;
+        let deadline = Instant::now() + FLIGHT_WAIT;
+        while state.busy {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                state.waiters -= 1;
+                return attempt();
+            }
+            state = match FLIGHT_LANDED.wait_timeout(state, left.min(Duration::from_millis(200))) {
+                Ok((s, _)) => s,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        state.waiters -= 1;
+        return match &state.last {
+            Some(landed) => landed.clone(),
+            // Unreachable in practice: the leader stores `last` before clearing `busy`.
+            None => attempt(),
+        };
+    }
+    state.busy = true;
+    drop(state);
+
+    let result = attempt();
+
+    let mut state = match FLIGHT.lock() {
+        Ok(s) => s,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    state.busy = false;
+    state.last = Some(result.clone());
+    drop(state);
+    FLIGHT_LANDED.notify_all();
+    result
+}
+
+/// Non-unix has no node lifecycle to serialise; the call runs inline.
+#[cfg(not(unix))]
+fn ensure_single_flight(attempt: impl Fn() -> Result<String, String>) -> Result<String, String> {
+    attempt()
+}
+
+/// Serialise the tests that drive [`FLIGHT`], which is process-global while cargo runs a module's
+/// tests on parallel threads. A test holds this for its whole body.
+#[cfg(all(test, unix))]
+fn flight_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    match SERIAL.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn ensure_leading() -> Result<String, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
@@ -7593,17 +7714,32 @@ fn node_scope_unit_name(home: &Path) -> String {
 /// `Some(v)` sets it, `None` keeps the removal — the `env_remove`s are as load-bearing as the
 /// `env`s.
 #[cfg(unix)]
-fn scope_command(payload: &Command, bin: &Path, unit: &str, cap: &str, oom: &str) -> Command {
+fn scope_command(
+    payload: &Command,
+    bin: &Path,
+    unit: &str,
+    cap: &str,
+    oom: &str,
+    oom_supported: bool,
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--user")
         .arg("--scope")
         // `--quiet` keeps a start/stop transcript out of the node's captured stderr (`NODE_LOG`,
         // #451), which is a channel Jack reads SAGE's own degradation sentence from.
         .arg("--quiet")
-        .arg(format!("--unit={unit}"))
-        .arg(format!("--property=OOMPolicy={oom}"));
+        .arg(format!("--unit={unit}"));
+    // The cap is a `--property` — the ordinary form, honoured wherever `systemd-run` parses
+    // properties at all.
     if cap != "none" {
         cmd.arg(format!("--property=MemoryMax={cap}"));
+    }
+    // #696: `OOMPolicy` is emitted only where this host's `systemd-run` can parse it. See
+    // [`oom_policy_supported`] for why that is a question at all. The cap above is NOT gated: it is
+    // parsed on every systemd that has `systemd-run`, so gating it too would lose the guarantee on
+    // hosts that never had the problem.
+    if oom_supported {
+        cmd.arg(format!("--property=OOMPolicy={oom}"));
     }
     // `--` closes the options: everything after it is the payload's argv, so a payload argument
     // that happens to start with a dash can never be read as a `systemd-run` flag.
@@ -7620,6 +7756,39 @@ fn scope_command(payload: &Command, bin: &Path, unit: &str, cap: &str, oom: &str
         }
     }
     cmd
+}
+
+/// Whether this host's `systemd-run` will accept `--property=OOMPolicy=...` for a `--scope`.
+///
+/// #696 found this the hard way: on systemd **249** (Ubuntu 22.04, the Jetson's release) the pair
+/// is refused as `Unknown assignment: OOMPolicy=continue`, and `systemd-run` refuses it
+/// **fatally** — it exits 1 without ever exec'ing the payload. So the node never starts at all and
+/// `ensure` burns every one of its 3 × 30 s attempts before the first request may leave. The scope
+/// regression that shipped with #603 was invisible to a unit test (`scope_command` only ever
+/// asserted the ARGV it built, never that a real `systemd-run` accepted it) and to every host on a
+/// newer systemd.
+///
+/// Rather than assume a version number, this ASKS the binary with the cheapest real invocation
+/// there is: one `--scope` running `/bin/true`. It has to be real — `--version` exits 0 without
+/// parsing any property at all, so it answers nothing. One extra fork on a path that is about to
+/// start a whole node is not a cost worth optimising away, and `SCOPE_OOM_PROBE` keeps the argv in
+/// one place.
+///
+/// Fails CLOSED (unsupported): a redundant `OOMPolicy` dropped on a modern host costs only the
+/// OOM-policy refinement, while an unparsed one on an old host costs the node.
+#[cfg(unix)]
+fn oom_policy_supported(bin: &Path) -> bool {
+    let unit = format!("{SCOPE_OOM_PROBE_UNIT}-{}", std::process::id());
+    Command::new(bin)
+        .arg("--user")
+        .arg("--scope")
+        .arg("--quiet")
+        .arg(format!("--unit={unit}"))
+        .args(SCOPE_OOM_PROBE)
+        .output()
+        .map(|out| out.status.success())
+        // No answer at all: keep the pre-#696 form, which is also what the unit tests describe.
+        .unwrap_or(true)
 }
 
 /// The node scope, or `None` when the node must be spawned the pre-#603 way (#603).
@@ -7664,6 +7833,7 @@ fn node_scope_command(payload: &Command, home: &Path) -> Option<Command> {
         &node_scope_unit_name(home),
         &cap,
         &oom,
+        oom_policy_supported(&bin),
     ))
 }
 
@@ -8701,6 +8871,7 @@ mod tests {
             "jack-sage-node-0000000000000001.scope",
             "8G",
             "continue",
+            true,
         );
         // `get_envs` yields `(&OsStr, Option<&OsStr>)`, and the `None` half is MEANINGFUL (an
         // explicit `env_remove`), so neither side can be flattened to a bare `String`: that would
@@ -8757,6 +8928,87 @@ mod tests {
         );
     }
 
+    /// #696: two callers resolving at once must produce ONE attempt, and the second must be handed
+    /// the first's answer.
+    ///
+    /// This is the property that makes `JACK_SESSION_SETUP_OVERLAP` pay off: the notice thread and
+    /// the session surface resolve concurrently by design, and before this the loser took the
+    /// start lock's whole budget and then reported the node broken.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_callers_share_one_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let _serial = flight_test_guard();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let attempt = || {
+            runs.fetch_add(1, AtomicOrdering::SeqCst);
+            // Hold the flight open until BOTH callers have arrived, so "concurrent" is a fact of
+            // the schedule and not a hope: the follower cannot pass the leader by timing.
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Ok("http://stub".to_string())
+        };
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| ensure_single_flight(attempt));
+            // Let the leader take the flight before the follower tries to.
+            while runs.load(AtomicOrdering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            let follower = scope.spawn(|| ensure_single_flight(attempt));
+            // Wait for the follower to actually PARK, not merely to be spawned: released early, it
+            // could reach the flight mutex after the leader has landed and legitimately start a
+            // second attempt, which would look like the bug this test is for.
+            while FLIGHT.lock().map(|s| s.waiters).unwrap_or(0) == 0 {
+                std::thread::yield_now();
+            }
+            // The follower is parked; release both.
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+
+            assert_eq!(leader.join().unwrap().unwrap(), "http://stub");
+            assert_eq!(
+                follower.join().unwrap().unwrap(),
+                "http://stub",
+                "the follower must be handed the leader's answer, not a second attempt"
+            );
+        });
+        assert_eq!(
+            runs.load(AtomicOrdering::SeqCst),
+            1,
+            "a concurrent pair must run the attempt exactly once"
+        );
+    }
+
+    /// #696: after the flight lands, a LATER caller runs its own attempt again — single-flight
+    /// coalesces concurrent callers, it must not cache the node's address for the process lifetime.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_caller_tries_again_after_the_flight_lands() {
+        use std::cell::Cell;
+
+        let _serial = flight_test_guard();
+        let runs = Cell::new(0);
+        let attempt = || {
+            runs.set(runs.get() + 1);
+            Ok(format!("http://stub{}", runs.get()))
+        };
+        assert_eq!(ensure_single_flight(attempt).unwrap(), "http://stub1");
+        assert_eq!(
+            ensure_single_flight(attempt).unwrap(),
+            "http://stub2",
+            "a sequential second call must run again, not replay the first answer"
+        );
+    }
+
     /// #603: the wrapper's argv is exactly the scope invocation, and the payload follows the `--`.
     ///
     /// `--quiet` is asserted because the node's stderr IS `NODE_LOG` (#451): a `systemd-run`
@@ -8771,6 +9023,7 @@ mod tests {
             "jack-sage-node-0000000000000001.scope",
             "8G",
             "continue",
+            true,
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -8783,8 +9036,8 @@ mod tests {
                 "--scope",
                 "--quiet",
                 "--unit=jack-sage-node-0000000000000001.scope",
-                "--property=OOMPolicy=continue",
                 "--property=MemoryMax=8G",
+                "--property=OOMPolicy=continue",
                 // `--` closes systemd-run's own options: everything after is payload argv. The
                 // payload's PROGRAM is an argument to systemd-run (systemd-run is the program we
                 // exec), then the payload's own args follow — `Command::get_args` excludes the
@@ -8814,6 +9067,7 @@ mod tests {
             "jack-sage-node-0000000000000001.scope",
             "none",
             "continue",
+            true,
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -8827,6 +9081,48 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--property=OOMPolicy=continue"));
         assert!(argv.iter().any(|a| a == "--scope"));
         assert!(argv.iter().any(|a| a == "--"));
+    }
+
+    /// #696: on a `systemd-run` that does NOT parse `OOMPolicy` (systemd 249 and older) the
+    /// property must be left out entirely, and everything else must survive.
+    ///
+    /// This is the arm that was broken: `systemd-run` refuses an unknown `--property` FATALLY —
+    /// exit 1, payload never exec'd — so emitting it blindly means the node cannot start at all on
+    /// those hosts. The cap must NOT be gated with it: `MemoryMax` is parsed everywhere, so
+    /// dropping it too would trade one loss for another.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsupported_oom_policy_emits_no_oom_property_but_keeps_the_cap() {
+        let payload = Command::new("/nonexistent/sage-gui");
+        let wrapped = scope_command(
+            &payload,
+            Path::new("/usr/bin/systemd-run"),
+            "jack-sage-node-0000000000000001.scope",
+            "8G",
+            "continue",
+            false,
+        );
+        let argv: Vec<String> = wrapped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv.iter().any(|a| a.starts_with("--property=OOMPolicy")),
+            "an unparsed OOMPolicy must not be emitted at all, got {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit=jack-sage-node-0000000000000001.scope",
+                "--property=MemoryMax=8G",
+                "--",
+                "/nonexistent/sage-gui",
+            ],
+            "only the OOMPolicy property may be dropped"
+        );
     }
 
     /// #603: two installs on ONE host must not share a scope.

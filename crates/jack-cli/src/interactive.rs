@@ -1039,21 +1039,28 @@ pub async fn run_interactive(
     //     already follow after the screen grab: stderr is discarded on restore, the transcript is
     //     for turns, debug is where a lifecycle line goes. Nothing here is fatal, so nothing here
     //     needs a row.
-    for notice in [
-        crate::sage::startup_notice(),
-        crate::sage::review_notice(),
-        crate::sage_node::first_setup_notice(),
-        crate::sage_node::embed_notice(),
-        crate::sage_node::rerank_notice(),
-        // #436 S3: an ENABLED gate whose judge did not start would otherwise commit facts
-        // unjudged in silence. `None` whenever the gate is off or the judge is healthy.
-        crate::sage_node::judge_notice(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        jack_provider::debug::log(&format!("jack-startup: {notice}"));
-    }
+    // #696 item 1: `JACK_SESSION_SETUP_OVERLAP` moves this whole group onto a thread the first
+    // request never waits for. These are the sharpest case: `review_notice` is a real round-trip to
+    // the node, `startup_notice` is the call that may START it, and every one of these lines goes
+    // to the DEBUG SINK, which nobody reads before a turn runs. The Hunch spawn further down stays
+    // on the path — the deferred selector is armed from its transport, so the tool surface the
+    // first request advertises needs it resolved first.
+    let setup_overlap = jack_config::session_setup_overlap_from_env();
+    let deferred_notices = crate::startup_overlap::DeferredNotices::start(setup_overlap, || {
+        [
+            crate::sage::startup_notice(),
+            crate::sage::review_notice(),
+            crate::sage_node::first_setup_notice(),
+            crate::sage_node::embed_notice(),
+            crate::sage_node::rerank_notice(),
+            // #436 S3: an ENABLED gate whose judge did not start would otherwise commit facts
+            // unjudged in silence. `None` whenever the gate is off or the judge is healthy.
+            crate::sage_node::judge_notice(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    });
     // #431: the `Monitor` tool. `default_set` registers it UNWIRED (advertised, but every call
     // refused) because the sink that turns a script's output into a wake belongs to a session;
     // this is that sink. The registration sits BEFORE the `--disallowed-tools` removal below, so
@@ -2297,6 +2304,14 @@ pub async fn run_interactive(
     // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
     // inert; clear that state so the screen stops saying `starting…` the instant keys are read.
     ui.set_input_live(true);
+    // #696 item 1: the notices deferred above are DELIVERED here. Off, that is the same
+    // collect-then-write loop in place as before; on, the join moves onto a printer thread, so the
+    // slow node is awaited while the loop below already holds a live composer and a submitted prompt
+    // is racing it. The sink is the debug log for the reason the block above states — a row would
+    // push the banner off the top of the frame.
+    deferred_notices.deliver(|notice| {
+        jack_provider::debug::log(&format!("jack-startup: {notice}"));
+    });
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;

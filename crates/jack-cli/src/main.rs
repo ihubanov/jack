@@ -101,6 +101,12 @@ mod turn;
 // with the sessions it observes (`tui` implies `live-transport`).
 #[cfg(feature = "live-transport")]
 mod stall_watch;
+// #696 item 1: the one primitive that takes a group of startup notices off the first request's
+// path, and the only place that joins them back. Both live launches use it (`tui` implies
+// `live-transport`), so it is gated with them: a default-feature build compiles neither caller and
+// an ungated module would be dead code there under `-D warnings`.
+#[cfg(feature = "live-transport")]
+mod startup_overlap;
 // #431: the `Monitor` tool's session sink — where a monitored script's output becomes a wake. Both
 // live launches share it, so gated with them, not with the terminal.
 #[cfg(feature = "live-transport")]
