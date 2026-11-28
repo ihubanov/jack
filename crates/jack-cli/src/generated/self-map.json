@@ -315,6 +315,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
@@ -656,6 +660,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/scratch_cleanup_604.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1143,6 +1151,10 @@
         },
         {
           "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
+        },
+        {
+          "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
@@ -1391,6 +1403,10 @@
         },
         {
           "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
@@ -1616,6 +1632,14 @@
         {
           "name": "JACK_SELF_HEAL",
           "path": "crates/jack-cli/tests/vitals.rs"
+        },
+        {
+          "name": "JACK_SESSION_SETUP_OVERLAP",
+          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
+        },
+        {
+          "name": "JACK_SESSION_SETUP_OVERLAP",
+          "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_SQUIRE_ENDPOINT",

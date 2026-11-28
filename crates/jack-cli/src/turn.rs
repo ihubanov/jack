@@ -3069,28 +3069,46 @@ async fn prepare(
 
     // #185/#147: announce an absent/unstartable SAGE node at session start (there is no terminal
     // takeover on the `-p` path, so stderr is safe here).
-    if let Some(notice) = crate::sage::startup_notice() {
-        eprintln!("{notice}");
-    }
-    // #364: a fresh node spends its first ~16 min climbing to app-v24, and until it gets there
-    // every fact is refused. Say so on EVERY not-yet-active turn, with the node's real block
-    // height — the old wall-clock grace was silent here and expired before the chain was ready.
-    if let Some(progress) = crate::sage_node::first_setup_notice() {
-        eprintln!("{progress}");
-    }
-    // #386: same silent-fallback surface on the `-p` path — name a skipped local embedder tier.
-    if let Some(notice) = crate::sage_node::embed_notice() {
-        eprintln!("{notice}");
-    }
-    // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on the same
-    // ordinary screen as the skipped embedder tier. Silent when the local reranker is serving.
-    if let Some(notice) = crate::sage_node::rerank_notice() {
-        eprintln!("{notice}");
-    }
-    // #436 S3: the `-p` path gets the same loud line when an enabled gate could not start.
-    if let Some(notice) = crate::sage_node::judge_notice() {
-        eprintln!("{notice}");
-    }
+    //
+    // #696 item 1: this block used to run SERIALLY here, and `startup_notice` is the call that
+    // STARTS Jack's node when it is not up (`from_env` → `sage_node::ensure`, up to 3 × 30 s), with
+    // `review_notice` a further round-trip. Every line goes to stderr and none of them is read by
+    // the first request, so with `JACK_SESSION_SETUP_OVERLAP` on the group runs on its own thread
+    // across the whole of the rest of `prepare` — tool set, MCP, session store, prompt — and is
+    // joined at the end of it. Off, `DeferredNotices::start` runs the very same closure inline, so
+    // the order and the moment are the pre-#696 ones byte for byte.
+    let notices = crate::startup_overlap::DeferredNotices::start(
+        jack_config::session_setup_overlap_from_env(),
+        || {
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(notice) = crate::sage::startup_notice() {
+                lines.push(notice);
+            }
+            // #364: a fresh node spends its first ~16 min climbing to app-v24, and until it gets
+            // there every fact is refused. Say so on EVERY not-yet-active turn, with the node's
+            // real block height — the old wall-clock grace was silent here and expired before the
+            // chain was ready.
+            if let Some(progress) = crate::sage_node::first_setup_notice() {
+                lines.push(progress);
+            }
+            // #386: same silent-fallback surface on the `-p` path — name a skipped local embedder
+            // tier.
+            if let Some(notice) = crate::sage_node::embed_notice() {
+                lines.push(notice);
+            }
+            // #436: SAGE falls back to RRF ordering silently when no reranker answers; say it on
+            // the same ordinary screen as the skipped embedder tier. Silent when the local
+            // reranker is serving.
+            if let Some(notice) = crate::sage_node::rerank_notice() {
+                lines.push(notice);
+            }
+            // #436 S3: the `-p` path gets the same loud line when an enabled gate could not start.
+            if let Some(notice) = crate::sage_node::judge_notice() {
+                lines.push(notice);
+            }
+            lines
+        },
+    );
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -3932,6 +3950,13 @@ async fn prepare(
     } else {
         None
     };
+
+    // #696 item 1: the tier notices deferred near the top are DELIVERED here — off, the same
+    // collect-then-write loop in place; on, handed to a printer thread so the join no longer sits
+    // between setup and the first request at all. `-p` may write them on stderr: no terminal
+    // takeover has happened, and each line is a whole `write` of its own so it cannot interleave
+    // mid-line with anything.
+    notices.deliver(|notice| eprintln!("{notice}"));
 
     Ok(Prepared {
         agent,

@@ -481,6 +481,43 @@ pub fn bash_observe_from_env() -> bool {
     bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
 }
 
+/// The switch for **#696 item 1**, overlapping the parts of session setup the first request does
+/// not need: `JACK_SESSION_SETUP_OVERLAP`.
+///
+/// The measured defect is a SERIAL setup — 6.8 s median and 51 s worst between launch and the
+/// first model request — most of it waiting on things that request never reads: the SAGE node
+/// attach/start (up to 3 × 30 s) and the startup tier notices that trigger it, the Hunch spawn and
+/// its health smoke, the MCP connect. The request needs the provider, the tool set and the system
+/// prompt; a notice on stderr, a judge not consulted until the turn ends, and an MCP server the
+/// model has not called are none of them on that path. With the switch on, those run on their own
+/// threads alongside the work the request DOES need and are joined where their value is consumed,
+/// so the request leaves earlier and a slow tier is awaited only by the stage that reads it.
+///
+/// Off (unset, empty, or not truthy) is the exact pre-#696 setup: same order, same threads, same
+/// notices at the same moment.
+pub const SESSION_SETUP_OVERLAP_KEYS: &[&str] = &["JACK_SESSION_SETUP_OVERLAP"];
+
+/// Whether an explicit `JACK_SESSION_SETUP_OVERLAP` value turns the overlap on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn session_setup_overlap_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the setup overlap from the process environment (see [`SESSION_SETUP_OVERLAP_KEYS`]).
+///
+/// Read **once** per session launch, never re-read mid-session (#304's stability rule).
+#[must_use]
+pub fn session_setup_overlap_from_env() -> bool {
+    session_setup_overlap_enabled(env_first_set(SESSION_SETUP_OVERLAP_KEYS).as_deref())
+}
+
 /// The switch for **#711 S1**, the companion's **observation bus**: `JACK_COMPANION`.
 ///
 /// S1 is the stage that proves the pairing claim — "the companion sees every agent" — before any
