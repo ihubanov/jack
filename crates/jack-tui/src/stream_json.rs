@@ -1566,4 +1566,85 @@ mod tests {
             "an embedder that never attaches counts must not gain the key"
         );
     }
+
+    /// #711 S2: the CLI attaches the duty's block on EVERY terminal frame, and an armed-but-inert
+    /// duty reads as four zeroes rather than as an absent key — otherwise "the duty never fired"
+    /// is indistinguishable from "no one reported it", which is the mistake §7 exists to prevent.
+    #[test]
+    fn the_result_frame_reports_the_memory_duty_zeros_included() {
+        let spent = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            2,
+            10,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_memory_duty(MemoryDutyCounts::new(2, 5, 1, 3));
+        let v = serde_json::to_value(&spent).unwrap();
+        assert_eq!(v["memory_duty"]["prefetches"], 2);
+        assert_eq!(v["memory_duty"]["hits"], 5);
+        assert_eq!(v["memory_duty"]["invalidations"], 1);
+        assert_eq!(v["memory_duty"]["misses"], 3);
+
+        // The activation rule itself: an armed duty that never fired keeps its block, as zeros.
+        let inert = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_memory_duty(MemoryDutyCounts::none());
+        let iv = serde_json::to_value(&inert).unwrap();
+        assert_eq!(
+            iv["memory_duty"]["prefetches"], 0,
+            "an inert duty is a REPORTED zero, not an absent key"
+        );
+        assert_eq!(iv["memory_duty"]["hits"], 0);
+    }
+
+    /// And the counter-half of the same rule: an embedder that never attaches the block emits no
+    /// key, so the pinned captures stay byte-identical.
+    #[test]
+    fn an_unattached_result_frame_gains_no_memory_duty_key() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert!(
+            v.get("memory_duty").is_none(),
+            "an embedder that never attaches the duty must not gain the key"
+        );
+    }
 }

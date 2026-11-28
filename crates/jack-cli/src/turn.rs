@@ -510,6 +510,8 @@ impl StopFrame {
             self.counters.api_ms(),
             self.started,
             "error",
+            // #711 S2: from the handle, so a killed run still says whether the duty ever fired.
+            memory_duty_counts_of(self.counters.memory_duty_counts()),
             &mut seq,
             self.herdr_stream.as_ref(),
         );
@@ -4199,7 +4201,7 @@ fn emit_result(
     .with_gate_attempts(gate_attempts())
     // #711 S2: the memory duty's counters, ALWAYS attached, zeros included — the stage's whole
     // read-out is that an armed-but-inert duty reads as zero rather than as "no effect".
-    .with_memory_duty(memory_duty_counts_of(prep))
+    .with_memory_duty(memory_duty_counts_of(prep.agent.companion_memory_counts()))
     // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
     // `0` included, by the same "surface the zero" rule the two counts above follow: only the
     // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
@@ -4311,6 +4313,8 @@ fn emit_stopped_result(
         prep.agent.run_counters().api_ms(),
         started,
         terminal_subtype,
+        // #711 S2: a stopped run reports the duty too.
+        memory_duty_counts_of(prep.agent.companion_memory_counts()),
         &mut seq,
         herdr_stream,
     );
@@ -4359,6 +4363,10 @@ fn emit_interrupted_result(
     api_ms: u64,
     started: Instant,
     terminal_subtype: &str,
+    // #711 S2: the duty's counts, resolved by the caller because the two signal threads hold a
+    // `RunCounters` handle and never a `Prepared`. Like `malformed_calls`, a zero is a
+    // measurement: an armed-but-inert duty must read as zero, not as an absent key.
+    memory_duty: stream_json::MemoryDutyCounts,
     seq: &mut u64,
     herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
 ) {
@@ -4380,7 +4388,7 @@ fn emit_interrupted_result(
     .with_gate_attempts(gate_attempts())
     // #711 S2: a killed run reports the duty's counters too, so a truncated trial still says
     // whether the companion ever prefetched or invalidated before the stop.
-    .with_memory_duty(memory_duty_counts_of(prep))
+    .with_memory_duty(memory_duty)
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls)
@@ -4576,8 +4584,8 @@ fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
 /// block: §7's activation rule is that an inert stage must read as zero, and a consumer defaulting
 /// a missing key would otherwise turn "never armed" into an indistinguishable absence. The zeros
 /// here are a measurement, not a guess.
-fn memory_duty_counts_of(prep: &Prepared) -> stream_json::MemoryDutyCounts {
-    match prep.agent.companion_memory_counts() {
+fn memory_duty_counts_of(counts: Option<(u64, u64, u64, u64)>) -> stream_json::MemoryDutyCounts {
+    match counts {
         Some((prefetches, hits, invalidations, misses)) => stream_json::MemoryDutyCounts::new(
             u32::try_from(prefetches).unwrap_or(u32::MAX),
             u32::try_from(hits).unwrap_or(u32::MAX),

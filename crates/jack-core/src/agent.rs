@@ -2510,9 +2510,25 @@ pub struct RunCounters {
     /// once at their own run end, so concurrent children accumulate instead of overwriting, and the
     /// lead folds this in at its own run end.
     children_usage: Arc<Mutex<UsageTotals>>,
+    /// #711 S2: the companion's memory duty, when the agent was built with one.
+    ///
+    /// Shared through this handle for the same reason every counter above is: the terminal frames
+    /// for a run stopped from outside are written by a signal thread that cannot borrow the agent,
+    /// and S2's activation rule requires those frames to report the duty too. `None` is the switch
+    /// off — a frame still attaches the block, as zeros, exactly as #612's counts do.
+    memory_duty: Option<Arc<crate::companion::MemoryDuty>>,
 }
 
 impl RunCounters {
+    /// #711 S2: the duty's counts, `None` when the switch was off.
+    ///
+    /// Read from the shared duty so a frame written by a signal thread reports the same numbers
+    /// the returned path would.
+    #[must_use]
+    pub fn memory_duty_counts(&self) -> Option<(u64, u64, u64, u64)> {
+        self.memory_duty.as_ref().map(|duty| duty.counts())
+    }
+
     /// #669: the run's live turn count and token total, for a frame written from a signal thread.
     ///
     /// `calls == 0` is the "nothing measured yet" state, which the frame renders as `null` — so a
@@ -3527,6 +3543,7 @@ impl Agent {
             done_or_continue: Arc::clone(&self.done_or_continue),
             api_ms_spent: Arc::clone(&self.api_ms_spent),
             children_usage: Arc::clone(&self.children_usage),
+            memory_duty: self.companion_memory.clone(),
         }
     }
 
