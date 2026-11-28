@@ -197,6 +197,10 @@ enum Script {
     MemoryContradicts,
     /// One turn, two different triggers: T1 takes the steer, T2's steer is downgraded.
     TwoTriggers,
+    /// #711 S4: a T1 whose steer is DELIVERED and then ignored, so the second T1 fires behind a
+    /// delivered directive and escalates to an interrupt. This is the only escalation reachable
+    /// from a scripted gateway — T4 needs a real child, which a single-model stub cannot spawn.
+    Escalated,
 }
 
 impl Script {
@@ -279,6 +283,20 @@ impl Script {
                 2 => always_fail("toolu-s3-both-2", 2),
                 3 => loop_pair("toolu-s3-both-3", 3),
                 4 => loop_pair("toolu-s3-both-4", 4),
+                _ => text_turn(ANSWER),
+            },
+            // B,R,B,R — the T1 arm's shape carried one call PAST the steer. T1 fires on 2 (the
+            // second `Bash` failure) and the steer is injected into the request for 3; 3 is a
+            // `Read`, whose failure is Read's SECOND (1 already failed), so T1 matches again —
+            // now behind a DELIVERED directive — and escalates. The alternation is what keeps T2
+            // out of it: `ToolCall` is judged before the result that would name T1, so two
+            // adjacent same-tool calls would let T2 steal the match, which is why 3 is a `Read`
+            // and not a second `Bash`.
+            Self::Escalated => match i {
+                0 => always_fail("toolu-s4-esc-0", 1),
+                1 => missing_read("toolu-s4-esc-1"),
+                2 => always_fail("toolu-s4-esc-2", 2),
+                3 => missing_read("toolu-s4-esc-3"),
                 _ => text_turn(ANSWER),
             },
         }
@@ -364,6 +382,7 @@ fn prompt(script: Script) -> &'static str {
             "read the rig notes and record the decision about which unit the offsets are in"
         }
         Script::TwoTriggers => "calibrate the rig, then build it, and report what the offsets are",
+        Script::Escalated => "calibrate the fixture rig and keep going until it reports",
     }
 }
 
@@ -424,6 +443,9 @@ fn session_id_for(label: &str) -> &'static str {
         "off_t2" => "71153007-0000-4000-8000-000000000007",
         "off_t3" => "71153008-0000-4000-8000-000000000008",
         "off_t5" => "71153009-0000-4000-8000-000000000009",
+        "s4_on" => "71153010-0000-4000-8000-000000000010",
+        "s4_off" => "71153011-0000-4000-8000-000000000011",
+        "s4_int_only" => "71153012-0000-4000-8000-000000000012",
         other => panic!("arm {other} has no session id"),
     }
 }
@@ -436,10 +458,15 @@ fn session_id_for(label: &str) -> &'static str {
 struct Counts {
     advises: u64,
     steers: u64,
+    /// #711 S4. Separate from the pair above and NOT folded into [`Self::total`]: an interrupt is a
+    /// third action kind, so counting it as a steer would let an escalated firing pass the "exactly
+    /// one action" claim by describing a different action than the one it took.
+    interrupts: u64,
     suppressed: u64,
 }
 
 impl Counts {
+    /// The advise/steer total. Interrupts are excluded on purpose — see the field's own note.
     fn total(self) -> u64 {
         self.advises + self.steers
     }
@@ -449,8 +476,8 @@ impl std::fmt::Display for Counts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "advises={} steers={} suppressed={}",
-            self.advises, self.steers, self.suppressed
+            "advises={} steers={} interrupts={} suppressed={}",
+            self.advises, self.steers, self.interrupts, self.suppressed
         )
     }
 }
@@ -497,16 +524,26 @@ fn counts_from(stdout: &str, label: &str) -> Counts {
     Counts {
         advises: get("advises"),
         steers: get("steers"),
+        interrupts: get("interrupts"),
         suppressed: get("suppressed"),
     }
 }
 
-/// Drive one headless turn under the given switch value and return what it produced.
-///
-/// The switch is the ONLY difference between the arms. Every other variable — script, seeds, session
-/// id, flags, and the explicit removal of every neighbouring stage's switch — is identical, so a
-/// difference in the counts is attributable to the switch.
+/// Drive one headless turn on S3's switch alone — the S3 arms, which must not see S4's.
 fn run_arm(label: &str, script: Script, steer: Option<&str>) -> Ran {
+    run_arm_s4(label, script, steer, None)
+}
+
+/// Drive one headless turn under the given switch values and return what it produced.
+///
+/// The switches are the ONLY difference between the arms. Every other variable — script, seeds,
+/// session id, flags, and the explicit removal of every neighbouring stage's switch — is identical,
+/// so a difference in the counts is attributable to the switch.
+///
+/// `interrupt` is passed separately from `steer` and not folded into an enum because the two
+/// switches are independent by design: S4's arm site ORs them, so "interrupt on, steer off" is a
+/// legal pair that must be reachable — and is, since the S4 arms pass `Some` here and `Some` there.
+fn run_arm_s4(label: &str, script: Script, steer: Option<&str>, interrupt: Option<&str>) -> Ran {
     let session = session_id_for(label);
     let home = seeded_home(label, session);
     let (base_url, bodies) = serve_gateway(script);
@@ -561,6 +598,12 @@ fn run_arm(label: &str, script: Script, steer: Option<&str>) -> Ran {
     match steer {
         Some(v) => cmd.env("JACK_COMPANION_STEER", v),
         None => cmd.env_remove("JACK_COMPANION_STEER"),
+    };
+    // Same rule for S4's switch, for the same reason: an operator's own `JACK_COMPANION_INTERRUPT`
+    // must not turn an S3 arm into an S4 one behind the test's back.
+    match interrupt {
+        Some(v) => cmd.env("JACK_COMPANION_INTERRUPT", v),
+        None => cmd.env_remove("JACK_COMPANION_INTERRUPT"),
     };
 
     let mut child = cmd.spawn().expect("spawn jack");
@@ -1072,4 +1115,107 @@ fn witness_rejects_a_row_without_is_meta() {
         rows[0].2,
         "with the flag present the same scanner must read true, or the control is vacuous"
     );
+}
+
+// --------------------------------------------------------------------------------------------
+// #711 S4 — the interrupt
+// --------------------------------------------------------------------------------------------
+
+/// The claims an escalated arm makes: the turn ran to its end, the first firing still steered, and
+/// the second firing escalated to exactly one interrupt.
+///
+/// `assert_exactly_one` cannot be reused here: it grades "exactly one advise or steer", and an
+/// escalated turn has TWO actions by design — the steer that was ignored and the interrupt that
+/// followed it. That is the whole point of the stage, so the arm grades both halves.
+fn assert_escalated(label: &str, ran: &Ran) {
+    // The answer bound: the escalation is lead-attributed, so it cancels nothing and the model must
+    // still answer. An arm that ended without the answer would mean the interrupt touched the turn.
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "arm {label} never produced the model's answer, so the interrupt withheld it — the one \
+         thing §3 forbids.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+
+    // The first firing still steered: an escalation is the SECOND action, not a replacement for the
+    // first, and dropping the steer would mean the model was told nothing before being overruled.
+    assert_eq!(
+        ran.counts.steers,
+        1,
+        "the trigger's first firing must still ride as one steer.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        ran.counts.advises, 0,
+        "nothing here is a downgrade: T1 steers, and its repeat escalates.\ncounts: {}",
+        ran.counts
+    );
+
+    // ...and the ignored steer escalated to exactly one interrupt.
+    assert_eq!(
+        ran.counts.interrupts,
+        1,
+        "the second firing came back on a DELIVERED directive, so it must escalate to exactly one \
+         interrupt — not stay a steer (the directive had already failed) and not fire twice.\n\
+         counts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+#[test]
+fn s4_an_ignored_steer_escalates_to_one_interrupt() {
+    // T1 fires, the steer is delivered on the next request, and the same failure returns behind it.
+    // That is the escalation's entire precondition, and a scripted gateway can reach all of it.
+    let ran = run_arm_s4("s4_on", Script::Escalated, Some("1"), Some("1"));
+    report("S4 escalate", ran.counts);
+
+    assert_escalated("s4_on", &ran);
+}
+
+#[test]
+fn s4_off_leaves_the_ignored_steer_suppressed() {
+    // The control: identical script and identical S3 switch, S4's switch absent. Gating on the
+    // script alone would prove nothing — this is what makes the interrupt attributable.
+    let ran = run_arm_s4("s4_off", Script::Escalated, Some("1"), None);
+    report("S4 off", ran.counts);
+
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the control arm never produced the model's answer.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+    // Pre-S4 behaviour, byte for byte: the first firing steers, the repeat is merely suppressed.
+    assert_eq!(
+        ran.counts.steers, 1,
+        "with S4 off the first firing is still the steer it always was.\ncounts: {}",
+        ran.counts
+    );
+    assert_eq!(
+        ran.counts.interrupts, 0,
+        "with S4 off nothing may be counted as an interrupt.\ncounts: {}",
+        ran.counts
+    );
+    assert!(
+        ran.counts.suppressed >= 1,
+        "the ignored steer came back with S4 off, so the repeat must be held as SUPPRESSED — that \
+         is the count the interrupt replaces, and without it this control could pass on a script \
+         that never repeated at all.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+#[test]
+fn s4_arms_without_s3_and_still_escalates() {
+    // The pair the arm site ORs: interrupt on, steer off. The desk must still exist (its switch
+    // armed the bus) and the escalation must still happen — S4's own evidence, so it cannot depend
+    // on the neighbouring switch being on.
+    let ran = run_arm_s4("s4_int_only", Script::Escalated, None, Some("1"));
+    report("S4 int-only", ran.counts);
+
+    assert_escalated("s4_int_only", &ran);
 }

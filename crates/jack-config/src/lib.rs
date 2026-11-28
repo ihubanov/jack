@@ -648,6 +648,57 @@ pub fn companion_steer_from_env() -> bool {
     companion_steer_enabled(env_first_set(COMPANION_STEER_KEYS).as_deref())
 }
 
+/// The switch for **#711 S4**, the companion's **interrupt** stage: `JACK_COMPANION_INTERRUPT`.
+///
+/// S4 is the first stage that can **stop** something. A steer only adds a row the model may ignore,
+/// so a session that turned S3 on still assembled a request nothing could cut short; S4 cancels a
+/// live sub-agent, and its effect — the child ends `Aborted` and the work it had already done is
+/// lost — is exactly the kind of thing an A/B must be able to attribute. S4 has a switch of its own
+/// for that reason and only for that reason: a stage's switch is the only thing that selects it
+/// (`docs/spec/dynmem/companion.md` §3, §7, §8).
+///
+/// Off is the shipped default and is the exact pre-S4 path: the desk's interrupt is never honoured,
+/// no `TaskRegistry::cancel` is called, and every turn ends exactly as it would have.
+///
+/// An explicit value is **not sufficient on its own**: the stage is a consumer of the bus and needs
+/// a bus to own, so the arm site ANDs this with [`companion_from_env`] — with S1 off the stage stays
+/// inert rather than becoming an armed stage with nowhere to write.
+///
+/// The neighbouring switch does NOT gate it. S4 escalates T1/T2 and fires T4 on evidence of its
+/// own, so requiring `JACK_COMPANION_STEER` too would make an interrupt arm unexplainable by either
+/// switch, and an A/B control would have to leave two switches off instead of one. The desk is
+/// therefore built when EITHER switch is on, and the switches choose which actions it may take: with
+/// steering off and interrupting on, T1/T2/T3/T5 are still delivered as the rows they always were,
+/// but none of them can escalate to a cancel.
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule): an arm whose
+/// switch changed halfway through a session would be neither arm.
+pub const COMPANION_INTERRUPT_KEYS: &[&str] = &["JACK_COMPANION_INTERRUPT"];
+
+/// Whether an explicit `JACK_COMPANION_INTERRUPT` value turns the companion's interrupt stage on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on, and a nearly-true value like `maybe` is a typo, not a yes. Pure, so
+/// the rule is tested without racing on process env.
+#[must_use]
+pub fn companion_interrupt_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the companion's interrupt switch from the process environment (see
+/// [`COMPANION_INTERRUPT_KEYS`]).
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule): an arm whose
+/// switch changed halfway through a session would be neither arm.
+#[must_use]
+pub fn companion_interrupt_from_env() -> bool {
+    companion_interrupt_enabled(env_first_set(COMPANION_INTERRUPT_KEYS).as_deref())
+}
+
 /// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
 ///
 /// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the
@@ -1108,6 +1159,35 @@ mod tests {
             assert!(
                 companion_steer_enabled(Some(on)),
                 "{on:?} must turn the companion's steer stage ON"
+            );
+        }
+    }
+
+    #[test]
+    fn companion_interrupt_is_off_unless_explicitly_truthy() {
+        // The same table as S3's switch, and deliberately so: a stage switch that accepted a value
+        // the neighbour's rejects would make one operator env file mean two different things.
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("maybe"),
+            Some("enabled"),
+        ] {
+            assert!(
+                !companion_interrupt_enabled(off),
+                "{off:?} must leave the companion's interrupt stage OFF"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "ON", " true "] {
+            assert!(
+                companion_interrupt_enabled(Some(on)),
+                "{on:?} must turn the companion's interrupt stage ON"
             );
         }
     }

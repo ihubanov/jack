@@ -2552,12 +2552,12 @@ impl RunCounters {
         self.memory_duty.as_ref().map(|duty| duty.counts())
     }
 
-    /// #711 S3: the steer stage's counts, `None` when the switch was off.
+    /// #711 S3/S4: the steer stage's counts — `(advises, steers, interrupts, suppressed)`.
     ///
-    /// Read from the shared desk, so a frame written by a signal thread reports the same numbers
-    /// the returned path would.
+    /// `None` when the switch was off. Read from the shared desk, so a frame written by a signal
+    /// thread reports the same numbers the returned path would.
     #[must_use]
-    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64)> {
+    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64, u64)> {
         self.companion_steer.as_ref().map(|desk| desk.counts())
     }
 
@@ -3784,12 +3784,26 @@ impl Agent {
         self
     }
 
-    /// #711 S3: the steer stage's per-trial counts — `(advises, steers, suppressed)`.
+    /// #711 S4: arm the interrupt stage on this agent's desk.
+    ///
+    /// A separate call from [`Self::with_companion_steer`] on purpose: the desk is the same object
+    /// (it is what already sees T1/T2 and T4), but the *stage* is separate, so a caller that armed
+    /// S3 gets S3's behaviour byte for byte until this is called. `false` is a no-op on an unarmed
+    /// agent, so a single call site can set it unconditionally from the resolved switch.
+    #[must_use]
+    pub fn with_companion_interrupt(mut self, armed: bool) -> Self {
+        if let Some(desk) = self.companion_steer.as_ref() {
+            desk.arm_interrupt(armed);
+        }
+        self
+    }
+
+    /// #711 S3/S4: the steer stage's per-trial counts — `(advises, steers, interrupts, suppressed)`.
     ///
     /// `None` when the stage was never armed, so a caller can report the zeros of an armed-but-inert
     /// stage distinctly from attaching nothing at all (§7).
     #[must_use]
-    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64)> {
+    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64, u64)> {
         self.companion_steer.as_ref().map(|desk| desk.counts())
     }
 
@@ -4844,6 +4858,9 @@ impl Agent {
             // steer so they can only follow it and never displace it. A no-op unless the stage was
             // armed on this agent, so an unarmed loop assembles exactly the request it did before.
             self.apply_companion_steer(&mut messages, turns);
+            // #711 S4: and the interrupt, applied after the steer so its note follows the
+            // directive it is arguing with. Cancels a CHILD only — the lead's turn never ends here.
+            self.apply_companion_interrupt(&mut messages);
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
             // no-op unless the graph pilot is on (`JACK_GRAPH`, ON by default since #609) AND a
@@ -7986,6 +8003,44 @@ impl Agent {
                 is_meta: true,
             });
         }
+    }
+
+    /// #711 S4: apply a queued interrupt — cancel a named sub-agent — and say so in the context.
+    ///
+    /// **The answer bound, mechanically.** The only thing this can cancel is a child
+    /// ([`crate::tasks::TaskRegistry::cancel`]); `self.cancel` — the lead's own token, whose firing
+    /// ends the turn — is never touched. A child cancelled here ends `Aborted`, the lead's turn runs
+    /// on, and the model reaches its answer exactly as it would have with that child having
+    /// finished badly a moment earlier. So an interrupt can delay the answer and cannot replace it.
+    ///
+    /// It is applied at request assembly, between model calls, never mid-call: the loop is between
+    /// calls here, so there is no in-flight response for a cancel to truncate. A lead-attributed
+    /// interrupt has nothing to cancel and returns without a row — its directive already says what
+    /// to change, and a "stopped the turn" row would be false.
+    ///
+    /// A cancel for an id the registry does not know (the child finished a moment ago) is a no-op:
+    /// the note is still emitted, because what the model is told is that the child is being
+    /// abandoned, which is true either way.
+    fn apply_companion_interrupt(&self, messages: &mut Vec<Message>) {
+        let Some(desk) = &self.companion_steer else {
+            return;
+        };
+        let Some((target, note)) = desk.take_interrupt() else {
+            return;
+        };
+        let crate::companion_steer::InterruptTarget::Child(id) = target else {
+            return;
+        };
+        if let Some(token) = self.tasks.cancellation(&id) {
+            token.cancel();
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{COMPANION_NOTE_PREFIX}{note}"),
+            }],
+            is_meta: true,
+        });
     }
 
     /// #711 S3: report each admitted recall to the steer desk, with T5's contradiction verdict.
