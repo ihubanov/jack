@@ -1042,6 +1042,7 @@
           "path": "crates/jack-cli/tests/companion_steer_711.rs"
         },
         {
+          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
@@ -1061,6 +1062,7 @@
           "path": "crates/jack-cli/tests/companion_steer_711.rs"
         },
         {
+          "name": "JACK_MEMORY_PREFETCH",
           "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
