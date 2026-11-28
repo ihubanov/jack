@@ -145,10 +145,13 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
         "reply": reply,
     });
     let checks = BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), check())]);
+    // #696 item 2: the site's own budget, clamped by the session-wide deadline when that is armed.
+    // Off (`cap_ms == 0`) this is `GUARD_TIMEOUT_MS` unchanged, so the default path is byte-identical.
+    let budget = jack_dynmem::judge_deadline::JudgeBudget::from_env(GUARD_TIMEOUT_MS);
     // #661: class, outcome and a REAL elapsed, written after the call returns on both arms.
     // OBSERVATION ONLY — the budget, the effort and the result are untouched.
     let judge_start = std::time::Instant::now();
-    let answer = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS);
+    let answer = transport.judge(&context, &checks, Some(Effort::Low), budget.ms);
     let judge_elapsed = judge_start.elapsed();
     // MR review item 4 (note 34806): classify AFTER validating the shape, as `evaluate` does.
     // `answer.is_some()` reported `answered` for a reply whose value this call then threw away,
@@ -158,7 +161,7 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
         None => crate::exit_stage::JudgeOutcome::classify(
             false,
             judge_elapsed,
-            std::time::Duration::from_millis(GUARD_TIMEOUT_MS),
+            std::time::Duration::from_millis(budget.ms),
         ),
         Some(verdicts) => match verdicts.get(FOREIGN_LANGUAGE_CHECK) {
             // Absent, non-finite, or outside the range: an unusable answer, not a missing judge.
@@ -168,6 +171,12 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
             _ => crate::exit_stage::JudgeOutcome::Unusable,
         },
     };
+    // #696 item 2: name a call the CAP cut short, and only one the cap caused. `note_expiry` no-ops
+    // on an unclamped budget, and the outcome test keeps a fast `unreachable` out of the count — a
+    // judge that failed in 20 ms under a 5 s cap was not cut short and must not inflate the number.
+    if outcome == crate::exit_stage::JudgeOutcome::TimedOut {
+        budget.note_expiry("language");
+    }
     crate::exit_stage::log_judge(
         "language",
         transport.endpoint_class(),

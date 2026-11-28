@@ -119,6 +119,10 @@
         },
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
@@ -208,6 +212,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/interactive_startup.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -531,6 +539,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
         },
         {
@@ -759,6 +771,10 @@
         },
         {
           "name": "JACK_DYN_MEM_DEBUG_FILE",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_DYN_MEM_DEBUG_FILE",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
@@ -911,6 +927,10 @@
         },
         {
           "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/language_drift_710.rs"
         },
         {
@@ -966,6 +986,14 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_JUDGE_DEADLINE_MS",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_JUDGE_DEADLINE_MS",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_JUDGE_MANAGED_CONFIG",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -976,6 +1004,10 @@
         {
           "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
           "name": "JACK_JUDGE_MODE",
@@ -1000,6 +1032,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -1128,6 +1164,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/held_sigterm_621.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1803,6 +1843,10 @@
         },
         {
           "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/killed_tail_661.rs"
         },
         {
@@ -2312,12 +2356,6 @@
           "kind": "builtin",
           "name": "Glob",
           "summary": "- Fast file pattern matching tool that works with any codebase size"
-        },
-        {
-          "eager": true,
-          "kind": "builtin",
-          "name": "Grep",
-          "summary": "A powerful search tool built on ripgrep"
         },
         {
           "eager": false,
