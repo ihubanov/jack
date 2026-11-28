@@ -179,6 +179,13 @@ The list is the operator's map of what is importable, so it must not hide rows i
   `agentName`, an `aiTitle`, a `summary`, then the first non-meta user message. `info` says which of
   these supplied the name, because a title the user typed and a first message are not the same
   confidence. `-` means the session recorded none.
+- **A name too long for the column is cut at a word, never mid-word** (#589). The cut is marked with
+  `…` and the prefix that fits is kept whole, so `deploy the staging cluster` elides to
+  `deploy the staging…` rather than `deploy the stagi…` — a half-spelled word reads as a different
+  name, and the name is the field a person picks a session *by*. A name with no space to break at (a
+  single hyphenless token) has no boundary to honour and is cut at the width instead of being
+  reduced to the marker. `info` and the picker's detail view carry the name in full, so a shortened
+  row is always one key from its whole text. The same rule governs the picker's rows (§3.7).
 - **Sizes are human units** (`91 MB`, not `91085468`); `info` shows both.
 
 ### 3.7 The interactive picker

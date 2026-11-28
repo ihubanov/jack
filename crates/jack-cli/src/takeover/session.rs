@@ -290,18 +290,37 @@ fn trim_name(raw: &str) -> Option<String> {
     Some(elide(&line, MAX))
 }
 
-/// Cap `text` at `width` CHARACTERS, marking a cut with `…` (§589).
+/// Cap `text` at `width` CHARACTERS, cutting at a **word boundary** and marking the cut with `…`
+/// (§589).
 ///
 /// Characters, not bytes: a name is full of multi-byte glyphs, and slicing bytes would panic
 /// mid-codepoint. `format!`'s width also counts characters, so a column padded with it lines up.
+///
+/// §589 asks that a long name never be cut mid-word, so a cut backs up to the last space that fits
+/// and the partial word moves to `…` rather than being sliced. A single token with no space to back
+/// up to (`a-very-long-hyphenless-identifier`) has no boundary to honour and is cut at the width —
+/// the alternative would be printing nothing. A `text` that already fits is returned whole.
 #[must_use]
 pub fn elide(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    let count = text.chars().count();
+    if count <= width {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let budget = width.saturating_sub(1);
+    // The prefix that fits, plus whether the cut landed inside a word.
+    let prefix: String = text.chars().take(budget).collect();
+    let mid_word = !prefix.ends_with(char::is_whitespace);
+    if mid_word {
+        if let Some(at) = prefix.rfind(char::is_whitespace) {
+            // Back up to the last whole word. Only take it if something survives: a leading space
+            // run on a narrow column would otherwise elide to the marker alone.
+            let head = prefix[..at].trim_end();
+            if !head.is_empty() {
+                return format!("{head}…");
+            }
+        }
+    }
+    format!("{}…", prefix.trim_end())
 }
 
 /// A byte count in human units: `91085468` → `91 MB` (§589 point 1).
@@ -539,5 +558,48 @@ mod tests {
         // aux file with that extension would be offered as a session and resumed as one.
         let aux = "abc.takeover.ndjson";
         assert!(!aux.ends_with(".jsonl"));
+    }
+
+    /// #589: a long name breaks at a word, never mid-word, and the marker stands where the tail
+    /// went. Cutting at a character count would leave `deploy the stagi…`, which reads as a
+    /// different name from `deploy the staging cluster`.
+    #[test]
+    fn elide_cuts_at_a_word_boundary() {
+        assert_eq!(elide("deploy the staging cluster", 18), "deploy the…");
+        // The partial word goes whole into the marker rather than being half-spelled.
+        assert!(!elide("deploy the staging cluster", 18).contains("stagi"));
+    }
+
+    /// A text that fits is returned untouched — no marker, no trimming. The second case is at the
+    /// exact width of the string, so "fits" is inclusive and off-by-one cannot creep in.
+    #[test]
+    fn elide_leaves_a_fitting_name_alone() {
+        assert_eq!(elide("fix parser", 30), "fix parser");
+        assert_eq!(elide("exactly-this-long", 17), "exactly-this-long");
+    }
+
+    /// One unspaced token has no boundary to honour, so it is cut at the width rather than
+    /// yielding the marker alone — a uuid-ish name must still say something.
+    #[test]
+    fn elide_falls_back_to_a_hard_cut_with_no_space() {
+        assert_eq!(elide("aaaaaaaaaaaaaaaaaaaaaaaa", 10), "aaaaaaaaa…");
+    }
+
+    /// A name whose only spaces are past the cut keeps whole characters to the width.
+    #[test]
+    fn elide_keeps_the_prefix_when_every_space_is_beyond_the_budget() {
+        assert_eq!(elide("abcdefghij klm", 5), "abcd…");
+    }
+
+    /// The marker counts toward the width, so a cut never overflows the column it pads.
+    #[test]
+    fn elide_never_exceeds_the_width_it_is_given() {
+        let long = "the quick brown fox jumps over the lazy dog";
+        for width in 4..long.chars().count() {
+            assert!(
+                elide(long, width).chars().count() <= width,
+                "width {width} overflowed"
+            );
+        }
     }
 }

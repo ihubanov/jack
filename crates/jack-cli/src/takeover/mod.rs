@@ -337,7 +337,7 @@ fn emit_session_rows(
     let mut sorted = entries.to_vec();
     session::sort_newest_first(&mut sorted);
     streams.out(&format!(
-        "{indent}{:<38} {:<26} {:<16} {:>9}  cwd",
+        "{indent}{:<38} {:<30} {:<16} {:>9}  cwd",
         "id", "name", "modified", "size"
     ));
     let shown = limit.map_or(sorted.len(), |n| n.min(sorted.len()));
@@ -348,7 +348,7 @@ fn emit_session_rows(
         let name = probe
             .name
             .as_deref()
-            .map_or_else(|| "-".to_string(), |n| session::elide(n, 26));
+            .map_or_else(|| "-".to_string(), |n| session::elide(n, 30));
         let cwd = probe
             .recorded_cwd
             .as_ref()
@@ -359,7 +359,7 @@ fn emit_session_rows(
             ""
         };
         streams.out(&format!(
-            "{indent}{:<38} {:<26} {:<16} {:>9}  {cwd}{held}",
+            "{indent}{:<38} {:<30} {:<16} {:>9}  {cwd}{held}",
             probe.id,
             name,
             session::format_modified(probe.modified),
@@ -510,7 +510,7 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
             name: probe
                 .name
                 .as_deref()
-                .map_or_else(|| "-".to_string(), |n| session::elide(n, 26)),
+                .map_or_else(|| "-".to_string(), |n| session::elide(n, 30)),
             cwd: probe
                 .recorded_cwd
                 .as_ref()
@@ -570,7 +570,7 @@ pub fn resume_rows(
             name: probe
                 .name
                 .as_deref()
-                .map_or_else(|| "-".to_string(), |n| session::elide(n, 26)),
+                .map_or_else(|| "-".to_string(), |n| session::elide(n, 30)),
             // Every row here is the session's own store, so the cwd is the folder we are in. A
             // transcript that names a different one was resumed from elsewhere and is shown at
             // its own word rather than ours.
