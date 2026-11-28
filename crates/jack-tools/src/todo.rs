@@ -795,7 +795,7 @@ mod tests {
         kinds.sort();
         assert_eq!(
             kinds,
-            vec!["edit".to_string(), "investigate".into(), "check".into()],
+            vec!["check".to_string(), "edit".into(), "investigate".into()],
             "criterion, declared surface and residual each assign their own kind"
         );
     }
