@@ -11468,17 +11468,17 @@ mod tests {
                 .iter()
                 .all(|d| d.check == DropCheck::OptionKindUnassigned),
             "got {:?}",
-            verdict
-                .dropped
-                .iter()
-                .map(|d| d.check)
-                .collect::<Vec<_>>()
+            verdict.dropped.iter().map(|d| d.check).collect::<Vec<_>>()
         );
         // And the reason is distinguishable from a real mismatch on the SAME table: `B` is
         // `narrow`, so a lesson declaring `retry` against `B` is a genuine `KindMismatch`.
         let mismatched = adjudicate(
             &options,
-            &[proposal(lesson("n", None, Some("retry")), "B", DirectiveVerb::Avoid)],
+            &[proposal(
+                lesson("n", None, Some("retry")),
+                "B",
+                DirectiveVerb::Avoid,
+            )],
             None,
         );
         assert_eq!(mismatched.dropped[0].check, DropCheck::KindMismatch);

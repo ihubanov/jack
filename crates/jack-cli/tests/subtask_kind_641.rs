@@ -240,7 +240,10 @@ fn every_written_subtask_carries_a_kind_from_the_closed_set() {
         .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
         .map(|node| {
             (
-                node.fields["content"].as_str().unwrap_or_default().to_owned(),
+                node.fields["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 node.fields["kind"].as_str().map(str::to_owned),
             )
         })
