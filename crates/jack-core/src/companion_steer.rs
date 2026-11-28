@@ -94,7 +94,7 @@ use std::sync::{Arc, Mutex};
 use crate::companion::{AgentId, CompanionEvent};
 use crate::mutex::MutexExt;
 
-/// The four triggers S3 acts on (design page §3; T4 is S4's).
+/// The five triggers the desk judges — S3's four plus T4, which is S4's (design page §3).
 ///
 /// Deliberately not `#[non_exhaustive]`: the list is closed, and a new variant is a design change
 /// that should make every `match` in the workspace stop compiling.
