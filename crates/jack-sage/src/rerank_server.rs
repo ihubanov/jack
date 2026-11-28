@@ -139,6 +139,14 @@ const ETXTBSY: i32 = 26;
 /// [`STARTUP_TIMEOUT`] (120 s), so a busy binary can never eat the caller's readiness window.
 const ETXTBSY_RETRIES: u32 = 5;
 
+/// #665: how many `execve` refusals [`spawn`] has had, process-wide.
+///
+/// Only bumped on a REFUSED attempt, so a healthy spawn touches it not at all. It exists so a test
+/// can synchronise on the product's own behaviour instead of guessing a wall-clock delay: the
+/// release that clears a planted writer is fired when this count moves, which is the first moment
+/// the retry is actually under way.
+static BUSY_REFUSALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Whether a spawn error is the transient `ETXTBSY` ("Text file busy") of #575, and only that.
 ///
 /// `execve` refuses a target that still has a write end open somewhere — an installer replacing
@@ -148,6 +156,32 @@ const ETXTBSY_RETRIES: u32 = 5;
 /// about the engine and must surface on the FIRST attempt.
 fn is_transient_busy(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(ETXTBSY)
+}
+
+/// #665: the seam that rules out the other producer of a transient `ETXTBSY` — a concurrent `fork`.
+///
+/// The retry above is a backoff, so it only wins while the refusal CLEARS inside ~155 ms. A writer
+/// that is a `File` this thread drops clears that fast, but `fork()` copies every descriptor: a
+/// child on another thread parked between `fork` and `execve` holds its copy until that `execve`,
+/// and `O_CLOEXEC` closes it only THERE — *after* the kernel's `ETXTBSY` check (`fs/exec.c` reads
+/// the count before the close-on-exec pass). Dropping the parent's handle therefore cannot shorten
+/// that window, which is why #665's flake survived a releaser firing well inside the budget:
+/// measured on Linux, the inode stays busy **1456 ms** past the parent's close with a forked
+/// sibling parked pre-exec, and stays busy that long with `O_CLOEXEC` set too.
+///
+/// `std::sync::Mutex` is `const`-constructible, so [`spawn`] takes it on the PRODUCT path at no
+/// initialisation cost. A test that plants a writer holds it across the whole window, which leaves
+/// a sibling fork as the only way the handle could outlive its `drop`.
+static FORK_EXEC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold [`FORK_EXEC`] for the lifetime of the guard.
+///
+/// A panic in one test poisons the mutex, but the window it guards was still serialized;
+/// recovering keeps one red from cascading into every later spawn as a poison panic.
+fn fork_exec() -> std::sync::MutexGuard<'static, ()> {
+    FORK_EXEC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Layers offloaded for the GPU tier (all of them), mirroring the embedder's profile and the
@@ -1536,7 +1570,29 @@ fn load_report_delta(path: &Path, offset: u64) -> String {
 /// On Linux the child carries `PR_SET_PDEATHSIG` (SIGKILL), the same backstop the embedder uses
 /// (#489): a SIGKILLed Jack runs no teardown, and a 635 MB model must not outlive its owner. The
 /// graceful path remains [`LocalRerankServer::stop`] / the node's pid+starttime teardown.
+///
+/// #665: the whole `fork`→`execve` is serialized on [`FORK_EXEC`], so no OTHER spawn of this
+/// process can be mid-window when this one forks. That leaves a writer this process does not own —
+/// an installer's `cp` replacing the engine (#665 measured its `ETXTBSY` at 132 ms for a 100 MiB
+/// engine and 519 ms for 500 MiB, both past the retry budget) — as the only remaining cause, which
+/// is exactly what [`is_transient_busy`] is for. The guard is released before the child is waited
+/// on, so it never covers `wait_ready`'s multi-second poll.
 fn spawn(engine: &RerankEngine, gguf: &Path, port: u16, log: &Path) -> Result<Child, String> {
+    let _no_sibling_fork = fork_exec();
+    spawn_holding_lock(engine, gguf, port, log)
+}
+
+/// [`spawn`] with [`FORK_EXEC`] already held.
+///
+/// A caller that must keep a planted write handle covered for longer than the call — a test whose
+/// handle is open BEFORE it spawns — takes [`fork_exec`] itself and calls this; a plain [`spawn`]
+/// inside that window would re-enter the (non-reentrant) mutex and deadlock.
+fn spawn_holding_lock(
+    engine: &RerankEngine,
+    gguf: &Path,
+    port: u16,
+    log: &Path,
+) -> Result<Child, String> {
     let bin = engine.bin();
     let mut command = Command::new(bin);
     command
@@ -1612,6 +1668,9 @@ fn spawn(engine: &RerankEngine, gguf: &Path, port: u16, log: &Path) -> Result<Ch
             Ok(child) => return Ok(child),
             Err(e) => {
                 attempt += 1;
+                if is_transient_busy(&e) {
+                    BUSY_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if !is_transient_busy(&e) || attempt > ETXTBSY_RETRIES {
                     return Err(format!(
                         "could not start {} ({}/{} reranker tier): {e}",
@@ -2624,6 +2683,10 @@ while True:
     /// The failure is FORCED, not mocked: a real `O_WRONLY` descriptor on the engine binary is
     /// what makes `execve` refuse it with `ETXTBSY`, the same planted control
     /// `crates/jack-cli/tests/sage_wipe_empties.rs` uses.
+    ///
+    /// #665: [`FORK_EXEC`] is held across open→spawn→drop→spawn. The failing half cannot be made
+    /// less busy by a sibling fork, but the tail ("the drop clears it") is exactly the flaky shape:
+    /// a sibling's `fork` copies this handle and its child keeps the inode busy past `drop`.
     #[cfg(unix)]
     #[test]
     fn a_busy_engine_binary_is_retried_within_a_budget_then_reported() {
@@ -2635,13 +2698,16 @@ while True:
         let spec = RerankEngine::Cpu(engine.clone());
         let port = pick_rerank_port().unwrap();
 
+        // #665: see the sibling gate below. Held until the end of the test.
+        let _no_sibling_fork = fork_exec();
+
         let holder = std::fs::OpenOptions::new()
             .write(true)
             .open(&engine)
             .expect("open the engine binary for writing");
 
         let started = Instant::now();
-        match spawn(&spec, &gguf, port, &log) {
+        match spawn_holding_lock(&spec, &gguf, port, &log) {
             Err(err) => {
                 assert!(
                     err.contains("could not start") && err.contains("reranker tier"),
@@ -2670,7 +2736,7 @@ while True:
 
         drop(holder);
         let port = pick_rerank_port().unwrap();
-        let mut child = spawn(&spec, &gguf, port, &log)
+        let mut child = spawn_holding_lock(&spec, &gguf, port, &log)
             .expect("dropping the write handle must make the same spawn succeed");
         let _ = child.kill();
         let _ = child.wait();
@@ -2690,6 +2756,27 @@ while True:
     /// the assertion still holds; it simply does not gate there, which is why
     /// `a_busy_engine_binary_is_retried_within_a_budget_then_reported` pins the budget and the
     /// paraphrase-free diagnostic as well.
+    ///
+    /// #665: WHY THIS USED TO FLAKE, and what makes it deterministic without a sleep. Closing the
+    /// `File` is not what clears `ETXTBSY`; releasing the last reference to the open file is
+    /// (`__fput` on `f_count == 0`), and `fork()` had been copying the handle into another test's
+    /// child, which held it until its own `execve`. So the releaser could fire at 40 ms -- well
+    /// inside the budget -- and the retry would still exhaust facing a handle nobody here would
+    /// ever close. Measured: 1456 ms of `ETXTBSY` past `drop(holder)` behind one parked fork,
+    /// against a 155 ms budget.
+    ///
+    /// The test now holds [`FORK_EXEC`] for its whole open→spawn→drop window and calls
+    /// [`spawn_holding_lock`], so no sibling spawn can be mid-`fork` while the handle is open. The
+    /// FORCED refusal is now the planted handle and nothing else, and the retry still has to
+    /// outlive it.
+    ///
+    /// There is no sleep left either. Releasing on a fixed 40 ms was still a wall-clock guess
+    /// against a ~155 ms budget: measured here, EVERY run is refused 4 times, so the release lands
+    /// at attempt ~5 and one more descheduled tick on a loaded runner spends attempt 6 and returns
+    /// the reported `Err`. The releaser now waits for `BUSY_REFUSALS` to move -- the product's own
+    /// first refusal -- so the release is ordered by the retry rather than timed against it, and
+    /// the refusal is transient because the retry is already under way. The wait is bounded, so a
+    /// spawn that is refused not at all reports that instead of hanging.
     #[cfg(unix)]
     #[test]
     fn a_transiently_busy_engine_binary_spawns_once_the_writer_closes() {
@@ -2701,17 +2788,33 @@ while True:
         let spec = RerankEngine::Cpu(engine.clone());
         let port = pick_rerank_port().unwrap();
 
+        // #665: held across open→spawn→drop, so no sibling fork can inherit the handle below.
+        let _no_sibling_fork = fork_exec();
+
         let holder = std::fs::OpenOptions::new()
             .write(true)
             .open(&engine)
             .expect("open the engine binary for writing");
 
+        // #665: synchronised on the PRODUCT, not on a wall clock. The releaser fires the moment the
+        // first `execve` is actually refused, so the refusal is transient because the retry is under
+        // way -- not because 40 ms happened to elapse. A CI runner that deschedules this thread for
+        // longer than the budget can no longer turn a healthy retry into the reported `Err`.
+        let seen = BUSY_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
+            // Bounded: if no refusal is ever seen the budget is the only thing left to blame, and
+            // the assertion below reports that instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while BUSY_REFUSALS.load(std::sync::atomic::Ordering::Relaxed) == seen {
+                if Instant::now() > deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
             drop(holder);
         });
 
-        let spawned = spawn(&spec, &gguf, port, &log);
+        let spawned = spawn_holding_lock(&spec, &gguf, port, &log);
         releaser.join().expect("the releaser thread must not panic");
 
         let mut child = spawned.expect(
