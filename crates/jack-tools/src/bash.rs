@@ -687,6 +687,20 @@ fn live_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
     LIVE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
 }
 
+/// #689: the spawn/exit gate. A shell is RUNNING from `spawn()` but only visible to the exit path
+/// once `child.id()` -> `live_groups().insert()` has run, and the parent can be descheduled between
+/// the two: a `^D` landing in that window snapshots a table without the shell, kills nothing, and
+/// leaves the shell running past Jack. Every spawn holds this gate from `spawn()` to the `insert`,
+/// and [`kill_live_children`] takes it BEFORE it snapshots, so the snapshot can never miss a shell
+/// that already exists. Only the fork-and-insert is covered — never the child's own run.
+///
+/// Lock order is spawn-gate then `live_groups`, on BOTH sides, so the two cannot deadlock.
+#[cfg(unix)]
+pub(crate) fn spawn_gate() -> &'static Mutex<()> {
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(()))
+}
+
 /// SIGKILL a shell's whole process group (the group id IS the shell's pid, see the `process_group`
 /// call at spawn). Best-effort: an already-reaped group is not an error.
 #[cfg(unix)]
@@ -808,16 +822,30 @@ pub(crate) fn kill_group_of(pid: u32) {
 /// agent started outlives Jack. Returns how many groups were signalled.
 #[cfg(unix)]
 pub fn kill_live_children() -> usize {
-    let pids: Vec<u32> = live_groups()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .copied()
-        .collect();
+    let pids = live_groups_gated();
     for pid in &pids {
         kill_group(*pid);
     }
     pids.len()
+}
+
+/// #689: the live groups, snapshotted under the spawn gate — the read side of the invariant.
+///
+/// Taken BEFORE the snapshot: a spawn holds the gate from its fork until its group is in the table,
+/// so once this holds the lock there is no shell that both exists and is unlisted. Split from
+/// [`kill_live_children`] so a test can exercise the ordering without SIGKILLing every other
+/// concurrently-running test's shell.
+#[cfg(unix)]
+fn live_groups_gated() -> Vec<u32> {
+    let _gate = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
 }
 
 /// The process groups of FOREGROUND `Bash` calls still running (#435).
@@ -843,12 +871,17 @@ fn foreground_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
 /// synchronously waiting on, so `Esc` can never silently cancel detached background work.
 #[cfg(unix)]
 pub fn kill_foreground_children() -> usize {
+    // #689: the same gate the exit path takes — `Esc` must not miss a just-forked shell either.
+    let _gate = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pids: Vec<u32> = foreground_groups()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .copied()
         .collect();
+    drop(_gate);
     for pid in &pids {
         kill_group(*pid);
     }
@@ -955,6 +988,12 @@ fn spawn_background(
         },
         None => None,
     };
+    // #689: the same gate as the foreground path — a job is equally invisible between its fork and
+    // its insert, and a `^D` there would leave it running past Jack.
+    #[cfg(unix)]
+    let spawning = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = match spawn.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -966,6 +1005,8 @@ fn spawn_background(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(group);
+    #[cfg(unix)]
+    drop(spawning);
 
     background.started(&crate::ShellJob {
         id: id.clone(),
@@ -1163,6 +1204,16 @@ fn run(
         },
         None => None,
     };
+    // #689: the gate is taken BEFORE the fork and held through the insert, so the exit path can
+    // never snapshot the table in the window where this shell exists but is not yet registered.
+    // #689: the gate is taken BEFORE the fork and released the instant the group is registered, so
+    // the exit path can never snapshot the table in the window where this shell exists but is not
+    // yet in it. Released here, NOT at the end of the call — the shell itself runs for as long as
+    // the command does and must not hold the gate.
+    #[cfg(unix)]
+    let spawning = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = match spawn.spawn() {
         Ok(child) => child,
         Err(err) => return Outcome::error(format!("Bash: failed to spawn `sh`: {err}")),
@@ -1182,6 +1233,9 @@ fn run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(group);
+    // Released only once BOTH tables carry the group: the exit path reads one and `Esc` the other.
+    #[cfg(unix)]
+    drop(spawning);
 
     // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
     let mut out = child.stdout.take().expect("stdout piped");
@@ -1831,6 +1885,43 @@ mod tests {
         // No `/proc` on macOS: a live table entry is treated as survival (today's behaviour).
         // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
         unsafe { libc::kill(pid, 0) == -1 }
+    }
+
+    /// #689: the exit sweep must not be able to snapshot the live table while a shell is between
+    /// its fork and its registration.
+    ///
+    /// A `^D` in that window used to take the table without the shell, kill nothing, and leave the
+    /// shell running past Jack. The gate is what closes it, and the invariant has a direction that
+    /// can be asserted without racing: while the gate is HELD, [`kill_live_children`] must not
+    /// return. The wait below is a bounded negative check (`recv_timeout`) rather than a sleep used
+    /// as synchronisation — the assertion is that nothing arrives, which no amount of extra time
+    /// can make true on unfixed code.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_sweep_cannot_run_while_a_shell_is_spawning() {
+        let gate = spawn_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sweep = std::thread::spawn(move || {
+            // SIGKILL-free, so the test does not disturb other tests' shells.
+            live_groups_gated();
+            // The send is what proves the sweep got past its snapshot.
+            let _ = tx.send(());
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the gated snapshot returned while the spawn gate was held -- it reads the live \
+             table in the window where a just-forked shell is running but not yet registered"
+        );
+        // Releasing the gate is the registration; the sweep must have been waiting on it.
+        drop(gate);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "kill_live_children never returned after the spawn gate was released"
+        );
+        sweep.join().expect("the sweep thread panicked");
     }
 
     #[tokio::test]
