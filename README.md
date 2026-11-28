@@ -66,9 +66,9 @@ Bounded transitive pins hold each heavy tree on its last rustc-1.86-compatible l
 `crates/jack-tools`; see the comments there. `msrv-floor` **builds all seven sets at the floor and
 compiles their test targets at the floor** on every change to the manifests or to those pins, so the
 seven-set coverage is **re-proven in CI** — not a one-time hand measurement. On pipelines other than
-a merge request (the default branch, tags, schedules) it also **executes** all seven suites at the
-floor; on a merge-request pipeline it stops at compiling them, because execution there re-answers a
-question the merged tree answers again moments later on `main`, and every MR waited ~21 minutes for
+a pull request (`push` to `main`, or a manual dispatch) it also **executes** all seven suites at the
+floor; on a pull request it stops at compiling them, because execution there re-answers a question
+the merged tree answers again moments later on `main`; the suites' measured cost was ~21 minutes for
 it. What a release proves is unchanged: a tag pipeline builds *and* tests all seven sets at 1.86
 before `publish` ships it. (#309)
 
@@ -135,7 +135,7 @@ egress today. Wiring a caller to honour it is tracked on #355.
 
 ## Contributing
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before you open a Merge Request. Contributions are
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before you open a pull request. Contributions are
 accepted under the project's licence (inbound = outbound), with DCO sign-off and no CLA.
 
 ## License
