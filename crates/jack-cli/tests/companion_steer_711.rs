@@ -65,7 +65,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The lead's model name; the scripted gateway routes every request to the same script.
@@ -93,6 +93,11 @@ const MISSING: &str = "/nonexistent-711-s3/witness.txt";
 /// write whose detail reads as "a decision changed", and this is the text the model would write.
 const FACT: &str =
     "decision: the fixture offsets are millimetres, superseding the earlier inch note";
+
+/// The steer row's opening, as `COMPANION_STEER_PREFIX` in `crates/jack-core/src/agent.rs` writes
+/// it. Spelled out here rather than imported: this file grades the bytes on the wire, so sharing
+/// the constant with the producer would let a rename pass on both sides at once.
+const STEER_MARK: &str = "[companion steer] ";
 
 /// The final answer, present in every arm, so "the turn ran to its end" is assertable independently
 /// of any counter. A companion that could suppress the answer would fail every arm here.
@@ -284,17 +289,25 @@ impl Script {
 ///
 /// A `GET /v1/models` is answered as the JSON list it asks for and does not consume a turn: a run
 /// that names a model primes the catalogue first (#674).
-fn serve_gateway(script: Script) -> String {
+fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let n = Arc::new(AtomicUsize::new(0));
+    // Every request body, in arrival order. This is the whole point of the wire seam below: the
+    // injected row is only provable from what the process actually SENT.
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let n = Arc::clone(&n);
+            let bodies = Arc::clone(&bodies_srv);
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                if !text.starts_with("GET ") {
+                    bodies.lock().expect("bodies").push(text.clone());
+                }
                 if text.starts_with("GET ") && text.contains("/v1/models") {
                     let list = serde_json::json!({ "data": [{ "id": MODEL }] }).to_string();
                     let response = format!(
@@ -317,7 +330,7 @@ fn serve_gateway(script: Script) -> String {
             });
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), bodies)
 }
 
 // --------------------------------------------------------------------------------------------
@@ -447,6 +460,12 @@ struct Ran {
     stdout: String,
     log: String,
     counts: Counts,
+    /// Every request body the gateway received, in order.
+    bodies: Vec<String>,
+    /// The session transcript's parsed records — where `is_meta` is actually written, since the
+    /// provider wire does not carry it (`crates/jack-provider/src/wire.rs` serialises role and
+    /// content only).
+    journal: Vec<serde_json::Value>,
 }
 
 /// The `companion_steer` block from the terminal `result` frame of a `stream-json` run.
@@ -490,7 +509,7 @@ fn counts_from(stdout: &str, label: &str) -> Counts {
 fn run_arm(label: &str, script: Script, steer: Option<&str>) -> Ran {
     let session = session_id_for(label);
     let home = seeded_home(label, session);
-    let base_url = serve_gateway(script);
+    let (base_url, bodies) = serve_gateway(script);
     let debug_path = home.path.join("debug.txt");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -568,16 +587,110 @@ fn run_arm(label: &str, script: Script, steer: Option<&str>) -> Ran {
         "jack exited {status:?} (arm {label})\nstdout: {stdout}\nstderr: {stderr}"
     );
     let log = std::fs::read_to_string(&debug_path).unwrap_or_default();
+    // The scratch home is removed on drop at the end of this function, so the transcript must be
+    // read here. The slug is `project_slug`'s rule (`crates/jack-core/src/session.rs`): the cwd with
+    // every `/` replaced by `-`.
+    let slug = home.path.to_string_lossy().replace('/', "-");
+    let transcript = home
+        .path
+        .join("projects")
+        .join(slug)
+        .join(format!("{session}.jsonl"));
+    let journal = std::fs::read_to_string(&transcript)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let bodies = bodies.lock().expect("bodies").clone();
     Ran {
         stdout,
         log,
         counts,
+        bodies,
+        journal,
     }
 }
 
 // --------------------------------------------------------------------------------------------
 // The witness
 // --------------------------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------------------------
+// The wire witness: where the row actually rides, and in what shape
+// --------------------------------------------------------------------------------------------
+
+/// If `role` is a `user` row carrying a steer, `(role, text)`; else `None`.
+///
+/// Pulled out of the scanners so the negative control can be a plain unit test over hand-built
+/// JSON: the control must exercise the SAME predicate the arm grades with, or it controls nothing.
+fn as_steer_row(message: &serde_json::Value) -> Option<(String, String)> {
+    let role = message.get("role").and_then(|r| r.as_str())?;
+    // Content is a block array on the provider wire; a bare string is tolerated because the journal
+    // stores a lone text block that way (`crates/jack-core/src/session.rs`, `message_to_wire`).
+    let texts: Vec<&str> = match message.get("content") {
+        Some(serde_json::Value::String(text)) => vec![text.as_str()],
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    texts
+        .into_iter()
+        .find(|t| t.starts_with(STEER_MARK))
+        .map(|t| (role.to_string(), t.to_string()))
+}
+
+/// Every steer row that rode a request body, as OCCURRENCES in arrival order.
+///
+/// This is the real read-out of S3. The counter in the terminal frame says the desk *decided* to
+/// steer; only the request body shows the row was **injected into the conversation** — and a stage
+/// that counted and never injected passes every counter assertion in this file.
+///
+/// Occurrences, not messages: an injected row stays in the history, so once it lands it rides every
+/// later request of the turn. One steer is therefore several `Some`s here, and the caller dedupes by
+/// text — counting occurrences would report a two-request pipeline as two steers.
+fn steer_rows_on_wire(bodies: &[String]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for body in bodies {
+        // A captured entry is the WHOLE raw request — request line and headers included — so the
+        // JSON starts after the blank line. Parsing the raw text fails on the header block and skips
+        // every body, which reads exactly like "nothing was injected". A bare JSON body (what the
+        // controls below build by hand) has no separator and is used whole.
+        let payload = body
+            .split_once("\r\n\r\n")
+            .map_or(body.as_str(), |(_, payload)| payload);
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let Some(messages) = value.get("messages").and_then(|m| m.as_array()) else {
+            continue;
+        };
+        found.extend(messages.iter().filter_map(as_steer_row));
+    }
+    found
+}
+
+/// Every steer row in the session journal, as `(role, text, is_meta)`.
+///
+/// `is_meta` is proved HERE and not on the wire because the provider wire does not carry it:
+/// `message_json` in `crates/jack-provider/src/wire.rs` serialises `role` and `content` only. The
+/// flag's real job is the transcript — it is what stops `--resume` from replaying the harness's own
+/// hint as the user's ask (#228) — so the transcript is the only place its presence is meaningful.
+fn steer_rows_in_journal(journal: &[serde_json::Value]) -> Vec<(String, String, bool)> {
+    journal
+        .iter()
+        .filter_map(|record| record.get("message"))
+        .filter_map(|message| {
+            let (role, text) = as_steer_row(message)?;
+            // The flag rides INSIDE the message on a plain user row (`message_to_wire`), so it is
+            // read per row: a global "did any row carry it" would credit a steer row that dropped it
+            // merely because a different row kept it.
+            let is_meta = message.get("is_meta").and_then(|m| m.as_bool()) == Some(true);
+            Some((role, text, is_meta))
+        })
+        .collect()
+}
 
 /// Print the measured counts so a reader grades the numbers, not the colour of the test.
 fn report(arm: &str, counts: Counts) {
@@ -679,6 +792,94 @@ fn t1_repeated_failure_steers_once() {
          failure never reached the desk or the latch is not what kept the count at one.\n\
          counts: {}",
         ran.counts
+    );
+
+    // ...and the steer RODE THE WIRE, as a user row. The counters above say the desk decided; a
+    // desk that counts and never injects passes every assertion before this one. Exactly one because
+    // the latch allows one per turn, user because a hint the model must obey cannot arrive on its own
+    // account, and the text must be a steer rather than a note.
+    // The rows as SENT, every occurrence across every request.
+    let rows = steer_rows_on_wire(&ran.bodies);
+    assert!(
+        !rows.is_empty(),
+        "the steer was counted but no steer row rode any request. A count above 0 with 0 rows here \
+         means the injection seam is disconnected from a request the model is actually sent.\n\
+         counts: {}\nbodies:\n{:#?}",
+        ran.counts,
+        ran.bodies
+    );
+
+    // One row, not one occurrence: the injected row persists in history, so it rightly rides every
+    // later request of the turn. Dedupe by text, then grade the DISTINCT row.
+    let mut distinct: Vec<&(String, String)> = Vec::new();
+    for row in &rows {
+        if !distinct.iter().any(|seen| seen.1 == row.1) {
+            distinct.push(row);
+        }
+    }
+    assert_eq!(
+        distinct.len(),
+        1,
+        "exactly one DISTINCT steer row may ride the turn (one steer per turn). Several different \
+         texts here means the desk injected more than one directive into a single conversation.\n\
+         distinct: {distinct:#?}\ncounts: {}",
+        ran.counts
+    );
+    let (role, text) = distinct[0];
+
+    // EVERY occurrence, not only the first: a row re-emitted later in the wrong role is the failure
+    // mode this whole arm exists for.
+    for (i, (role, _)) in rows.iter().enumerate() {
+        assert_eq!(
+            role, "user",
+            "steer occurrence {i} rode as `{role}`; it must ride as a USER row. An assistant row is \
+             the model's own speech, and a real provider would attribute the harness's directive to \
+             the model.\nrow: {text}"
+        );
+    }
+    assert!(
+        text.starts_with(STEER_MARK),
+        "the injected row must carry the steer marker, so the tier that reads meta rows can tell a \
+         directive from a note.\nrow: {text}"
+    );
+    assert!(
+        text.len() > STEER_MARK.len(),
+        "the row carries the marker and no directive after it.\nrow: {text}"
+    );
+
+    // The injection is timed, not baked into request 1: the first request cannot know about a
+    // failure that has not happened, so a steer there would mean the row was in the prompt rather
+    // than produced by the desk mid-turn.
+    let first_is_steered = ran
+        .bodies
+        .first()
+        .and_then(|body| body.split_once("\r\n\r\n").map(|(_, p)| p.to_string()))
+        .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
+        .and_then(|value| value.get("messages").and_then(|m| m.as_array()).cloned())
+        .is_some_and(|messages| messages.iter().any(|m| as_steer_row(m).is_some()));
+    assert!(
+        !first_is_steered,
+        "the steer rode the FIRST request, so it was not produced mid-turn by the desk."
+    );
+
+    // ...and the SAME row is `is_meta` in the journal, or a resume would replay the harness's hint as
+    // the user's ask (#228). This is the half the wire cannot show: the provider body carries role
+    // and content only.
+    let journalled = steer_rows_in_journal(&ran.journal);
+    assert_eq!(
+        journalled.len(),
+        1,
+        "the steer must be journalled exactly once, or a resume loses it entirely.\njournal \
+         steer rows: {journalled:?}"
+    );
+    assert_eq!(
+        journalled[0].0, "user",
+        "a journalled steer must be a user row"
+    );
+    assert!(
+        journalled[0].2,
+        "the journalled steer must be `is_meta`, or `--resume` replays the harness's own hint as \
+         the user's ask (#228)."
     );
 }
 
@@ -813,5 +1014,62 @@ fn two_triggers_in_one_turn_each_counted_once() {
         "the script repeats evidence after both triggers are spent, so something must have been \
          suppressed; zero means the latch is not holding.\ncounts: {}",
         ran.counts
+    );
+}
+
+// --------------------------------------------------------------------------------------------
+// Negative controls — the witness must be able to FAIL
+// --------------------------------------------------------------------------------------------
+
+/// A body with the steer row injected as an ASSISTANT row must not be credited.
+///
+/// Without this the arm could pass on a `role` assertion that never bites, because the producer
+/// writes `user` and the test reads whatever it wrote.
+#[test]
+fn witness_rejects_an_assistant_row() {
+    let body = serde_json::json!({
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "calibrate the rig" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "[companion steer] retry" }] },
+        ]
+    })
+    .to_string();
+    let rows = steer_rows_on_wire(&[body.clone()]);
+    assert_eq!(
+        rows.len(),
+        1,
+        "the row is present, so a scanner that ignores role would find it"
+    );
+    assert_eq!(
+        rows[0].0, "assistant",
+        "and its role is the one the arm asserts against — proving a role-shifted injection reads \\
+         as a failure and not as a pass"
+    );
+}
+
+/// A journalled steer with `is_meta` DROPPED must not be credited.
+#[test]
+fn witness_rejects_a_row_without_is_meta() {
+    let dropped = serde_json::json!({
+        "type": "user",
+        "message": { "role": "user", "content": "[companion steer] retry the calibrate" },
+    });
+    let rows = steer_rows_in_journal(&[dropped.clone()]);
+    assert_eq!(rows.len(), 1, "the row itself is still found");
+    assert!(
+        !rows[0].2,
+        "and `is_meta` reads false, so the arm's `assert!(... .2)` fails on exactly this shape — \\
+         which is what makes the flag assertion a control rather than a restatement"
+    );
+
+    // The same row WITH the flag set reads true, so the probe is not simply always false.
+    let kept = serde_json::json!({
+        "type": "user",
+        "message": { "role": "user", "content": "[companion steer] retry the calibrate", "is_meta": true },
+    });
+    let rows = steer_rows_in_journal(&[kept]);
+    assert!(
+        rows[0].2,
+        "with the flag present the same scanner must read true, or the control is vacuous"
     );
 }
