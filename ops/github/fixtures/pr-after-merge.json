@@ -1,0 +1,8 @@
+{
+  "state": "MERGED",
+  "mergedAt": "2026-11-28T00:00:00Z",
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mergeCommit": {
+    "oid": "dddddddddddddddddddddddddddddddddddddddd"
+  }
+}
