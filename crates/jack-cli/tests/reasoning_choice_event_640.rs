@@ -274,6 +274,28 @@ fn write_broken_seed(home: &Path) {
     std::fs::write(path, body).expect("write broken seed");
 }
 
+/// Write a seed whose pointer names a generation the store does not hold.
+///
+/// This is the fixture the RUN path can actually fail on, and picking it is the whole test. The run
+/// loads through `LessonSet::load_at_session_start`, which calls `Self::load` and **not**
+/// `load_seeded` — so a generation-with-no-pointer (`write_broken_seed` above) is not an error
+/// there: `load` reads no pointer as an ordinary cold start and answers the empty set. That case is
+/// refused elsewhere, by `seed_problem` at launch, and it is announced on `main` too.
+///
+/// `load` DOES fail when the pointer is present and names a generation the store has not stored
+/// (`StoreError::MissingGeneration`), because honouring it would invent a live set. A directory
+/// holding only the pointer line is therefore the minimal seed that reaches `consult_recovery`'s
+/// error arm — the arm this branch made print instead of swallowing.
+fn write_dangling_pointer_seed(home: &Path) {
+    let path = scope_file(home);
+    std::fs::create_dir_all(path.parent().expect("lessons dir")).expect("lessons dir");
+    let body = format!(
+        "{}\n",
+        serde_json::to_string(&pointer_record(home)).expect("pointer JSON"),
+    );
+    std::fs::write(path, body).expect("write dangling-pointer seed");
+}
+
 /// Every `<id>.graph.ndjson` under the scratch home's project dirs.
 ///
 /// The journal's own layout (`<config-home>/projects/<slug>/<id>.graph.ndjson`) is the durable
@@ -328,14 +350,11 @@ fn recovery_choices(home: &Path) -> Vec<ChoiceRecord> {
 /// Drive one `--print` run over the mock gateway and return `(request bodies, stderr, home)`.
 ///
 /// `agent` is `JACK_REASONING_AGENT`, or `None` to unset it — `None` is the shipped default and the
-/// negative twin's arm. `broken` selects which store the run is given.
-fn drive(label: &str, agent: Option<&str>, broken: bool) -> (Vec<String>, String, PathBuf) {
+/// negative twin's arm. `seed` writes the store the run is given: [`write_seed`] for a live set,
+/// [`write_dangling_pointer_seed`] for one the run path genuinely cannot load.
+fn drive(label: &str, agent: Option<&str>, seed: fn(&Path)) -> (Vec<String>, String, PathBuf) {
     let home = scratch_home(label);
-    if broken {
-        write_broken_seed(&home);
-    } else {
-        write_seed(&home);
-    }
+    seed(&home);
     let (base_url, bodies) = serve();
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
@@ -402,7 +421,7 @@ fn has_marker(rows: &[String], marker: &str) -> bool {
 /// thing that produced it rather than the gate merely being on.
 #[test]
 fn an_agent_on_run_with_a_seeded_store_records_a_choice_event() {
-    let (rows, stderr, home) = drive("choice-on", Some("1"), false);
+    let (rows, stderr, home) = drive("choice-on", Some("1"), write_seed);
 
     // The fixture reached the mechanism: the seeded lesson passed the pre-filter, so one directive
     // call was spent. Without this the record below could be an empty-store consult.
@@ -468,7 +487,7 @@ fn an_agent_on_run_with_a_seeded_store_records_a_choice_event() {
 /// the reasoning window wrote it if a run whose window is off writes nothing.
 #[test]
 fn the_agent_off_records_no_choice_event() {
-    let (rows, stderr, home) = drive("choice-off", None, false);
+    let (rows, stderr, home) = drive("choice-off", None, write_seed);
 
     assert!(
         !has_marker(&rows, DIRECTIVE_MARKER),
@@ -487,16 +506,23 @@ fn the_agent_off_records_no_choice_event() {
 /// This is the arm the other two cannot be: it is the only one that would FAIL on `main`. The two
 /// above pass there — `run_turn` already wrote task-end lessons, so a healthy seeded `--print` run
 /// recorded its choice before this branch existed — which makes them regression guards for the
-/// reachability of the write, not witnesses that the *failure* was ever made loud. On `main` the
-/// load error left through `.ok()`, the window became `None`, and the run went on to record nothing
-/// while saying nothing: exactly the arm that scored a batch with four failed calls and no choices.
+/// reachability of the write, not witnesses that the *failure* was ever made loud.
+///
+/// `main` was silent here for a specific reason worth writing down, because it is what a first
+/// attempt at this test got wrong: the run loads through `load_at_session_start` → `Self::load`, and
+/// `load` treats "a generation with no pointer" as an ordinary cold start rather than an error. That
+/// case is refused at launch by `seed_problem`, which main already printed. The error
+/// `load_at_session_start` really can raise is `MissingGeneration` — a pointer naming a generation
+/// the store does not hold — and `seed_problem` swallows it (`Err(_) => None`), while
+/// `consult_recovery` dropped it through `.ok()`. So the dangling-pointer seed is the ONE fixture
+/// that reaches the arm this branch changed, and the line asserted below exists nowhere on `main`.
 ///
 /// Keyed on the stderr TEXT rather than on the choice count because the count is the symptom and the
 /// line is the fix. A run can legitimately record no recovery choice (no goal was at risk); it can
 /// never legitimately swallow a store load failure.
 #[test]
 fn a_broken_store_makes_the_run_say_so_on_stderr() {
-    let (_rows, stderr, home) = drive("choice-broken", Some("1"), true);
+    let (_rows, stderr, home) = drive("choice-broken", Some("1"), write_dangling_pointer_seed);
 
     assert!(
         stderr.contains("jack: reasoning: the lesson store for"),
@@ -510,11 +536,14 @@ fn a_broken_store_makes_the_run_say_so_on_stderr() {
         stderr.contains("failed to load"),
         "the line must say WHAT went wrong, not just which store. stderr: {stderr}"
     );
-    // The same failure the vitals check reports: this seed holds a generation and no pointer.
+    // The loader's own specificity, carried through to the operator rather than flattened to
+    // "store broken": `MissingGeneration` renders as "the pointer for <scope> names generation <n>,
+    // which is not stored".
     assert!(
-        stderr.contains("pointer"),
-        "the cause must carry the loader's own specificity (here: a generation with no pointer), so \
-         the operator can act on it without reading the store by hand. stderr: {stderr}"
+        stderr.contains("which is not stored"),
+        "the cause must keep the loader's own sentence (the pointer names a generation the store \
+         does not hold), so the operator can act on it without reading the store by hand. stderr: \
+         {stderr}"
     );
 }
 
