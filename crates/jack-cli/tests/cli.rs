@@ -743,7 +743,18 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
 
     let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
     assert_eq!(code, Some(0), "{err:?}");
-    assert_eq!(err, "");
+    // #628: the census is no longer only in the dump — the same entry is REFUSED on stderr, so a
+    // caller who never asked for `--dump-skills` still learns it was carried and unread. stderr, not
+    // stdout: the JSON above is a byte contract.
+    assert_eq!(
+        err.lines().count(),
+        1,
+        "one refusal per extra entry: {err:?}"
+    );
+    assert!(
+        err.contains("oddplug") && err.contains("vendor-notes") && err.contains("refused"),
+        "the refusal must name the plugin and the entry: {err:?}"
+    );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
     assert_eq!(
         parsed["plugin_unconsumed"],
@@ -768,6 +779,10 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
         "--json",
     ]);
     assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(
+        err, "",
+        "a fully consumed root must also stay quiet: {err:?}"
+    );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
     assert_eq!(
         parsed["plugin_unconsumed"],
@@ -786,6 +801,41 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
     assert!(
         !text.contains(".mcp.json"),
         "a consumed kind must not be reported as a gap in the text form either: {text}"
+    );
+}
+
+#[test]
+fn an_unsupported_kind_is_refused_on_a_launch_and_on_the_roster_628() {
+    // #628: the census above needs `--dump-skills` to be asked for. A LAUNCH says so unprompted —
+    // the entry is present, trusted and never read, which is exactly the silent acceptance the
+    // plugin surface exists to prevent. `agents` is the other call site (it returns before `roots`
+    // is built) and must refuse from `--plugin-dir` just the same.
+    let root = scratch("payload-refused");
+    plugin_payload_root(&root, "oddplug", &[]);
+    std::fs::create_dir_all(root.join("lsp")).unwrap();
+    let r = root.to_str().unwrap();
+
+    // The launch: `command.is_none()`, so the guard arms. No provider is configured in the scratch
+    // home, so the turn then fails fast — only the refusal line is asserted, not the exit code.
+    let (_, _, err) = run_isolated(&["--plugin-dir", r, "-p", "hi"]);
+    assert!(
+        err.contains("oddplug") && err.contains("lsp") && err.contains("refused, not skipped"),
+        "a launch must refuse the entry by plugin, by path and by verdict: {err:?}"
+    );
+    assert!(
+        err.contains("supported: ") && err.contains("agents/"),
+        "and must say which kinds ARE read: {err:?}"
+    );
+
+    let (code, stdout, err) = run_isolated(&["--plugin-dir", r, "agents"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(
+        stdout.starts_with("0 active agents") || stdout.contains("Built-in agents:"),
+        "the roster still renders: {stdout}"
+    );
+    assert!(
+        err.contains("oddplug") && err.contains("refused, not skipped"),
+        "the roster refuses too, and only the roster gain is on stderr: {err:?}"
     );
 }
 
