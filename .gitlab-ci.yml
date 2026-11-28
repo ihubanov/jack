@@ -477,6 +477,27 @@ lint-gates:
     - echo "=== trial-timeline (#661) ==="
     - python3 --version
     - python3 bench/trial-timeline/trial_timeline.py --self-test
+    #
+    # #709 phase 3 — the GitHub supervisor tools (merge gate, watcher, label set). They live under
+    # `ops/github/`, so `gate-wiring` above (which enumerates `conformance/gates/` and `ops/*gate*`)
+    # does NOT see them — the merge gate's filename is `gh-merge-pr.sh`, not `*-gate.sh` — so it
+    # must be NAMED here or nothing executes it. Unconditional for this job's standing reason: a
+    # self-test wired only to its own paths is one narrowed `changes:` rule away from silence.
+    #
+    # Only `--self-test` runs: no network, no auth, no repo. Every case is driven from RECORDED gh
+    # JSON payloads in `ops/github/fixtures/` (a real `pr view` / `pr list` / `compare` / `branches`
+    # shape), so the fixtures are the artefact a live call returns rather than objects that merely
+    # resemble one. Each arm's RED must stay reachable: a missing `by-jack` label, a draft, a moved
+    # head, a failing/pending/SKIPPED check (#217), a closing keyword in title/body/commit, a base
+    # that moved with overlapping files, mergeability that never settles and a merge that does not
+    # land all refuse; the merge carries `--match-head-commit` so it pins the sha that was judged;
+    # READY carries its sha and re-emits when the head moves; the label run is idempotent without
+    # eating an existing colour.
+    - echo "=== github supervisor tools (#709) ==="
+    - python3 --version
+    - bash ops/github/gh-merge-pr.sh --self-test
+    - bash ops/github/gh-watch.sh --self-test
+    - bash ops/github/gh-labels.sh --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
