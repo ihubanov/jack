@@ -1047,9 +1047,8 @@ fn check_lesson_store(config_home: Option<&Path>) -> Check {
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let scope = crate::turn::reasoning_scope(&cwd, home);
-    let store = jack_core::reasoning::LessonFileStore::open(crate::turn::run_lessons_root(
-        &cwd, home,
-    ));
+    let store =
+        jack_core::reasoning::LessonFileStore::open(crate::turn::run_lessons_root(&cwd, home));
     match jack_core::reasoning::LessonSet::load_seeded(&store, scope.clone()) {
         // A store that LOADS but holds nothing is not a pass: it is the silent cold start this
         // check exists to expose. `#640`'s batch mounted a seeded directory and still recorded no
@@ -1081,7 +1080,10 @@ fn check_lesson_store(config_home: Option<&Path>) -> Check {
         // and this is the check that makes that refusal visible instead of a silent cold start.
         Err(err) => Check::fail(
             expectation,
-            format!("the lesson store failed to load for {}: {err}", scope.lesson_domain()),
+            format!(
+                "the lesson store failed to load for {}: {err}",
+                scope.lesson_domain()
+            ),
         ),
     }
 }

@@ -8297,9 +8297,10 @@ pub fn consult(
             }
             directive_unanswered = true;
             let cause = if deadline_spent {
-                let ceiling = budget_ms.map_or_else(|| "its ceiling".to_string(), |ms| {
-                    format!("its {ms} ms group ceiling")
-                });
+                let ceiling = budget_ms.map_or_else(
+                    || "its ceiling".to_string(),
+                    |ms| format!("its {ms} ms group ceiling"),
+                );
                 format!("was abandoned at {ceiling} before it answered")
             } else {
                 "ended without reporting an answer or a failure".to_string()

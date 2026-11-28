@@ -437,7 +437,8 @@ fn an_agent_on_run_with_a_seeded_store_records_a_choice_event() {
         record.to_value()
     );
     assert_eq!(
-        record.calls.directive, 1,
+        record.calls.directive,
+        1,
         "the seeded lesson was ASKED — the call count is the store's witness. record: {}",
         record.to_value()
     );
@@ -535,7 +536,10 @@ fn lesson_store_failure(report: &Value) -> Option<&Value> {
         .and_then(Value::as_array)
         .and_then(|checks| {
             checks.iter().find(|check| {
-                let level = check.get("level").and_then(Value::as_str).unwrap_or_default();
+                let level = check
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let evidence = check
                     .get("evidence")
                     .and_then(Value::as_str)
