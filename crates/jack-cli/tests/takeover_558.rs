@@ -979,3 +979,92 @@ fn detect_finds_the_renamed_layout_and_names_it() {
         "detect must not touch the source"
     );
 }
+
+/// #589 point 2: the **bare** `takeover session` degrades to the plain list when stdout is not a
+/// TTY, and that degraded list is the same every-row listing rather than a capped one.
+///
+/// The existing no-truncation case drives `session list` and `detect` explicitly. This drives the
+/// bare verb, which is the path an operator's agent harness (or any pipe) actually takes, and pins
+/// that the degrade lists every session and says nothing about `--limit`.
+#[test]
+fn the_bare_session_degrades_to_an_untruncated_list_when_not_a_tty() {
+    let scratch = Scratch::new("bare-degrade");
+    let src = scratch.path.join("src");
+    let home = scratch.path.join("home");
+    fs::create_dir_all(&src).expect("src");
+    source_tree(&src);
+    let root = src.to_str().unwrap();
+
+    let proj = src.join("projects").join("-work-demo");
+    let mut ids = Vec::new();
+    for n in 0..25 {
+        let id = format!("dddd-{n:04}");
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": "/work/demo",
+            "timestamp": format!("2026-03-01T00:00:{n:02}Z"),
+            "message": { "role": "user", "content": format!("turn {n}") },
+        });
+        fs::write(proj.join(format!("{id}.jsonl")), format!("{line}\n")).expect("transcript");
+        ids.push(id);
+    }
+
+    // `Command::output` gives jack a pipe on stdout, so this is the non-TTY branch.
+    let out = jack(&home, None, &["session", "--root", root]);
+    assert!(
+        out.status.success(),
+        "bare session exits 0: {}",
+        stderr_of(&out)
+    );
+    let text = stdout_of(&out);
+    for id in &ids {
+        assert!(
+            text.contains(id.as_str()),
+            "{id} must be listed by the degraded form:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("omit --limit"),
+        "the degraded list is untruncated:\n{text}"
+    );
+}
+
+/// #589 point 1: a long session name reaches the listing with its cut at a **word boundary**, so
+/// the name a person picks by stays readable instead of ending mid-word.
+#[test]
+fn a_long_name_is_listed_cut_at_a_word() {
+    let scratch = Scratch::new("long-name");
+    let src = scratch.path.join("src");
+    let home = scratch.path.join("home");
+    fs::create_dir_all(&src).expect("src");
+    source_tree(&src);
+    let root = src.to_str().unwrap();
+
+    let proj = src.join("projects").join("-work-demo");
+    let long = "deploy the staging cluster to the far east region";
+    let line = serde_json::json!({
+        "type": "assistant",
+        "cwd": "/work/demo",
+        "timestamp": "2026-03-01T00:00:00Z",
+        "customTitle": long,
+        "message": { "role": "assistant", "content": "ok" },
+    });
+    fs::write(proj.join("eeee-0001.jsonl"), format!("{line}\n")).expect("transcript");
+
+    let out = jack(&home, None, &["session", "list", "--root", root]);
+    assert!(out.status.success(), "list: {}", stderr_of(&out));
+    let text = stdout_of(&out);
+
+    // The EXACT cell: the whole words that fit, then the marker. The name is chosen so a character
+    // cut and a word cut differ here — a character cut keeps a lone `re` from `region`, and the
+    // word cut drops it, so `cluster re…` would prove the cut went mid-word.
+    assert!(
+        text.contains("deploy the staging cluster…"),
+        "the cut backs up to a word boundary:\n{text}"
+    );
+    assert!(
+        !text.contains("cluster re…"),
+        "the cut must not land mid-word (`… cluster re…`):\n{text}"
+    );
+    assert!(text.contains('…'), "the cut is marked:\n{text}");
+}

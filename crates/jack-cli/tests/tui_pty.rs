@@ -14905,3 +14905,132 @@ fn gate110_a_renamed_session_shows_its_new_name_after_a_restart() {
     );
     sess3.quit();
 }
+
+/// #589: the interactive session picker, driven through a real pty against the shipped binary.
+///
+/// The picker decides on `stdout().is_terminal()`, which a `Command::output` pipe cannot satisfy,
+/// so the arrow-key path is unreachable from a plain test — this is the only place it runs.
+///
+/// Three properties, in one session: the list is drawn with every session on it (so nothing is
+/// silently hidden), the arrows MOVE the cursor between rows, and a long name is cut at a word
+/// boundary rather than mid-word. Then `q` quits without importing.
+#[test]
+fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
+    let _serial = pty_lock();
+    let home = private_home("picker-589");
+
+    // A synthetic source tree: `--root` is taken verbatim, so the project dir sits under it.
+    let out = home.join("src");
+    let proj = out.join("projects").join("-work-demo");
+    std::fs::create_dir_all(&proj).expect("project dir");
+    let long = "deploy the staging cluster to the far east region";
+    for (id, title) in [
+        ("aaaa-1111", "the first session"),
+        ("bbbb-2222", long),
+        ("cccc-3333", "the third session"),
+    ] {
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": "/work/demo",
+            "timestamp": "2026-03-01T00:00:00Z",
+            "customTitle": title,
+            "message": { "role": "user", "content": title },
+        });
+        std::fs::write(proj.join(format!("{id}.jsonl")), format!("{line}\n")).expect("transcript");
+    }
+
+    // No `--no-guardrails` is passed to a subcommand (it is a top-level `-p`/interactive flag and
+    // `takeover` is parsed separately), so start from the plain launcher and append the verb.
+    let base = serve_sse("UNUSED_PICKER");
+    let sess = Session::start_with(
+        &base,
+        &home,
+        &["takeover", "session", "--root", out.to_str().unwrap()],
+    );
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("aaaa-1111")),
+        "the picker never drew its first session:\n{}",
+        sess.grid_text()
+    );
+
+    // Point 2 — every session is on the screen, not just the visible first page.
+    let list = sess.grid_text();
+    for id in ["aaaa-1111", "bbbb-2222", "cccc-3333"] {
+        assert!(
+            list.contains(id),
+            "{id} is missing from the picker:\n{list}"
+        );
+    }
+
+    // Point 1 — the long name is cut at a word: the marker is there and no partial word survives.
+    // The title is chosen so a character cut and a word cut differ — a character cut would keep a
+    // lone `re` from `region`, so `cluster re…` on screen means the cut went mid-word.
+    assert!(
+        list.contains("deploy the staging cluster\u{2026}"),
+        "the cut must back up to a word boundary:\n{list}"
+    );
+    assert!(
+        !list.contains("cluster re\u{2026}"),
+        "the cut landed mid-word (`… cluster re…`):\n{list}"
+    );
+
+    // Point 3 — the arrow key MOVES the cursor: row 2 comes to carry it.
+    let before = sess.grid_text();
+    assert_eq!(
+        before.matches('\u{276f}').count(),
+        1,
+        "exactly one row carries the cursor to begin with:\n{before}"
+    );
+    // The rows sit inside a border, so the marker is not at column 0 — `contains` on the same line
+    // is the test, and the "exactly one" count above is what makes it unambiguous.
+    assert!(
+        before
+            .lines()
+            .any(|l| l.contains('\u{276f}') && l.contains("aaaa-1111")),
+        "the cursor starts on the first session:\n{before}"
+    );
+
+    sess.send(b"\x1b[B"); // Down
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .lines()
+            .any(|l| l.contains('\u{276f}') && l.contains("bbbb-2222"))),
+        "Down did not move the cursor to the second session:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"\x1b[B"); // Down again
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .lines()
+            .any(|l| l.contains('\u{276f}') && l.contains("cccc-3333"))),
+        "a second Down did not reach the third session:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"\x1b[A"); // Up — back to the second
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .lines()
+            .any(|l| l.contains('\u{276f}') && l.contains("bbbb-2222"))),
+        "Up did not return the cursor to the second session:\n{}",
+        sess.grid_text()
+    );
+
+    // `q` quits the picker without importing: the handler returns `Cancel`, `session_pick` maps
+    // that to `Outcome::Ok`, and the process ends 0. The grid keeps its last painted frame across
+    // the alternate-screen restore, so "left the picker" is the process EXITING, not the rows
+    // vanishing from the grid.
+    sess.send(b"q");
+    let code = sess.wait_exit_code(6);
+    assert_eq!(
+        code,
+        Some(0),
+        "q must quit the picker cleanly, importing nothing:\n{}",
+        sess.grid_text()
+    );
+}

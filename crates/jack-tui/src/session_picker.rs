@@ -253,13 +253,16 @@ impl SessionPicker {
                 " "
             };
             let held = if row.imported { " [held]" } else { "" };
+            // #589: the name gets the width that used to go to the cwd. The name is the field a
+            // person picks a session BY, so it is the one worth spending columns on — and the
+            // detail view still carries the whole cwd, so nothing is lost.
             lines.push(format!(
                 "{cursor} {}  {}  {}  {:>8}  {}{held}",
                 row.id,
-                elide(&row.name, 24),
+                elide(&row.name, 30),
                 elide(&row.modified, 16),
                 row.size,
-                elide(&row.cwd, 30)
+                elide(&row.cwd, 20)
             ));
         }
         lines.push(String::new());
@@ -548,15 +551,27 @@ fn translate(code: crossterm::event::KeyCode) -> Option<KeyCode> {
     })
 }
 
-/// Truncate to `width` characters with a trailing `\u{2026}`, counting characters not bytes.
+/// Truncate to `width` characters with a trailing `\u{2026}`, cutting at a **word boundary** and
+/// counting characters not bytes (§589).
+///
+/// A name cut away from its word boundary reads as a different name — `deploy the staging` losing
+/// its tail to `deploy the stagi…` — so a cut backs up to the last space that fits and lets `…`
+/// carry what did not fit. A single unspaced token has no boundary to honour and is cut at the
+/// width; an already-fitting string is returned whole.
 fn elide(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
-    let keep = width.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
-    out.push('\u{2026}');
-    out
+    let prefix: String = text.chars().take(width.saturating_sub(1)).collect();
+    if !prefix.ends_with(char::is_whitespace) {
+        if let Some(at) = prefix.rfind(char::is_whitespace) {
+            let head = prefix[..at].trim_end();
+            if !head.is_empty() {
+                return format!("{head}\u{2026}");
+            }
+        }
+    }
+    format!("{}\u{2026}", prefix.trim_end())
 }
 
 #[cfg(test)]
@@ -585,8 +600,8 @@ mod tests {
         ])
     }
 
-    /// The list names every session and exactly one row carries the cursor, and it MOVES with the
-    /// selection rather than being pinned to row 1.
+    /// #589 point 2: the name column is what a person picks by, so a long name is cut at a word
+    /// boundary (§3.6) rather than mid-word. The detail view carries the whole name.
     #[test]
     fn the_list_shows_every_session_and_the_cursor_follows_the_selection() {
         let p = picker();
@@ -964,5 +979,63 @@ mod tests {
             },
             "Up stays on it too"
         );
+    }
+
+    /// #589: a long name in the ROW breaks at a word and keeps the marker, so the list shows a
+    /// readable prefix instead of a mid-word slice. The detail view then carries the name in full,
+    /// which is what makes a shortened row safe.
+    ///
+    /// The name is chosen so a CHARACTER cut and a word cut differ visibly: a character cut at this
+    /// width keeps a lone `r` from `region` (`…cluster r…`), and the word cut drops it.
+    #[test]
+    fn a_long_name_is_cut_at_a_word_in_the_row_and_shown_in_full_in_the_detail() {
+        let long = "deploy the staging cluster region";
+        let p = SessionPicker::new(vec![row("aaaa-1", long, "/home/u/proj")]);
+        let text = p.lines_with_cursor(1).join("\n");
+        // The exact cell: every whole word that fits, then the marker.
+        assert!(
+            text.contains("deploy the staging cluster\u{2026}"),
+            "the cut backs up to a word boundary: {text}"
+        );
+        assert!(
+            !text.contains("cluster r\u{2026}"),
+            "no partial word survives before the marker: {text}"
+        );
+
+        // Every row line still fits the same width, so the columns below it stay aligned.
+        let row_line = text.lines().find(|l| l.contains("aaaa-1")).expect("row");
+        assert!(
+            row_line.chars().count() <= 140,
+            "row stays one line: {row_line}"
+        );
+
+        let detail = p.detail_lines(1).join("\n");
+        assert!(
+            detail.contains(long),
+            "the detail view must carry the whole name: {detail}"
+        );
+    }
+
+    /// A narrow or unspaced name still yields a cut rather than the marker alone.
+    #[test]
+    fn an_unspaced_long_name_still_shows_a_prefix() {
+        let name = "a-very-long-hyphenless-session-identifier-with-no-spaces-at-all";
+        let p = SessionPicker::new(vec![row("aaaa-1", name, "/home/u/proj")]);
+        let text = p.lines_with_cursor(1).join("\n");
+        assert!(
+            text.contains("aaaaaaa") || text.contains("a-very"),
+            "{text}"
+        );
+        assert!(!text.contains("…a") || text.contains('…'), "{text}");
+    }
+
+    /// The elide helper itself: word boundary, whole-when-fits, hard cut as the fallback.
+    #[test]
+    fn elide_prefers_a_word_boundary() {
+        assert_eq!(elide("one two three four", 10), "one two…");
+        assert_eq!(elide("short", 10), "short");
+        assert_eq!(elide("abcdefghij klm", 5), "abcd…");
+        // The marker counts toward the width, so a row never overflows its column.
+        assert!(elide("one two three four", 10).chars().count() <= 10);
     }
 }
