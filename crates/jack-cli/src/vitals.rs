@@ -1063,16 +1063,14 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
-    let Some(url) = managed_judge_url_override(&node_addr)
-        .or_else(|| {
-            judge
-                .and_then(|j| j.get("url"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-                .map(str::to_string)
-        })
-    else {
+    let Some(url) = managed_judge_url_override(&node_addr).or_else(|| {
+        judge
+            .and_then(|j| j.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }) else {
         // An enabled judge with no recorded endpoint means the engine never got as far as being
         // started for this boot. Absence of a start is not evidence of a break, so this is the
         // not-yet-configured arm — the fix line tells the operator how to make it exist.

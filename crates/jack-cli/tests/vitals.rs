@@ -1797,7 +1797,10 @@ fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
             (200, json!({ "url": own }).to_string())
         } else if target.contains("/v1/chat/completions") {
             // Exactly what `probe_judge` reads: a non-empty `choices`.
-            (200, json!({ "choices": [{ "message": { "content": "Y" } }] }).to_string())
+            (
+                200,
+                json!({ "choices": [{ "message": { "content": "Y" } }] }).to_string(),
+            )
         } else if target.contains("/v1/memory/query") {
             // The same full `WireQueryResponse` shape `stack` serves, deliberately: `node-reachable`
             // must PASS here, or self-heal would spend its ONE repair on the node instead of the
