@@ -93,6 +93,7 @@ use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role}
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -157,6 +158,23 @@ pub enum SteerMode {
     /// The pick is offered in Jack's own voice as a recommendation the model may decline when the
     /// evidence in front of it points elsewhere.
     Advise,
+}
+
+impl SteerMode {
+    /// The wire word for this register, for the end-of-task summary and its tests (#704).
+    ///
+    /// A wire word rather than a `Debug` render because the summary line is read by grep, and the
+    /// two spellings this returns are exactly the two [`ENV_REASONING_STEER`] accepts — so a log
+    /// line and a launch variable are read in one vocabulary. [`steer_mode_or_default`] is the
+    /// parser; this is its inverse on the two values that parser can produce, and a test pins the
+    /// pair together so neither can drift from the other.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Order => "order",
+            Self::Advise => "advise",
+        }
+    }
 }
 
 /// The decision call's ceiling, in milliseconds, overriding [`JACK_DECISION_TIMEOUT_MS`] (§8.1).
@@ -1625,6 +1643,12 @@ pub struct ReasoningWindow {
     /// could read a different generation than the one being trialled.
     scope: LessonScope,
     settings: ReasoningSettings,
+    /// #704 gap 1: the per-run decision tally, shared with the driver that renders the summary.
+    ///
+    /// An `Arc` for the same reason as the provider and the store: the window is cloned into the
+    /// [`crate::Agent`] while a driver keeps a handle, and the two must count into ONE tally or the
+    /// summary would report a number the loop never produced.
+    counters: Arc<DecisionCounters>,
 }
 
 impl ReasoningWindow {
@@ -1649,7 +1673,17 @@ impl ReasoningWindow {
             store,
             scope,
             settings,
+            counters: Arc::new(DecisionCounters::new()),
         }
+    }
+
+    /// #704 gap 1: the decision tally this window has counted so far.
+    ///
+    /// Shared with every clone, so a driver holding a handle after `with_reasoning` reads the same
+    /// numbers the loop wrote mid-run.
+    #[must_use]
+    pub fn decision_counters(&self) -> Arc<DecisionCounters> {
+        Arc::clone(&self.counters)
     }
 
     /// The lessons the rewrite should be shown as "the set going in" (§9.3), or empty when the
@@ -1778,22 +1812,58 @@ impl ReasoningWindow {
         if !self.settings.is_on() {
             return None;
         }
-        let live = LessonSet::load_at_session_start(
+        let live = match LessonSet::load_at_session_start(
             self.store.as_ref(),
             self.scope.clone(),
             self.settings,
-        )
-        .ok()
-        .flatten()?;
+        ) {
+            Ok(live) => live?,
+            Err(error) => {
+                // #704 gap 1: a store that will not read is a DECISION that could not be taken,
+                // not the same fact as a store with nothing in it. It stays non-fatal.
+                self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+                self.counters.bump_store_failed();
+                let line = decision_line(
+                    DECISION_STORE_FAILED,
+                    &error.to_string(),
+                    seq,
+                    Option::None,
+                    &self.scope,
+                );
+                jack_provider::debug::log(&line);
+                return None;
+            }
+        };
         if live.is_empty() {
-            return None;
+            // A cold scope is a skip, and it is REPORTED: an armed run against an empty pointer is
+            // the most common "the agent did nothing" case, and an unreported one is indis-
+            // tinguishable from an unarmed run.
+            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+            jack_provider::debug::log(&decision_line(
+                DECISION_SKIPPED,
+                "no-live-lessons",
+                seq,
+                Option::None,
+                &self.scope,
+            ));
+            return Option::None;
         }
-        let choice = done_or_continue_choice(state, self.settings)?;
+        let Some(choice) = done_or_continue_choice(state, self.settings) else {
+            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+            jack_provider::debug::log(&decision_line(
+                DECISION_SKIPPED,
+                "no-choice",
+                seq,
+                Option::None,
+                &self.scope,
+            ));
+            return Option::None;
+        };
         // Dropping the auto traits here is the one coercion the seam needs: `consult` takes a plain
         // `&dyn Similarity`, while the window must keep its matcher `Send + Sync` to live on the
         // `Agent`. Named on a typed binding so the coercion is explicit rather than inferred.
         let similarity: &dyn Similarity = self.similarity.as_ref();
-        consult(
+        let consultation = consult(
             seq,
             &choice,
             live.lessons(),
@@ -1804,7 +1874,20 @@ impl ReasoningWindow {
             // The done-or-continue domain arms no situation rule of its own: §5's rule is the
             // recovery arm's, and arming it here would make one decision pay for another's test.
             SituationRule::Off,
-        )
+        );
+        self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+        if let Some(consultation) = consultation.as_ref() {
+            let (kind, reason) = decision_kind(&consultation.record);
+            self.counters.bump(kind);
+            jack_provider::debug::log(&decision_line(
+                kind.as_str(),
+                &reason,
+                seq,
+                Some(&consultation.record),
+                &self.scope,
+            ));
+        }
+        consultation
     }
 
     /// Consult the domain for one **recovery** decision — the choice after a failed call (§1.2).
@@ -1841,13 +1924,42 @@ impl ReasoningWindow {
                     "{}",
                     store_problem_line(&self.scope.lesson_domain(), &error.to_string())
                 );
+                // #704 gap 1: counted and logged as well as printed, so the tally the summary
+                // renders agrees with the line this arm produced.
+                self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+                self.counters.bump_store_failed();
+                jack_provider::debug::log(&decision_line(
+                    DECISION_STORE_FAILED,
+                    &error.to_string(),
+                    seq,
+                    Option::None,
+                    &self.scope,
+                ));
                 return None;
             }
         };
         if live.is_empty() {
-            return None;
+            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+            jack_provider::debug::log(&decision_line(
+                DECISION_SKIPPED,
+                "no-live-lessons",
+                seq,
+                Option::None,
+                &self.scope,
+            ));
+            return Option::None;
         }
-        let choice = recovery_choice(state, self.settings)?;
+        let Some(choice) = recovery_choice(state, self.settings) else {
+            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+            jack_provider::debug::log(&decision_line(
+                DECISION_SKIPPED,
+                "no-choice",
+                seq,
+                Option::None,
+                &self.scope,
+            ));
+            return Option::None;
+        };
         // The closed list is projected from code, never restated here (§5.4).
         let situations = recovery_situations();
         let situation = if self.settings.situation_match {
@@ -1859,7 +1971,7 @@ impl ReasoningWindow {
             SituationRule::Off
         };
         let similarity: &dyn Similarity = self.similarity.as_ref();
-        consult(
+        let consultation = consult(
             seq,
             &choice,
             live.lessons(),
@@ -1868,7 +1980,20 @@ impl ReasoningWindow {
             similarity,
             self.settings,
             situation,
-        )
+        );
+        self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+        if let Some(consultation) = consultation.as_ref() {
+            let (kind, reason) = decision_kind(&consultation.record);
+            self.counters.bump(kind);
+            jack_provider::debug::log(&decision_line(
+                kind.as_str(),
+                &reason,
+                seq,
+                Some(&consultation.record),
+                &self.scope,
+            ));
+        }
+        consultation
     }
 }
 
@@ -7990,6 +8115,209 @@ fn store_problem_line(domain: &str, cause: &str) -> String {
     format!("jack: reasoning: the lesson store for {domain} failed to load: {cause}")
 }
 
+// ---------------------------------------------------------------------------------------------
+// #704 gap 1: the per-decision lines, so a container can show which switch reached the process.
+// ---------------------------------------------------------------------------------------------
+
+/// The greppable prefix every per-decision line carries (#704). One `grep` finds them all.
+pub const DECISION_PREFIX: &str = "jack: reasoning: decision";
+
+/// The five `kind=` words a decision line reports.
+///
+/// They are **closed on purpose**: a harness aggregates on `kind=`, so an open vocabulary would let
+/// two names for one outcome split a count. Each kind is a fact only this half of the seam knows,
+/// and the three a consultation that RAN can reach are also modelled by [`DecisionKind`] so the
+/// rendered word and the bumped counter cannot drift apart.
+pub const DECISION_CONSULTED: &str = "consulted";
+/// Armed, but there was nothing to decide: a cold scope, or a choice with one option.
+pub const DECISION_SKIPPED: &str = "skipped";
+/// The decision call ran and produced nothing (no pick, no removal, no standing directive).
+pub const DECISION_DECLINED: &str = "declined";
+/// The decision call was abandoned at its ceiling rather than answering.
+pub const DECISION_ABANDONED: &str = "abandoned";
+/// The lesson store could not be READ, which is not the same as a store with nothing in it.
+pub const DECISION_STORE_FAILED: &str = "store-failed";
+
+/// The per-run decision counts, shared between the loop that consults and the driver that reports.
+///
+/// `Arc`-shared with atomics for the same reason `provider` and `store` are `Arc`s: the window is
+/// `Clone`d into the [`crate::Agent`] while a driver keeps a handle, and a consult may run on more
+/// than one thread. Every field is present even when zero — the journal's "surface the zero" rule —
+/// so an armed run that never consulted reports `consults=0` rather than no number at all, which is
+/// the exact confusion #704 was filed for.
+///
+/// The counters are incremented at the seam that decides, never re-derived from the record by a
+/// reader: a record is journalled only when a decision was reached, so deriving `skipped` from it
+/// would be impossible — those outcomes have no record by construction.
+#[derive(Debug, Default)]
+pub struct DecisionCounters {
+    consults: AtomicU64,
+    consulted: AtomicU64,
+    declined: AtomicU64,
+    abandoned: AtomicU64,
+    store_failed: AtomicU64,
+    /// Picks actually RENDERED into a turn.
+    ///
+    /// Counted at the application seam rather than the consult seam, because a consultation can
+    /// return a record whose pick never reaches the model — [`recovery_steer`] answers `None` when
+    /// the picked label is no longer among the recorded options. A steer tally that counted those
+    /// would report the model was told something it never saw.
+    steers: AtomicU64,
+}
+
+impl DecisionCounters {
+    /// A fresh tally, all zeroes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count one consultation that RAN, by its outcome.
+    fn bump(&self, kind: DecisionKind) {
+        let slot = match kind {
+            DecisionKind::Consulted => &self.consulted,
+            DecisionKind::Declined => &self.declined,
+            DecisionKind::Abandoned => &self.abandoned,
+        };
+        slot.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// Count one decision the window could not take because its store would not read.
+    fn bump_store_failed(&self) {
+        self.store_failed.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// Count one recovery pick actually rendered into a turn (#704).
+    ///
+    /// `pub(crate)` because the only caller is the agent's own application seam: the steer is
+    /// applied there, and the counter must be bumped by the code that knows the line reached the
+    /// round — never by a reader guessing from the record.
+    pub(crate) fn bump_steer(&self) {
+        self.steers.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// The counts as plain data, for a summary line or a trace object.
+    #[must_use]
+    pub fn tally(&self) -> DecisionTally {
+        DecisionTally {
+            consults: self.consults.load(AtomicOrdering::Relaxed),
+            consulted: self.consulted.load(AtomicOrdering::Relaxed),
+            declined: self.declined.load(AtomicOrdering::Relaxed),
+            abandoned: self.abandoned.load(AtomicOrdering::Relaxed),
+            store_failed: self.store_failed.load(AtomicOrdering::Relaxed),
+            steers: self.steers.load(AtomicOrdering::Relaxed),
+        }
+    }
+}
+
+/// [`DecisionCounters`] as plain data — what a summary renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecisionTally {
+    /// Decisions the seam was asked to make (every armed consultation).
+    pub consults: u64,
+    /// Decisions that produced a pick, a removal or a standing directive.
+    pub consulted: u64,
+    /// Decisions the call reached and produced nothing for.
+    pub declined: u64,
+    /// Decisions abandoned at the decision call's ceiling.
+    pub abandoned: u64,
+    /// Decisions that could not be taken because the lesson store would not read.
+    pub store_failed: u64,
+    /// Recovery picks rendered into a turn — the count an A/B reads to prove the model was steered.
+    pub steers: u64,
+}
+
+impl DecisionTally {
+    /// Render the tally as `key=value` fields, in one greppable run.
+    #[must_use]
+    pub fn to_line(self) -> String {
+        format!(
+            "consults={} consulted={} declined={} abandoned={} store_failed={} steers={}",
+            self.consults,
+            self.consulted,
+            self.declined,
+            self.abandoned,
+            self.store_failed,
+            self.steers
+        )
+    }
+}
+
+/// The three outcomes a consultation that actually RAN can have.
+///
+/// A closed enum rather than the `&str` constants, so the counter bump and the rendered `kind=` are
+/// read off one value and cannot disagree: a line that says `kind=declined` while the tally counted
+/// a consult would be exactly the defect #704 exists to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionKind {
+    Consulted,
+    Declined,
+    Abandoned,
+}
+
+impl DecisionKind {
+    /// The rendered `kind=` word.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Consulted => DECISION_CONSULTED,
+            Self::Declined => DECISION_DECLINED,
+            Self::Abandoned => DECISION_ABANDONED,
+        }
+    }
+}
+
+/// Classify one finished consultation, with the reason to name beside it.
+///
+/// Ordered deliberately: a call that hit its ceiling is `abandoned` **before** the inert test,
+/// because the two remedies are opposite — raise the ceiling versus change the wording — and the
+/// first recovery experiment could not tell them apart from the journal (note 36649).
+fn decision_kind(record: &ChoiceRecord) -> (DecisionKind, String) {
+    if record.decision_hit_ceiling {
+        return (DecisionKind::Abandoned, "ceiling".to_string());
+    }
+    if record.is_inert() {
+        let reason = record
+            .inert_reason
+            .clone()
+            .unwrap_or_else(|| "inert".to_string());
+        return (DecisionKind::Declined, reason);
+    }
+    (DecisionKind::Consulted, "-".to_string())
+}
+
+/// The one per-decision diagnostic line (#704 gap 1).
+///
+/// It exists so "the agent was armed and found nothing" and "the agent never ran" are two different
+/// log files instead of the same silence. `kind=` is the field an A/B reads; `scope=` is here
+/// because a decision is read under a `(project, role, domain)` namespace and a mis-scoped pointer
+/// seed is a failure that otherwise looks exactly like an empty one.
+///
+/// A function rather than inline `format!`s so a test can pin the line's exact shape: the line IS
+/// the deliverable, and asserting on it through a captured sink would couple the test to the sink.
+fn decision_line(
+    kind: &str,
+    reason: &str,
+    seq: u64,
+    record: Option<&ChoiceRecord>,
+    scope: &LessonScope,
+) -> String {
+    let mut line = format!(
+        "{DECISION_PREFIX} kind={kind} reason={reason} seq={seq} domain={} scope={}",
+        scope.domain,
+        scope.lesson_domain()
+    );
+    if let Some(record) = record {
+        line.push_str(&format!(
+            " matched={} calls={} pick={} inert={}",
+            record.matched.len(),
+            record.calls.total(),
+            record.pick.as_deref().unwrap_or("-"),
+            record.inert_reason.as_deref().unwrap_or("-"),
+        ));
+    }
+    line
+}
+
 /// The reasoning agent's whole contribution to **one choice**: match, call, join, decide, record.
 ///
 /// This is the end of the half: it takes a [`Choice`] and the loaded lesson set, and returns a
@@ -8747,6 +9075,13 @@ pub enum LessonWrite {
         /// Whether the pointer moved to it. `false` means a peer lane had already moved the pointer
         /// and this set is stored but not live — the §6.4 S4 `rejected-stale` case.
         adopted: bool,
+        /// How many lessons the accepted set holds (#704).
+        ///
+        /// Carried on the outcome because the end-of-task summary reports how much was LEARNED, and
+        /// the store's own generation number is not that: a second rewrite can number generation 7
+        /// while adding one lesson. A reader that wanted the count would otherwise have to re-open
+        /// the store it just wrote to, at the one moment the run is trying to end.
+        lessons: usize,
     },
     /// The store refused the write. Lessons are an optimisation, so a caller keeps running; the
     /// string names what failed so a silent no-learning run can be told from a store fault.
@@ -8804,6 +9139,18 @@ impl LessonWrite {
     pub fn stored_generation(&self) -> Option<u64> {
         match self {
             Self::Stored { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+
+    /// How many lessons the accepted set holds, or `None` when nothing was stored (#704).
+    ///
+    /// `None` rather than `0`, for the same reason `stored_generation` is: a `0` would claim a set
+    /// was accepted and was empty, while `None` says no set was accepted at all.
+    #[must_use]
+    pub fn stored_lessons(&self) -> Option<usize> {
+        match self {
+            Self::Stored { lessons, .. } => Some(*lessons),
             _ => None,
         }
     }
@@ -8903,6 +9250,9 @@ pub fn record_task_lessons(
     };
     let from_failure = Some(outcome.as_str().to_string());
     let cap = domain.lessons_per_set;
+    // Counted BEFORE the vec is moved into the store, so the outcome reports the set that was
+    // actually accepted rather than a second read of a generation that may have moved (§704).
+    let lesson_count = lessons.len();
     let generation = match store.append_generation(scope, lessons, from_failure, cap) {
         Ok(generation) => generation,
         Err(error) => return LessonWrite::StoreFailed(format!("{error:?}")),
@@ -8936,6 +9286,7 @@ pub fn record_task_lessons(
         generation: gen,
         rung,
         adopted,
+        lessons: lesson_count,
     }
 }
 
@@ -18687,6 +19038,28 @@ mod tests {
         assert!(
             store.reads() > 0,
             "the live set was loaded, so this is not the off path again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod steer_wire_tests {
+    use super::{steer_mode_or_default, SteerMode};
+
+    /// #704: the summary's wire word and the switch's parser must be inverses, or a log line names
+    /// an arm that `JACK_REASONING_STEER` cannot select (and the A/B reads the wrong arm).
+    #[test]
+    fn the_wire_word_is_the_word_the_parser_accepts() {
+        for (mode, word) in [(SteerMode::Order, "order"), (SteerMode::Advise, "advise")] {
+            assert_eq!(mode.as_str(), word);
+            assert_eq!(steer_mode_or_default(word), mode, "round trip for {word}");
+            assert_eq!(steer_mode_or_default(&word.to_ascii_uppercase()), mode);
+            assert_eq!(steer_mode_or_default(&format!("  {word} ")), mode);
+        }
+        assert_eq!(
+            SteerMode::default().as_str(),
+            "order",
+            "the default is unchanged"
         );
     }
 }

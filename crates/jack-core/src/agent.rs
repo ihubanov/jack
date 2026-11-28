@@ -5953,6 +5953,12 @@ impl Agent {
                                     &consultation.record,
                                     window.settings().steer,
                                 );
+                                // #704: counted only when a line was ACTUALLY produced. The tally
+                                // rides the window's shared `Arc`, so the task-end summary reads the
+                                // loop's own number instead of re-deriving one from the journal.
+                                if recovery_line.is_some() {
+                                    window.decision_counters().bump_steer();
+                                }
                                 // The journal is the only thing that outlives the run, so the record
                                 // is written before the verdict is acted on (§10.1).
                                 if let Some(journal) = self.graph_journal.as_ref() {
