@@ -63,8 +63,7 @@ fn scratch(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("jack-707-{name}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jack-707-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
 }
