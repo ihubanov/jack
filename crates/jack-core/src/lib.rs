@@ -38,6 +38,12 @@ pub mod agents;
 // child's report calls [`child_bound::Bound::note`] to append the PARTIAL note, and names where the
 // text went with a [`child_bound::Partial`]. The cap arithmetic itself stays `pub(crate)`.
 pub mod child_bound;
+// #711 S1: the companion's observation bus — the tap that sees every agent, and the bounded,
+// lossy channel behind it. OBSERVATION ONLY: it records, logs, and acts on nothing, so it cannot
+// move a pass or a timing figure. Off unless `JACK_COMPANION` says otherwise, and the tap is only
+// installed by a caller that built a bus. See the module docs for the two invariants (never on the
+// critical path; every event attributed) and for why S1's read-out is coverage, not an A/B.
+pub mod companion;
 // #604 stage 2: the cwd snapshot and the after-turn diff — OBSERVATION ONLY. It produces the list
 // of paths a turn left new or changed in the cwd (the candidate list the Hunch judge and the move
 // step will consume); it moves nothing, classifies nothing, and is off unless `JACK_CWD_SNAPSHOT`

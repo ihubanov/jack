@@ -1472,6 +1472,20 @@ impl SageSurface {
                 // a write that lands must drop it too or the next cue is answered from a store
                 // snapshot that no longer exists.
                 jack_dynmem::note_memory_write();
+                // #711 S1: the same write, reported for COVERAGE. This is not a second freshness
+                // mechanism — `note_memory_write` above is that — it is the witness that lets S1's
+                // read-out say "the companion saw this write" and S2 invalidate off either.
+                //
+                // Attribution caveat, stated rather than hidden: the surface this method lives on
+                // is built per-agent (a spawned child gets its own via `register`), but the seam
+                // does not know WHICH agent it is, so it reports `turn`. For S1's claim — the lead
+                // wrote, the companion saw it — that is exact. A child's write would be mis-filed
+                // as the lead's, which S2 must settle before relying on per-agent write counts.
+                jack_core::companion::record_write_at_seam(
+                    jack_core::companion::AgentId::turn(),
+                    "sage.remember",
+                    "staged",
+                );
                 Outcome::ok_with_data(note, data)
             }
             Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
@@ -1630,6 +1644,12 @@ impl SageSurface {
             self.recall_cache.clear();
             // #699 stage 2: and the turn's hot set, which is the same staleness one level out.
             jack_dynmem::note_memory_write();
+            // #711 S1: coverage witness for the same write (see `remember`).
+            jack_core::companion::record_write_at_seam(
+                jack_core::companion::AgentId::turn(),
+                "sage.commit_remember",
+                "committed",
+            );
         }
         committed
     }
@@ -1648,6 +1668,12 @@ impl SageSurface {
             self.recall_cache.clear();
             // #699 stage 2: a staged row is recallable, so it invalidates the warm set too.
             jack_dynmem::note_memory_write();
+            // #711 S1: coverage witness for the same write (see `remember`).
+            jack_core::companion::record_write_at_seam(
+                jack_core::companion::AgentId::turn(),
+                "sage.stage_remember",
+                "staged",
+            );
         }
         staged
     }
@@ -1665,6 +1691,12 @@ impl SageSurface {
             self.recall_cache.clear();
             // #699 stage 2: durable means recallable, so the warm set is stale by the same token.
             jack_dynmem::note_memory_write();
+            // #711 S1: coverage witness for the same write (see `remember`).
+            jack_core::companion::record_write_at_seam(
+                jack_core::companion::AgentId::turn(),
+                "sage.commit_staged",
+                "committed",
+            );
         }
         committed
     }

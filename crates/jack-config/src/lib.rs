@@ -473,6 +473,40 @@ pub fn bash_observe_from_env() -> bool {
     bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
 }
 
+/// The switch for **#711 S1**, the companion's **observation bus**: `JACK_COMPANION`.
+///
+/// S1 is the stage that proves the pairing claim — "the companion sees every agent" — before any
+/// stage is built on it. It observes and logs, and **acts on nothing**, so it can neither move a
+/// pass nor a timing figure; an A/B at S1 would measure noise, and S1's own read-out is coverage
+/// measured from its log (`docs/spec/dynmem/companion.md` §7-§9).
+///
+/// Off is the shipped default and is the exact pre-#711 path: no bus is constructed, no thread is
+/// spawned, no tap is installed, and every observer chain is the one it was before this existed.
+/// Read **once** at construction, never re-read mid-session (#304's stability rule) — a mid-session
+/// change would produce a run that is half-observed.
+pub const COMPANION_KEYS: &[&str] = &["JACK_COMPANION"];
+
+/// Whether an explicit `JACK_COMPANION` value turns the companion's observation bus on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn companion_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the companion switch from the process environment (see [`COMPANION_KEYS`]).
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule).
+#[must_use]
+pub fn companion_from_env() -> bool {
+    companion_enabled(env_first_set(COMPANION_KEYS).as_deref())
+}
+
 /// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
 ///
 /// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the

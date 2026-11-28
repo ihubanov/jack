@@ -171,6 +171,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
@@ -390,6 +394,14 @@
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
+          "name": "JACK_COMPANION",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
+        },
+        {
+          "name": "JACK_COMPANION",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
@@ -408,6 +420,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/cli.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1051,6 +1067,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -1268,6 +1288,10 @@
         {
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
         },
         {
           "name": "JACK_SAGE_ROLE",
@@ -1500,6 +1524,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/background_shell_431.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/companion_observe_711.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

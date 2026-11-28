@@ -2297,23 +2297,48 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         let sink: Option<Arc<dyn TurnObserver>> = progress
             .as_ref()
             .map(|p| Arc::clone(p) as Arc<dyn TurnObserver>);
+        // #711 S1: the companion's observation bus is a sink in its own right, and it is counted
+        // in the test BELOW, before that test is evaluated. Headless `-p` wires no tree, no hook
+        // seam and no progress sink, so the old three-way test was false and the child got no
+        // observer at all — which meant a tap layered on top could never be installed and every
+        // child's tool call stayed invisible. That is the exact case the operator's requirement
+        // names ("watches all agents live, main and sub-agents"), and the acceptance test caught
+        // it as coverage zero rather than as a tidy-looking pass.
+        let companion_bus = crate::companion::armed_bus();
         // The child observer exists when it has anything to do: a tree to feed, a gate to consult,
-        // or a second sink. `-p` wires no tree, and a child there must STILL be gated (#585).
-        let child_observer: Option<Arc<ChildToolObserver>> =
-            if self.observer.is_none() && gate.is_none() && sink.is_none() {
-                None
-            } else {
-                let mut child = match self.observer.as_ref() {
-                    Some(tree) => ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), sink),
-                    None => ChildToolObserver::without_tree(agent_id.clone(), sink),
-                };
-                if let Some(gate) = gate {
-                    child = child.with_gate(gate);
-                }
-                Some(Arc::new(child))
+        // a second sink, or the companion's bus. `-p` wires no tree, and a child there must STILL
+        // be gated (#585) and STILL be observed (#711 S1).
+        let child_observer: Option<Arc<dyn TurnObserver>> = if self.observer.is_none()
+            && gate.is_none()
+            && sink.is_none()
+            && companion_bus.is_none()
+        {
+            None
+        } else {
+            let mut child = match self.observer.as_ref() {
+                Some(tree) => ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), sink),
+                None => ChildToolObserver::without_tree(agent_id.clone(), sink),
             };
+            if let Some(gate) = gate {
+                child = child.with_gate(gate);
+            }
+            // The tap wraps the child's own observer because this is the one place a child's tool
+            // call and its `is_error` result are visible at all: `ChildToolObserver` reports a
+            // child upward only as `subagent_tool`, and only into its own `tree`. Attribution is
+            // the tap's `default_agent`, which is this child's id — not the lead's, or a child's
+            // failure could not be told from the lead's.
+            let base: Arc<dyn TurnObserver> = Arc::new(child);
+            Some(match companion_bus {
+                Some(bus) => Arc::new(crate::companion::CompanionTap::new(
+                    bus,
+                    crate::companion::AgentId::child(agent_id.clone()),
+                    base,
+                )),
+                None => base,
+            })
+        };
         let observer: Option<Arc<dyn TurnObserver>> = match child_observer.as_ref() {
-            Some(child) => Some(Arc::clone(child) as Arc<dyn TurnObserver>),
+            Some(child) => Some(Arc::clone(child)),
             None => progress.map(|progress| Arc::clone(&progress) as Arc<dyn TurnObserver>),
         };
         let run_fut =
