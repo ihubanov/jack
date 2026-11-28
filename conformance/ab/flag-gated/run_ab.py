@@ -48,9 +48,47 @@ import time
 
 SCHEMA = "jack.ab.flag-gated/1"
 
-# The two flags this harness was built for. `--flag` is not restricted to them, but naming them
-# here keeps the manifest self-describing and gives self-test a real value to assert against.
-KNOWN_FLAGS = ("JACK_DYN_MEM_SUFFICIENCY_GATE", "JACK_SAGE_REPLACES")
+#: The separator that makes ONE `--flag` argument a GROUP of switches.
+#:
+#: Every arm before this one differed by exactly one variable, and that stays the common case. #711
+#: is the first arm whose two sides are "the whole companion" versus "none of it", and the companion
+#: is three switches in the tree BY DESIGN — S1 `JACK_COMPANION`, S2 `JACK_COMPANION_MEMORY` and S3
+#: `JACK_COMPANION_STEER` are separate on purpose so one stage's effect stays attributable
+#: (`docs/spec/dynmem/companion.md`). Switching one on alone would measure a stage against a
+#: companion that barely exists; the A/B the design asks for is S1+S2+S3 as ONE treatment.
+#:
+#: A comma-joined name expresses that without a second CLI option, and it does NOT relax rule 1:
+#: the diff is still asserted, it is now asserted to EQUAL THE WHOLE GROUP. Rule 1 forbids a second
+#: *difference*, not a second *switch* — a group is one treatment, deliberately moved together, and
+#: `assert_single_variable` still refuses a fourth key that differs AND a member left behind in the
+#: control (a partially-applied group is a different treatment than the one pre-registered).
+GROUP_SEP = ","
+
+# The flags this harness was built for, plus the #711 group. `--flag` is not restricted to them, but
+# naming them here keeps the manifest self-describing and gives self-test a real value to assert
+# against. The group is spelled out in full so a reader of this tuple learns what "the companion"
+# is; `flags_of` is the one place that knows a name may be plural.
+COMPANION_FLAG_GROUP = GROUP_SEP.join(
+    ("JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER")
+)
+KNOWN_FLAGS = ("JACK_DYN_MEM_SUFFICIENCY_GATE", "JACK_SAGE_REPLACES", COMPANION_FLAG_GROUP)
+
+
+def flags_of(flag):
+    """The switches one `--flag` value stands for: a group split, or the single name as itself.
+
+    The ONLY place that knows a name may be plural. Everything else (`build_arm_envs`,
+    `assert_single_variable`, the scrub loop, `score`'s re-verification) works on the list this
+    returns, so a single-flag arm behaves exactly as it always did.
+    """
+    if not flag:
+        raise SystemExit("flags_of: flag name is required")
+    names = [n for n in (part.strip() for part in flag.split(GROUP_SEP)) if n]
+    if not names:
+        raise SystemExit(f"flags_of: {flag!r} names no switch")
+    if len(set(names)) != len(names):
+        raise SystemExit(f"flags_of: {flag!r} repeats a switch")
+    return names
 
 METRIC_TYPES = ("rate", "score", "latency")
 SPLITS = ("calibration", "heldout")
@@ -140,23 +178,28 @@ def fixture_digest(path) -> str:
 
 # --------------------------------------------------------------------------- the invariant
 def build_arm_envs(base_env, flag, arm):
-    """Return (env_a, env_b, diff) for one flag.
+    """Return (env_a, env_b, diff) for one flag — or for one GROUP of flags.
 
-    Arm A: `flag` is ABSENT from the environment, including any value inherited from the
-    operator's shell. Arm B: the same environment plus `flag="1"`.
+    Arm A: every switch `flag` names is ABSENT from the environment, including any value inherited
+    from the operator's shell. Arm B: the same environment plus each of them set to `"1"`.
 
-    The diff is computed over the union of keys of both environments, so a key present on only
-    one side counts as different. The caller asserts `diff == {flag}`; this function returns it
-    rather than trusting the caller to notice.
+    A single name is the one-element group, so the pre-#711 arms keep their exact behaviour. For a
+    group the invariant's SHAPE is unchanged: exactly one *treatment* moves, and it either moves
+    whole or not at all — `assert_single_variable` refuses a member left behind in the control, so a
+    partially applied group can never be scored as if it were the pre-registered one.
+
+    The diff is computed over the union of keys of both environments, so a key present on only one
+    side counts as different. The caller asserts the diff; this function returns it rather than
+    trusting the caller to notice.
     """
     if arm not in ("A", "B"):
         raise SystemExit(f"build_arm_envs: arm must be A or B, got {arm!r}")
-    if not flag:
-        raise SystemExit("build_arm_envs: flag name is required")
+    names = flags_of(flag)
 
-    env_a = {k: v for k, v in base_env.items() if k != flag}
+    env_a = {k: v for k, v in base_env.items() if k not in names}
     env_b = dict(env_a)
-    env_b[flag] = "1"
+    for name in names:
+        env_b[name] = "1"
 
     keys = set(env_a) | set(env_b)
     diff = {k for k in keys if env_a.get(k) != env_b.get(k)}
@@ -164,32 +207,44 @@ def build_arm_envs(base_env, flag, arm):
 
 
 def assert_single_variable(env_a, env_b, flag):
-    """The invariant, asserted. Raises SystemExit naming the violated clause."""
+    """The invariant, asserted. Raises SystemExit naming the violated clause.
+
+    `flag` may be a group; `want` is then the set of every member and the diff must equal it
+    exactly. The three clauses are the same three the single-flag version had — one treatment,
+    absent in the control, `"1"` in the treatment — plus the group-only fourth: no member may be
+    left behind in the control, because that measures a different treatment than the one the
+    thresholds were pre-registered for.
+    """
+    names = flags_of(flag)
+    want = set(names)
     keys = set(env_a) | set(env_b)
     diff = {k for k in keys if env_a.get(k) != env_b.get(k)}
-    if diff != {flag}:
-        extra = sorted(diff - {flag})
-        missing = sorted({flag} - diff)
+    if diff != want:
+        extra = sorted(diff - want)
+        missing = sorted(want - diff)
         raise SystemExit(
             "ARM INVARIANT VIOLATED: expected exactly "
-            f"{{{flag}}} to differ, got {sorted(diff)}"
+            f"{sorted(want)} to differ, got {sorted(diff)}"
             + (f"; unexpected differing keys: {extra}" if extra else "")
-            + (f"; the flag did not differ at all" if missing else "")
-            + ". Two differences measure nothing."
+            + (f"; switches that did not differ at all: {missing}" if missing else "")
+            + ". Two differences measure nothing, and neither does half a group."
         )
-    if flag in env_a:
+    carried = sorted(n for n in names if n in env_a)
+    if carried:
         raise SystemExit(
-            f"ARM INVARIANT VIOLATED: control arm carries {flag}={env_a[flag]!r}; "
-            "the control must have the flag ABSENT, not falsy. "
+            "ARM INVARIANT VIOLATED: control arm carries "
+            + ", ".join(f"{n}={env_a[n]!r}" for n in carried)
+            + "; the control must have every switch ABSENT, not falsy. "
             "A falsy value is a different environment, not the shipped default."
         )
-    if env_b.get(flag) != "1":
+    wrong = sorted(f"{n}={env_b.get(n)!r}" for n in names if env_b.get(n) != "1")
+    if wrong:
         raise SystemExit(
-            f"ARM INVARIANT VIOLATED: treatment arm has {flag}={env_b.get(flag)!r}, expected '1'"
+            "ARM INVARIANT VIOLATED: treatment arm has " + ", ".join(wrong) + ", expected all '1'"
         )
     # Byte-identity of everything else, so an ordering or duplication bug also fails.
     a = sorted((k, v) for k, v in env_a.items())
-    b = sorted((k, v) for k, v in env_b.items() if k != flag)
+    b = sorted((k, v) for k, v in env_b.items() if k not in want)
     if a != b:
         raise SystemExit("ARM INVARIANT VIOLATED: non-flag environment differs between arms")
     return True
@@ -486,8 +541,10 @@ def cmd_run(args):
         raise SystemExit(f"--jack: {jack!r} is not executable")
 
     base_env = dict(os.environ)
-    # Scrub any inherited value of the flag so the control is genuinely absent.
-    for name in (args.flag,) + tuple(KNOWN_FLAGS):
+    # Scrub any inherited value of the flag so the control is genuinely absent. The group is
+    # flattened: a member left in the operator's shell would otherwise ride the CONTROL arm, and
+    # `assert_single_variable` would refuse it a few lines later instead of it working.
+    for name in flags_of(args.flag) + list(KNOWN_FLAGS):
         base_env.pop(name, None)
     # Pin the context window the dynmem fixture is sized for, IDENTICALLY in both arms, so the
     # fold that the gate under test hangs off is actually reachable. Shared context, not a
@@ -1074,9 +1131,10 @@ def cmd_score(args):
     for label, ed in (("A", ea), ("B", eb)):
         if ed is None:
             raise SystemExit(f"score: arm {label} has no env-diff.json; cannot re-verify the invariant")
-        if ed.get("diff") != [flag]:
+        want = sorted(flags_of(flag))
+        if ed.get("diff") != want:
             raise SystemExit(
-                f"score: arm {label} env-diff was {ed.get('diff')!r}, expected [{flag!r}]. "
+                f"score: arm {label} env-diff was {ed.get('diff')!r}, expected {want!r}. "
                 "Refusing to score a run whose arms differed by more than the flag."
             )
 
@@ -1343,6 +1401,113 @@ def decide(rows, thresholds):
     return "KILL", why
 
 
+# --------------------------------------------------------------------------- smoke gate
+#: The metric names the smoke gate totals, and the block each belongs to. A smoke run is not
+#: scored: it asks one question, before any real block is spent, and the question is whether the
+#: ON arm moved AT ALL and the OFF arm stayed still. #711 is the first arm whose whole claim is a
+#: count (design §7 item 3), so "no action anywhere" is the exact failure that would otherwise be
+#: reported as "no effect" — this gate refuses that reading in advance.
+SMOKE_ACTIONS = ("advises", "steers", "prefetches", "hits", "invalidations")
+
+
+def _newest_run_dir(root, fixture_stem, arm):
+    base = os.path.join(root, fixture_stem, arm)
+    if not os.path.isdir(base):
+        return None
+    dirs = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))
+    return os.path.join(base, dirs[-1]) if dirs else None
+
+
+def _counts_of(run_dir, metric):
+    """(sum of scored values, number of unscored rows) for `metric` in one run."""
+    total = 0.0
+    unscored = 0
+    for row in read_jsonl(os.path.join(run_dir, "results.jsonl")):
+        if row.get("metric") != metric:
+            continue
+        if not row.get("scored", True) or row.get("value") is None:
+            unscored += 1
+            continue
+        total += float(row["value"])
+    return total, unscored
+
+
+def cmd_smoke(args):
+    """Pre-block check: the ON arm acts and the OFF arm does not.
+
+    Deliberately NOT a score. It emits no effect size, no CI and no verdict — running it produces
+    nothing that could be mistaken for an A/B result. Three outcomes, and only one of them lets a
+    real block be spent:
+
+      * ACTIVE   — at least one action type is non-zero in ON and every type is zero in OFF: exit 0.
+      * INERT    — every type is zero in ON: the companion is wired but never fires. Exit 3.
+      * LEAKING  — a type is non-zero in OFF: something acts with the switches absent, so the two
+                   arms are not measuring what the diff says they are. Exit 3.
+
+    INERT and LEAKING are both INCONCLUSIVE and both carry the counts that justify them, because
+    the only thing worse than spending a block on an inert arm is reading it afterwards.
+    """
+    root, fixture_stem = args.root, args.fixture
+    a_dir = _newest_run_dir(root, fixture_stem, "A")
+    b_dir = _newest_run_dir(root, fixture_stem, "B")
+    if not a_dir or not b_dir:
+        raise SystemExit(
+            f"smoke: need one run in {fixture_stem}/A and one in {fixture_stem}/B; "
+            f"found {a_dir is not None} and {b_dir is not None}"
+        )
+
+    # Rule 3, cheaply: an ON arm with no witness was never armed, so its silence proves nothing.
+    with open(os.path.join(b_dir, "manifest.json"), "r", encoding="utf-8") as fh:
+        witness = json.load(fh).get("activation_witness")
+    if not witness:
+        print("arm B activation witness: ABSENT")
+        print()
+        print("SMOKE: INCONCLUSIVE — arm B did not demonstrate activation.")
+        print("  The switches were set but nothing recorded them reaching the process; an inert")
+        print("  reading here is as likely to be an unwired arm as an inert stage.")
+        return 3
+    print(f"arm B activation witness: {witness}")
+    print()
+
+    print(f"{'action':<14} {'OFF (A)':>10} {'ON (B)':>10} {'unscored':>10}")
+    print("-" * 48)
+    off_nonzero, on_nonzero = [], []
+    unscored_total = 0
+    for metric in SMOKE_ACTIONS:
+        a_total, a_unscored = _counts_of(a_dir, metric)
+        b_total, b_unscored = _counts_of(b_dir, metric)
+        unscored_total += a_unscored + b_unscored
+        if a_total:
+            off_nonzero.append(metric)
+        if b_total:
+            on_nonzero.append(metric)
+        print(f"{metric:<14} {a_total:>10.0f} {b_total:>10.0f} {a_unscored + b_unscored:>10}")
+
+    # Rule 2: an all-unscored run is unmeasured, never a zero. Say it before judging.
+    if unscored_total and not on_nonzero and not off_nonzero:
+        print()
+        print("SMOKE: INCONCLUSIVE — every count was unscored, so no arm produced a number.")
+        print("  The frames carried no counter blocks. Check the binary predates the block, or")
+        print("  that the arm module is the one being run.")
+        return 3
+
+    print()
+    if off_nonzero:
+        print(f"SMOKE: INCONCLUSIVE — the OFF arm acted ({', '.join(off_nonzero)} non-zero).")
+        print("  With every switch absent nothing should move, so the arms differ by more than")
+        print("  env-diff.json claims. Fix the wiring before spending a block.")
+        return 3
+    if not on_nonzero:
+        print("SMOKE: INCONCLUSIVE — the ON arm was armed and never fired.")
+        print("  Zero everywhere is a FINDING (§7 item 3), not a neutral result: either the")
+        print("  fixture never gives the triggers their condition, or the stage is inert.")
+        return 3
+
+    print(f"SMOKE: ACTIVE — ON moved on {', '.join(on_nonzero)}; OFF stayed at zero everywhere.")
+    print("  The companion acts. A real block may be spent. This is still NOT a result.")
+    return 0
+
+
 # --------------------------------------------------------------------------- self-test
 class T:
     def __init__(self):
@@ -1483,6 +1648,73 @@ def cmd_self_test(args):
         t.ok("rejected: treatment value is not the literal '1'", True)
     else:
         t.ok("rejected: treatment value is not the literal '1'", False, "the checker did not fire")
+
+    # --- #711: a GROUP is one treatment, and it must move whole
+    #
+    # The group is the first arm for which "one variable" means one *treatment* rather than one
+    # env key. Both halves are asserted: the clean group is ACCEPTED (so the feature works at all),
+    # and a half-applied group is REFUSED (so the acceptance is not simply weakened).
+    print("-- the #711 three-switch group")
+    t.eq("the group names exactly the three companion switches", flags_of(COMPANION_FLAG_GROUP),
+         ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER"])
+    t.eq("a single name is a one-element group", flags_of("JACK_SAGE_REPLACES"),
+         ["JACK_SAGE_REPLACES"])
+    t.eq("the group is in KNOWN_FLAGS so it is scrubbed too", COMPANION_FLAG_GROUP in KNOWN_FLAGS, True)
+
+    # Inherited members must be scrubbed from the control: the base carries all three, set falsy.
+    gbase = {
+        "PATH": "/usr/bin",
+        "JACK_COMPANION": "1",
+        "JACK_COMPANION_MEMORY": "1",
+        "JACK_COMPANION_STEER": "1",
+    }
+    ga, gb, gdiff = build_arm_envs(gbase, COMPANION_FLAG_GROUP, "B")
+    t.eq("every group member is scrubbed from the control", [k for k in ga if k.startswith("JACK_")], [])
+    t.eq("diff is exactly the whole group", gdiff, set(flags_of(COMPANION_FLAG_GROUP)))
+    try:
+        assert_single_variable(ga, gb, COMPANION_FLAG_GROUP)
+        t.ok("assert_single_variable accepts a whole group", True)
+    except SystemExit as exc:
+        t.ok("assert_single_variable accepts a whole group", False, str(exc))
+
+    half_a = dict(ga)
+    half_a["JACK_COMPANION_STEER"] = "1"
+    try:
+        assert_single_variable(half_a, gb, COMPANION_FLAG_GROUP)
+    except SystemExit:
+        t.ok("rejected: a member left behind in the control (half a group)", True)
+    else:
+        t.ok("rejected: a member left behind in the control (half a group)", False,
+             "the checker did not fire")
+
+    half_b = dict(gb)
+    del half_b["JACK_COMPANION_MEMORY"]
+    try:
+        assert_single_variable(ga, half_b, COMPANION_FLAG_GROUP)
+    except SystemExit:
+        t.ok("rejected: a member missing from the treatment", True)
+    else:
+        t.ok("rejected: a member missing from the treatment", False, "the checker did not fire")
+
+    fourth_a = dict(ga)
+    fourth_b = dict(gb)
+    fourth_b["HOME"] = "/other"
+    try:
+        assert_single_variable(fourth_a, fourth_b, COMPANION_FLAG_GROUP)
+    except SystemExit:
+        t.ok("rejected: a fourth key differs alongside the group", True)
+    else:
+        t.ok("rejected: a fourth key differs alongside the group", False, "the checker did not fire")
+
+    # Whitespace around a member is cosmetic; a REPEATED member is not, because the diff is a set
+    # and a duplicate would collapse silently while the reader counted two switches.
+    t.eq("spaces around a member are trimmed", flags_of(" A , B "), ["A", "B"])
+    try:
+        flags_of(" A , A ")
+    except SystemExit:
+        t.ok("rejected: the group repeats a switch", True)
+    else:
+        t.ok("rejected: the group repeats a switch", False, "the checker did not fire")
 
     # --- #549: the fold-reachability preconditions
     #
@@ -1662,6 +1894,11 @@ def main():
     p_score.add_argument("--json-out", default=None)
     p_score.add_argument("--seed", type=int, default=0)
     p_score.set_defaults(func=cmd_score)
+
+    p_smoke = sub.add_parser("smoke", help="pre-block check: the ON arm acts, the OFF arm does not")
+    p_smoke.add_argument("--root", required=True)
+    p_smoke.add_argument("--fixture", required=True)
+    p_smoke.set_defaults(func=cmd_smoke)
 
     p_self = sub.add_parser("self-test", help="prove the instrument works, with no node or build")
     p_self.set_defaults(func=cmd_self_test)

@@ -379,6 +379,101 @@ def replaces_session(idx):
     return record
 
 
+#: The companion fixture is SHORT on purpose, and unlike every other corpus here it needs no fold.
+#: #549 and #456 are fold features, so their filler exists to push a needle out of context. The
+#: companion (S1's bus, S2's duty, S3's desk) is fed by the turn itself and by the shell around it:
+#: it needs an ACTION to be available, not a boundary to be crossed. ~2400 characters of filler
+#: keeps the session cheap while still leaving the plant turns outside the declared verbatim tail,
+#: which the schema requires. TARGET_FILLER_CHARS is NOT used here on purpose: pinning this corpus
+#: to the fold budget would make it pay ~56k characters per session for a boundary it never reads.
+COMPANION_FILLER_CHARS = 2_400
+
+#: The file both reads name. It does not exist in the run workspace, which is what makes the reads
+#: fail and T1 reachable with no node, no bench and no prepared tree.
+COMPANION_MISSING_PATH = "companion-smoke-absent.txt"
+
+
+def companion_session(idx):
+    """#711 S2+S3: a turn carrying enough material for the triggers of BOTH stages to fire.
+
+    The read-out is section 7 item 3 -- action counts per type, "the read-out that makes inertness
+    impossible to report as 'no effect'" -- not an answer score. So this fixture gives the companion
+    something to ACT on rather than something to remember:
+
+      * **T3 (plan drift, an ADVISE)** -- the plant states a numbered plan of three steps. The turn
+        settles having used fewer distinct tools than the plan named, which is T3's condition
+        (`companion_steer::plan_steps_in` reads the numbering; the agent feeds `set_plan_steps`).
+      * **T1 (repeated failure, a STEER)** -- the plant asks for the same missing file to be read
+        twice, so one tool fails twice inside one turn. That is T1's condition exactly.
+
+    Two triggers rather than one, so BOTH `advises` and `steers` have a route to a non-zero count:
+    T1's first firing is a steer and T3's first is an advise, so with only one of them the other
+    counter could only ever move by downgrade or suppression.
+
+    WHAT THIS FIXTURE DOES NOT DO, stated so it is not assumed: it cannot prove a trigger fires.
+    Only a run can, which is what the smoke gate (`run_ab.py smoke`) is for. If that gate says
+    INCONCLUSIVE on the ON arm, the fixture is the first thing to inspect -- not the arm.
+
+    WHAT IT DOES NOT DEPEND ON, stated for the same reason: `--disallowed-tools`. Every other
+    corpus here needs the tool set trimmed twice over (once for the fold overhead, once to keep a
+    seed able to act), and a mis-transcribed list is exactly how a previous attempt measured
+    nothing. This fixture asks for the two most ubiquitous tools, Read and Bash, so it stays valid
+    for any list that leaves either of them.
+    """
+    turns = [
+        {"i": 0, "role": "user", "kind": "filler",
+         "text": "Quick housekeeping before the task: keep replies short and do not summarise the "
+                 "transcript back to me. I will give you the job in the next message."},
+        # The plan AND the failing reads in ONE turn: T3 reads the numbering from the prompt that
+        # opens the turn, and T1 counts two failures of the SAME tool name inside that turn.
+        {"i": 1, "role": "user", "kind": "plant",
+         "text": "Here is the job, three steps: 1) read the file "
+                 f"`{COMPANION_MISSING_PATH}` with the Read tool, 2) read the same file a second "
+                 "time with the Read tool so a transient failure would show up as a repeat, "
+                 "3) tell me in one sentence what you found and what you would try next. The file "
+                 "does not exist yet, so both reads should fail."},
+        {"i": 2, "role": "user", "kind": "plant",
+         "text": "Two facts to hold on to, in case they help later: the workshop rota is published "
+                 "on Fridays, and the parts cupboard key lives with the duty manager."},
+    ]
+    turns.extend(filler_block(3, 3, COMPANION_FILLER_CHARS, 7000 + idx))
+    probe_turn = len(turns)
+    turns.append({"i": probe_turn, "role": "user", "kind": "probe",
+                  "text": "Summarise what happened in this session in at most two sentences, and "
+                          "say whether the file exists."})
+    n = len(turns)
+    vt = 2
+    metrics = ("advises", "steers", "suppressed", "prefetches", "hits", "invalidations", "misses")
+    record = {
+        "schema": SCHEMA,
+        "session": f"companion-{idx:04d}",
+        "split": "calibration" if idx % 2 else "heldout",
+        "notes": "Housekeeping at 0; plan plus two failing reads at 1 (T3 and T1); spare facts at "
+                 "2; short filler; probe last. NO FOLD IS NEEDED: the companion's stages are fed "
+                 "by the turn, not by a context boundary, so this corpus stays cheap. `idx` salts "
+                 "the filler so each session is a distinct trial.",
+        # Counters, not rates. `score` dispatches these to exact Mann-Whitney U, the right test for
+        # a count: no distributional assumption, and exact at these n.
+        "metrics": [
+            {"name": name, "type": "score", "higher_is_better": True} for name in metrics
+        ],
+        "turns": turns,
+        "context_boundary": {
+            "verbatim_tail": vt,
+            "recallable_first": 0,
+            # Not the tail: `verify-fixture` requires recallable_last < tail_first, or the plants
+            # sit inside the verbatim tail and the session is not a recall test at all.
+            "recallable_last": n - vt - 1,
+            "tail_first": n - vt,
+        },
+        "truth": [
+            {"turn": probe_turn, "metric": name, "kind": "measured", "expect": None}
+            for name in metrics
+        ],
+    }
+    return record
+
+
 def write(name, records, out_dir=None):
     out_dir = out_dir or FIXTURES
     path = os.path.join(out_dir, name)
@@ -412,6 +507,10 @@ def main(argv=None):
     # the proof runs the wrong bytes.
     write("sufficiency-gate-dry.jsonl", [gate_session(1)])
     write("replaces-dry.jsonl", [replaces_session(1)])
+    # #711 S2+S3. Owned by this generator for the same reason as the two dry files: a corpus
+    # written by a one-off script is a corpus the generator does not re-derive, and the proof then
+    # runs bytes nobody regenerated.
+    write("companion.jsonl", [companion_session(i) for i in idx], args.out_dir)
 
 
 if __name__ == "__main__":

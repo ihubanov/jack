@@ -40,6 +40,14 @@ else
 fi
 
 echo
+echo "== #711 extractor: a counter is credited, an absent block is not a zero"
+if python3 check_companion_extract.py; then
+  ok "companion extractor credits counts and refuses absences"
+else
+  fail "companion extractor mis-reads a frame (see the failing case above)"
+fi
+
+echo
 echo "== determinism: the same seed produces the same plan"
 tmp1="$(mktemp -d)"; tmp2="$(mktemp -d)"
 trap 'rm -rf "$tmp1" "$tmp2"' EXIT
@@ -63,9 +71,33 @@ else
 fi
 
 echo
+echo "== #711 group invariant end to end: one treatment, moved whole, absent in the control"
+# self-test proves the checker; this proves the RUN path builds the pair through it, which is the
+# half a self-test cannot reach. The dry run writes env-diff.json, so the assertion is read off
+# disk exactly as `score` re-reads it before reporting anything.
+gi="$(mktemp -d)"
+trap 'rm -rf "$tmp1" "$tmp2" "$gi"' EXIT
+if python3 run_ab.py run --arm B --flag "JACK_COMPANION,JACK_COMPANION_MEMORY,JACK_COMPANION_STEER" \
+      --fixture companion --jack /bin/true --out "$gi" --run-tag planned --seed 7 --dry-run >/dev/null; then
+  if python3 - "$gi/companion/B/planned/env-diff.json" <<'PYDIFF'
+import json, sys
+diff = json.load(open(sys.argv[1]))["diff"]
+want = ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER"]
+sys.exit(0 if sorted(diff) == want else 1)
+PYDIFF
+  then
+    ok "the dry run's env diff is exactly the three-switch group"
+  else
+    fail "the dry run's env diff is not the group (a partial group measures something else)"
+  fi
+else
+  fail "the #711 dry run failed (group invariant or fixture)"
+fi
+
+echo
 echo "== negative control: the checker must be able to fire"
 neg="$(mktemp -d)"
-trap 'rm -rf "$tmp1" "$tmp2" "$neg"' EXIT
+trap 'rm -rf "$tmp1" "$tmp2" "$neg" "$gi"' EXIT
 python3 - "$neg/broken.jsonl" <<'PY'
 import json, sys
 rec = {
