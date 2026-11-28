@@ -1,0 +1,13 @@
+# Provenance — sage — #713 the `version` probe outlives a writer that still holds the binary
+
+`crates/jack-cli/src/sage_node.rs::probe_version` spawned with a single `execve`
+(`.spawn().ok()?`) and had no retry, so one `ETXTBSY` refusal became `None` — read by the caller
+as "unknown" and so as the WRONG version. The writer is a sibling: `std::fs::write` keeps its
+descriptor open past the call, and this module's ~350 tests run as parallel threads of one binary,
+so a sibling's `fork` copies that descriptor into a child that holds it until its own `execve`.
+`crates/jack-sage/src/rerank_server.rs` solved the identical refusal for the engine spawn (#575),
+and the shipped probe has the same race because `install.sh` replaces `sage-gui` in place.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-28 | **The spawn is retried, on `ETXTBSY` alone, inside the caller's deadline.** Job **291823** (`test`, pipeline **11743**, job ref `jack-tools/708-l4-backfill`, terminal `failed`) prints `thread 'sage_node::tests::the_version_probe_reads_what_the_binary_reports' (2018) panicked at crates/jack-cli/src/sage_node.rs:11241:9:` then `assertion `left == right` failed` / `left: None` / `right: Some("v11.25.12")`; the same test passed on retry. Five doubling sleeps (5+10+20+40+80 ms, ~155 ms) sit far inside `VERSION_PROBE_TIMEOUT` (10 s), and the retry is clamped to the caller's own deadline so the timeout arm is unchanged. Every other spawn error passes straight through on the FIRST attempt, so a missing binary, an absent interpreter and a denial still answer immediately — the absent-binary arm is the control for that. Measured on the Jetson against the same binary: with the retry the arm passes in 0.30 s, and with only the retry removed (test left in place) it reproduces the CI panic in 5.00 s, the releaser's bound, because nothing ever retried. The new test plants `OpenOptions::write` on the binary and orders its release on the product's own first refusal (`BUSY_REFUSALS`), never a wall clock; `spawn_holding_lock`-style `FORK_EXEC` serialisation is not needed here because a single `Command` is built per attempt and no sibling is held | Read `/jobs/291823/trace` and quoted the test name, panic site and both operands verbatim; red-first (retry reverted: FAILED at `left: None`) then green (restored: 4 passed). Rows for the #575 counterpart: `sage/575-*` | `docs/spec/sage/sage-memory-gate.md` (§ the upgrade path is an attach — `install.sh` replaces the binaries in place) | n/a — process-plumbing, no conformance fixture |
