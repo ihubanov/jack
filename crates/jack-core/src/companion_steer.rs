@@ -531,7 +531,16 @@ impl SteerDesk {
         let mut inner = self.inner.lock_ok();
         let directive = inner.directive.take();
         // Taking it is delivery: from here the steer can be judged ignored (S4's escalation).
-        inner.directive_delivered = directive.is_some();
+        //
+        // A LATCH, not an assignment. The bus is asynchronous, so delivery is not tied to the call
+        // that follows it: the first assembly after a steer takes it and this becomes true, but
+        // every later assembly of the turn takes `None` and an assignment would clear it again. A
+        // repeat judged after one of those assemblies then reads "never delivered" and is
+        // suppressed, which is the S3 verdict an ignored steer is meant to have graduated out of.
+        // That is why this only ever showed up as load-dependent reds, never a straight failure.
+        if directive.is_some() {
+            inner.directive_delivered = true;
+        }
         directive
     }
 
@@ -1252,6 +1261,33 @@ mod tests {
             "the turn's one interrupt is spent"
         );
         assert_eq!(once.counts().2, 1);
+    }
+
+    /// Delivery is a LATCH: further assemblies of the same turn must not un-deliver the steer.
+    ///
+    /// Found as a load-dependent red in the gate, never in a direct run. The bus is asynchronous, so
+    /// the repeat that proves the steer was ignored can be judged after the request that carried it
+    /// has already been assembled — and every later assembly calls [`SteerDesk::take_directive`] and
+    /// gets `None`. When that assignment cleared the flag, the repeat read "never delivered" and was
+    /// suppressed instead of escalated: S3's verdict for evidence that had in fact escalated.
+    #[test]
+    fn a_delivered_steer_stays_delivered_across_later_assemblies() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        assert!(desk.take_directive().is_some(), "the steer rides a request");
+        // Every later request of the turn takes nothing; none of them un-delivers it.
+        assert_eq!(desk.take_directive(), None, "the slot is spent");
+        assert_eq!(desk.take_directive(), None, "and stays spent");
+
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        assert_eq!(
+            desk.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "the ignored steer still escalates after extra assemblies got None"
+        );
     }
 
     /// The arm survives a turn reset — otherwise S4 would be armed once and inert after that.
