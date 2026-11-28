@@ -633,6 +633,14 @@ pub struct ResultEvent {
     /// always attaches it, `0` included.
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_attempts: Option<u32>,
+    /// #711 S2: the companion's memory duty, attached by [`Self::with_memory_duty`] on **every**
+    /// CLI terminal emitter, zeros included.
+    ///
+    /// The activation rule the stage is graded on: a stage whose counters are zero **read as zero**,
+    /// so "it never fired" cannot be mistaken for "it fired and had no effect". Omitted only when
+    /// no one attaches it, which keeps a pinned capture byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_duty: Option<MemoryDutyCounts>,
     /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
     /// issue requires the count in the terminal frame, and it is what separates "the model never
     /// hit the fault" from "it hit it once and recovered" — a distinction the outcome vocabulary
@@ -881,6 +889,44 @@ impl GraphCounts {
     }
 }
 
+/// #711 S2: the companion's **memory duty** as the run tallied it.
+///
+/// Design §7's activation rule: a duty whose counters are all zero is a duty that never fired, and
+/// that is a FINDING — so the CLI always attaches this block, zeros included, exactly as it does
+/// for [`GraphCounts`]. Omitted only when a caller attaches nothing (a fixture, a non-CLI
+/// embedder), so pinned captures stay byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryDutyCounts {
+    /// Recall results the duty took ownership of, from a search the turn had already paid for.
+    prefetches: u32,
+    /// Cues answered from the warm set instead of a search.
+    hits: u32,
+    /// Times the set was cleared — a write by any agent, a new turn, or a superseded recall.
+    invalidations: u32,
+    /// Admission attempts that could not be answered from the set (cold, stale, no match,
+    /// contended). Counted so "the set existed but never helped" is visible.
+    misses: u32,
+}
+
+impl MemoryDutyCounts {
+    /// The counts as the duty tallied them.
+    #[must_use]
+    pub fn new(prefetches: u32, hits: u32, invalidations: u32, misses: u32) -> Self {
+        Self {
+            prefetches,
+            hits,
+            invalidations,
+            misses,
+        }
+    }
+
+    /// Every counter zero — the honest shape of a duty that was armed and never fired.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
+}
+
 impl ResultEvent {
     /// The terminal result for a run. `result` echoes the final assistant text; token usage
     /// comes from the caller (the assembled turn). Cost fields are left `null`/omitted (M1 gap).
@@ -944,6 +990,7 @@ impl ResultEvent {
             language_guard: None,
             graph_counts: None,
             gate_attempts: None,
+            memory_duty: None,
             malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
@@ -981,6 +1028,14 @@ impl ResultEvent {
     #[must_use]
     pub fn with_gate_attempts(mut self, attempts: u32) -> Self {
         self.gate_attempts = Some(attempts);
+        self
+    }
+
+    /// #711 S2: attach the companion's memory-duty counts. Always attached by the CLI, `0`s
+    /// included — see [`MemoryDutyCounts`] for why the zero must be visible.
+    #[must_use]
+    pub fn with_memory_duty(mut self, counts: MemoryDutyCounts) -> Self {
+        self.memory_duty = Some(counts);
         self
     }
 

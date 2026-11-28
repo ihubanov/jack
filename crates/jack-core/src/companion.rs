@@ -35,6 +35,7 @@
 //! rule applies to the stages that *reason*; S1 records what happened so those stages can later be
 //! judged against a trustworthy record.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -202,6 +203,220 @@ impl CompanionEvent {
     }
 }
 
+/// #711 S2: the companion's **memory duty** — one owner for the warm set #699 shipped as two
+/// separate arms.
+///
+/// ## What it is
+///
+/// A turn-scoped hot set ([`jack_dynmem::HotSet`]) plus the counters that make its behaviour
+/// **visible**: `prefetches`, `hits`, `invalidations`, `misses`. The design (§4) folds #699's
+/// prefetch and hot set in as one behaviour with one owner; the counters exist because §7's
+/// rule is that an inert duty must read as **zero**, not as "no effect".
+///
+/// ## The one correctness property
+///
+/// **A stale hot set is worse than a cold one**, because it answers confidently from a superseded
+/// state. Two independent things clear it, and they answer different questions:
+///
+/// - the **epoch** ([`jack_dynmem::write_epoch_now`]) is the *freshness mechanism*: it is
+///   process-global, so it covers this agent's own writes and every sub-agent's (a child shares
+///   the process). Every admission compares it and a mismatch is an invalidation, not a hit.
+/// - the **bus event** is the *witness* and the second path: a [`CompanionEvent::MemoryWrite`]
+///   drained by the consumer clears the set here, so "invalidated on any write by any agent"
+///   holds even for a seam that raised the event without the epoch moving first.
+///
+/// ## Never on the critical path
+///
+/// Every method here is bounded: the lock is taken through a **non-blocking** attempt and a
+/// contended slot is treated as a **miss**. The duty may therefore lose a hit to contention but it
+/// can never make a model request or a tool call *wait* — which is §6's prohibition, and the
+/// property its test asserts directly.
+pub struct MemoryDuty {
+    slot: Mutex<DutySlot>,
+    counters: DutyCounters,
+}
+
+/// The warm set and the stamps it was filled under.
+#[derive(Default)]
+struct DutySlot {
+    set: Option<jack_dynmem::HotSet>,
+    /// The write epoch the set was filled at — compared on every admission.
+    epoch: u64,
+    /// The turn the set belongs to; a new turn can never reuse an old set.
+    turn: u64,
+}
+
+/// The per-trial counts §7 requires, so an inert duty reads as zero rather than as "no effect".
+#[derive(Default)]
+struct DutyCounters {
+    prefetches: AtomicU64,
+    hits: AtomicU64,
+    invalidations: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// What one admission attempt did. Returned so a caller can assert *why* a set was not used
+/// without re-deriving it from a counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DutyAdmit {
+    /// The set covered the cue: these items are the answer.
+    Hit,
+    /// Nothing is held — the ordinary first-cue case.
+    Cold,
+    /// A writer moved the epoch since the set was filled.
+    Written,
+    /// The set belongs to a different turn.
+    OtherTurn,
+    /// Held, fresh, but nothing in it covers this cue.
+    NoMatch,
+    /// Another thread held the slot; treated as a miss so no caller ever waits.
+    Contended,
+}
+
+impl MemoryDuty {
+    /// An empty duty. Nothing is held and every counter is zero — the honest initial state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slot: Mutex::new(DutySlot::default()),
+            counters: DutyCounters::default(),
+        }
+    }
+
+    /// Take the slot **without waiting**. `None` means another thread held it, which the caller
+    /// treats as a miss: the duty loses a hit before it loses the property that nothing waits.
+    fn slot_now(&self) -> Option<std::sync::MutexGuard<'_, DutySlot>> {
+        self.slot.try_lock().ok()
+    }
+
+    /// Record the recall results this turn is plausibly about to need.
+    ///
+    /// Called from the memo seam, which already paid for the recall, so filling costs a lock and a
+    /// clone and never a search of its own.
+    pub fn fill(
+        &self,
+        items: Vec<jack_dynmem::RecalledItem>,
+        epoch: u64,
+        turn: u64,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(mut slot) = self.slot_now() else {
+            return;
+        };
+        slot.set = Some(jack_dynmem::HotSet::fill(items, epoch, turn, std::time::Instant::now()));
+        slot.epoch = epoch;
+        slot.turn = turn;
+        self.counters.prefetches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidate the warm set. `reason` is for the log only; the counters are what §7 reads.
+    ///
+    /// Cheap and idempotent: an already-empty set still counts the invalidation, because the
+    /// read-out is "a write arrived and the set was cleared", not "a set existed to clear".
+    pub fn invalidate(&self, _reason: &'static str) {
+        self.counters
+            .invalidations
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(mut slot) = self.slot_now() {
+            slot.set = None;
+        }
+    }
+
+    /// Ask the warm set to answer `cue` for `turn`, given the current epoch.
+    ///
+    /// Re-scores against the cue (§4(b)): the set is a pool, and only the items that actually
+    /// address this ask are returned. Every failure is a *reason*, not an error — a caller that
+    /// gets anything but [`DutyAdmit::Hit`] takes the pre-#699 synchronous path.
+    pub fn admit(
+        &self,
+        cue: &str,
+        epoch_now: u64,
+        turn_now: u64,
+        ttl: std::time::Duration,
+    ) -> (DutyAdmit, Vec<jack_dynmem::RecalledItem>) {
+        let Some(mut slot) = self.slot_now() else {
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return (DutyAdmit::Contended, Vec::new());
+        };
+        let Some(set) = slot.set.clone() else {
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return (DutyAdmit::Cold, Vec::new());
+        };
+        if turn_now != slot.turn {
+            slot.set = None;
+            self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return (DutyAdmit::OtherTurn, Vec::new());
+        }
+        if epoch_now != slot.epoch {
+            slot.set = None;
+            self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return (DutyAdmit::Written, Vec::new());
+        }
+        match set.admit(cue, epoch_now, turn_now, std::time::Instant::now(), ttl) {
+            jack_dynmem::HotAdmit::Hit { items } => {
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+                (DutyAdmit::Hit, items)
+            }
+            jack_dynmem::HotAdmit::Miss(jack_dynmem::HotMiss::Written) => {
+                slot.set = None;
+                self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+                self.counters.misses.fetch_add(1, Ordering::Relaxed);
+                (DutyAdmit::Written, Vec::new())
+            }
+            jack_dynmem::HotAdmit::Miss(_) => {
+                self.counters.misses.fetch_add(1, Ordering::Relaxed);
+                (DutyAdmit::NoMatch, Vec::new())
+            }
+        }
+    }
+
+    /// The per-trial counts §7 reads: `(prefetches, hits, invalidations, misses)`.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64, u64, u64) {
+        (
+            self.counters.prefetches.load(Ordering::Relaxed),
+            self.counters.hits.load(Ordering::Relaxed),
+            self.counters.invalidations.load(Ordering::Relaxed),
+            self.counters.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The one line a trial's read-out is taken from.
+    ///
+    /// Printed at turn end so a stage whose duty never fired is **visible as zero** rather than
+    /// indistinguishable from a stage that was never armed (§7, stage-activation rule).
+    #[must_use]
+    pub fn line(&self) -> String {
+        let (prefetches, hits, invalidations, misses) = self.counts();
+        format!(
+            "jack-companion-memory: prefetches={prefetches} hits={hits} \
+             invalidations={invalidations} misses={misses}"
+        )
+    }
+}
+
+impl Default for MemoryDuty {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for MemoryDuty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (prefetches, hits, invalidations, misses) = self.counts();
+        f.debug_struct("MemoryDuty")
+            .field("prefetches", &prefetches)
+            .field("hits", &hits)
+            .field("invalidations", &invalidations)
+            .field("misses", &misses)
+            .finish()
+    }
+}
+
 /// The observation bus: a bounded, **lossy** channel and one consumer that owns the event log.
 ///
 /// The consumer runs on its **own** thread, so nothing it does — formatting, an I/O sink, a slow
@@ -223,6 +438,10 @@ pub struct CompanionBus {
     /// The consumer's event log, already rendered. S1's output *is* this log, so a test asserts on
     /// it directly instead of scraping a debug sink.
     lines: Arc<Mutex<Vec<String>>>,
+    /// #711 S2: the warm set the duty owns. It lives on the BUS rather than on an agent because the
+    /// freshness rule is "*any* write by *any* agent": the bus already sees every agent's writes,
+    /// so the consumer invalidates here and one clear covers the lead and every child.
+    memory: Arc<MemoryDuty>,
 }
 
 impl std::fmt::Debug for CompanionBus {
@@ -250,16 +469,19 @@ impl CompanionBus {
         let enqueued = Arc::new(AtomicU64::new(0));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::clone(&lines);
+        let memory = Arc::new(MemoryDuty::new());
+        let duty = Arc::clone(&memory);
         // The consumer dies when the last sender drops (the `recv` returns `Err`), so a session
         // that ends takes its companion thread with it — no shutdown protocol is needed.
         let _ = std::thread::Builder::new()
             .name("jack-companion".to_string())
-            .spawn(move || consume(rx, logs));
+            .spawn(move || consume(rx, logs, duty));
         Self {
             tx,
             dropped,
             enqueued,
             lines,
+            memory,
         }
     }
 
@@ -274,6 +496,13 @@ impl CompanionBus {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// #711 S2: the warm set this bus owns. An agent that arms the memory duty shares this one, so
+    /// a write drained by the consumer invalidates exactly the set that agent reads.
+    #[must_use]
+    pub fn memory(&self) -> Arc<MemoryDuty> {
+        Arc::clone(&self.memory)
     }
 
     /// How many events were dropped. Zero is the honest healthy value, not a guarantee.
@@ -312,8 +541,14 @@ impl Default for CompanionBus {
 }
 
 /// Drain the channel forever, rendering each event into the log and the debug sink.
-fn consume(rx: Receiver<CompanionEvent>, lines: Arc<Mutex<Vec<String>>>) {
+fn consume(rx: Receiver<CompanionEvent>, lines: Arc<Mutex<Vec<String>>>, memory: Arc<MemoryDuty>) {
     while let Ok(event) = rx.recv() {
+        // #711 S2: a write by ANY agent invalidates the warm set, on the freshness path the epoch
+        // does not cover first. Done here, on the consumer thread, so it can never reach the turn
+        // loop: `invalidate` is a non-blocking lock attempt and a counter bump.
+        if matches!(event, CompanionEvent::MemoryWrite { .. }) {
+            memory.invalidate("bus-write");
+        }
         let line = event.line();
         // `debug::log` is a no-op unless `--debug` installed a sink, so an ordinary run pays
         // nothing for it; the in-memory log is what S1's test asserts against.
@@ -879,6 +1114,140 @@ mod tests {
     #[test]
     fn write_seam_is_inert_without_a_bus() {
         record_write(None, AgentId::turn(), "sage.remember", "fact=one");
+    }
+
+    /// Build a recalled item the way the producers do — the fields the re-score reads.
+    fn duty_item(id: &str, text: &str) -> jack_dynmem::RecalledItem {
+        jack_dynmem::RecalledItem {
+            id: id.to_string(),
+            text: text.to_string(),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: false,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }
+    }
+
+    fn duty_ttl() -> std::time::Duration {
+        std::time::Duration::from_millis(jack_dynmem::HOT_SET_TTL_MS)
+    }
+
+    /// **The freshness requirement.** A write by **another agent** must leave the warm set fresh
+    /// for the lead — this is the property §4 calls the only correctness property, because a stale
+    /// hot set answers confidently from a superseded state.
+    ///
+    /// Driven through the bus the way a real sub-agent drives it: the child raises its write at the
+    /// seam, the consumer drains it, and the lead's next admission must MISS. The bus is the
+    /// out-of-band path (the epoch below covers the in-process one), so this asserts the path the
+    /// epoch alone would not.
+    #[test]
+    fn another_agents_write_invalidates_through_the_bus() {
+        let bus = CompanionBus::new();
+        let duty = bus.memory();
+        let epoch = jack_dynmem::write_epoch_now();
+
+        duty.fill(
+            vec![
+                duty_item("recall:deploy", "the deploy pipeline waits on the release gate"),
+                duty_item("recall:queue", "the review queue holds proposed memories"),
+            ],
+            epoch,
+            7,
+        );
+        // Warm and answerable before any write: this half must hold, or the test proves nothing
+        // about the invalidation that follows.
+        let (outcome, items) = duty.admit("which queue holds proposed memories", epoch, 7, duty_ttl());
+        assert_eq!(outcome, DutyAdmit::Hit, "the set must answer before the write");
+        assert!(!items.is_empty());
+
+        // A SUB-AGENT writes. Not the lead — that is the "any agent" half of the rule.
+        record_write(Some(&bus), AgentId::child("sub-1"), "sage.remember", "fact=queue");
+
+        // The consumer thread drains asynchronously, so wait for the invalidation it produces
+        // rather than racing it. `lines()` is the bus's own "everything enqueued has been drained"
+        // point, and it is bounded — it cannot hang this test.
+        let _ = bus.lines();
+        assert!(
+            duty.counts().2 >= 1,
+            "the write the child raised must have reached the duty's invalidation counter"
+        );
+
+        let (outcome, items) =
+            duty.admit("which queue holds proposed memories", epoch, 7, duty_ttl());
+        assert_eq!(
+            outcome,
+            DutyAdmit::Cold,
+            "after another agent's write the set must be cold, not answered from a superseded state"
+        );
+        assert!(items.is_empty());
+    }
+
+    /// **The never-on-the-critical-path requirement.** No admission and no fill may WAIT on the
+    /// duty's lock. A contended slot is a miss, and that is the whole reason the seat is a
+    /// non-blocking attempt.
+    ///
+    /// The test holds the lock on another thread and requires both calls to return promptly. If
+    /// either blocked, this would deadlock until the timeout — so the assertion is the elapsed
+    /// time being far below it, not a retry.
+    #[test]
+    fn no_call_waits_on_the_duty() {
+        let duty = Arc::new(MemoryDuty::new());
+        duty.fill(vec![duty_item("recall:a", "alpha subject")], 0, 1);
+
+        // Hold the slot from a second thread, released only after the assertions below.
+        let held = Arc::clone(&duty);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let guard = held.slot.lock_ok();
+            tx.send(()).expect("signal that the lock is held");
+            let _ = done_rx.recv();
+            drop(guard);
+        });
+        rx.recv().expect("the other thread took the lock");
+
+        let started = std::time::Instant::now();
+        let (outcome, _items) = duty.admit("alpha", 0, 1, duty_ttl());
+        duty.fill(vec![duty_item("recall:b", "beta subject")], 0, 1);
+        let waited = started.elapsed();
+
+        assert_eq!(
+            outcome,
+            DutyAdmit::Contended,
+            "a contended slot is a MISS — the duty may lose a hit, never a caller's time"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "admit+fill took {waited:?} with the slot held: something waited on the lock"
+        );
+        let _ = done_tx.send(());
+    }
+
+    /// An inert duty reads as **zero**, and the zero is visible — §7's activation rule.
+    #[test]
+    fn an_inert_duty_reports_zero_rather_than_nothing() {
+        let duty = MemoryDuty::new();
+        assert_eq!(duty.counts(), (0, 0, 0, 0));
+        assert_eq!(
+            duty.line(),
+            "jack-companion-memory: prefetches=0 hits=0 invalidations=0 misses=0"
+        );
+    }
+
+    /// The epoch, not the bus, is the in-process freshness mechanism: a write between fill and
+    /// admission that never reached this consumer still drops the set.
+    #[test]
+    fn a_moved_epoch_drops_the_set_without_any_bus_event() {
+        let duty = MemoryDuty::new();
+        let epoch = jack_dynmem::write_epoch_now();
+        duty.fill(
+            vec![duty_item("recall:deploy", "the deploy pipeline waits on the release gate")],
+            epoch,
+            1,
+        );
+        let (outcome, _) = duty.admit("deploy pipeline", epoch + 1, 1, duty_ttl());
+        assert_eq!(outcome, DutyAdmit::Written);
+        assert_eq!(duty.counts().2, 1, "the epoch mismatch counts as an invalidation");
     }
 
     #[test]

@@ -2671,7 +2671,14 @@ async fn prepare(
     // lead and — because `arm` is idempotent and the handle is process-global — every child's
     // write seam too. `companion_from_env` reads `JACK_COMPANION` once; off returns `None` and
     // allocates no channel and no thread, so the unarmed path is the pre-#711 one.
-    let _ = jack_core::companion::arm(jack_config::companion_from_env());
+    //
+    // #711 S2: the memory duty lives ON this bus, so `JACK_COMPANION_MEMORY` alone must arm it too —
+    // otherwise that switch could resolve on and have nothing to own, which is exactly the
+    // "inert arm" failure the stage is graded against. Arm on either switch; the tap stays S1's
+    // observation and the duty is what S2's switch selects.
+    let companion_armed =
+        jack_config::companion_from_env() || jack_config::companion_memory_from_env();
+    let _ = jack_core::companion::arm(companion_armed);
 
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
@@ -3430,6 +3437,18 @@ async fn prepare(
     // first stage that can change WHAT the model is told, so an environment variable alone must
     // never select it for every Agent the process builds.
     .with_memory_hotset()
+
+    // #711 S2: the companion's memory duty. Same two-gate shape as the #699 pair above — the
+    // `JACK_COMPANION_MEMORY` switch AND this call — but the OWNER is the observation bus: the
+    // warm set lives on it, so a write by any agent (the lead's or a sub-agent's) invalidates it
+    // through the bus consumer. With the switch off, or no bus, this is `None` and the agent keeps
+    // its own #699 hot set exactly as before.
+    .with_companion_memory(
+        jack_config::companion_memory_from_env()
+            .then(jack_core::companion::armed_bus)
+            .flatten()
+            .map(|bus| bus.memory()),
+    )
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
@@ -4178,6 +4197,9 @@ fn emit_result(
     // #646: same "surface the zero" rule for the gate-switch attempts. The gate cannot be moved by a
     // command, so this number is the operator's only view of how often a model tries.
     .with_gate_attempts(gate_attempts())
+    // #711 S2: the memory duty's counters, ALWAYS attached, zeros included — the stage's whole
+    // read-out is that an armed-but-inert duty reads as zero rather than as "no effect".
+    .with_memory_duty(memory_duty_counts_of(prep))
     // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
     // `0` included, by the same "surface the zero" rule the two counts above follow: only the
     // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
@@ -4356,6 +4378,9 @@ fn emit_interrupted_result(
     // #646: the gate-attempt count rides a killed run's frame too — a run stopped mid-trial is
     // exactly where "the model tried to switch the gate off" is worth seeing.
     .with_gate_attempts(gate_attempts())
+    // #711 S2: a killed run reports the duty's counters too, so a truncated trial still says
+    // whether the companion ever prefetched or invalidated before the stop.
+    .with_memory_duty(memory_duty_counts_of(prep))
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls)
@@ -4441,6 +4466,12 @@ fn emit_hook_refusal(
             .with_graph_counts(graph_counts(prep))
             // #646: a refused turn ran no tool, so this is `0` by measurement, not by omission.
             .with_gate_attempts(gate_attempts())
+            // #711 S2: a refused turn ran no model request and no tool, so nothing can have
+            // prefetched or been invalidated in it. Literal zeros rather than the process tally,
+            // for the same reason the count above uses `0`: a held session reaches this seam with
+            // the previous turn's counters, and reporting that surplus would blame this turn for
+            // work it never did.
+            .with_memory_duty(stream_json::MemoryDutyCounts::none())
             // #660: a refused turn put no `tool_use` on the wire, so nothing could be left
             // unanswered. `0` here is a measurement, not an omission — and it is the literal `0`
             // rather than the process tally on purpose: a held session reaches this seam with the
@@ -4537,6 +4568,24 @@ fn gate_attempts() -> u32 {
 
 fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
     graph_counts_of(&prep.agent.run_counters())
+}
+
+/// #711 S2: the companion's memory-duty counts for the terminal frame.
+///
+/// An agent that never armed the duty reports every counter as **zero** rather than omitting the
+/// block: §7's activation rule is that an inert stage must read as zero, and a consumer defaulting
+/// a missing key would otherwise turn "never armed" into an indistinguishable absence. The zeros
+/// here are a measurement, not a guess.
+fn memory_duty_counts_of(prep: &Prepared) -> stream_json::MemoryDutyCounts {
+    match prep.agent.companion_memory_counts() {
+        Some((prefetches, hits, invalidations, misses)) => stream_json::MemoryDutyCounts::new(
+            u32::try_from(prefetches).unwrap_or(u32::MAX),
+            u32::try_from(hits).unwrap_or(u32::MAX),
+            u32::try_from(invalidations).unwrap_or(u32::MAX),
+            u32::try_from(misses).unwrap_or(u32::MAX),
+        ),
+        None => stream_json::MemoryDutyCounts::none(),
+    }
 }
 
 /// #621: the same summary, from a [`jack_core::RunCounters`] handle — see
