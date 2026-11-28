@@ -482,6 +482,42 @@ fn the_agent_off_records_no_choice_event() {
     );
 }
 
+/// THE SILENCE THAT BROKE `ab640`: a store that cannot load says so, on the run's own stderr.
+///
+/// This is the arm the other two cannot be: it is the only one that would FAIL on `main`. The two
+/// above pass there — `run_turn` already wrote task-end lessons, so a healthy seeded `--print` run
+/// recorded its choice before this branch existed — which makes them regression guards for the
+/// reachability of the write, not witnesses that the *failure* was ever made loud. On `main` the
+/// load error left through `.ok()`, the window became `None`, and the run went on to record nothing
+/// while saying nothing: exactly the arm that scored a batch with four failed calls and no choices.
+///
+/// Keyed on the stderr TEXT rather than on the choice count because the count is the symptom and the
+/// line is the fix. A run can legitimately record no recovery choice (no goal was at risk); it can
+/// never legitimately swallow a store load failure.
+#[test]
+fn a_broken_store_makes_the_run_say_so_on_stderr() {
+    let (_rows, stderr, home) = drive("choice-broken", Some("1"), true);
+
+    assert!(
+        stderr.contains("jack: reasoning: the lesson store for"),
+        "a store that cannot be loaded must name itself on the run's stderr, or an unseeded arm is \
+         indistinguishable from an arm whose lessons had nothing to say. This is the whole bug: on \
+         main the error left through `.ok()` and nothing was printed. journals: {:?}. stderr: \
+         {stderr}",
+        graph_journals(&home)
+    );
+    assert!(
+        stderr.contains("failed to load"),
+        "the line must say WHAT went wrong, not just which store. stderr: {stderr}"
+    );
+    // The same failure the vitals check reports: this seed holds a generation and no pointer.
+    assert!(
+        stderr.contains("pointer"),
+        "the cause must carry the loader's own specificity (here: a generation with no pointer), so \
+         the operator can act on it without reading the store by hand. stderr: {stderr}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // 2. A broken store is reported by name.
 // ---------------------------------------------------------------------------------------------
