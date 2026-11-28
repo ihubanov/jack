@@ -852,8 +852,27 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // #256 slice 3: fire `PreToolUse` / `PostToolUse` from the loop's dispatch seam. The observer
     // is armed for this turn only; without it the two event names never leave the binary even
     // when a settings file configures them.
-    let hook_observer =
-        jack_core::hooks::HookTurnObserver::new(prep.hooks.clone(), hook_permission_mode.clone());
+    // #711 S1: owned so the companion tap can layer UNDER it (innermost) and still be handed to
+    // the tee as a `&dyn` — the one ordering that needs no second 30-method forwarding shim.
+    let hook_observer = std::sync::Arc::new(jack_core::hooks::HookTurnObserver::new(
+        prep.hooks.clone(),
+        hook_permission_mode.clone(),
+    ));
+    // #711 S1: the companion's observation bus, armed once per process by the switch. With it off
+    // `armed_bus()` is one `OnceLock` load and no tap is built, so the chain is the pre-#711 one.
+    let companion_tap: Option<jack_core::companion::CompanionTap> =
+        jack_core::companion::armed_bus().map(|bus| {
+            jack_core::companion::CompanionTap::new(
+                bus,
+                jack_core::companion::AgentId::turn(),
+                std::sync::Arc::clone(&hook_observer)
+                    as std::sync::Arc<dyn jack_core::TurnObserver>,
+            )
+        });
+    let base_observer: &dyn jack_core::TurnObserver = match companion_tap.as_ref() {
+        Some(tap) => tap,
+        None => &*hook_observer,
+    };
     // #529: the plain `-p` stream-json path emits the SAME frame group the held session does, so it
     // owns the same monotonic event ids and measures the model turn once, around the loop.
     let mut frame_seq: u64 = 0;
@@ -1052,11 +1071,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // frames appear while the turn runs. Every other format keeps the hook observer alone.
     let tee_observer = stream_observer.as_ref().map(|stream| TeeObserver {
         stream,
-        inner: &hook_observer,
+        inner: base_observer,
     });
     let observer: &dyn jack_core::TurnObserver = match tee_observer.as_ref() {
         Some(tee) => tee,
-        None => &hook_observer,
+        None => base_observer,
     };
     jack_core::exit_stage::log_start("run-with-return-start");
     let run_with_start = Instant::now();
@@ -1374,7 +1393,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 result_written.store(false, Ordering::SeqCst);
                 let relay = match prep
                     .agent
-                    .run_with_cancel(messages.clone(), Some(&hook_observer), Some(cancel.clone()))
+                    .run_with_cancel(messages.clone(), Some(base_observer), Some(cancel.clone()))
                     .await
                 {
                     Ok(relay) => relay,
@@ -2647,6 +2666,13 @@ async fn prepare(
     timeout: Option<u32>,
     plugin_dirs: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
+    // #711 S1: arm the companion's observation bus ONCE for this process, before anything can
+    // observe. Both drivers (`-p` and the held session) come through here, so one call covers the
+    // lead and — because `arm` is idempotent and the handle is process-global — every child's
+    // write seam too. `companion_from_env` reads `JACK_COMPANION` once; off returns `None` and
+    // allocates no channel and no thread, so the unarmed path is the pre-#711 one.
+    let _ = jack_core::companion::arm(jack_config::companion_from_env());
+
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
     // resolved `--provider`/`JACK_PROVIDER` name (#206 MR2).

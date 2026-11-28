@@ -160,25 +160,45 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
                 .as_ref()
                 .map(|p| Arc::clone(p) as Arc<dyn jack_core::TurnObserver>);
-            let child_observer: Option<Arc<jack_core::ChildToolObserver>> = if tree.is_none()
-                && gate.is_none()
-                && sink.is_none()
-            {
-                None
-            } else {
-                let mut obs = match tree.as_ref() {
-                    Some(tree) => jack_core::ChildToolObserver::new(
-                        job.handle.id.clone(),
-                        Arc::clone(tree),
-                        sink,
-                    ),
-                    None => jack_core::ChildToolObserver::without_tree(job.handle.id.clone(), sink),
+            // #711 S1: the companion's bus is a sink in its own right, and it must be counted
+            // BEFORE the "any sink?" test below. Headless `-p` passes `tree: None`, no hook seam
+            // and no progress sink, so that test was false and this child got no observer at all —
+            // a tap layered afterwards could never be installed, and the child's calls stayed
+            // invisible. The first CI run of the acceptance test proved exactly that: coverage
+            // zero, with only the lead's events on the bus.
+            let companion_bus = jack_core::companion::armed_bus();
+            let child_observer: Option<Arc<dyn jack_core::TurnObserver>> =
+                if tree.is_none() && gate.is_none() && sink.is_none() && companion_bus.is_none() {
+                    None
+                } else {
+                    let mut obs = match tree.as_ref() {
+                        Some(tree) => jack_core::ChildToolObserver::new(
+                            job.handle.id.clone(),
+                            Arc::clone(tree),
+                            sink,
+                        ),
+                        None => {
+                            jack_core::ChildToolObserver::without_tree(job.handle.id.clone(), sink)
+                        }
+                    };
+                    if let Some(gate) = gate {
+                        obs = obs.with_gate(gate);
+                    }
+                    // The tap wraps the child's own observer, because this is the one place a child's
+                    // tool call and its `is_error` result are visible at all — the lead's observer
+                    // never sees them (`ChildToolObserver` reports a child only as `subagent_tool`,
+                    // and only into its own `tree`). Attribution comes from the tap's `default_agent`,
+                    // which is this child's handle id.
+                    let base: Arc<dyn jack_core::TurnObserver> = Arc::new(obs);
+                    Some(match companion_bus {
+                        Some(bus) => Arc::new(jack_core::companion::CompanionTap::new(
+                            bus,
+                            jack_core::companion::AgentId::child(job.handle.id.clone()),
+                            base,
+                        )),
+                        None => base,
+                    })
                 };
-                if let Some(gate) = gate {
-                    obs = obs.with_gate(gate);
-                }
-                Some(Arc::new(obs))
-            };
             let outcome = match (child_observer.as_ref(), progress.as_ref()) {
                 (Some(observer), _) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,

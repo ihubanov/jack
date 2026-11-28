@@ -129,17 +129,33 @@ leave the hot set stale. Invalidation is the only correctness property here; a s
 than a cold one, because it answers confidently from a superseded state.
 
 **The freshness question this page must answer, not defer.** "Invalidated on any write" needs a way to
-*learn* about writes. The tree's write seams are per-surface (`sage.rs:774`, `:1415`, `dynmem.rs:400`)
-and there is no write broadcast today. Two options, and this page picks the second:
+*learn* about writes. The tree's write seams are per-surface (`sage.rs:774`, `:1415`, `dynmem.rs:400`),
+and the signal they publish **already exists** — so this page inherits it rather than choosing one.
 
-- **Poll a version counter.** Simple, but it either polls on the critical path (forbidden by §1) or
-  polls on a timer, which makes invalidation *eventually* consistent and puts a staleness window
-  between a write and the hot set.
-- **Invalidate through the same bus the companion already consumes.** The write sites are known and
-  few, and the companion is already the process's event consumer. Each write site raises one
-  write-event; the companion drops the affected scope. **This page takes this**, because it makes
-  invalidation immediate and gives §5's measurement a countable signal (writes seen versus writes
-  that invalidated something).
+**Correction — this page's first draft was wrong here.** It said "there is no write broadcast today"
+and weighed polling a counter against inventing a bus event. That was false when it was written:
+`crates/jack-dynmem/src/write_epoch.rs` *is* the broadcast — a **process-global** `AtomicU64`
+(`:38`), bumped by `note_write` (`:45`) at every write seam the session makes (`sage.rs:1474`,
+`:1632`, `:1650`, `:1667`) and read by `epoch` (`:51`). It landed with #699 stage 2, and its module
+docs state both its reach and its gap: it covers this process's writers — the agent's own and every
+sub-agent's, since a child shares the process — but **not** another lane's write in a different
+process, nor the node's auto-voter committing a row a client was told was `proposed`.
+
+So the two options the draft weighed are not open, and the second one it "picked" is what already
+ships. The real question is the **gap**, answered the way `write_epoch` answers it — without a TTL,
+which bounds how long a write stays invisible rather than making it visible:
+
+- **In-process writers: the epoch.** The hot set records the epoch it was filled at and compares
+  before reuse; equality means nothing was written. Immediate, off the critical path (one relaxed
+  load), and already correct for sub-agents.
+- **Out-of-process writers: closed on the admission side.** A held row never enters the hot set, so
+  the writer this process cannot see is the one whose rows are withheld anyway. What remains is the
+  auto-voter committing a `proposed` row — named and **accepted** here rather than papered over,
+  because closing it needs a node-side signal the recall wire does not carry.
+
+S1 still raises its own `MemoryWrite` event at the seam: S1's read-out is *coverage* ("the companion
+saw the write"), a different question from "the hot set is fresh". The epoch is the freshness
+mechanism; the event is the witness. Conflating them would let a stale hot set pass a coverage check.
 
 **Cost bound.** The duty is bounded per turn: a fixed cap on prefetched items and on re-scores, spent
 as a share of the turn's budget, exactly as #640's per-run cap was a share rather than a call count.
