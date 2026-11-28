@@ -12,9 +12,9 @@
 //! * **One repair, tied to one check.** [`Repair::for_check`] is the whole allowlist: a check that
 //!   is not named there is never acted on, however broken. As more repairs are earned they are added
 //!   here, one row at a time, each with its own test.
-//! * **One attempt per cause per process.** A node that dies, is respawned and dies again is a
-//!   different problem from a node that was never up, and a loop of respawns would hide it. The
-//!   cause's attempt is spent on the first try, win or lose ([`AlreadyTried`]).
+//! * **One attempt per cause, for the life of the process.** A node that dies, is respawned and
+//!   dies again is a different problem from a node that was never up, and a loop of respawns would
+//!   hide it. The cause's attempt is spent on the first try, win or lose ([`AlreadyTried`]).
 //! * **Re-run the check to confirm.** A repair that reports success without re-observing is a claim,
 //!   not a fix; [`Healed`] carries the check's result AFTER the repair, and the caller reports that.
 //! * **Only Jack's own state.** The node's lifecycle is `sage_node`'s: it reads Jack's sentinel
