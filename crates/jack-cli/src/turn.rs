@@ -204,7 +204,10 @@ pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf 
 /// A **relative** path resolves against the workspace rather than the config home: the harness names
 /// its mount relative to the tree it runs in, and resolving it against `~/.jack` would silently
 /// point at a directory nobody mounted.
-fn run_lessons_root(cwd: &std::path::Path, config_home: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn run_lessons_root(
+    cwd: &std::path::Path,
+    config_home: &std::path::Path,
+) -> std::path::PathBuf {
     let configured = {
         let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
         jack_config::lessons_setting(&layers)
@@ -234,7 +237,7 @@ fn run_lessons_root(cwd: &std::path::Path, config_home: &std::path::Path) -> std
 /// Design note §3.2 puts the scope in the arm name; until the harness owns that partition, an
 /// ordinary launch must still resolve to ONE predictable scope, or a hand-placed seed is only found
 /// by a name some other document happens to know.
-fn reasoning_scope(
+pub(crate) fn reasoning_scope(
     cwd: &std::path::Path,
     config_home: &std::path::Path,
 ) -> jack_core::reasoning::LessonScope {
@@ -1567,45 +1570,16 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // point in the driver where the run's ending is known, and it is outside the loop that
             // holds the consulting handle.
             //
-            // The gate is tested HERE as well as inside `record_task_end`, and the second test is
-            // load-bearing: building the choices replays the graph journal, so without it a
-            // default-off run would still open and read that file. An ordinary launch must touch
-            // nothing, which is what keeps it byte-identical to the run before this block existed.
-            //
             // `at_task_end` is `true` because a `-p` run IS the task: there is no subtask boundary
             // above it, so the end of the process is the end of the task. `rewrites_this_task` is 0
-            // because this driver rewrites at most once, here — the trigger's own cap.
-            let lesson_write = prep
-                .reasoning
-                .as_ref()
-                .filter(|window| window.settings().is_on())
-                .map(|window| {
-                    let choices: Vec<jack_core::reasoning::ChoiceLine> = prep
-                        .graph_path
-                        .as_deref()
-                        .and_then(|path| jack_graph::Journal::new(path).replay().ok())
-                        .map(|graph| {
-                            graph
-                                .choices()
-                                .iter()
-                                .map(jack_core::reasoning::ChoiceLine::from_record)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // A wall with no measured waste answers `not counted` rather than `0`: this
-                    // driver counts no route, and a rendered `0` would read as "nothing was
-                    // wasted", which a failed run cannot claim.
-                    window.record_task_end(
-                        jack_core::reasoning::run_kind_from_env(),
-                        &result.outcome,
-                        result.verified,
-                        true,
-                        0,
-                        final_text(&result.messages),
-                        "not counted".to_string(),
-                        choices,
-                    )
-                });
+            // because this driver rewrites at most once, here — the trigger's own cap. Both are
+            // decided inside the helper, so the held driver cannot come to disagree on them.
+            let lesson_write = write_task_end_lessons(
+                &prep,
+                &result.outcome,
+                result.verified,
+                final_text(&result.messages),
+            );
             // Reported, never fatal: a lesson write is an optimisation, and a store fault must not
             // fail the run it was learning from. Silent when the gate is off (the `None` above).
             if let Some(write) = lesson_write {
@@ -1966,6 +1940,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // failed). The run must then end non-zero: exiting 0 would claim a report was delivered when
     // it was not.
     let mut relay_abandoned = false;
+    // #640 stage 5: the ending of the LAST completed turn, kept for the lesson write after the
+    // loop. A held session's task ends where its stdin does, which is outside the loop — so the
+    // outcome, the verified bit and the final text have to be carried out of it. `None` means no
+    // turn ever completed (EOF before the first frame), and a run that did nothing teaches nothing.
+    let mut last_ending: Option<(TurnOutcome, bool, String)> = None;
 
     // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
     // frame — the same "the process is parked and nothing is running" state the `-p` path names
@@ -2206,6 +2185,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // starts only on the next stdin frame. A reply promising to continue once something
                 // lands strands the driver exactly as it does in `-p`.
                 note_promised_resume(&final_text, "this held turn is ending", true);
+                // #640 stage 5: carry this turn's ending out of the loop, BEFORE `result.messages`
+                // is moved below. A held session's task end is its stdin EOF, which is after the
+                // loop, so the three facts the lesson write needs are the last completed turn's.
+                // The set is a REPLACE rather than an append: a multi-turn session's task is the
+                // session, and the ending that matters is the one it stopped on.
+                last_ending = Some((result.outcome.clone(), result.verified, final_text));
                 // #678: NO terminal frame is written here. Each completed turn already wrote its own
                 // `result` before this settle ran (the answer turn), or inside the settle (a relay
                 // turn) — so a frame here would be a SECOND one for the same turn, which both the
@@ -2235,6 +2220,21 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // report was abandoned did not reach EOF on its own, so it is `other`, not `eof`.
     if let Some(capture) = &prep.memory {
         capture.record_session_end(if relay_abandoned { "other" } else { "eof" }, None);
+    }
+    // #640 stage 5: the WRITE half on the HELD driver. This is the path the benchmark takes
+    // (`--input-format stream-json` → `run_held`, see `bench/tbench2-adapter/jack_agent.py`), and
+    // before this it had no lesson write at all — so an agent-on arm scored a whole batch, failed
+    // every task, and taught its store nothing. The `-p` driver reaches the same helper from its
+    // own tail; the two callers share one implementation so the gates cannot diverge.
+    //
+    // EOF is the task end for a held session (`at_task_end` is `true` inside the helper), and the
+    // ending is the last COMPLETED turn's — a session that never answered a frame has none, and
+    // teaches nothing.
+    if let Some((outcome, verified, final_state)) = last_ending {
+        if let Some(write) = write_task_end_lessons(&prep, &outcome, verified, final_state) {
+            // Reported, never fatal: silent when the gate is off (the `None` above).
+            eprintln!("reasoning agent: {}", write.as_str());
+        }
     }
     if relay_abandoned {
         ExitCode::from(1)
@@ -2540,6 +2540,80 @@ pub(crate) fn seed_planner_goal(graph_path: Option<&Path>, prompt: &str) {
             path.display()
         );
     }
+}
+
+/// #640 stage 5: the graph's choice lines, as the lesson rewrite reads them.
+///
+/// Shared by both drivers rather than written twice: a second inline copy is how `-p` and the held
+/// session would come to disagree about what a "choice" is, and the rewrite's input is the thing the
+/// whole stage is measured on. Best-effort — an unpersisted run, a journal that cannot be replayed,
+/// or a graph holding no choices all yield an empty list, which the rewrite renders as "no route was
+/// recorded" rather than as "nothing was tried".
+///
+/// **Load-bearing: this call opens and reads the journal.** A caller must therefore test the
+/// reasoning gate BEFORE reaching it, or a default-off launch would touch a file the run before this
+/// feature never opened — which is exactly the byte-identity claim stage 5 makes.
+fn task_choices(graph_path: Option<&Path>) -> Vec<jack_core::reasoning::ChoiceLine> {
+    graph_path
+        .and_then(|path| jack_graph::Journal::new(path).replay().ok())
+        .map(|graph| {
+            graph
+                .choices()
+                .iter()
+                .map(jack_core::reasoning::ChoiceLine::from_record)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #640 stage 5: **the one end-of-task lesson write**, called by both drivers.
+///
+/// The `-p` driver and the held session reach the end of a task from two different places, and
+/// before this helper only the first one wrote. That made the stage inert on the driver the
+/// benchmark actually runs (`--input-format stream-json` → [`run_held`], see
+/// `bench/tbench2-adapter/jack_agent.py`), so a measured arm could report "the agent learned
+/// nothing" while the write path was never entered once.
+///
+/// ## The two gate tests, in this order
+///
+/// 1. `prep.reasoning` is `None` only when the window could not be armed at all — then there is
+///    nothing to write with and the answer is `None`, not a skip: an absent window is not a
+///    decision by the switch.
+/// 2. `settings().is_on()` is the switch itself, tested **here** and again inside
+///    `record_task_end`. The second test is load-bearing: [`task_choices`] replays the graph
+///    journal, so without it a default-off run would still open and read a file the run before this
+///    feature never touched. An ordinary launch must touch nothing.
+///
+/// `at_task_end` is `true` for both callers because in each one the process end IS the task end:
+/// `-p` is one task, and a held session's ending is its stdin EOF. `rewrites_this_task` is 0
+/// because either driver rewrites at most once, here — the trigger's own cap.
+///
+/// The returned [`jack_core::reasoning::LessonWrite`] is for the caller's line and is never fatal:
+/// a lesson write is an optimisation, and a store fault must not fail the run it was learning from.
+fn write_task_end_lessons(
+    prep: &Prepared,
+    outcome: &TurnOutcome,
+    verified: bool,
+    final_state: String,
+) -> Option<jack_core::reasoning::LessonWrite> {
+    prep.reasoning
+        .as_ref()
+        .filter(|window| window.settings().is_on())
+        .map(|window| {
+            window.record_task_end(
+                jack_core::reasoning::run_kind_from_env(),
+                outcome,
+                verified,
+                true,
+                0,
+                final_state,
+                // A wall with no measured waste answers `not counted` rather than `0`: neither
+                // driver counts a route, and a rendered `0` would read as "nothing was wasted",
+                // which a failed run cannot claim.
+                "not counted".to_string(),
+                task_choices(prep.graph_path.as_deref()),
+            )
+        })
 }
 
 /// Everything a session needs, wired once and reused across its turns.

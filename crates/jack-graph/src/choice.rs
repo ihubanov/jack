@@ -1493,11 +1493,17 @@ pub struct ChoiceRecord {
     /// say why. An abstention already had a word for itself (`abstained` + `abstain_reason`); the
     /// inert choice is the case that had none.
     ///
-    /// The value is one of [`Self::INERT_CODES`]: a code rather than a sentence
-    /// because a harness aggregates on it, and the count it aggregates is what the next A/B reads.
-    /// Written on **every** record, unconditionally — with the recording behind a switch the next
-    /// run would report the number only when that switch was on, which defeats the point of
-    /// measuring dilution.
+    /// The value is one of [`Self::INERT_CODES`], or a code established outside this crate: a code
+    /// rather than a sentence because a harness aggregates on it, and the count it aggregates is
+    /// what the next A/B reads. Written on **every** record, unconditionally — with the recording
+    /// behind a switch the next run would report the number only when that switch was on, which
+    /// defeats the point of measuring dilution.
+    ///
+    /// `INERT_CODES` is the closed set of codes this **substrate** can establish. A cause only the
+    /// caller knows — #640's `directive-unanswered`, where the calls left the process and nothing
+    /// came back — is written as-is by the core that observed it rather than forced into one of the
+    /// seven, because none of them is true: it was neither "nothing relevant" nor a decision
+    /// declined, and remapping it would have made a dead endpoint read as a declining lesson set.
     pub inert_reason: Option<String>,
 }
 
