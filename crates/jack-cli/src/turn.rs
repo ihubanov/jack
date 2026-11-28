@@ -8328,7 +8328,7 @@ mod lessons_root_tests {
             LessonsRootSource::ConfigHome.as_str(),
         ];
         assert_eq!(words, ["settings-key", "env", "config-home"]);
-        let mut sorted = words;
+        let mut sorted = words.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), 3, "the three words are distinct: {words:?}");
