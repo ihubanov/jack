@@ -3791,7 +3791,9 @@ impl Agent {
     /// S3 gets S3's behaviour byte for byte until this is called. `false` is a no-op on an unarmed
     /// agent, so a single call site can set it unconditionally from the resolved switch.
     #[must_use]
-    pub fn with_companion_interrupt(mut self, armed: bool) -> Self {
+    pub fn with_companion_interrupt(self, armed: bool) -> Self {
+        // No `mut self`: the desk is behind an `Arc`, and `arm_interrupt` mutates the desk rather
+        // than the agent's own binding — so the stage is armed in place and the agent returned.
         if let Some(desk) = self.companion_steer.as_ref() {
             desk.arm_interrupt(armed);
         }
