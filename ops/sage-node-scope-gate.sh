@@ -147,9 +147,11 @@ judge() { # judge <label> <sentinel-file> <proc-root>
         esac
     fi
     CHECKS_RUN=$((CHECKS_RUN + 1))
-    # The unit-name shape is fixed (`node_scope_unit_name`): prefix, a 16-digit install id, `.scope`.
-    if ! printf '%s' "$scope" | grep -Eq '^jack-sage-node-[0-9a-f]{16}\.scope$'; then
-        say "$label: 1/3 scope: '$scope' is not a Jack node scope unit (expected jack-sage-node-<16 hex>.scope)"
+    # The unit-name shape is fixed (`node_scope_unit_name`): prefix, a 16-digit install id, then the
+    # per-start millisecond stamp (#749 — a start must be able to reuse an install's prefix while a
+    # stopped unit still holds its exact old name), then `.scope`.
+    if ! printf '%s' "$scope" | grep -Eq '^jack-sage-node-[0-9a-f]{16}-[0-9]+-[0-9]+\.scope$'; then
+        say "$label: 1/3 scope: '$scope' is not a Jack node scope unit (expected jack-sage-node-<16 hex>-<start stamp>-<seq>.scope)"
         return 1
     fi
 
@@ -239,7 +241,7 @@ do_self_test() {
     # shellcheck disable=SC2064  # single quotes are the POINT: expand at exit, from global scope.
     trap "rm -rf '$SELFTEST_TMP'" EXIT
     local tmp="$SELFTEST_TMP"
-    local good_unit="jack-sage-node-0123456789abcdef.scope"
+    local good_unit="jack-sage-node-0123456789abcdef-1700000000000000000-7.scope"
     local home="$tmp/home"
     mkdir -p "$home"
 
