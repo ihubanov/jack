@@ -1298,6 +1298,8 @@ async fn run(cli: Cli) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+        // #628: the roster is a dump OF the roots, so its unsupported kinds are refused too.
+        plugin_cmd::report_unconsumed(&cli.plugin_dir);
         return dump::agent_roster(&cli.plugin_dir);
     }
     // #172/#158/#280: a top-level COMMAND with `--plugin-dir` REFUSES — and this guard must sit
@@ -1329,6 +1331,21 @@ async fn run(cli: Cli) -> ExitCode {
         )));
         roots
     };
+    // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The
+    // sentences go to stderr (stdout stays the dump/JSON contract) and the exit status is untouched
+    // — the root's supported payloads still loaded.
+    //
+    // `command.is_none()` is exactly "the roots are consumed": a session (a `-p` turn or the TUI),
+    // and every `--dump-*` with them, since those are top-level flags carrying no subcommand. Every
+    // subcommand has already refused the flag above, so one here would only restate that; `agents`
+    // is the single exception and reports against `--plugin-dir` itself, before `roots` exists.
+    //
+    // Installed roots are counted too: `--plugin-dir` is not the only source, and an installed
+    // plugin's unsupported kind is just as unread as a flagged one's.
+    if cli.command.is_none() {
+        plugin_cmd::report_unconsumed(&roots);
+    }
+
     // #708 (layer 1): Jack's OWN `vitals` command ACTS. It sits BELOW the plugin-dir guard with
     // the other acting arms — it reads config and probes endpoints, and a supplied `--plugin-dir`
     // must still refuse (#280) rather than be silently discarded by an earlier `return`.
