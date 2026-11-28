@@ -12,9 +12,9 @@
 //! as small as the task allows and is spelled out as a list rather than described as a policy:
 //!
 //! * **A repair is tied to one check.** [`Repair::for_check`] is the whole allowlist: a check that
-//!   is not named there is never acted on, however broken. Two repairs are permitted today — a
-//!   managed node respawn and a transcript-vector backfill — and each has its own test. As more are
-//!   earned they are added here, one row at a time.
+//!   is not named there is never acted on, however broken. Three repairs are permitted today — a
+//!   managed node respawn, a managed-judge restart and a transcript-vector backfill — and each has
+//!   its own test. As more are earned they are added here, one row at a time.
 //! * **One attempt per cause, for the life of the process.** A node that dies, is respawned and
 //!   dies again is a different problem from a node that was never up, and a loop of respawns would
 //!   hide it. The cause's attempt is spent on the first try, win or lose ([`AlreadyTried`]).
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn the_allowlist_names_exactly_two_repairs() {
+    fn the_allowlist_names_exactly_three_repairs() {
         // The budget is a feature, not a gap: this test is the tripwire for a repair added without
         // its own test and its own reason.
         assert_eq!(

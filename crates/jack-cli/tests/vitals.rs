@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 7] = [
+const CHECK_IDS: [&str; 8] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -701,9 +701,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Six SKIPs of seven: the 7th, `lesson-store-loads`, joins them because the agent switch is off
-    // in this environment — a check that did not run, reported as a skip rather than a pass.
-    assert_eq!(report["skipped"], json!(6));
+    // Seven SKIPs of eight: the 8th, `binary-not-replaced`, PASSes (nothing swapped the binary), and
+    // `lesson-store-loads` joins the skips because the agent switch is off in this environment — a
+    // check that did not run, reported as a skip rather than a pass.
+    assert_eq!(report["skipped"], json!(7));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
