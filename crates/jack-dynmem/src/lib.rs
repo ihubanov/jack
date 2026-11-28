@@ -78,6 +78,10 @@ pub mod judge;
 /// `judge()` request, local-only and size-capped, written at the transport seam.
 pub mod judge_capture;
 pub mod judge_child;
+/// #696 item 2 — one bounded **deadline** across every judged decision (`JACK_JUDGE_DEADLINE_MS`,
+/// **default OFF**): each site asks for `min` of its own generous budget and the cap, so a judge
+/// that only steers can no longer hold a turn for the full per-call timeout.
+pub mod judge_deadline;
 /// #562 piece B — auto-select the Hunch judge mode per LLM provider (flag
 /// `JACK_JUDGE_PROVIDER_AUTO`, **default OFF**): pure classification, the (a)–(e) decision table,
 /// the provider body/env fragments, and the admission bound the transport consumes.

@@ -588,6 +588,24 @@ pub fn companion_memory_from_env() -> bool {
     companion_memory_enabled(env_first_set(COMPANION_MEMORY_KEYS).as_deref())
 }
 
+/// The switch for **#696 item 2**, a bounded deadline on every judged decision:
+/// `JACK_JUDGE_DEADLINE_MS`.
+///
+/// Each judge site already carries a generous per-call budget (the language guard's is 10 s, the
+/// stop-confirm call 60 s), sized for "a slow judge still deserves to answer" rather than as a
+/// ceiling for a turn. On the operator's block the worst turn spent 34 s inside judgements for a
+/// verdict that only steers, so this arms one ceiling across all of them.
+///
+/// The value is the cap in **milliseconds**. A bare truthy word is also accepted and reads as
+/// `DEFAULT_JUDGE_DEADLINE_MS` (5 s, owned by `jack-dynmem::judge_deadline`) — one character should
+/// mean the feature, not one millisecond. Off is the shipped default and is the exact pre-#696
+/// numbers.
+///
+/// Read **per judgement**, never latched: an environment read is nanoseconds against a call that
+/// costs milliseconds to seconds, and latching would leave no way for a test in a shared binary to
+/// try a second cap.
+pub const JUDGE_DEADLINE_KEYS: &[&str] = &["JACK_JUDGE_DEADLINE_MS"];
+
 /// The switch for **#711 S3**, the companion's **steer** stage: `JACK_COMPANION_STEER`.
 ///
 /// S3 is the first stage that changes what the model is **told**. S1 only observes, and S2's duty

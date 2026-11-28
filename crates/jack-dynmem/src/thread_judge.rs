@@ -48,6 +48,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::judge::{Effort, JudgeConfig, YesNoCheck};
+use crate::judge_deadline::JudgeBudget;
 use crate::thread::{Objective, Pin, ThreadJudge};
 
 /// The probability a check must reach to act: the pin/retire bar (ledger #228 row
@@ -154,12 +155,10 @@ pub fn did_report_back(
     let mut checks = BTreeMap::new();
     checks.insert("report".to_string(), report_back_check());
     let context = json!({ "report": report, "final_message": final_message });
-    let verdict = transport.judge(
-        &context,
-        &checks,
-        Some(Effort::High),
-        REPORT_BACK_TIMEOUT_MS,
-    )?;
+    let budget = JudgeBudget::from_env(REPORT_BACK_TIMEOUT_MS);
+    let verdict = budget.run("report-back", |ms| {
+        transport.judge(&context, &checks, Some(Effort::High), ms)
+    })?;
     report_back_from_verdict(&verdict)
 }
 
@@ -201,12 +200,10 @@ pub fn did_recall_suffice(
     let mut checks = BTreeMap::new();
     checks.insert("sufficiency".to_string(), sufficiency_check());
     let context = json!({ "asked": cue, "recalled": recalled });
-    let verdict = transport.judge(
-        &context,
-        &checks,
-        Some(Effort::High),
-        SUFFICIENCY_TIMEOUT_MS,
-    )?;
+    let budget = JudgeBudget::from_env(SUFFICIENCY_TIMEOUT_MS);
+    let verdict = budget.run("sufficiency", |ms| {
+        transport.judge(&context, &checks, Some(Effort::High), ms)
+    })?;
     sufficiency_from_verdict(&verdict)
 }
 
@@ -451,7 +448,13 @@ pub fn startup_smoke(
     timeout_ms: u64,
 ) -> JudgeHealth {
     let (context, checks) = startup_smoke_check();
-    let verdict = transport.judge(&context, &checks, Some(Effort::High), timeout_ms);
+    // #696 item 2: the caller's ceiling, still bounded by the session deadline when that is armed.
+    // Off, `ms` is the caller's number untouched and the lines below read exactly as before.
+    let budget = JudgeBudget::from_env(timeout_ms);
+    let timeout_ms = budget.ms;
+    let verdict = budget.run("startup-smoke", |ms| {
+        transport.judge(&context, &checks, Some(Effort::High), ms)
+    });
     if verdict
         .as_ref()
         .is_some_and(|verdict| verdict.get("smoke").is_some())
@@ -631,9 +634,11 @@ impl ThreadJudge for HttpThreadJudge {
         checks.insert("pin".to_string(), pin_check());
         checks.insert("switch".to_string(), switch_check());
         let context = json!({ "turn": turn_text });
-        let r = self
-            .transport
-            .judge(&context, &checks, Some(Effort::High), PIN_TIMEOUT_MS)?;
+        let budget = JudgeBudget::from_env(PIN_TIMEOUT_MS);
+        let r = budget.run("objective", |ms| {
+            self.transport
+                .judge(&context, &checks, Some(Effort::High), ms)
+        })?;
         // A judge that did not answer the pin check is a fail-open no-op: nothing is pinned.
         let pin_yes = *r.get("pin")?;
         // An unanswered switch check is treated as "no switch" — conservative: it never retires.
@@ -652,9 +657,10 @@ impl ThreadJudge for HttpThreadJudge {
             checks.insert(p.id.clone(), retire_check(&p.text));
         }
         let context = json!({ "turn": turn_text });
-        let r = self
-            .transport
-            .judge(&context, &checks, None, RETIRE_TIMEOUT_MS)?;
+        let budget = JudgeBudget::from_env(RETIRE_TIMEOUT_MS);
+        let r = budget.run("retire", |ms| {
+            self.transport.judge(&context, &checks, None, ms)
+        })?;
         Some(retired_from_verdicts(&r, existing))
     }
 
@@ -665,9 +671,11 @@ impl ThreadJudge for HttpThreadJudge {
         let mut checks = BTreeMap::new();
         checks.insert("head".to_string(), head_check());
         let context = json!({ "turn": turn_text });
-        let r = self
-            .transport
-            .judge(&context, &checks, Some(Effort::High), PIN_TIMEOUT_MS)?;
+        let budget = JudgeBudget::from_env(PIN_TIMEOUT_MS);
+        let r = budget.run("head-classify", |ms| {
+            self.transport
+                .judge(&context, &checks, Some(Effort::High), ms)
+        })?;
         Some(*r.get("head")? >= JUDGE_BAR)
     }
 }
