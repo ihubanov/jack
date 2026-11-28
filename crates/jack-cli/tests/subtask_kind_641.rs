@@ -235,9 +235,14 @@ fn every_written_subtask_carries_a_kind_from_the_closed_set() {
 
     // Index the written subtasks by content, so a missing or extra record is a distinct failure
     // from a wrong kind.
+    //
+    // Only `todo-` ids are counted. The graph pilot is ON by default, so the planner or the #612
+    // pool may write `Subtask` nodes of their own (`plan-…` ids) and an exact count over ALL
+    // subtasks would fail for a reason that has nothing to do with the write-through. `todo-` is
+    // the only prefix `TodoWrite` mints, so it is exactly the set this test is about.
     let written: Vec<(String, Option<String>)> = graph
         .nodes()
-        .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
+        .filter(|node| node.kind == jack_graph::NodeKind::Subtask && node.id.starts_with("todo-"))
         .map(|node| {
             (
                 node.fields["content"]
