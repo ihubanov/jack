@@ -853,6 +853,43 @@ fact-promotion-gate:
   script:
     - bash conformance/ab/fact-promotion/gate.sh
 
+# The FLAG-GATED A/B INSTRUMENT gate. `conformance/ab/flag-gated/gate.sh` has existed since the
+# harness landed and NO job ran it — the exact #194 failure mode, and the reason this is here: a
+# gate that runs nowhere is not a gate, and the scoring discipline it asserts (one variable, an
+# unmeasured observation is never a zero, an unactivated arm is never a measured zero) could rot
+# silently with every MR still green.
+#
+# Like the fact-promotion job above, this validates the INSTRUMENT and never an arm: no binary,
+# no node, no model, no judge. `gate.sh`'s closing line says so on purpose.
+#
+# It covers BOTH shipped arms plus the harness itself: the self-test (schema, the one-variable
+# invariant INCLUDING the #711 three-switch group, fold reachability, the statistics pinned by
+# hand, the verdict logic), fixture integrity for every corpus, the #456 extractor replay, the
+# #711 extractor replay, dry-run determinism, the group invariant end to end off a real dry run's
+# env-diff, a negative control proving `verify-fixture` can fire, and the publish exclusion.
+#
+# Pure python3 + bash, sub-second, no compilation (python3 is in rust:1-bookworm; nothing is
+# installed). `changes:` rather than always-on: it reads only its own directory and the exclusion
+# list. Every `crates/` path the two arms read is listed, because a counter renamed in the tree
+# must re-run the replay that would catch it. `.gitlab-ci.yml` is listed because editing the job
+# must re-run the job.
+flag-gated-gate:
+  image: rust:1-bookworm
+  stage: lint
+  cache: { key: "flag-gated-gate", paths: [] }
+  rules:
+    - changes:
+        - "conformance/ab/flag-gated/**/*"
+        - "crates/jack-tui/src/stream_json.rs"
+        - "crates/jack-cli/src/turn.rs"
+        - "crates/jack-core/src/companion.rs"
+        - "crates/jack-core/src/companion_steer.rs"
+        - "crates/jack-core/src/agent.rs"
+        - "ops/publish-exclude.txt"
+        - ".gitlab-ci.yml"
+  script:
+    - bash conformance/ab/flag-gated/gate.sh
+
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
 # by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
