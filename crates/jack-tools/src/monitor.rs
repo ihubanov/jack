@@ -491,12 +491,21 @@ impl Tool for MonitorTool {
                 return Outcome::error(err);
             }
         }
+        // #689: the same spawn/exit gate `Bash` takes. `track_group` below is what makes the group
+        // visible to the exit path, so the fork-to-register window is identical here — a `^D` in it
+        // would miss the script and leave it running past Jack.
+        #[cfg(unix)]
+        let spawning = crate::bash::spawn_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut child = match command_builder.spawn() {
             Ok(child) => child,
             Err(err) => return Outcome::error(format!("Monitor: failed to start `sh`: {err}")),
         };
         #[cfg(unix)]
         crate::bash::track_group(child.id());
+        #[cfg(unix)]
+        drop(spawning);
         #[cfg(unix)]
         let process_group = Some(child.id());
         #[cfg(not(unix))]
