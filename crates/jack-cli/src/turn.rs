@@ -190,6 +190,57 @@ pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf 
     config_home.join(jack_core::reasoning::LESSONS_DIR)
 }
 
+/// Which precedence arm supplied this run's lesson directory (#704 gap 2).
+///
+/// The chain has **three** arms, not two, so "did it come from the env var or the default" is not a
+/// boolean an operator can act on: a `lessons` **settings key** outranks `JACK_LESSONS_DIR`, and a
+/// line reporting only "not the default" would hide which of the two named paths won. Naming the arm
+/// is the difference between a log that proves the mount was USED and one that proves a variable was
+/// SET — the #640 smoke could only get the latter, by reading `/proc/<pid>/environ` in the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LessonsRootSource {
+    /// The `lessons` settings key — the highest arm.
+    Settings,
+    /// `JACK_LESSONS_DIR`.
+    Env,
+    /// The config home's own `lessons/` — the pre-existing default.
+    ConfigHome,
+}
+
+impl LessonsRootSource {
+    /// The word this arm is reported as.
+    ///
+    /// Matched to the names an operator actually writes (the settings key `lessons`, the variable
+    /// `JACK_LESSONS_DIR`, the config home) so a log line and a launch are read in one vocabulary,
+    /// and `grep 'from=env'` finds every run that took the env arm without parsing anything.
+    #[must_use]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Settings => "settings-key",
+            Self::Env => "env",
+            Self::ConfigHome => "config-home",
+        }
+    }
+}
+
+/// This run's lesson directory, **which arm chose it**, and the relative spelling it was given
+/// (#704 gap 2).
+///
+/// A named struct rather than a tuple: all three parts are `PathBuf`-shaped or path-adjacent, so a
+/// positional return would let a caller pass `relative` where `dir` was meant and log a
+/// workspace-relative path as though it were the absolute one the store opened.
+#[derive(Debug, Clone)]
+pub(crate) struct LessonsRoot {
+    /// The absolute directory the store is opened on.
+    pub(crate) dir: PathBuf,
+    /// The arm that chose it.
+    pub(crate) source: LessonsRootSource,
+    /// The path exactly as the settings key or variable wrote it, when that path was **relative**
+    /// and therefore joined onto the workspace. `None` for an absolute named path and for the
+    /// config-home arm, which was never written down anywhere.
+    pub(crate) relative: Option<PathBuf>,
+}
+
 /// The lesson directory for **this run** (#640 stage 4).
 ///
 /// Precedence: the `lessons` settings key, else `JACK_LESSONS_DIR`, else [`lessons_root`].
@@ -204,26 +255,105 @@ pub(crate) fn lessons_root(config_home: &std::path::Path) -> std::path::PathBuf 
 /// A **relative** path resolves against the workspace rather than the config home: the harness names
 /// its mount relative to the tree it runs in, and resolving it against `~/.jack` would silently
 /// point at a directory nobody mounted.
+///
+/// Delegates to [`resolve_lessons_root`] rather than resolving a second time, so the directory the
+/// store opens and the directory #704 reports are ONE value and cannot drift apart.
 pub(crate) fn run_lessons_root(
     cwd: &std::path::Path,
     config_home: &std::path::Path,
 ) -> std::path::PathBuf {
+    resolve_lessons_root(cwd, config_home).dir
+}
+
+/// The resolved lesson directory together with the arm that produced it (#704 gap 2).
+#[must_use]
+pub(crate) fn resolve_lessons_root(
+    cwd: &std::path::Path,
+    config_home: &std::path::Path,
+) -> LessonsRoot {
     let configured = {
         let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
         jack_config::lessons_setting(&layers)
     };
     let env = jack_config::env_first_set(jack_config::LESSONS_DIR_KEYS);
-    match configured.or(env) {
-        Some(dir) => {
-            let path = std::path::PathBuf::from(dir.trim());
-            if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
+    choose_lessons_root(configured, env, cwd, config_home)
+}
+
+/// The arm selection over an **injected** settings value and env value.
+///
+/// Split from [`resolve_lessons_root`] because the precedence is the part that must be tested, and a
+/// test that drove the shipped resolver would have to set a process variable (racy against every
+/// other test in the binary) and write a settings file into a directory it does not own. Every arm
+/// is reachable here with no filesystem and no environment.
+fn choose_lessons_root(
+    configured: Option<String>,
+    env: Option<String>,
+    cwd: &std::path::Path,
+    config_home: &std::path::Path,
+) -> LessonsRoot {
+    let (named, source) = match (configured, env) {
+        (Some(dir), _) => (dir, LessonsRootSource::Settings),
+        (None, Some(dir)) => (dir, LessonsRootSource::Env),
+        (None, None) => {
+            return LessonsRoot {
+                dir: lessons_root(config_home),
+                source: LessonsRootSource::ConfigHome,
+                relative: None,
             }
         }
-        None => lessons_root(config_home),
+    };
+    // Trimmed before the absolute/relative test: `" /srv/lessons"` is not absolute (it starts with
+    // a space), so an untrimmed padded path would be joined onto the workspace and the run would
+    // read an empty directory — a cold start caused by a stray newline in a settings file.
+    let path = PathBuf::from(named.trim());
+    if path.is_absolute() {
+        LessonsRoot {
+            dir: path,
+            source,
+            relative: None,
+        }
+    } else {
+        LessonsRoot {
+            dir: cwd.join(&path),
+            source,
+            relative: Some(path),
+        }
     }
+}
+
+/// The startup line reporting the resolved lesson directory (#704 gap 2).
+///
+/// One line, `key=value` fields, on the same `jack: reasoning: ` prefix every other reasoning
+/// diagnostic carries, so a smoke trial's single grep finds it. It names the **absolute** directory
+/// the store will open (`dir=`), the arm that chose it (`from=`), and — when the run was given a
+/// relative path — the spelling it was given (`relative=`), because the join is the step that can
+/// silently land somewhere nobody mounted.
+///
+/// A pure function of the resolved values, so its exact shape is pinned without a store, a settings
+/// file, or a directory that exists.
+#[must_use]
+fn lessons_root_line(root: &LessonsRoot) -> String {
+    format!(
+        "jack: reasoning: lessons: dir={} from={} relative={}",
+        root.dir.display(),
+        root.source.as_str(),
+        root.relative
+            .as_deref()
+            .map_or_else(|| "-".to_string(), |raw| raw.display().to_string()),
+    )
+}
+
+/// Emit the line for a resolved lesson directory (#704 gap 2).
+///
+/// Gated by the debug sink itself: `jack_provider::debug::log` is a no-op when no
+/// `--debug`/`--debug-file` installed one, so an ordinary launch writes nothing and stdout, stderr
+/// and every frame stay byte-identical to a run without it.
+///
+/// Called from [`reasoning_window`] — the one seam every driver reaches (`-p`, the held
+/// `stream-json` session, the interactive host) — so there is no per-driver call site to keep in
+/// step and the line cannot describe a path the store did not open.
+fn log_lessons_root(root: &LessonsRoot) {
+    jack_provider::debug::log(&lessons_root_line(root));
 }
 
 /// The `(project, role)` a run reads its lessons under (#640).
@@ -281,10 +411,15 @@ pub(crate) fn reasoning_scope(
 /// returns before reading the store when the gate is off — so there is one code path here, not two
 /// that could diverge.
 ///
-/// The store is the durable [`jack_core::reasoning::LessonFileStore`] under the config home, so a
-/// seed placed by hand or by an adapter is what the run reads. A store that cannot be opened is not
-/// fatal: lessons are an optimisation, and a session that refused to start because a lessons
-/// directory was unreadable would be a worse failure than a session with no lessons.
+/// The store is the durable [`jack_core::reasoning::LessonFileStore`] at the directory
+/// [`resolve_lessons_root`] names — **not** unconditionally under the config home: a settings key or
+/// `JACK_LESSONS_DIR` moves it, which is what lets a batch mount one directory into every trial. A
+/// seed placed by hand or by an adapter at that path is what the run reads, and since #704 gap 2 the
+/// run writes a startup line naming the resolved directory and the arm that chose it, so "which
+/// directory did this run read" is answerable from the debug log instead of guessed from the
+/// environment. A store that cannot be opened is not fatal: lessons are an optimisation, and a
+/// session that refused to start because a lessons directory was unreadable would be a worse failure
+/// than a session with no lessons.
 pub(crate) fn reasoning_window(
     provider: Arc<dyn Provider>,
     model: impl Into<String>,
@@ -293,13 +428,16 @@ pub(crate) fn reasoning_window(
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let scope = reasoning_scope(&cwd, config_home);
+    let lessons = resolve_lessons_root(&cwd, config_home);
+    // #704 gap 2: say WHERE this run reads before any decision does. Emitted here — the one seam
+    // every driver reaches — and only when the debug sink is installed, so the line reports the
+    // same value the store is opened with and an ordinary launch stays silent.
+    log_lessons_root(&lessons);
     Some(jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(
-            run_lessons_root(&cwd, config_home),
-        )),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons.dir)),
         scope,
         settings,
     ))
@@ -2544,28 +2682,150 @@ pub(crate) fn seed_planner_goal(graph_path: Option<&Path>, prompt: &str) {
     }
 }
 
-/// #640 stage 5: the graph's choice lines, as the lesson rewrite reads them.
+/// #640 stage 5 / #704: the end-of-task view of the journal, read **once**.
+///
+/// Two facts are needed at the same seam and both come from the same replay: the choice lines the
+/// lesson rewrite reads (stage 5), and the inert-consult tally the summary reports (#704). Replaying
+/// twice would double the read and, worse, let the two disagree if the journal moved between them —
+/// so one `replay()` feeds both, and the summary cannot describe a different run than the rewrite
+/// was handed.
 ///
 /// Shared by both drivers rather than written twice: a second inline copy is how `-p` and the held
 /// session would come to disagree about what a "choice" is, and the rewrite's input is the thing the
 /// whole stage is measured on. Best-effort — an unpersisted run, a journal that cannot be replayed,
-/// or a graph holding no choices all yield an empty list, which the rewrite renders as "no route was
-/// recorded" rather than as "nothing was tried".
+/// or a graph holding no choices all yield [`TaskGraphFacts::default`], which the rewrite renders
+/// as "no route was recorded" rather than as "nothing was tried".
 ///
-/// **Load-bearing: this call opens and reads the journal.** A caller must therefore test the
-/// reasoning gate BEFORE reaching it, or a default-off launch would touch a file the run before this
-/// feature never opened — which is exactly the byte-identity claim stage 5 makes.
-fn task_choices(graph_path: Option<&Path>) -> Vec<jack_core::reasoning::ChoiceLine> {
-    graph_path
-        .and_then(|path| jack_graph::Journal::new(path).replay().ok())
-        .map(|graph| {
-            graph
-                .choices()
+/// **Load-bearing: this opens and reads the journal.** A caller must therefore test the reasoning
+/// gate BEFORE reaching it (see [`write_task_end_lessons`]), or a default-off launch would touch a
+/// file the run before this feature never opened — which is exactly the byte-identity claim stage 5
+/// makes.
+fn task_graph_facts(graph_path: Option<&Path>) -> TaskGraphFacts {
+    let replayed = graph_path.and_then(|path| jack_graph::Journal::new(path).replay().ok());
+    let Some(graph) = replayed else {
+        return TaskGraphFacts::default();
+    };
+    TaskGraphFacts {
+        choices: graph
+            .choices()
+            .iter()
+            .map(jack_core::reasoning::ChoiceLine::from_record)
+            .collect(),
+        inert: Some(graph.inert_counts()),
+    }
+}
+
+/// What the end-of-task replay yields (#704): the rewrite's input and the summary's tally.
+///
+/// `Default` is the "could not read the journal" value, and its `inert` is deliberately `None`
+/// rather than an all-zero tally. Zeroes render as `inert=0/0`, which reads as "this arm consulted
+/// nothing and diluted nothing"; `None` renders as `inert=unreadable`, which is the truth. The two
+/// are indistinguishable from outside the process today, which is the defect #704 was filed for.
+#[derive(Default)]
+struct TaskGraphFacts {
+    /// The choice lines the lesson rewrite reads (§640 stage 5).
+    choices: Vec<jack_core::reasoning::ChoiceLine>,
+    /// The inert-consult tally (#640 note 36788), or `None` when the journal could not be replayed.
+    ///
+    /// `None` and not an all-zero [`jack_graph::InertCounts`], because the derive's zero would
+    /// render as `inert=0/0` — "this arm consulted nothing and diluted nothing" — where the truth
+    /// is that the journal was never read. The distinction is the whole point of the field.
+    inert: Option<jack_graph::InertCounts>,
+}
+
+/// #704: **the one end-of-task summary line**, rendered as plain `key=value` fields.
+///
+/// Issue #704's first gap: the reasoning module made no diagnostic call at all, so from a container
+/// "the agent was armed and found nothing" and "the agent never ran" produced the same log. This is
+/// the line that tells them apart, and it names every switch a #640 smoke trial is supposed to prove
+/// reached the process: the run kind, the steer register, whether the turn verified, what the lesson
+/// write did, the decision counters the loop itself wrote, and how much of the run's consulting was
+/// inert.
+///
+/// ## Why the gate-off case is a silence, and why that is the evidence
+///
+/// An off arm reaches neither line: [`write_task_end_lessons`] tests the switch **before** it reads
+/// the journal or renders anything, so a default-off launch touches nothing and writes nothing —
+/// stage 5's byte-identity claim, intact. That silence is what makes the positive arm *evidence*
+/// rather than decoration: the same run with the gate off still has a debug file (holding the
+/// startup line), so the ABSENCE of a summary proves the line came from the reasoning path and not
+/// from `--debug` merely being on. The negative twin in `reasoning_decision_log_704` is that arm.
+///
+/// A pure function of its arguments so the line's exact shape is testable without a `Prepared`, a
+/// provider, a store or a journal — which is what keeps this cheap to pin.
+///
+/// Eight arguments, and every one of them is a separate fact the line must report. Bundling them
+/// into a struct would move the same eight fields behind a name without making the call harder to
+/// read, and the unit test would then build the bundle instead of passing what it means to assert.
+#[allow(clippy::too_many_arguments)]
+fn task_end_summary(
+    kind: jack_core::reasoning::RunKind,
+    steer: jack_core::reasoning::SteerMode,
+    verified: bool,
+    write: &jack_core::reasoning::LessonWrite,
+    tally: jack_core::reasoning::DecisionTally,
+    inert: Option<&jack_graph::InertCounts>,
+    choices: usize,
+    scope: &jack_core::reasoning::LessonScope,
+) -> String {
+    let generation = match write.stored_generation() {
+        Some(number) => number.to_string(),
+        None => "-".to_string(),
+    };
+    // `-` rather than `0`, for the same reason as `generation`: a run that stored nothing must not
+    // report that it stored an empty set.
+    let lessons_written = match write.stored_lessons() {
+        Some(number) => number.to_string(),
+        None => "-".to_string(),
+    };
+    // A run that reaches here IS armed (see the caller), so the journal fields always describe a
+    // read. `None` is the journal that could not be replayed, and it says `unreadable` rather than a
+    // flattering `0/0` — "consulted nothing" and "was never read" must not render the same.
+    let choices_word = choices.to_string();
+    let mut inert_word = "unreadable".to_string();
+    let mut share_word = "-".to_string();
+    let mut reasons = "-".to_string();
+    if let Some(counts) = inert {
+        inert_word = format!("{}/{}", counts.inert, counts.consults);
+        if let Some(percent) = counts.share() {
+            share_word = format!("{:.0}%", percent * 100.0);
+        }
+        if !counts.by_reason.is_empty() {
+            reasons = counts
+                .by_reason
                 .iter()
-                .map(jack_core::reasoning::ChoiceLine::from_record)
-                .collect()
-        })
-        .unwrap_or_default()
+                .map(|(reason, count)| format!("{reason}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    format!(
+        // One line, single-spaced: a smoke trial greps these `key=value` fields, and a collapsed
+        // continuation would put a run of blanks inside the line it greps. The counters are the
+        // `Arc` the loop wrote into, so `consulted=1` here and `kind=consulted` on the decision line
+        // are ONE reading of one counter, which is the whole claim the seeded arm makes.
+        "jack: reasoning: turn-summary kind={} steer={} verified={} consults={} consulted={} \
+         declined={} abandoned={} store_failed={} steers={} lessons_written={} write={} \
+         generation={} choices={} inert={} share={} reasons={} scope={} role={}",
+        kind.as_str(),
+        steer.as_str(),
+        verified,
+        tally.consults,
+        tally.consulted,
+        tally.declined,
+        tally.abandoned,
+        tally.store_failed,
+        tally.steers,
+        lessons_written,
+        write.as_str(),
+        generation,
+        choices_word,
+        inert_word,
+        share_word,
+        reasons,
+        scope.domain,
+        scope.role,
+    )
 }
 
 /// #640 stage 5: **the one end-of-task lesson write**, called by both drivers.
@@ -2582,7 +2842,7 @@ fn task_choices(graph_path: Option<&Path>) -> Vec<jack_core::reasoning::ChoiceLi
 ///    nothing to write with and the answer is `None`, not a skip: an absent window is not a
 ///    decision by the switch.
 /// 2. `settings().is_on()` is the switch itself, tested **here** and again inside
-///    `record_task_end`. The second test is load-bearing: [`task_choices`] replays the graph
+///    `record_task_end`. The second test is load-bearing: [`task_graph_facts`] replays the graph
 ///    journal, so without it a default-off run would still open and read a file the run before this
 ///    feature never touched. An ordinary launch must touch nothing.
 ///
@@ -2592,30 +2852,56 @@ fn task_choices(graph_path: Option<&Path>) -> Vec<jack_core::reasoning::ChoiceLi
 ///
 /// The returned [`jack_core::reasoning::LessonWrite`] is for the caller's line and is never fatal:
 /// a lesson write is an optimisation, and a store fault must not fail the run it was learning from.
+///
+/// #704: this helper is also the ONE emitter of the end-of-task summary, for the same reason the
+/// write itself is shared — two emitters would eventually disagree about which switches were armed.
+/// The line goes to the debug sink (silent unless `--debug`/`--debug-file` installed), so stdout,
+/// stderr and every frame stay byte-identical to a run without it.
 fn write_task_end_lessons(
     prep: &Prepared,
     outcome: &TurnOutcome,
     verified: bool,
     final_state: String,
 ) -> Option<jack_core::reasoning::LessonWrite> {
-    prep.reasoning
-        .as_ref()
-        .filter(|window| window.settings().is_on())
-        .map(|window| {
-            window.record_task_end(
-                jack_core::reasoning::run_kind_from_env(),
-                outcome,
-                verified,
-                true,
-                0,
-                final_state,
-                // A wall with no measured waste answers `not counted` rather than `0`: neither
-                // driver counts a route, and a rendered `0` would read as "nothing was wasted",
-                // which a failed run cannot claim.
-                "not counted".to_string(),
-                task_choices(prep.graph_path.as_deref()),
-            )
-        })
+    let window = prep.reasoning.as_ref()?;
+    // Tested FIRST, before the journal is touched and before a line is rendered: an off arm reads
+    // nothing and says nothing, so a default-off launch stays byte-identical (see the docs).
+    if !window.settings().is_on() {
+        return None;
+    }
+    let settings = window.settings();
+    // Resolved once so the arm the write used and the arm the line names are the same value.
+    let kind = jack_core::reasoning::run_kind_from_env();
+    let facts = task_graph_facts(prep.graph_path.as_deref());
+    // Counted BEFORE the vec is moved into the rewrite, so the line describes the input it was
+    // actually given rather than a second reading of the journal.
+    let choices = facts.choices.len();
+    let write = window.record_task_end(
+        kind,
+        outcome,
+        verified,
+        true,
+        0,
+        final_state,
+        // A wall with no measured waste answers `not counted` rather than `0`: neither driver
+        // counts a route, and a rendered `0` would read as "nothing was wasted", which a failed run
+        // cannot claim.
+        "not counted".to_string(),
+        facts.choices,
+    );
+    jack_provider::debug::log(&task_end_summary(
+        kind,
+        settings.steer,
+        verified,
+        &write,
+        // The SAME `Arc` the loop consulted into, read at the end: this is what makes
+        // `consulted=N` a statement about the run rather than a second, separate count.
+        window.decision_counters().tally(),
+        facts.inert.as_ref(),
+        choices,
+        window.scope(),
+    ));
+    Some(write)
 }
 
 /// Everything a session needs, wired once and reused across its turns.
@@ -7768,5 +8054,283 @@ mod config_eager_tests {
             "a path to the config is read, not treated as JSON"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod task_end_summary_tests {
+    //! #704: the end-of-task summary names the switches that reached the process, and never claims
+    //! a journal read it did not make.
+    use super::task_end_summary;
+    use jack_core::reasoning::{
+        DecisionTally, LessonScope, LessonSkip, LessonWrite, RunKind, SteerMode,
+    };
+
+    /// The scope every assertion below is read under, named once so the line's `scope=`/`role=`
+    /// fields are checked against a value rather than against the renderer's own formatting.
+    fn scope() -> LessonScope {
+        LessonScope {
+            project: "jack".into(),
+            role: "actor".into(),
+            domain: "recovery".into(),
+        }
+    }
+
+    #[test]
+    fn the_summary_says_which_switches_reached_the_process() {
+        let write = LessonWrite::Stored {
+            generation: 4,
+            rung: 0,
+            adopted: true,
+            lessons: 3,
+        };
+        let tally = DecisionTally {
+            consults: 2,
+            consulted: 1,
+            declined: 1,
+            abandoned: 0,
+            store_failed: 0,
+            steers: 1,
+        };
+        let line = task_end_summary(
+            RunKind::Training,
+            SteerMode::Advise,
+            true,
+            &write,
+            tally,
+            None,
+            7,
+            &scope(),
+        );
+        assert!(
+            line.starts_with("jack: reasoning: turn-summary "),
+            "the prefix is what a smoke trial greps for: {line}"
+        );
+        for field in [
+            "kind=training",
+            "steer=advise",
+            "verified=true",
+            "write=stored",
+            "generation=4",
+            // The COUNT of lessons, not the generation number: a second rewrite can number
+            // generation 7 while adding one lesson, so the two must not be confused.
+            "lessons_written=3",
+            "consults=2",
+            "consulted=1",
+            "declined=1",
+            "abandoned=0",
+            "store_failed=0",
+            "steers=1",
+            "choices=7",
+            "inert=unreadable",
+            "scope=recovery",
+            "role=actor",
+        ] {
+            assert!(line.contains(field), "missing {field} in {line}");
+        }
+        assert!(!line.contains('\n'), "one line per task end: {line}");
+    }
+
+    /// A run that STORED NOTHING reports `-` for the generation and the count, never a `0` that
+    /// would read as "stored an empty set".
+    #[test]
+    fn a_run_that_stored_nothing_reports_no_generation_and_no_count() {
+        let write = LessonWrite::Skipped(LessonSkip::TriggerSilent);
+        let line = task_end_summary(
+            RunKind::Training,
+            SteerMode::Order,
+            false,
+            &write,
+            DecisionTally::default(),
+            None,
+            0,
+            &scope(),
+        );
+        for field in [
+            "write=trigger-silent",
+            "generation=-",
+            "lessons_written=-",
+            // Every counter is present even at zero: an armed run that never consulted must report
+            // `consults=0`, not omit the field, or a harness cannot tell it from a missing line.
+            "consults=0",
+            "consulted=0",
+            "steers=0",
+        ] {
+            assert!(line.contains(field), "missing {field} in {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lessons_root_tests {
+    //! #704 gap 2: the resolved lesson directory, the arm that chose it, and the line that says so.
+    //!
+    //! The precedence is tested through [`choose_lessons_root`] rather than
+    //! [`resolve_lessons_root`] on purpose: the shipped resolver reads the process environment and
+    //! the settings layers on disk, so a test that drove it would have to set a variable (racy
+    //! against every other test in the binary) and write a settings file into a directory it does
+    //! not own. The injected form reaches all three arms with neither.
+    use std::path::PathBuf;
+
+    use super::{choose_lessons_root, lessons_root_line, LessonsRoot, LessonsRootSource};
+
+    /// The two bases a run resolves against, named once so the assertions read as paths.
+    fn cwd() -> PathBuf {
+        PathBuf::from("/work/tree")
+    }
+
+    fn home() -> PathBuf {
+        PathBuf::from("/home/operator/.jack")
+    }
+
+    /// THE HIGHEST ARM: a `lessons` settings key beats `JACK_LESSONS_DIR`.
+    ///
+    /// This is the arm a boolean "env or default" report would have hidden, and getting it backwards
+    /// is silent: the run would read a directory the operator's config never named and the mount
+    /// would be ignored with no error.
+    #[test]
+    fn the_settings_key_outranks_the_env_var() {
+        let root = choose_lessons_root(
+            Some("/srv/from-key".to_string()),
+            Some("/srv/from-env".to_string()),
+            &cwd(),
+            &home(),
+        );
+        assert_eq!(root.dir, PathBuf::from("/srv/from-key"));
+        assert_eq!(root.source, LessonsRootSource::Settings);
+        assert_eq!(
+            root.relative, None,
+            "an absolute key is reported as written, not joined"
+        );
+    }
+
+    /// THE MIDDLE ARM: with no key configured, `JACK_LESSONS_DIR` is what the run reads.
+    ///
+    /// The #640 smoke set exactly this variable, so this is the arm that smoke was exercising — and
+    /// the arm the startup line must be able to name, or the line proves nothing about it.
+    #[test]
+    fn the_env_var_is_read_when_no_key_is_configured() {
+        let root = choose_lessons_root(None, Some("/srv/from-env".to_string()), &cwd(), &home());
+        assert_eq!(root.dir, PathBuf::from("/srv/from-env"));
+        assert_eq!(root.source, LessonsRootSource::Env);
+        assert_eq!(root.relative, None);
+    }
+
+    /// THE PRE-EXISTING ARM: nothing configured reads the config home, exactly as before #640.
+    #[test]
+    fn with_nothing_configured_the_config_home_is_unchanged() {
+        let root = choose_lessons_root(None, None, &cwd(), &home());
+        assert_eq!(
+            root.dir,
+            home().join("lessons"),
+            "the same directory as lessons_root"
+        );
+        assert_eq!(root.source, LessonsRootSource::ConfigHome);
+        assert_eq!(
+            root.relative, None,
+            "the config-home arm has no relative spelling to report"
+        );
+    }
+
+    /// A RELATIVE mount lands on the WORKSPACE, and the written spelling stays reportable.
+    ///
+    /// The stage-4 note calls this out as the silent cold start: a relative mount resolved against
+    /// `~/.jack` points at a directory nobody mounted, and every trial reads nothing while reporting
+    /// success. The resolver joins onto the workspace, and `relative` keeps the written form so the
+    /// log can show the join.
+    #[test]
+    fn a_relative_mount_is_joined_onto_the_workspace_and_the_join_is_reportable() {
+        let root = choose_lessons_root(None, Some("mounts/lessons".to_string()), &cwd(), &home());
+        assert_eq!(root.dir, cwd().join("mounts/lessons"));
+        assert_eq!(root.source, LessonsRootSource::Env);
+        assert_eq!(
+            root.relative,
+            Some(PathBuf::from("mounts/lessons")),
+            "the written spelling is kept so the log can show what was joined"
+        );
+    }
+
+    /// A NAMED PATH IS TRIMMED, because a settings file or a shell export routinely carries padding.
+    ///
+    /// Untrimmed, `" /srv/lessons"` is not absolute (it starts with a space), so it would be joined
+    /// onto the workspace and the run would read an empty directory — a cold start from a stray
+    /// newline. Trimming is what makes the arm selection agree with the path it then produces.
+    #[test]
+    fn a_padded_path_is_trimmed_before_it_is_classified() {
+        let root = choose_lessons_root(Some("  /srv/lessons\n".to_string()), None, &cwd(), &home());
+        assert_eq!(
+            root.dir,
+            PathBuf::from("/srv/lessons"),
+            "a padded absolute path must not be joined onto the workspace"
+        );
+        assert_eq!(root.source, LessonsRootSource::Settings);
+    }
+
+    /// THE LINE: the fields exactly, including the `-` sentinel, on the greppable prefix.
+    ///
+    /// Asserted by exact string rather than by `contains` because a smoke harness parses this line:
+    /// a missing `relative=` or a reordered field would break a reader while still passing a prefix
+    /// grep.
+    #[test]
+    fn the_line_names_the_directory_the_arm_and_the_relative_spelling() {
+        let absolute = lessons_root_line(&LessonsRoot {
+            dir: PathBuf::from("/srv/lessons"),
+            source: LessonsRootSource::Env,
+            relative: None,
+        });
+        assert_eq!(
+            absolute,
+            "jack: reasoning: lessons: dir=/srv/lessons from=env relative=-"
+        );
+
+        let joined = lessons_root_line(&LessonsRoot {
+            dir: PathBuf::from("/work/tree/mounts/lessons"),
+            source: LessonsRootSource::Settings,
+            relative: Some(PathBuf::from("mounts/lessons")),
+        });
+        assert_eq!(
+            joined,
+            "jack: reasoning: lessons: dir=/work/tree/mounts/lessons \
+             from=settings-key relative=mounts/lessons"
+        );
+        assert!(
+            joined.starts_with("jack: reasoning: "),
+            "the shared prefix is what one grep over the debug file finds"
+        );
+    }
+
+    /// The line reports the SAME directory the store is opened on, for every arm.
+    ///
+    /// The two are joined by construction (`reasoning_window` logs `lessons` then opens
+    /// `lessons.dir`), and this is the assertion that keeps the log from becoming a second opinion.
+    #[test]
+    fn the_line_reports_the_directory_the_caller_opens() {
+        for root in [
+            choose_lessons_root(Some("/srv/key".to_string()), None, &cwd(), &home()),
+            choose_lessons_root(None, Some("rel/dir".to_string()), &cwd(), &home()),
+            choose_lessons_root(None, None, &cwd(), &home()),
+        ] {
+            let line = lessons_root_line(&root);
+            let head = format!("jack: reasoning: lessons: dir={}", root.dir.display());
+            assert!(
+                line.starts_with(&head),
+                "line {line} must open with the directory the caller opens ({head})"
+            );
+        }
+    }
+
+    /// Each arm has its own word, and no two share one — otherwise `from=` could not be read.
+    #[test]
+    fn every_arm_has_a_distinct_wire_word() {
+        let words = [
+            LessonsRootSource::Settings.as_str(),
+            LessonsRootSource::Env.as_str(),
+            LessonsRootSource::ConfigHome.as_str(),
+        ];
+        assert_eq!(words, ["settings-key", "env", "config-home"]);
+        let mut sorted = words;
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 3, "the three words are distinct: {words:?}");
     }
 }
