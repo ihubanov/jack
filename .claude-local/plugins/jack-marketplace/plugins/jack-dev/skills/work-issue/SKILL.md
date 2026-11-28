@@ -36,10 +36,12 @@ description: The full work loop for a claimed issue — implement in Rust from t
    `-o merge_request.create` push form both **exit 0 in silence** while sending no label, and the
    MR then looks perfectly normal while sitting outside the supervisor's review path.
    Never commit to `main`. Then leave it alone: **never arm it** (`merge_when_pipeline_succeeds`),
-   never merge it, never close it, and never toggle its Draft flag. The supervisor reviews and
-   merges; the Architect closes the issue. There is no arming step to remember and none to retry
-   (the `405`-until-the-pipeline-registers dance is gone with the arm) — `mr-automerge` now runs
-   only to report `not arming: supervisor merges`, and the reconciler refuses a `by-jack` MR.
+   never merge it, never close it, and never toggle its Draft flag. **The supervisor reviews and
+   merges every lane MR**; the Architect closes the issue. You do not merge, and there is nothing to
+   arm: lane auto-merge is DELETED (#712), not merely labelled off. The scheduled `arm-mrs`
+   reconciler and `ops/arm-eligible-mrs.sh` are gone, so no timer will merge on your behalf. If an MR
+   somehow went up without `by-jack`, `mr-automerge` now **adds the label** instead of arming — it
+   reports `label ADDED … Nothing was armed`, and never merges.
 6. In the MR description link the **issue**, its **spec page**, and its **fixture**.
    Reference the issue as **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`):
    those keywords let GitLab auto-close the issue on merge, which bypasses the Architect-only
