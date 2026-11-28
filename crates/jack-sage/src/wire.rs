@@ -1017,13 +1017,26 @@ impl HttpSageConfig {
     ///
     /// [`SageError::Config`] when the node is configured but no readable agent key exists.
     pub fn from_env() -> Result<Option<Self>, SageError> {
-        let Some(endpoint) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS) else {
+        Self::from_env_with_endpoint(jack_config::env_first_set(jack_config::SAGE_URL_KEYS))
+    }
+
+    /// [`Self::from_env`] with the endpoint supplied by the caller instead of read from
+    /// `JACK_SAGE_URL`.
+    ///
+    /// #708: `jack vitals` must check the node Jack MANAGES — recorded in its own
+    /// `sage/jack-node.json` sentinel — when `JACK_SAGE_URL` is unset, which is the default and how
+    /// every lane runs. Setting `JACK_SAGE_URL` in-process to fake that would be a global mutation
+    /// of the very knob the check reports on, so the endpoint is passed in instead. Every other
+    /// field still comes from the environment, exactly as `from_env` reads it; `None` (or a blank
+    /// value) preserves `from_env`'s "not configured" contract.
+    pub fn from_env_with_endpoint(explicit: Option<String>) -> Result<Option<Self>, SageError> {
+        let Some(endpoint) = explicit else {
             return Ok(None);
         };
         if endpoint.trim().is_empty() {
             return Ok(None);
         }
-        let endpoint = endpoint.trim_end_matches('/').to_string();
+        let endpoint = endpoint.trim().trim_end_matches('/').to_string();
         // #226: the installer records the embedder it found (`<exe_dir>/../etc/jack/
         // embed-managed.json`). The env is the override and wins; the file only fills an unset
         // env — the same precedence the judge's managed config uses (#272).
@@ -1720,6 +1733,24 @@ impl HttpSageTransport {
     /// [`SageError::Config`] if the node is configured but the agent key is missing/invalid.
     pub fn from_env() -> Result<Option<Self>, SageError> {
         match HttpSageConfig::from_env()? {
+            Some(config) => Self::new(config).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Build from the environment with the endpoint supplied by the caller — the transport-level
+    /// sibling of [`HttpSageConfig::from_env_with_endpoint`] (#708).
+    ///
+    /// `jack vitals` probes the node Jack MANAGES, whose address lives in Jack's own sentinel rather
+    /// than in `JACK_SAGE_URL` (unset, and unset on every lane). Passing the endpoint in keeps the
+    /// process environment — the very thing the node check reports on — untouched. Every other
+    /// setting still comes from the environment, so this is `from_env` with one input replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] if the node is configured but the agent key is missing/invalid.
+    pub fn from_env_with_endpoint(explicit: Option<String>) -> Result<Option<Self>, SageError> {
+        match HttpSageConfig::from_env_with_endpoint(explicit)? {
             Some(config) => Self::new(config).map(Some),
             None => Ok(None),
         }

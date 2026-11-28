@@ -25,6 +25,13 @@
 //! subcommand, every test here fails at the clap parse with a usage error rather than silently
 //! passing — which is the correct signal, not something to work around.
 
+// The one shared fixture installer (#311). This file needs it only for the self-heal respawn test,
+// which has to put a `sage-gui` stand-in on disk for `sage_node::ensure` to start; every other
+// check here is driven by an in-process HTTP stub and needs no executable.
+mod common;
+
+use common::write_executable;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -304,6 +311,43 @@ impl Scratch {
             record.to_string(),
         )
         .expect("write binary record");
+    }
+
+    /// `<JACK_CONFIG_DIR>/sage` — the managed node's data root (`sage_node::sage_home`).
+    fn sage_home(&self) -> PathBuf {
+        self.cfg().join("sage")
+    }
+
+    /// Record a MANAGED node's address in the sentinel `sage_node` owns (#708).
+    ///
+    /// This is the whole point of gap 1: every default install and every lane leaves
+    /// `JACK_SAGE_URL` unset and runs a node Jack started, whose address lives only here. The
+    /// `addr` key is the one `managed_node_addr` reads; the product writes more (pid, ports,
+    /// attachers), and a fixture that wrote only `addr` would still be honest for a READ-ONLY
+    /// vitals run, which is exactly the surface under test.
+    fn managed_node(&self, url: &str) {
+        std::fs::create_dir_all(self.sage_home()).expect("create sage dir");
+        let addr = url
+            .trim_end_matches('/')
+            .trim_start_matches("http://")
+            .to_string();
+        std::fs::write(
+            self.sage_home().join("jack-node.json"),
+            json!({ "addr": addr }).to_string(),
+        )
+        .expect("write node sentinel");
+    }
+
+    /// Seed the companion key a default install signs with
+    /// (`<sage home>/agents/jack/agent.key`), and NOT the scratch `SAGE_AGENT_KEY`.
+    ///
+    /// This is deliberate: `env_clear()` in [`Scratch::run`] leaves `SAGE_AGENT_KEY` unset in the
+    /// child, so the test only passes if `publish_managed_agent_key` fills it from the managed
+    /// home — the behaviour a real default install depends on.
+    fn managed_agent_key(&self) {
+        let dir = self.sage_home().join("agents").join("jack");
+        std::fs::create_dir_all(&dir).expect("create agent key dir");
+        std::fs::write(dir.join("agent.key"), [0u8; 32]).expect("write managed agent key");
     }
 
     /// Run the shipped binary with a **hermetic** environment.
@@ -591,8 +635,16 @@ fn an_unconfigured_install_reports_skip_not_pass() {
             level(&report, id)
         );
     }
+    // #708: the SKIP now names BOTH facts — the env is unset AND no managed node is recorded — so
+    // an operator can tell "unconfigured" from "configured but broken". Asserting on the old
+    // "no node configured" text would pin the very ambiguity this layer removed.
     assert!(
-        evidence(&report, "node-reachable").contains("no node configured"),
+        evidence(&report, "node-reachable").contains("no node to check"),
+        "{}",
+        evidence(&report, "node-reachable")
+    );
+    assert!(
+        evidence(&report, "node-reachable").contains("JACK_SAGE_URL is unset"),
         "{}",
         evidence(&report, "node-reachable")
     );
@@ -1168,4 +1220,356 @@ fn jack_embed_url_is_read_as_a_full_endpoint_and_as_a_base() {
         !targets.iter().any(|t| t.contains("/v1/embeddings/v1/")),
         "the same knob must not have its path appended twice: {targets:?}"
     );
+}
+
+// ---- 5. the MANAGED node (#708 gap 1) --------------------------------------------------------
+
+/// `JACK_SAGE_URL` unset and a healthy managed node recorded in the sentinel: PASS.
+///
+/// This is the gap the first real lane run exposed. `JACK_SAGE_URL` is unset on every default
+/// install and every lane — the node is the one Jack started, and its address lives only in
+/// `<JACK_CONFIG_DIR>/sage/jack-node.json`. Before this, both node checks SKIPped on that shape,
+/// so a dead managed node was invisible to the one command meant to find it.
+///
+/// The key is deliberately seeded at the MANAGED path and NOT via `Scratch::agent_key`, so
+/// `SAGE_AGENT_KEY` is unset in the child and the signing seed can only come from
+/// `publish_managed_agent_key`. A PASS therefore also proves the default install can sign.
+#[test]
+fn a_managed_node_recorded_in_the_sentinel_is_checked_and_passes() {
+    let scratch = Scratch::new("managed-up");
+    scratch.managed_agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack(DIM);
+    scratch.managed_node(&stub.url);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    // NO `JACK_SAGE_URL`: the whole point of the test.
+    let envs = [
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a healthy managed node must not gate: {report}"
+    );
+
+    assert_eq!(
+        level(&report, "node-reachable"),
+        "PASS",
+        "the managed node must be checked, not skipped: {report}"
+    );
+    let node_evidence = evidence(&report, "node-reachable");
+    assert!(
+        node_evidence.contains("managed node"),
+        "the evidence must say WHICH node answered (the managed one): {node_evidence}"
+    );
+    assert!(
+        node_evidence.contains("127.0.0.1"),
+        "the evidence must name the recorded address: {node_evidence}"
+    );
+    // The recall path runs against the same managed node.
+    assert_eq!(level(&report, "recall-path"), "PASS");
+}
+
+/// The same managed node, with a DEAD recorded address: FAIL and name it — never SKIP.
+///
+/// The distinction is the whole value of the check: a managed node that is not answering is a
+/// regression an operator must act on, and "no node configured" advice would send them looking for
+/// a knob that is not the problem.
+#[test]
+fn a_managed_node_with_a_dead_address_fails_naming_it() {
+    let scratch = Scratch::new("managed-down");
+    scratch.managed_agent_key();
+    let stub = stack(DIM);
+    let dead = dead_url();
+    scratch.managed_node(&dead);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a dead managed node must gate: {report}");
+
+    assert_eq!(
+        level(&report, "node-reachable"),
+        "FAIL",
+        "a recorded-but-dead managed node is a FAIL, not a SKIP: {report}"
+    );
+    let node_evidence = evidence(&report, "node-reachable");
+    assert!(
+        node_evidence.contains("node unreachable"),
+        "the FAIL must say the node is unreachable: {node_evidence}"
+    );
+    // The `http://` wrapper the sentinel's `addr` is dressed in must not hide the host:port the
+    // operator has to check.
+    let dead_addr = dead.trim_start_matches("http://");
+    assert!(
+        node_evidence.contains(dead_addr),
+        "the FAIL must name the recorded address `{dead_addr}`: {node_evidence}"
+    );
+    assert!(
+        node_evidence.contains("managed node"),
+        "and it must say the node is Jack's own: {node_evidence}"
+    );
+}
+
+// ---- 6. the dense-off fix names the real cause (#708 gap 2) ----------------------------------
+
+/// A vector-less store with the dense tier OFF must name `JACK_TRANSCRIPT_DENSE` as the cause.
+///
+/// The shipped fix ("re-run a turn with the embedder reachable") is wrong advice here: the embedder
+/// can be perfectly reachable and no vector will ever appear while the tier that writes them is
+/// off. Advice that sends an operator to check a working subsystem is worse than none.
+#[test]
+fn a_vectorless_store_with_the_dense_tier_off_names_the_knob() {
+    let scratch = Scratch::new("dense-off");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    // `JACK_TRANSCRIPT_DENSE` is deliberately ABSENT.
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a vector-less store gates: {report}");
+    assert_eq!(level(&report, "transcript-vectors"), "FAIL");
+
+    let fix = row(&report, "transcript-vectors")["fix"]
+        .as_str()
+        .expect("a FAIL must carry a fix line");
+    assert!(
+        fix.contains("JACK_TRANSCRIPT_DENSE"),
+        "with the dense tier off the fix must NAME the knob: {fix}"
+    );
+    assert!(
+        fix.contains("BM25-only"),
+        "and it must say what stays true while the tier is off: {fix}"
+    );
+    assert!(
+        !fix.contains("re-run a turn with the embedder reachable to backfill"),
+        "the shipped fix is the wrong advice on this lane: {fix}"
+    );
+}
+
+/// The same store with the tier ON: the fix is the backfill advice, never the knob.
+#[test]
+fn a_vectorless_store_with_the_dense_tier_on_names_the_backfill() {
+    let scratch = Scratch::new("dense-on");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+        ("JACK_TRANSCRIPT_DENSE", "1"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a vector-less store gates: {report}");
+    assert_eq!(level(&report, "transcript-vectors"), "FAIL");
+
+    let fix = row(&report, "transcript-vectors")["fix"]
+        .as_str()
+        .expect("a FAIL must carry a fix line");
+    assert!(
+        fix.contains("backfill"),
+        "with the tier on the vectors are backfillable, and the fix must say so: {fix}"
+    );
+    assert!(
+        !fix.contains("JACK_TRANSCRIPT_DENSE"),
+        "with the tier already on, telling the operator to set it is wrong advice: {fix}"
+    );
+}
+
+// ---- 7. self-heal (#708 layer 4) -------------------------------------------------------------
+
+/// A non-repairable fault stays exactly as measured, even with the switch armed.
+///
+/// The allowlist is one repair tied to one check. Everything else must be REPORTED, never touched:
+/// the vector-less store is the clearest case, because its remedy ("re-run a turn with the tier
+/// on") is advice about the operator's own work, not an action Jack may take on its own.
+#[test]
+fn an_armed_run_leaves_a_non_repairable_fault_untouched() {
+    let scratch = Scratch::new("heal-advice");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+        ("JACK_SELF_HEAL", "1"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "the fault still gates: {report}");
+
+    // Untouched means untouched: same FAIL, same evidence, and its fix line still present.
+    assert_eq!(
+        level(&report, "transcript-vectors"),
+        "FAIL",
+        "an armed run must not heal a check outside the allowlist: {report}"
+    );
+    assert!(
+        evidence(&report, "transcript-vectors").contains("none carrying a vector"),
+        "the evidence must be the measurement, not a repair claim: {}",
+        evidence(&report, "transcript-vectors")
+    );
+    assert!(
+        row(&report, "transcript-vectors")["fix"].is_string(),
+        "the operator still gets the exact fix command: {report}"
+    );
+
+    // And no heal line was printed for it: the `vitals: healed` prefix is the promise, and only an
+    // allowlisted repair may make it.
+    let (_, text) = scratch.vitals_text(&envs);
+    assert!(
+        !text.contains("vitals: healed"),
+        "no heal line may be printed for a non-repairable fault: {text}"
+    );
+}
+
+/// A `sage-gui serve` stand-in that ANSWERS, unlike the hold-open fixtures elsewhere: it replies to
+/// the recall route so a re-run check can reach PASS.
+///
+/// `version` is answered and the process exits, because the product probes the binary that way to
+/// decide whether a start is an upgrade (#695); a stand-in that answered only `serve` would hang the
+/// start path. This mirrors `embed_tier_wiring.rs`'s `FAKE_NODE`, narrowed to the routes vitals
+/// needs.
+const ANSWERING_NODE: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+if "version" in sys.argv[1:]:
+    print("sage-gui v11.25.12 (stand-in)")
+    raise SystemExit(0)
+addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
+host, _, port = addr.rpartition(":")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+query = json.dumps({"results": [], "total_count": 0,
+                    "filtered": {"by": ["confidence_floor"], "confidence_floor": 0.7,
+                                 "hidden_by_confidence_floor": 0}}).encode()
+judge = json.dumps({"results": {"vitals-canary": {"p_yes": 0.97}}}).encode()
+embed = json.dumps({"embedding": [0.25] * 1536, "len": 1536,
+                    "data": [{"embedding": [0.25] * 1536}]}).encode()
+while True:
+    try:
+        c, _ = s.accept()
+    except OSError:
+        continue
+    try:
+        head = c.recv(65536)
+    except OSError:
+        c.close()
+        continue
+    line = head.split(b"\r\n", 1)[0]
+    parts = line.split(b" ")
+    path = parts[1] if len(parts) > 1 else b"/"
+    if b"/v1/memory/query" in path:
+        status, body = b"200 OK", query
+    elif b"/v1/judge" in path:
+        status, body = b"200 OK", judge
+    elif b"/v1/embed" in path:
+        status, body = b"200 OK", embed
+    else:
+        status, body = b"404 Not Found", b"{}"
+    c.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\nContent-Length: "
+              + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+    c.close()
+"#;
+
+/// Behind `JACK_SELF_HEAL=1`, a dead managed node is RESPAWNED and the check flips to PASS.
+///
+/// The repair goes through `sage_node::ensure()` — the same lifecycle a session uses — against
+/// `JACK_SAGE_BIN` pointing at [`ANSWERING_NODE`]. The assertions are the two facts the feature
+/// promises: the `vitals: healed` line was printed, and the reported row is PASS (a healed check is
+/// reported at its post-repair level, because the re-run is the confirmation).
+#[test]
+fn an_armed_run_respawns_a_dead_managed_node_and_the_check_passes() {
+    let scratch = Scratch::new("heal-respawn");
+    scratch.managed_agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+    let bin = write_executable(&scratch.root.join("sage-gui"), ANSWERING_NODE);
+
+    // The managed node is recorded but DEAD: the first check is a FAIL, which is the trigger.
+    let dead = dead_url();
+    scratch.managed_node(&dead);
+
+    let stub = stack(DIM);
+    let envs = [
+        // No `JACK_SAGE_URL`: the managed path is the one under test.
+        ("JACK_SAGE_BIN", bin.to_str().expect("bin path")),
+        // NO `JACK_EMBED_URL`/`JACK_EMBED_MODEL` on purpose. `recall-path` and
+        // `transcript-vectors` are node-dependent, and `run_all()` measures every check BEFORE
+        // `heal_failures` runs — so on a dead managed node they would be recorded as FAIL from the
+        // pre-repair observation and would gate the run even after the node was back. Self-heal's
+        // permission is one repair tied to ONE check, so leaving those checks unconfigured (SKIP)
+        // is the honest way to isolate the repair being tested from a measurement ordering that is
+        // by design.
+        // A loopback judge is a WARN, and a WARN does not gate.
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+        ("JACK_SELF_HEAL", "1"),
+        // The node's own cgroup scope needs `systemd-run`; the guarantee is irrelevant to this
+        // test and a missing binary is a NAMED fallback, but opting out keeps the run honest about
+        // what is being measured (the repair, not #603).
+        ("JACK_SAGE_NODE_NO_SCOPE", "1"),
+        // No judge provisioning: this test is about the node, and the gate's install routes would
+        // be minutes of stand-in traffic for nothing.
+        ("JACK_SAGE_MEMORY_GATE", "0"),
+    ];
+
+    let (code, text) = scratch.vitals_text(&envs);
+    assert!(
+        text.contains("vitals: healed the managed SAGE node"),
+        "the repair must be logged in the `vitals: healed …` shape; text:\n{text}"
+    );
+    assert!(
+        text.contains("node-reachable is now PASS"),
+        "the heal line must report the CONFIRMATION, not the attempt; text:\n{text}"
+    );
+    // The reported row is PASS *in the same run*, because the repair re-ran the check and that is
+    // the evidence. It must be asserted here and not by a second `jack vitals`: `ensure()` makes
+    // this process an ATTACHER, and `detach_on_exit` stops the last attacher out — so the node this
+    // run just started is stopped as it exits, and a second run would correctly find no managed
+    // node at all. Within the run that healed it, the check flipped to PASS.
+    assert!(
+        text.contains("PASS  node-reachable"),
+        "a respawned managed node must report PASS in the run that healed it; text:\n{text}"
+    );
+    assert!(
+        !text.contains("FAIL  node-reachable"),
+        "the FAIL row must be replaced by the post-repair result; text:\n{text}"
+    );
+    // The exit code follows the repaired report: the fault that gated the run is gone.
+    assert_eq!(code, Some(0), "a healed run must not gate; text:\n{text}");
 }

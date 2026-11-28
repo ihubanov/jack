@@ -172,6 +172,13 @@ pub struct Check {
     pub level: Level,
     /// The observed evidence — the concrete thing that makes this PASS/FAIL rather than a claim.
     pub evidence: String,
+    /// A fix line that reflects what was OBSERVED, overriding [`Expectation::fix`] (#708).
+    ///
+    /// The static fix is a good default because it needs no context, but some faults have a cause
+    /// the check can see and the expectation cannot — a store with no vectors because the tier that
+    /// writes them is switched off needs that switch named, not generic advice to re-run a turn.
+    /// `None` keeps the static line, which is the common case.
+    pub fix: Option<String>,
 }
 
 impl Check {
@@ -180,6 +187,7 @@ impl Check {
             expectation,
             level: Level::Pass,
             evidence: evidence.into(),
+            fix: None,
         }
     }
 
@@ -188,6 +196,7 @@ impl Check {
             expectation,
             level: Level::Warn,
             evidence: evidence.into(),
+            fix: None,
         }
     }
 
@@ -196,6 +205,7 @@ impl Check {
             expectation,
             level: Level::Fail,
             evidence: evidence.into(),
+            fix: None,
         }
     }
 
@@ -204,7 +214,21 @@ impl Check {
             expectation,
             level: Level::Skip,
             evidence: why.into(),
+            fix: None,
         }
+    }
+
+    /// Attach a fix line that names the cause this run actually observed (#708).
+    #[must_use]
+    fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    /// The fix line to show: the observed one when set, else the expectation's static default.
+    #[must_use]
+    pub fn fix_line(&self) -> Option<&str> {
+        self.fix.as_deref().or_else(|| self.expectation.fix())
     }
 }
 
@@ -216,9 +240,9 @@ impl Check {
 pub fn run_all() -> Vec<Check> {
     let config_home = config_home();
     vec![
-        check_node_reachable(),
+        check_node_reachable(config_home.as_deref()),
         check_embedder(config_home.as_deref()),
-        check_recall_path(),
+        check_recall_path(config_home.as_deref()),
         check_transcript_vectors(config_home.as_deref()),
         check_judge(),
         check_binary(config_home.as_deref()),
@@ -241,7 +265,7 @@ pub fn render_line(check: &Check) -> String {
         ),
         Level::Warn | Level::Fail => {
             let mut line = format!("vitals: {}: {}", check.expectation.id(), check.evidence);
-            if let Some(fix) = check.expectation.fix() {
+            if let Some(fix) = check.fix_line() {
                 line.push_str(&format!("\n       fix: {fix}"));
             }
             // Keep the machine-greppable level on the same line as the cause.
@@ -290,7 +314,7 @@ pub fn report_json(checks: &[Check]) -> Value {
                 "expectation": c.expectation.expectation(),
                 "level": c.level.label(),
                 "evidence": c.evidence,
-                "fix": c.expectation.fix(),
+                "fix": c.fix_line(),
             })
         })
         .collect();
@@ -467,6 +491,124 @@ fn reset_watch() {
         .clear();
 }
 
+// ---- resolving which node to check (#708) -----------------------------------------------------
+
+/// Where `jack vitals` should look for the SAGE node, and what to say when there is nowhere.
+///
+/// `JACK_SAGE_URL` is unset on every lane and on every default install: Jack runs a node it
+/// MANAGES, whose address it records in its own sentinel (`sage/jack-node.json`, written by the
+/// node's lifecycle in `sage_node`). A check that read only the environment variable therefore
+/// SKIPped on exactly the installs it was written for — the first real run on the lanes reported
+/// two SKIPs and told nobody anything.
+#[derive(Debug, Clone)]
+enum NodeTarget {
+    /// An explicitly configured endpoint (`JACK_SAGE_URL`).
+    Configured(String),
+    /// The node Jack manages, at the address its own sentinel records.
+    Managed { url: String, home: PathBuf },
+    /// Nothing to check: no env and no sentinel naming an address.
+    Unset,
+}
+
+impl NodeTarget {
+    /// The endpoint to probe, or `None` when there is no node to probe.
+    fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Configured(url) | Self::Managed { url, .. } => Some(url.as_str()),
+            Self::Unset => None,
+        }
+    }
+
+    /// The SKIP text. It names BOTH facts, so an operator can tell "unconfigured" from "configured
+    /// but broken" — the distinction a bare "unset" was erasing.
+    fn skip_reason(&self) -> String {
+        "no node to check: JACK_SAGE_URL is unset and no managed node address is recorded in \
+         sage/jack-node.json"
+            .to_string()
+    }
+
+    /// A short label for the evidence line, so a PASS says WHICH node answered.
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Configured(_) => "JACK_SAGE_URL",
+            Self::Managed { .. } => "managed node",
+            Self::Unset => "none",
+        }
+    }
+}
+
+/// Resolve the node to probe: the explicit env endpoint first, else the managed node's sentinel.
+fn node_target(config_home: Option<&Path>) -> NodeTarget {
+    if let Some(url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return NodeTarget::Configured(url.trim_end_matches('/').to_string());
+    }
+    let Some(home) = config_home else {
+        return NodeTarget::Unset;
+    };
+    let sage = home.join("sage");
+    match managed_node_addr(&sage) {
+        Some(addr) => NodeTarget::Managed {
+            url: format!("http://{addr}"),
+            home: sage,
+        },
+        None => NodeTarget::Unset,
+    }
+}
+
+/// The address the managed node recorded in its sentinel, if it names a usable one.
+///
+/// Read-only by design: `vitals` looks at the record, it never starts, reaps or repairs a node
+/// (that is layer 4, and only behind `JACK_SELF_HEAL`).
+fn managed_node_addr(sage_home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sage_home.join("jack-node.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("addr")
+        .and_then(Value::as_str)
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+}
+
+/// Point `SAGE_AGENT_KEY` at this install's companion key when nothing named one (#708).
+///
+/// The wire refuses to sign without a 32-byte seed, so a managed node with no key set reads as
+/// "configured but unusable" — a real breakage, but not the one we are measuring. On a default
+/// install the variable is unset and Jack points it at its own key before building the transport
+/// (`sage::Session::ensure_key`); `jack vitals` runs as its own process, so it has to do the same.
+///
+/// Only a MISSING variable is filled. An inherited one is the operator's explicit choice and is
+/// never overwritten here.
+fn publish_managed_agent_key(sage_home: &Path) {
+    let already = std::env::var("SAGE_AGENT_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if already {
+        return;
+    }
+    let key = sage_home.join("agents").join("jack").join("agent.key");
+    if key.is_file() {
+        std::env::set_var("SAGE_AGENT_KEY", &key);
+    }
+}
+
+/// Build the transport the checks probe with, for a resolved target.
+///
+/// `Err` is a failure to report (the node is named but unusable); `Ok(None)` means nothing is
+/// configured after all and the caller should SKIP.
+fn transport_for(target: &NodeTarget) -> Result<Option<jack_sage::HttpSageTransport>, String> {
+    let Some(endpoint) = target.endpoint() else {
+        return Ok(None);
+    };
+    if let NodeTarget::Managed { home, .. } = target {
+        publish_managed_agent_key(home);
+    }
+    jack_sage::HttpSageTransport::from_env_with_endpoint(Some(endpoint.to_string()))
+        .map_err(|err| err.to_string())
+}
+
 // ---- the checks ------------------------------------------------------------------------------
 
 /// #697: does the SAGE node answer at all?
@@ -474,18 +616,21 @@ fn reset_watch() {
 /// Uses the real typed client and a real recall over the transport Jack would actually use, so a
 /// PASS means the signed request path works — not merely that a socket accepted a connection. An
 /// unconfigured node is a `SKIP`: Jack ships without one by default.
-fn check_node_reachable() -> Check {
+pub(crate) fn check_node_reachable(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::NodeReachable;
-    let Some(node_url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS) else {
-        return Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)");
-    };
-    match jack_sage::HttpSageTransport::from_env() {
-        Ok(None) => Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)"),
+    let target = node_target(config_home);
+    if target.endpoint().is_none() {
+        return Check::skip(expectation, target.skip_reason());
+    }
+    let node_url = target.endpoint().unwrap_or_default().to_string();
+    match transport_for(&target) {
+        Ok(None) => Check::skip(expectation, target.skip_reason()),
         // The transport needs a 32-byte agent key. Its absence is a real, named breakage: the node
         // is configured but cannot be asked, which is exactly the "unreachable" class of miss.
         Err(err) => Check::fail(expectation, format!("node configured but unusable: {err}")),
         Ok(Some(transport)) => {
             let client = jack_sage::SageClient::new(transport);
+            let via = target.describe();
             match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
                 // #345: a recall whose QUERY never ran comes back as an Ok envelope carrying
                 // `query_failed`, not as an Err — the degrade path exists so a failed query does
@@ -495,7 +640,7 @@ fn check_node_reachable() -> Check {
                 Ok(envelope) if envelope.query_failed => Check::fail(
                     expectation,
                     format!(
-                        "node configured at {node_url} but the query did not run: {}",
+                        "node configured at {node_url} ({via}) but the query did not run: {}",
                         envelope
                             .filter_note
                             .as_deref()
@@ -505,14 +650,15 @@ fn check_node_reachable() -> Check {
                 Ok(envelope) => Check::pass(
                     expectation,
                     format!(
-                        "answered; {} result(s), recall_mode={}",
+                        "answered at {node_url} ({via}); {} result(s), recall_mode={}",
                         envelope.memories.len(),
                         envelope.recall_mode
                     ),
                 ),
-                Err(err) if err.is_transport() => {
-                    Check::fail(expectation, format!("node unreachable: {err}"))
-                }
+                Err(err) if err.is_transport() => Check::fail(
+                    expectation,
+                    format!("node unreachable at {node_url} ({via}): {err}"),
+                ),
                 Err(err) => Check::fail(expectation, format!("node answered with an error: {err}")),
             }
         }
@@ -602,7 +748,7 @@ fn check_embedder(config_home: Option<&Path>) -> Check {
 /// This is the check for the miss that prompted #708 — SAGE recall silently falling back to
 /// `keyword_only` after the node was OOM-killed. `semantic_degraded` is derived by the transport
 /// from whether an embedder is genuinely wired, so it cannot be faked on this side.
-fn check_recall_path() -> Check {
+fn check_recall_path(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::RecallNotDegraded;
     let embedder_configured = jack_dynmem::embed_config().is_some();
     if !embedder_configured {
@@ -611,9 +757,14 @@ fn check_recall_path() -> Check {
             "no embedder configured, so keyword-only recall is the honest report",
         );
     }
-    let transport = match jack_sage::HttpSageTransport::from_env() {
+    let target = node_target(config_home);
+    if target.endpoint().is_none() {
+        return Check::skip(expectation, target.skip_reason());
+    }
+    let via = target.describe();
+    let transport = match transport_for(&target) {
         Ok(Some(transport)) => transport,
-        Ok(None) => return Check::skip(expectation, "no node configured (JACK_SAGE_URL is unset)"),
+        Ok(None) => return Check::skip(expectation, target.skip_reason()),
         Err(err) => return Check::fail(expectation, format!("node unusable: {err}")),
     };
     let client = jack_sage::SageClient::new(transport);
@@ -639,7 +790,10 @@ fn check_recall_path() -> Check {
                 envelope.recall_mode
             ),
         ),
-        Ok(envelope) => Check::pass(expectation, format!("recall_mode={}", envelope.recall_mode)),
+        Ok(envelope) => Check::pass(
+            expectation,
+            format!("recall_mode={} via {via}", envelope.recall_mode),
+        ),
         Err(err) => Check::fail(expectation, format!("recall could not be read: {err}")),
     }
 }
@@ -685,10 +839,28 @@ fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
         );
     }
     if with_vectors == 0 {
-        return Check::fail(
+        // #708: name the REAL cause. The shipped fix ("re-run a turn with the embedder
+        // reachable") is wrong advice on the lane where the dense tier is the thing that writes
+        // vectors at all: the embedder can be perfectly reachable and no vector will ever appear,
+        // because `JACK_TRANSCRIPT_DENSE` is off and every write stays sparse. Advice that sends
+        // an operator to check a working subsystem is worse than no advice, so the observed state
+        // picks the line.
+        let check = Check::fail(
             expectation,
             format!("{chunks} chunk(s) in the store, none carrying a vector — recall is BM25-only"),
         );
+        return if jack_core::transcript_dense::dense_enabled() {
+            check.with_fix(
+                "the dense transcript tier is on, so these vectors are backfillable: re-run a turn \
+                 and let the backfill worker path the store, then re-run `jack vitals`",
+            )
+        } else {
+            check.with_fix(
+                "set JACK_TRANSCRIPT_DENSE=1 so the transcript store writes a vector per chunk, \
+                 then re-run a turn to backfill; with the tier off every write stays sparse \
+                 (BM25-only) however healthy the embedder is",
+            )
+        };
     }
     if with_vectors < chunks {
         return Check::warn(
@@ -829,7 +1001,7 @@ fn check_binary(config_home: Option<&Path>) -> Check {
 
 /// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
 /// the CLI uses, so `vitals` inspects the store the session would actually write.
-fn config_home() -> Option<PathBuf> {
+pub(crate) fn config_home() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
     Some(jack_config::resolve_config_home(
