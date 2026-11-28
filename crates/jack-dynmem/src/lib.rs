@@ -205,15 +205,16 @@ pub use vector::{
     Chunk, ChunkText, QueryVector, SearchHit, VectorStore,
 };
 pub use virtualize::{
-    annotate_and_rank, chunk_candidate, combine_recall, fold_history, kept_tail_tokens,
-    last_user_text, live_ask_index, live_step_start, plan_fold, qexpand_enabled,
-    qexpand_enabled_from, recall_for_request, recall_for_request_anchored,
-    recall_for_request_anchored_traced, resolve_cue, should_virtualize, split_at_safe, split_tail,
-    split_tail_safe, tail_cut_for_tokens, tail_overflows, tail_token_count, trim_tail_to_cap,
-    FoldCache, FoldLimits, FoldOutcome, FoldPlan, HistoryItem, NoRecall, RecallDeps, RecallOptions,
-    RecallPath, RecallProvenance, RecallSource, RecalledItem, ThreadKey, WithDecisions,
-    DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_CONTEXT_WINDOW, DEFAULT_DECISIONS_K, DEFAULT_TAIL,
-    DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
+    annotate_and_rank, bound_without_cue, chunk_candidate, combine_recall, cuelless_bound_enabled,
+    cuelless_bound_enabled_from, fold_history, kept_tail_tokens, last_user_text, live_ask_index,
+    live_step_start, plan_fold, qexpand_enabled, qexpand_enabled_from, recall_for_request,
+    recall_for_request_anchored, recall_for_request_anchored_traced, resolve_cue,
+    should_virtualize, split_at_safe, split_tail, split_tail_safe, tail_cut_for_tokens,
+    tail_overflows, tail_token_count, trim_tail_to_cap, FoldCache, FoldLimits, FoldOutcome,
+    FoldPlan, HistoryItem, NoRecall, RecallDeps, RecallOptions, RecallPath, RecallProvenance,
+    RecallSource, RecalledItem, ThreadKey, WithDecisions, DEFAULT_BUDGET, DEFAULT_CAP,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP,
+    DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
 };
 
 pub use write_epoch::{epoch as write_epoch_now, note_write as note_memory_write};

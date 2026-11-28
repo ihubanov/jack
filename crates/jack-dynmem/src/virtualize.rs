@@ -337,6 +337,25 @@ pub fn qexpand_enabled() -> bool {
     qexpand_enabled_from(jack_config::env_first_set)
 }
 
+/// Resolve the **cue-less bound** switch (#707) through a caller-supplied key getter — the pure core
+/// of [`cuelless_bound_enabled`]. **Default OFF**, and the truthiness rule is the strict one every
+/// opt-in switch uses: only `1`/`true`/`yes`/`on` arm it, and unset, empty and every malformed value
+/// leave it off. It has to be the strict rule because arming it changes **what the model is shown**
+/// — the oldest turns leave the request and nothing is recalled to replace them — so absent must
+/// mean today's behaviour exactly.
+#[must_use]
+pub fn cuelless_bound_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    get(jack_config::DYN_MEM_CUELESS_BOUND_KEYS)
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the cue-less bound switch from the process environment (default OFF).
+#[must_use]
+pub fn cuelless_bound_enabled() -> bool {
+    cuelless_bound_enabled_from(jack_config::env_first_set)
+}
+
 /// The injected dependencies of a recall — a trait so the pure policy is testable with no network,
 /// mirroring `VirtualizeDeps` in the operator's module. Each method is **fail-open**: an
 /// unavailable endpoint / unreadable store / absent SAGE must yield `None` or an empty vector, never
@@ -1170,6 +1189,40 @@ pub fn kept_tail_tokens<T: HistoryItem + Clone>(
     let (_, mut tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
     let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
     tail.iter().map(estimate).sum()
+}
+
+/// The **cue-less bound** (#707): the tail for an over-budget request whose cue resolved empty.
+///
+/// A fold needs a recalled attachment to put where `older` was, and a recall needs a cue, so with an
+/// empty cue the request is exactly the history and grows to the window — the one growth path no
+/// branch bounds. This caps that tail to the **same** token cap a fold uses and drops the rest,
+/// keeping the fold's floors intact: [`split_at_safe`] keeps the live ask and the step in flight
+/// whole, and [`trim_tail_to_cap`] never evicts past them (#333/#339), so the model loses old settled
+/// history and nothing it is currently acting on.
+///
+/// Returns `None` when nothing would be released — the natural cut is already the whole history, or
+/// the cap could trim nothing — so the caller can send the history unchanged and say so. When it
+/// returns `Some`, the request is genuinely shorter and the caller owns the decision to send it.
+///
+/// This is `[.., tail]` and not `[prefix, ..tail]`: there is no attachment to be had, and inventing
+/// an empty one would spend a message saying nothing. The live ask is deliberately not re-inserted
+/// above the tail ([`pin_live_ask`]) — it is already in it, and nothing is being put in front of it.
+#[must_use]
+pub fn bound_without_cue<T: HistoryItem + Clone>(
+    history: &[T],
+    history_tokens: usize,
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> Option<Vec<T>> {
+    if !should_virtualize(history_tokens, limits.budget) {
+        return None;
+    }
+    let cut = natural_cut(history, limits, &estimate);
+    let (_, mut tail) = split_at_safe(history, cut);
+    let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+    // Either bound releasing something is a shorter request. Both being 0 means the whole history
+    // already fits the tail — the bound would bound nothing, so it is not a fold.
+    (cut > 0 || trimmed > 0).then_some(tail)
 }
 
 /// The outcome of a fold attempt.

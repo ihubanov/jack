@@ -2705,6 +2705,11 @@ pub struct Agent {
     /// can drive directly — a gate whose only input is the global environment is exactly as
     /// untestable as the `--debug`-conditioned one #549 §2.2 removed.
     sufficiency_gate: bool,
+    /// #707: the **cue-less bound** switch, resolved **once** at construction from
+    /// `JACK_DYN_MEM_CUELESS_BOUND` (default OFF). A field for the same two reasons as
+    /// [`Self::sufficiency_gate`]: a process must not start and stop bounding partway through a
+    /// turn, and a contract test can drive the decision directly instead of racing process env.
+    cuelless_bound: bool,
     /// #297: the between-attempt sleeper for a transient model-call failure. A function pointer,
     /// not a trait object: the production default is the runtime-agnostic thread sleep, and a
     /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
@@ -3152,6 +3157,7 @@ impl Agent {
             dynmem_debug: None,
             dynmem_judge: None,
             sufficiency_gate: jack_dynmem::sufficiency_gate_enabled(),
+            cuelless_bound: jack_dynmem::cuelless_bound_enabled(),
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             connection_retry_budget_ms: CONNECTION_RETRY_BUDGET_MS,
@@ -8873,6 +8879,60 @@ impl Agent {
             self.config.max_tokens,
         );
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
+            // #707: over budget with no cue, the request below is exactly the history, so nothing
+            // bounds it and it grows to the window. A fold cannot run — it needs a recalled
+            // attachment to put where `older` was, and a recall needs a cue — so the tail is capped
+            // to the fold's own token cap instead and the released turns simply leave. Behind a
+            // default-off switch, because the oldest turns go with **nothing** in their place.
+            //
+            // Only the cue-less arm reaches this: below budget there is nothing to bound.
+            let estimate = |m: &Message| jack_context::estimate_tokens(&m.content) as usize;
+            if cue.is_empty() && self.cuelless_bound {
+                if let Some(tail) =
+                    jack_dynmem::bound_without_cue(messages, tokens, limits, estimate)
+                {
+                    let older = messages.len().saturating_sub(tail.len());
+                    let tail_tokens: usize = tail.iter().map(estimate).sum();
+                    // Same bookkeeping the folded paths do: the release is priced for the ledger,
+                    // and the prefix ids are emptied with the prefix that is no longer sent. Skipped
+                    // here they would describe a block this request does not carry.
+                    self.folded_older.store(older, Ordering::Relaxed);
+                    self.set_prefix_ids(thread, Vec::new());
+                    jack_provider::debug::log(&format!(
+                        "jack-fold: #707 none-cue-bound sid={} older={} tail={} tail_tokens={} cap={}",
+                        thread.session_id(),
+                        older,
+                        tail.len(),
+                        tail_tokens,
+                        limits.tail_token_cap
+                    ));
+                    return (tail, true);
+                }
+                // Bounded nothing: the tail already fits the cap, so the history goes whole. Named
+                // too — "the switch ran and found nothing to do" is not "the switch was off", and
+                // an A/B cannot tell those apart without the line.
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #707 none-cue-bound-whole sid={} tail_tokens={} cap={}",
+                    thread.session_id(),
+                    tokens,
+                    limits.tail_token_cap
+                ));
+            } else {
+                // #707: the refusal used to be silent. Name both halves of the shared exit so
+                // "did not fold" is a visible decision instead of an absent line — and name only the
+                // one that fired.
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #707 no-fold sid={} why={} tokens={} budget={}",
+                    thread.session_id(),
+                    if cue.is_empty() {
+                        "no-cue"
+                    } else {
+                        "under-budget"
+                    },
+                    tokens,
+                    limits.budget
+                ));
+            }
             self.set_prefix_ids(thread, Vec::new());
             return (messages.to_vec(), false);
         }
