@@ -1,17 +1,19 @@
 //! #708 layer 4 — Jack's **opt-in** self-repair, behind `JACK_SELF_HEAL` (default OFF).
 //!
-//! Layers 1 to 3 made Jack *notice* a broken subsystem. This layer lets it fix the one breakage
-//! where the repair is unambiguous, reversible and entirely inside Jack's own state: a managed SAGE
-//! node that Jack started, that has since died, and whose absence is the only thing wrong.
+//! Layers 1 to 3 made Jack *notice* a broken subsystem. This layer lets it fix the breakages where
+//! the repair is unambiguous, reversible and entirely inside Jack's own state: a managed SAGE node
+//! that Jack started and that has since died, and a transcript store that has chunks but no vectors
+//! while the dense tier is armed.
 //!
 //! # The shape of the permission
 //!
 //! A self-healing agent is dangerous in proportion to what it may touch, so the permission here is
 //! as small as the task allows and is spelled out as a list rather than described as a policy:
 //!
-//! * **One repair, tied to one check.** [`Repair::for_check`] is the whole allowlist: a check that
-//!   is not named there is never acted on, however broken. As more repairs are earned they are added
-//!   here, one row at a time, each with its own test.
+//! * **A repair is tied to one check.** [`Repair::for_check`] is the whole allowlist: a check that
+//!   is not named there is never acted on, however broken. Two repairs are permitted today — a
+//!   managed node respawn and a transcript-vector backfill — and each has its own test. As more are
+//!   earned they are added here, one row at a time.
 //! * **One attempt per cause, for the life of the process.** A node that dies, is respawned and
 //!   dies again is a different problem from a node that was never up, and a loop of respawns would
 //!   hide it. The cause's attempt is spent on the first try, win or lose ([`AlreadyTried`]).
@@ -35,11 +37,19 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::vitals::{self, Check, Expectation, Level};
 
 /// Jack's own knob for layer 4 (`JACK_SELF_HEAL`), **default off**.
 pub const SELF_HEAL_KEYS: &[&str] = &["JACK_SELF_HEAL"];
+
+/// How long the caller waits for the transcript-backfill worker's own report.
+///
+/// It deliberately exceeds the embedder's deadline (`jack_core::lesson_embed::EMBED_TIMEOUT`, 20s),
+/// so in practice the worker always reports and this bound never fires — but a wedged embedder still
+/// cannot hold the caller past it.
+const BACKFILL_WAIT: Duration = Duration::from_secs(30);
 
 /// Whether self-repair is armed in this process.
 #[must_use]
@@ -73,19 +83,25 @@ pub enum Repair {
     /// Jack's own process, its data is untouched, and `sage_node::ensure` already refuses to start
     /// one over a foreign brain or a live claim.
     RespawnManagedNode,
+    /// The transcript store holds chunks with no vectors while the **dense tier is armed**. The
+    /// repair embeds the vector-less rows through the tier's own write path
+    /// (`jack_dynmem::set_vector`), which appends a superseding line rather than rewriting the
+    /// store, so nothing is deleted and the sparse text is preserved.
+    BackfillTranscriptVectors,
 }
 
 impl Repair {
     /// The repair allowed for `check`, if any.
     ///
-    /// Only `node-reachable` has one today. A FAIL of any other check is reported, never touched:
-    /// the embedder, the judge, the store's vectors and the binary identity all have remedies that
-    /// depend on facts this layer cannot verify (which embedder the operator meant, whether a
-    /// restart would lose work), so they stay advice.
+    /// `node-reachable` and `transcript-vectors` have one. A FAIL of any other check is reported,
+    /// never touched: the embedder, the judge, the recall path and the binary identity all have
+    /// remedies that depend on facts this layer cannot verify (which embedder the operator meant,
+    /// whether a restart would lose work), so they stay advice.
     #[must_use]
     pub fn for_check(check: Expectation) -> Option<Self> {
         match check {
             Expectation::NodeReachable => Some(Self::RespawnManagedNode),
+            Expectation::TranscriptVectors => Some(Self::BackfillTranscriptVectors),
             _ => None,
         }
     }
@@ -97,6 +113,10 @@ impl Repair {
             Self::RespawnManagedNode => (
                 "the managed SAGE node",
                 "respawned a dead node via Jack's own node lifecycle",
+            ),
+            Self::BackfillTranscriptVectors => (
+                "the transcript store's missing vectors",
+                "backfilled them through the dense tier's own write path",
             ),
         }
     }
@@ -181,6 +201,7 @@ pub fn heal(check: Expectation, config_home: Option<&Path>) -> Outcome {
 fn heal_with(repair: Repair, config_home: Option<&Path>) -> Outcome {
     let expectation = match repair {
         Repair::RespawnManagedNode => Expectation::NodeReachable,
+        Repair::BackfillTranscriptVectors => Expectation::TranscriptVectors,
     };
     if !take_attempt(expectation) {
         return Outcome::AlreadyTried(expectation);
@@ -188,11 +209,16 @@ fn heal_with(repair: Repair, config_home: Option<&Path>) -> Outcome {
     let (what, how) = repair.describe();
     let reason = match repair {
         Repair::RespawnManagedNode => start_managed_node(config_home).err(),
+        // `Ok(written)` is spent here: the number is reported by the re-run's own evidence
+        // ("N of M chunk(s) carry a vector"), so carrying it separately would be a second, weaker
+        // copy of a fact the check already measured.
+        Repair::BackfillTranscriptVectors => backfill_missing_vectors(config_home).err(),
     };
     // The confirmation is the point: the same check, run again, is the only thing that turns a
     // repair into a fix.
     let after = match repair {
         Repair::RespawnManagedNode => vitals::check_node_reachable(config_home),
+        Repair::BackfillTranscriptVectors => vitals::check_transcript_vectors(config_home),
     };
     log_healed(what, how, reason.as_deref(), &after);
     if after.level == Level::Pass {
@@ -204,6 +230,157 @@ fn heal_with(repair: Repair, config_home: Option<&Path>) -> Outcome {
             reason,
         }
     }
+}
+
+/// Embed the transcript store's vector-less chunks through the dense tier's own write path.
+///
+/// # Background, rate-limited, bounded
+///
+/// The embedding runs on a named background thread (`jack-transcript-backfill`), not on the caller's
+/// thread, and is **rate-limited twice over**: a hard cap of
+/// `jack_core::transcript_dense::MAX_BACKFILL_INPUTS` chunks in **one** round trip, and the
+/// one-attempt-per-cause budget (`ATTEMPTED`). A store with thousands of sparse rows therefore
+/// converges over several armed runs instead of spending one long connection on a sweep, and a
+/// wedged endpoint costs one bounded request.
+///
+/// # Why the caller still waits, briefly
+///
+/// "Background" cannot mean "fire and forget", because a repair the operator is told about has to be
+/// a **confirmed** fix: [`log_healed`] reports the check's post-repair level, and reporting PASS
+/// before a single vector is on disk would be the volunteered assurance the #217 rule forbids. So
+/// the caller waits on the worker's own report, bounded by [`BACKFILL_WAIT`] — which exceeds the
+/// embedder's own deadline (`jack_core::lesson_embed::EMBED_TIMEOUT`), so in practice the worker
+/// always reports, and a wedged embedder still cannot hold the caller past that wait. On a timeout
+/// the check is re-run anyway; it reports whatever is actually on disk, which is honest either way.
+///
+/// # Never on a turn path
+///
+/// [`heal_failures`] is called from the `jack vitals` subcommand (`main.rs`) and nowhere else; the
+/// in-session `/vitals` (`interactive.rs`) calls `vitals::run_all()` and never heals. So no turn
+/// reaches this function at all, and the bounded wait above can only ever be spent by an explicit
+/// `jack vitals` invocation.
+///
+/// # Fail-open, and never silently
+///
+/// Every refusal is an `Err` naming what is missing, which the caller reports as the attempt's
+/// reason (#322: a broken tier must not look like an empty store). A down embedder writes **nothing**
+/// — `embed_batch` returns `None` and no `set_vector` runs — so a failed attempt leaves the store
+/// byte-identical. Nothing here deletes anything: `set_vector` appends a superseding line and leaves
+/// the sparse row's text in place.
+fn backfill_missing_vectors(config_home: Option<&Path>) -> Result<usize, String> {
+    use jack_core::transcript_dense::{dense_enabled, TranscriptDense, MAX_BACKFILL_INPUTS};
+
+    let Some(home) = config_home else {
+        return Err("no config home could be resolved".to_string());
+    };
+    // Name the real blocker instead of attempting and failing. With the tier off, every write stays
+    // sparse by design, so there is no vector to produce no matter how healthy the embedder is — the
+    // check's own fix line already says so, and attempting here would spend the one attempt on a
+    // cause the operator has not enabled.
+    if !dense_enabled() {
+        return Err(
+            "JACK_TRANSCRIPT_DENSE is off, so the store writes no vectors and there is nothing to \
+             backfill from; arming the tier is the fix, not a repair"
+                .to_string(),
+        );
+    }
+    let Some(tier) = TranscriptDense::from_env() else {
+        return Err(
+            "the dense tier is armed but JACK_EMBED_URL/JACK_EMBED_MODEL do not resolve, so no \
+             vector can be produced"
+                .to_string(),
+        );
+    };
+
+    // The worker owns the store, the tier and the batch: the open, the read-back of each row's text
+    // and the appends all happen off the caller's thread, so even a large store's load costs the
+    // caller nothing.
+    let dir = home.join("dynmem");
+    let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+    let spawned = std::thread::Builder::new()
+        .name("jack-transcript-backfill".to_string())
+        .spawn(move || {
+            let _ = tx.send(backfill_into_store(&dir, &tier, MAX_BACKFILL_INPUTS));
+        });
+    if let Err(err) = spawned {
+        return Err(format!("could not start the backfill worker: {err}"));
+    }
+    match rx.recv_timeout(BACKFILL_WAIT) {
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "the backfill worker did not report within {}s; it may still be writing",
+            BACKFILL_WAIT.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the backfill worker stopped without reporting".to_string())
+        }
+    }
+}
+
+/// The worker's body: pick the vector-less rows, embed them, and append each vector.
+///
+/// Split from [`backfill_missing_vectors`] so the spawned closure is one call and the borrow dance
+/// below stays readable.
+///
+/// A row whose text cannot be read back is skipped rather than failed: it cannot be embedded, and
+/// skipping it is honest — the check keeps counting it as vector-less, so the run still reports the
+/// shortfall instead of claiming a store it did not repair.
+fn backfill_into_store(
+    dir: &Path,
+    tier: &jack_core::transcript_dense::TranscriptDense,
+    max_inputs: usize,
+) -> Result<usize, String> {
+    let mut store = jack_dynmem::open_vector_store(dir);
+
+    // Collect FIRST, then write: `set_vector` needs `&mut store` while the text is read through
+    // `&store`, so the two borrows cannot be interleaved.
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for chunk in &store.chunks {
+        if !chunk.vec.is_empty() {
+            continue;
+        }
+        let Some(text) = store.text(chunk) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        pending.push((chunk.id.clone(), text.into_owned()));
+        if pending.len() >= max_inputs {
+            break;
+        }
+    }
+    if pending.is_empty() {
+        return Err(format!(
+            "no embeddable vector-less chunk in the store at {}",
+            dir.join("chunks.jsonl").display()
+        ));
+    }
+
+    let texts: Vec<String> = pending.iter().map(|(_, text)| text.clone()).collect();
+    // A down or misbehaving embedder yields `None` here, and the `?`-style early return is what makes
+    // the attempt fail-open: no `set_vector` below ever runs, so the store is left untouched.
+    let vectors = tier.embed_batch(&texts).ok_or_else(|| {
+        format!(
+            "the embedder did not answer with a usable vector per chunk for {} chunk(s), so \
+             nothing was written",
+            texts.len()
+        )
+    })?;
+
+    let mut written = 0usize;
+    for ((id, _), vector) in pending.iter().zip(vectors.iter()) {
+        match jack_dynmem::set_vector(&mut store, id, vector, tier.model()) {
+            Ok(true) => written += 1,
+            // The store moved on between the open and this write. Not an error: the row is simply
+            // gone, which is the no-op `set_vector` documents.
+            Ok(false) => {}
+            Err(err) => {
+                return Err(format!("could not persist a vector for chunk {id}: {err}"));
+            }
+        }
+    }
+    Ok(written)
 }
 
 /// Start the managed node through Jack's own lifecycle. `Err` names why it refused or failed.
@@ -374,17 +551,20 @@ mod tests {
     }
 
     #[test]
-    fn the_allowlist_names_exactly_one_repair() {
+    fn the_allowlist_names_exactly_two_repairs() {
         // The budget is a feature, not a gap: this test is the tripwire for a repair added without
         // its own test and its own reason.
         assert_eq!(
             Repair::for_check(Expectation::NodeReachable),
             Some(Repair::RespawnManagedNode)
         );
+        assert_eq!(
+            Repair::for_check(Expectation::TranscriptVectors),
+            Some(Repair::BackfillTranscriptVectors)
+        );
         for other in [
             Expectation::EmbedderAnswers,
             Expectation::RecallNotDegraded,
-            Expectation::TranscriptVectors,
             Expectation::JudgeOffHost,
             Expectation::BinaryNotReplaced,
         ] {

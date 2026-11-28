@@ -814,7 +814,7 @@ fn check_recall_path(config_home: Option<&Path>) -> Check {
 ///
 /// The Oct 18 regression was transcript recall running BM25-only: chunks on disk, no vectors in
 /// them, nothing reporting it. A store full of vector-less chunks is exactly that state.
-fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
+pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::TranscriptVectors;
     if jack_dynmem::embed_config().is_none() {
         return Check::skip(
@@ -1122,10 +1122,20 @@ fn store_width(config_home: &Path) -> Option<usize> {
         .find(|width| *width > 0)
 }
 
-/// Count `(total chunks, chunks carrying at least one vector component)` in a JSONL store.
+/// Count the store's rows as the **loader** sees them: `(chunks, chunks carrying a vector)`.
+///
+/// Last-wins by `id`, mirroring [`jack_dynmem::open_vector_store`]. That is not a detail: the write
+/// path a backfill uses (`set_vector`) does not rewrite a row in place, it **appends a superseding
+/// line** and lets the loader's dedupe collapse the two. A raw line tally would therefore count one
+/// backfilled chunk as two chunks with one vector — reporting WARN for a store that is now fully
+/// dense, and never PASS. Counting the way the loader counts is what makes this check's verdict mean
+/// what recall actually does.
+///
+/// A line with no readable `id` cannot be deduped against anything, so it counts as its own row.
 fn count_chunks(contents: &str) -> (usize, usize) {
-    let mut total = 0;
-    let mut with_vectors = 0;
+    // id -> does it carry a vector. Insertion order is irrelevant to the counts, so a map is enough.
+    let mut rows: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut anonymous: Vec<bool> = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -1134,16 +1144,20 @@ fn count_chunks(contents: &str) -> (usize, usize) {
         let Ok(chunk) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        total += 1;
         let carries = chunk
             .get("vec")
             .and_then(Value::as_array)
             .is_some_and(|vec| !vec.is_empty());
-        if carries {
-            with_vectors += 1;
+        match chunk.get("id").and_then(Value::as_str) {
+            Some(id) => {
+                rows.insert(id.to_string(), carries);
+            }
+            None => anonymous.push(carries),
         }
     }
-    (total, with_vectors)
+    let with_vectors = rows.values().filter(|carries| **carries).count()
+        + anonymous.iter().filter(|carries| **carries).count();
+    (rows.len() + anonymous.len(), with_vectors)
 }
 
 /// The `dev`+`ino` identity of a file, for staleness comparison. `None` when the metadata cannot be
@@ -1407,6 +1421,39 @@ mod tests {
         );
         let (total, with_vectors) = count_chunks(contents);
         assert_eq!((total, with_vectors), (2, 0));
+    }
+
+    #[test]
+    fn a_superseded_row_counts_once_the_way_the_loader_reads_it() {
+        // The shape a BACKFILL leaves behind (#708 layer 4): `set_vector` appends a superseding line
+        // rather than rewriting the row. Counting raw lines would report (2, 1) — a store that is
+        // fully dense read as still half-sparse — so the check could never flip to PASS after the
+        // repair that made it dense. The loader dedupes by id, last-wins, so this must count (1, 1).
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(contents), (1, 1));
+
+        // Last-wins in the other direction too: a newer sparse line supersedes a dense one.
+        let reverted = concat!(
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n",
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(reverted), (1, 0));
+
+        // A line with no id cannot be deduped against anything, so it stays its own row.
+        let anonymous = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"text":"no id","vec":[0.4]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(anonymous), (2, 1));
     }
 
     #[test]

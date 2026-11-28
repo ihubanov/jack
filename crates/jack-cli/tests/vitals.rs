@@ -1576,3 +1576,137 @@ fn an_armed_run_respawns_a_dead_managed_node_and_the_check_passes() {
     // The exit code follows the repaired report: the fault that gated the run is gone.
     assert_eq!(code, Some(0), "a healed run must not gate; text:\n{text}");
 }
+
+/// Behind `JACK_SELF_HEAL=1` with the dense tier armed, a vector-less store is BACKFILLED and
+/// `transcript-vectors` flips to PASS in the same run.
+///
+/// The repair embeds through the tier's own write path (`jack_dynmem::set_vector`), which **appends
+/// a superseding line** instead of rewriting the row. That is why this test is the one that pins
+/// `count_chunks`'s last-wins counting: a raw line tally would see four lines with two vectors after
+/// this backfill — WARN, never PASS — and would report a fully-dense store as still half-sparse.
+#[test]
+fn an_armed_run_backfills_vectorless_chunks_and_the_check_passes() {
+    let scratch = Scratch::new("heal-backfill");
+    // Two sparse-only rows: the exact shape `transcript-vectors` FAILs on.
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the fold decided about the tail budget", "vec": [] }),
+        json!({ "id": "c2", "text": "the judge runs in its own scope", "vec": [] }),
+    ]);
+
+    // An embedder that answers one vector PER INPUT. A batch backfill reads one vector per text in
+    // input order, so a stub with a single canned vector would be refused as a count mismatch —
+    // which is the honest behaviour, and not what this test is measuring.
+    let embedder = Stub::serve(|target, body| {
+        if !target.contains("embed") {
+            return (404, json!({ "error": "no stub route" }).to_string());
+        }
+        let inputs = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|parsed| parsed["input"].as_array().map(Vec::len))
+            .unwrap_or(1);
+        let data: Vec<Value> = (0..inputs)
+            .map(|_| json!({ "embedding": vec![0.25f64; DIM] }))
+            .collect();
+        (200, json!({ "data": data }).to_string())
+    });
+    let embed_url = format!("{}/v1/embeddings", embedder.url);
+
+    let envs = [
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        // The tier the repair requires. With it off every write stays sparse by design.
+        ("JACK_TRANSCRIPT_DENSE", "1"),
+        ("JACK_SELF_HEAL", "1"),
+        // NO `JACK_JUDGE_URL`: this stub 404s every non-embed route, so configuring a judge here
+        // would turn `judge-off-host` into a FAIL that gates the run and the exit-code assertion
+        // below would be measuring the judge instead of the repair. Unset, the judge check is a
+        // SKIP — the honest isolation, the same way the respawn test leaves node checks out.
+    ];
+
+    let (code, text) = scratch.vitals_text(&envs);
+    assert!(
+        text.contains("vitals: healed the transcript store's missing vectors"),
+        "the repair must be logged in the `vitals: healed …` shape; text:\n{text}"
+    );
+    assert!(
+        text.contains("transcript-vectors is now PASS"),
+        "the heal line must report the CONFIRMATION, not the attempt; text:\n{text}"
+    );
+    assert!(
+        text.contains("PASS  transcript-vectors"),
+        "the reported row must be the post-repair result; text:\n{text}"
+    );
+    assert!(
+        !text.contains("FAIL  transcript-vectors"),
+        "the FAIL row must be replaced by the post-repair result; text:\n{text}"
+    );
+
+    // The store really gained vectors — the repair is a write, not a claim.
+    let store = std::fs::read_to_string(scratch.cfg().join("dynmem").join("chunks.jsonl"))
+        .expect("read the store back");
+    let dense_rows = store
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["vec"].as_array().is_some_and(|vec| !vec.is_empty()))
+        .count();
+    assert_eq!(
+        dense_rows, 2,
+        "both chunks must carry a vector on disk; store:\n{store}"
+    );
+
+    assert_eq!(code, Some(0), "a healed run must not gate; text:\n{text}");
+}
+
+/// Behind `JACK_SELF_HEAL=1`, a backfill whose embedder is down is **fail-open**: it reports why it
+/// did not heal, writes nothing, and never corrupts the store.
+///
+/// The one attempt is spent (that is the budget rule), so this is also the pin that an armed run
+/// cannot loop on a broken embedder: the rows are exactly the rows that were there before.
+#[test]
+fn a_backfill_with_a_dead_embedder_writes_nothing_and_reports_the_failure() {
+    let scratch = Scratch::new("heal-backfill-down");
+    let seeded = [
+        json!({ "id": "c1", "text": "the fold decided about the tail budget", "vec": [] }),
+        json!({ "id": "c2", "text": "the judge runs in its own scope", "vec": [] }),
+    ];
+    scratch.chunks(&seeded);
+    let before = std::fs::read_to_string(scratch.cfg().join("dynmem").join("chunks.jsonl"))
+        .expect("read the seeded store");
+
+    let dead = dead_url();
+    let envs = [
+        // Configured but unreachable: the tier resolves, and every embed fails.
+        ("JACK_EMBED_URL", dead.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_TRANSCRIPT_DENSE", "1"),
+        ("JACK_SELF_HEAL", "1"),
+    ];
+
+    let (code, text) = scratch.vitals_text(&envs);
+    assert!(
+        text.contains("vitals: healed the transcript store's missing vectors"),
+        "the attempt must still be logged, so an operator sees it was tried; text:\n{text}"
+    );
+    assert!(
+        text.contains("transcript-vectors is now FAIL"),
+        "the line must report the check's real post-attempt level; text:\n{text}"
+    );
+    assert!(
+        text.contains("attempt failed:"),
+        "a failed attempt must name its reason (#322: never silently); text:\n{text}"
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "nothing was repaired, so the FAIL still gates; text:\n{text}"
+    );
+
+    // Fail-open means the store is untouched, not truncated, and not half-written.
+    let after = std::fs::read_to_string(scratch.cfg().join("dynmem").join("chunks.jsonl"))
+        .expect("read the store back");
+    assert_eq!(
+        after, before,
+        "a failed backfill must write nothing at all; store:\n{after}"
+    );
+}
