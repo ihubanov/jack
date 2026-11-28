@@ -640,8 +640,19 @@ impl Inner {
     /// event is judged against. Arms return `None` for events they do not read at all.
     fn judge(&mut self, event: &CompanionEvent) -> Option<Trigger> {
         match event {
-            CompanionEvent::ToolCall { call_id, name, .. } => {
+            CompanionEvent::ToolCall {
+                agent,
+                call_id,
+                name,
+            } => {
                 self.calls.insert(call_id.clone(), name.clone());
+                // T1/T2/T3 are the LEAD's. A child's failures are T4's evidence, and a child
+                // repeating its own call must not take the turn's one steer out from under it;
+                // T3's plan is likewise the lead's, so a child's tools are not steps the lead took.
+                // `calls` is kept for both, because a result carries no name and needs attributing.
+                if *agent != AgentId::Turn {
+                    return None;
+                }
                 self.distinct_tools.insert(name.clone());
                 // T2: the same call again with no success since. Set-then-compare so the very
                 // first call of the turn cannot look like a repeat of itself.
@@ -662,17 +673,20 @@ impl Inner {
                 // T1's — a lead that fails three times is the turn's own problem and has the
                 // directive for it, while a child's streak is evidence that the child itself is
                 // the problem and is the one thing an interrupt can stop.
+                //
+                // A child result is T4's and nothing else's. Letting it fall through into T1 fired
+                // a second, louder trigger on the same evidence, spent the turn's one steer on the
+                // downgraded T1, and left T4 to degrade to an advise — the three child arms in this
+                // module are what caught it.
                 if let AgentId::Child(id) = agent {
                     if *is_error {
                         let streak = self.child_failures.entry(id.clone()).or_insert(0);
                         *streak += 1;
-                        if *streak >= T4_FAILURES {
-                            return Some(Trigger::SubagentGoingNowhere);
-                        }
-                    } else {
-                        // A success is progress, so the child's streak starts over.
-                        self.child_failures.remove(id);
+                        return (*streak >= T4_FAILURES).then_some(Trigger::SubagentGoingNowhere);
                     }
+                    // A success is progress, so the child's streak starts over.
+                    self.child_failures.remove(id);
+                    return None;
                 }
                 if *is_error {
                     // T1: the same failing tool a second time.
@@ -1194,8 +1208,46 @@ mod tests {
 
     /// The switch: off is the exact S3 behaviour — T4 still fires, but as the steer it degraded to;
     /// an ignored steer is merely suppressed. On, both escalate.
+    /// A child repeating its own call must not take the turn's one steer — that is T4's evidence.
+    ///
+    /// T2 counted children, so a child repeating `Bash` fired LoopNoProgress as the turn's steer;
+    /// T4 then reached the same desk with the slot already spent and could only ever advise. The
+    /// repeat is real and would escalate loudly on the lead, which is the point of keeping T2 —
+    /// so this asserts the slot survives it rather than that repeats go unjudged.
+    #[test]
+    fn a_child_repeating_its_own_call_does_not_spend_the_turn_steer() {
+        let desk = SteerDesk::new();
+        for i in 0..2 {
+            let id = format!("sub-1-{i}");
+            desk.observe(&child_call("sub-1", &id, "Bash"));
+            assert_eq!(
+                desk.observe(&child_result("sub-1", &id, true)),
+                None,
+                "call {i} is T4's streak, not T2's repeat"
+            );
+        }
+        // The third failure is T4 and still reaches its trigger — unarmed, a steer.
+        let id = "sub-1-2";
+        desk.observe(&child_call("sub-1", id, "Bash"));
+        assert_eq!(
+            desk.observe(&child_result("sub-1", id, true)),
+            Some((Trigger::SubagentGoingNowhere, Action::Steer)),
+            "T4 still fires on the third failure"
+        );
+        // And a further child failure is T4's, never a downgraded T1 advise.
+        let id = "sub-1-3";
+        desk.observe(&child_call("sub-1", id, "Bash"));
+        assert_eq!(
+            desk.observe(&child_result("sub-1", id, true)),
+            None,
+            "past the threshold a child failure is still nothing"
+        );
+    }
+
     #[test]
     fn the_interrupt_switch_off_degrades_to_the_s3_behaviour() {
+        // One desk per half: the T4 half legitimately spends the turn's one steer, so reusing the
+        // desk would leave the escalation half unable to steer for reasons unrelated to the switch.
         let off = SteerDesk::new();
         assert!(!off.interrupt_armed(), "off is the default");
         assert_eq!(
@@ -1209,17 +1261,18 @@ mod tests {
             "and nothing is queued for a cancel"
         );
 
-        fire_repeated_failure(&off);
-        off.take_directive();
-        off.observe(&call("a4", "Glob"));
-        off.observe(&result("a4", true));
-        off.observe(&call("a5", "Bash"));
-        let fired = off.observe(&result("a5", true));
+        let s3 = SteerDesk::new();
+        fire_repeated_failure(&s3);
+        s3.take_directive();
+        s3.observe(&call("a4", "Glob"));
+        s3.observe(&result("a4", true));
+        s3.observe(&call("a5", "Bash"));
+        let fired = s3.observe(&result("a5", true));
         assert_eq!(
             fired, None,
             "unarmed, an ignored steer is suppressed rather than escalated"
         );
-        assert_eq!(off.counts().3, 1, "and it shows in the suppressed tally");
+        assert_eq!(s3.counts().3, 1, "and it shows in the suppressed tally");
     }
 
     /// The escalation is once per turn, and only a DELIVERED directive can be ignored.
