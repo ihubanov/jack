@@ -641,6 +641,15 @@ pub struct ResultEvent {
     /// no one attaches it, which keeps a pinned capture byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_duty: Option<MemoryDutyCounts>,
+    /// #711 S3: the companion's steer stage, attached by [`Self::with_companion_steer`] on **every**
+    /// CLI terminal emitter, zeros included.
+    ///
+    /// Same activation rule as the duty above and for a stronger reason: this stage CAN change what
+    /// the model is told, so "it was armed and never fired" must be a readable zero rather than an
+    /// absent key — otherwise the only way to tell an inert arm from an unarmed one is the
+    /// environment, which the frame does not carry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    companion_steer: Option<CompanionSteerCounts>,
     /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
     /// issue requires the count in the terminal frame, and it is what separates "the model never
     /// hit the fault" from "it hit it once and recovered" — a distinction the outcome vocabulary
@@ -927,6 +936,43 @@ impl MemoryDutyCounts {
     }
 }
 
+/// #711 S3: the companion's **steer** stage as the run tallied it.
+///
+/// The same §7 activation rule [`MemoryDutyCounts`] follows, and it matters more here: the stage
+/// writes rows into what the model is told, so an operator must be able to see that it was armed
+/// and stayed quiet rather than read silence as "nobody reported it". The CLI therefore always
+/// attaches this block, zeros included; only a caller that attaches nothing (a fixture, a non-CLI
+/// embedder) omits it, which keeps pinned captures byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompanionSteerCounts {
+    /// Triggers acted on **silently** — a note appended, no change of course asked for.
+    advises: u32,
+    /// Times the desk concluded and asked the model to change course. At most one per request.
+    steers: u32,
+    /// Triggers that matched but were held back — a debounce, a repeat of the same trigger, or a
+    /// request that already carried one. Counted so "the trigger fires constantly" is visible.
+    suppressed: u32,
+}
+
+impl CompanionSteerCounts {
+    /// The counts as the desk tallied them.
+    #[must_use]
+    pub fn new(advises: u32, steers: u32, suppressed: u32) -> Self {
+        Self {
+            advises,
+            steers,
+            suppressed,
+        }
+    }
+
+    /// Every counter zero — the honest shape of a stage armed and never fired, and of one never
+    /// armed at all.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(0, 0, 0)
+    }
+}
+
 impl ResultEvent {
     /// The terminal result for a run. `result` echoes the final assistant text; token usage
     /// comes from the caller (the assembled turn). Cost fields are left `null`/omitted (M1 gap).
@@ -991,6 +1037,9 @@ impl ResultEvent {
             graph_counts: None,
             gate_attempts: None,
             memory_duty: None,
+            // #711 S3: omitted until a caller attaches it, exactly like the block above, so an
+            // embedder that never heard of the stage emits a byte-identical frame.
+            companion_steer: None,
             malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
@@ -1036,6 +1085,14 @@ impl ResultEvent {
     #[must_use]
     pub fn with_memory_duty(mut self, counts: MemoryDutyCounts) -> Self {
         self.memory_duty = Some(counts);
+        self
+    }
+
+    /// #711 S3: attach the companion's steer-stage counts. Always attached by the CLI, zeros
+    /// included — see [`CompanionSteerCounts`] for why the zero must be visible.
+    #[must_use]
+    pub fn with_companion_steer(mut self, counts: CompanionSteerCounts) -> Self {
+        self.companion_steer = Some(counts);
         self
     }
 
@@ -1619,6 +1676,58 @@ mod tests {
             "an inert duty is a REPORTED zero, not an absent key"
         );
         assert_eq!(iv["memory_duty"]["hits"], 0);
+    }
+
+    /// #711 S3: the steer stage follows the same activation rule as the duty above — the CLI
+    /// attaches its block on EVERY terminal frame, so an armed-but-inert stage reads as three
+    /// zeroes and cannot be mistaken for an unreported one.
+    #[test]
+    fn the_result_frame_reports_the_companion_steer_zeros_included() {
+        let spent = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            2,
+            10,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_companion_steer(CompanionSteerCounts::new(4, 2, 7));
+        let v = serde_json::to_value(&spent).unwrap();
+        assert_eq!(v["companion_steer"]["advises"], 4);
+        assert_eq!(v["companion_steer"]["steers"], 2);
+        assert_eq!(v["companion_steer"]["suppressed"], 7);
+
+        // The activation rule itself: an armed stage that never fired keeps its block, as zeros.
+        let inert = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_companion_steer(CompanionSteerCounts::none());
+        let iv = serde_json::to_value(&inert).unwrap();
+        assert_eq!(
+            iv["companion_steer"]["advises"], 0,
+            "an inert stage is a REPORTED zero, not an absent key"
+        );
     }
 
     /// And the counter-half of the same rule: an embedder that never attaches the block emits no
