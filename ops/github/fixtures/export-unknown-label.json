@@ -1,0 +1,14 @@
+{
+  "issues": [
+    {
+      "iid": 31,
+      "title": "label nobody has",
+      "description": "carries a label GitHub does not know",
+      "labels": ["bug", "nope"],
+      "state": "opened",
+      "author": "alice",
+      "created_at": "2026-01-01T03:04:05Z",
+      "notes": []
+    }
+  ]
+}
