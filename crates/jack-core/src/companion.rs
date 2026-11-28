@@ -293,19 +293,19 @@ impl MemoryDuty {
     ///
     /// Called from the memo seam, which already paid for the recall, so filling costs a lock and a
     /// clone and never a search of its own.
-    pub fn fill(
-        &self,
-        items: Vec<jack_dynmem::RecalledItem>,
-        epoch: u64,
-        turn: u64,
-    ) {
+    pub fn fill(&self, items: Vec<jack_dynmem::RecalledItem>, epoch: u64, turn: u64) {
         if items.is_empty() {
             return;
         }
         let Some(mut slot) = self.slot_now() else {
             return;
         };
-        slot.set = Some(jack_dynmem::HotSet::fill(items, epoch, turn, std::time::Instant::now()));
+        slot.set = Some(jack_dynmem::HotSet::fill(
+            items,
+            epoch,
+            turn,
+            std::time::Instant::now(),
+        ));
         slot.epoch = epoch;
         slot.turn = turn;
         self.counters.prefetches.fetch_add(1, Ordering::Relaxed);
@@ -316,9 +316,7 @@ impl MemoryDuty {
     /// Cheap and idempotent: an already-empty set still counts the invalidation, because the
     /// read-out is "a write arrived and the set was cleared", not "a set existed to clear".
     pub fn invalidate(&self, _reason: &'static str) {
-        self.counters
-            .invalidations
-            .fetch_add(1, Ordering::Relaxed);
+        self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
         if let Some(mut slot) = self.slot_now() {
             slot.set = None;
         }
@@ -1148,7 +1146,10 @@ mod tests {
 
         duty.fill(
             vec![
-                duty_item("recall:deploy", "the deploy pipeline waits on the release gate"),
+                duty_item(
+                    "recall:deploy",
+                    "the deploy pipeline waits on the release gate",
+                ),
                 duty_item("recall:queue", "the review queue holds proposed memories"),
             ],
             epoch,
@@ -1156,12 +1157,22 @@ mod tests {
         );
         // Warm and answerable before any write: this half must hold, or the test proves nothing
         // about the invalidation that follows.
-        let (outcome, items) = duty.admit("which queue holds proposed memories", epoch, 7, duty_ttl());
-        assert_eq!(outcome, DutyAdmit::Hit, "the set must answer before the write");
+        let (outcome, items) =
+            duty.admit("which queue holds proposed memories", epoch, 7, duty_ttl());
+        assert_eq!(
+            outcome,
+            DutyAdmit::Hit,
+            "the set must answer before the write"
+        );
         assert!(!items.is_empty());
 
         // A SUB-AGENT writes. Not the lead — that is the "any agent" half of the rule.
-        record_write(Some(&bus), AgentId::child("sub-1"), "sage.remember", "fact=queue");
+        record_write(
+            Some(&bus),
+            AgentId::child("sub-1"),
+            "sage.remember",
+            "fact=queue",
+        );
 
         // The consumer thread drains asynchronously, so wait for the invalidation it produces
         // rather than racing it. `lines()` is the bus's own "everything enqueued has been drained"
@@ -1241,13 +1252,20 @@ mod tests {
         let duty = MemoryDuty::new();
         let epoch = jack_dynmem::write_epoch_now();
         duty.fill(
-            vec![duty_item("recall:deploy", "the deploy pipeline waits on the release gate")],
+            vec![duty_item(
+                "recall:deploy",
+                "the deploy pipeline waits on the release gate",
+            )],
             epoch,
             1,
         );
         let (outcome, _) = duty.admit("deploy pipeline", epoch + 1, 1, duty_ttl());
         assert_eq!(outcome, DutyAdmit::Written);
-        assert_eq!(duty.counts().2, 1, "the epoch mismatch counts as an invalidation");
+        assert_eq!(
+            duty.counts().2,
+            1,
+            "the epoch mismatch counts as an invalidation"
+        );
     }
 
     #[test]

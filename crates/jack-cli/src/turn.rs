@@ -3439,7 +3439,6 @@ async fn prepare(
     // first stage that can change WHAT the model is told, so an environment variable alone must
     // never select it for every Agent the process builds.
     .with_memory_hotset()
-
     // #711 S2: the companion's memory duty. Same two-gate shape as the #699 pair above — the
     // `JACK_COMPANION_MEMORY` switch AND this call — but the OWNER is the observation bus: the
     // warm set lives on it, so a write by any agent (the lead's or a sub-agent's) invalidates it

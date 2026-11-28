@@ -3701,7 +3701,10 @@ impl Agent {
     /// `None` (the switch off, or no bus) leaves the agent on the #699 path exactly: a private hot
     /// set, no shared owner, no counter.
     #[must_use]
-    pub fn with_companion_memory(mut self, duty: Option<Arc<crate::companion::MemoryDuty>>) -> Self {
+    pub fn with_companion_memory(
+        mut self,
+        duty: Option<Arc<crate::companion::MemoryDuty>>,
+    ) -> Self {
         self.companion_memory = duty;
         self
     }
@@ -9820,7 +9823,8 @@ impl Agent {
                 // Only a hit changes the request, so only a hit and an INVALIDATION are logged: a
                 // `no-match` on every cue change would bury the two lines an operator actually reads.
                 if result == "hit" || matches!(result, "written" | "stale" | "other-turn") {
-                    let ids: Vec<&str> = admit.items().iter().map(|item| item.id.as_str()).collect();
+                    let ids: Vec<&str> =
+                        admit.items().iter().map(|item| item.id.as_str()).collect();
                     jack_provider::debug::log(&format!(
                         "jack-hotset: recall sid={} result={} items={} ids={}",
                         thread.session_id(),
