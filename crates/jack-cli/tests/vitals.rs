@@ -1801,6 +1801,19 @@ fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
                 200,
                 json!({ "choices": [{ "message": { "content": "Y" } }] }).to_string(),
             )
+        } else if target.contains("/v1/embed") {
+            // The node's OWN embed step, which recall runs when no `JACK_EMBED_URL` is set (this
+            // test sets none, so that `embedder-dim` and friends SKIP). `node-reachable` is a
+            // RECALL probe, so a 404 here fails it — measured on a healthy node, which would then
+            // spend self-heal's one repair on the node and blur what this test proves.
+            //
+            // `EmbedResponse` in `jack-sage/src/wire.rs`: `{embedding, len}`. `len` is
+            // `Option<u64>` and `embedding_provider` is `#[serde(default)]`, so the pair is the
+            // honest full shape and the provider stamp may be left to the node.
+            (
+                200,
+                json!({ "embedding": vec![0.25f64; DIM], "len": DIM }).to_string(),
+            )
         } else if target.contains("/v1/memory/query") {
             // The same full `WireQueryResponse` shape `stack` serves, deliberately: `node-reachable`
             // must PASS here, or self-heal would spend its ONE repair on the node instead of the
