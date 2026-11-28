@@ -119,14 +119,24 @@ impl SubtaskKind {
             return Self::Check;
         }
         // §3.3 rule 3 — an existing failing thing to put right.
+        //
+        // The phrase arm is "make X pass", not the literal "make it pass": the spec's own rule is
+        // open over X, so `"make the suite pass"` must reach here too. Kept AFTER rule 2 so
+        // `"make the failing test pass"` still resolves to `Check` — the thing being established
+        // outranks the verb, which is the spec's worked example.
+        let lower = text.to_lowercase();
         if has(&[
             "fix", "fixes", "fixing", "fixed", "repair", "repairs", "revert", "patch", "debug",
-        ]) || phrase("make it pass")
+        ]) || (lower.starts_with("make ") && lower.contains(" pass"))
         {
             return Self::Edit;
         }
         // §3.3 rule 4 — a write target: a path to create/modify, a commit, or a producing verb.
         // A declared non-empty write set is the write target stated as a surface rather than prose.
+        //
+        // The list carries the words for the kind it assigns, including `edit` and `modify` (the
+        // spec's rule 4 wording is "create/modify"). Without them "edit the parser" — the kind's
+        // own name — matched no rule and fell through to the read-only residual.
         if !write_set.is_empty()
             || has(&[
                 "write",
@@ -140,6 +150,14 @@ impl SubtaskKind {
                 "refactor",
                 "rename",
                 "commit",
+                "edit",
+                "edits",
+                "update",
+                "updates",
+                "modify",
+                "modifies",
+                "change",
+                "changes",
             ])
         {
             return Self::Edit;
@@ -201,9 +219,14 @@ impl SubtaskKind {
 
     /// The kind carried by a subtask's `fields` map, or `None` when the map does not say.
     ///
-    /// `None` is the reader's "unkinded", which #640 turns into an abstention for that option. It
-    /// is reachable only for a record written before #641 or by another writer — every path in this
-    /// crate's callers assigns at creation.
+    /// `None` is the reader's "unkinded", and it is **load-bearing** rather than lenient: #641 makes
+    /// an unkinded record an explicit abstention, so no directive may name the option built from it
+    /// (§7.3 drops such a directive under `DropCheck::OptionKindUnassigned`) and `Choice::validate`
+    /// skips the domain-membership rule for it instead of passing it. Absence is therefore not
+    /// permission, and the two answers here (`Some` / `None`) drive different behaviour.
+    ///
+    /// Every creation path in this workspace assigns at write time, so `None` is reachable only for
+    /// a record written before #641 or by another writer.
     #[must_use]
     pub fn of_fields(fields: &serde_json::Value) -> Option<Self> {
         fields
@@ -264,13 +287,34 @@ mod tests {
     #[test]
     fn each_rule_assigns_its_kind() {
         assert_eq!(kind("run the endpoint tests"), SubtaskKind::Check);
+        // Rule 3's primary verb, asserted bare: with only `revert` covered, deleting `fix` from the
+        // list would leave every test green while "fix the parser" started reading as discovery.
+        assert_eq!(kind("fix the parser"), SubtaskKind::Edit);
         assert_eq!(kind("revert the broken commit"), SubtaskKind::Edit);
         assert_eq!(kind("write the changelog entry"), SubtaskKind::Edit);
+        // Rule 4's own vocabulary, including the kind's name. `change`/`update` with no declared
+        // files is the case the prose rule exists for.
+        assert_eq!(kind("edit the parser"), SubtaskKind::Edit);
+        assert_eq!(kind("update the changelog"), SubtaskKind::Edit);
+        assert_eq!(kind("modify the resolver"), SubtaskKind::Edit);
         assert_eq!(kind("install the missing toolchain"), SubtaskKind::Edit);
         assert_eq!(kind("grep for the caller"), SubtaskKind::Investigate);
         assert_eq!(kind("ask the user which crate"), SubtaskKind::Ask);
         assert_eq!(kind("delegate the docs pass"), SubtaskKind::Delegate);
         assert_eq!(kind("report the outcome"), SubtaskKind::DeclareDone);
+    }
+
+    /// Rule 3's phrase arm is open over X, and still loses to rule 2's criterion.
+    #[test]
+    fn make_x_pass_reads_as_a_repair_unless_a_criterion_named_it() {
+        assert_eq!(kind("make the suite pass"), SubtaskKind::Edit);
+        // Open over X, and not case-sensitive.
+        assert_eq!(kind("Make the parser pass"), SubtaskKind::Edit);
+        // The spec's ordering: rule 2 outranks rule 3, so a named test/build stays a `Check`.
+        assert_eq!(kind("make the failing test pass"), SubtaskKind::Check);
+        assert_eq!(kind("Make the build pass again"), SubtaskKind::Check);
+        // "make" without " pass" is not the phrase.
+        assert_eq!(kind("make a list of callers"), SubtaskKind::Investigate);
     }
 
     /// A declared write set is a write target even when the text names none, and it loses to a
