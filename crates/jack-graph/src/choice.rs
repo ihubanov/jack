@@ -813,15 +813,18 @@ impl Choice {
         }
 
         for option in &self.options {
-            // An unkinded option is an explicit **skip**, not a pass (§3.3, #641). `None` is not
-            // "any kind": no directive may name this option, so there is no domain membership to
-            // check and the option is validated by its other rules alone. The skip is stated rather
-            // than left to fall out of `if let`, because "accepted" and "abstained for" must be
-            // distinguishable to a reader — and to the drop check that mirrors this in §7.3.
-            let Some(kind) = &option.kind else {
-                continue;
-            };
-            if !self.domain.knows_kind(kind) {
+            // An unkinded option is an explicit **skip of the kind rule only**, not a pass (§3.3,
+            // #641). `None` is not "any kind": no directive may name this option, so there is no
+            // domain membership to check. The skip covers this rule alone — the structural group
+            // check below runs for every option whatever its kind, because a group-less
+            // alternative has no siblings to be an alternative against either way. "Accepted" and
+            // "abstained for" stay distinguishable to a reader, and to the drop check that mirrors
+            // this in §7.3.
+            if let Some(kind) = option
+                .kind
+                .as_ref()
+                .filter(|kind| !self.domain.knows_kind(kind))
+            {
                 return Err(ChoiceError::KindNotInDomain {
                     label: option.label.clone(),
                     kind: kind.clone(),
