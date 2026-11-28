@@ -1481,10 +1481,11 @@ impl SageSurface {
                 // does not know WHICH agent it is, so it reports `turn`. For S1's claim — the lead
                 // wrote, the companion saw it — that is exact. A child's write would be mis-filed
                 // as the lead's, which S2 must settle before relying on per-agent write counts.
-                jack_core::companion::record_write_at_seam(
+                jack_core::companion::record_write_at_seam_with_text(
                     jack_core::companion::AgentId::turn(),
                     "sage.remember",
                     "staged",
+                    fact,
                 );
                 Outcome::ok_with_data(note, data)
             }
@@ -1645,10 +1646,11 @@ impl SageSurface {
             // #699 stage 2: and the turn's hot set, which is the same staleness one level out.
             jack_dynmem::note_memory_write();
             // #711 S1: coverage witness for the same write (see `remember`).
-            jack_core::companion::record_write_at_seam(
+            jack_core::companion::record_write_at_seam_with_text(
                 jack_core::companion::AgentId::turn(),
                 "sage.commit_remember",
                 "committed",
+                &request.content,
             );
         }
         committed
@@ -1669,10 +1671,11 @@ impl SageSurface {
             // #699 stage 2: a staged row is recallable, so it invalidates the warm set too.
             jack_dynmem::note_memory_write();
             // #711 S1: coverage witness for the same write (see `remember`).
-            jack_core::companion::record_write_at_seam(
+            jack_core::companion::record_write_at_seam_with_text(
                 jack_core::companion::AgentId::turn(),
                 "sage.stage_remember",
                 "staged",
+                &request.content,
             );
         }
         staged

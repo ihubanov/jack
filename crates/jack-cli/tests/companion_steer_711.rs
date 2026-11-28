@@ -1,0 +1,817 @@
+//! #711 S3 acceptance at the **process boundary**: each trigger fires on a scripted turn and
+//! produces **exactly one** advise or steer — and with the switch off, none.
+//!
+//! "Exactly one" is the graded half. A repetition is exactly the case where a naive implementation
+//! produces one action per repetition, so almost every arm here scripts the *same* evidence twice
+//! or three times and asserts that the tally is still one. The rule that makes that hold is the
+//! desk's trigger latch (`crates/jack-core/src/companion_steer.rs`: a trigger that already fired is
+//! counted as `suppressed` instead of acting again), and a second rule sits beside it: at most one
+//! **steer** per turn, because two directives in one request fight each other. A steer that fires
+//! with the slot already spent is **downgraded to an advise** — never dropped — so a firing always
+//! yields exactly one action, never two and never none.
+//!
+//! ## Why the shipped binary
+//!
+//! The desk's unit tests in `jack-core` prove the latch and the downgrade against hand-built
+//! events. They cannot prove the thing S3 claims: that the **binary** arms the stage on this
+//! switch, that the bus feeds the desk from a real turn's tool calls, and that the counts reach the
+//! terminal frame. That is a wiring claim, and wiring is only observable from outside the process.
+//!
+//! ## The read-out is the frame's `companion_steer` block
+//!
+//! §7's activation rule is that an inert stage must read as **zero**, never as a missing key — so
+//! the block is asserted to be PRESENT before any count is read, and the zeros arm (all four
+//! scripts, switch absent) is a test of its own. A run that passes because the stage never fired is
+//! visible to the operator rather than inferable from green: every arm prints its own numbers
+//! through [`report`].
+//!
+//! ## What is real, and what is a stub
+//!
+//! Real: the shipped binary, the `--print` driver, the turn loop, the tool executor (the failures
+//! are real `exit 1`s and a real `Read` on a path that does not exist), the companion bus, its
+//! consumer thread and the recall against a seeded store. Stub: the model gateway (a scripted SSE
+//! server on loopback). No egress.
+//!
+//! ## Reachability, stated rather than assumed
+//!
+//! T1 and T2 need nothing the bus does not already carry (`ToolCall` / `ToolResult`), so those two
+//! arms are end-to-end and load-bearing today.
+//!
+//! T3 and T5 are **not** reachable from a scripted gateway alone, because the desk takes both their
+//! inputs through seams nothing in the stage's own commits calls yet:
+//!
+//! * T3 needs a non-zero plan step count, which arrives only through `SteerDesk::set_plan_steps`
+//!   (the stand-in until a `GraphEvent` tap exists). With the count stuck at `0` the desk's own
+//!   rule is that a turn cannot drift, so the settle arm alone cannot fire it.
+//! * T5 needs BOTH a recall the seam has called contradictory (`SteerDesk::note_recall`) and a
+//!   write whose `detail` names a decision. Neither exists on the wire: nothing calls `note_recall`,
+//!   and every write seam emits a bare `staged` / `committed`, none of which contains a decision
+//!   token (`DECISION_TOKENS`).
+//!
+//! So the T3 and T5 arms assert the **acceptance** (`steers + advises == 1`, and which of the two
+//! it must be) and are red until those two seams ride the integration. That is deliberate: an arm
+//! weakened to "the block is present and zero" would stay green through the whole gap and say
+//! nothing about T5. The reachable part of T5 — the frame shape, the seeded contradiction, the
+//! answer still arriving — is asserted in the same arm, so a red there names the seam rather than
+//! the test.
+//!
+//! `live-transport` is required for a real provider; the whole file compiles out of the default
+//! build.
+
+#![cfg(feature = "live-transport")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The lead's model name; the scripted gateway routes every request to the same script.
+const MODEL: &str = "stub-lead-711-s3";
+
+/// A `Bash` command that always fails, so a repeated failure is real rather than stubbed.
+const ALWAYS_FAIL: &str =
+    "test -f /nonexistent-711-s3/fixture && echo ok || { echo 'no such fixture' >&2; exit 1; }";
+
+/// A `Bash` command that fails on its FIRST invocation and succeeds on the second, through a marker
+/// file in the scratch cwd.
+///
+/// The identical text is what makes the second call a genuine loop rather than a retry with new
+/// arguments — and the success is what keeps the pair from also tripping T1's two-failure count, so
+/// the T2 arm measures the loop and nothing else.
+const FAIL_THEN_OK: &str = "test -f .jack-711-s3-marker || { touch .jack-711-s3-marker; echo 'not built yet' >&2; exit 1; }";
+
+/// A `Bash` command that always succeeds — progress, so it resets the loop signature.
+const PLAIN_OK: &str = "echo ok";
+
+/// A path that cannot exist, so a `Read` on it fails for a real reason.
+const MISSING: &str = "/nonexistent-711-s3/witness.txt";
+
+/// The fact the T5 arm records. It names a **decision** on purpose: T5's write arm only fires for a
+/// write whose detail reads as "a decision changed", and this is the text the model would write.
+const FACT: &str =
+    "decision: the fixture offsets are millimetres, superseding the earlier inch note";
+
+/// The final answer, present in every arm, so "the turn ran to its end" is assertable independently
+/// of any counter. A companion that could suppress the answer would fail every arm here.
+const ANSWER: &str = "ANSWER-711-S3: the calibrate step is done.";
+
+/// How long any single `jack` run may take before the test fails loudly.
+const RUN_DEADLINE: Duration = Duration::from_secs(180);
+
+// --------------------------------------------------------------------------------------------
+// The scripted model gateway
+// --------------------------------------------------------------------------------------------
+
+/// One text-only SSE turn.
+fn text_turn(reply: &str) -> String {
+    let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"assistant\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// One SSE turn that calls `name` with `input`.
+///
+/// `call_id` is a parameter, not a constant: the desk attributes a result to a call **by id**, so a
+/// script that reused one id for every call would overwrite its own attribution table and make the
+/// failure arms pass or fail for the wrong reason. Real wire ids are unique per call, and these are
+/// too. `stop_reason: tool_use`, as the wire requires.
+fn tool_use_turn(call_id: &str, name: &str, input: &serde_json::Value) -> String {
+    let input_json = serde_json::to_string(&input.to_string()).expect("input is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"assistant\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{call_id}\",\"name\":\"{name}\",\"input\":{{}}}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// Read one whole HTTP request (headers + `Content-Length` body) off `sock`.
+fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
+            let need = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= sep + 4 + need {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    buf
+}
+
+/// The turn scripts. One enum rather than five gateways, so every arm differs only in the calls the
+/// model makes — the harness, the seeds and the flags stay identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Script {
+    /// T1: the same failing command twice, with a *different* failing tool between the two.
+    ///
+    /// The interposed `Read` is load-bearing. `ToolCall` events are dispensed in order, so two
+    /// adjacent `Bash` calls would trip T2's repeat arm on the second call and spend the steer slot
+    /// before T1's count ever reached two — this arm would then grade T2 while claiming T1.
+    RepeatedFailure,
+    /// T2: the identical call again with no success in between.
+    LoopNoProgress,
+    /// T3: one tool against a three-step plan the prompt states, then the answer (the settle).
+    PlanDrift,
+    /// T5: a `remember_fact` on a path the seeded memory contradicts.
+    MemoryContradicts,
+    /// One turn, two different triggers: T1 takes the steer, T2's steer is downgraded.
+    TwoTriggers,
+}
+
+impl Script {
+    /// The lead's model turn at index `i`.
+    ///
+    /// `FAIL_THEN_OK` appears at most twice per script and only as an adjacent pair, because its
+    /// marker file lives in the scratch cwd and is consumed by the first invocation.
+    fn turn(self, i: usize) -> String {
+        let always_fail = |id: &str, k: usize| {
+            tool_use_turn(
+                id,
+                "Bash",
+                &serde_json::json!({
+                    "command": ALWAYS_FAIL,
+                    "description": format!("calibrate attempt {k}"),
+                }),
+            )
+        };
+        let missing_read =
+            |id: &str| tool_use_turn(id, "Read", &serde_json::json!({ "file_path": MISSING }));
+        let loop_pair = |id: &str, k: usize| {
+            tool_use_turn(
+                id,
+                "Bash",
+                &serde_json::json!({
+                    "command": FAIL_THEN_OK,
+                    "description": format!("build attempt {k}"),
+                }),
+            )
+        };
+        match self {
+            // 0 `Bash` fails, 1 `Read` fails (breaks the repeat chain), 2 `Bash` fails again — the
+            // second failure of the SAME tool is T1. 3 is a second `Read` failure: T1 fires again
+            // and must be SUPPRESSED, which is how "one action despite the repeat" is measurable
+            // rather than merely absent. It is a `Read` and not a `Bash` on purpose — a `Bash` after
+            // the failed `Bash` would trip T2's repeat arm first and this arm would grade T2. 4
+            // answers.
+            Self::RepeatedFailure => match i {
+                0 => always_fail("toolu-s3-t1-0", 1),
+                1 => missing_read("toolu-s3-t1-1"),
+                2 => always_fail("toolu-s3-t1-2", 2),
+                3 => missing_read("toolu-s3-t1-3"),
+                _ => text_turn(ANSWER),
+            },
+            // 0 `Bash` fails, 1 the identical `Bash` again with no success between — T2. The second
+            // succeeds, so T1's count stays at one and the arm cannot be read as T1. 2 answers.
+            Self::LoopNoProgress => match i {
+                0 => loop_pair("toolu-s3-t2-0", 1),
+                1 => loop_pair("toolu-s3-t2-1", 2),
+                _ => text_turn(ANSWER),
+            },
+            // 0 one successful tool against the three-step plan in the prompt — the turn then
+            // settles having used one tool, which is the drift. 1 answers.
+            Self::PlanDrift => match i {
+                0 => tool_use_turn(
+                    "toolu-s3-t3-0",
+                    "Bash",
+                    &serde_json::json!({
+                        "command": PLAIN_OK,
+                        "description": "step 1 only",
+                    }),
+                ),
+                _ => text_turn(ANSWER),
+            },
+            // 0 records a decision-naming fact the seeded memory contradicts. 1 answers.
+            Self::MemoryContradicts => match i {
+                0 => tool_use_turn(
+                    "toolu-s3-t5-0",
+                    "remember_fact",
+                    &serde_json::json!({ "fact": FACT }),
+                ),
+                _ => text_turn(ANSWER),
+            },
+            // 0-2 are the T1 shape (steer), 3-4 the T2 shape on a `Bash` repeat whose second half
+            // succeeds. 5 answers. T1 and T2 are spent by then, so the repeats after them are
+            // suppressed rather than acted on — which is what "each counted once" means.
+            Self::TwoTriggers => match i {
+                0 => always_fail("toolu-s3-both-0", 1),
+                1 => missing_read("toolu-s3-both-1"),
+                2 => always_fail("toolu-s3-both-2", 2),
+                3 => loop_pair("toolu-s3-both-3", 3),
+                4 => loop_pair("toolu-s3-both-4", 4),
+                _ => text_turn(ANSWER),
+            },
+        }
+    }
+}
+
+/// Serve the given script on loopback.
+///
+/// A `GET /v1/models` is answered as the JSON list it asks for and does not consume a turn: a run
+/// that names a model primes the catalogue first (#674).
+fn serve_gateway(script: Script) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let n = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let n = Arc::clone(&n);
+            std::thread::spawn(move || {
+                let raw = read_full_request(&mut sock);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if text.starts_with("GET ") && text.contains("/v1/models") {
+                    let list = serde_json::json!({ "data": [{ "id": MODEL }] }).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        list.len(),
+                        list
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                let sse = script.turn(n.fetch_add(1, Ordering::SeqCst));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+// --------------------------------------------------------------------------------------------
+// The scratch home and the arm runner
+// --------------------------------------------------------------------------------------------
+
+/// A per-arm scratch config home, removed on the panic path too (#644).
+struct ScratchHome {
+    path: PathBuf,
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The prompt, per script. The plan T3 drifts from is stated HERE because that is the only place a
+/// scripted model can state one: a text turn ends the turn, so a plan cannot be a separate model
+/// call ahead of the work.
+fn prompt(script: Script) -> &'static str {
+    match script {
+        Script::RepeatedFailure => "calibrate the fixture rig with Bash and report the offsets",
+        Script::LoopNoProgress => {
+            "build the fixture rig, retrying the same command if it is not ready"
+        }
+        Script::PlanDrift => {
+            "three steps: 1) echo a marker, 2) read the rig notes, 3) report the offsets"
+        }
+        Script::MemoryContradicts => {
+            "read the rig notes and record the decision about which unit the offsets are in"
+        }
+        Script::TwoTriggers => "calibrate the rig, then build it, and report what the offsets are",
+    }
+}
+
+/// Create a trusted scratch home, seeding its dynmem store with one chunk the T5 arm's path
+/// contradicts.
+///
+/// The row is written in the shape the store itself writes (`RowOut` in
+/// `crates/jack-dynmem/src/vector.rs`), and `meta.sessionId` is the run's own session id because the
+/// store is session-scoped: a row stamped with any other session is invisible, which would make the
+/// T5 arm fail for a reason unrelated to the trigger.
+fn seeded_home(label: &str, session: &str) -> ScratchHome {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "jack-711-s3-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .status()
+        .expect("run the trust step");
+    assert!(status.success(), "recording trust must succeed");
+
+    let store = dir.join("dynmem");
+    std::fs::create_dir_all(&store).expect("create the dynmem store");
+    let row = serde_json::json!({
+        "id": format!("{session}:seeded711s3"),
+        "text": "gizmo fixture offsets are recorded in INCHES on this rig; the millimetre figures \
+                 were an earlier conversion and are the ones to distrust",
+        "vec": [],
+        "meta": { "sessionId": session },
+    });
+    std::fs::write(store.join("chunks.jsonl"), format!("{row}\n")).expect("seed the dynmem store");
+    ScratchHome { path: dir }
+}
+
+/// A distinct, **valid** session id per arm.
+///
+/// `--session-id` is UUID-checked (`jack_core::session`: `Uuid::parse_str` plus a length check), so
+/// the human arm label cannot be the id. Distinct per arm because the store is session-scoped: a
+/// shared id would let one arm recall a sibling's seed.
+fn session_id_for(label: &str) -> &'static str {
+    match label {
+        "t1" => "71153001-0000-4000-8000-000000000001",
+        "t2" => "71153002-0000-4000-8000-000000000002",
+        "t3" => "71153003-0000-4000-8000-000000000003",
+        "t5" => "71153004-0000-4000-8000-000000000004",
+        "both" => "71153005-0000-4000-8000-000000000005",
+        "off_t1" => "71153006-0000-4000-8000-000000000006",
+        "off_t2" => "71153007-0000-4000-8000-000000000007",
+        "off_t3" => "71153008-0000-4000-8000-000000000008",
+        "off_t5" => "71153009-0000-4000-8000-000000000009",
+        other => panic!("arm {other} has no session id"),
+    }
+}
+
+/// The steer stage's counters, as the terminal frame reported them.
+///
+/// `suppressed` is carried because it is the latch's read-out: an arm that asserts "exactly one"
+/// wants to show that the *extra* evidence was seen and held, not merely absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Counts {
+    advises: u64,
+    steers: u64,
+    suppressed: u64,
+}
+
+impl Counts {
+    fn total(self) -> u64 {
+        self.advises + self.steers
+    }
+}
+
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "advises={} steers={} suppressed={}",
+            self.advises, self.steers, self.suppressed
+        )
+    }
+}
+
+/// What one arm produced.
+struct Ran {
+    stdout: String,
+    log: String,
+    counts: Counts,
+}
+
+/// The `companion_steer` block from the terminal `result` frame of a `stream-json` run.
+///
+/// The block is **always attached** by the CLI, zeros included (§7) — so an absent block means the
+/// emitter changed and this test must not pass silently on it. Every other assertion in a test is
+/// made after this one, so a missing block reads as "the stage is inert" rather than as a later
+/// panic on a field that was never there.
+fn counts_from(stdout: &str, label: &str) -> Counts {
+    let frame = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+        .unwrap_or_else(|| {
+            panic!("arm {label} emitted no terminal `result` frame\nstdout:\n{stdout}")
+        });
+    let block = frame.get("companion_steer").unwrap_or_else(|| {
+        panic!(
+            "arm {label} emitted a terminal frame with NO `companion_steer` block. §7 requires the \
+             count to be attached on every CLI emitter, zeros included — an absent key turns \
+             \"never armed\" into an indistinguishable absence.\nframe: {frame}"
+        )
+    });
+    let get = |k: &str| {
+        block.get(k).and_then(|v| v.as_u64()).unwrap_or_else(|| {
+            panic!("arm {label}: companion_steer has no `{k}` counter\nframe: {frame}")
+        })
+    };
+    Counts {
+        advises: get("advises"),
+        steers: get("steers"),
+        suppressed: get("suppressed"),
+    }
+}
+
+/// Drive one headless turn under the given switch value and return what it produced.
+///
+/// The switch is the ONLY difference between the arms. Every other variable — script, seeds, session
+/// id, flags, and the explicit removal of every neighbouring stage's switch — is identical, so a
+/// difference in the counts is attributable to the switch.
+fn run_arm(label: &str, script: Script, steer: Option<&str>) -> Ran {
+    let session = session_id_for(label);
+    let home = seeded_home(label, session);
+    let base_url = serve_gateway(script);
+    let debug_path = home.path.join("debug.txt");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.args([
+        "--print",
+        prompt(script),
+        "--output-format",
+        "stream-json",
+        "--session-id",
+        session,
+        "--permission-mode",
+        "bypassPermissions",
+        "--max-turns",
+        "16",
+        "--model",
+        MODEL,
+        "--debug-file",
+        debug_path.to_str().expect("debug path is UTF-8"),
+    ])
+    .env("JACK_BASE_URL", &base_url)
+    .env("JACK_CONFIG_DIR", &home.path)
+    .env("HOME", &home.path)
+    // The scripted provider has no judge, so the shipped gate default would fail closed here.
+    .env("JACK_VERIFY_GATE", "0")
+    // No SAGE node and no remote embedder: with neither configured the recall is an in-memory
+    // keyword pass over the seeded store. A live node would make the arms differ by what it
+    // happened to remember; a remote embedder would put a network timeout inside the run.
+    .env_remove("JACK_SAGE_URL")
+    .env_remove("JACK_EMBED_URL")
+    // S1 and S2 are removed in EVERY arm, including the on-arm: this file grades S3's switch, and a
+    // stray `JACK_COMPANION` would let the observation tap — and with it the bus — be attributed to
+    // the wrong switch. `JACK_COMPANION_STEER` arms the bus itself, so the tap is still installed.
+    .env_remove("JACK_COMPANION")
+    .env_remove("JACK_COMPANION_MEMORY")
+    // #699's pair would move the hot set for a different component, and T4's interrupt is S4's.
+    .env_remove("JACK_MEMORY_PREFETCH")
+    .env_remove("JACK_MEMORY_HOTSET")
+    .env_remove("JACK_COMPANION_INTERRUPT")
+    // The recovery arm and the reasoning agent would add their own consults and companion events.
+    .env_remove("JACK_SAGE_ROLE")
+    .env_remove("JACK_REASONING_AGENT")
+    .current_dir(&home.path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    // Set EXPLICITLY either way — `env_remove` in the off arm — so an operator's own
+    // `JACK_COMPANION_STEER` cannot silently turn a control into a treatment.
+    match steer {
+        Some(v) => cmd.env("JACK_COMPANION_STEER", v),
+        None => cmd.env_remove("JACK_COMPANION_STEER"),
+    };
+
+    let mut child = cmd.spawn().expect("spawn jack");
+    let deadline = Instant::now() + RUN_DEADLINE;
+    loop {
+        if child.try_wait().expect("poll jack").is_some() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the jack run ({label}) exceeded {RUN_DEADLINE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let out = child.wait_with_output().expect("collect jack output");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    // The block FIRST, before the exit status: a stage that fell over still emits its frame on the
+    // signal paths, and the frame is where the diagnosis is.
+    let counts = counts_from(&stdout, label);
+    let status = out.status;
+    assert!(
+        status.success(),
+        "jack exited {status:?} (arm {label})\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let log = std::fs::read_to_string(&debug_path).unwrap_or_default();
+    Ran {
+        stdout,
+        log,
+        counts,
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// The witness
+// --------------------------------------------------------------------------------------------
+
+/// Print the measured counts so a reader grades the numbers, not the colour of the test.
+fn report(arm: &str, counts: Counts) {
+    eprintln!("{arm:18} {counts}");
+}
+
+/// The three claims every firing arm makes, in one place so none of them can be forgotten:
+/// the turn ran to its end, the trigger produced exactly ONE action, and it produced the action the
+/// fixed mapping calls for.
+fn assert_exactly_one(label: &str, ran: &Ran, want_steer: bool) {
+    // The turn ran to its end. Without this a silent death would read as "the trigger never fired".
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "arm {label} never produced the model's answer, so the turn did not run to its end — the \
+         counters below describe a truncated run.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+
+    // Exactly one. This is the graded half: the arm scripts the same evidence more than once, so a
+    // desk without the latch would tally several actions here.
+    assert_eq!(
+        ran.counts.total(),
+        1,
+        "arm {label} must yield EXACTLY ONE advise or steer for the trigger, however many times the \
+         evidence repeats (the latch counts the repeats as suppressed, it does not act on them \
+         again).\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+
+    // ...and it is the action the fixed mapping names. A downgraded or mis-mapped action would pass
+    // the total above while grading the wrong arm.
+    //
+    // Both counters are checked, not only the wanted one: on a steer arm `advises == 0` proves the
+    // steer was not ALSO recorded as an advise, which would double-count one firing.
+    let (got, unwanted, want, label_of_unwanted) = if want_steer {
+        (
+            ran.counts.steers,
+            ran.counts.advises,
+            "steer",
+            "an advise (which would mean the steer was counted twice, or was downgraded)",
+        )
+    } else {
+        (ran.counts.advises, ran.counts.steers, "advise", "a steer")
+    };
+    assert_eq!(
+        got,
+        1,
+        "arm {label}: this trigger maps to one {want}, and to no other action.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        unwanted, 0,
+        "arm {label}: this trigger maps to one {want} and NOT to {label_of_unwanted}.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+/// The last few companion lines, for a failure message. Empty when the log has none, which is
+/// itself the finding.
+fn companion_tail(log: &str) -> String {
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("jack-companion"))
+        .collect();
+    if lines.is_empty() {
+        return "(no companion lines at all)".to_string();
+    }
+    lines
+        .iter()
+        .rev()
+        .take(25)
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn t1_repeated_failure_steers_once() {
+    // The same `Bash` call fails twice, with a different failing tool between the two so the repeat
+    // is T1's and not T2's (see `Script::RepeatedFailure`).
+    let ran = run_arm("t1", Script::RepeatedFailure, Some("1"));
+    // The block is read by `run_arm`, so it is already asserted present; report it before grading.
+    report("T1 (twice)", ran.counts);
+
+    assert_exactly_one("t1", &ran, true);
+
+    // The repeats were SEEN and held, not merely missing: the latch's count is what shows the
+    // second failure reached the desk instead of the arm passing on one sample.
+    assert!(
+        ran.counts.suppressed >= 1,
+        "the same failure was scripted twice but nothing was suppressed, so either the second \
+         failure never reached the desk or the latch is not what kept the count at one.\n\
+         counts: {}",
+        ran.counts
+    );
+}
+
+#[test]
+fn t2_loop_no_progress_steers_once() {
+    // The identical command twice with no success in between. Its second invocation succeeds, so
+    // T1's failure count stays at one and this arm cannot be read as T1.
+    let ran = run_arm("t2", Script::LoopNoProgress, Some("1"));
+    report("T2 (loop)", ran.counts);
+
+    assert_exactly_one("t2", &ran, true);
+}
+
+#[test]
+fn t3_plan_drift_advises_once() {
+    // One step of a stated three-step plan, then the settle: drift, which maps to an ADVISE.
+    let ran = run_arm("t3", Script::PlanDrift, Some("1"));
+    report("T3 (drift)", ran.counts);
+
+    assert_exactly_one("t3", &ran, false);
+}
+
+#[test]
+fn t5_memory_contradiction_advises_once() {
+    // A seeded memory says the offsets are in INCHES; the turn records a decision that they are in
+    // millimetres. The contradiction is real and the write names a decision, which is the pair T5
+    // is defined on.
+    let ran = run_arm("t5", Script::MemoryContradicts, Some("1"));
+    report("T5 (contradict)", ran.counts);
+
+    // REACHABILITY NOTE — this is the arm that is currently red on seams and not on the test.
+    // T5 is double-gated by two things outside this file:
+    //   * `SteerDesk::note_recall(id, true)` — the recall seam's contradiction verdict. Nothing in
+    //     the tree calls it, so `contradicting_recall` never becomes true and T5's first half is
+    //     never armed;
+    //   * the write seam's `detail` — every site emits a bare `staged` / `committed`, and neither
+    //     contains any of the desk's `DECISION_TOKENS` ("decision", "decided", "supersede",
+    //     "revers", "contradict"), so `names_decision` is false even when a write DOES land.
+    //
+    // The two assertions below still say the whole acceptance rather than a weakened version of it:
+    // when both seams ride, they go green with no edit here, and until then the red message names
+    // T5 instead of quietly asserting the block's shape a second time.
+    //
+    // What IS reachable today, and is asserted: the frame carries the block (read in `run_arm`),
+    // the turn runs to its end with the answer intact, and T5 never resolves to a STEER — `want_steer
+    // = false` checks both `advises == 1` and `steers == 0`, so its later appearance cannot quietly
+    // take another trigger's slot.
+    assert_exactly_one("t5", &ran, false);
+}
+
+#[test]
+fn switch_off_produces_none() {
+    // All four scripts, with `JACK_COMPANION_STEER` absent. Each run is a fresh gateway and a fresh
+    // home, because the scripted turn order is per-connection-counter state: sharing one would let a
+    // later arm resume at the answer turn and never reach its trigger, and "none" would then be
+    // vacuously true.
+    let mut runs = Vec::new();
+    for (label, script) in [
+        ("off_t1", Script::RepeatedFailure),
+        ("off_t2", Script::LoopNoProgress),
+        ("off_t3", Script::PlanDrift),
+        ("off_t5", Script::MemoryContradicts),
+    ] {
+        let ran = run_arm(label, script, None);
+        report(label, ran.counts);
+        runs.push((label, ran));
+    }
+
+    for (label, ran) in runs {
+        // The block is PRESENT with the switch off — that is what makes an unarmed stage readable
+        // instead of an absent key. `run_arm` already failed here if it were missing; this is the
+        // explicit statement of the rule, in all three counters.
+        assert_eq!(
+            ran.counts,
+            Counts::default(),
+            "arm {label}: with the switch off every counter must be zero AND the block must still \
+             be present — §7's activation rule is that an inert stage reads as zero, not as \"no \
+             effect\" and not as a missing key.\ncounts: {}",
+            ran.counts
+        );
+        // ...and the turn is otherwise untouched: the answer still arrives in every off arm, so
+        // "off" is the pre-S3 chain rather than a broken one.
+        assert!(
+            ran.stdout.contains(ANSWER),
+            "arm {label}: the switch-off run never produced the model's answer, so \"none\" could \
+             be the absence of a turn rather than the absence of an action.\nstdout:\n{}",
+            ran.stdout
+        );
+    }
+}
+
+#[test]
+fn two_triggers_in_one_turn_each_counted_once() {
+    // One turn fires T1 (which steers) and then T2 (which would steer too, and must DOWNGRADE to an
+    // advise because the turn's single steer slot is spent). Each trigger still contributes exactly
+    // one action, so the total is two: one steer, one advise, and neither swallowed.
+    let ran = run_arm("both", Script::TwoTriggers, Some("1"));
+    report("T1+T2", ran.counts);
+
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the two-trigger arm never produced the model's answer.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+
+    assert_eq!(
+        ran.counts.total(),
+        2,
+        "two distinct triggers fired in one turn, so each must contribute exactly one action and \
+         the total must be two — not one (a dropped downgrade) and not three (an action counted \
+         twice).\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        ran.counts.steers, 1,
+        "exactly one steer may ride a turn: the first one takes the slot and the second must be \
+         downgraded, not added.\ncounts: {}",
+        ran.counts
+    );
+    assert_eq!(
+        ran.counts.advises, 1,
+        "the downgraded second trigger must be counted as the advise it became — a downgrade that \
+         is dropped is a firing with no action, which is the exact failure the acceptance names.\n\
+         counts: {}",
+        ran.counts
+    );
+    // The repeats past each trigger's first firing are held, not acted on again.
+    assert!(
+        ran.counts.suppressed >= 1,
+        "the script repeats evidence after both triggers are spent, so something must have been \
+         suppressed; zero means the latch is not holding.\ncounts: {}",
+        ran.counts
+    );
+}

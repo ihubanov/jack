@@ -44,6 +44,12 @@ pub mod child_bound;
 // installed by a caller that built a bus. See the module docs for the two invariants (never on the
 // critical path; every event attributed) and for why S1's read-out is coverage, not an A/B.
 pub mod companion;
+// #711 S3: the companion's trigger evaluator and the two actions it may take — an advise note, or
+// one directive a turn. The trigger list is closed (T1/T2/T3/T5; T4 is S4's), silence is the
+// default, and the answer is never touched: nothing here interrupts. Judged on the bus consumer
+// thread so the turn loop never waits. See the module docs for the once-per-trigger and
+// one-steer-per-turn rules and for the evidence seams T2/T3/T5 are bounded by.
+pub mod companion_steer;
 // #604 stage 2: the cwd snapshot and the after-turn diff — OBSERVATION ONLY. It produces the list
 // of paths a turn left new or changed in the cwd (the candidate list the Hunch judge and the move
 // step will consume); it moves nothing, classifies nothing, and is off unless `JACK_CWD_SNAPSHOT`

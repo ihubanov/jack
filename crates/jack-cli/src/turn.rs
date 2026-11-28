@@ -515,6 +515,8 @@ impl StopFrame {
             "error",
             // #711 S2: from the handle, so a killed run still says whether the duty ever fired.
             memory_duty_counts_of(self.counters.memory_duty_counts()),
+            // #711 S3: from the handle, so a killed run still says whether the stage ever fired.
+            companion_steer_counts_of(self.counters.companion_steer_counts()),
             &mut seq,
             self.herdr_stream.as_ref(),
         );
@@ -2752,8 +2754,15 @@ async fn prepare(
     // otherwise that switch could resolve on and have nothing to own, which is exactly the
     // "inert arm" failure the stage is graded against. Arm on either switch; the tap stays S1's
     // observation and the duty is what S2's switch selects.
-    let companion_armed =
-        jack_config::companion_from_env() || jack_config::companion_memory_from_env();
+    //
+    // #711 S3: the steer stage is in the same position for the same reason. It is a *consumer* —
+    // the desk is fed here, on the bus thread, and its notes are drained by the agent's next
+    // request — so `JACK_COMPANION_STEER` alone must arm the bus as well. With the switch on and
+    // this arm missing, the desk would exist nowhere to be fed and every trigger would read as
+    // zero forever.
+    let companion_armed = jack_config::companion_from_env()
+        || jack_config::companion_memory_from_env()
+        || jack_config::companion_steer_from_env();
     let _ = jack_core::companion::arm(companion_armed);
 
     // One live wire for the whole session: the lead and every background child talk through this
@@ -3524,6 +3533,16 @@ async fn prepare(
             .flatten()
             .map(|bus| bus.memory()),
     )
+    // #711 S3: the steer stage. The same two gates as the pair above — the `JACK_COMPANION_STEER`
+    // switch AND an armed bus to own — because the desk is a bus consumer: with either gate closed
+    // this is `None`, nothing is drained, and the agent's message assembly is byte-identical to the
+    // turn it made before S3 existed.
+    .with_companion_steer(
+        jack_config::companion_steer_from_env()
+            .then(jack_core::companion::armed_bus)
+            .flatten()
+            .map(|bus| bus.steer()),
+    )
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
@@ -4275,6 +4294,11 @@ fn emit_result(
     // #711 S2: the memory duty's counters, ALWAYS attached, zeros included — the stage's whole
     // read-out is that an armed-but-inert duty reads as zero rather than as "no effect".
     .with_memory_duty(memory_duty_counts_of(prep.agent.companion_memory_counts()))
+    // #711 S3: the steer stage's counters, same always-attached rule — an armed stage that never
+    // fired must read as three zeros, and an unarmed one the same, never an absent key.
+    .with_companion_steer(companion_steer_counts_of(
+        prep.agent.companion_steer_counts(),
+    ))
     // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
     // `0` included, by the same "surface the zero" rule the two counts above follow: only the
     // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
@@ -4388,6 +4412,8 @@ fn emit_stopped_result(
         terminal_subtype,
         // #711 S2: a stopped run reports the duty too.
         memory_duty_counts_of(prep.agent.companion_memory_counts()),
+        // #711 S3: a stopped run reports the steer stage too, by the same "surface the zero" rule.
+        companion_steer_counts_of(prep.agent.companion_steer_counts()),
         &mut seq,
         herdr_stream,
     );
@@ -4440,6 +4466,9 @@ fn emit_interrupted_result(
     // `RunCounters` handle and never a `Prepared`. Like `malformed_calls`, a zero is a
     // measurement: an armed-but-inert duty must read as zero, not as an absent key.
     memory_duty: stream_json::MemoryDutyCounts,
+    // #711 S3: the steer stage's counts, resolved by the caller for the same reason: the signal
+    // threads hold a `RunCounters` handle and never a `Prepared`. A zero is a measurement here too.
+    companion_steer: stream_json::CompanionSteerCounts,
     seq: &mut u64,
     herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
 ) {
@@ -4462,6 +4491,9 @@ fn emit_interrupted_result(
     // #711 S2: a killed run reports the duty's counters too, so a truncated trial still says
     // whether the companion ever prefetched or invalidated before the stop.
     .with_memory_duty(memory_duty)
+    // #711 S3: and the steer stage's counters, on a killed run too — a truncated trial should say
+    // whether the companion had already spoken before the stop.
+    .with_companion_steer(companion_steer)
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls)
@@ -4553,6 +4585,10 @@ fn emit_hook_refusal(
             // the previous turn's counters, and reporting that surplus would blame this turn for
             // work it never did.
             .with_memory_duty(stream_json::MemoryDutyCounts::none())
+            // #711 S3: same reasoning, literal zeros: a refused turn assembled no request at all,
+            // so nothing can have been delivered into it — the held session's previous-turn
+            // counters would blame this turn for rows it never carried.
+            .with_companion_steer(stream_json::CompanionSteerCounts::none())
             // #660: a refused turn put no `tool_use` on the wire, so nothing could be left
             // unanswered. `0` here is a measurement, not an omission — and it is the literal `0`
             // rather than the process tally on purpose: a held session reaches this seam with the
@@ -4666,6 +4702,22 @@ fn memory_duty_counts_of(counts: Option<(u64, u64, u64, u64)>) -> stream_json::M
             u32::try_from(misses).unwrap_or(u32::MAX),
         ),
         None => stream_json::MemoryDutyCounts::none(),
+    }
+}
+
+/// #711 S3: the companion's steer-stage counts for the terminal frame.
+///
+/// Same rule as [`memory_duty_counts_of`] directly above: `None` is reported as **zeros**, not as an
+/// absent block, so "armed and inert" and "never armed" are both readable in the frame rather than
+/// indistinguishable from each other. The zeros here are a measurement, not a guess.
+fn companion_steer_counts_of(counts: Option<(u64, u64, u64)>) -> stream_json::CompanionSteerCounts {
+    match counts {
+        Some((advises, steers, suppressed)) => stream_json::CompanionSteerCounts::new(
+            u32::try_from(advises).unwrap_or(u32::MAX),
+            u32::try_from(steers).unwrap_or(u32::MAX),
+            u32::try_from(suppressed).unwrap_or(u32::MAX),
+        ),
+        None => stream_json::CompanionSteerCounts::none(),
     }
 }
 

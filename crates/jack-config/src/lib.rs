@@ -551,6 +551,48 @@ pub fn companion_memory_from_env() -> bool {
     companion_memory_enabled(env_first_set(COMPANION_MEMORY_KEYS).as_deref())
 }
 
+/// The switch for **#711 S3**, the companion's **steer** stage: `JACK_COMPANION_STEER`.
+///
+/// S3 is the first stage that changes what the model is **told**. S1 only observes, and S2's duty
+/// changes what a turn can recall without ever putting a word in front of the model — so a session
+/// that turned either of them on would have acquired transcript rows an A/B is trying to attribute,
+/// invisibly. S3 is a switch of its own for exactly that reason: a stage's switch is the only thing
+/// that selects it (`docs/spec/dynmem/companion.md` §3, §7).
+///
+/// Off is the shipped default and is the exact pre-S3 path: no desk is armed, nothing is drained,
+/// and every request is byte-identical to the one the turn would have sent without this existing.
+/// An explicit value is **not sufficient on its own**: the stage is a consumer of the bus and needs
+/// a bus to own, so the arm site ANDs this with [`companion_from_env`] — with S1 off it stays
+/// inert rather than becoming an armed arm with nowhere to write.
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule): a stage whose
+/// switch changed halfway through a session would be neither arm.
+pub const COMPANION_STEER_KEYS: &[&str] = &["JACK_COMPANION_STEER"];
+
+/// Whether an explicit `JACK_COMPANION_STEER` value turns the companion's steer stage on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on, and a nearly-true value like `maybe` is a typo, not a yes. Pure, so
+/// the rule is tested without racing on process env.
+#[must_use]
+pub fn companion_steer_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the companion's steer switch from the process environment (see
+/// [`COMPANION_STEER_KEYS`]).
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule): an arm whose
+/// switch changed halfway through a session would be neither arm.
+#[must_use]
+pub fn companion_steer_from_env() -> bool {
+    companion_steer_enabled(env_first_set(COMPANION_STEER_KEYS).as_deref())
+}
+
 /// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
 ///
 /// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the
@@ -979,6 +1021,38 @@ mod tests {
             assert!(
                 companion_memory_enabled(Some(on)),
                 "{on:?} must turn the companion's memory duty ON"
+            );
+        }
+    }
+
+    /// #711 S3: the companion's steer stage is OFF unless explicitly truthy, exactly like every
+    /// other Jack switch — and like S2 it is a switch of its OWN, so turning S1 or S2 on must never
+    /// acquire a stage that writes rows into what the model is told. A typo must never select it, so
+    /// `maybe` and `enabled` are typos, not yeses. Pure, so no test mutates (or races on) the
+    /// process environment.
+    #[test]
+    fn companion_steer_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("maybe"),
+            Some("enabled"),
+        ] {
+            assert!(
+                !companion_steer_enabled(off),
+                "{off:?} must leave the companion's steer stage OFF"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "ON", " true "] {
+            assert!(
+                companion_steer_enabled(Some(on)),
+                "{on:?} must turn the companion's steer stage ON"
             );
         }
     }

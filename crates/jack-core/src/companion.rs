@@ -440,6 +440,11 @@ pub struct CompanionBus {
     /// freshness rule is "*any* write by *any* agent": the bus already sees every agent's writes,
     /// so the consumer invalidates here and one clear covers the lead and every child.
     memory: Arc<MemoryDuty>,
+    /// #711 S3: the steer desk. It lives here for the same reason the warm set does — the desk is
+    /// fed from a stream only the bus sees, so its judging runs on the consumer thread and can
+    /// never reach the turn loop. Created with the bus; `JACK_COMPANION_STEER` decides whether any
+    /// agent takes a clone to drain.
+    steer: Arc<crate::companion_steer::SteerDesk>,
 }
 
 impl std::fmt::Debug for CompanionBus {
@@ -469,17 +474,23 @@ impl CompanionBus {
         let logs = Arc::clone(&lines);
         let memory = Arc::new(MemoryDuty::new());
         let duty = Arc::clone(&memory);
+        // #711 S3: the desk is created with the bus, not on demand, so the consumer owns one for
+        // its whole life and there is no "was a desk attached by the time this event arrived?"
+        // race. An agent that never takes a clone wastes an `Arc`.
+        let steer = crate::companion_steer::SteerDesk::new();
+        let desk = Arc::clone(&steer);
         // The consumer dies when the last sender drops (the `recv` returns `Err`), so a session
         // that ends takes its companion thread with it — no shutdown protocol is needed.
         let _ = std::thread::Builder::new()
             .name("jack-companion".to_string())
-            .spawn(move || consume(rx, logs, duty));
+            .spawn(move || consume(rx, logs, duty, desk));
         Self {
             tx,
             dropped,
             enqueued,
             lines,
             memory,
+            steer,
         }
     }
 
@@ -501,6 +512,13 @@ impl CompanionBus {
     #[must_use]
     pub fn memory(&self) -> Arc<MemoryDuty> {
         Arc::clone(&self.memory)
+    }
+
+    /// #711 S3: the steer desk this bus feeds. The lead's agent takes a clone to drain the notes
+    /// and the directive at its request assembly, so the judging stays on the consumer thread.
+    #[must_use]
+    pub fn steer(&self) -> Arc<crate::companion_steer::SteerDesk> {
+        Arc::clone(&self.steer)
     }
 
     /// How many events were dropped. Zero is the honest healthy value, not a guarantee.
@@ -539,7 +557,12 @@ impl Default for CompanionBus {
 }
 
 /// Drain the channel forever, rendering each event into the log and the debug sink.
-fn consume(rx: Receiver<CompanionEvent>, lines: Arc<Mutex<Vec<String>>>, memory: Arc<MemoryDuty>) {
+fn consume(
+    rx: Receiver<CompanionEvent>,
+    lines: Arc<Mutex<Vec<String>>>,
+    memory: Arc<MemoryDuty>,
+    steer: Arc<crate::companion_steer::SteerDesk>,
+) {
     while let Ok(event) = rx.recv() {
         // #711 S2: a write by ANY agent invalidates the warm set, on the freshness path the epoch
         // does not cover first. Done here, on the consumer thread, so it can never reach the turn
@@ -547,6 +570,10 @@ fn consume(rx: Receiver<CompanionEvent>, lines: Arc<Mutex<Vec<String>>>, memory:
         if matches!(event, CompanionEvent::MemoryWrite { .. }) {
             memory.invalidate("bus-write");
         }
+        // #711 S3: and the trigger evaluator judges the same event, on this thread for the same
+        // reason. `observe` only locks and pushes, so a slow desk cannot reach the turn loop; a
+        // firing is queued here and drained by the lead's next request.
+        let _ = steer.observe(&event);
         let line = event.line();
         // `debug::log` is a no-op unless `--debug` installed a sink, so an ordinary run pays
         // nothing for it; the in-memory log is what S1's test asserts against.
@@ -848,6 +875,18 @@ pub fn armed_bus() -> Option<Arc<CompanionBus>> {
 pub fn record_write_at_seam(agent: AgentId, seam: &'static str, detail: &str) {
     if let Some(bus) = ARMED.get() {
         record_write(Some(bus), agent, seam, detail);
+    }
+}
+
+/// Raise a write event whose `detail` is `kind` followed by the written text.
+///
+/// #711 S3's T5 fires on "a memory that contradicts the path", and the kind alone (`staged` /
+/// `committed`) can never say what was written: a contradiction needs the words. This composes
+/// them only when a bus is armed, so the unarmed seam still costs no allocation, and it keeps
+/// `kind` as the prefix so a reader can still tell a stage from a commit.
+pub fn record_write_at_seam_with_text(agent: AgentId, seam: &'static str, kind: &str, text: &str) {
+    if let Some(bus) = ARMED.get() {
+        record_write(Some(bus), agent, seam, &format!("{kind}: {text}"));
     }
 }
 

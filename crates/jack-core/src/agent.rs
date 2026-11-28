@@ -650,6 +650,22 @@ const PLANNER_TURNS_MAX: u32 = 4;
 /// `Decision::Planner`.
 const DELIVER_STEER_PREFIX: &str = "[deliver] The run is past two-thirds of its declared time budget and is not producing new results. Stop exploring: produce the deliverable the task asked for now, from the work already done, and state plainly what is complete and what is not. ";
 
+/// #711 S3: the marker a companion **note** is folded in under — one observation the companion made
+/// that the model should know about (a repeat, a loop, a drifted plan).
+///
+/// A note only INFORMS. It is deliberately a different prefix from the steer below so an operator —
+/// and a test — can tell "the companion commented" apart from "the companion told the model to
+/// change course", the same distinction `[planner]` and `[deliver]` draw for their seams.
+const COMPANION_NOTE_PREFIX: &str = "[companion] ";
+
+/// #711 S3: the marker the companion's **steer** is folded in under — at most one per model call,
+/// always the last row the stage appends, and the only row that asks for a change.
+///
+/// Kept distinct from [`COMPANION_NOTE_PREFIX`] because the two carry different authority: several
+/// notes may land in one request and they explain, whereas the steer is the desk's single
+/// conclusion and lands after them.
+const COMPANION_STEER_PREFIX: &str = "[companion steer] ";
+
 /// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
 /// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
 /// Without it the run ends on an empty assistant message: nothing is reported, and a live session
@@ -2517,6 +2533,13 @@ pub struct RunCounters {
     /// and S2's activation rule requires those frames to report the duty too. `None` is the switch
     /// off — a frame still attaches the block, as zeros, exactly as #612's counts do.
     memory_duty: Option<Arc<crate::companion::MemoryDuty>>,
+    /// #711 S3: the steer desk, when the agent was built with one.
+    ///
+    /// Shared for the same reason `memory_duty` is: the frames for a run stopped from outside are
+    /// written by a signal thread that cannot borrow the agent, and the stage's counters must
+    /// appear on those frames too. `None` is the switch off — the block is still attached, as
+    /// zeros, so an inert stage can never read as an absent key.
+    companion_steer: Option<Arc<crate::companion_steer::SteerDesk>>,
 }
 
 impl RunCounters {
@@ -2527,6 +2550,15 @@ impl RunCounters {
     #[must_use]
     pub fn memory_duty_counts(&self) -> Option<(u64, u64, u64, u64)> {
         self.memory_duty.as_ref().map(|duty| duty.counts())
+    }
+
+    /// #711 S3: the steer stage's counts, `None` when the switch was off.
+    ///
+    /// Read from the shared desk, so a frame written by a signal thread reports the same numbers
+    /// the returned path would.
+    #[must_use]
+    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64)> {
+        self.companion_steer.as_ref().map(|desk| desk.counts())
     }
 
     /// #669: the run's live turn count and token total, for a frame written from a signal thread.
@@ -2750,6 +2782,11 @@ pub struct Agent {
     /// owner, so a write by *any* agent — the lead's or a sub-agent's — invalidates it through the
     /// bus. `None` is the exact #699 behaviour: the local `hot_set` above, no shared owner.
     companion_memory: Option<Arc<crate::companion::MemoryDuty>>,
+    /// #711 S3: the companion's **steer** desk, when `JACK_COMPANION_STEER` resolved on **and**
+    /// [`Self::with_companion_steer`] was called. The desk lives on the bus (fed by the bus
+    /// consumer, §1 — never on the critical path); this is the agent's handle for the read, which
+    /// happens here in the loop. `None` is the exact pre-S3 assembly: no drain, no row.
+    companion_steer: Option<Arc<crate::companion_steer::SteerDesk>>,
     /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
     /// exactly the configured catalogue — the pre-#305 path, byte for byte.
     selector: Option<Arc<dyn ToolSelector>>,
@@ -3142,6 +3179,7 @@ impl Agent {
             hotset_armed: false,
             hot_set: Mutex::new(None),
             companion_memory: None,
+            companion_steer: None,
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
@@ -3550,6 +3588,7 @@ impl Agent {
             api_ms_spent: Arc::clone(&self.api_ms_spent),
             children_usage: Arc::clone(&self.children_usage),
             memory_duty: self.companion_memory.clone(),
+            companion_steer: self.companion_steer.clone(),
         }
     }
 
@@ -3723,6 +3762,35 @@ impl Agent {
     #[must_use]
     pub fn companion_memory_counts(&self) -> Option<(u64, u64, u64, u64)> {
         self.companion_memory.as_ref().map(|duty| duty.counts())
+    }
+
+    /// #711 S3: arm the companion's **steer** stage on this agent.
+    ///
+    /// The desk is the companion's: it is fed on the bus consumer thread from events the bus
+    /// already carries, and the agent only ever reads it. This call is that handover, and — like
+    /// [`Self::with_companion_memory`] — it takes the switch's verdict as a value, so an agent can
+    /// only be armed by a caller that resolved `JACK_COMPANION_STEER` and never by the environment
+    /// alone.
+    ///
+    /// `None` (the switch off, or no bus) is the pre-S3 agent exactly: nothing is drained, no row
+    /// is appended, and the request assembly is byte-identical to the turn it made before the
+    /// stage existed.
+    #[must_use]
+    pub fn with_companion_steer(
+        mut self,
+        desk: Option<Arc<crate::companion_steer::SteerDesk>>,
+    ) -> Self {
+        self.companion_steer = desk;
+        self
+    }
+
+    /// #711 S3: the steer stage's per-trial counts — `(advises, steers, suppressed)`.
+    ///
+    /// `None` when the stage was never armed, so a caller can report the zeros of an armed-but-inert
+    /// stage distinctly from attaching nothing at all (§7).
+    #[must_use]
+    pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64)> {
+        self.companion_steer.as_ref().map(|desk| desk.counts())
     }
 
     /// #346: arm the fold's **recall source only** — the sub-agent counterpart of
@@ -4431,6 +4499,35 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
+        // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
+        // last turn must be able to fire again in this one. The counters survive by design; only
+        // the evidence buffer and the two counting rules are per-turn.
+        if let Some(desk) = self.companion_steer.as_ref() {
+            desk.reset_turn();
+            // T3 needs the plan the turn STATED. A scripted or a plan-shaped prompt is the only
+            // place one appears before any call, so it is read here rather than guessed later.
+            // Zero (no plan in the words) leaves T3 disabled, which is the honest state.
+            // Every real user turn, not just the first: the prompt may already be preceded by an
+            // attachment turn, and a meta block carries no plan. The maximum is taken because a
+            // plan stated once is still the turn's plan when a later instruction adds no plan.
+            let stated = messages
+                .iter()
+                .filter(|m| m.role == Role::User && !m.is_meta())
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                })
+                .map(|text| crate::companion_steer::plan_steps_in(&text))
+                .max()
+                .unwrap_or(0);
+            desk.set_plan_steps(stated);
+        }
         // #577: the typed result belongs to the run that produced it. Cleared HERE — once per run,
         // at the one seam every entry point passes through — so a continuation on the same agent
         // (a `SendMessage` reply, or the nudge pass in `agents.rs`) that never calls `Brief`
@@ -4743,6 +4840,10 @@ impl Agent {
             // deliverable takes precedence over a re-plan. A no-op unless the caller declared a
             // ceiling (`--timeout`), and latched to fire at most once per run.
             self.apply_deliver_steer(&mut messages, turns);
+            // #711 S3: and the companion's notes/steer from the bus, appended after the deliver
+            // steer so they can only follow it and never displace it. A no-op unless the stage was
+            // armed on this agent, so an unarmed loop assembles exactly the request it did before.
+            self.apply_companion_steer(&mut messages, turns);
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
             // no-op unless the graph pilot is on (`JACK_GRAPH`, ON by default since #609) AND a
@@ -7830,6 +7931,71 @@ impl Agent {
         }
     }
 
+    /// #711 S3: fold the companion's notes, and at most one steer, into the turn.
+    ///
+    /// This is the delivery half of the stage. The desk is fed on the bus consumer thread and never
+    /// touches the loop (§1), so the loop reads it HERE — the same seam as
+    /// [`Self::apply_deliver_steer`], which is the last thing assembled before the request — and
+    /// the result lands on the very next request and nowhere else.
+    ///
+    /// **The answer bound.** These rows are `is_meta` `User` rows APPENDED to the transcript: they
+    /// never rewrite a tool result, never remove a message, and never stand in for an answer. A
+    /// silently advised turn and a loudly steered one both end in whatever the model finally emits,
+    /// so the stage can add a hint and cannot swallow the deliverable.
+    ///
+    /// Order matters and is fixed: notes are drained first, in the order the desk observed them, and
+    /// the directive is taken after them — so the steer is always the last row and a note can only
+    /// ever explain it. `None` on an unarmed agent is the pre-S3 assembly byte for byte.
+    fn apply_companion_steer(&self, messages: &mut Vec<Message>, turns: u32) {
+        let Some(desk) = &self.companion_steer else {
+            return;
+        };
+        // T3 is judged HERE, not only on the bus's `Settled` event: that event is raised after
+        // `run_with_inner` has returned (agent.rs:4333), by which point there is no request left
+        // for the note to ride and an advise raised from it is never delivered. The question the
+        // settle would ask — "the turn is winding down having done less than the plan said" — is
+        // answerable on any request after the first, and the desk's own latch keeps it to one.
+        // `ok` is true because a request is being built: the turn is alive, not failed.
+        if turns >= 1 {
+            desk.observe(&crate::companion::CompanionEvent::Settled {
+                agent: crate::companion::AgentId::turn(),
+                ok: true,
+            });
+        }
+        for note in desk.drain_notes() {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("{COMPANION_NOTE_PREFIX}{note}"),
+                }],
+                is_meta: true,
+            });
+        }
+        if let Some(directive) = desk.take_directive() {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("{COMPANION_STEER_PREFIX}{directive}"),
+                }],
+                is_meta: true,
+            });
+        }
+    }
+
+    /// #711 S3: report each admitted recall to the steer desk, with T5's contradiction verdict.
+    ///
+    /// Lead-only: a child's recall is about the child's own cue, and T5's note is read by the lead.
+    /// No-op unless the stage is armed, so an unarmed session pays one `Option` check per item.
+    fn note_recall_verdicts(&self, items: &[jack_dynmem::RecalledItem], cue: &str) {
+        let Some(desk) = self.companion_steer.as_ref() else {
+            return;
+        };
+        for item in items {
+            let contradicts = crate::companion_steer::contradicts_path(&item.text, cue);
+            desk.note_recall(&item.id, contradicts);
+        }
+    }
+
     /// #433: an **interruptible** between-attempt wait.
     ///
     /// jack-core carries no runtime, so there is no timer: a short-lived monitor thread runs the
@@ -9369,6 +9535,10 @@ impl Agent {
                 // text. A non-folded request reaches here with no fold block of its own, so this
                 // is the only place its SAGE recall can be counted as recall/decisions.
                 self.accrue_appended_block(&delta);
+                // #711 S3: T5's first half. The verdict is taken HERE, at injection, because the
+                // write that T5 waits for arrives LATER in the same request's tool round — a
+                // verdict computed at the write would have nothing to be armed by.
+                self.note_recall_verdicts(&delta, cue);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -9412,6 +9582,9 @@ impl Agent {
                     .collect();
                 (fresh, already)
             };
+            if !fresh.is_empty() {
+                self.note_recall_verdicts(&fresh, cue);
+            }
             if fresh.is_empty() {
                 // Nothing left to say that this turn has not already said. Log the reason: an
                 // absent attachment must not read as "the recall returned nothing".
