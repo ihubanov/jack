@@ -8180,7 +8180,7 @@ mod lessons_root_tests {
     }
 
     fn home() -> PathBuf {
-        PathBuf::from("/home/operator/.jack")
+        PathBuf::from("/work/home/.jack")
     }
 
     /// THE HIGHEST ARM: a `lessons` settings key beats `JACK_LESSONS_DIR`.
