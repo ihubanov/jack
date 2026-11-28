@@ -1411,19 +1411,29 @@ fn a_vectorless_store_with_the_dense_tier_on_names_the_backfill() {
 
 /// A non-repairable fault stays exactly as measured, even with the switch armed.
 ///
-/// The allowlist is one repair tied to one check. Everything else must be REPORTED, never touched:
-/// the vector-less store is the clearest case, because its remedy ("re-run a turn with the tier
-/// on") is advice about the operator's own work, not an action Jack may take on its own.
+/// The allowlist is a small closed set. Everything else must be REPORTED, never touched, and the
+/// embedder width mismatch is the clearest surviving case: the only remedy is an operator decision
+/// — repoint `JACK_EMBED_URL` at the model the store was built with, or rebuild the store — and
+/// nothing Jack may do on its own can pick which of those the operator meant.
+///
+/// This example MOVED once already. It used to be the vector-less store, which was advice until
+/// #708 armed the dense tier's own backfill; that check is now ON the allowlist, so using it here
+/// would assert the opposite of the product's behaviour. The test is about an *unrepairable* fault,
+/// so it has to name one the allowlist has never held.
 #[test]
 fn an_armed_run_leaves_a_non_repairable_fault_untouched() {
     let scratch = Scratch::new("heal-advice");
     scratch.agent_key();
+    // Chunks that DO carry vectors, so `transcript-vectors` passes and cannot be the thing healed:
+    // the armed run must act on nothing here, and a repairable check failing in the background
+    // would hide whether the untouched row was really untouched.
     scratch.chunks(&[
-        json!({ "id": "c1", "text": "the first chunk", "vec": [] }),
-        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+        json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] }),
+        json!({ "id": "c2", "text": "another chunk", "vec": vec![0.5f32; DIM] }),
     ]);
 
-    let stub = stack(DIM);
+    // The stub models a swapped-in 8-dim model while the store was built at DIM.
+    let stub = stack(8);
     let embed_url = format!("{}/v1/embeddings", stub.url);
     let envs = [
         ("JACK_SAGE_URL", stub.url.as_str()),
@@ -1438,17 +1448,18 @@ fn an_armed_run_leaves_a_non_repairable_fault_untouched() {
 
     // Untouched means untouched: same FAIL, same evidence, and its fix line still present.
     assert_eq!(
-        level(&report, "transcript-vectors"),
+        level(&report, "embedder-dim"),
         "FAIL",
         "an armed run must not heal a check outside the allowlist: {report}"
     );
     assert!(
-        evidence(&report, "transcript-vectors").contains("none carrying a vector"),
+        evidence(&report, "embedder-dim")
+            .contains("embedder returns 8-dim vectors but the store holds"),
         "the evidence must be the measurement, not a repair claim: {}",
-        evidence(&report, "transcript-vectors")
+        evidence(&report, "embedder-dim")
     );
     assert!(
-        row(&report, "transcript-vectors")["fix"].is_string(),
+        row(&report, "embedder-dim")["fix"].is_string(),
         "the operator still gets the exact fix command: {report}"
     );
 
