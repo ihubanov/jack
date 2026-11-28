@@ -1784,6 +1784,17 @@ pub async fn run_interactive(
     // first stage that can change WHAT the model is told, so an environment variable alone must
     // never select it for every Agent the process builds.
     .with_memory_hotset()
+    // #711 S2: the companion's memory duty. Same two-gate shape as the #699 pair above — the
+    // `JACK_COMPANION_MEMORY` switch AND this call — but the OWNER is the observation bus: the
+    // warm set lives on it, so a write by any agent (the lead's or a sub-agent's) invalidates it
+    // through the bus consumer. With the switch off, or no bus, this is `None` and the agent keeps
+    // its own #699 hot set exactly as before.
+    .with_companion_memory(
+        jack_config::companion_memory_from_env()
+            .then(jack_core::companion::armed_bus)
+            .flatten()
+            .map(|bus| bus.memory()),
+    )
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.

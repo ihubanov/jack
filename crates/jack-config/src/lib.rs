@@ -507,6 +507,42 @@ pub fn companion_from_env() -> bool {
     companion_enabled(env_first_set(COMPANION_KEYS).as_deref())
 }
 
+/// The switch for **#711 S2**, the companion's **memory duty**: `JACK_COMPANION_MEMORY`.
+///
+/// S2 folds #699's two arms — the latency-only prefetch and the turn-scoped hot set — into one
+/// behaviour owned by one component, with the hot set invalidated through the companion's own bus
+/// on every write by any agent. It is a **separate switch from `JACK_COMPANION`** on purpose: S1
+/// observes and acts on nothing, so a session that turns S1 on must not silently acquire a duty
+/// that can change what the model is told. A stage's switch is the only thing that selects it.
+///
+/// Off is the shipped default and is the exact pre-S2 path: the companion owns no hot set, nothing
+/// is re-scored, and the request is byte-identical to the prefetch/hot-set pair as it shipped.
+/// Read **once** at construction, never re-read mid-session (#304's stability rule).
+pub const COMPANION_MEMORY_KEYS: &[&str] = &["JACK_COMPANION_MEMORY"];
+
+/// Whether an explicit `JACK_COMPANION_MEMORY` value turns the companion's memory duty on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn companion_memory_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the companion's memory-duty switch from the process environment (see
+/// [`COMPANION_MEMORY_KEYS`]).
+///
+/// Read **once** at construction, never re-read mid-session (#304's stability rule): an arm whose
+/// switch changed halfway through a session would be neither arm.
+#[must_use]
+pub fn companion_memory_from_env() -> bool {
+    companion_memory_enabled(env_first_set(COMPANION_MEMORY_KEYS).as_deref())
+}
+
 /// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
 ///
 /// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the
@@ -905,6 +941,36 @@ mod tests {
             assert!(
                 memory_hotset_enabled(Some(on)),
                 "{on:?} must turn the memory hot set ON"
+            );
+        }
+    }
+
+    /// #711 S2: the companion's memory duty is OFF unless explicitly truthy, exactly like every
+    /// other Jack switch — and it is a switch of its OWN, so turning S1's `JACK_COMPANION` on must
+    /// never acquire a duty that can change what the model is told. Pure, so no test mutates (or
+    /// races on) the process environment.
+    #[test]
+    fn companion_memory_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("enabled"),
+        ] {
+            assert!(
+                !companion_memory_enabled(off),
+                "{off:?} must leave the companion's memory duty OFF"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "ON", " true "] {
+            assert!(
+                companion_memory_enabled(Some(on)),
+                "{on:?} must turn the companion's memory duty ON"
             );
         }
     }

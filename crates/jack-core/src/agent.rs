@@ -2510,9 +2510,25 @@ pub struct RunCounters {
     /// once at their own run end, so concurrent children accumulate instead of overwriting, and the
     /// lead folds this in at its own run end.
     children_usage: Arc<Mutex<UsageTotals>>,
+    /// #711 S2: the companion's memory duty, when the agent was built with one.
+    ///
+    /// Shared through this handle for the same reason every counter above is: the terminal frames
+    /// for a run stopped from outside are written by a signal thread that cannot borrow the agent,
+    /// and S2's activation rule requires those frames to report the duty too. `None` is the switch
+    /// off — a frame still attaches the block, as zeros, exactly as #612's counts do.
+    memory_duty: Option<Arc<crate::companion::MemoryDuty>>,
 }
 
 impl RunCounters {
+    /// #711 S2: the duty's counts, `None` when the switch was off.
+    ///
+    /// Read from the shared duty so a frame written by a signal thread reports the same numbers
+    /// the returned path would.
+    #[must_use]
+    pub fn memory_duty_counts(&self) -> Option<(u64, u64, u64, u64)> {
+        self.memory_duty.as_ref().map(|duty| duty.counts())
+    }
+
     /// #669: the run's live turn count and token total, for a frame written from a signal thread.
     ///
     /// `calls == 0` is the "nothing measured yet" state, which the frame renders as `null` — so a
@@ -2724,6 +2740,11 @@ pub struct Agent {
     /// #699 stage 2: the turn-scoped, re-scored set of what recall already bought this turn. Filled
     /// at the memo seam, read at the next cue change, invalidated by the write epoch and the turn.
     hot_set: Mutex<Option<jack_dynmem::HotSet>>,
+    /// #711 S2: the companion's memory duty, when `JACK_COMPANION_MEMORY` resolved on **and**
+    /// [`Self::with_companion_memory`] was called. `Some` hands the warm set to the bus's one
+    /// owner, so a write by *any* agent — the lead's or a sub-agent's — invalidates it through the
+    /// bus. `None` is the exact #699 behaviour: the local `hot_set` above, no shared owner.
+    companion_memory: Option<Arc<crate::companion::MemoryDuty>>,
     /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
     /// exactly the configured catalogue — the pre-#305 path, byte for byte.
     selector: Option<Arc<dyn ToolSelector>>,
@@ -3114,6 +3135,7 @@ impl Agent {
             memory_hotset: jack_config::memory_hotset_from_env(),
             hotset_armed: false,
             hot_set: Mutex::new(None),
+            companion_memory: None,
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
@@ -3521,6 +3543,7 @@ impl Agent {
             done_or_continue: Arc::clone(&self.done_or_continue),
             api_ms_spent: Arc::clone(&self.api_ms_spent),
             children_usage: Arc::clone(&self.children_usage),
+            memory_duty: self.companion_memory.clone(),
         }
     }
 
@@ -3666,6 +3689,34 @@ impl Agent {
     pub fn with_memory_hotset(mut self) -> Self {
         self.hotset_armed = true;
         self
+    }
+
+    /// #711 S2: arm the companion's **memory duty** on this agent.
+    ///
+    /// The duty is the companion's, not the agent's: the warm set lives on the observation bus, so
+    /// the consumer can invalidate it when **any** agent writes (design §4). This call is that
+    /// handover, and it takes the switch's verdict as a value so an agent can only be armed by a
+    /// caller that resolved `JACK_COMPANION_MEMORY` — never by the process environment alone.
+    ///
+    /// `None` (the switch off, or no bus) leaves the agent on the #699 path exactly: a private hot
+    /// set, no shared owner, no counter.
+    #[must_use]
+    pub fn with_companion_memory(
+        mut self,
+        duty: Option<Arc<crate::companion::MemoryDuty>>,
+    ) -> Self {
+        self.companion_memory = duty;
+        self
+    }
+
+    /// #711 S2: the duty's per-trial counts — `(prefetches, hits, invalidations, misses)`.
+    ///
+    /// `None` when the duty was never armed, so a caller can report the zeros of an armed-but-inert
+    /// duty distinctly from attaching nothing at all. The terminal frame carries these, because a
+    /// stage whose duty never fired must read as zero rather than as "no effect" (§7).
+    #[must_use]
+    pub fn companion_memory_counts(&self) -> Option<(u64, u64, u64, u64)> {
+        self.companion_memory.as_ref().map(|duty| duty.counts())
     }
 
     /// #346: arm the fold's **recall source only** — the sub-agent counterpart of
@@ -9440,7 +9491,7 @@ impl Agent {
         st.turn_id = st.turn_id.wrapping_add(1);
         st.replacement = false;
         drop(st);
-        *self.hot_set.lock_ok() = None;
+        self.clear_hot_set();
         let mut companion = self.companion.lock_ok();
         companion.ready = None;
     }
@@ -9661,8 +9712,8 @@ impl Agent {
             }
             // #699 stage 2: a recall that returned nothing for this cue is not a warm set to keep —
             // a later cue must pay the real search rather than be answered from a pool that just
-            // proved it has nothing.
-            *self.hot_set.lock_ok() = None;
+            // proved it has nothing. #711 S2: same rule for the companion's copy.
+            self.clear_hot_set();
             self.mid_turn_debug(thread, "skipped reason=empty");
             return;
         }
@@ -9685,12 +9736,19 @@ impl Agent {
                 let st = self.mid_turn.lock_ok();
                 (st.turn_id, jack_dynmem::write_epoch_now())
             };
-            *self.hot_set.lock_ok() = Some(jack_dynmem::HotSet::fill(
-                items.clone(),
-                epoch,
-                turn,
-                Instant::now(),
-            ));
+            match &self.companion_memory {
+                // #711 S2: the companion owns the set, so the recall we just paid for is what it
+                // holds. `fill` is a lock and a clone — it never runs a search of its own.
+                Some(duty) => duty.fill(items.clone(), epoch, turn),
+                None => {
+                    *self.hot_set.lock_ok() = Some(jack_dynmem::HotSet::fill(
+                        items.clone(),
+                        epoch,
+                        turn,
+                        Instant::now(),
+                    ));
+                }
+            }
         }
         // Stored unrendered: `append_memory_blocks` drops any item already verbatim in the
         // transcript before it renders the memo (the #201 no-duplication rule).
@@ -9701,8 +9759,25 @@ impl Agent {
 
     /// #699 stage 2: is the hot set live? The same three gates as the prefetch — switch, explicit
     /// arming, and a recall source (a set can only ever hold what recall returned).
+    /// Drop the warm set, whichever owner holds it.
+    ///
+    /// One helper because there are now two owners (`self.hot_set` on the #699 path, the
+    /// companion's duty on the #711 one) and a site that cleared only one of them would leave a
+    /// superseded set live — the one failure mode §4 calls worse than a cold set.
+    fn clear_hot_set(&self) {
+        *self.hot_set.lock_ok() = None;
+        if let Some(duty) = &self.companion_memory {
+            duty.invalidate("turn-boundary");
+        }
+    }
+
     fn hotset_live(&self) -> bool {
-        self.hotset_armed && self.memory_hotset && self.recall.is_some()
+        // #711 S2: the companion's duty is selected by its OWN switch (`JACK_COMPANION_MEMORY`,
+        // resolved by the caller), so an armed duty replaces the #699 pair rather than requiring
+        // both of its switches too. A set can only ever hold what recall returned, so the recall
+        // source stays the one gate both paths share.
+        let armed = self.companion_memory.is_some() || (self.hotset_armed && self.memory_hotset);
+        armed && self.recall.is_some()
     }
 
     /// #699 stage 2: the **admission point**. Ask the turn's warm set to answer `cue`; on a hit,
@@ -9724,34 +9799,45 @@ impl Agent {
         // Locked one at a time, never nested: `hot_set` is taken, released, then `mid_turn`. A
         // nested acquisition here would put a second lock order on the request path for no gain —
         // both reads are a clone and a copy.
-        let held = self.hot_set.lock_ok().clone();
         let turn = self.mid_turn.lock_ok().turn_id;
         let epoch = jack_dynmem::write_epoch_now();
-        // No set filled this turn is the ordinary first-cue case: not a witness worth writing on
-        // every request, and not a reason to spend a store query either.
-        let Some(set) = held else { return false };
-        let admit = set.admit(
-            cue,
-            epoch,
-            turn,
-            Instant::now(),
-            Duration::from_millis(jack_dynmem::HOT_SET_TTL_MS),
-        );
-        let result = admit.result();
-        // Only a hit changes the request, so only a hit and an INVALIDATION are logged: a `no-match`
-        // on every cue change would bury the two lines an operator actually reads.
-        if result == "hit" || matches!(result, "written" | "stale" | "other-turn") {
-            let ids: Vec<&str> = admit.items().iter().map(|item| item.id.as_str()).collect();
-            jack_provider::debug::log(&format!(
-                "jack-hotset: recall sid={} result={} items={} ids={}",
-                thread.session_id(),
-                result,
-                admit.items().len(),
-                ids.join(",")
-            ));
-        }
-        let jack_dynmem::HotAdmit::Hit { items } = admit else {
-            return false;
+        let ttl = Duration::from_millis(jack_dynmem::HOT_SET_TTL_MS);
+        let items = match &self.companion_memory {
+            // #711 S2: the companion owns the set. Every gate (turn, TTL, write epoch, coverage)
+            // lives in the duty, and a contended slot is a MISS so nothing here can wait.
+            Some(duty) => {
+                let (outcome, items) = duty.admit(cue, epoch, turn, ttl);
+                if outcome != crate::companion::DutyAdmit::Hit {
+                    return false;
+                }
+                items
+            }
+            // The #699 path, unchanged: a private set behind its own two switches.
+            None => {
+                let held = self.hot_set.lock_ok().clone();
+                // No set filled this turn is the ordinary first-cue case: not a witness worth
+                // writing on every request, and not a reason to spend a store query either.
+                let Some(set) = held else { return false };
+                let admit = set.admit(cue, epoch, turn, Instant::now(), ttl);
+                let result = admit.result();
+                // Only a hit changes the request, so only a hit and an INVALIDATION are logged: a
+                // `no-match` on every cue change would bury the two lines an operator actually reads.
+                if result == "hit" || matches!(result, "written" | "stale" | "other-turn") {
+                    let ids: Vec<&str> =
+                        admit.items().iter().map(|item| item.id.as_str()).collect();
+                    jack_provider::debug::log(&format!(
+                        "jack-hotset: recall sid={} result={} items={} ids={}",
+                        thread.session_id(),
+                        result,
+                        admit.items().len(),
+                        ids.join(",")
+                    ));
+                }
+                let jack_dynmem::HotAdmit::Hit { items } = admit else {
+                    return false;
+                };
+                items
+            }
         };
         let items = self.drop_prefix_ids(items);
         if items.is_empty() {

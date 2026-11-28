@@ -633,6 +633,14 @@ pub struct ResultEvent {
     /// always attaches it, `0` included.
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_attempts: Option<u32>,
+    /// #711 S2: the companion's memory duty, attached by [`Self::with_memory_duty`] on **every**
+    /// CLI terminal emitter, zeros included.
+    ///
+    /// The activation rule the stage is graded on: a stage whose counters are zero **read as zero**,
+    /// so "it never fired" cannot be mistaken for "it fired and had no effect". Omitted only when
+    /// no one attaches it, which keeps a pinned capture byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_duty: Option<MemoryDutyCounts>,
     /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
     /// issue requires the count in the terminal frame, and it is what separates "the model never
     /// hit the fault" from "it hit it once and recovered" — a distinction the outcome vocabulary
@@ -881,6 +889,44 @@ impl GraphCounts {
     }
 }
 
+/// #711 S2: the companion's **memory duty** as the run tallied it.
+///
+/// Design §7's activation rule: a duty whose counters are all zero is a duty that never fired, and
+/// that is a FINDING — so the CLI always attaches this block, zeros included, exactly as it does
+/// for [`GraphCounts`]. Omitted only when a caller attaches nothing (a fixture, a non-CLI
+/// embedder), so pinned captures stay byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryDutyCounts {
+    /// Recall results the duty took ownership of, from a search the turn had already paid for.
+    prefetches: u32,
+    /// Cues answered from the warm set instead of a search.
+    hits: u32,
+    /// Times the set was cleared — a write by any agent, a new turn, or a superseded recall.
+    invalidations: u32,
+    /// Admission attempts that could not be answered from the set (cold, stale, no match,
+    /// contended). Counted so "the set existed but never helped" is visible.
+    misses: u32,
+}
+
+impl MemoryDutyCounts {
+    /// The counts as the duty tallied them.
+    #[must_use]
+    pub fn new(prefetches: u32, hits: u32, invalidations: u32, misses: u32) -> Self {
+        Self {
+            prefetches,
+            hits,
+            invalidations,
+            misses,
+        }
+    }
+
+    /// Every counter zero — the honest shape of a duty that was armed and never fired.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
+}
+
 impl ResultEvent {
     /// The terminal result for a run. `result` echoes the final assistant text; token usage
     /// comes from the caller (the assembled turn). Cost fields are left `null`/omitted (M1 gap).
@@ -944,6 +990,7 @@ impl ResultEvent {
             language_guard: None,
             graph_counts: None,
             gate_attempts: None,
+            memory_duty: None,
             malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
@@ -981,6 +1028,14 @@ impl ResultEvent {
     #[must_use]
     pub fn with_gate_attempts(mut self, attempts: u32) -> Self {
         self.gate_attempts = Some(attempts);
+        self
+    }
+
+    /// #711 S2: attach the companion's memory-duty counts. Always attached by the CLI, `0`s
+    /// included — see [`MemoryDutyCounts`] for why the zero must be visible.
+    #[must_use]
+    pub fn with_memory_duty(mut self, counts: MemoryDutyCounts) -> Self {
+        self.memory_duty = Some(counts);
         self
     }
 
@@ -1509,6 +1564,87 @@ mod tests {
         assert!(
             v.get("graph_counts").is_none(),
             "an embedder that never attaches counts must not gain the key"
+        );
+    }
+
+    /// #711 S2: the CLI attaches the duty's block on EVERY terminal frame, and an armed-but-inert
+    /// duty reads as four zeroes rather than as an absent key — otherwise "the duty never fired"
+    /// is indistinguishable from "no one reported it", which is the mistake §7 exists to prevent.
+    #[test]
+    fn the_result_frame_reports_the_memory_duty_zeros_included() {
+        let spent = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            2,
+            10,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_memory_duty(MemoryDutyCounts::new(2, 5, 1, 3));
+        let v = serde_json::to_value(&spent).unwrap();
+        assert_eq!(v["memory_duty"]["prefetches"], 2);
+        assert_eq!(v["memory_duty"]["hits"], 5);
+        assert_eq!(v["memory_duty"]["invalidations"], 1);
+        assert_eq!(v["memory_duty"]["misses"], 3);
+
+        // The activation rule itself: an armed duty that never fired keeps its block, as zeros.
+        let inert = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        )
+        .with_memory_duty(MemoryDutyCounts::none());
+        let iv = serde_json::to_value(&inert).unwrap();
+        assert_eq!(
+            iv["memory_duty"]["prefetches"], 0,
+            "an inert duty is a REPORTED zero, not an absent key"
+        );
+        assert_eq!(iv["memory_duty"]["hits"], 0);
+    }
+
+    /// And the counter-half of the same rule: an embedder that never attaches the block emits no
+    /// key, so the pinned captures stay byte-identical.
+    #[test]
+    fn an_unattached_result_frame_gains_no_memory_duty_key() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert!(
+            v.get("memory_duty").is_none(),
+            "an embedder that never attaches the duty must not gain the key"
         );
     }
 }
