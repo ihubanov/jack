@@ -4502,9 +4502,12 @@ impl Agent {
             // T3 needs the plan the turn STATED. A scripted or a plan-shaped prompt is the only
             // place one appears before any call, so it is read here rather than guessed later.
             // Zero (no plan in the words) leaves T3 disabled, which is the honest state.
-            let opening = messages
+            // Every real user turn, not just the first: the prompt may already be preceded by an
+            // attachment turn, and a meta block carries no plan. The maximum is taken because a
+            // plan stated once is still the turn's plan when a later instruction adds no plan.
+            let stated = messages
                 .iter()
-                .find(|m| m.role == Role::User)
+                .filter(|m| m.role == Role::User && !m.is_meta())
                 .map(|m| {
                     m.content
                         .iter()
@@ -4514,8 +4517,10 @@ impl Agent {
                         })
                         .collect::<String>()
                 })
-                .unwrap_or_default();
-            desk.set_plan_steps(crate::companion_steer::plan_steps_in(&opening));
+                .map(|text| crate::companion_steer::plan_steps_in(&text))
+                .max()
+                .unwrap_or(0);
+            desk.set_plan_steps(stated);
         }
         // #577: the typed result belongs to the run that produced it. Cleared HERE — once per run,
         // at the one seam every entry point passes through — so a continuation on the same agent
@@ -4832,7 +4837,7 @@ impl Agent {
             // #711 S3: and the companion's notes/steer from the bus, appended after the deliver
             // steer so they can only follow it and never displace it. A no-op unless the stage was
             // armed on this agent, so an unarmed loop assembles exactly the request it did before.
-            self.apply_companion_steer(&mut messages);
+            self.apply_companion_steer(&mut messages, turns);
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
             // no-op unless the graph pilot is on (`JACK_GRAPH`, ON by default since #609) AND a
@@ -7935,10 +7940,22 @@ impl Agent {
     /// Order matters and is fixed: notes are drained first, in the order the desk observed them, and
     /// the directive is taken after them — so the steer is always the last row and a note can only
     /// ever explain it. `None` on an unarmed agent is the pre-S3 assembly byte for byte.
-    fn apply_companion_steer(&self, messages: &mut Vec<Message>) {
+    fn apply_companion_steer(&self, messages: &mut Vec<Message>, turns: u32) {
         let Some(desk) = &self.companion_steer else {
             return;
         };
+        // T3 is judged HERE, not only on the bus's `Settled` event: that event is raised after
+        // `run_with_inner` has returned (agent.rs:4333), by which point there is no request left
+        // for the note to ride and an advise raised from it is never delivered. The question the
+        // settle would ask — "the turn is winding down having done less than the plan said" — is
+        // answerable on any request after the first, and the desk's own latch keeps it to one.
+        // `ok` is true because a request is being built: the turn is alive, not failed.
+        if turns >= 1 {
+            desk.observe(&crate::companion::CompanionEvent::Settled {
+                agent: crate::companion::AgentId::turn(),
+                ok: true,
+            });
+        }
         for note in desk.drain_notes() {
             messages.push(Message {
                 role: Role::User,
