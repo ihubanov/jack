@@ -15021,6 +15021,37 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
         sess.grid_text()
     );
 
+    // Point 4 — the detail view carries the name in FULL. This is what makes a shortened row
+    // safe: the row may cut the name, but the whole name must still be reachable. The row is
+    // built by `picker_rows`, and if that elides the name itself the detail can only print an
+    // already-cut name — the marker appears where the real name should be.
+    sess.send(b"i");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("name:")),
+        "i did not open the detail view:\n{}",
+        sess.grid_text()
+    );
+    let detail = sess.grid_text();
+    assert!(
+        detail.contains(long),
+        "the detail view must show the whole name, uncut:\n{detail}"
+    );
+    assert!(
+        !detail.contains(&format!("name:     {long}\u{2026}"))
+            && !detail
+                .lines()
+                .any(|l| l.trim_start().starts_with("name:") && l.contains('\u{2026}')),
+        "the detail view shows an already-cut name:\n{detail}"
+    );
+
+    // Esc steps back to the list, so the import key is not pressed from the detail view.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("name:")),
+        "Esc did not leave the detail view:\n{}",
+        sess.grid_text()
+    );
+
     // `q` quits the picker without importing: the handler returns `Cancel`, `session_pick` maps
     // that to `Outcome::Ok`, and the process ends 0. The grid keeps its last painted frame across
     // the alternate-screen restore, so "left the picker" is the process EXITING, not the rows

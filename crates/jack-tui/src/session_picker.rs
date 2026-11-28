@@ -46,14 +46,19 @@ pub enum PickerMode {
 
 /// One stored session, already formatted for display by the caller.
 ///
-/// Every display field is a `String` prepared by jack-cli (`human_bytes`, `format_modified`,
-/// `elide`), so the picker lays out columns without re-deriving a size or a time — that is what
-/// keeps this from becoming a second formatter that drifts from `session list`.
+/// Every display field is a `String` prepared by jack-cli (`human_bytes`, `format_modified`), so
+/// the picker lays out columns without re-deriving a size or a time — that is what keeps this
+/// from becoming a second formatter that drifts from `session list`.
+///
+/// `name` is the exception: it arrives **whole**, and the picker elides it to the column at render
+/// time. The detail view prints this field and the filter matches on it, so a name cut by the
+/// caller would cap both to whatever the column holds and put the marker in the detail view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     /// The session id — what the driver imports and what `--resume` takes.
     pub id: String,
     /// The human name — the session's `/rename` title, or its first prompt when it has none.
+    /// Whole, not elided: see the struct doc.
     pub name: String,
     /// The working directory the session was recorded in, or `(no cwd)`.
     pub cwd: String,
@@ -1013,6 +1018,36 @@ mod tests {
         assert!(
             detail.contains(long),
             "the detail view must carry the whole name: {detail}"
+        );
+    }
+
+    /// The filter matches the name beyond the column width. The row is built from the whole name
+    /// and only the RENDER elides it, so a token that falls past the cut still narrows the list —
+    /// typing `region` from `deploy the staging cluster region` must find it even though the row
+    /// on screen stops at `cluster…`. Filtering a caller-elided name would make the tail of every
+    /// name unfindable.
+    #[test]
+    fn the_filter_matches_a_name_past_the_visible_cut() {
+        let long = "deploy the staging cluster region";
+        let p = SessionPicker::new(vec![
+            row("aaaa-1", long, "/home/u/proj"),
+            row("bbbb-2", "an unrelated session", "/srv/data"),
+        ]);
+        // The row on screen really is cut, or this test proves nothing about the tail.
+        let text = p.lines_with_cursor(1).join("\n");
+        assert!(
+            text.contains("cluster\u{2026}") && !text.contains("region"),
+            "precondition: the row hides the tail: {text}"
+        );
+
+        let mut p = p;
+        for c in "region".chars() {
+            p.filter_push(c);
+        }
+        assert_eq!(
+            p.visible(),
+            vec![0],
+            "a token past the cut still matches the one name that holds it"
         );
     }
 

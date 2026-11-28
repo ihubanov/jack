@@ -507,10 +507,14 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
         rows.push(jack_tui::SessionRow {
             id: probe.id.clone(),
+            // The name goes in WHOLE. `lines_with_cursor` elides it to the column on the way to
+            // the screen, so cutting it here too would leave the picker holding an already-short
+            // name: the detail view prints `row.name`, and the filter matches on it, so a cut
+            // taken at this point caps what both can ever see.
             name: probe
                 .name
                 .as_deref()
-                .map_or_else(|| "-".to_string(), |n| session::elide(n, 30)),
+                .map_or_else(|| "-".to_string(), str::to_string),
             cwd: probe
                 .recorded_cwd
                 .as_ref()
@@ -567,10 +571,12 @@ pub fn resume_rows(
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
         rows.push(jack_tui::SessionRow {
             id: probe.id.clone(),
+            // Whole, as in `picker_rows`: the render elides to the column, and the detail view
+            // prints and the filter matches on this same field.
             name: probe
                 .name
                 .as_deref()
-                .map_or_else(|| "-".to_string(), |n| session::elide(n, 30)),
+                .map_or_else(|| "-".to_string(), str::to_string),
             // Every row here is the session's own store, so the cwd is the folder we are in. A
             // transcript that names a different one was resumed from elsewhere and is shown at
             // its own word rather than ours.
