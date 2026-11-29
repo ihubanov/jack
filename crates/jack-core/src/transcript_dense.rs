@@ -1039,8 +1039,9 @@ mod tests {
         assert_eq!(seen.bm25_fallbacks, 1, "the live numbers, not a default");
         assert_eq!(seen.hybrid_recalls, 0);
 
-        // Last writer wins: a second tier must not leave the first one's numbers in place.
-        let (second, _transport) = tier(Canned::broken());
+        // Last writer wins: a second tier must not leave the first one's numbers in place. Spelled
+        // `self::tier` because the local binding above shadows the helper of the same name.
+        let (second, _transport) = self::tier(Canned::broken());
         second.note_search(true);
         second.register_live_stats();
         assert_eq!(live_stats().expect("reachable").hybrid_recalls, 1);
