@@ -2444,6 +2444,12 @@
           "summary": "Reads a file from the local filesystem. You can access any file directly by using this tool."
         },
         {
+          "eager": false,
+          "kind": "cli",
+          "name": "Schedule",
+          "summary": "Set a durable wakeup for this session: a prompt fired by the idle tick after N minutes, once or every N minutes. List and remove existing ones by id. The schedule survives the turn and the process, so a turn can end after promising a later "
+        },
+        {
           "eager": true,
           "kind": "cli",
           "name": "SendMessage",

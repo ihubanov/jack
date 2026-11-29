@@ -3252,6 +3252,10 @@ async fn prepare(
     // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
     // Same route `Brief` takes at the CLI layer.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #626: `Schedule` takes the same capture-less route (the tool capture has no `Schedule`). A
+    // `-p` turn has no idle tick to fire it, but the store is shared, so a schedule added here is
+    // picked up by the next interactive session on this config home rather than lost.
+    set.register(Arc::new(jack_tools::ScheduleTool::new()));
     // #255/#348: the launch's effective mode is decided ONCE — it governs the permission engine
     // below AND whether `JACK_PERM_DENY` contributes anything to the deny gate.
     let mode = resolve_mode(permission_mode, skip_permissions);
