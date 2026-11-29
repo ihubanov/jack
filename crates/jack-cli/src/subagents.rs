@@ -517,6 +517,16 @@ struct ChildFactory {
 
 #[async_trait]
 impl ChildAgentFactory for ChildFactory {
+    /// #638: an agent type nobody registers is refused by name at spawn, before any child exists.
+    ///
+    /// This is the one point that knows the session's real roster — the built-ins plus the
+    /// `--plugin-dir` agents this session advertises — so the check runs here rather than in core,
+    /// where `plugin_agents` is not available. [`jack_core::agent_type_refusal`] carries the
+    /// decision and the wording.
+    fn type_refusal(&self, spec: &SubagentSpec) -> Option<String> {
+        jack_core::agent_type_refusal(spec, &self.plugin_agents)
+    }
+
     /// #622: an unserved model name is a NAMED refusal at spawn — never a silent fallback.
     ///
     /// The name checked is the one [`jack_core::spawn_model`] says the child would actually run on

@@ -132,6 +132,17 @@ sends** is recorded — for a command, the expansion is what it injects into the
    **artifact of the capture instrument, not a Jack defect** — `capture_gateway.py` answers with an
    Anthropic SSE stream and the command's synthesis sub-call tries to JSON-parse it, so the
    reference's successful synthesis text and format were never captured.
+   **Jack's own extension (#638) — the phases and extra rounds are NOT observed.** The
+   implementation names the three phases *plan → execute → synthesise*: `plan` turns the request into
+   one execute round per distinct searchable keyword (sorted, capped at 4; a request with no keyword
+   still plans one empty round so the three-step shape survives), `execute` runs the two observed
+   structural steps and then one round per planned term — so a **deep** request produces
+   `### Search for keywords (round N: <term>)` sections the reference was never captured emitting —
+   and `synthesise` closes with a `### Synthesise` section counting rounds and matches. The executed
+   step count is derived (2 + rounds), never the constant 3, while the observed
+   `*Executed N exploration steps (N successful)*` line shape and the two step titles are unchanged.
+   The `### Synthesise` heading is Jack's own and is **not** the reference's synthesis paragraph of
+   the next item — the paragraph remains absent.
    **This is non-coverage, not a parity gap.** A Jack output that ends after the exploration steps,
    with no synthesis paragraph, must **not** be scored as a regression, and no fixture may be invented
    to green it. Evidence: `conformance/fixtures/agents/177-bundled-command-behaviour.txt` §C and that

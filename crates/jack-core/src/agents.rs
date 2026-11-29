@@ -1329,8 +1329,14 @@ pub const SUBAGENT_TYPES: &[&str] = &[
 ///
 /// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
 /// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26),
-/// `statusline-setup` (P-28) and `session-takeover` (P-31) all supply their own. `when_to_use` is
-/// Jack's own brief description, not a copied string.
+/// `statusline-setup` (P-28) and `session-takeover` (P-31) all supply their own.
+/// `when_to_use` is Jack's own brief description, not a copied string.
+///
+/// **#638 — a name Jack does not register is refused rather than silently generalised.** Two roster
+/// rows a caller may plausibly ask for are the vendor-named takeover agent and a docs agent; neither
+/// is registered here, because keeping the vendor name in source costs a voice-pin per occurrence.
+/// [`agent_type_refusal`] names the missing type at spawn instead, which is the same information the
+/// caller needs, delivered at runtime.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
     let d = |agent_type, when_to_use, system| SubagentDefinition {
@@ -1370,7 +1376,7 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "imports another tool's project configuration into Jack",
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT),
         ),
-        // P-23 — the general-purpose agent.
+        // P-23 — the general-purpose agent; also the fallback for a name Jack does not register.
         _ => d(
             "general-purpose",
             "a general-purpose agent for multi-step research and execution where you are searching \
@@ -1607,6 +1613,42 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
     ))
 }
 
+/// #638: the refusal when `spec` names an agent type Jack does not register, or `None` when the
+/// name is one Jack knows.
+///
+/// The general-purpose fallback is right about the *shape* of an unknown type (something runs) and
+/// wrong about the *capability*: a caller asking for a takeover or a docs agent gets a generalist
+/// with unrelated instructions, and the difference is invisible until the report reads oddly. The
+/// refusal names the requested type, so the caller learns at once that the name is not Jack's
+/// rather than concluding the specialist did a poor job.
+///
+/// It reports the name back as data (a `format!` of the requested string), so a vendor-named type
+/// costs no voice-pin in source. A plugin agent is resolved by its own qualified name, so it is
+/// never refused — [`plugin_agent`] answers `Some` for it while a built-in is asked here.
+#[must_use]
+pub fn agent_type_refusal(spec: &SubagentSpec, plugin_agents: &[PluginAgent]) -> Option<String> {
+    let agent_type = spec.subagent_type.as_deref()?;
+    if SUBAGENT_TYPES.contains(&agent_type)
+        || plugin_agent(Some(agent_type), plugin_agents).is_some()
+    {
+        return None;
+    }
+    // Name the built-in that shares this type's capability where one can be worked out, so the
+    // refusal carries a usable suggestion as well as the verdict.
+    let nearest = if is_read_only_subagent(Some(agent_type)) {
+        "Explore"
+    } else {
+        DEFAULT_SUBAGENT_TYPE
+    };
+    Some(format!(
+        "this Agent call was NOT run: `subagent_type=\"{agent_type}\"` is not an agent type Jack \
+         registers, so it would have run as `{nearest}` — the general fallback — with none of the \
+         instructions that name implies. The registered types are: {}. Re-issue the SAME brief with \
+         one of those, or with a `--plugin-dir` agent's qualified name.",
+        SUBAGENT_TYPES.join(", ")
+    ))
+}
+
 fn required_string(
     value: Option<&Value>,
     field: &'static str,
@@ -1665,6 +1707,18 @@ impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
 pub trait ChildAgentFactory: Send + Sync {
     /// Build the child agent for `spec`.
     fn build(&self, spec: &SubagentSpec) -> Agent;
+
+    /// #638: the refusal text when the spawn names an agent type nobody registers, or `None` when
+    /// the spawn may proceed.
+    ///
+    /// The trait default returns `None` — "no roster is known here", which is the pre-#638
+    /// behaviour exactly, so an embedder, a stub factory or a test that carries no plugin list keeps
+    /// working. The live factory overrides this with the session's own roster and plugin agents, so
+    /// the refusal is armed exactly where a real operator could type a name that does not exist.
+    /// See [`agent_type_refusal`] for why this is a refusal and not the general-purpose fallback.
+    fn type_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
+        None
+    }
 
     /// #622: the refusal text when this session's endpoint cannot serve the child's model, or
     /// `None` when the spawn may proceed.
@@ -2215,6 +2269,22 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // actually reached the boundary. A factory with no catalogue (the trait default) does
         // nothing, and the live one dials only for a spawn that names a model — so a session that
         // never spawns, or spawns only inheriting children, issues no request at all.
+        // #638: an agent type nobody registers is a NAMED refusal at this same funnel, so the
+        // caller learns the name is not Jack's instead of receiving a generalist report and blaming
+        // it for the wrong instructions. Checked before the model checks: the type decides what
+        // would run, so there is no point validating the model of a child that cannot exist.
+        if let Some(refusal) = self.factory.type_refusal(&spec) {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
         self.factory.prime_model_catalogue(&spec).await;
         if let Some(refusal) = self.factory.model_refusal(&spec) {
             if let Some(observer) = &self.observer {
@@ -6371,6 +6441,83 @@ mod tests {
         assert_eq!(
             subagent_definition(Some("session-takeover")).system,
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
+        );
+    }
+
+    /// A spec naming `ty`, for the refusal tests below.
+    fn typed_spec(ty: &str) -> SubagentSpec {
+        SubagentSpec {
+            description: "do the thing".into(),
+            prompt: "implement it".into(),
+            subagent_type: Some(ty.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        }
+    }
+
+    /// #638 — a type Jack does not register is refused **by name** at spawn instead of silently
+    /// running as the general-purpose fallback. The refusal must carry three things: the requested
+    /// name, the word that it is unregistered, and the registered types to re-issue with. Revert
+    /// arm: return `None` from [`agent_type_refusal`] and this reds; drop the name interpolation and
+    /// the `contains` assert reds.
+    ///
+    /// The name is reported as **data** (a `format!` of the requested string), which is why the
+    /// roster can hold no vendor literal — the requested string supplies it at runtime.
+    #[test]
+    fn an_unregistered_type_is_refused_by_name() {
+        let refusal = agent_type_refusal(&typed_spec("not-a-jack-type"), &[])
+            .expect("an unregistered type must be refused, not generalised");
+        assert!(
+            refusal.contains("\"not-a-jack-type\""),
+            "the refusal names the type that was asked for: {refusal}"
+        );
+        assert!(
+            refusal.contains("not an agent type Jack registers"),
+            "the refusal says the name is unknown, not that the run failed: {refusal}"
+        );
+        for registered in SUBAGENT_TYPES {
+            assert!(
+                refusal.contains(registered),
+                "the refusal offers {registered} as a replacement: {refusal}"
+            );
+        }
+        assert!(
+            refusal.contains("general-purpose"),
+            "the refusal names the fallback the call WOULD have got: {refusal}"
+        );
+    }
+
+    /// The refusal is not blanket: every registered type passes it, an omitted type passes it (that
+    /// is a documented general-purpose spawn), and a `--plugin-dir` agent passes it by its own
+    /// qualified name. Revert arm: check `plugin_agents` before this returns and the plugin arm reds.
+    #[test]
+    fn registered_and_plugin_types_are_never_refused() {
+        for ty in SUBAGENT_TYPES {
+            assert!(
+                agent_type_refusal(&typed_spec(ty), &[]).is_none(),
+                "{ty} is registered and must spawn"
+            );
+        }
+        let mut omitted = typed_spec("general-purpose");
+        omitted.subagent_type = None;
+        assert!(
+            agent_type_refusal(&omitted, &[]).is_none(),
+            "an omitted subagent_type is the documented general-purpose default"
+        );
+        let plugins = [plugin_agent_fixture()];
+        assert!(
+            agent_type_refusal(&typed_spec("jack-dev:jack-core"), &plugins).is_none(),
+            "a plugin agent resolves by its qualified name, never by the built-in roster"
+        );
+        // ... but the same plugin name IS refused when the plugin is not loaded in this session.
+        assert!(
+            agent_type_refusal(&typed_spec("jack-dev:jack-core"), &[]).is_some(),
+            "an unloaded plugin name is unknown here and must be refused"
         );
     }
 

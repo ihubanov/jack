@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 const MAX_ENTRIES: usize = 200;
 /// Source files reported by the second step before the list is truncated.
 const MAX_FILES: usize = 200;
-/// Matching lines reported by the third step.
+/// Matching lines reported across ALL execute rounds before the output is truncated. Shared, not
+/// per-round: a four-round request would otherwise emit four times this many lines while the
+/// synthesise phase reported the capped count as if it were the total.
 const MAX_MATCHES: usize = 40;
 /// Files collected by the walk, bounding both later steps.
 const MAX_SCAN_FILES: usize = 2_000;
@@ -70,12 +72,31 @@ const STOPWORDS: &[&str] = &[
     "about", "please", "list", "find", "search", "files", "file", "code", "repo", "document",
 ];
 
-/// Build the model-bound block for `/orchestrate <args>`.
+/// Execute rounds one request may run — one per distinct keyword, bounded (#638).
+const MAX_ROUNDS: usize = 4;
+
+/// Build the model-bound block for `/orchestrate <args>` (#177 slice 2, #638).
 ///
 /// `args` is the text after the command name (already trimmed by the dispatcher); `cwd` is the
-/// process working directory the three steps explore. Every step runs for real — the success
-/// count reports how many completed, never a constant.
+/// process working directory the steps explore. The work is three named phases:
+///
+/// 1. **plan** — [`plan`] turns the request into a sorted list of **execute rounds**, one per
+///    distinct searchable keyword, capped at [`MAX_ROUNDS`]. A request with no searchable word
+///    still plans exactly one round, so the observed three-step shape is preserved.
+/// 2. **execute** — the two structural steps (observed) then one search round per planned term.
+///    A deep request therefore runs **more than one** execute round; every round searches for
+///    real and reports its own hits.
+/// 3. **synthesise** — a closing section counting the rounds run and the hits found.
+///
+/// Only the two step titles, the `Search for keywords` title, the `No files found.` /
+/// `No matches found.` fallbacks and the `*Executed N exploration steps*` line shape are observed.
+/// The round titles, the extra rounds and the synthesise section are **Jack's own** shape and are
+/// declared non-coverage: that synthesis prose was never captured.
 pub(crate) fn expand(args: &str, cwd: &Path) -> String {
+    // Phase 1 — plan.
+    let rounds = plan(args);
+
+    // Phase 2 — execute.
     let (top_body, top_ok) = list_top_level(cwd);
     let (sources, walk_ok) = walk_sources(cwd);
     let find_body = if sources.is_empty() {
@@ -83,20 +104,69 @@ pub(crate) fn expand(args: &str, cwd: &Path) -> String {
     } else {
         render_paths(&sources, cwd)
     };
-    let (search_body, opens_ok) = search_keywords(args, &sources, cwd);
-    let done = completed_steps(top_ok, walk_ok, opens_ok, sources.len());
+
+    let mut sections = vec![
+        step("List top-level files", &top_body),
+        step("Find source files", &find_body),
+    ];
+    let mut round_ok: Vec<bool> = Vec::with_capacity(rounds.len());
+    let mut hits = 0usize;
+    for (index, terms) in rounds.iter().enumerate() {
+        let budget = MAX_MATCHES.saturating_sub(hits);
+        let (body, found, opened_all) = search_terms(terms, &sources, cwd, budget);
+        hits += found;
+        round_ok.push(opened_all);
+        // Round 1 keeps the observed title; later rounds are named and numbered.
+        let title = match terms.first() {
+            Some(term) if index > 0 => {
+                format!("Search for keywords (round {}: {term})", index + 1)
+            }
+            _ => "Search for keywords".to_string(),
+        };
+        sections.push(step(&title, &body));
+    }
+
+    // The first round keeps the original rule (scored from the walk when it has nothing to read);
+    // any further round is scored only from its own completion.
+    let first = completed_steps(top_ok, walk_ok, round_ok[0], sources.len());
+    let extra = round_ok[1..].iter().filter(|ok| **ok).count();
+    let done = usize::from(first) + extra;
+    let total = 2 + rounds.len();
+
+    // Phase 3 — synthesise.
+    sections.push(step(
+        "Synthesise",
+        &format!(
+            "{} execute round(s), {hits} match(es) across {} source file(s).",
+            rounds.len(),
+            sources.len()
+        ),
+    ));
 
     format!(
         "<command-message>orchestrate</command-message>\n\
          <command-name>/orchestrate</command-name>\n\
          <command-args>{args}</command-args>\n\
          # Orchestrated Analysis: {args}\n\n\
-         *Executed 3 exploration steps ({done} successful)*\n\n\
-         {}\n\n{}\n\n{}",
-        step("List top-level files", &top_body),
-        step("Find source files", &find_body),
-        step("Search for keywords", &search_body),
+         *Executed {total} exploration steps ({done} successful)*\n\n\
+         {}",
+        sections.join("\n\n"),
     )
+}
+
+/// The plan phase (#638): the ordered execute rounds for `args`.
+///
+/// One round per distinct keyword, sorted (`keywords` returns a `BTreeSet`), at most
+/// [`MAX_ROUNDS`]. A
+/// request with no searchable keyword still plans **one** (empty) round so the observed three-step
+/// shape — two structural steps plus a search — is never lost.
+fn plan(args: &str) -> Vec<Vec<String>> {
+    let mut terms: Vec<Vec<String>> = keywords(args).into_iter().map(|k| vec![k]).collect();
+    terms.truncate(MAX_ROUNDS);
+    if terms.is_empty() {
+        terms.push(Vec::new());
+    }
+    terms
 }
 
 /// One fenced evidence section, in the observed shape (`### <title>` then a fence).
@@ -214,11 +284,17 @@ fn render_paths(sources: &[PathBuf], cwd: &Path) -> String {
     lines.join("\n")
 }
 
-/// Step 3 — lines in the discovered sources containing any keyword taken from the request.
-fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> (String, bool) {
-    let keywords = keywords(args);
-    if keywords.is_empty() {
-        return ("No matches found.".to_string(), true);
+/// One execute round — lines in the discovered sources containing any of `terms`, with the number
+/// of hits so the caller can count them for the synthesise phase. `budget` is the SHARED remaining
+/// match allowance (see [`MAX_MATCHES`]); the round stops at it so the total stays bounded.
+fn search_terms(
+    terms: &[String],
+    sources: &[PathBuf],
+    cwd: &Path,
+    budget: usize,
+) -> (String, usize, bool) {
+    if terms.is_empty() {
+        return ("No matches found.".to_string(), 0, true);
     }
     let mut hits: Vec<String> = Vec::new();
     let mut scanned = 0usize;
@@ -231,14 +307,14 @@ fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> (String, bool
         };
         let reader = std::io::BufReader::new(file);
         for (index, line) in std::io::BufRead::lines(reader).enumerate() {
-            if scanned >= MAX_SCAN_LINES || hits.len() >= MAX_MATCHES {
+            if scanned >= MAX_SCAN_LINES || hits.len() >= budget {
                 break 'files;
             }
             scanned += 1;
             // A non-UTF-8 line ends this file's scan; it says nothing about the other files.
             let Ok(line) = line else { break };
             let lower = line.to_ascii_lowercase();
-            if keywords.iter().any(|k| lower.contains(k)) {
+            if terms.iter().any(|k| lower.contains(k)) {
                 hits.push(format!(
                     "{}:{}: {}",
                     relative(path, cwd),
@@ -248,12 +324,13 @@ fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> (String, bool
             }
         }
     }
+    let found = hits.len();
     let body = if hits.is_empty() {
         "No matches found.".to_string()
     } else {
         hits.join("\n")
     };
-    (body, opened_all)
+    (body, found, opened_all)
 }
 
 /// Lowercased request words of at least three characters, minus stopwords, in stable order.
@@ -363,8 +440,11 @@ mod tests {
             block.contains("sub/beta.py:1: print('needle_token')"),
             "{block}"
         );
-        // Declared non-coverage: no synthesis text, and none of the instrument's failure line.
-        assert!(!block.contains("Synthesis"), "{block}");
+        // Declared non-coverage: no *reference* synthesis prose, and none of the instrument's
+        // failure line. Jack's own `Synthesise` heading is present, so the negative is on the
+        // observed artifact rather than on the word: "Synthesis" is a prefix of "Synthesise".
+        assert!(block.contains("### Synthesise"), "{block}");
+        assert!(!block.contains("Synthesis failed"), "{block}");
         assert!(!block.contains("Raw evidence"), "{block}");
         assert!(!block.contains("notes.txt:1:"), "{block}");
 
@@ -425,11 +505,13 @@ mod tests {
         let unopenable = dir.join("gone.rs");
         let block = {
             let sources = vec![unopenable];
-            let (body, opened_all) = search_keywords("gone needle", &sources, &dir);
+            let terms = vec!["gone".to_string(), "needle".to_string()];
+            let (body, found, opened_all) = search_terms(&terms, &sources, &dir, MAX_MATCHES);
             assert!(
                 !opened_all,
                 "a missing source must not read as a complete scan"
             );
+            assert_eq!(found, 0);
             assert_eq!(body, "No matches found.");
             completed_steps(true, true, opened_all, 1)
         };
@@ -473,5 +555,76 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #638 — the plan phase turns one deep request into one round per searchable word, so a deep
+    /// task executes **more than one** round. This is the in-crate half of the acceptance; the
+    /// binary witness lives in `tests/slash_dispatch.rs`.
+    #[test]
+    fn a_deep_request_plans_and_executes_more_than_one_round() {
+        let dir = scratch("deep");
+        std::fs::write(dir.join("alpha.rs"), "gateway\nprovenance\n").expect("write alpha");
+
+        // Reverse-sorted on purpose: `keywords` returns a `BTreeSet`, so the rounds come out
+        // `gateway` then `provenance` whatever order the request used.
+        let block = expand("provenance gateway", &dir);
+
+        // Two distinct searchable words, hence two execute rounds. Round 1 keeps the observed
+        // title and the second is numbered with its own term.
+        assert!(block.contains("### Search for keywords\n"), "{block}");
+        assert!(
+            block.contains("### Search for keywords (round 2: provenance)"),
+            "{block}"
+        );
+        // Two structural steps + two rounds; the synthesise section is not counted.
+        assert!(
+            block.contains("*Executed 4 exploration steps (4 successful)*"),
+            "{block}"
+        );
+        assert!(block.contains("2 execute round(s)"), "{block}");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A single-word request keeps the observed three-step shape exactly: one round, no numbered
+    /// title. The pipeline must not turn a shallow request into a deep one.
+    #[test]
+    fn a_single_keyword_request_keeps_the_three_step_shape() {
+        let dir = scratch("shallow");
+        std::fs::write(dir.join("alpha.rs"), "needle\n").expect("write alpha");
+
+        let block = expand("find needle", &dir);
+
+        assert!(
+            block.contains("*Executed 3 exploration steps (3 successful)*"),
+            "{block}"
+        );
+        assert!(!block.contains("round 2"), "{block}");
+        assert!(block.contains("1 execute round(s)"), "{block}");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A request with no searchable word still plans one (empty) round, so the search step and its
+    /// observed `No matches found.` fallback never disappear.
+    #[test]
+    fn a_request_with_no_keyword_still_plans_one_round() {
+        assert_eq!(
+            plan("list the files in this repo"),
+            vec![Vec::<String>::new()]
+        );
+    }
+
+    /// The plan is bounded, and the bound is applied to the SORTED words, not the written ones: a
+    /// very deep request cannot produce an unbounded block.
+    #[test]
+    fn the_plan_is_capped() {
+        // Reverse-sorted input, so this fails if the cap is taken in request order instead.
+        let deep = "hotel golf foxtrot echo delta charlie bravo alpha";
+        let rounds = plan(deep);
+        assert_eq!(rounds.len(), MAX_ROUNDS);
+        // Sorted, then capped: the first four alphabetically, never the first four written.
+        assert_eq!(rounds[0], vec!["alpha".to_string()]);
+        assert_eq!(rounds[MAX_ROUNDS - 1], vec!["delta".to_string()]);
     }
 }
