@@ -350,7 +350,9 @@ mod tests {
 
     fn data_of(out: &Outcome) -> &Value {
         match out {
-            Outcome::Ok { data: Some(data), .. } => data,
+            Outcome::Ok {
+                data: Some(data), ..
+            } => data,
             other => panic!("expected Ok with data, got {other:?}"),
         }
     }
@@ -545,7 +547,9 @@ mod tests {
             )
             .await;
         let said = ok_text(&added);
-        let stored = data_of(&added)["expires_at_ms"].as_u64().expect("stored expiry");
+        let stored = data_of(&added)["expires_at_ms"]
+            .as_u64()
+            .expect("stored expiry");
         let next = data_of(&added)["next_fire_ms"].as_u64().expect("next fire");
         assert!(
             stored > next,
