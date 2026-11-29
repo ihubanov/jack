@@ -1735,6 +1735,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // driver writes.
             prep.dense_exit
                 .emit_once(prep.dense_exit_store.dense_exit_summary());
+            // #710: the guard's drift count at the session exit, so a lane that answered in the
+            // wrong language leaves a number behind instead of only a trace line. Silent when no
+            // reply was ever inspected, and written at most once per process.
+            jack_core::language_guard::emit_session_exit(prep.agent.language_stats());
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
@@ -2391,6 +2395,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // here or the arm's own runs would be the one place it never appears.
     prep.dense_exit
         .emit_once(prep.dense_exit_store.dense_exit_summary());
+    // #710: the same exit count on the path the benchmark takes, or the arm's own runs would be the
+    // one place drift is never counted.
+    jack_core::language_guard::emit_session_exit(prep.agent.language_stats());
     if relay_abandoned {
         ExitCode::from(1)
     } else {

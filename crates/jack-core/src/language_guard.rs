@@ -15,28 +15,105 @@
 //! is still wrong the text is shown WITH a visible marker, because silence is the one outcome the
 //! ruling forbids.
 //!
-//! Two pieces live here, and only the second needs a model:
+//! Three pieces live here, and only the second needs a model:
 //!
-//! - [`same_script`] — the **allowed cost guard**. When the reply's letters are entirely in the same
-//!   script as the user's own messages, the question cannot be interesting, so the Hunch call is
-//!   skipped.
-//! - [`dominant_is_foreign`] — the **#710 deterministic catch**. When the reply's dominant script is
-//!   one the user's own messages never use, the reply switched language, and no model is needed to
-//!   say so. #710 added this because the only decision used to be the Hunch call, so a lane with an
-//!   unreachable judge kept EVERY drifted reply: the evidence was computed and thrown away.
-//! - [`check`] — ask Hunch. Every real decision (a Bulgarian user, mixed code and prose, a quoted
-//!   foreign passage) is Hunch's, because a script count cannot tell an expected language from an
-//!   accidental one.
+//! - the **foreign-script share** ([`foreign_share_of`], [`foreign_share`]) — the measurement. It is
+//!   taken over the reply's **visible prose** ([`strip_code`] runs first), so quoted code and output
+//!   cannot be mistaken for the reply's own language. [`same_script`] is the whole-set predicate
+//!   beside it for a caller that only wants "entirely within the session's script".
+//! - the **#710 deterministic decision** on that share, made at both ends of the scale. At `0.0` the
+//!   reply is wholly in the session's script and the Hunch call is skipped (the allowed cost guard);
+//!   at or above [`FOREIGN_SHARE_CATCH`] the reply is mostly foreign and is caught with no model,
+//!   which [`dominant_is_foreign`] names. #710 added the second half because the only decision used
+//!   to be the Hunch call, so a lane with an unreachable judge kept EVERY drifted reply: the evidence
+//!   was computed and thrown away.
+//! - [`check`] — ask Hunch about the ambiguous middle. Every real decision (a Bulgarian user, mixed
+//!   code and prose, a quoted foreign passage) is Hunch's, because a script count cannot tell an
+//!   expected language from an accidental one.
 //!
 //! The guard is **fail-open in the one direction that matters**: a judge that cannot answer never
 //! discards a reply. Refusing a good answer because Hunch was down would be a worse failure than the
 //! drift itself, so `None` means "let it through".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::ContentBlock;
 use serde_json::json;
+
+/// The session's guard counters, parked here so the in-session `vitals` watch can read them (#710).
+///
+/// The watch lives in another crate and must read the counters WHILE the session runs; the agent's
+/// tally sits behind its own handle, which the watch cannot reach. The agent parks a clone of the
+/// same `Arc` here, so both sides read one count rather than a copy.
+static LIVE_STATS: Mutex<Option<Arc<Mutex<GuardStats>>>> = Mutex::new(None);
+
+/// A snapshot of the live guard counters for the in-session `vitals` watch, or `None` when no
+/// session registered — under a fresh `jack vitals` process there is no session to watch, and the
+/// row then SKIPs rather than reporting a healthy-looking zero.
+///
+/// A poisoned lock is recovered rather than reported: a panicked writer cannot un-count a turn that
+/// already happened, and losing the whole row to it would be worse than reading the counters.
+#[must_use]
+pub fn live_stats() -> Option<GuardStats> {
+    let handle = {
+        let live = LIVE_STATS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(live.as_ref()?)
+    };
+    // Bound, not inlined: the guard is a temporary that would otherwise outlive `handle`.
+    let stats = *handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(stats)
+}
+
+/// Publish `stats` as the live counters. Last writer wins: a lane that rebuilds its agent gets the
+/// newer tally rather than a stale one's.
+pub fn register_live_stats(stats: Arc<Mutex<GuardStats>>) {
+    *LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+}
+
+/// Forget the live handle. Test-only: one process runs several cases, a real session registers once.
+#[cfg(test)]
+pub fn clear_live_stats() {
+    *LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    SESSION_EXIT_EMITTED.store(false, Ordering::Release);
+}
+
+/// Whether this session has already written its drift line at exit (#710).
+///
+/// The session-end site can legitimately run twice for one process (the `-p` tail and the held
+/// driver's, and a terminal-error path as well), and a count repeated N times is noise an operator
+/// has to de-duplicate by eye. A process-wide guard makes "exactly once" structural instead of a
+/// property of the call sites staying single — the same reasoning as `dynmem::DenseExitLine`, and
+/// the same reason it is not left to the caller.
+static SESSION_EXIT_EMITTED: AtomicBool = AtomicBool::new(false);
+
+/// The session-exit drift line, written at most once per process.
+///
+/// #710 asks for drift EVENTS to be counted at the exit summary, not only in a trace log the
+/// operator must have turned on. This is that count, in the guard's own line shape so the exit line,
+/// the `--debug` line and the `vitals` row are greppable with one pattern.
+///
+/// Silent when nothing was inspected: a session that never had a reply checked has no rate to
+/// report, and a row of zeroes would read as "measured, no drift" rather than "not measured".
+/// Returns whether a line was written.
+pub fn emit_session_exit(stats: GuardStats) -> bool {
+    if stats.checked == 0 {
+        return false;
+    }
+    if SESSION_EXIT_EMITTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    jack_provider::debug::log(&stats.debug_line());
+    true
+}
 
 /// The single yes/no check the guard asks. One question, phrased so a *yes* is the action the
 /// caller takes (discard and redo), never a "no" that has to be inverted at the call site.
@@ -88,21 +165,49 @@ pub enum Verdict {
     Unavailable,
 }
 
-/// Ask Hunch whether `reply` is in a language other than the one `user_text` establishes.
+/// Ask whether `reply` is in a language other than the session's, using `session_script` as the
+/// expected language (the configured name or the session pin, already turned into a script by the
+/// caller) and `user_text` as the evidence when no session language is known.
 ///
 /// Deterministic code first, and it decides TWICE (#710). When the reply carries no letter outside
-/// the script the user's own text already uses, nothing can be wrong and no model is called — that
-/// skip is the operator's allowed cost guard. When the reply's dominant script is one the user never
-/// used at all, the drift is settled without a model too, because a judge that cannot be reached
-/// must not turn a measured drift into a kept reply. The judge owns only the ambiguous middle (a
-/// reply that mixes scripts but does not switch language).
+/// the session's script, nothing can be wrong and no model is called — that skip is the operator's
+/// allowed cost guard. When the reply is MOSTLY outside it, the drift is settled without a model
+/// too, because a judge that cannot be reached must not turn a measured drift into a kept reply.
+/// The judge owns only the ambiguous middle (a reply that mixes scripts but does not switch
+/// language).
+///
+/// Comparing against the **session** script rather than only the user's own words is what closes
+/// the reopened #710: a long session's late replies are answerable in a script the operator's
+/// input never contained, and an English session is exactly the case where "the user's messages"
+/// and "the session language" coincide — so the old measure had nothing to add and gave the drift
+/// no vote. The ratio is computed on the reply's **visible prose** (code stripped), which is the
+/// measure the issue names.
 #[must_use]
-pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
+pub fn check_reply(
+    transport: &dyn JudgeTransport,
+    session_script: Option<char>,
+    user_text: &str,
+    reply: &str,
+) -> Verdict {
     // #661: the script counter is a real (cheap) step, so its cost is measured rather than
     // synthesised. Passing `Duration::ZERO` here contradicted this module's own rule that a
     // duration is never invented — and it hid whether the free guard was actually free.
     let skip_start = std::time::Instant::now();
-    if same_script(user_text, reply) {
+    // The share of the reply's prose that is NOT in the session's script, when both sides are
+    // known. `None` when there is nothing to divide: no letters outside code, or no session script
+    // and no user text. With no session language the user's own scripts stand in (the pre-#710
+    // measure), so a session that configured nothing keeps a working guard.
+    let share = match session_script {
+        Some(script) => foreign_share_of(script, reply),
+        None => foreign_share(user_text, reply),
+    };
+    let Some(share) = share else {
+        // No letters to measure, or no session language and no user text: the script counter has
+        // no evidence, so the judge is asked rather than a verdict invented. An empty request is
+        // not proof of agreement.
+        return ask_judge(transport, user_text, reply);
+    };
+    if share == 0.0 {
         // #661: the third judge call site, and the one that explains the cheapest 5 s nobody could
         // account for: when the script counter settles the question, NO model call is made. The
         // line says `skipped` with the counter's REAL elapsed, so "the language check took 5 s" and
@@ -119,27 +224,45 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
     // #710: the deterministic catch, taken BEFORE the judge is asked.
     //
     // The reported drift was a lane whose visible replies switched to Chinese with no Chinese input
-    // at all. That case the script counter settles on its own: when the reply's DOMINANT script is
-    // one the user's own messages never use, the reply is in another language by exactly the measure
-    // the issue names — "the visible reply's script differs from the last user message".
+    // at all. That case the script RATIO settles on its own: at or above [`FOREIGN_SHARE_CATCH`] the
+    // reply is mostly in a script the session does not use, by exactly the measure the issue names —
+    // "a reply whose visible text is mostly in another script than the session language".
     //
-    // This is what makes #710 a FIX rather than another measurement. Until it existed the only
-    // decision was `transport.judge`, so in a lane with no reachable Hunch (the fleet/container
-    // case, where `JACK_JUDGE_URL` is unset and the loopback default is the embedding server) every
-    // drifted reply resolved `Unavailable` and was KEPT: the guard computed the evidence, asked a
-    // judge that was not there, and discarded the evidence. Measured drift with no power to act is
-    // how a session ran to the end of its work in the wrong language.
+    // This is what makes #710 a FIX rather than another measurement. Without it the only decision
+    // was `transport.judge`, so in a lane with no reachable Hunch (the fleet/container case, where
+    // `JACK_JUDGE_URL` is unset and the loopback default is the embedding server) every drifted
+    // reply resolved `Unavailable` and was KEPT: the guard computed the evidence, asked a judge
+    // that was not there, and discarded the evidence. Measured drift with no power to act is how a
+    // session ran to the end of its work in the wrong language.
     //
-    // Narrower than "any foreign letter", which the #515 ruling protects: `same_script` above has
-    // already returned for every reply wholly inside the user's scripts (so a Bulgarian user writing
-    // Bulgarian is `Skipped` and never reaches this line), and one borrowed word in an otherwise
-    // English reply is not the DOMINANT script, so it still goes to the judge.
-    if dominant_is_foreign(user_text, reply) {
-        jack_provider::debug::log(
-            "language-guard: deterministic catch cause=foreign-dominant-script",
-        );
+    // Narrower than "any foreign letter", which the #515 ruling protects: the `share == 0.0` arm
+    // above has already returned for every reply wholly inside the session script, and one borrowed
+    // word in an otherwise English reply is below the threshold, so it still goes to the judge.
+    if share >= FOREIGN_SHARE_CATCH {
+        jack_provider::debug::log("language-guard: deterministic catch cause=foreign-script-share");
         return Verdict::Mismatch;
     }
+    ask_judge(transport, user_text, reply)
+}
+
+/// The share of a reply's prose that is **not** in `session_script`, or `None` when the reply has no
+/// letters outside code.
+fn foreign_share_of(session_script: char, reply: &str) -> Option<f64> {
+    let mut total = 0u32;
+    let mut foreign = 0u32;
+    for ch in strip_code(reply).chars().filter(|ch| ch.is_alphabetic()) {
+        total += 1;
+        if script_of(ch) != session_script {
+            foreign += 1;
+        }
+    }
+    (total > 0).then(|| f64::from(foreign) / f64::from(total))
+}
+
+/// The judge half of [`check_reply`], split out so the deterministic arms can return without
+/// repeating the request assembly — and so "the ambiguous middle is the judge's" stays one call
+/// site rather than a rule spread across two.
+fn ask_judge(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
     let context = json!({
         "user_messages": clip(user_text, USER_CONTEXT_CHARS),
         "reply": reply,
@@ -234,16 +357,51 @@ pub fn dominant_script(reply: &str) -> char {
         .unwrap_or('L')
 }
 
-/// #710: whether the reply's DOMINANT script is one the user's own messages never use.
+/// #710: the share of a reply's prose at or above which it counts as written in another language.
 ///
-/// The complement of [`same_script`] over the dominant letter: `same_script` asks "is every reply
-/// letter one the user already used", which answers the cheap-skip question. This asks the one the
-/// drift actually poses — "is the language this reply is mostly written in absent from the user's
-/// own words" — so a reply carrying one foreign term is not accused, while a whole reply that
-/// switched language is. An empty user side is `false`: nothing to compare is not evidence.
-fn dominant_is_foreign(user_text: &str, reply: &str) -> bool {
+/// A majority, not "any foreign letter": the #515 ruling protects a single borrowed term, so the
+/// catch has to be about what the reply is MOSTLY in. The test is `>=`, so an exact half-and-half
+/// reply is caught — on a tie the drift is the likelier reading, which is also why
+/// [`dominant_script`] breaks its ties toward the foreign script.
+const FOREIGN_SHARE_CATCH: f64 = 0.5;
+
+/// #710: whether the reply is MOSTLY written in a script the user's own messages never use.
+///
+/// The complement of [`same_script`]: that asks "is every reply letter one the user already used",
+/// which answers the cheap-skip question first. This asks the one the drift actually poses — "is the
+/// language this reply is mostly in absent from the user's own words" — so a reply carrying one
+/// foreign term is not accused, while a whole reply that switched language is. An empty user side is
+/// `false`: nothing to compare is not evidence.
+///
+/// Measured as a RATIO over the visible prose, which is what makes "mostly" a number instead of an
+/// impression. [`strip_code`] runs first, so a Chinese code sample inside an English reply cannot
+/// drag the reply's own language into the count: quoted material is the environment's words, not
+/// the reply's.
+///
+/// Reached only from tests: `check_reply` reads [`foreign_share`] directly because it also has to
+/// tell "nothing to divide" from "not enough to catch", and a `bool` here would flatten that.
+#[cfg(test)]
+#[must_use]
+pub fn dominant_is_foreign(user_text: &str, reply: &str) -> bool {
+    foreign_share(user_text, reply).is_some_and(|share| share >= FOREIGN_SHARE_CATCH)
+}
+
+/// The share of the reply's letters sitting in a script the user never wrote, or `None` when there
+/// is nothing to divide — no user text, or no letters in the reply's prose.
+fn foreign_share(user_text: &str, reply: &str) -> Option<f64> {
     let user_scripts = scripts(user_text);
-    !user_scripts.is_empty() && !user_scripts.contains(&dominant_script(reply))
+    if user_scripts.is_empty() {
+        return None;
+    }
+    let mut total = 0u32;
+    let mut foreign = 0u32;
+    for ch in strip_code(reply).chars().filter(|ch| ch.is_alphabetic()) {
+        total += 1;
+        if !user_scripts.contains(&script_of(ch)) {
+            foreign += 1;
+        }
+    }
+    (total > 0).then(|| f64::from(foreign) / f64::from(total))
 }
 
 /// The scripts the **letters** of `text` belong to, ignoring code and non-letters.
@@ -497,7 +655,51 @@ mod tests {
     }
 
     fn verdict(answer: Option<f64>, user: &str, reply: &str) -> Verdict {
-        check_reply(&StubJudge { answer }, user, reply)
+        // No session language: these cases are the pre-#710 shape, where the user's own words stand
+        // in for it. A session that configures a language is covered below.
+        check_reply(&StubJudge { answer }, None, user, reply)
+    }
+
+    /// The session-language shape: the configured script wins, and `user_text` is then only judge
+    /// context rather than the baseline the script ratio is measured against.
+    fn session_verdict(answer: Option<f64>, session: char, reply: &str) -> Verdict {
+        check_reply(&StubJudge { answer }, Some(session), "Deploy the fix now.", reply)
+    }
+
+    /// The reopened #710 exactly: the session is ENGLISH and its late reply is Chinese, while the
+    /// user's own last words carry no letter evidence at all (a slash command, a bare path).
+    ///
+    /// Under the pre-fix measure the baseline was the user's messages alone, so an English session
+    /// whose user had stopped typing prose had nothing to compare against and the drift went
+    /// uncaught. Comparing to the session script is what gives the session a vote.
+    #[test]
+    fn a_configured_session_language_catches_drift_with_no_user_prose() {
+        assert_eq!(
+            session_verdict(Some(1.0), 'L', "修复已部署。"),
+            Verdict::Mismatch,
+            "the session language, not the last message, is the baseline"
+        );
+        // The same session's English reply is still the free skip: the configured language must not
+        // start costing a judge call where nothing changed.
+        assert_eq!(
+            session_verdict(Some(1.0), 'L', "The fix is deployed."),
+            Verdict::Skipped
+        );
+        // …and the reverse direction works too: a Chinese session answered in English is drift,
+        // because the configured name is what the operator asked for.
+        assert_eq!(
+            session_verdict(Some(1.0), 'H', "The fix is deployed."),
+            Verdict::Mismatch,
+            "an English reply to a configured Chinese session is the same defect mirrored"
+        );
+    }
+
+    /// A CJK code block inside an English SESSION reply is not drift either — the acceptance
+    /// criterion, in the session-language shape rather than the user-text one.
+    #[test]
+    fn a_cjk_code_block_is_not_drift_against_a_session_language() {
+        let reply = "The remote prints:\n```\n修复已部署。\n```\nthen exits 1.";
+        assert_eq!(session_verdict(Some(1.0), 'L', reply), Verdict::Skipped);
     }
 
     #[test]
@@ -577,6 +779,43 @@ mod tests {
             Verdict::Mismatch,
             "#710: a whole reply that switched language must not be kept just because the judge is down"
         );
+    }
+
+    /// #710's second acceptance criterion: an ENGLISH reply that merely CONTAINS a CJK code block
+    /// (or a CJK identifier) is not drift, and is not counted as a drift event.
+    ///
+    /// This is the shape that would make a naive "any foreign letter" rule unusable: an English
+    /// session about Chinese code quotes Chinese on most turns. The share is taken over the prose
+    /// with [`strip_code`] applied first, so the fenced sample cannot outvote the reply.
+    #[test]
+    fn an_english_reply_quoting_cjk_code_is_not_drift() {
+        let user = "Why does the deploy step fail?";
+        let reply = "The step fails because the remote prints:\n\
+                     ```\n修复已部署。\n```\n\
+                     and then exits 1. The `修复` token is the marker to match.";
+        assert_eq!(
+            foreign_share(user, reply),
+            Some(0.0),
+            "every letter in the PROSE is Latin; the code block must not be counted"
+        );
+        assert!(!dominant_is_foreign(user, reply), "so it is not a catch");
+        // The whole verdict path agrees: nothing to correct, so no judge call and the reply stands.
+        assert_eq!(verdict(Some(1.0), user, reply), Verdict::Skipped);
+    }
+
+    /// The share is a real ratio, not a second name for "the dominant script": a reply can be
+    /// mostly-native and still carry a lot of foreign text, and only the majority decides.
+    #[test]
+    fn the_foreign_share_is_measured_as_a_ratio() {
+        let user = "Deploy the fix now.";
+        // One borrowed word in a mostly-English sentence is well under the threshold.
+        let share = foreign_share(user, "The fix is installed; the log says Поправката.").unwrap();
+        assert!(share > 0.0 && share < FOREIGN_SHARE_CATCH, "share was {share}");
+        // A whole reply that switched is at the top of the scale.
+        assert_eq!(foreign_share(user, "修复已部署。"), Some(1.0));
+        // Nothing to divide: no user text, and a reply with no prose letters.
+        assert_eq!(foreign_share("", "修复已部署。"), None);
+        assert_eq!(foreign_share(user, "```\n修复\n```"), None);
     }
 
     /// The fail-open ruling survives where it still applies: a reply that MIXES scripts without
@@ -695,6 +934,54 @@ mod tests {
         assert_eq!(stats.catches(), 1, "a read must not be a second catch");
         assert_eq!(stats.debug_line(), stats.debug_line());
         assert_eq!(stats.catches(), 1, "debug_line must not be a second catch");
+    }
+
+    /// #710: the exit line is written once per process, and a session that inspected nothing writes
+    /// none — a row of zeroes would read as "measured, no drift".
+    ///
+    /// Both the once-latch and the live handle are process globals, so this resets them and runs
+    /// alone under the module's test serialisation.
+    #[test]
+    fn the_session_exit_line_is_written_once_and_only_when_something_was_inspected() {
+        clear_live_stats();
+        let nothing = GuardStats::default();
+        assert!(
+            !emit_session_exit(nothing),
+            "an uninspected session must not write a line"
+        );
+        // Still nothing inspected: the latch was never taken, so a later real tally can still speak.
+        let tally = GuardStats {
+            checked: 3,
+            mismatches: 1,
+            redos: 1,
+            ..GuardStats::default()
+        };
+        assert!(emit_session_exit(tally), "the first inspected tally speaks");
+        assert!(
+            !emit_session_exit(tally),
+            "a second exit site in the same process must not repeat the count"
+        );
+        clear_live_stats();
+    }
+
+    /// The live handle is what `vitals` reads: registering a tally makes it visible, and the
+    /// snapshot is a copy rather than a lock the reader holds.
+    #[test]
+    fn registered_stats_are_visible_to_a_live_reader() {
+        clear_live_stats();
+        assert!(live_stats().is_none(), "nothing registered yet");
+        let tally = Arc::new(Mutex::new(GuardStats {
+            checked: 4,
+            mismatches: 2,
+            ..GuardStats::default()
+        }));
+        register_live_stats(Arc::clone(&tally));
+        assert_eq!(live_stats().map(|s| s.checked), Some(4));
+        // Writing through the shared handle moves the reader too: it is one counter, not a copy.
+        tally.lock().unwrap_or_else(std::sync::PoisonError::into_inner).checked = 5;
+        assert_eq!(live_stats().map(|s| s.checked), Some(5));
+        clear_live_stats();
+        assert!(live_stats().is_none(), "clearing hides it again");
     }
 
     /// `debug_line()` carries the counter. The #515 fields keep their names, order and spacing and

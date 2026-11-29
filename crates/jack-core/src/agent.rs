@@ -3148,7 +3148,7 @@ struct CompanionState {
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
-        Self {
+        let agent = Self {
             provider,
             config,
             model_override: Mutex::new(None),
@@ -3238,7 +3238,11 @@ impl Agent {
                 crate::reasoning::DoneOrContinueCounts::default(),
             )),
             last_done_or_continue: Arc::new(Mutex::new(None)),
-        }
+        };
+        // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
+        // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
+        crate::language_guard::register_live_stats(Arc::clone(&agent.language_stats));
+        agent
     }
 
     /// Arm §13 turn-end **memory capture** (#303 S2).
@@ -5607,7 +5611,25 @@ impl Agent {
                 if let Some(judge) = self.language_judge.as_deref() {
                     let reply = crate::language_guard::reply_text(&turn.blocks);
                     let spoken = crate::language_guard::user_text(&messages);
-                    let verdict = crate::language_guard::check_reply(judge, &spoken, &reply);
+                    // The script the reply is answerable in: the configured language when the
+                    // operator set one, else the session pin over their own words. Comparing to the
+                    // SESSION rather than to the last message is what #710 needs — a late reply is
+                    // still answerable in the session's language after the operator's own input has
+                    // scrolled out of it. `None` (nothing configured, no user text) falls back to
+                    // the user's scripts inside `check_reply`.
+                    let session_script = self
+                        .config
+                        .response_language
+                        .as_deref()
+                        .and_then(crate::language_pin::script_for_language)
+                        .or_else(|| {
+                            crate::language_pin::pin(
+                                &crate::language_pin::user_messages(&messages),
+                                None,
+                            )
+                        });
+                    let verdict =
+                        crate::language_guard::check_reply(judge, session_script, &spoken, &reply);
                     // The accounting is one short critical section: the latch and the counters
                     // must move together, or two turns could both believe they hold the redo. The
                     // trace line is built inside (it reads the counters) and logged after the
@@ -7174,7 +7196,11 @@ impl Agent {
     /// The `system` block for the next model call: the configured prompt plus this turn's armed
     /// directive, if any. Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge
     /// from what was armed at turn start.
-    fn system_for_request(&self, selection: Option<&ToolSelection>) -> Option<String> {
+    fn system_for_request(
+        &self,
+        selection: Option<&ToolSelection>,
+        transcript: &[Message],
+    ) -> Option<String> {
         // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
         // one constant line, never the §13.4 brain map (a follow-on).
         let mut parts: Vec<String> = Vec::new();
@@ -7204,8 +7230,20 @@ impl Agent {
         // the final system bytes the model reads immediately before the conversation. Buried
         // above the dynamic tail it stopped holding in a long agentic session; here it is a
         // constant ~35 B, so it does not disturb the cacheable prefix.
+        //
+        // #710: the SEAT is the point, not the bytes. A six-hour session drifted with this anchor
+        // present on every request and correct, so a static `Respond in English.` cannot be the
+        // whole remedy. The configured anchor is a BUILD-TIME constant (`#515`) and cannot know a
+        // session pinned to another language; when one has been resolved this call the resolved
+        // name is stated at this seat instead — the same sentence the request tail states, so the
+        // system prompt and the last user block now say the same thing. Unresolved (nothing
+        // configured, no user text yet) keeps the constant, so a short session is byte-identical
+        // to the pre-#710 block.
         if let Some(anchor) = self.config.language_anchor.as_deref() {
-            parts.push(anchor.to_string());
+            parts.push(match self.resolved_response_language(transcript) {
+                Some(language) => crate::prompt::language::render_for(&language),
+                None => anchor.to_string(),
+            });
         }
         if parts.is_empty() {
             None
@@ -7255,7 +7293,7 @@ impl Agent {
         // preflight computed from different inputs reports a number the request does not honour
         // (spec §2). Hoisting the two into locals is what makes that identity checkable rather
         // than asserted: the values below are the values measured.
-        let system_for_request = self.system_for_request(selection);
+        let system_for_request = self.system_for_request(selection, messages);
         let request_messages = self.request_messages(messages);
         let (request_messages, narrowed_memories) = match crate::preflight::preflight(
             system_for_request.as_deref(),
@@ -27903,6 +27941,101 @@ mod tests {
                 "once in place, once re-asserted at the tail: {system}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_system_anchor_states_the_resolved_session_language() {
+        // #710 names TWO seats: the system prompt and the last user block. The anchor is a
+        // BUILD-TIME constant (`#515`), so on a pinned session it still says "Respond in English."
+        // unless the resolved name is substituted — and the model reads the system block FIRST, so
+        // a stale anchor there is the stale instruction it reads most often. The two seats must
+        // agree; this asserts the system one says the session's language, not the build's default.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "终于".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let anchor = "# Language\n\nRespond in English.";
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some("head".into()),
+                language_anchor: Some(anchor.to_string()),
+                response_language: None,
+                ..Default::default()
+            },
+        );
+
+        // Chinese input with no configuration: the pin is the session's language, and the anchor
+        // seat must follow it rather than stay on the build-time default.
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "请修复这个问题。".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one turn, one call");
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            system.ends_with("Respond in Chinese."),
+            "the anchor seat states the session's language: {system}"
+        );
+        assert!(
+            system.contains("# Language"),
+            "the heading is unchanged, only the language moves: {system}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unresolved_system_anchor_keeps_the_configured_constant() {
+        // The other half: with no language evidence at all the anchor seat stays byte-identical to
+        // what was configured, so a session that has not yet said anything in any script is not
+        // rewritten to a guess.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "1234".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let anchor = "# Language\n\nAnswer as the session dictates.";
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some("head".into()),
+                language_anchor: Some(anchor.to_string()),
+                response_language: None,
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "1234 -- ?!!".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            system.ends_with(anchor),
+            "no evidence leaves the configured anchor alone: {system}"
+        );
     }
 
     #[tokio::test]
