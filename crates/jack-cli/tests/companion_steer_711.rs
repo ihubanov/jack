@@ -575,6 +575,10 @@ fn prompt(script: Script) -> &'static str {
         Script::ChildGoingNowhere | Script::ChildGoingNowherePastTheFence => {
             "spawn a child to probe the fixture rig, then report the offsets"
         }
+        Script::RereadUnchanged => "re-read the rig notes and report the offsets",
+        // The same ask: the script does the Edit itself, so the prompt must not invite a different
+        // shape of work or the two arms would stop being an identical control pair.
+        Script::RereadAfterWrite => "re-read the rig notes and report the offsets",
     }
 }
 
