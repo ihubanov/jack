@@ -3681,9 +3681,9 @@ async fn prepare(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
-    // #714: the dense tier's counters, reported ONCE at session end. A clone of the store handle is
-    // kept because `dynmem` itself is moved into the agent's builder below (`with_dynmem_store`,
-    // which leaves the handle with the agent). The handle is cheap to clone — its state is behind
+    // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
+    // here because `dynmem` itself is moved into the agent's builder below (`with_dynmem_store`,
+    // which leaves the handle with the agent). Duplicating it costs nothing — its state is behind
     // `Arc`s — and the once-guard lives beside it, so an exit path that reaches the session end twice
     // still emits one line.
     let dense_exit = Arc::new(jack_core::dynmem::DenseExitLine::default());

@@ -1406,14 +1406,15 @@ fn dense_tier_engaged(
 fn dense_line(stats: &jack_core::transcript_dense::DenseSnapshot) -> String {
     format!(
         "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={} \
-         hybrid_recalls={} bm25_fallbacks={}",
+         hybrid_recalls={} bm25_fallbacks={} embeds={}",
         stats.looks,
         stats.hits,
         stats.refreshes,
         stats.failures,
         stats.backfills,
         stats.hybrid_recalls,
-        stats.bm25_fallbacks
+        stats.bm25_fallbacks,
+        stats.embeds
     )
 }
 
@@ -1916,6 +1917,7 @@ mod tests {
             backfills,
             hybrid_recalls: 0,
             bm25_fallbacks: 4,
+            embeds: backfills,
         }
     }
 

@@ -37,7 +37,7 @@ const PREFIX: &str = "jack-transcript-dense:";
 
 /// Every counter field the line must carry, and that `dense_line()` in `vitals.rs` spells. Listed
 /// here rather than imported so a rename on either side is a test failure, which is the point.
-const FIELDS: [&str; 7] = [
+const FIELDS: [&str; 8] = [
     "looks=",
     "hits=",
     "refreshes=",
@@ -45,6 +45,7 @@ const FIELDS: [&str; 7] = [
     "backfills=",
     "hybrid_recalls=",
     "bm25_fallbacks=",
+    "embeds=",
 ];
 
 /// A fresh scratch dir per run, so the two arms can see neither each other's home nor debug file.

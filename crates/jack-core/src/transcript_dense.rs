@@ -127,6 +127,12 @@ pub struct DenseStats {
     /// Transcript searches that ran on BM25 alone because the tier answered no vector — the same
     /// call site, so counts here stay scarce exactly when the tier went inert (#714).
     bm25_fallbacks: AtomicU64,
+    /// Embeddings actually **completed** — cue vectors and backfilled rows both (#714).
+    ///
+    /// Distinct from `looks` (cue asks, cache hits included) and from `refreshes` (a refresh is
+    /// *started*, and may still fail). This is the one counter that moves on success alone, so it is
+    /// what "the tier did work" means; `looks` far above `embeds` is the armed-but-inert signature.
+    embeds: AtomicU64,
 }
 
 impl DenseStats {
@@ -141,6 +147,7 @@ impl DenseStats {
             backfills: self.backfills.load(Ordering::Relaxed),
             hybrid_recalls: self.hybrid_recalls.load(Ordering::Relaxed),
             bm25_fallbacks: self.bm25_fallbacks.load(Ordering::Relaxed),
+            embeds: self.embeds.load(Ordering::Relaxed),
         }
     }
 
@@ -150,14 +157,15 @@ impl DenseStats {
         let s = self.snapshot();
         format!(
             "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={} \
-             hybrid_recalls={} bm25_fallbacks={}",
+             hybrid_recalls={} bm25_fallbacks={} embeds={}",
             s.looks,
             s.hits,
             s.refreshes,
             s.failures,
             s.backfills,
             s.hybrid_recalls,
-            s.bm25_fallbacks
+            s.bm25_fallbacks,
+            s.embeds
         )
     }
 }
@@ -179,6 +187,8 @@ pub struct DenseSnapshot {
     pub hybrid_recalls: u64,
     /// Transcript searches that ran on BM25 alone (#714).
     pub bm25_fallbacks: u64,
+    /// Embeddings actually completed, cue and backfill alike (#714).
+    pub embeds: u64,
 }
 
 /// The counters of the session's live tier, if one registered (#714).
@@ -414,6 +424,7 @@ impl TranscriptDense {
         }
         match embed_once(&self.config, self.timeout, self.transport.as_ref(), cue) {
             Some(vector) => {
+                self.stats.embeds.fetch_add(1, Ordering::Relaxed);
                 self.cache.remember(cue.to_string(), vector.clone());
                 Some(vector)
             }
@@ -458,6 +469,9 @@ impl TranscriptDense {
         self.stats
             .backfills
             .fetch_add(vectors.len() as u64, Ordering::Relaxed);
+        self.stats
+            .embeds
+            .fetch_add(vectors.len() as u64, Ordering::Relaxed);
         Some(vectors)
     }
 
@@ -490,7 +504,10 @@ impl TranscriptDense {
             .name("jack-transcript-dense".to_string())
             .spawn(move || {
                 match embed_once(&config, timeout, transport.as_ref(), &cue) {
-                    Some(vector) => cache.remember(cue, vector),
+                    Some(vector) => {
+                        stats.embeds.fetch_add(1, Ordering::Relaxed);
+                        cache.remember(cue, vector);
+                    }
                     // #322: fail open, but count it. A broken endpoint and a cold tier must not
                     // both read as "the store had nothing".
                     None => {
@@ -974,6 +991,7 @@ mod tests {
             // working one. Asserted here with the rest so a later edit cannot drop them silently.
             "hybrid_recalls=",
             "bm25_fallbacks=",
+            "embeds=",
         ] {
             assert!(
                 summary.contains(needle),
@@ -1020,6 +1038,7 @@ mod tests {
             "bm25_fallbacks=0",
             "looks=0",
             "backfills=0",
+            "embeds=0",
         ] {
             assert!(zeroed.contains(needle), "{needle} missing from {zeroed:?}");
         }
