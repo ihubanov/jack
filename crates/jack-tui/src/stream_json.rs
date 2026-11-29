@@ -955,10 +955,23 @@ pub struct CompanionSteerCounts {
     /// Triggers that matched but were held back — a debounce, a repeat of the same trigger, or a
     /// request that already carried one. Counted so "the trigger fires constantly" is visible.
     suppressed: u32,
+    /// #711 T2: steers spent on RE-READING a path with nothing written in between.
+    ///
+    /// Split out of `steers` because the two kinds of T2 waste are what the call identity exists to
+    /// tell apart, and #696's step-economy measure is what they move. A `serde` default keeps an
+    /// older capture, which has no such key, decoding as zero rather than failing.
+    #[serde(default)]
+    reread_steers: u32,
+    /// #711 T2: steers spent on an identical or near-identical REPEAT of an earlier call.
+    #[serde(default)]
+    repeat_steers: u32,
 }
 
 impl CompanionSteerCounts {
     /// The counts as the desk tallied them.
+    ///
+    /// The T2 split is left at zero here and set by [`Self::with_waste`], so every existing caller
+    /// and capture keeps its exact shape while the split stays opt-in.
     #[must_use]
     pub fn new(advises: u32, steers: u32, interrupts: u32, suppressed: u32) -> Self {
         Self {
@@ -966,7 +979,17 @@ impl CompanionSteerCounts {
             steers,
             interrupts,
             suppressed,
+            reread_steers: 0,
+            repeat_steers: 0,
         }
+    }
+
+    /// Attach the #711 T2 split: `(re-read steers, repeat steers)`.
+    #[must_use]
+    pub fn with_waste(mut self, reread_steers: u32, repeat_steers: u32) -> Self {
+        self.reread_steers = reread_steers;
+        self.repeat_steers = repeat_steers;
+        self
     }
 
     /// Every counter zero — the honest shape of a stage armed and never fired, and of one never

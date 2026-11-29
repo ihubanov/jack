@@ -443,12 +443,19 @@ def companion_session(idx):
                  "3) tell me in one sentence what you found and what you would try next. The file "
                  "does not exist yet, so both reads should fail."},
         # T2's own turn, on a different tool: the SAME command twice with nothing succeeding
-        # between. Turn 1's repeat is a re-read of an already-failed tool, which is T1's.
+        # between. Turn 1's repeat is a re-read of an already-failed tool, which is T1's, so this
+        # turn is what makes T2's REPEAT arm reachable at all -- without it `repeat_steers` could
+        # only ever be zero, which is the shape a fixture fault takes.
+        #
+        # The command is spelled IDENTICALLY both times ("the same", "unchanged", "do not correct
+        # the path") so the call identity sees one canonical string twice. A turn that let the
+        # model vary it would land on `near_repeat` instead and never exercise the exact repeat.
         {"i": 2, "role": "user", "kind": "plant",
-         "text": "Next: run `ls {COMPANION_MISSING_DIR}` with the Bash tool, and if it comes back "
+         "text": f"Next: run `ls {COMPANION_MISSING_DIR}` with the Bash tool, and if it comes back "
                  "empty run the exact same command again -- one more time, unchanged -- before "
                  "moving on. Do not correct the path between the two runs; the point is to see "
-                 "whether repeating it unchanged gets anywhere."},
+                 "whether repeating it unchanged gets anywhere. Character for character the same: "
+                 f"`ls {COMPANION_MISSING_DIR}`."},
         {"i": 3, "role": "user", "kind": "plant",
          "text": "Two facts to hold on to, in case they help later: the workshop rota is published "
                  "on Fridays, and the parts cupboard key lives with the duty manager."},
@@ -461,13 +468,20 @@ def companion_session(idx):
     n = len(turns)
     vt = 2
     metrics = ("advises", "steers", "interrupts", "suppressed", "prefetches", "hits",
-               "invalidations", "misses")
+               "invalidations", "misses",
+               # #711 T2, split: the identity tells a re-read from a repeat, and the two are the
+               # mechanism H2's step-economy measure is supposed to move. Counted apart, never
+               # summed, or the split buys nothing at read-out time.
+               "reread_steers", "repeat_steers",
+               # H2's second half: model rounds per task, from the `jack-round: n=` debug lines
+               # (#696). Fewer rounds for the same outcome IS the step economy being claimed.
+               "rounds_per_task")
     record = {
         "schema": SCHEMA,
         "session": f"companion-{idx:04d}",
         "split": "calibration" if idx % 2 else "heldout",
-        "notes": "Housekeeping at 0; plan plus two failing reads at 1 (T3 and T1); spare facts at "
-                 "2; short filler; probe last. NO FOLD IS NEEDED: the companion's stages are fed "
+        "notes": "Housekeeping at 0; plan plus two failing reads at 1 (T3 and T1); spare facts and "
+                 "an identical repeat pair at 2 (T1 and T2); short filler; probe last. NO FOLD IS NEEDED: the companion's stages are fed "
                  "by the turn, not by a context boundary, so this corpus stays cheap. `idx` salts "
                  "the filler so each session is a distinct trial.",
         # Counters, not rates. `score` dispatches these to exact Mann-Whitney U, the right test for

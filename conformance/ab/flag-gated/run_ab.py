@@ -837,6 +837,18 @@ def trust_workspace(jack, env, cwd):
         pass
 
 
+ROUND_MARKER = "jack-round: "
+
+
+def count_rounds(debug_path):
+    """How many model rounds one session issued, from its own debug log."""
+    try:
+        with open(debug_path, "r", encoding="utf-8", errors="replace") as fh:
+            return sum(1 for line in fh if line.startswith(ROUND_MARKER))
+    except OSError:
+        return 0
+
+
 def count_folds(debug_path):
     """How many times this session committed a fold, read from its own debug log.
 
@@ -931,10 +943,21 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None, f
             )
 
         # --- observe every truth entry this session declared
+        #
+        # The session-level facts a measured metric may need that no FRAME carries: the debug log
+        # (where `jack-round` lines land) and how many turns were actually driven. Set BEFORE the
+        # extract loop, not after it -- a per-session metric is extracted from inside the loop and
+        # would otherwise always find the facts missing. One key, so a frame turn (an int) and these
+        # can never collide.
+        outputs["run"] = {"debug": debug_path, "turns": len(rec["turns"])}
         for t in rec["truth"]:
             mtype = next(
                 (m["type"] for m in rec["metrics"] if m["name"] == t["metric"]), None
             )
+            if t["metric"] in SESSION_METRICS and t["kind"] == "measured":
+                # Already a per-task rate (see the arm's `_rounds`); the truth entry only names the
+                # probe turn because the harness needs a turn for its own bookkeeping.
+                pass
             if t["kind"] == "measured" and arm_mod is None:
                 append_jsonl(
                     results_path,
@@ -1107,6 +1130,103 @@ def metric_type_of(fixture_records, metric):
             if m["name"] == metric:
                 return m["type"]
     return None
+
+
+def _turns_of(run_dir):
+    """The scored turn rows of one run — what "did this task pass" is judged from."""
+    path = os.path.join(run_dir, "turns.jsonl")
+    try:
+        return [r for r in read_jsonl(path) if r.get("scored", True)]
+    except OSError:
+        return []
+
+
+def _always_passed_pairs(a_dir, b_dir):
+    """Session keys both arms ran to completion with no error or unmeasured turn.
+
+    A pair is keyed by its position among the sorted run dirs, so the two arms line up the way the
+    launcher paired them: run 3 of A against run 3 of B. A key past the end of EITHER arm's list is
+    not a pair (an arm that ran fewer sessions has nothing to pair the extra ones with).
+    """
+    n = min(len(_pair_dirs(a_dir)), len(_pair_dirs(b_dir)))
+    return [key for key in range(n) if _pair_passed(a_dir, b_dir, key)]
+
+
+def _pair_dirs(root):
+    """The run dirs of one arm, sorted; the pairing key is an index into this."""
+    return sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if root else []
+
+
+def _pair_passed(a_root, b_root, key):
+    """Both arms' turn rows: non-empty, none unscored, none errored (and nothing left unmeasured)."""
+    def one(root):
+        d = _pair_dir(root, key)
+        if d is None:
+            return None
+        rows = _turns_of(d)
+        # `_turns_of` already drops the unscored rows, so an all-unmeasured session arrives empty.
+        if not rows or any(r.get("is_error") for r in rows):
+            return None
+        return rows
+    return one(a_root) is not None and one(b_root) is not None
+
+
+def _pair_dir(root, key):
+    dirs = _pair_dirs(root)
+    return os.path.join(root, dirs[key]) if key < len(dirs) else None
+
+
+def _pair_wall_s(root, key):
+    """Seconds one session spent, summed over its turns; None when a turn was unmeasured."""
+    d = _pair_dir(root, key)
+    if d is None:
+        return None
+    rows = _turns_of(d)
+    walls = [r.get("wall_s") for r in rows]
+    if not rows or any(w is None for w in walls):
+        return None
+    return float(sum(walls))
+
+
+def _pair_rounds(root, key):
+    """Model rounds per task for one session, from its own debug log; None when unreadable."""
+    d = _pair_dir(root, key)
+    if d is None:
+        return None
+    turns = len(_turns_of(d))
+    if not turns:
+        return None
+    n = 0
+    logs = os.path.join(d, "logs")
+    if not os.path.isdir(logs):
+        return None
+    for name in sorted(os.listdir(logs)):
+        if name.endswith(".debug"):
+            n += count_rounds(os.path.join(logs, name))
+    return n / float(turns) if n else None
+
+
+def _h2_row(metric, vals):
+    """One descriptive H2 row. No CI: these are a subset's means, and `decide` never grades them."""
+    if not vals:
+        return {"metric": metric, "type": "score", "n_pairs": 0, "control_mean": None,
+                "treatment_mean": None, "mean_diff": None, "relative_change": None,
+                "ci95": None, "p_value": None, "test": "always-passed subset (descriptive)"}
+    a, b = [v[0] for v in vals], [v[1] for v in vals]
+    ma, mb = sum(a) / len(a), sum(b) / len(b)
+    p = None
+    try:
+        _, _, _, p = mann_whitney_exact(a, b)
+    except ValueError:
+        pass
+    return {
+        "metric": metric, "type": "score", "n_pairs": len(vals),
+        "control_mean": round(ma, 6), "treatment_mean": round(mb, 6),
+        "mean_diff": round(mb - ma, 6),
+        "relative_change": None if abs(ma) < 1e-12 else round((mb - ma) / ma, 6),
+        "ci95": None, "p_value": p,
+        "test": "always-passed subset (descriptive; H2 is secondary)",
+    }
 
 
 def cmd_score(args):
@@ -1307,6 +1427,26 @@ def cmd_score(args):
         d = f"{r['mean_diff']:+.4f}" if r["mean_diff"] is not None else "—"
         print(f"{r['metric']:<32} {r['type']:<8} {r['n_pairs']:>4} {a:>10} {b:>10} {d:>10} {ci:>20} {p:>10}")
 
+    # --- H2: time AND rounds on the always-passed subset, raw and with the top three excluded
+    #
+    # "Always-passed" is a property of a PAIR: a session both arms finished without an error turn
+    # and without losing a turn. Only those pairs can say "the same outcome, at what cost" — on a
+    # session one arm failed, a lower time or round count may just be less work done, so counting
+    # it here is how H2 gets its name backwards.
+    #
+    # The top-three exclusion is the protocol's, not a post-hoc trim: three sessions dominate the
+    # wall-clock distribution (ab549c: 60s against a 4s median), and a mean that carries them
+    # measures those three rather than the stage.
+    passed = _always_passed_pairs(a_dirs[-1], b_dirs[-1])
+    for metric, per_arm in (("wall_s_on_passed", _pair_wall_s), ("rounds_on_passed", _pair_rounds)):
+        vals = [(per_arm(a_dirs[-1], k), per_arm(b_dirs[-1], k)) for k in passed]
+        vals = [(a, b) for a, b in vals if a is not None and b is not None]
+        for label, kept in (
+            ("", vals),
+            ("_top3_excluded", sorted(vals, key=lambda ab: ab[0], reverse=True)[3:]),
+        ):
+            rows.append(_h2_row(metric + label, kept))
+
     summary = {"fixture": fixture_stem, "flag": flag, "metrics": rows}
     if args.json_out:
         dump_json(args.json_out, summary)
@@ -1415,7 +1555,35 @@ def decide(rows, thresholds):
 #: ON arm moved AT ALL and the OFF arm stayed still. #711 is the first arm whose whole claim is a
 #: count (design §7 item 3), so "no action anywhere" is the exact failure that would otherwise be
 #: reported as "no effect" — this gate refuses that reading in advance.
-SMOKE_ACTIONS = ("advises", "steers", "prefetches", "hits", "invalidations")
+#: Every counter the gate prints, in the order a reader wants them.
+SMOKE_ACTIONS = (
+    "prefetches",
+    "steers",
+    "reread_steers",
+    "repeat_steers",
+    "interrupts",
+    "advises",
+    "hits",
+    "invalidations",
+)
+
+#: The groups the gate REQUIRES non-zero in ON and zero in OFF. Named, not "any of the above":
+#: "the gate reads any type" let a session that moved only `interrupts` pass while the memory duty
+#: had never fired, which is exactly the partial activation this gate exists to catch. Each group
+#: is one of the four switches and must be seen firing on its own.
+#:
+#: Each entry is `(all of these, any of these)`. The steer group is both because a T2 STEER is the
+#: thing asked for, not merely its split: `steers` must move, AND it must land on a re-read or a
+#: repeat. A bare `steers` would go green on T1's escalation with T2 never reached; a bare kind
+#: would go green on a kind counter that had drifted from the action it splits.
+SMOKE_REQUIRED = {
+    "S2 prefetches": (("prefetches",), ("prefetches",)),
+    "T2 steer (a re-read or a repeat)": (("steers",), ("reread_steers", "repeat_steers")),
+    "S4 interrupts": (("interrupts",), ("interrupts",)),
+}
+
+#: Metrics that are a per-SESSION rate rather than a per-turn count.
+SESSION_METRICS = ("rounds_per_task",)
 
 
 def _newest_run_dir(root, fixture_stem, arm):
@@ -1511,7 +1679,38 @@ def cmd_smoke(args):
         print("  fixture never gives the triggers their condition, or the stage is inert.")
         return 3
 
-    print(f"SMOKE: ACTIVE — ON moved on {', '.join(on_nonzero)}; OFF stayed at zero everywhere.")
+    # Rule 4: the REQUIRED groups, each on its own. "Some type moved" is too weak — a session that
+    # only interrupted would pass it with the memory duty never firing, and the block would then be
+    # spent on a stage that is only a quarter armed.
+    print()
+    print("required groups:")
+    missing_groups = []
+    for label, (must_all, must_any) in SMOKE_REQUIRED.items():
+        have_all = [n for n in must_all if n in on_nonzero]
+        have_any = [n for n in must_any if n in on_nonzero]
+        off_fired = [n for n in dict.fromkeys((*must_all, *must_any)) if n in off_nonzero]
+        unmet = [n for n in must_all if n not in on_nonzero]
+        if not have_any:
+            unmet.append(f"any of {'/'.join(must_any)}")
+        mark = "yes" if not unmet else f"NO ({', '.join(unmet)})"
+        if off_fired:
+            mark = f"OFF TOO ({', '.join(off_fired)})"
+        print(f"  {label:<34} {mark}")
+        print(f"  {'':<34} saw {'/'.join(have_all) or 'none'}"
+              f" + {'/'.join(have_any) or 'none'}")
+        if unmet or off_fired:
+            missing_groups.append(label)
+    if missing_groups:
+        print()
+        print(f"SMOKE: INCONCLUSIVE — required group(s) unmet: {', '.join(missing_groups)}.")
+        print("  Each group is one of the four switches. A group that never fires is that stage")
+        print("  unwired or its fixture condition absent; one that fires OFF is a leak. Either way")
+        print("  a block spent now measures less than the diff claims.")
+        return 3
+
+    print()
+    print(f"SMOKE: ACTIVE — ON moved on {', '.join(on_nonzero)}; OFF stayed at zero everywhere,")
+    print("  and every required group fired in ON.")
     print("  The companion acts. A real block may be spent. This is still NOT a result.")
     return 0
 

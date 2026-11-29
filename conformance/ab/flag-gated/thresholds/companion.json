@@ -15,6 +15,7 @@
     "`suppressed` is not guarded. It counts firings that arrived after a trigger's one action, so it is a function of how chatty the model is (a tool tried three times gives one failure note and one suppression) and a floor on it would be a floor on model behaviour, not on the stage.",
     "`misses` is a memory-duty count whose sign is inverted (a miss is bad). It is NOT guarded here: guards compare `treatment_mean` against a floor and a bare number is read as a floor (`decide()`), so guarding it would enforce the inverse of the harm. Read it from the printed row, beside `hits`.",
     "min_n=3 is the committed corpus size. The launcher sets the real N; if it exceeds 3, raise min_n here BEFORE the run and say so, because min_n is only a pre-registration while it is untouched by the numbers.",
-    "All eight metrics are declared `type: score`, so `score` dispatches them to exact Mann-Whitney U. That is the right test for a count (no distributional assumption, exact at small n) and it is why `rate` was not used even though a count is `>= 0`."
+    "`reread_steers` and `repeat_steers` are NOT guarded. They split `steers` by the kind of repeat, and a floor on either would be a floor on which kind the model happens to produce; PROTOCOL \u00a79 item 8 says a zero there is inspected at smoke time instead. They are read beside `steers`, which is the guarded total.",
+    "All eleven metrics are declared `type: score`, so `score` dispatches them to exact Mann-Whitney U. That is the right test for a count (no distributional assumption, exact at small n) and it is why `rate` was not used even though a count is `>= 0`."
   ]
 }

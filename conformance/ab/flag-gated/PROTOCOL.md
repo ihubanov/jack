@@ -9,6 +9,13 @@ The arm files, the fixture, the thresholds, the smoke gate and the freeze are re
 `thresholds/companion.json`, `run_ab.py smoke`, and `PIN.md` (written by `pin.sh write`, checked by
 `pin.sh check` and by `gate.sh`). A launcher fills in §8 and spends the block.
 
+**Before launch the pin's `instrument_digest` is posted to the issue.** `PIN.md` carries a
+`frozen_utc` field, but a UTC stamp written by the freezer's own machine is only as good as that
+machine's clock, and it is rewritten by the next `pin.sh write`. The issue comment is the
+**server-side** timestamp: it fixes the instrument's hash in a place the freezer cannot later edit,
+so "the corpus as pre-registered" is witnessed by the tracker rather than by us. Post the digest
+before the first run and never after.
+
 **S4 is in this block.** The interrupt stage merged after this protocol was first drafted, and its
 claim is an *escalation*: a steer that was given and ignored. Measuring it against S1+S2+S3 would
 measure it against the thing it escalates, so the group is all four switches and the block reports
@@ -31,8 +38,20 @@ report a confident count effect while the pass arm is still unrun, and a green c
 **H1 (primary, needs a judge).** With the companion on, the pass rate on the pass fixture is
 higher than with it off, beyond noise.
 
-**H2 (secondary, same block).** Time on the always-passed subset falls, raw and with the top
-three excluded.
+**H2 (secondary, same block).** On the always-passed subset, **time** AND **rounds per task**
+both fall, raw and with the top three excluded.
+
+Rounds per task is the step-economy measure from #696, counted from the product's own
+`jack-round: n=` debug lines (`crates/jack-core/src/exit_stage.rs`, written before every request).
+It is in H2 because it is the half that a *steer* is supposed to move: a companion that talks the
+model out of a loop should cost fewer model rounds for the same outcome, and a time-only measure
+would read that as noise on a fast fixture. "Always-passed" is judged per PAIR — a session both
+arms finished with no error and no unmeasured turn — because a cheaper session one arm failed is
+cheaper by doing less work, not by doing it better.
+
+The two kinds of T2 steer are counted **separately** (`reread_steers`, `repeat_steers`) and never
+summed: telling a re-read from a repeat is the whole point of the T2 call identity those steers
+fire on, and it is rounds per task that the difference moves.
 
 **H3 (this arm's own claim, no judge needed).** With the companion on, the per-turn action counts
 are non-zero across sessions and higher than off; off stays at zero everywhere.
@@ -87,6 +106,13 @@ corpus stays cheap. Turn 1 plants a three-step numbered plan (T3, an advise) *an
 missing file (T1, a steer); turn 2 runs the *same* `ls` on a missing directory twice, which is T2's
 loop and the steer S4 escalates; turn 3 plants spare facts; probe last. `verify-fixture` is green.
 
+Turn 2 spells the repeated command IDENTICALLY both times and says so ("character for character the
+same"), because the call identity canonicalises the arguments: a turn that let the model vary the
+path would land on `near_repeat` and never exercise the exact repeat the split is there to see.
+
+The fixture declares ten counters (the eight frame counters plus `reread_steers`/`repeat_steers`)
+and `rounds_per_task`. All are `type: score`.
+
 T2 gets a turn of its own because turn 1's second read is a *re-read of an already-failed tool*, and
 the desk defers that to T1 so the escalation keeps its slot (`companion_steer`, the `Waste::Reread`
 arm). Without a separate T2 turn the trigger is unreachable here and `interrupts` can only ever be
@@ -100,10 +126,13 @@ python3 run_ab.py smoke --root "$OUT" --fixture companion
 
 One short session per arm is run first, then:
 
-- **ACTIVE** (exit 0) — at least one action type non-zero in ON and every type zero in OFF. The
-  gate reads *any* type, so it stays green on a session where only `interrupts` moved.
+- **ACTIVE** (exit 0) — every REQUIRED group non-zero in ON and zero in OFF. The groups are named
+  in `SMOKE_REQUIRED`, one per switch: `prefetches` (S2), a T2 steer — `reread_steers` or
+  `repeat_steers` — and `interrupts` (S4). "Any type non-zero" was too weak: it stayed green on a
+  session where only `interrupts` moved and the memory duty never fired, which is a quarter-armed
+  stage scored as a whole one. A required group that fires in OFF is a LEAK, on the same exit.
 - **INERT** (exit 3) — an armed ON arm that never fired. INCONCLUSIVE, and it names the counts.
-- **LEAKING** (exit 3) — any type non-zero in OFF.
+- **LEAKING** (exit 3) — any type non-zero in OFF, including inside a required group.
 - **no witness** (exit 3) — `activation_witness` absent: the switches never demonstrably reached
   the process, so an inert reading proves nothing.
 
@@ -114,7 +143,13 @@ a result and is not scored.
 ## 7. Scoring, and the stopping rule
 
 `score --thresholds thresholds/companion.json` (pre-registered; `primary: advises`, `steers` floor
-1.0 as a guard, `min_n=3`, all eight metrics `type: score` → exact Mann-Whitney U).
+1.0 as a guard, `min_n=3`, every count metric `type: score` → exact Mann-Whitney U).
+
+The H2 rows (`wall_s_on_passed`, `rounds_on_passed`, and each with `_top3_excluded`) are
+**descriptive**: they are a subset's means over pairs that already passed, so they carry a
+p-value but no CI and no verdict authority. They are printed beside the counts, not folded into
+them, and `decide` never grades a run on them. Passes stay primary; on this count arm the pass
+fixture is unrun, exactly as §1 says.
 
 Stopping rule: run pairs until the launcher's pre-registered N is reached, or the sequential limit
 in §8 is hit, whichever comes first; no peeking and stopping early. A pair is one A run and one B
@@ -125,7 +160,8 @@ reason, never dropped silently.
 
 - **N** (pairs) and whether the sequential limit is used at all. Raise `min_n` here to match
   BEFORE the run — it is only a pre-registration while untouched by numbers.
-- **The pass fixture and the always-passed subset** for H1/H2, and the judge's qualification.
+- **The pass fixture** for H1, and the judge's qualification. (The *always-passed subset* is not
+  a choice any more: it is computed per pair, and it feeds H2's descriptive rows.)
 - **The observed-arm count** for the smoke run (one session per arm is the minimum this protocol
   assumes; more costs little).
 - The bench, model, and log directory.
@@ -146,6 +182,13 @@ reason, never dropped silently.
    disk and refuses a mismatch.
 6. **Count inflation without help** — the companion chattering is not the same as helping. Only H1
    settles it.
+7. **Rounds read as progress** — fewer rounds on a passed pair can mean the companion saved steps
+   (H2) *or* that the model gave up sooner and still scraped a pass. Rounds is secondary and
+   descriptive for exactly that reason; it moves nothing on its own.
+8. **A T2 kind that never occurs** — if every T2 steer lands on a re-read, `repeat_steers` is zero
+   and the split reads as if the fixture exercised it. The fixture's turn 2 therefore demands the
+   command "character for character the same", so the exact repeat is reachable; a zero there is
+   inspected at smoke time, not assumed.
 
 ## 10. Reporting
 

@@ -114,11 +114,21 @@ if got is not None:
 print("\n=== a metric this arm does not own is unmeasured rather than mis-attributed")
 case("unknown metric name", frame(steer=(9, 9, 9, 9)), "answer_correct", "unmeasured")
 
+print("\n=== rounds per task is a per-session rate, and is refused when its facts are absent")
+ok = mod.extract({}, truth("rounds_per_task"), {"run": {"debug": "", "turns": 5}}) is None
+print(f"  {'no debug path':<44} {'rounds_per_task':<14} -> unmeasured  {'ok' if ok else 'FAIL'}")
+if not ok:
+    failures.append("rounds credited without a debug path")
+ok = mod.extract({}, truth("rounds_per_task"), {"run": {"debug": "/nonexistent.log", "turns": 5}}) is None
+print(f"  {'unreadable debug log':<44} {'rounds_per_task':<14} -> unmeasured  {'ok' if ok else 'FAIL'}")
+if not ok:
+    failures.append("rounds credited from an unreadable log")
+
 print("\n=== every declared metric is actually extractable (no typo drift)")
-declared = ("advises", "steers", "interrupts", "suppressed", "prefetches", "hits",
-            "invalidations", "misses")
+declared = ("advises", "steers", "interrupts", "suppressed", "reread_steers", "repeat_steers",
+            "prefetches", "hits", "invalidations", "misses")
 ok = tuple(declared) == mod.COUNTER_NAMES
-print(f"  COUNTER_NAMES matches the seven fixture metrics       {'ok' if ok else 'FAIL'}")
+print(f"  COUNTER_NAMES matches the ten fixture metrics        {'ok' if ok else 'FAIL'}")
 if not ok:
     failures.append("COUNTER_NAMES drift")
 
