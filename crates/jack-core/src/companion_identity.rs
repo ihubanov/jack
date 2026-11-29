@@ -315,8 +315,19 @@ fn first_word(cmd: &str) -> &str {
 fn is_read_command(cmd: &str) -> bool {
     matches!(
         first_word(cmd).rsplit('/').next().unwrap_or(""),
-        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "stat" | "file" | "diff" | "find"
-            | "md5sum" | "sha256sum" | "source" | "sed"
+        "ls" | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "grep"
+            | "stat"
+            | "file"
+            | "diff"
+            | "find"
+            | "md5sum"
+            | "sha256sum"
+            | "source"
+            | "sed"
     )
 }
 
@@ -384,7 +395,15 @@ fn is_state_changing(tool: &str, canonical: &str) -> bool {
     }
     if matches!(
         head,
-        "mv" | "cp" | "rm" | "tee" | "touch" | "chmod" | "mkdir" | "chown" | "ln" | "patch"
+        "mv" | "cp"
+            | "rm"
+            | "tee"
+            | "touch"
+            | "chmod"
+            | "mkdir"
+            | "chown"
+            | "ln"
+            | "patch"
             | "install"
     ) {
         return true;
@@ -552,7 +571,10 @@ mod tests {
     fn unrelated_commands_are_not_waste() {
         let mut desk = IdentityDesk::new();
         note(&mut desk, "Bash", bash("cargo build --release"));
-        assert_eq!(note(&mut desk, "Bash", bash("python3 /app/run.py -v")), None);
+        assert_eq!(
+            note(&mut desk, "Bash", bash("python3 /app/run.py -v")),
+            None
+        );
     }
 
     #[test]
@@ -567,7 +589,10 @@ mod tests {
 
     #[test]
     fn a_sed_pattern_is_not_mistaken_for_a_path() {
-        let paths = read_paths("Bash", &canonical("Bash", &bash("sed -n '840,855p' /app/x.c")));
+        let paths = read_paths(
+            "Bash",
+            &canonical("Bash", &bash("sed -n '840,855p' /app/x.c")),
+        );
         assert_eq!(paths, vec!["/app/x.c".to_string()]);
     }
 
