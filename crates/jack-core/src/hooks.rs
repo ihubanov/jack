@@ -331,7 +331,13 @@ pub fn open_session_seam(
 /// The session's hooks config: the user → project → local layers, then each plugin root's
 /// `hooks/hooks.json`, in argument order (#282). A layer or plugin file that will not parse
 /// contributes nothing — fail-open, as the bus itself is.
-fn session_hooks(
+///
+/// `pub` since #715: the vitals row and the startup warning have to inspect the SAME config a
+/// session runs, from a process that has no session (`jack vitals`), and a second resolver in
+/// jack-cli would be a second set of merge rules to keep in step. The caller supplies the roots;
+/// this module's own session path passes the ones the launch resolved.
+#[must_use]
+pub fn session_hooks(
     config_home: &Path,
     cwd: &Path,
     plugin_dirs: &[std::path::PathBuf],
@@ -359,7 +365,12 @@ fn session_hooks(
 /// The plugin-root environment variable names a hook command may use. The plugin manifest fixes
 /// them (a plugin addresses its own script as `$<name>/hooks/x.sh`); they are **external contract
 /// identifiers**, not Jack's naming, so they are written once, here.
-const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
+///
+/// `pub` since #715: the acceptance test has to spell the command a real plugin ships, and building
+/// it from this constant keeps the test from becoming a second definition of the name. The
+/// trade-off is deliberate and worth naming — a test derived from the same constant cannot catch a
+/// rename *of* the constant, so the constant's own value is what the wire contract is pinned by.
+pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///
@@ -372,8 +383,14 @@ const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 ///
 /// Without this the command resolved to a missing file, `/bin/sh` exited non-zero, and the guard
 /// did nothing **silently** — measured on Jack `main` `b161f7d9` (#388 item 2). Expansion is
-/// quoting-safe: the path is single-quoted, so a root with spaces or shell metacharacters cannot
-/// retarget the command.
+/// quoting-safe: an unquoted occurrence is single-quoted, so a root with spaces or shell
+/// metacharacters cannot retarget the command, and a quoted one keeps the author's own quotes
+/// (#715).
+///
+/// The paths the command addresses are recorded as [`jack_hooks::Hook::probe_paths`] while
+/// expanding, so a hook whose script is absent can be named **before** the first tool call
+/// ([`jack_hooks::unrunnable_hooks`]) instead of exiting `127` into what used to be an ordinary
+/// fail-open outcome.
 fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
         return;
@@ -387,7 +404,8 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
                 let Some(command) = hook.command.clone() else {
                     continue;
                 };
-                let expanded = expand_plugin_root(&command, &root_text);
+                let (expanded, paths) = expand_plugin_root_with_paths(&command, &root_text);
+                hook.probe_paths = paths;
                 hook.command = Some(format!(
                     "export {primary}={quoted} {alternate}={quoted}; {expanded}"
                 ));
@@ -415,14 +433,56 @@ fn shell_single_quote(text: &str) -> String {
 }
 
 /// Replace either spelling (`$NAME` / `${NAME}`) of either [`PLUGIN_ROOT_ENVS`] name in `command`
-/// with `root`, single-quoted. Every other `$` is left untouched.
+/// with `root`. Every other `$` is left untouched.
+///
+/// **Expansion is quote-aware (#715).** The old shape always emitted a single-quoted path, which is
+/// right for a bare word but wrong the moment the author quotes the variable themselves — the
+/// common `bash "<root-var>/hooks/x.sh"` became `bash "'/root'/hooks/x.sh"`, one word
+/// carrying two literal quotes, so `/bin/sh` exited 127 and the guard did nothing. Here an
+/// occurrence inside an author-quoted word emits the **bare path text** (the surrounding quotes
+/// already make it one word), and only an unquoted occurrence gets the `'root'` form. Either way
+/// the resulting *word* is the same bytes, which is the property the tests pin.
+///
+/// The scan follows shell quoting well enough for this rewrite: `'`/`"` open and close a quoted
+/// region, and a `\` outside single quotes escapes the next byte so an escaped quote cannot flip
+/// the state. A quoted region is exited only by its own quote character.
+///
+/// The lib path uses [`expand_plugin_root_with_paths`] (it needs the probes too); this wrapper is
+/// what the unit tests compare strings through, so it carries the doc above.
+#[cfg(test)]
 fn expand_plugin_root(command: &str, root: &str) -> String {
+    expand_plugin_root_with_paths(command, root).0
+}
+
+/// [`expand_plugin_root`], also returning the **absolute plugin-root paths** the command addresses,
+/// so the caller can record them as [`jack_hooks::Hook::probe_paths`] (#715).
+///
+/// Each path is the expanded root plus the rest of that shell word, unquoted: the words are split
+/// with the same quote tracking the rewrite uses, because a root with a space makes a plain
+/// whitespace split ambiguous. Only words that actually contain an expansion are reported — a
+/// command that never names the root yields nothing.
+fn expand_plugin_root_with_paths(command: &str, root: &str) -> (String, Vec<std::path::PathBuf>) {
     let quoted = shell_single_quote(root);
+    let mut paths = Vec::new();
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut i = 0;
+    // The author's quoting, so an occurrence can tell whether the word is already quoted.
+    let mut quote: Option<u8> = None;
     while i < bytes.len() {
-        if bytes[i] == b'$' {
+        let byte = bytes[i];
+        // A backslash escapes the next byte everywhere but inside single quotes.
+        if byte == b'\\' && quote != Some(b'\'') {
+            let end = (i + 2).min(bytes.len());
+            out.push_str(&command[i..end]);
+            i = end;
+            continue;
+        }
+        if quote.is_some_and(|q| q == byte) {
+            quote = None;
+        } else if quote.is_none() && (byte == b'\'' || byte == b'"') {
+            quote = Some(byte);
+        } else if byte == b'$' {
             let (name, end) = if command[i..].starts_with("${") {
                 match command[i..].find('}') {
                     Some(close) => (&command[i + 2..i + close], i + close + 1),
@@ -439,7 +499,15 @@ fn expand_plugin_root(command: &str, root: &str) -> String {
                 (&command[start..end], end)
             };
             if PLUGIN_ROOT_ENVS.contains(&name) {
-                out.push_str(&quoted);
+                // The surrounding quotes already word-split this, so add none of our own — only
+                // the escapes those quotes do not survive on their own.
+                match quote {
+                    Some(b'\'') => out.push_str(&root.replace('\'', "'\\''")),
+                    Some(_) => out.push_str(&double_quote_escape(root)),
+                    None => out.push_str(&quoted),
+                }
+                let (suffix, _) = word_suffix(command, end, quote);
+                paths.push(plugin_path(root, &suffix));
                 i = end;
                 continue;
             }
@@ -449,7 +517,88 @@ fn expand_plugin_root(command: &str, root: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
+    (out, paths)
+}
+
+/// Escape `text` for use **inside an author's double quotes**: `\`, `"`, `$` and `` ` `` are the
+/// four characters a double-quoted shell word still interprets, so each is backslash-escaped.
+///
+/// A single-quoted word needs no equivalent (nothing is special there except the quote itself, which
+/// closes and reopens) — see the caller.
+fn double_quote_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
     out
+}
+
+/// The rest of the shell word starting at `start`, unquoted, plus the index just past it.
+///
+/// `open` is the quote the occurrence itself sat inside, so the scan does not mistake the author's
+/// own closing quote for an opening one. Quotes **inside** the word are dropped (`"$R"/x` splices one
+/// word across the closing quote), and the scan stops at real word boundaries: unquoted whitespace,
+/// a control operator, or a closing quote that also ends the word.
+fn word_suffix(command: &str, start: usize, open: Option<u8>) -> (String, usize) {
+    let bytes = command.as_bytes();
+    let mut quote = open;
+    let mut suffix = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\\' && quote != Some(b'\'') {
+            if let Some(next) = command[i + 1..].chars().next() {
+                if next != '\'' && next != '"' && next != '\\' {
+                    suffix.push('\\');
+                }
+                suffix.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if quote.is_some_and(|q| q == byte) {
+            // The closing quote ends the word unless the word carries on without it.
+            let next = bytes.get(i + 1).copied();
+            quote = None;
+            if next.is_none_or(is_word_end) {
+                return (suffix, i + 1);
+            }
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && (byte == b'\'' || byte == b'"') {
+            quote = Some(byte);
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && is_word_end(byte) {
+            return (suffix, i);
+        }
+        let ch = command[i..].chars().next().unwrap_or('\u{0}');
+        suffix.push(ch);
+        i += ch.len_utf8();
+    }
+    (suffix, i)
+}
+
+/// Whether `byte` ends an unquoted shell word.
+fn is_word_end(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'`'
+    )
+}
+
+/// `root` joined with a word suffix, as an absolute path.
+///
+/// The expanded word is only ever the root plus what the author wrote after it, and a relative
+/// suffix is still absolute once joined. An empty suffix is the root itself — still worth a probe,
+/// since a root that does not exist is exactly the failure being hunted.
+fn plugin_path(root: &str, suffix: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{root}{suffix}"))
 }
 
 /// Combine one hooks block into the session's config: same-event matcher containers extend, in
@@ -602,7 +751,13 @@ impl SubagentHookSeam {
     /// This replaces the notification-only [`Self::pre_tool_use`] on the turn path: the same payload
     /// is delivered, but the caller now waits for it. A deny (the measured `{"decision":"block"}`
     /// form, or the nested `hookSpecificOutput.permissionDecision:"deny"` form) refuses the call; a
-    /// hook that cannot run is reported in [`PreToolGate::notices`], never silently dropped.
+    /// hook that could not run is reported in [`PreToolGate::notices`], never silently dropped.
+    ///
+    /// **A guard that could not run fails CLOSED (#715).** An [`HookOutcome::Unrunnable`] — spawn
+    /// error, exit `126`, exit `127` — means the guard produced no verdict at all, which is not the
+    /// same as "the guard ran and was content"; before this it was a notice only, so a guard whose
+    /// script was missing counted as a pass. It now denies. [`HookOutcome::Failed`] (it ran and came
+    /// back non-zero, or timed out) keeps the measured fail-open arm and stays a notice.
     #[must_use]
     pub fn pre_tool_use_gate(
         &self,
@@ -629,9 +784,18 @@ impl SubagentHookSeam {
                         gate.deny = Some(reason);
                     }
                 }
+                HookOutcome::Unrunnable { reason } => {
+                    gate.notices
+                        .push(format!("PreToolUse hook could not run: {reason}"));
+                    if gate.deny.is_none() {
+                        gate.deny = Some(format!(
+                            "PreToolUse guard could not run, so the call was refused: {reason}"
+                        ));
+                    }
+                }
                 HookOutcome::Failed { reason } => gate
                     .notices
-                    .push(format!("PreToolUse hook could not run: {reason}")),
+                    .push(format!("PreToolUse hook failed: {reason}")),
                 // Ok / Approved / ContextAdded / Skipped are not verdicts here.
                 _ => {}
             }
@@ -705,8 +869,9 @@ impl SubagentHookSeam {
 pub struct PreToolGate {
     /// `Some(reason)` refuses the call; the reason is the model-visible `tool_result` content.
     pub deny: Option<String>,
-    /// Hooks that could not run. The call still runs (fail-open), but the operator sees why a
-    /// guard that was supposed to protect them did nothing.
+    /// Hooks that failed. A `Failed` hook leaves the call running (fail-open), but the operator sees
+    /// why a guard that was supposed to protect them did nothing. An `Unrunnable` hook is also
+    /// listed here **and** sets [`Self::deny`] — it did not run, so it cannot be read as a pass.
     pub notices: Vec<String>,
 }
 
@@ -1925,8 +2090,10 @@ mod tests {
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-388-f");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: the call runs");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        // `exit 1` is the "it ran and failed" arm, so the notice says failed and the call allowed.
+        // (A hook that could not run at all is `Unrunnable` and refuses — see the #715 tests.)
         assert!(
-            gate.notices[0].contains("could not run"),
+            gate.notices[0].contains("failed") && gate.notices[0].contains("fail-open"),
             "{:?}",
             gate.notices
         );
@@ -1951,5 +2118,235 @@ mod tests {
             expand_plugin_root(&format!("${{{primary}}}"), "/a'b"),
             "'/a'\\''b'"
         );
+    }
+
+    /// `#715`: the emitted text must produce the **same single word** whether or not the author
+    /// quoted the variable. This is the real correctness bar, so it is measured by letting the shell
+    /// split the expanded command and echo each word back — not by comparing strings.
+    ///
+    /// Both a plain and an unquoted reference form are expanded and split, and the word vectors must
+    /// match exactly, for every root in the list: no space, a space, a tab, and an apostrophe.
+    #[test]
+    fn a_quoted_root_expands_to_the_same_word_as_the_unquoted_form() {
+        let primary = PLUGIN_ROOT_ENVS[0];
+        let run = |command: &str| -> Vec<String> {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "for w in {command}; do printf '%s\\n' \"$w\"; done"
+                ))
+                .output()
+                .expect("the shell runs");
+            assert!(out.status.success(), "{command}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        for root in ["/plain/root", "/a b", "/a\tb", "/a'b/c"] {
+            let words = run(&expand_plugin_root(
+                &format!("bash ${{{primary}}}/hooks/x.sh"),
+                root,
+            ));
+            for quoted in ["\"", "'"] {
+                let command = format!("bash {quoted}${{{primary}}}/hooks/x.sh{quoted}");
+                let got = run(&expand_plugin_root(&command, root));
+                assert_eq!(
+                    got,
+                    words,
+                    "quoting the root with {quoted} changed the words for root {root:?}: {}",
+                    expand_plugin_root(&command, root)
+                );
+                // The one property the bug broke: the second word IS the script, unadorned.
+                assert_eq!(got[1], format!("{root}/hooks/x.sh"));
+            }
+        }
+        // Several occurrences, mixed quoted and unquoted, in one command.
+        let mixed = format!("a ${{{primary}}}/x b \"${{{primary}}}\" c '${primary}/y'");
+        assert_eq!(
+            run(&expand_plugin_root(&mixed, "/a b")),
+            ["a", "/a b/x", "b", "/a b", "c", "/a b/y"]
+        );
+    }
+
+    /// `#715`: a root with an apostrophe survives the author's own **single** quotes, where the
+    /// doubled escaping of the unquoted form would otherwise leave a literal `'\''` in the word.
+    #[test]
+    fn an_apostrophe_in_the_root_survives_the_authors_quotes() {
+        let primary = PLUGIN_ROOT_ENVS[0];
+        let root = "/a'b";
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "for w in {}; do printf '%s\\n' \"$w\"; done",
+                expand_plugin_root(&format!("x \"${{{primary}}}/y\" z '${primary}/w'"), root)
+            ))
+            .output()
+            .unwrap();
+        let words: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(words, ["x", "/a'b/y", "z", "/a'b/w"]);
+    }
+
+    /// The probe paths are what the startup warning runs on, so they must be the **absolute words**
+    /// the command will open — deduped, in command order, and only for words that name the root.
+    #[test]
+    fn expansion_records_the_plugin_paths_the_command_addresses() {
+        let primary = PLUGIN_ROOT_ENVS[0];
+        let command = format!(
+            "a ${{{primary}}}/hooks/x.sh b \"${{{primary}}}/lib/y.sh\" c ${primary} d $HOME/z"
+        );
+        let (_, paths) = expand_plugin_root_with_paths(&command, "/a b");
+        assert_eq!(
+            paths,
+            [
+                std::path::PathBuf::from("/a b/hooks/x.sh"),
+                std::path::PathBuf::from("/a b/lib/y.sh"),
+                std::path::PathBuf::from("/a b")
+            ],
+            "a root-naming word each, and nothing for $HOME"
+        );
+    }
+
+    /// `#715`: the quoted root form must WORK, not just expand — the original bug was a command that
+    /// ran `/bin/sh` into exit 127. This drives the real seam against a temp script.
+    #[test]
+    fn a_quoted_plugin_hook_command_actually_runs_its_script() {
+        let home = temp_dir("715-quote-home");
+        let cwd = temp_dir("715-quote-cwd");
+        let plugin = temp_dir("715-quote-plugin");
+        let primary = PLUGIN_ROOT_ENVS[0];
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("say.sh"),
+            "#!/bin/sh\ncat >/dev/null\necho QUOTED-RAN\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"sh \"${{{primary}}}/hooks/say.sh\""}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715", None, None);
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715");
+        assert_eq!(gate.deny, None, "the guard ran and allowed: {:?}", gate);
+        assert!(gate.notices.is_empty(), "{:?}", gate.notices);
+    }
+
+    /// `#715`: a guard whose script is **absent** must fail CLOSED. Before the fix it was a notice,
+    /// i.e. a silent pass.
+    ///
+    /// Both spellings are covered because they fail differently and only one of them is
+    /// `Unrunnable`: an **executed** script (`"${R}/hooks/x.sh"`) is missing at exec time, so the
+    /// shell reports `127`; a script **wrapped** (`sh "${R}/hooks/x.sh"` — what the existing plugin
+    /// fixture uses) is never executed at all, and `dash` reports `2`, which the bus already treats
+    /// as a blocking verdict. Either way the call must be refused.
+    #[test]
+    fn a_guard_whose_script_is_missing_denies_the_call() {
+        let primary = PLUGIN_ROOT_ENVS[0];
+        for (tag, command) in [
+            ("exec", format!("\\\"${{{primary}}}/hooks/absent.sh\\\"")),
+            (
+                "wrapped",
+                format!("sh \\\"${{{primary}}}/hooks/absent.sh\\\""),
+            ),
+        ] {
+            let home = temp_dir(&format!("715-missing-{tag}-home"));
+            let cwd = temp_dir(&format!("715-missing-{tag}-cwd"));
+            let plugin = temp_dir(&format!("715-missing-{tag}-plugin"));
+            std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+            // The config points at a script that was never written.
+            std::fs::write(
+                plugin.join("hooks").join("hooks.json"),
+                format!(
+                    r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"{command}"}}]}}]}}}}"#
+                ),
+            )
+            .unwrap();
+
+            let seam = open_session_seam(&home, &cwd, &[plugin], "session-715m", None, None);
+            let gate =
+                seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715m");
+            let deny = gate
+                .deny
+                .expect("a guard whose script is gone must refuse the call");
+            assert!(
+                deny.contains("absent.sh"),
+                "the denial must name the path: {deny}"
+            );
+            // Only the `exec` shape is `Unrunnable`, so only it carries the gate's own notice; the
+            // `wrapped` shape is a shell-level `2` and arrives as an ordinary block.
+            assert_eq!(
+                gate.notices.len(),
+                usize::from(tag == "exec"),
+                "{tag}: {:?}",
+                gate.notices
+            );
+        }
+    }
+
+    /// `#715`: the `Unrunnable` arm itself — an executed hook whose file is gone exits `127`, and
+    /// that is rendered as a refusal in the guard's own words ("could not run", "refused").
+
+    #[test]
+    fn an_unrunnable_guard_names_the_cause_and_refuses() {
+        let home = temp_dir("715-unrunnable-home");
+        let cwd = temp_dir("715-unrunnable-cwd");
+        let plugin = temp_dir("715-unrunnable-plugin");
+        let primary = PLUGIN_ROOT_ENVS[0];
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"\"${{{primary}}}/hooks/gone.sh\""}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715u", None, None);
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715u");
+        let deny = gate.deny.expect("127 must refuse the call");
+        assert!(
+            deny.contains("could not run") && deny.contains("refused"),
+            "{deny}"
+        );
+        assert!(deny.contains("gone.sh"), "{deny}");
+        assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        assert!(
+            gate.notices[0].contains("could not run"),
+            "{:?}",
+            gate.notices
+        );
+    }
+
+    /// `#715`: a guard that RAN and exited 1 keeps the measured fail-open arm. Without this, "deny
+    /// on anything not-Ok" would pass the test above.
+    #[test]
+    fn a_guard_that_ran_and_exited_one_still_allows() {
+        let home = temp_dir("715-failed-home");
+        let cwd = temp_dir("715-failed-cwd");
+        let plugin = temp_dir("715-failed-plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("boom.sh"),
+            "#!/bin/sh\ncat >/dev/null\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json("boom.sh"),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715f", None, None);
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715f");
+        assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
+        assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        assert!(gate.notices[0].contains("failed"), "{:?}", gate.notices);
     }
 }

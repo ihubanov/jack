@@ -215,6 +215,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/interactive_startup.rs"
         },
         {
@@ -548,6 +552,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/held_sigterm_621.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1892,6 +1900,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/held_sigterm_621.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

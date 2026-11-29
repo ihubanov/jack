@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 10] = [
+const CHECK_IDS: [&str; 11] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -65,6 +65,7 @@ const CHECK_IDS: [&str; 10] = [
     "lesson-store-loads",
     "dense-tier-engaged",
     "language-drift",
+    "hook-commands-resolve",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------
@@ -745,13 +746,15 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Nine SKIPs of ten: the 10th, `binary-not-replaced`, PASSes (nothing swapped the binary), and
+    // Ten SKIPs of eleven: the 11th, `binary-not-replaced`, PASSes (nothing swapped the binary), and
     // `lesson-store-loads` joins the skips because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `dense-tier-engaged` skips for
     // the same reason: with `JACK_TRANSCRIPT_DENSE` unset no tier is armed, so there is nothing to
     // measure. `language-drift` skips too: a fresh `jack vitals` process runs no session, so there
-    // are no guard counters to read (#710).
-    assert_eq!(report["skipped"], json!(9));
+    // are no guard counters to read (#710). `hook-commands-resolve` (#715) skips on an install that
+    // configures no hook at all: there is no command to resolve, and reporting that as a PASS would
+    // claim a guard was checked that never existed (#217).
+    assert_eq!(report["skipped"], json!(10));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
