@@ -2821,7 +2821,10 @@ impl<B: Backend> TuiUi<B> {
     ///
     /// This is presentation only. The event's `message` is what the model and the `-p`/stream-json
     /// sinks receive, so redaction happens here in the renderer and never in an emitter.
-    fn push_notice(&self, message: &str) {
+    ///
+    /// Synchronous on purpose: the key reader is a plain thread with no async context, so it
+    /// reaches the pane through here rather than through `Ui::emit` (#178).
+    pub fn push_notice(&self, message: &str) {
         let color = self.theme.lock().unwrap().resolve(Token::DimDetail);
         let short = crate::notice::shorten(message);
         let key = crate::notice::source_key(message);

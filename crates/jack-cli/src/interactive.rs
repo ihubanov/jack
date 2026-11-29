@@ -2059,6 +2059,8 @@ pub async fn run_interactive(
     let background_list_ui = Arc::clone(&ui);
     let background_list_query = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
+    // #178: the key reader says so when a herdr envelope arrives with an unrecoverable body.
+    let json_ui = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
@@ -2299,6 +2301,9 @@ pub async fn run_interactive(
         // session with nothing detached ignores the key rather than opening an empty panel.
         move || background_list_ui.toggle_background_tasks(),
         move || background_list_query.background_list_open(),
+        // #178: say so when a herdr envelope's body is unrecoverable, rather than submitting
+        // mangled JSON. `push_notice` is the synchronous path reachable from this thread.
+        move |message| json_ui.push_notice(message),
     );
     // #513: the reader thread now owns the tty. Everything from the first paint to here — the
     // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
@@ -4864,7 +4869,7 @@ impl PermissionEngine for UiEngine {
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, J>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -4891,6 +4896,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     task_list_open: Q,
     on_background_list: E,
     background_list_open: H,
+    on_notice: J,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -4913,6 +4919,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     Q: Fn() -> bool + Send + 'static,
     E: Fn() + Send + 'static,
     H: Fn() -> bool + Send + 'static,
+    J: Fn(&str) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -5077,6 +5084,39 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                 };
                                 if submit {
                                     let text = composer.clear();
+                                    // #178 (site 1 of 6): Jack advertises `attr_fmt=json1`, so a
+                                    // herdr-web client sends `{"herdr":1,"author":"…","text":"…"}`
+                                    // instead of a prefix. Unwrap BEFORE the history write and
+                                    // before the paste expansion: the history must keep the
+                                    // PLACEHOLDER the typist saw (T-12/T-15), and a herdr-web
+                                    // write arrives as keystrokes — routinely one bracketed paste,
+                                    // stored out of band behind that placeholder — so the JSON is
+                                    // only parseable here, with the placeholder still intact.
+                                    // Anything not certainly ours is kept verbatim by `classify`.
+                                    let text = match jack_herdr::envelope::classify(&text) {
+                                        jack_herdr::envelope::Verdict::Unwrapped {
+                                            author,
+                                            text,
+                                        } => {
+                                            // The author is for the harness, not the model, so it
+                                            // is only surfaced when it EXISTS — never a stray
+                                            // "": prefix on an envelope that carried none.
+                                            if author.is_empty() {
+                                                text
+                                            } else {
+                                                format!("{author}: {text}")
+                                            }
+                                        }
+                                        jack_herdr::envelope::Verdict::Kept(line) => {
+                                            line.to_string()
+                                        }
+                                        jack_herdr::envelope::Verdict::Malformed => {
+                                            on_notice("herdr envelope with no usable `text`");
+                                            // The verdict still borrows `text`, so this arm is the
+                                            // one that must copy it.
+                                            text.clone()
+                                        }
+                                    };
                                     // T-12: every submitted prompt is appended to the history, so
                                     // Up/Down can walk it once the user is editing again. T-15: the
                                     // history keeps the PLACEHOLDER text the user saw, not the blob
