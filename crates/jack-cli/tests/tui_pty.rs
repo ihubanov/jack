@@ -14938,11 +14938,23 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
     let proj = out.join("projects").join("-work-demo");
     std::fs::create_dir_all(&proj).expect("project dir");
     let long = "deploy the staging cluster to the far east region";
-    for (id, title) in [
+    // The picker lists NEWEST FIRST (`sort_newest_first`: mtime descending, id ascending on a tie).
+    // Writing the three files in a tight loop is not enough to fix that order: whether the loop
+    // crosses a clock tick decides it — inside one tick every mtime ties and the id tie-break puts
+    // `aaaa` first, one tick later `cccc` is newest and carries the cursor instead. That is what
+    // redd main (pipelines 11836/11852, both at the "the cursor starts on the first session"
+    // assertion). The mtimes are therefore SET, newest to oldest, so the order is a property of the
+    // fixture rather than of how fast the loop ran. The claims below name rows absolutely on the
+    // strength of this.
+    let newest = std::time::SystemTime::now();
+    for (index, (id, title)) in [
         ("aaaa-1111", "the first session"),
         ("bbbb-2222", long),
         ("cccc-3333", "the third session"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let line = serde_json::json!({
             "type": "user",
             "cwd": "/work/demo",
@@ -14950,7 +14962,15 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
             "customTitle": title,
             "message": { "role": "user", "content": title },
         });
-        std::fs::write(proj.join(format!("{id}.jsonl")), format!("{line}\n")).expect("transcript");
+        let file = proj.join(format!("{id}.jsonl"));
+        std::fs::write(&file, format!("{line}\n")).expect("transcript");
+        let older = newest - std::time::Duration::from_secs(60 * (index as u64 + 1));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open transcript")
+            .set_modified(older)
+            .expect("pin the mtime");
     }
 
     // No `--no-guardrails` is passed to a subcommand (it is a top-level `-p`/interactive flag and
@@ -14962,9 +14982,22 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
         &["takeover", "session", "--root", out.to_str().unwrap()],
     );
 
+    // The first frame and the settled frame are not the same frame: `aaaa-1111` can already be on
+    // screen before the border and the cursor marker have been painted. Waiting only for a row id
+    // and then reading the cursor is the other half of the flake, so the wait is on the CURSOR
+    // sitting on the expected row — the same condition the assertion then reads, so the read can
+    // no longer race the paint.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("aaaa-1111")),
-        "the picker never drew its first session:\n{}",
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("aaaa-1111")
+                && grid.contains("bbbb-2222")
+                && grid.contains("cccc-3333")
+                && grid
+                    .lines()
+                    .any(|l| l.contains('\u{276f}') && l.contains("aaaa-1111"))
+        }),
+        "the picker never settled with its cursor on the newest session:\n{}",
         sess.grid_text()
     );
 
