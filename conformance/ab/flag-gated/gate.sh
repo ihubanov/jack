@@ -24,6 +24,18 @@ else
 fi
 
 echo
+echo "== freeze: the instrument must still be the one that was pre-registered"
+# Without this the corpus, the switches, the extractor, the thresholds and the protocol could all
+# be edited between a pre-registration and the run that is read against it, and every result
+# would be a rationalisation rather than a prediction. `pin.sh check` names the file that moved,
+# so a drift is a diagnosis and not just a red line.
+if ./pin.sh check; then
+  ok "instrument matches PIN.md"
+else
+  fail "the instrument drifted from PIN.md - re-freeze with ./pin.sh write if that was intended"
+fi
+
+echo
 echo "== fixture integrity"
 if python3 run_ab.py verify-fixture --all; then
   ok "fixtures validate"
@@ -77,16 +89,17 @@ echo "== #711 group invariant end to end: one treatment, moved whole, absent in 
 # disk exactly as `score` re-reads it before reporting anything.
 gi="$(mktemp -d)"
 trap 'rm -rf "$tmp1" "$tmp2" "$gi"' EXIT
-if python3 run_ab.py run --arm B --flag "JACK_COMPANION,JACK_COMPANION_MEMORY,JACK_COMPANION_STEER" \
+if python3 run_ab.py run --arm B --flag "JACK_COMPANION,JACK_COMPANION_MEMORY,JACK_COMPANION_STEER,JACK_COMPANION_INTERRUPT" \
       --fixture companion --jack /bin/true --out "$gi" --run-tag planned --seed 7 --dry-run >/dev/null; then
   if python3 - "$gi/companion/B/planned/env-diff.json" <<'PYDIFF'
 import json, sys
 diff = json.load(open(sys.argv[1]))["diff"]
-want = ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER"]
-sys.exit(0 if sorted(diff) == want else 1)
+want = ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER",
+        "JACK_COMPANION_INTERRUPT"]
+sys.exit(0 if sorted(diff) == sorted(want) else 1)
 PYDIFF
   then
-    ok "the dry run's env diff is exactly the three-switch group"
+    ok "the dry run's env diff is exactly the four-switch group"
   else
     fail "the dry run's env diff is not the group (a partial group measures something else)"
   fi

@@ -8,7 +8,7 @@ proves a companion switch reached the process.
 The design's read-out is §7 item 3: per-trial action counts by type, "the read-out that makes
 inertness impossible to report as 'no effect'". The counts are the two always-attached blocks
 `memory_duty` (`prefetches/hits/invalidations/misses`) and `companion_steer`
-(`advises/steers/suppressed`), attached on every CLI terminal emitter
+(`advises/steers/interrupts/suppressed`), attached on every CLI terminal emitter
 (`crates/jack-cli/src/turn.rs`, the `with_memory_duty`/`with_companion_steer` calls) and shaped in
 `crates/jack-tui/src/stream_json.rs`.
 
@@ -35,7 +35,7 @@ import os
 
 #: The block key in the frame -> the per-type counters the design reads out.
 COUNTERS = {
-    "companion_steer": ("advises", "steers", "suppressed"),
+    "companion_steer": ("advises", "steers", "interrupts", "suppressed"),
     "memory_duty": ("prefetches", "hits", "invalidations", "misses"),
 }
 

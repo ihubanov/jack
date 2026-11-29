@@ -52,10 +52,13 @@ SCHEMA = "jack.ab.flag-gated/1"
 #:
 #: Every arm before this one differed by exactly one variable, and that stays the common case. #711
 #: is the first arm whose two sides are "the whole companion" versus "none of it", and the companion
-#: is three switches in the tree BY DESIGN — S1 `JACK_COMPANION`, S2 `JACK_COMPANION_MEMORY` and S3
-#: `JACK_COMPANION_STEER` are separate on purpose so one stage's effect stays attributable
-#: (`docs/spec/dynmem/companion.md`). Switching one on alone would measure a stage against a
-#: companion that barely exists; the A/B the design asks for is S1+S2+S3 as ONE treatment.
+#: is four switches in the tree BY DESIGN — S1 `JACK_COMPANION`, S2 `JACK_COMPANION_MEMORY`, S3
+#: `JACK_COMPANION_STEER` and S4 `JACK_COMPANION_INTERRUPT` are separate on purpose so one stage's
+#: effect stays attributable (`docs/spec/dynmem/companion.md`). Switching one on alone would measure
+#: a stage against a companion that barely exists; the A/B the design asks for is S1-S4 as ONE
+#: treatment. S4 joined the group rather than getting an arm of its own because its whole claim is
+#: an ESCALATION of S3's triggers: a steer that was given and ignored. Measuring it against S1+S2+S3
+#: would be measuring it against the thing it escalates.
 #:
 #: A comma-joined name expresses that without a second CLI option, and it does NOT relax rule 1:
 #: the diff is still asserted, it is now asserted to EQUAL THE WHOLE GROUP. Rule 1 forbids a second
@@ -69,7 +72,12 @@ GROUP_SEP = ","
 # against. The group is spelled out in full so a reader of this tuple learns what "the companion"
 # is; `flags_of` is the one place that knows a name may be plural.
 COMPANION_FLAG_GROUP = GROUP_SEP.join(
-    ("JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER")
+    (
+        "JACK_COMPANION",
+        "JACK_COMPANION_MEMORY",
+        "JACK_COMPANION_STEER",
+        "JACK_COMPANION_INTERRUPT",
+    )
 )
 KNOWN_FLAGS = ("JACK_DYN_MEM_SUFFICIENCY_GATE", "JACK_SAGE_REPLACES", COMPANION_FLAG_GROUP)
 
@@ -1654,9 +1662,10 @@ def cmd_self_test(args):
     # The group is the first arm for which "one variable" means one *treatment* rather than one
     # env key. Both halves are asserted: the clean group is ACCEPTED (so the feature works at all),
     # and a half-applied group is REFUSED (so the acceptance is not simply weakened).
-    print("-- the #711 three-switch group")
-    t.eq("the group names exactly the three companion switches", flags_of(COMPANION_FLAG_GROUP),
-         ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER"])
+    print("-- the #711 four-switch group")
+    t.eq("the group names exactly the four companion switches", flags_of(COMPANION_FLAG_GROUP),
+         ["JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER",
+          "JACK_COMPANION_INTERRUPT"])
     t.eq("a single name is a one-element group", flags_of("JACK_SAGE_REPLACES"),
          ["JACK_SAGE_REPLACES"])
     t.eq("the group is in KNOWN_FLAGS so it is scrubbed too", COMPANION_FLAG_GROUP in KNOWN_FLAGS, True)
@@ -1667,6 +1676,7 @@ def cmd_self_test(args):
         "JACK_COMPANION": "1",
         "JACK_COMPANION_MEMORY": "1",
         "JACK_COMPANION_STEER": "1",
+        "JACK_COMPANION_INTERRUPT": "1",
     }
     ga, gb, gdiff = build_arm_envs(gbase, COMPANION_FLAG_GROUP, "B")
     t.eq("every group member is scrubbed from the control", [k for k in ga if k.startswith("JACK_")], [])

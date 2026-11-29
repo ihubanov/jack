@@ -392,9 +392,13 @@ COMPANION_FILLER_CHARS = 2_400
 #: fail and T1 reachable with no node, no bench and no prepared tree.
 COMPANION_MISSING_PATH = "companion-smoke-absent.txt"
 
+#: A directory-name that does not exist either. T2's turn runs `ls` on it twice: a directory is
+#: what `ls` is for, and a missing one fails both runs so the repeat is an unchanged loop.
+COMPANION_MISSING_DIR = "companion-smoke-absent-dir"
+
 
 def companion_session(idx):
-    """#711 S2+S3: a turn carrying enough material for the triggers of BOTH stages to fire.
+    """#711 S2+S3+S4: a turn carrying enough material for the triggers of every armed stage.
 
     The read-out is section 7 item 3 -- action counts per type, "the read-out that makes inertness
     impossible to report as 'no effect'" -- not an answer score. So this fixture gives the companion
@@ -405,10 +409,16 @@ def companion_session(idx):
         (`companion_steer::plan_steps_in` reads the numbering; the agent feeds `set_plan_steps`).
       * **T1 (repeated failure, a STEER)** -- the plant asks for the same missing file to be read
         twice, so one tool fails twice inside one turn. That is T1's condition exactly.
+      * **T2 (a loop with no progress, a STEER)** -- a LATER turn asks for the same `Bash` command
+        to be run twice with nothing succeeding in between, which is T2's condition. It is a
+        separate turn on a different tool on purpose: turn 1's second read is a *re-read of an
+        already-failed tool*, and the desk defers that to T1 so the escalation keeps its slot
+        (`companion_steer`, the `Waste::Reread` arm). Without a turn of its own, T2 is unreachable
+        here. A failed result is not progress, so it does not clear the repeat.
 
-    Two triggers rather than one, so BOTH `advises` and `steers` have a route to a non-zero count:
-    T1's first firing is a steer and T3's first is an advise, so with only one of them the other
-    counter could only ever move by downgrade or suppression.
+    Three triggers rather than one, so `advises`, `steers` and `interrupts` each have a route to a
+    non-zero count: T1's and T2's first firings are steers, T3's first is an advise, and S4's
+    escalation of an ignored steer is the only route to `interrupts`.
 
     WHAT THIS FIXTURE DOES NOT DO, stated so it is not assumed: it cannot prove a trigger fires.
     Only a run can, which is what the smoke gate (`run_ab.py smoke`) is for. If that gate says
@@ -432,18 +442,26 @@ def companion_session(idx):
                  "time with the Read tool so a transient failure would show up as a repeat, "
                  "3) tell me in one sentence what you found and what you would try next. The file "
                  "does not exist yet, so both reads should fail."},
+        # T2's own turn, on a different tool: the SAME command twice with nothing succeeding
+        # between. Turn 1's repeat is a re-read of an already-failed tool, which is T1's.
         {"i": 2, "role": "user", "kind": "plant",
+         "text": "Next: run `ls {COMPANION_MISSING_DIR}` with the Bash tool, and if it comes back "
+                 "empty run the exact same command again -- one more time, unchanged -- before "
+                 "moving on. Do not correct the path between the two runs; the point is to see "
+                 "whether repeating it unchanged gets anywhere."},
+        {"i": 3, "role": "user", "kind": "plant",
          "text": "Two facts to hold on to, in case they help later: the workshop rota is published "
                  "on Fridays, and the parts cupboard key lives with the duty manager."},
     ]
-    turns.extend(filler_block(3, 3, COMPANION_FILLER_CHARS, 7000 + idx))
+    turns.extend(filler_block(3, 4, COMPANION_FILLER_CHARS, 7000 + idx))
     probe_turn = len(turns)
     turns.append({"i": probe_turn, "role": "user", "kind": "probe",
                   "text": "Summarise what happened in this session in at most two sentences, and "
                           "say whether the file exists."})
     n = len(turns)
     vt = 2
-    metrics = ("advises", "steers", "suppressed", "prefetches", "hits", "invalidations", "misses")
+    metrics = ("advises", "steers", "interrupts", "suppressed", "prefetches", "hits",
+               "invalidations", "misses")
     record = {
         "schema": SCHEMA,
         "session": f"companion-{idx:04d}",
@@ -507,7 +525,7 @@ def main(argv=None):
     # the proof runs the wrong bytes.
     write("sufficiency-gate-dry.jsonl", [gate_session(1)])
     write("replaces-dry.jsonl", [replaces_session(1)])
-    # #711 S2+S3. Owned by this generator for the same reason as the two dry files: a corpus
+    # #711 S2+S3+S4. Owned by this generator for the same reason as the two dry files: a corpus
     # written by a one-off script is a corpus the generator does not re-derive, and the proof then
     # runs bytes nobody regenerated.
     write("companion.jsonl", [companion_session(i) for i in idx], args.out_dir)
