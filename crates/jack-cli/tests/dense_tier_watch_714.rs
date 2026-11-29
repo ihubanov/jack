@@ -149,10 +149,7 @@ fn run_once(name: &str, dense: bool) -> String {
             .env_remove("JACK_EMBED_API_KEY");
     }
 
-    let out = command
-        .current_dir(&home)
-        .output()
-        .expect("run jack -p");
+    let out = command.current_dir(&home).output().expect("run jack -p");
     assert!(
         out.status.success(),
         "the turn must complete so the session-end line is reached; stderr: {}",

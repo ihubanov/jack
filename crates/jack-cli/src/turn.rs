@@ -1730,7 +1730,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // line rather than a row of zeroes reading as a tier that ran and did nothing. Logged
             // before the `#661` total line below, because that one is meant to be the last line this
             // driver writes.
-            prep.dense_exit.emit_once(prep.dense_exit_store.dense_exit_summary());
+            prep.dense_exit
+                .emit_once(prep.dense_exit_store.dense_exit_summary());
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
@@ -2385,7 +2386,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #714: the dense tier's counters, once per session and only when the switch is on. Same
     // contract as the other two drivers. This is the path the benchmark takes, so the line has to be
     // here or the arm's own runs would be the one place it never appears.
-    prep.dense_exit.emit_once(prep.dense_exit_store.dense_exit_summary());
+    prep.dense_exit
+        .emit_once(prep.dense_exit_store.dense_exit_summary());
     if relay_abandoned {
         ExitCode::from(1)
     } else {

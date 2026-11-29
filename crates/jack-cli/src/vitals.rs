@@ -1924,10 +1924,18 @@ mod tests {
     fn the_dense_row_skips_with_the_switch_off_even_if_a_tier_is_live() {
         let check = dense_tier_engaged(false, true, Some(inert_stats(0)));
         assert_eq!(check.level, Level::Skip);
-        assert!(check.evidence.contains("JACK_TRANSCRIPT_DENSE"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("JACK_TRANSCRIPT_DENSE"),
+            "{}",
+            check.evidence
+        );
         // The counters are NOT repeated: with the switch off they describe a tier the operator
         // never armed, so a row of zeroes here would read as a measured fault.
-        assert!(!check.evidence.contains("jack-transcript-dense:"), "{}", check.evidence);
+        assert!(
+            !check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Switch on, embedder unset ⇒ FAIL: no tier can EVER be built, so the switch alone is a
@@ -1936,7 +1944,11 @@ mod tests {
     fn armed_with_no_embedder_fails_because_no_tier_can_be_built() {
         let check = dense_tier_engaged(true, false, None);
         assert_eq!(check.level, Level::Fail);
-        assert!(check.evidence.contains("no embedder is configured"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("no embedder is configured"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Switch on, embedder set, no live tier yet (a fresh `jack vitals`) ⇒ SKIP, never PASS: the
@@ -1955,7 +1967,11 @@ mod tests {
         stats.hybrid_recalls = 3;
         let check = dense_tier_engaged(true, true, Some(stats));
         assert_eq!(check.level, Level::Pass);
-        assert!(check.evidence.contains("3 fused ranking"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("3 fused ranking"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Registered but untouched ⇒ SKIP, so the first prompt is not warned at.
@@ -1964,7 +1980,11 @@ mod tests {
         let stats = jack_core::transcript_dense::DenseSnapshot::default();
         let check = dense_tier_engaged(true, true, Some(stats));
         assert_eq!(check.level, Level::Skip);
-        assert!(check.evidence.contains("not yet exercised"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("not yet exercised"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Refresh failures with NO backfills ⇒ FAIL, and the fix points at the embedder, because no
@@ -1997,9 +2017,22 @@ mod tests {
     fn looking_without_fusing_warns_and_shows_the_counters() {
         let check = dense_tier_engaged(true, true, Some(inert_stats(0)));
         assert_eq!(check.level, Level::Warn);
-        assert!(check.evidence.contains("jack-transcript-dense:"), "{}", check.evidence);
-        for field in ["looks=", "hybrid_recalls=0", "bm25_fallbacks=", "backfills="] {
-            assert!(check.evidence.contains(field), "{field} missing: {}", check.evidence);
+        assert!(
+            check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
+        for field in [
+            "looks=",
+            "hybrid_recalls=0",
+            "bm25_fallbacks=",
+            "backfills=",
+        ] {
+            assert!(
+                check.evidence.contains(field),
+                "{field} missing: {}",
+                check.evidence
+            );
         }
     }
 

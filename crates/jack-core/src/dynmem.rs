@@ -2015,7 +2015,8 @@ mod tests {
     /// test's feet.
     fn dense_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Put `JACK_TRANSCRIPT_DENSE` wherever a test wants it, restoring the previous value on drop.
@@ -2127,13 +2128,21 @@ mod tests {
 
         // No vector ⇒ the search ran on BM25 alone.
         let _ = reader.search_transcript(None, "alpha deploy port", 5);
-        assert_eq!(tier.stats().bm25_fallbacks, 1, "a sparse search is a fallback");
+        assert_eq!(
+            tier.stats().bm25_fallbacks,
+            1,
+            "a sparse search is a fallback"
+        );
         assert_eq!(tier.stats().hybrid_recalls, 0, "and not a hybrid one");
 
         // A vector ⇒ the dense ranking was fused.
         let _ = reader.search_transcript(Some(&[1.0, 0.0]), "alpha deploy port", 5);
         assert_eq!(tier.stats().hybrid_recalls, 1, "a fused search is hybrid");
-        assert_eq!(tier.stats().bm25_fallbacks, 1, "the earlier one still counts");
+        assert_eq!(
+            tier.stats().bm25_fallbacks,
+            1,
+            "the earlier one still counts"
+        );
     }
 
     /// (b) Switch ON ⇒ exactly one line, even when the session-end site runs twice.
@@ -2157,10 +2166,7 @@ mod tests {
             std::process::id()
         );
         let line = DenseExitLine::default();
-        assert!(
-            line.emit_once(Some(marker.clone())),
-            "the first end writes"
-        );
+        assert!(line.emit_once(Some(marker.clone())), "the first end writes");
         assert!(
             !line.emit_once(Some(marker.clone())),
             "the second end must write nothing"
