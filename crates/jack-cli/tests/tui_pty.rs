@@ -15745,3 +15745,49 @@ fn gate121_an_enter_mid_paste_is_text_not_submit() {
         sess.grid_text()
     );
 }
+
+/// GATE 122 (#718) — the OPERATOR'S OWN repro: `herdr pane send-text`, which writes the brief as
+/// LITERAL bytes with no bracketed wrapper, so it arrives as one `Event::Key` per character rather
+/// than as one `Event::Paste`. That is the shape the issue measured at 15:09:16 and 15:25:57, and
+/// the one the bracketed gates above cannot cover.
+///
+/// The issue's own timing: a 7 s pause after the paste (what the harness's caller waits), then
+/// Enter. Pre-fix the queue still holds a thousand-odd keys at that point, every one of them
+/// paying a full repaint, so the Enter lands behind them and the brief stays on the prompt line.
+/// The gate therefore bounds the submit tightly rather than merely waiting it out.
+#[test]
+fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // `head -c 2300 /dev/urandom | base64 -w0` is the issue's payload; base64-alphabet filler is
+    // the same shape without depending on urandom.
+    let payload = paste_payload(2300, "LITERAL718");
+    sess.send(payload.as_bytes());
+    std::thread::sleep(Duration::from_secs(7));
+    let landed = paste_landed(&sess, &payload);
+    assert!(
+        landed,
+        "#718: after the issue's own 7 s pause the brief was still landing — the key queue had \
+         not drained, which is the stall. composer row = {:?}",
+        sess.composer_row()
+    );
+    let started = std::time::Instant::now();
+    sess.send(b"\r");
+    assert!(
+        submit_within(&sess, 3, &payload),
+        "the Enter after a literal 2.3 kB send-text was swallowed for {:#?} — the issue's bar is \
+         well under 1 s (#718). composer row = {:?}",
+        started.elapsed(),
+        sess.composer_row()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(USER_LABEL)),
+        "the composer cleared but no turn was rendered:\n{}",
+        sess.grid_text()
+    );
+}
