@@ -48,11 +48,24 @@ fn jack_interactive(envs: &[(&str, &str)], unset: &[&str]) -> (Option<i32>, Vec<
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&scratch).expect("scratch config home");
+    // #713: `TMPDIR` is isolated too, per call. It is the root the session's own scratch leaf hangs
+    // off (`jack_core::scratch`), and the root the start-time sweep scans (`gc::real_temp_root`). A
+    // session start sweeps scratch leaves left by dead sessions and prints
+    // `jack: reclaimed N scratch directories...` when it reclaims any, so on a runner still holding
+    // a previous job's dead leaves the notice was printed in front of the message under test.
+    // Pinned to a fresh empty root here, nothing is stale, so the sweep stays silent and the notice
+    // cannot appear for reasons that have nothing to do with this binary.
+    //
+    // Deliberately NOT `env_remove("TMPDIR")`: removing it makes the child fall back to `/tmp`,
+    // which is exactly the shared root carrying the litter -- that is the bug, not the fix.
+    let tmp = scratch.join("tmp");
+    std::fs::create_dir_all(&tmp).expect("scratch temp root");
     let cwd = std::env::current_dir().expect("cwd");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
         .env("JACK_CONFIG_DIR", &scratch)
         .env("HOME", &scratch)
+        .env("TMPDIR", &tmp)
         .current_dir(&cwd)
         .status()
         .expect("run jack --trust-workspace");
@@ -62,6 +75,7 @@ fn jack_interactive(envs: &[(&str, &str)], unset: &[&str]) -> (Option<i32>, Vec<
     // A deterministic environment: never inherit a gateway variable from the test runner.
     cmd.env("JACK_CONFIG_DIR", &scratch)
         .env("HOME", &scratch)
+        .env("TMPDIR", &tmp)
         .env_remove("JACK_BASE_URL")
         .stdin(Stdio::null());
     for k in unset {
@@ -107,10 +121,20 @@ fn no_terminal_init_when_provider_cannot_be_resolved() {
 }
 
 /// GATE: the message text is pinned, and it names Jack's own variable as the fix.
+///
+/// #713: the message is asserted by CONTAINMENT, not equality. With `TMPDIR` isolated the startup
+/// reclaim is silent, but a session start may legitimately print other notices -- an exact match
+/// would pin this gate to the whole of stderr, including text it does not own. The bytes of the
+/// message stay pinned exactly, in `EXPECTED_MSG`, so a wording change still fails here, and it must
+/// END the stream: that keeps the ordered guarantee this gate exists for -- the diagnostic is the
+/// last thing said, not buried under later chatter, with no frame painted after it.
 #[test]
 fn provider_failure_message_names_jack_base_url() {
     let (_, _, stderr) = jack_interactive(&[], &[]);
-    assert_eq!(stderr, EXPECTED_MSG, "the pinned first-run message");
+    assert!(
+        stderr.ends_with(EXPECTED_MSG),
+        "the pinned first-run message must close stderr: {stderr:?}"
+    );
     assert!(
         stderr.contains("JACK_BASE_URL"),
         "the message must name Jack's own variable: {stderr:?}"
