@@ -407,6 +407,8 @@ impl Script {
                 2 => always_fail("toolu-s4-past-2", 2),
                 3 => missing_read("toolu-s4-past-3"),
                 4 => always_fail("toolu-s4-past-4", 3),
+                _ => text_turn(ANSWER),
+            },
             // 0 reads a real path, 1 reads it AGAIN with nothing written — the re-read T2 exists
             // for, and the steer fires on 1. 2 answers.
             Self::RereadUnchanged => match i {
