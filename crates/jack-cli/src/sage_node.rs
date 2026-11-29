@@ -1058,7 +1058,12 @@ fn payload_pid(wrapper: u64) -> Option<u32> {
     // starts after the LAST `)`. Parent pid is field 4, i.e. token 1 of that tail.
     let parent_of = |pid: u64| -> Option<u32> {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        raw.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+        raw.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
     };
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut found = Vec::new();
@@ -7854,14 +7859,7 @@ fn node_scope_command(payload: &Command, _home: &Path, unit: &str) -> Option<Com
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| NODE_SCOPE_OOM_POLICY.to_string());
-    let mut command = scope_command(
-        payload,
-        &bin,
-        unit,
-        &cap,
-        &oom,
-        oom_policy_supported(),
-    );
+    let mut command = scope_command(payload, &bin, unit, &cap, &oom, oom_policy_supported());
     if let Some(dir) = inferred_xdg_runtime_dir() {
         command.env("XDG_RUNTIME_DIR", dir);
     }
@@ -9111,9 +9109,21 @@ mod tests {
             Some(std::ffi::OsStr::new("/run/user/1000")),
             "with no bus variable at all the path must be supplied"
         );
-        assert_eq!(infer_runtime_dir(true, false, true, dir), None, "XDG already set");
-        assert_eq!(infer_runtime_dir(false, true, true, dir), None, "bus address already set");
-        assert_eq!(infer_runtime_dir(false, false, false, dir), None, "no such directory");
+        assert_eq!(
+            infer_runtime_dir(true, false, true, dir),
+            None,
+            "XDG already set"
+        );
+        assert_eq!(
+            infer_runtime_dir(false, true, true, dir),
+            None,
+            "bus address already set"
+        );
+        assert_eq!(
+            infer_runtime_dir(false, false, false, dir),
+            None,
+            "no such directory"
+        );
     }
 
     /// The version read is one line of `systemctl --version`; the parse is `nth(1)`, so the test
@@ -9123,7 +9133,13 @@ mod tests {
     #[cfg(unix)]
     fn the_systemd_version_parses_the_major_of_the_real_banner() {
         let parse = |banner: &str| -> Option<u32> {
-            banner.lines().next()?.split_whitespace().nth(1)?.parse().ok()
+            banner
+                .lines()
+                .next()?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
         };
         assert_eq!(parse("systemd 249 (249.11-0ubuntu3.16)"), Some(249));
         assert_eq!(parse("systemd 252 (252.38-1~deb12u1)"), Some(252));
@@ -9186,15 +9202,27 @@ mod tests {
         );
         // The install id leads every name, and is the part that separates two installs — the
         // per-start stamp is appended, so it must not displace it.
-        let id = format!("{NODE_SCOPE_UNIT_PREFIX}-{:016x}-", install_id(Path::new("/home/u/.jack/sage")));
-        assert!(a.starts_with(&id), "the install id must lead the name, got {a}");
-        assert!(b.starts_with(&id.replace(
-            &format!("{:016x}", install_id(Path::new("/home/u/.jack/sage"))),
-            &format!("{:016x}", install_id(Path::new("/home/u/.jack-other/sage")))
-        )), "the other install must carry its OWN id, got {b}");
+        let id = format!(
+            "{NODE_SCOPE_UNIT_PREFIX}-{:016x}-",
+            install_id(Path::new("/home/u/.jack/sage"))
+        );
+        assert!(
+            a.starts_with(&id),
+            "the install id must lead the name, got {a}"
+        );
+        assert!(
+            b.starts_with(&id.replace(
+                &format!("{:016x}", install_id(Path::new("/home/u/.jack/sage"))),
+                &format!("{:016x}", install_id(Path::new("/home/u/.jack-other/sage")))
+            )),
+            "the other install must carry its OWN id, got {b}"
+        );
         // Per start, not per run: two names for one root differ, so a stopped unit's name is free.
         let again = node_scope_unit_name(Path::new("/home/u/.jack/sage"));
-        assert_ne!(again, a, "a new start must take a fresh unit name, got {again}");
+        assert_ne!(
+            again, a,
+            "a new start must take a fresh unit name, got {again}"
+        );
     }
 
     /// #436 S1: Jack does not spawn or pre-configure the reranker any more. It sets NO
