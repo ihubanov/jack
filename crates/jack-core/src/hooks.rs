@@ -426,7 +426,7 @@ fn shell_single_quote(text: &str) -> String {
 ///
 /// **Expansion is quote-aware (#715).** The old shape always emitted a single-quoted path, which is
 /// right for a bare word but wrong the moment the author quotes the variable themselves — the
-/// common `bash "${CLAUDE_PLUGIN_ROOT}/hooks/x.sh"` became `bash "'/root'/hooks/x.sh"`, one word
+/// common `bash "<root-var>/hooks/x.sh"` became `bash "'/root'/hooks/x.sh"`, one word
 /// carrying two literal quotes, so `/bin/sh` exited 127 and the guard did nothing. Here an
 /// occurrence inside an author-quoted word emits the **bare path text** (the surrounding quotes
 /// already make it one word), and only an unquoted occurrence gets the `'root'` form. Either way
