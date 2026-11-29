@@ -406,8 +406,10 @@ impl AgentTranscript {
             return;
         }
         // The production renderer (T-29); `render_markdown` is `#[cfg(test)]`-only. The agent
-        // view keeps no block cache by design, so hand it a throwaway one.
-        let body = render_markdown_cached(message, theme, &mut MarkdownCache::default());
+        // view keeps no block cache by design, so hand it a throwaway one. The width is the fold
+        // budget the rows are drawn at (#717): a table must fit the same pane its prose folds in.
+        let body =
+            render_markdown_cached(message, theme, fold_budget, &mut MarkdownCache::default());
         if body.is_empty() {
             return;
         }
@@ -3006,9 +3008,13 @@ impl<B: Backend> TuiUi<B> {
         // Scope the theme/cache guards so no transcript or draw lock is taken while they are
         // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
         let theme = self.theme.lock().unwrap().clone();
+        // #717: tables fit the pane, so the renderer needs the same content width the rows fold
+        // at. Read before the cache guard — `answer_fold_budget` takes its own lock, and the
+        // file's order puts it outside the cache.
+        let available = self.answer_fold_budget();
         let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
-            render_markdown_cached(message, &theme, &mut cache)
+            render_markdown_cached(message, &theme, available, &mut cache)
         };
         if lines.is_empty() {
             return;
@@ -6402,17 +6408,32 @@ fn header_clock(pinned: Option<&str>) -> String {
 /// Test-only since **T-29**: the renderer always goes through [`render_markdown_cached`] so an
 /// in-flight message reuses its block cache; this wrapper exists so tests can render once without
 /// carrying a cache.
+///
+/// `available` is the pane width the table must fit (#717); a test that does not care about
+/// tables passes [`tool_render::ROW_WRAP`], the width a table was implicitly drawn at before.
 #[cfg(test)]
 fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
-    render_markdown_cached(text, theme, &mut MarkdownCache::default())
+    render_markdown_cached(
+        text,
+        theme,
+        tool_render::ROW_WRAP,
+        &mut MarkdownCache::default(),
+    )
 }
 
 /// The cached renderer (**T-29**), with a caller-owned block cache. It keeps one
 /// [`MarkdownCache`] across the re-renders of an in-flight message; a standalone call gets a
 /// throwaway cache, so its output is unchanged.
+///
+/// `available` is the width the pane will draw at, and only a table consumes it (#717): a table is
+/// aligned against its own cells, so it cannot be left to the transcript's line wrapper the way
+/// prose is, and it has to know the width to fit itself. It is in the table's cache key, so a
+/// RESIZE re-renders the block (a table cached at 160 and reused at 60 would keep overflowing) while
+/// every non-table block — which the width cannot change — still hits.
 fn render_markdown_cached(
     text: &str,
     theme: &Theme,
+    available: usize,
     cache: &mut MarkdownCache,
 ) -> Vec<Line<'static>> {
     // T-28 (spec §6.1 `hasMarkdownSyntax`): a fast path that skips the block lexer and the inline
@@ -6473,15 +6494,16 @@ fn render_markdown_cached(
                 i += 1;
             }
             // T-29: a table's rows are aligned **against each other**, so the block — not the row
-            // — is the cache unit.
+            // — is the cache unit. #717: the width is part of the key too, or a table cached at
+            // 160 columns would be replayed unchanged into a 60-column pane and overflow again.
             let source = lines[header..i].join("\n");
-            let key = format!("table\u{1f}{source}");
+            let key = format!("table\u{1f}{available}\u{1f}{source}");
             let block = cache.get_or_render(key, || {
                 let mut rows = vec![table_cells(lines[header])];
                 for line in &lines[header + 2..i] {
                     rows.push(table_cells(line));
                 }
-                render_table(&rows)
+                render_table(&rows, available, theme)
             });
             out.extend(block);
             continue;
@@ -6891,33 +6913,174 @@ fn table_cells(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Draw table `rows` (header first) as aligned, bordered columns.
-fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
+/// The narrowest a column's TEXT is ever squeezed, in display columns.
+///
+/// Below about this a column holds one or two characters per screen row and the grid stops being
+/// easier to read than a list, which is what the stacked fallback is for.
+const MIN_COL: usize = 4;
+
+/// The display width of a span run: what the cells actually OCCUPY. A wide character (an em dash,
+/// a CJK glyph) is two columns and the box glyphs are one, where `chars().count()` counted both
+/// as one — the misalignment the operator saw.
+fn spans_width(spans: &[Span<'static>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+/// The display width of one character, measured the way [`Span::width`] measures a span so a cell's
+/// fold and its measurement cannot disagree about an em dash. ASCII is the common case and cannot
+/// be wide, so it skips the allocation.
+fn char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else {
+        Span::raw(ch.to_string()).width()
+    }
+}
+
+/// Fold one cell's spans to `width` **display columns**, so a cell too long for its column wraps
+/// inside it while the bars stay flat.
+///
+/// [`fold_answer_spans`] breaks by `char` count, which is right for a prose row (the paragraphs are
+/// then folded again by the same measure) but wrong for a table cell: the column was measured in
+/// display columns, so an em dash counted as one would be given one column and drawn in two, and
+/// the row would push its right-hand bar out of line. This folds on the measure the column was
+/// computed from. It keeps the same word-boundary preference, so a cell still breaks between words
+/// where one is available; a single character wider than the whole column gets a row of its own
+/// rather than being sliced.
+fn fold_cell_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for span in spans {
+        chars.extend(span.content.chars().map(|ch| (ch, span.style)));
+    }
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut start = 0usize;
+    loop {
+        // How far the row can run from `start` before it reaches the column edge.
+        let mut used = 0usize;
+        let mut fit = start;
+        while fit < chars.len() && used + char_width(chars[fit].0) <= width {
+            used += char_width(chars[fit].0);
+            fit += 1;
+        }
+        if fit >= chars.len() {
+            rows.push(styled_run(&chars[start..]));
+            break;
+        }
+        // Overflows: break at the last whitespace at or before the edge (the whitespace run is
+        // consumed, as in prose), else hard-break at the edge. `fit == start` means even one
+        // character is wider than the column, so it takes a row alone rather than looping.
+        match (start..fit.max(start + 1))
+            .rev()
+            .find(|&i| chars[i].0.is_whitespace())
+        {
+            Some(i) => {
+                rows.push(styled_run(&chars[start..i]));
+                let mut next = i;
+                while next < chars.len() && chars[next].0.is_whitespace() {
+                    next += 1;
+                }
+                start = next;
+            }
+            None => {
+                let end = if fit > start { fit } else { start + 1 };
+                rows.push(styled_run(&chars[start..end]));
+                start = end;
+            }
+        }
+        if start >= chars.len() {
+            break;
+        }
+    }
+    rows
+}
+
+/// Draw table `rows` (header first) as aligned, bordered columns that FIT `available` columns.
+///
+/// The table used to be as wide as its longest cell whatever the pane, so any long cell pushed the
+/// borders past the edge and the transcript's own wrapper then folded them onto several rows —
+/// bars under bars, cell text spilling across the gaps, the third header landing under the first.
+/// A table is aligned *internally*, so nothing but this function can fold it without destroying
+/// that alignment; it therefore does the fitting itself:
+///
+/// * columns are measured on the **rendered** cell (inline markdown applied) in **display**
+///   columns, so `**bold**` is measured as `bold` and an em dash as two cells;
+/// * a table wider than the pane shrinks its columns **proportionally**, never below [`MIN_COL`],
+///   and the leftover cells go back to the columns that still want them;
+/// * a cell too wide for its column is **wrapped inside that column**, so one table row becomes
+///   several screen rows and every one of them repeats the bars level with its neighbours;
+/// * a pane too narrow to give every column even [`MIN_COL`] falls back to the stacked
+///   `Header: value` form — a grid two characters wide is not worth preserving.
+fn render_table(rows: &[Vec<String>], available: usize, theme: &Theme) -> Vec<Line<'static>> {
     if rows.is_empty() {
         return Vec::new();
     }
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return Vec::new();
+    }
+    // Each column spends a border cell on its left, the closing border spends one more, and every
+    // cell is padded by one space on each side. What survives is the room the text may occupy.
+    let overhead = cols.saturating_mul(3).saturating_add(1);
+    let Some(budget) = available.checked_sub(overhead) else {
+        return render_table_stacked(rows, available, theme);
+    };
+    if budget < cols.saturating_mul(MIN_COL) {
+        return render_table_stacked(rows, available, theme);
+    }
+    // Render every cell once, up front: the same spans are measured here and drawn below, so a
+    // cell cannot be measured as one thing and painted as another.
+    let rendered: Vec<Vec<Vec<Span<'static>>>> = rows
+        .iter()
+        .map(|row| {
+            (0..cols)
+                .map(|c| {
+                    row.get(c)
+                        .map(|text| inline_spans(text, theme))
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
     let mut widths = vec![0usize; cols];
-    for row in rows {
+    for row in &rendered {
         for (c, cell) in row.iter().enumerate() {
-            widths[c] = widths[c].max(cell.chars().count());
+            widths[c] = widths[c].max(spans_width(cell));
         }
+    }
+    if widths.iter().sum::<usize>() > budget {
+        widths = fit_widths(&widths, budget);
     }
     let mut out = Vec::new();
     out.push(Line::from(table_rule(
         &widths, '\u{250c}', '\u{252c}', '\u{2510}',
     )));
-    for (ri, row) in rows.iter().enumerate() {
-        let mut cells: Vec<String> = Vec::with_capacity(cols);
-        for (c, width) in widths.iter().enumerate() {
-            let cell = row.get(c).map(String::as_str).unwrap_or("");
-            let pad = width.saturating_sub(cell.chars().count());
-            cells.push(format!(" {cell}{} ", " ".repeat(pad)));
+    for (ri, row) in rendered.iter().enumerate() {
+        // Wrap each cell inside its OWN column: a row may become several screen rows, and each of
+        // them repeats every bar, so the columns stay under each other however tall a cell gets.
+        let wrapped: Vec<Vec<Vec<Span<'static>>>> = row
+            .iter()
+            .zip(&widths)
+            .map(|(cell, w)| fold_cell_spans(cell, *w))
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..height {
+            let mut spans = vec![Span::raw("\u{2502}")];
+            for (c, w) in widths.iter().enumerate() {
+                let empty: Vec<Span<'static>> = Vec::new();
+                let cell = wrapped
+                    .get(c)
+                    .and_then(|lines| lines.get(line))
+                    .unwrap_or(&empty);
+                spans.push(Span::raw(" "));
+                spans.extend(cell.iter().cloned());
+                spans.push(Span::raw(
+                    " ".repeat((w + 1).saturating_sub(spans_width(cell))),
+                ));
+                spans.push(Span::raw("\u{2502}"));
+            }
+            out.push(Line::from(spans));
         }
-        out.push(Line::from(format!(
-            "\u{2502}{}\u{2502}",
-            cells.join("\u{2502}")
-        )));
         if ri == 0 {
             out.push(Line::from(table_rule(
                 &widths, '\u{251c}', '\u{253c}', '\u{2524}',
@@ -6928,6 +7091,115 @@ fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
         &widths, '\u{2514}', '\u{2534}', '\u{2518}',
     )));
     out
+}
+
+/// Shrink `natural` until it sums to at most `budget`, proportionally and never past [`MIN_COL`].
+///
+/// The caller has already established that `natural.len() * MIN_COL <= budget`, so an allocation
+/// exists; this finds one that is fair (every column gives up roughly the same proportion) rather
+/// than starving whichever column happened to be measured first. The proportional pass floors, so
+/// the leftover cells are then handed back widest-first — a grid that stopped a few cells short of
+/// the pane would waste exactly the room it was trying to use. The clamp UP to [`MIN_COL`] is what
+/// makes a final trim necessary: with very skewed widths (`[100, 1]`) the narrow column is raised
+/// above its share and the sum can land back OVER the budget, so anything still over is taken from
+/// the widest columns again, down to the floor.
+fn fit_widths(natural: &[usize], budget: usize) -> Vec<usize> {
+    let total: usize = natural.iter().sum();
+    let mut out: Vec<usize> = natural
+        .iter()
+        .map(|n| n.saturating_mul(budget).checked_div(total).unwrap_or(0))
+        .collect();
+    for (w, n) in out.iter_mut().zip(natural) {
+        // A column narrower than the minimum cannot be clamped INTO that range, so the ceiling is
+        // widened to the floor rather than left inverted.
+        *w = (*w).clamp(MIN_COL, (*n).max(MIN_COL));
+    }
+    // The clamp may have overshot; give the excess back from the widest columns, never below the
+    // floor (the caller guaranteed `len() * MIN_COL <= budget`, so this always terminates).
+    let mut used: usize = out.iter().sum();
+    while used > budget {
+        let Some(i) = (0..out.len())
+            .filter(|&i| out[i] > MIN_COL)
+            .max_by_key(|&i| out[i])
+        else {
+            break;
+        };
+        out[i] -= 1;
+        used -= 1;
+    }
+    let mut used: usize = out.iter().sum();
+    while used < budget {
+        let mut best: Option<usize> = None;
+        for (i, (w, n)) in out.iter().zip(natural).enumerate() {
+            if w < n && best.is_none_or(|b| out[b] < *w) {
+                best = Some(i);
+            }
+        }
+        match best {
+            Some(i) => {
+                out[i] += 1;
+                used += 1;
+            }
+            // Every column is at its natural width already: the table simply does not need the
+            // whole pane.
+            None => break,
+        }
+    }
+    out
+}
+
+/// The fallback for a pane that cannot hold a grid: one `Header: value` block per body row.
+///
+/// This is the shape that still reads when a table has more columns than the width can serve — the
+/// data and its header stay together, wrapped like any other prose, instead of a grid squeezed to
+/// slivers.
+fn render_table_stacked(
+    rows: &[Vec<String>],
+    available: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = available.max(MIN_COL);
+    let Some((headers, body)) = rows.split_first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    // A header-only table has no body to attach to, so the headers stand alone as a list.
+    if body.is_empty() {
+        for cell in headers {
+            out.extend(stacked_lines(None, cell, width, theme));
+        }
+        return out;
+    }
+    for row in body {
+        if !out.is_empty() {
+            out.push(Line::from(""));
+        }
+        for (c, cell) in row.iter().enumerate() {
+            out.extend(stacked_lines(headers.get(c), cell, width, theme));
+        }
+    }
+    out
+}
+
+/// One `Header: value` pair, wrapped at `width` display columns.
+fn stacked_lines(
+    header: Option<&String>,
+    cell: &str,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    // The header is rendered inline like the rest of the cell text, so `**bold**` in a header is
+    // styled here exactly as it is in the grid.
+    if let Some(header) = header.filter(|h| !h.trim().is_empty()) {
+        spans.extend(inline_spans(header, theme));
+        spans.push(Span::raw(": "));
+    }
+    spans.extend(inline_spans(cell, theme));
+    fold_cell_spans(&spans, width)
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
 /// A horizontal table rule spanning `widths` (each column padded by the cell's two side spaces).
@@ -10344,25 +10616,278 @@ mod tests {
         // A heading, a fence (the expensive block), and a prose tail — no blank lines, so each
         // block is distinct and a cold render is exactly one miss per block.
         let first = "# Title\n```rust\nfn a() { 1 }\n```\ntail";
-        let lines = render_markdown_cached(first, &theme, &mut cache);
+        let lines = render_markdown_cached(first, &theme, tool_render::ROW_WRAP, &mut cache);
         let blocks = cache.misses;
         assert_eq!(cache.hits, 0, "a cold cache cannot hit");
         assert_eq!(blocks, 3, "heading + fence + tail, each parsed once");
 
         // The same text again: every block hits and nothing is re-rendered.
-        let again = render_markdown_cached(first, &theme, &mut cache);
+        let again = render_markdown_cached(first, &theme, tool_render::ROW_WRAP, &mut cache);
         assert_eq!(cache.misses, blocks, "no block re-rendered");
         assert_eq!(cache.hits, blocks, "every block hit once");
         assert_eq!(format!("{lines:?}"), format!("{again:?}"));
 
         // A streaming delta appends one line: only that NEW line is parsed; the prefix hits.
-        let _ = render_markdown_cached(&format!("{first}\nmore"), &theme, &mut cache);
+        let _ = render_markdown_cached(
+            &format!("{first}\nmore"),
+            &theme,
+            tool_render::ROW_WRAP,
+            &mut cache,
+        );
         assert_eq!(
             cache.misses,
             blocks + 1,
             "only the appended line is new; the unchanged blocks were reused"
         );
         assert_eq!(cache.hits, blocks * 2, "each unchanged block hit again");
+    }
+
+    /// The rendered text of a line (spans concatenated), for the #717 width/alignment checks.
+    fn line_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect::<String>()
+    }
+
+    /// The display width of the line — `Line::width` is unicode-aware, so an em dash is two.
+    fn line_width(line: &Line<'static>) -> usize {
+        line.width()
+    }
+
+    /// The column indexes at which `bar` (a box-drawing glyph) appears in the line.
+    fn bar_cols(line: &str, bar: char) -> Vec<usize> {
+        line.chars()
+            .enumerate()
+            .filter(|(_, c)| *c == bar)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The reported failure, verbatim in shape (#717): a three-column table of the kind an answer
+    /// carries (Artifact | What it's for | Honest status) with long cells.
+    fn reported_table() -> Vec<Vec<String>> {
+        vec![
+            vec![
+                "Artifact".into(),
+                "What it's for".into(),
+                "Honest status".into(),
+            ],
+            vec![
+                "the transcript fold table".into(),
+                "deciding where a long answer row breaks, one row at a time".into(),
+                "unverified against a live pane; the row shape is asserted, not the CPU".into(),
+            ],
+            vec![
+                "the markdown block cache".into(),
+                "reusing an unchanged block across the re-renders of one streaming message".into(),
+                "works, and the T-29 tests pin the hit/miss split".into(),
+            ],
+        ]
+    }
+
+    /// #717 at each width the issue names: the table FITS the pane, its bars line up down the
+    /// block, and not one cell character is dropped by the fitting.
+    #[test]
+    fn a_wide_table_fits_the_pane_and_keeps_its_bars_level() {
+        let theme = Theme::dark();
+        for width in [60usize, 100, 160] {
+            let lines = render_table(&reported_table(), width, &theme);
+            assert!(!lines.is_empty(), "a table renders at {width}");
+            for line in &lines {
+                assert!(
+                    line_width(line) <= width,
+                    "row {:?} is {} wide at a {width}-cell pane",
+                    line_text(line),
+                    line_width(line)
+                );
+            }
+            // Every ruled row carries the same bar columns, so the grid is straight. The shape is
+            // fixed: top rule, header, rule, body…, bottom rule. The header is found by POSITION,
+            // not by its text — at a stripped width a header word is itself wrapped ("Arti" /
+            // "fact"), so searching for the whole word would miss it.
+            let header = line_text(&lines[1]);
+            assert!(
+                lines.len() >= 4 && line_text(&lines[0]).contains('\u{250c}'),
+                "the block opens with a corner rule and carries a header: {header:?}"
+            );
+            let expected = bar_cols(&header, '\u{2502}');
+            assert!(
+                expected.len() >= 4,
+                "the header carries a left bar, two separators and a right bar: {header:?}"
+            );
+            for line in &lines {
+                let text = line_text(line);
+                if !text.contains('\u{2502}') {
+                    continue;
+                }
+                assert_eq!(
+                    bar_cols(&text, '\u{2502}'),
+                    expected,
+                    "row {text:?} is out of line at a {width}-cell pane"
+                );
+            }
+            // Every cell's text survives: the table is wrapped, never truncated. A narrow column
+            // hard-breaks a long word across rows AND the other columns' text sits between the
+            // halves on the same screen row, so the check reconstructs each COLUMN — split every
+            // row on the separator, append just that column's glyphs down the block. Only a
+            // dropped character can make one of these words miss.
+            let cols = reported_table().iter().map(Vec::len).max().unwrap_or(0);
+            let mut columns: Vec<String> = vec![String::new(); cols];
+            for line in &lines {
+                let text = line_text(line);
+                for (c, cell) in text.split('\u{2502}').enumerate().skip(1).take(cols) {
+                    columns[c - 1].extend(cell.chars().filter(char::is_ascii_alphanumeric));
+                }
+            }
+            for word in ["transcript", "reusing", "unverified", "blockcache"] {
+                assert!(
+                    columns.iter().any(|column| column.contains(word)),
+                    "cell text {word:?} was lost at {width}; columns = {columns:?}"
+                );
+            }
+            // And it really did have to work: the table's natural width (longest cell per column,
+            // plus a border and two spaces each) exceeds the two narrow panes.
+            let natural: usize = (0..cols)
+                .map(|c| {
+                    reported_table()
+                        .iter()
+                        .filter_map(|r| r.get(c))
+                        .map(|cell| cell.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        + 3
+                })
+                .sum::<usize>()
+                + 1;
+            if width < natural {
+                assert!(
+                    lines.len() > reported_table().len(),
+                    "the {natural}-wide table must become more rows than its {} at {width}",
+                    reported_table().len()
+                );
+            }
+        }
+    }
+
+    /// #717: width is measured on the RENDERED cell in DISPLAY columns — an em dash and an arrow
+    /// are two cells each, and `**bold**` is measured without its markers — so the columns stay
+    /// aligned and the row fits.
+    #[test]
+    fn wide_and_styled_glyphs_keep_the_columns_aligned() {
+        let theme = Theme::dark();
+        let rows = vec![
+            vec!["Glyph".to_string(), "Meaning".to_string()],
+            vec![
+                "an \u{2014} em dash and a \u{2192} arrow".to_string(),
+                "**bold** here".to_string(),
+            ],
+            vec!["short".to_string(), "plain".to_string()],
+        ];
+        let lines = render_table(&rows, 60, &theme);
+        let header = lines
+            .iter()
+            .find(|l| line_text(l).contains("Glyph"))
+            .map(line_text)
+            .expect("the header row is drawn");
+        let expected = bar_cols(&header, '\u{2502}');
+        for line in &lines {
+            let text = line_text(line);
+            assert!(
+                line_width(line) <= 60,
+                "row {text:?} is {} wide",
+                line_width(line)
+            );
+            if text.contains('\u{2502}') {
+                assert_eq!(
+                    bar_cols(&text, '\u{2502}'),
+                    expected,
+                    "wide glyphs knocked row {text:?} out of line"
+                );
+            }
+        }
+        // The text is drawn without its markdown markers, and styled bold.
+        let bold = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.contains("bold"))
+            .expect("the bold cell is drawn");
+        assert_eq!(bold.style.add_modifier, Modifier::BOLD);
+        assert!(!line_text(
+            lines
+                .iter()
+                .find(|l| line_text(l).contains("bold"))
+                .expect("the row is drawn")
+        )
+        .contains("**"));
+    }
+
+    /// #717: a pane too narrow for the grid falls back to the stacked `Header: value` form — the
+    /// data and its header stay together and NOTHING is drawn as a squeezed two-cell grid.
+    #[test]
+    fn a_six_column_table_at_a_narrow_width_stacks() {
+        let theme = Theme::dark();
+        let rows = vec![
+            vec![
+                "One".into(),
+                "Two".into(),
+                "Three".into(),
+                "Four".into(),
+                "Five".into(),
+                "Six".into(),
+            ],
+            vec![
+                "alpha".into(),
+                "beta".into(),
+                "gamma".into(),
+                "delta".into(),
+                "epsilon".into(),
+                "zeta".into(),
+            ],
+        ];
+        let lines = render_table(&rows, 40, &theme);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        // No vertical bars: it is not a grid.
+        assert!(
+            !text.contains('\u{2502}'),
+            "a 40-cell pane stacks a six-column table rather than drawing slivers: {text:?}"
+        );
+        // Every header labels its own value, and every value is present.
+        for (header, value) in [
+            ("One", "alpha"),
+            ("Two", "beta"),
+            ("Three", "gamma"),
+            ("Four", "delta"),
+            ("Five", "epsilon"),
+            ("Six", "zeta"),
+        ] {
+            assert!(
+                text.contains(&format!("{header}: {value}")),
+                "{header}: {value} missing from the stacked form: {text:?}"
+            );
+        }
+        for line in &lines {
+            assert!(line_width(line) <= 40, "a stacked row overflows: {line:?}");
+        }
+    }
+
+    /// #717: the width is in the table's cache key, so a RESIZE re-flows it — a table cached at a
+    /// wide pane is not replayed unchanged into a narrow one.
+    #[test]
+    fn a_resize_re_renders_a_cached_table() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::default();
+        let doc = "| a | b |\n|---|---|\n| a long cell that must wrap when narrow | second |";
+        let wide = render_markdown_cached(doc, &theme, 160, &mut cache);
+        let narrow = render_markdown_cached(doc, &theme, 40, &mut cache);
+        assert!(wide.iter().all(|l| line_width(l) <= 160));
+        assert!(
+            narrow.iter().all(|l| line_width(l) <= 40),
+            "the narrow render must re-fit, not replay the 160-wide block"
+        );
+        // Re-rendering at the wide width again hits the ORIGINAL wide entry, byte for byte.
+        let again = render_markdown_cached(doc, &theme, 160, &mut cache);
+        assert_eq!(format!("{wide:?}"), format!("{again:?}"));
     }
 
     /// T-29: the cache is an optimisation, never a rendering change — a cached multi-block
@@ -10373,7 +10898,7 @@ mod tests {
         let doc = "## Title\n- one **bold**\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = \"str\";\n```\ntail";
         let cold = render_markdown(doc, &theme);
         let mut cache = MarkdownCache::default();
-        let warm = render_markdown_cached(doc, &theme, &mut cache);
+        let warm = render_markdown_cached(doc, &theme, tool_render::ROW_WRAP, &mut cache);
         assert_eq!(format!("{cold:?}"), format!("{warm:?}"));
     }
 
@@ -10383,7 +10908,12 @@ mod tests {
         let theme = Theme::dark();
         let mut cache = MarkdownCache::default();
         for n in 0..MARKDOWN_CACHE_CAP + 10 {
-            let _ = render_markdown_cached(&format!("tail {n}"), &theme, &mut cache);
+            let _ = render_markdown_cached(
+                &format!("tail {n}"),
+                &theme,
+                tool_render::ROW_WRAP,
+                &mut cache,
+            );
             assert!(cache.entries.len() <= MARKDOWN_CACHE_CAP);
         }
         // The cap was reached and the set was dropped, so the final size is the overflow past

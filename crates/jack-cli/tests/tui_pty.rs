@@ -15335,3 +15335,104 @@ fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
         sess.grid_text()
     );
 }
+
+/// GATE 116 (#717) — a wide table is drawn INSIDE the pane, in a real terminal.
+///
+/// The operator's report: a three-column table of long cells was drawn past the right edge, and
+/// the transcript's own line wrapper then folded every border and row into garbage — bars under
+/// bars, the third header landing beneath the first. The table's cells here are long enough that
+/// unfitted they are ~200 columns wide in a 120-column pane, so the unfitted render overflows
+/// visibly rather than by one character.
+///
+/// The grid is a real terminal emulator, so a row that runs past `COLS` is **lost** — "it fits" is
+/// therefore a property of this screen, not of a line's own length. The gate reads the drawn block
+/// and requires the closing border of every row to sit at ONE column, which is what alignment
+/// means on a screen: before the fix the bars scattered and the block's own width ran off the edge.
+#[test]
+fn gate116_a_wide_table_stays_inside_the_pane() {
+    let _serial = pty_lock();
+    let home = private_home("717-table-fit");
+    let reply = "\
+| Artifact | What it's for | Honest status |
+|---|---|---|
+| the transcript fold table | deciding where a long answer row breaks, one row at a time | unverified against a live pane |
+| the markdown block cache | reusing an unchanged block across the re-renders of a streaming message | works, and the T-29 tests pin it |
+| the os clipboard bridge | putting a folded row back on the clipboard | pinned |
+TABLE_END_717";
+    let base = serve_sse(reply);
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("table please");
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("TABLE_END_717")),
+        "the table turn never completed; grid:\n{}",
+        sess.grid_text()
+    );
+
+    // The table's own rows, delimited by its corner rules. Scoping to `┌`..`└` matters: every
+    // assistant row carries the `│ ` gutter at column 0, so a bare "contains a bar" filter would
+    // take prose rows too and compare the gutter against the table's borders.
+    let region = sess.transcript_region();
+    let rows: Vec<&str> = region.lines().collect();
+    let open = rows
+        .iter()
+        .position(|l| l.contains('\u{250c}'))
+        .unwrap_or_else(|| panic!("the table's top rule never rendered:\n{region}"));
+    let close = rows
+        .iter()
+        .position(|l| l.contains('\u{2514}'))
+        .unwrap_or_else(|| panic!("the table's bottom rule never rendered:\n{region}"));
+    let block = &rows[open..=close];
+    assert!(
+        block.len() >= 4,
+        "the table is {} row(s) — the header, rule and body rows are missing:\n{region}",
+        block.len()
+    );
+    // Every row closes at ONE column: that is what alignment means on a screen, and it is also a
+    // stacking check — `┌`/`└` are only drawn by the grid, so they prove the stacked fallback did
+    // not fire. ONLY the `│`-bodied rows are compared: a rule row is `┌──┬──┐` and carries no
+    // vertical bar but the gutter's, so including it would set the baseline at column 0. The right
+    // border is the LAST bar of each body row, after the common gutter.
+    let mut right: Option<usize> = None;
+    let mut compared = 0usize;
+    for row in block {
+        let trimmed = row.trim_end();
+        // The gutter `│ ` is on every transcript row and is NOT the table's own border.
+        let body = trimmed.strip_prefix("\u{2502} ").unwrap_or(trimmed);
+        if !body.contains('\u{2502}') {
+            continue;
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let Some(col) = chars.iter().rposition(|c| *c == '\u{2502}') else {
+            continue;
+        };
+        compared += 1;
+        match right {
+            None => right = Some(col),
+            Some(want) => assert_eq!(
+                col, want,
+                "row {trimmed:?} closed at column {col}, not {want} — the bars are not level:\n{region}"
+            ),
+        }
+        assert!(
+            col < COLS as usize,
+            "the table's right border is off-screen at column {col}:\n{region}"
+        );
+    }
+    // The header and body rows are present, so alignment was checked across real rows.
+    assert!(
+        compared >= 3,
+        "only {compared} bordered row(s) — the header or body rows were not drawn:\n{region}"
+    );
+    for cell in ["Artifact", "Honest status", "block cache"] {
+        assert!(
+            region.contains(cell),
+            "cell {cell:?} is missing — the fitting dropped text:\n{region}"
+        );
+    }
+}
