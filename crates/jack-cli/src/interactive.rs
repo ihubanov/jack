@@ -1050,7 +1050,7 @@ pub async fn run_interactive(
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
     // #626: `Schedule` takes the same capture-less route for the same reason — the tool capture
-    // has no `Schedule`, because the reference's schedule is vendor-derived. Registered with THIS
+    // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
     // resolving the home a second time from the environment.
     set.register(Arc::new(jack_tools::ScheduleTool::with_config_home(
