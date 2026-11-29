@@ -89,7 +89,7 @@ impl Waste {
 /// than being silently blind.
 #[must_use]
 pub fn canonical(tool: &str, input: &Value) -> String {
-    if is_read_tool(tool) {
+    if is_path_tool(tool) {
         path_input(input).unwrap_or_default()
     } else if tool == "Bash" {
         command_input(input)
@@ -233,6 +233,14 @@ fn is_read_tool(tool: &str) -> bool {
     matches!(tool, "Read" | "Glob" | "Grep")
 }
 
+/// Whether the tool's input names a path.
+///
+/// Writes are in here too: a write keyed by its whole JSON rather than its path would never match
+/// the read it is meant to invalidate.
+fn is_path_tool(tool: &str) -> bool {
+    is_read_tool(tool) || matches!(tool, "Write" | "Edit" | "NotebookEdit")
+}
+
 /// The path a read tool names.
 fn path_input(input: &Value) -> Option<String> {
     ["path", "file_path", "pattern"]
@@ -262,7 +270,11 @@ fn normalise_path(p: &str) -> String {
 /// The paths a call reads, if it reads any.
 fn read_paths(tool: &str, canonical: &str) -> Vec<String> {
     if is_read_tool(tool) {
-        return (!canonical.is_empty()).then(|| vec![canonical.to_string()]).unwrap_or_default();
+        return if canonical.is_empty() {
+            Vec::new()
+        } else {
+            vec![canonical.to_string()]
+        };
     }
     if tool != "Bash" || !is_read_command(canonical) {
         return Vec::new();
@@ -273,7 +285,11 @@ fn read_paths(tool: &str, canonical: &str) -> Vec<String> {
 /// The paths a call writes to.
 fn write_paths(tool: &str, canonical: &str) -> Vec<String> {
     if matches!(tool, "Write" | "Edit" | "NotebookEdit") {
-        return (!canonical.is_empty()).then(|| vec![canonical.to_string()]).unwrap_or_default();
+        return if canonical.is_empty() {
+            Vec::new()
+        } else {
+            vec![canonical.to_string()]
+        };
     }
     if tool != "Bash" {
         return Vec::new();
