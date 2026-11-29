@@ -145,7 +145,7 @@ impl Tool for ScheduleTool {
                 },
                 "maxFires": {
                     "type": "integer",
-                    "description": "For `add` with `everyMinutes`: drop the schedule after this many firings. Defaults to 24, raised from below 2, clamped to 96. Ignored for `inMinutes`."
+                    "description": "For `add` with `everyMinutes`: drop the schedule after this many firings. Defaults to 24, raised from below 2, refused above 96. Ignored for `inMinutes`."
                 },
                 "expiresInMinutes": {
                     "type": "integer",
