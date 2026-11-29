@@ -205,7 +205,9 @@ pub fn live_stats() -> Option<DenseSnapshot> {
 /// several cases, whereas a real session registers exactly once.
 #[cfg(test)]
 pub fn clear_live_stats() {
-    *LIVE_STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// How many cue vectors the tier remembers at once.

@@ -2168,7 +2168,9 @@ mod tests {
         assert!(!line.emit_once(store.dense_exit_summary()), "nor a third");
 
         let written = std::fs::read_to_string(&log).unwrap_or_default();
-        let seen = written.matches(&format!("marker=714oncetest-{}", std::process::id())).count();
+        let seen = written
+            .matches(&format!("marker=714oncetest-{}", std::process::id()))
+            .count();
         assert_eq!(
             seen, 1,
             "the line must appear exactly once in the debug log, saw {seen}"
