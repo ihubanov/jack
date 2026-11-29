@@ -1815,6 +1815,20 @@ fn boot() -> Session {
     boot_reply("ok")
 }
 
+/// Boot on a `reply`-mode mock but under a CALLER-CHOSEN config home, for a gate that scans the
+/// transcript afterwards (`private_home` keeps the scan to this gate's own session).
+fn boot_home(home: &std::path::Path) -> Session {
+    let base_url = serve_sse("ok");
+    let sess = Session::start(&base_url, home);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked(&format!(
+            "the composer never appeared; {}",
+            sess.boot_probe()
+        ));
+    }
+    sess
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -15063,5 +15077,99 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
         Some(0),
         "q must quit the picker cleanly, importing nothing:\n{}",
         sess.grid_text()
+    );
+}
+
+/// GATE 112 (#178, site 1 of 6) — the `attr_fmt=json1` envelope is unwrapped before the model
+/// sees the turn.
+///
+/// Jack advertises `attr_fmt=json1` (`registration.rs`), so herdr-web stops gluing an author
+/// prefix onto the line and sends `{"herdr":1,"author":"alice","text":"Hey"}` instead. Nothing
+/// unwrapped it, so the model was handed JSON where a sentence belonged — and unlike the old
+/// prefix path the author was not even readable, because the key is for the HARNESS.
+///
+/// The pane half is the discriminator: a raw submit would also leave `"alice"` on disk, so the
+/// assertion is that the transcript's user turn carries the MESSAGE, with the author kept only as
+/// a readable prefix and no JSON braces left. Shown failing first: before the unwrap the user
+/// turn's text was the whole envelope.
+#[test]
+fn gate112_a_json1_envelope_is_unwrapped_before_the_model_sees_it() {
+    let _serial = pty_lock();
+    let home = private_home("178-envelope");
+    let sess = boot_home(&home);
+
+    // Exactly what send-queue.ts's `wrap` builds for fmt=json1.
+    sess.send(br#"{"herdr":1,"author":"alice","text":"HELLO_FROM_HERDR"}"#);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("HELLO_FROM_HERDR")),
+        "the envelope never reached the composer; composer = {:?}",
+        sess.composer_row()
+    );
+    sess.send(b"\r");
+
+    // The user turn on disk is the message, attributed, and NOT the envelope.
+    let mut found: Option<String> = None;
+    await_or_block!(
+        sess.wait_until(|_| {
+            found = transcripts(&home).into_iter().find_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                raw.lines()
+                    .find(|line| line.contains("\"type\":\"user\""))
+                    .map(str::to_string)
+            });
+            found.is_some()
+        }),
+        "the session transcript never recorded the turn"
+    );
+    let line = found.expect("a user record");
+    assert!(
+        line.contains("HELLO_FROM_HERDR"),
+        "the message body must reach the model: {line}"
+    );
+    assert!(
+        !line.contains("\\\"herdr\\\":1"),
+        "the envelope must not survive into the turn: {line}"
+    );
+    assert!(
+        line.contains("alice: "),
+        "the author must still be readable, as a prefix: {line}"
+    );
+}
+
+/// GATE 113 (#178, site 1 of 6) — a line that is NOT an envelope is submitted byte-identical.
+///
+/// The unwrap is reached for every submit, so the risk it adds is eating a prompt that merely
+/// looks like JSON. The legacy `alice: hi` prefix is the case that must never move.
+#[test]
+fn gate113_a_plain_prefix_line_is_submitted_verbatim() {
+    let _serial = pty_lock();
+    let home = private_home("178-prefix");
+    let sess = boot_home(&home);
+
+    sess.send(b"alice: PLAIN_PREFIX_LINE");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("PLAIN_PREFIX_LINE")),
+        "the line never reached the composer; composer = {:?}",
+        sess.composer_row()
+    );
+    sess.send(b"\r");
+
+    let mut found: Option<String> = None;
+    await_or_block!(
+        sess.wait_until(|_| {
+            found = transcripts(&home).into_iter().find_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                raw.lines()
+                    .find(|line| line.contains("\"type\":\"user\""))
+                    .map(str::to_string)
+            });
+            found.is_some()
+        }),
+        "the session transcript never recorded the turn"
+    );
+    let line = found.expect("a user record");
+    assert!(
+        line.contains("alice: PLAIN_PREFIX_LINE"),
+        "a non-envelope line must pass through untouched: {line}"
     );
 }

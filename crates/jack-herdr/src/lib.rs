@@ -34,6 +34,7 @@
 
 #![deny(missing_docs)]
 
+pub mod envelope;
 pub mod hub;
 pub mod registration;
 pub mod server;

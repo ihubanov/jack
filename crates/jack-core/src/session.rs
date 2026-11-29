@@ -43,7 +43,17 @@ enum Record {
         /// The record's own `uuid` (for the parent chain).
         uuid: Option<String>,
     },
-    /// Any other observed record type (`queue-operation`, `last-prompt`, …).
+    /// The `queue-operation` bookkeeping pair Jack writes around every prompt (#178). It carries
+    /// no conversation, so it never replays — but it is named, because a reader that only knew
+    /// `user`/`assistant` would drop it by falling through, and `herdr-web`'s transcript reader
+    /// declares its own record types (`SKIP`) rather than relying on an unstated default. Naming
+    /// it here is what lets the deck below assert the two sets agree.
+    QueueOperation,
+    /// The `last-prompt` record (the most recent submitted prompt).
+    LastPrompt,
+    /// The `custom-title` record (the session's name, #693).
+    CustomTitle,
+    /// Any other observed record type, kept only so resume does not choke on it.
     Other,
 }
 
@@ -723,8 +733,8 @@ impl Session {
     /// `/rename` all read ONE place — there is no second name store to disagree with the
     /// transcript.
     ///
-    /// `parse_record` classifies this type as `Record::Other`, so it is never replayed as a model
-    /// message and resume semantics are unchanged.
+    /// `parse_record` names this type as `Record::CustomTitle` (never `Other`), and `read_records`
+    /// still does not replay it, so resume semantics are unchanged (#178).
     ///
     /// # Errors
     ///
@@ -840,6 +850,9 @@ impl Session {
                     }
                     messages.push(message);
                 }
+                // Bookkeeping: named by `parse_record` for the external reader's contract, but
+                // none of it is a message, so resume replays none of it.
+                Record::QueueOperation | Record::LastPrompt | Record::CustomTitle => {}
                 Record::Other => {}
             }
         }
@@ -848,6 +861,10 @@ impl Session {
 }
 
 /// Classify one JSONL record.
+///
+/// Every type Jack WRITES is named here, including the ones that never replay: the names are the
+/// contract with an external transcript reader (#178), and a type left to the `_` arm is silently
+/// dropped by any reader that trusts the fall-through instead of declaring it.
 fn parse_record(value: &Value) -> Record {
     match value.get("type").and_then(Value::as_str) {
         Some("user") | Some("assistant") => {
@@ -863,6 +880,9 @@ fn parse_record(value: &Value) -> Record {
                     .map(str::to_string),
             }
         }
+        Some("queue-operation") => Record::QueueOperation,
+        Some("last-prompt") => Record::LastPrompt,
+        Some("custom-title") => Record::CustomTitle,
         _ => Record::Other,
     }
 }
@@ -1295,6 +1315,50 @@ mod tests {
         assert!(
             last.get("stopReason").is_none(),
             "a normal turn must not grow the observed record: {last}"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #178 (the issue's unmeasured GAP): every record type Jack WRITES is classified by name, so
+    /// an external transcript reader is never left relying on the fall-through. Not being
+    /// conversation, none of them replays — that half is asserted too, because a classification
+    /// that accidentally became a message would corrupt the next request.
+    ///
+    /// Shown failing first: before this, `queue-operation`, `last-prompt` and `custom-title` all
+    /// landed in `Record::Other` — indistinguishable from a type nobody had thought about.
+    #[test]
+    fn every_written_bookkeeping_type_is_classified_by_name_and_never_replays() {
+        let home = scratch("bookkeeping-classified");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        // One of each type the session layer writes.
+        session.record_prompt("what is the queue").unwrap(); // queue-operation ×2 + user
+        session.record_last_prompt("what is the queue").unwrap();
+        session.record_custom_title("the queue question").unwrap();
+
+        let raw = std::fs::read_to_string(session.path()).unwrap();
+        for line in raw.lines() {
+            let value: Value = serde_json::from_str(line).unwrap();
+            let ty = value["type"].as_str().unwrap().to_string();
+            let record = parse_record(&value);
+            match ty.as_str() {
+                "user" => assert!(matches!(record, Record::Message { .. })),
+                "queue-operation" => assert!(matches!(record, Record::QueueOperation)),
+                "last-prompt" => assert!(matches!(record, Record::LastPrompt)),
+                "custom-title" => assert!(matches!(record, Record::CustomTitle)),
+                other => panic!("a written type fell to the fall-through: {other}"),
+            }
+        }
+
+        // Only the prompt is conversation; the bookkeeping never becomes a model message.
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "bookkeeping must not replay: {messages:?}"
         );
         std::fs::remove_dir_all(&home).ok();
     }
