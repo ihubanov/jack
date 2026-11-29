@@ -407,6 +407,15 @@ impl Script {
                 2 => always_fail("toolu-s4-past-2", 2),
                 3 => missing_read("toolu-s4-past-3"),
                 4 => always_fail("toolu-s4-past-4", 3),
+                // 5 is a request that SUCCEEDS, so nothing new fires at it. The escalation is
+                // judged on 4's own reply; without 5 the only request left to carry the interrupt
+                // is the answer's, and the fence then rolls it back — proving the fence on an arm
+                // that is meant to prove the interrupt. Measured: 6 of 20 runs.
+                5 => tool_use_turn(
+                    "toolu-s4-past-5",
+                    "Bash",
+                    &serde_json::json!({ "command": PLAIN_OK, "description": "confirm the rig" }),
+                ),
                 _ => text_turn(ANSWER),
             },
             // 0 reads a real path, 1 reads it AGAIN with nothing written — the re-read T2 exists

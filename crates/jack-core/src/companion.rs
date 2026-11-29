@@ -504,12 +504,19 @@ impl CompanionBus {
     /// Record one event. **Never blocks**; a full channel drops and counts.
     pub fn record(&self, event: CompanionEvent) {
         self.enqueued.fetch_add(1, Ordering::AcqRel);
+        // #711 S4: counted BEFORE the send, not after. Measured: counted-after lags the consumer,
+        // which can receive and judge an event before the producer gets back from `try_send`, so
+        // `settle` read `judged=10 seen=8` and returned immediately with work still in flight.
+        self.steer.note_enqueued();
         match self.tx.try_send(event) {
             Ok(()) => {}
-            // Both overflows and a gone consumer mean "this event was not observed". The counter
-            // is incremented for both because the coverage claim is about what got through.
+            // Both overflows and a gone consumer mean "this event was not observed". Counted as
+            // dropped for the coverage claim, and the `seen` bump is undone so `settle` is not left
+            // waiting on an event that will never arrive — `seen` then tracks in-flight work
+            // exactly, and a sustained drop cannot make every later turn pay the full timeout.
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.steer.note_dropped();
             }
         }
     }

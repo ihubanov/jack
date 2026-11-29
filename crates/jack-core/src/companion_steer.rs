@@ -97,7 +97,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::companion::{AgentId, CompanionEvent};
 use crate::mutex::MutexExt;
@@ -360,7 +360,33 @@ pub struct SteerDesk {
     suppressed: AtomicU64,
     /// S4's read-out (§7). Kept off the §7 line's existing three so the S3 shape does not move.
     interrupts: AtomicU64,
+    /// Events the turn has handed to the bus and the desk has not judged yet (#711 S4).
+    ///
+    /// The desk is judged on the bus's CONSUMER thread, but the turn loop ACTS on it — takes an
+    /// interrupt, commits one, rolls one back — from its own. Without a barrier the loop decides
+    /// about a firing whose event is still in the channel, in either direction: it takes and finds
+    /// nothing queued, or it rolls back a take that never happened. `seen`/`judged` make "the desk
+    /// has caught up with what the turn already did" an observable fact rather than a hope.
+    seen: AtomicU64,
+    /// Events the consumer has finished judging — the other half of [`Self::settle`].
+    judged: AtomicU64,
+    /// Signalled by the consumer after every judgement, so [`Self::settle`] WAITS instead of
+    /// spinning. A `yield_now` loop is not enough under a loaded runner: with a test binary's other
+    /// threads in front of it the consumer goes un-scheduled, the spin spends its whole budget in
+    /// one slice, and the loop proceeds against a desk that never caught up — measured, one run in
+    /// six, with the same counts CI reported.
+    judged_cv: Condvar,
+    /// The mutex `judged_cv` waits on. Separate from `inner`: a waiter must not block a judge, and
+    /// the wait predicate reads an atomic, so nothing needs the inner lock held while waiting.
+    judged_guard: Mutex<()>,
 }
+
+/// How long [`SteerDesk::settle`] will wait before giving up.
+///
+/// The bound is what keeps a dead consumer, or a dropped event, from wedging the turn loop. Two
+/// seconds is far longer than a judgement takes (it is a lock and a push) and far shorter than a
+/// model call, so a *live* desk never times out and a broken one costs one model call at most.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The latches, the evidence buffer and the queue. Everything under the one lock.
 #[derive(Default)]
@@ -421,6 +447,10 @@ impl SteerDesk {
             steers: AtomicU64::new(0),
             suppressed: AtomicU64::new(0),
             interrupts: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            judged: AtomicU64::new(0),
+            judged_cv: Condvar::new(),
+            judged_guard: Mutex::new(()),
         })
     }
 
@@ -432,6 +462,18 @@ impl SteerDesk {
     /// dropped. Because the downgrade happens before the note is queued, a firing always produces
     /// exactly one entry in the tally and one in the notes — never two, never none.
     pub fn observe(&self, event: &CompanionEvent) -> Option<(Trigger, Action)> {
+        let fired = self.judge(event);
+        // Bumped on EVERY path, so `settle` counts judged events and not fired ones, and the wake
+        // is unconditional: a waiter is waiting for the COUNT, not for this event's outcome.
+        self.judged.fetch_add(1, Ordering::Release);
+        drop(self.judged_guard.lock_ok());
+        self.judged_cv.notify_all();
+        fired
+    }
+
+    /// Judge one event: the body of [`Self::observe`], split out so the settled-count bump sits on
+    /// one path and no early return can skip it.
+    fn judge(&self, event: &CompanionEvent) -> Option<(Trigger, Action)> {
         let mut inner = self.inner.lock_ok();
         let mut trigger = inner.judge(event)?;
 
@@ -615,11 +657,24 @@ impl SteerDesk {
     /// enough and no ordering against the other counters is needed.
     pub fn roll_back_interrupt(&self) {
         let mut inner = self.inner.lock_ok();
-        // Nothing taken, or a take the turn already continued past — either way this answer owes
-        // nothing back.
-        if !inner.interrupt_pending {
+        // Two shapes owe a retraction, and each proves on its own that nothing followed:
+        //
+        // (a) a TAKE that no reply continued — `interrupt_pending`, and
+        // (b) a firing judged after the answer's own assembly had already been built, so the
+        //     interrupt is still QUEUED and was never taken. Measured (#711 S4): the seam for a
+        //     request is built from the previous round, while the escalation is judged on the last
+        //     tool result, so the order at the answer is take-then-judge. `interrupts` is already
+        //     incremented at judgement, and nobody will take a queue the turn has left behind — the
+        //     next assembly belongs to a later turn. Without this the count depended on whether the
+        //     consumer won a race, which is what made the arms flaky in both directions.
+        //
+        // A take the turn CONTINUED past is neither: it was committed, it really stopped something.
+        let queued = inner.interrupt.is_some();
+        if !inner.interrupt_pending && !queued {
             return;
         }
+        // Whatever is still owed, the queue cannot ride a request that is already built.
+        inner.interrupt = None;
         inner.interrupt_pending = false;
         drop(inner);
         self.interrupts.fetch_sub(1, Ordering::Relaxed);
@@ -641,6 +696,60 @@ impl SteerDesk {
     #[must_use]
     pub fn interrupt_armed(&self) -> bool {
         self.inner.lock_ok().interrupt_armed
+    }
+
+    /// Note that one more event is on its way to the desk.
+    ///
+    /// Called by the bus BEFORE it sends, so a [`Self::settle`] in the turn loop can never miss an
+    /// event the turn had already recorded. Never judged, so `seen` can only run ahead of `judged`
+    /// by work that is genuinely in flight.
+    pub fn note_enqueued(&self) {
+        self.seen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Undo a [`Self::note_enqueued`] for an event the channel dropped.
+    ///
+    /// `seen` counts in-flight work, and a dropped event is not in flight. The consumer cannot have
+    /// judged it (it was never sent), so `judged` never passes `seen` and the subtraction cannot
+    /// underflow into a false "settled" — it restores the exact count.
+    pub fn note_dropped(&self) {
+        self.seen.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Wait — bounded, never blocking the turn on a stuck consumer — until the desk has judged
+    /// every event the turn has already handed to the bus.
+    ///
+    /// This is what makes the S4 fence decidable. The fence asks "did the reply carry a tool call,
+    /// and was an interrupt taken?" at the same moment the escalation producing that interrupt is
+    /// still crossing a channel to another thread. Both answers raced, and CI caught each side on
+    /// `main`: an answer arriving first left `interrupt_pending` false, so the rollback saw nothing
+    /// and an interrupt counted that nothing followed (`interrupts=1`); an assembly first left the
+    /// queue empty, so nothing was taken and the escalation degraded to a suppression
+    /// (`interrupts=0 suppressed=2`). Neither is a stale counter — both are the loop acting on a
+    /// desk that had not caught up.
+    ///
+    /// It waits for the turn's OWN already-recorded work rather than for new input, so it settles
+    /// instead of adding latency: a settled desk returns on the first comparison.
+    pub fn settle(&self) {
+        let target = self.seen.load(Ordering::Acquire);
+        if self.judged.load(Ordering::Acquire) >= target {
+            return;
+        }
+        // Take the guard BEFORE re-reading, or a wake between the read and the wait is lost. The
+        // `notify_all` above fires with the guard released for exactly this pairing.
+        let mut guard = self.judged_guard.lock_ok();
+        let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+        while self.judged.load(Ordering::Acquire) < target {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, _) = self
+                .judged_cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
     }
 
     /// (advises, steers, interrupts, suppressed) — `suppressed` = triggers that fired after their
@@ -1656,6 +1765,39 @@ mod tests {
         );
     }
 
+    /// The other shape the fence must retract: a firing judged AFTER the answer's own assembly, so
+    /// it is still QUEUED and was never taken.
+    ///
+    /// This is not the taken case in disguise. The seam for a request is built from the previous
+    /// round while the escalation is judged on the last tool result, so at the answer the order can
+    /// be take-then-judge; the take then finds an empty queue, and the interrupt sits in it for a
+    /// turn that has already left. `interrupts` is incremented at judgement, so without this the
+    /// count depends on a race — measured, 4 runs in 20.
+    #[test]
+    fn a_queued_interrupt_at_the_answer_is_retracted_without_a_take() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        assert_eq!(
+            fail_child(&desk, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Interrupt))
+        );
+        // Deliberately NO take: this is the judged-after-the-seam order.
+        assert_eq!(desk.counts().2, 1, "the firing is counted where it happens");
+
+        desk.roll_back_interrupt();
+        assert_eq!(
+            desk.counts().2,
+            0,
+            "nothing followed it, so it is not an interrupt"
+        );
+        assert_eq!(desk.counts().3, 1, "it is the suppression it actually was");
+        assert_eq!(
+            desk.take_interrupt(),
+            None,
+            "and the queue is cleared, so a later assembly cannot apply it"
+        );
+    }
+
     /// The rollback is a no-op when nothing fired, so it can be called on every answer.
     #[test]
     fn a_rollback_with_no_firing_is_free() {
@@ -1695,6 +1837,62 @@ mod tests {
         assert_eq!(
             desk.line(),
             "jack-companion-steer: advises=1 steers=1 interrupts=0 suppressed=1"
+        );
+    }
+
+    /// `settle` waits for an enqueued event to be judged, so the loop cannot act on a desk that
+    /// has not caught up — the plain `take` of a still-in-flight escalation is the shape it fixes.
+    #[test]
+    fn settle_waits_for_an_enqueued_event_to_be_judged() {
+        // Counters first, on a bare desk: `note_enqueued` is the bus's stand-in and `observe` is
+        // the only thing that counts a judgement, so one note must leave exactly one owing.
+        let desk = SteerDesk::new();
+        desk.note_enqueued();
+        assert_eq!(desk.seen.load(Ordering::Acquire), 1, "the note is owed");
+        assert_eq!(
+            desk.judged.load(Ordering::Acquire),
+            0,
+            "and nothing has judged it"
+        );
+
+        // Nobody else is running, so `settle` times out and GIVES UP rather than hanging on a desk
+        // it alone feeds — the same rule that keeps `CompanionBus::lines` from wedging a caller.
+        // This is why the assertion below is the point: the wait is bounded, not a spin.
+        desk.settle();
+        assert_eq!(
+            desk.judged.load(Ordering::Acquire),
+            0,
+            "settle waits, it does not judge on the caller's behalf"
+        );
+
+        // Judged: the wait is now satisfied and returns on the first comparison.
+        desk.observe(&settled());
+        desk.settle();
+        assert_eq!(desk.judged.load(Ordering::Acquire), 1, "the debt is paid");
+
+        // The real pairing the fence needs: an escalation judged between the note and the take is
+        // visible to the take, instead of reading as nothing queued.
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        desk.take_directive();
+        desk.settle();
+        assert_eq!(
+            desk.take_interrupt(),
+            None,
+            "nothing is queued yet, so an unnoted event owes nothing"
+        );
+
+        desk.note_enqueued();
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        desk.note_enqueued();
+        desk.observe(&result("a5", true));
+        desk.settle();
+        assert!(
+            desk.take_interrupt().is_some(),
+            "the escalation the turn recorded must be visible once the desk has judged it"
         );
     }
 }
