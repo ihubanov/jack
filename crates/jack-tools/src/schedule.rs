@@ -281,7 +281,6 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
             // From the STORED instant, not the minutes asked: the store stretches an expiry to the
             // first fire and clips it to the cap, so the two can differ and the report must not.
             if let Some(at) = stored.expires_at_ms {
-                let _ = expiring;
                 said.push_str(&format!(
                     ", expiring {}m after the first fire",
                     (at.saturating_sub(now)) / 60_000
@@ -346,6 +345,13 @@ mod tests {
         match out {
             Outcome::Error { message } => message,
             other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    fn data_of(out: &Outcome) -> &Value {
+        match out {
+            Outcome::Ok { data: Some(data), .. } => data,
+            other => panic!("expected Ok with data, got {other:?}"),
         }
     }
 
@@ -539,8 +545,8 @@ mod tests {
             )
             .await;
         let said = ok_text(&added);
-        let stored = added["data"]["expires_at_ms"].as_u64().expect("stored expiry");
-        let next = added["data"]["next_fire_ms"].as_u64().expect("next fire");
+        let stored = data_of(&added)["expires_at_ms"].as_u64().expect("stored expiry");
+        let next = data_of(&added)["next_fire_ms"].as_u64().expect("next fire");
         assert!(
             stored > next,
             "the expiry must clear the first fire: {said}"
