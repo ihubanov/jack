@@ -783,12 +783,10 @@ impl SteerDesk {
         }
     }
 
-    /// (advises, steers, interrupts, suppressed) — `suppressed` = triggers that fired after their
-    /// one action.
+    /// `(reread_steers, repeat_steers)` — the #711 T2 split of the steers above.
     ///
-    /// Total and honest: a desk that was never given an event returns four zeros, not garbage.
-    /// `(reread_steers, repeat_steers)` - the #711 T2 split of the steers above, kept out of
-    /// [`Self::counts`] so the tuple the S3/S4 arms were written against does not move.
+    /// Kept out of [`Self::counts`] so the tuple the S3/S4 arms were written against does not move;
+    /// the two kinds sum to at most the `steers` of that tuple.
     #[must_use]
     pub fn waste_counts(&self) -> (u64, u64) {
         (
@@ -797,6 +795,10 @@ impl SteerDesk {
         )
     }
 
+    /// (advises, steers, interrupts, suppressed) — `suppressed` = triggers that fired after their
+    /// one action.
+    ///
+    /// Total and honest: a desk that was never given an event returns four zeros, not garbage.
     #[must_use]
     pub fn counts(&self) -> (u64, u64, u64, u64) {
         (
@@ -1968,7 +1970,11 @@ mod tests {
             reread_desk.observe(&call_with("r2", "Read", path("a.txt"))),
             Some((Trigger::LoopNoProgress, Action::Steer))
         );
-        assert_eq!(reread_desk.waste_counts(), (1, 0), "a re-read is not a repeat");
+        assert_eq!(
+            reread_desk.waste_counts(),
+            (1, 0),
+            "a re-read is not a repeat"
+        );
 
         let repeat_desk = SteerDesk::new();
         let cmd = serde_json::json!({ "command": "cargo test -p jack-core" });
@@ -1981,7 +1987,11 @@ mod tests {
             repeat_desk.observe(&call_with("s2", "Bash", cmd)),
             Some((Trigger::LoopNoProgress, Action::Steer))
         );
-        assert_eq!(repeat_desk.waste_counts(), (0, 1), "a repeat is not a re-read");
+        assert_eq!(
+            repeat_desk.waste_counts(),
+            (0, 1),
+            "a repeat is not a re-read"
+        );
     }
 
     /// The split never exceeds the steers it is a split OF, and an escalated steer is not in it.
