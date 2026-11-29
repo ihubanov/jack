@@ -32,6 +32,7 @@ mod common;
 
 use common::{pid_alive, write_executable, StubChild};
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -733,7 +734,10 @@ fn base_command(
         .env("SAGE_HUNCH_INCLUDE_DOMAINS", "test.facts")
         .env("JUDGE_TEST_ROUTES", routes)
         .env("JUDGE_TEST_NODE_ENV", env_record)
-        .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
+        // #716: the node stand-in defaults to the shared :8097, so two fixtures running at once
+        // fight for it and the loser's Jack talks to the winner's node. A per-test port removes the
+        // sharing; the stub publishes what it bound, and the sentinel records that.
+        .env("REST_ADDR", format!("127.0.0.1:{}", free_port()))        .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
         // #522: the stand-in records a `judge-download` at boot when THIS install's store lacks
         // the pinned manifest/blobs — SAGE's own EnsureJudgeModel pull. A seeded first start must
         // never produce that line.
@@ -760,6 +764,9 @@ fn base_command(
         .stderr(Stdio::from(
             std::fs::File::create(dir.join(stderr_name)).expect("jack stderr file"),
         ));
+    // #716: Jack's node stand-in forks the managed engine, so the stub becomes its own process
+    // group and the guard's teardown reaches the grandchild too (`StubChild::stop`).
+    cmd.process_group(0);
     cmd
 }
 

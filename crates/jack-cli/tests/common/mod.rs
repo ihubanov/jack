@@ -165,6 +165,21 @@ impl StubChild {
 
     /// Stop and reap now, so a passing test does not leave the work to `Drop`. Idempotent with it.
     pub fn stop(&mut self) {
+        // `killpg` on the child's own pid reaches a forked grandchild too. The leader itself is
+        // then killed by `Child::kill` below as well, so a killpg that raced its own exit still
+        // leaves the handle reapable rather than a zombie the product would call alive.
+        //
+        // The `getpgid` check is what makes marking safe everywhere: if the spawn did not set
+        // `process_group(0)` the pid is not a leader and its "group" is really the TEST binary's,
+        // so a blind `killpg` would signal the test itself.
+        let pid = self.child.id() as libc::pid_t;
+        // SAFETY: plain query on a live pid we started; `-1` means it already went away.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid == pid {
+            // SAFETY: the child is a live group leader; an emptied group answers `ESRCH`, ignored
+            // exactly like the `ECHILD` from the kill below.
+            unsafe { libc::killpg(pid, libc::SIGTERM) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

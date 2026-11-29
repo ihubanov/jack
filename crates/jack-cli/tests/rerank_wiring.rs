@@ -44,6 +44,7 @@ mod common;
 
 use common::{write_executable, StubChild};
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -324,6 +325,16 @@ fn sentinel(dir: &Path) -> PathBuf {
     dir.join("sage").join("jack-node.json")
 }
 
+/// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
+/// port selection uses). #716: gives each test its own node port instead of a shared :8097.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind a loopback port")
+        .local_addr()
+        .expect("loopback address")
+        .port()
+}
+
 fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {
     let raw = std::fs::read_to_string(sentinel(dir)).ok()?;
     serde_json::from_str(&raw).ok()
@@ -363,6 +374,8 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
         .env("RERANK_TEST_ENV", env_file)
         .env("RERANK_TEST_OPERATOR_ID", operator)
         .env("RERANK_TEST_STATE", dir.join("node-state"))
+        // #716: the node stand-in defaults to the shared :8097, so two fixtures at once collide.
+        .env("REST_ADDR", format!("127.0.0.1:{}", free_port()))
         // SAGE's own record, under THIS install's SAGE data root (`JACK_CONFIG_DIR=dir`).
         .env("RERANK_TEST_PIDFILE", dir.join("sage").join("rerankd.pid"))
         .stdin(Stdio::null())
@@ -370,6 +383,8 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
         .stderr(Stdio::from(
             std::fs::File::create(dir.join("jack.err")).expect("jack stderr file"),
         ));
+    // #716: the guard's teardown then reaches anything the stub forks, not just the stub.
+    cmd.process_group(0);
     cmd
 }
 
