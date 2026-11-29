@@ -68,8 +68,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The lead's model name; the scripted gateway routes every request to the same script.
+/// The lead's model name; the scripted gateway routes every request to this script.
 const MODEL: &str = "stub-lead-711-s3";
+
+/// The CHILD's model name. A child is a real second agent, so its requests arrive on the same
+/// gateway as the lead's and are told apart by the model they name — the pattern
+/// `companion_observe_711.rs` already uses. Only the T4 arms spawn a child, so only they see this.
+const CHILD_MODEL: &str = "stub-child-711-s4";
 
 /// A `Bash` command that always fails, so a repeated failure is real rather than stubbed.
 const ALWAYS_FAIL: &str =
@@ -98,6 +103,10 @@ const FACT: &str =
 /// it. Spelled out here rather than imported: this file grades the bytes on the wire, so sharing
 /// the constant with the producer would let a rename pass on both sides at once.
 const STEER_MARK: &str = "[companion steer] ";
+
+/// The interrupt note's opening, as `COMPANION_NOTE_PREFIX` in `crates/jack-core/src/agent.rs`
+/// writes it. Spelled out for the same reason as `STEER_MARK`: the bytes are what this file grades.
+const NOTE_MARK: &str = "[companion] ";
 
 /// The final answer, present in every arm, so "the turn ran to its end" is assertable independently
 /// of any counter. A companion that could suppress the answer would fail every arm here.
@@ -200,7 +209,28 @@ enum Script {
     /// #711 S4: a T1 whose steer is DELIVERED and then ignored, so the second T1 fires behind a
     /// delivered directive and escalates to an interrupt. This is the only escalation reachable
     /// from a scripted gateway — T4 needs a real child, which a single-model stub cannot spawn.
+    ///
+    /// The answer is the NEXT thing the model emits, so the assembly seam at which a queued
+    /// interrupt would be applied is the **last** one before the answer. This is therefore the
+    /// FINAL-ANSWER FENCE arm: the condition arises, and the fence must keep it from firing.
     Escalated,
+    /// #711 S4, T4 — the OTHER interrupt path: a sub-agent goes nowhere.
+    ///
+    /// The lead spawns a child, the child fails three times in a row (T4's threshold), and the
+    /// lead's very next reply is the ANSWER. So the interrupt is taken at the assembly that builds
+    /// the answer request and has to be rolled back — the same fence the T1 script grades, reached
+    /// through the one trigger that names a real child instead of a repeated failure.
+    ChildGoingNowhere,
+    /// The same child and the same three failures, plus one further lead tool call before the
+    /// answer — the control, where a request remains for the interrupt to land in.
+    ChildGoingNowherePastTheFence,
+    /// The same escalation, then one further tool request, then the answer.
+    ///
+    /// That extra request is the whole difference from [`Self::Escalated`]: it hands the loop the
+    /// one assembly seam the fence arm does without, so the identical condition must produce
+    /// exactly one interrupt here. Without this arm, "no interrupt" could pass on a desk that
+    /// simply never interrupts at all.
+    EscalatedPastTheFence,
 }
 
 impl Script {
@@ -299,9 +329,77 @@ impl Script {
                 3 => missing_read("toolu-s4-esc-3"),
                 _ => text_turn(ANSWER),
             },
+            // The same four calls, plus one more `Bash` failure (a third, so T1 is already spent
+            // and the latch holds it) before the answer. The escalation is judged identically at
+            // call 3; the difference is that a further request exists for the interrupt to be
+            // applied at, one assembly BEFORE the final answer.
+            // 0 spawns the child; the child's own turns live in `child_turn`. 1 is the answer —
+            // nothing between the child's last failure and the assembly that builds it.
+            Self::ChildGoingNowhere => match i {
+                0 => spawn_child("toolu-s4-kid-0"),
+                _ => text_turn(ANSWER),
+            },
+            // Identical, with one `Bash` request between the child finishing and the answer, so the
+            // queued interrupt has a successor request to ride.
+            Self::ChildGoingNowherePastTheFence => match i {
+                0 => spawn_child("toolu-s4-kidpast-0"),
+                1 => tool_use_turn(
+                    "toolu-s4-kidpast-1",
+                    "Bash",
+                    &serde_json::json!({ "command": PLAIN_OK, "description": "check the rig" }),
+                ),
+                _ => text_turn(ANSWER),
+            },
+            Self::EscalatedPastTheFence => match i {
+                0 => always_fail("toolu-s4-past-0", 1),
+                1 => missing_read("toolu-s4-past-1"),
+                2 => always_fail("toolu-s4-past-2", 2),
+                3 => missing_read("toolu-s4-past-3"),
+                4 => always_fail("toolu-s4-past-4", 3),
+                _ => text_turn(ANSWER),
+            },
         }
     }
 }
+
+/// A lead call that spawns the child. The three failures live in `Script::child_turn`.
+fn spawn_child(call_id: &str) -> String {
+    tool_use_turn(
+        call_id,
+        "Agent",
+        &serde_json::json!({
+            "description": "probe the rig",
+            "prompt": format!("Probe the fixture rig with Bash until it answers: {ALWAYS_FAIL}"),
+            "model": CHILD_MODEL,
+        }),
+    )
+}
+
+impl Script {
+    /// The CHILD's model turn at index `i`, for the arms that spawn one.
+    ///
+    /// Three failures in a row with no success between is exactly T4's threshold
+    /// (`T4_FAILURES`), and each carries a distinct call id so the attribution is by id like every
+    /// other arm's. The distinct descriptions keep the calls visibly different while the command —
+    /// the failing one — stays identical.
+    fn child_turn(self, i: usize) -> String {
+        match i {
+            0..=2 => tool_use_turn(
+                &format!("toolu-s4-kid-c{i}"),
+                "Bash",
+                &serde_json::json!({
+                    "command": ALWAYS_FAIL,
+                    "description": format!("probe attempt {}", i + 1),
+                }),
+            ),
+            _ => text_turn(CHILD_ANSWER),
+        }
+    }
+}
+
+/// The child's own final report. Distinct from `ANSWER` so a passing arm cannot be read as the
+/// child having emitted the lead's answer.
+const CHILD_ANSWER: &str = "CHILD-711-S4: I could not probe the rig.";
 
 /// Serve the given script on loopback.
 ///
@@ -311,6 +409,9 @@ fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let n = Arc::new(AtomicUsize::new(0));
+    // The child's own turn index. Shared gateway, separate cursor: the two agents each start at
+    // turn 0, so one counter would let the child's third call land on a lead index.
+    let child_n = Arc::new(AtomicUsize::new(0));
     // Every request body, in arrival order. This is the whole point of the wire seam below: the
     // injected row is only provable from what the process actually SENT.
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -319,6 +420,7 @@ fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let n = Arc::clone(&n);
+            let child_n = Arc::clone(&child_n);
             let bodies = Arc::clone(&bodies_srv);
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
@@ -327,7 +429,9 @@ fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
                     bodies.lock().expect("bodies").push(text.clone());
                 }
                 if text.starts_with("GET ") && text.contains("/v1/models") {
-                    let list = serde_json::json!({ "data": [{ "id": MODEL }] }).to_string();
+                    let list =
+                        serde_json::json!({ "data": [{ "id": MODEL }, { "id": CHILD_MODEL }] })
+                            .to_string();
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         list.len(),
@@ -337,7 +441,19 @@ fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
                     let _ = sock.flush();
                     return;
                 }
-                let sse = script.turn(n.fetch_add(1, Ordering::SeqCst));
+                // Route on the model the request NAMES: a child is a real second agent and its
+                // requests arrive here too, so the script index alone cannot tell them apart.
+                let model = serde_json::from_str::<serde_json::Value>(
+                    text.split_once("\r\n\r\n").map_or("", |(_, b)| b),
+                )
+                .ok()
+                .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+                .unwrap_or_default();
+                let sse = if model == CHILD_MODEL {
+                    script.child_turn(child_n.fetch_add(1, Ordering::SeqCst))
+                } else {
+                    script.turn(n.fetch_add(1, Ordering::SeqCst))
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse.len(),
@@ -382,7 +498,12 @@ fn prompt(script: Script) -> &'static str {
             "read the rig notes and record the decision about which unit the offsets are in"
         }
         Script::TwoTriggers => "calibrate the rig, then build it, and report what the offsets are",
-        Script::Escalated => "calibrate the fixture rig and keep going until it reports",
+        Script::Escalated | Script::EscalatedPastTheFence => {
+            "calibrate the fixture rig and keep going until it reports"
+        }
+        Script::ChildGoingNowhere | Script::ChildGoingNowherePastTheFence => {
+            "spawn a child to probe the fixture rig, then report the offsets"
+        }
     }
 }
 
@@ -446,6 +567,10 @@ fn session_id_for(label: &str) -> &'static str {
         "s4_on" => "71153010-0000-4000-8000-000000000010",
         "s4_off" => "71153011-0000-4000-8000-000000000011",
         "s4_int_only" => "71153012-0000-4000-8000-000000000012",
+        "s4_fence" => "71153013-0000-4000-8000-000000000013",
+        "s4_past" => "71153014-0000-4000-8000-000000000014",
+        "s4_kid" => "71153015-0000-4000-8000-000000000015",
+        "s4_kidpast" => "71153016-0000-4000-8000-000000000016",
         other => panic!("arm {other} has no session id"),
     }
 }
@@ -1169,7 +1294,7 @@ fn assert_escalated(label: &str, ran: &Ran) {
 fn s4_an_ignored_steer_escalates_to_one_interrupt() {
     // T1 fires, the steer is delivered on the next request, and the same failure returns behind it.
     // That is the escalation's entire precondition, and a scripted gateway can reach all of it.
-    let ran = run_arm_s4("s4_on", Script::Escalated, Some("1"), Some("1"));
+    let ran = run_arm_s4("s4_on", Script::EscalatedPastTheFence, Some("1"), Some("1"));
     report("S4 escalate", ran.counts);
 
     assert_escalated("s4_on", &ran);
@@ -1179,7 +1304,7 @@ fn s4_an_ignored_steer_escalates_to_one_interrupt() {
 fn s4_off_leaves_the_ignored_steer_suppressed() {
     // The control: identical script and identical S3 switch, S4's switch absent. Gating on the
     // script alone would prove nothing — this is what makes the interrupt attributable.
-    let ran = run_arm_s4("s4_off", Script::Escalated, Some("1"), None);
+    let ran = run_arm_s4("s4_off", Script::EscalatedPastTheFence, Some("1"), None);
     report("S4 off", ran.counts);
 
     assert!(
@@ -1209,12 +1334,262 @@ fn s4_off_leaves_the_ignored_steer_suppressed() {
     );
 }
 
+// --------------------------------------------------------------------------------------------
+// #711 S4 — the bound: an interrupt can never interrupt or suppress the final answer
+// --------------------------------------------------------------------------------------------
+
+/// The child's own failing calls, counted from the trace.
+///
+/// `agent=turn` is the lead, so anything else is a child — and each of those results is one failed
+/// call, which is exactly T4's evidence. Counting them is how a T4 arm proves a child really went
+/// nowhere; `event=subagent_started` is NOT usable here, because the foreground spawn notifies
+/// `Lifecycle::subagent_started` (an empty default on the headless path) and the companion tap is
+/// reached only for the child's tool traffic.
+fn child_failures(log: &str) -> usize {
+    log.lines()
+        .filter(|l| l.contains("event=tool_result") && l.contains("is_error=true"))
+        .filter(|l| !l.contains("agent=turn"))
+        .count()
+}
+
+/// The claims the FENCE arm makes: the turn ran to its answer, the steer was still delivered, and
+/// — the graded half — the interrupt did NOT fire, because the condition arose with the answer
+/// already the next and last thing the model would emit.
+///
+/// `suppressed >= 1` is what keeps this from passing on an arm that never escalated: a fence can
+/// hold an interrupt that never queued just as happily as one it really held, so the arm has to
+/// show the escalation was SEEN (the latch counted it) and only the firing was withheld.
+fn assert_fenced(label: &str, ran: &Ran) {
+    // The answer reached the user INTACT. This is the bound itself, stated first so a regression
+    // fails on the thing it broke rather than on a counter beside it.
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "arm {label} never produced the model's answer. The bound is that an interrupt can never \
+         interrupt or suppress it; a run that ends without it has broken exactly that.\n\
+         counts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+
+    // The steer still rode: the fence withholds the ESCALATION, not the trigger's first action.
+    assert_eq!(
+        ran.counts.steers,
+        1,
+        "the trigger's first firing must still ride as one steer — the fence is about the \
+         interrupt, and a fence that also swallowed the steer would be a different rule.\n\
+         counts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+
+    // ...and the escalation was seen and held rather than never judged. This is the assertion that
+    // makes "zero interrupts" attributable to the fence.
+    assert!(
+        ran.counts.suppressed >= 1,
+        "nothing was suppressed, so the second firing never reached the desk and the zero \
+         interrupt count proves nothing — the fence cannot have held an escalation that was never \
+         raised.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+
+    // There is nothing to cancel: the turn is answering, so no child is running. This is what makes
+    // the taken flag below mean something — the applier answers "no child" with an early return.
+    assert!(
+        !ran.log.contains("event=subagent"),
+        "a child was live when the fence held, so this arm did not test the fence at all — the \
+         escalation it grades would have had real work to stop.\ncompanion log:\n{}",
+        companion_tail(&ran.log)
+    );
+
+    // The graded half, asserted twice over: the count AND the retraction line. The count alone
+    // could be satisfied by never counting anywhere; the line alone by counting and not retracting.
+    assert_eq!(
+        ran.counts.interrupts, 0,
+        "the escalation arose with nothing left but the final answer, so it must NOT fire: there is \
+         no in-flight call to cancel and its note can only ride a request that does not exist. \
+         Counted here it would claim an interrupt that changed not one byte.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+
+    // ...and the retraction is visible rather than inferred from a zero: a silent decrement is
+    // indistinguishable from a firing that never happened.
+    assert!(
+        ran.log.contains("event=interrupt action=rolled_back"),
+        "the interrupt was taken and then rolled back, and that has to be readable in the trace — \
+         a bare zero cannot tell a fence from a stage that never fired.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+#[test]
+fn s4_the_final_answer_is_fenced_from_the_interrupt() {
+    // The condition arises on the last event before the model's answer: one assembly seam follows,
+    // and it is the request carrying the answer. The interrupt must be held there.
+    let ran = run_arm_s4("s4_fence", Script::Escalated, Some("1"), Some("1"));
+    report("S4 fence", ran.counts);
+    // Printed rather than only grepped, so the retraction is visible in a passing run too: a test
+    // that asserts on a line it never shows cannot be re-read with confidence later.
+    for line in ran.log.lines().filter(|l| l.contains("event=interrupt")) {
+        println!("  fence trace: {line}");
+    }
+
+    assert_fenced("s4_fence", &ran);
+}
+
+#[test]
+fn s4_the_same_condition_interrupts_when_a_request_remains() {
+    // The negative control, and the arm the fence would be vacuous without: the IDENTICAL script
+    // and switches, one call further on before the answer. Same condition, one more request for
+    // the interrupt to land in — so this one must count exactly one.
+    //
+    // If both arms read zero the fence has swallowed the whole stage; if both read one it has
+    // swallowed nothing, and neither is the bound.
+    let ran = run_arm_s4(
+        "s4_past",
+        Script::EscalatedPastTheFence,
+        Some("1"),
+        Some("1"),
+    );
+    report("S4 past fence", ran.counts);
+
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the control arm never produced the model's answer.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+    assert_eq!(
+        ran.counts.steers,
+        1,
+        "the control runs the escalation script, so its first firing must still have steered — \
+         without that it is not the same condition the fence arm holds.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        ran.counts.interrupts,
+        1,
+        "one request remained after the escalation, so the queued interrupt must fire exactly \
+         once here. Zero means the fence holds at every seam and is not a fence at all.\n\
+         counts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+#[test]
+fn s4_a_child_going_nowhere_is_fenced_from_the_final_answer() {
+    // The OTHER interrupt path, and the one that names a real child: the child fails three times
+    // (T4), and the lead's next reply is the answer. The interrupt is taken at the assembly that
+    // builds the answer request, so it must be rolled back exactly as the T1 path's is — the bound
+    // is about the answer, not about which trigger raised the interrupt.
+    let ran = run_arm_s4("s4_kid", Script::ChildGoingNowhere, Some("1"), Some("1"));
+    report("S4 child fence", ran.counts);
+    for line in ran.log.lines().filter(|l| l.contains("event=interrupt")) {
+        println!("  child fence trace: {line}");
+    }
+
+    // The answer reached the user INTACT — the bound itself.
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "arm s4_kid never produced the model's answer. The bound is that an interrupt can never \
+         interrupt or suppress it, whichever trigger raised the interrupt.\ncounts: {}\n\
+         stdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+    // The child really ran, and really went nowhere: three failures in a row, T4's threshold. This
+    // is what makes the zero below attributable to the fence rather than to a T4 that never fired.
+    assert!(
+        child_failures(&ran.log) >= 3,
+        "the child never failed three times, so T4 cannot have fired and the zero interrupt count \
+         proves nothing.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    // Never counted as a firing: there is no in-flight call to cancel and the note can only ride a
+    // request with no successor.
+    assert_eq!(
+        ran.counts.interrupts, 0,
+        "the child went nowhere while the answer was already the next reply, so the interrupt must \
+         NOT count — there is nothing left to cancel.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    // The note really rode: the applier pushes it into the messages BEFORE the call, so it is in
+    // the answer request's body. This separates "applied and then retracted" from "never applied",
+    // which the log line alone cannot — a queue that was never taken logs nothing at all.
+    let notes = ran
+        .bodies
+        .iter()
+        .filter(|b| b.contains(NOTE_MARK))
+        .count();
+    assert!(
+        notes >= 1,
+        "the child's interrupt note never reached the wire, so the interrupt was never APPLIED and \
+         there is nothing for the fence to have retracted.\nbodies: {}\ncompanion log:\n{}",
+        ran.bodies.len(),
+        companion_tail(&ran.log)
+    );
+    // ...and the retraction is readable rather than inferred from a zero.
+    assert!(
+        ran.log.contains("event=interrupt action=rolled_back"),
+        "the interrupt was taken and rolled back, and that has to show in the trace — a bare zero \
+         cannot tell a fence from a stage that never fired.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
+#[test]
+fn s4_the_child_condition_interrupts_when_a_request_remains() {
+    // The negative control for the child path: IDENTICAL child and failures, one lead tool call
+    // further on before the answer. Same condition, one request for the interrupt to ride — so
+    // this one must count exactly one.
+    let ran = run_arm_s4(
+        "s4_kidpast",
+        Script::ChildGoingNowherePastTheFence,
+        Some("1"),
+        Some("1"),
+    );
+    report("S4 child past fence", ran.counts);
+
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the control arm never produced the model's answer.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+    assert!(
+        child_failures(&ran.log) >= 3,
+        "the child never failed three times, so the control is not the condition the fence arm \
+         holds.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        ran.counts.interrupts,
+        1,
+        "a request remained after the child went nowhere, so the queued interrupt must fire \
+         exactly once here. Zero means the fence holds at every seam and is not a fence at all.\n\
+         counts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+}
+
 #[test]
 fn s4_arms_without_s3_and_still_escalates() {
     // The pair the arm site ORs: interrupt on, steer off. The desk must still exist (its switch
     // armed the bus) and the escalation must still happen — S4's own evidence, so it cannot depend
     // on the neighbouring switch being on.
-    let ran = run_arm_s4("s4_int_only", Script::Escalated, None, Some("1"));
+    let ran = run_arm_s4("s4_int_only", Script::EscalatedPastTheFence, None, Some("1"));
     report("S4 int-only", ran.counts);
 
     assert_escalated("s4_int_only", &ran);

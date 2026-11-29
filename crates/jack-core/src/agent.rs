@@ -5687,6 +5687,17 @@ impl Agent {
             self.record_tier(&messages);
 
             let calls = tool_calls(&turn.blocks);
+            // #711 S4's bound: a reply that carries a tool call is followed by another model call,
+            // so an interrupt taken at the assembly just past is now PROVEN to have had a
+            // successor — it really did stop something while the turn still had work. Committed
+            // here, so the rollback at the answer cannot erase it. Placed on `calls` rather than
+            // beside the rollback because this is the first point in the iteration where the reply
+            // is known; the rollback's own site knows only that the reply was an `EndTurn`.
+            if !calls.is_empty() {
+                if let Some(desk) = self.companion_steer.as_ref() {
+                    desk.commit_interrupt();
+                }
+            }
             // #384: a final reply — no tool calls — whose only text is whitespace is not an answer.
             // The user asked a question and would otherwise be left looking at a blank screen, so
             // the model gets exactly one nudge to say something. A second blank reply falls through
@@ -6396,6 +6407,19 @@ impl Agent {
                 (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
                 (_, outcome) => outcome,
             };
+            // #711 S4's bound (#3): the interrupt may never interrupt or suppress the final answer.
+            // This is the one place that can SEE the answer — an `EndTurn` is text with no tool
+            // call, so nothing follows the request that was just answered. An interrupt taken at
+            // that request's assembly is therefore a true firing (it was armed, it was taken, it
+            // counted) that reached nothing: the cancel had no in-flight call to stop and the note
+            // rides a request with no successor. Rolled back to the suppression it was, so the
+            // tally reports what the stage achieved. A turn that continues past here was not the
+            // answer, and its interrupt stands. Unarmed, this is one `Option` short-circuit.
+            if let Some(desk) = self.companion_steer.as_ref() {
+                if matches!(outcome, TurnOutcome::EndTurn | TurnOutcome::ChildBound(_)) {
+                    desk.roll_back_interrupt();
+                }
+            }
             if !matches!(outcome, TurnOutcome::EndTurn) {
                 return Ok(RunResult {
                     messages,
@@ -8023,6 +8047,13 @@ impl Agent {
     /// A cancel for an id the registry does not know (the child finished a moment ago) is a no-op:
     /// the note is still emitted, because what the model is told is that the child is being
     /// abandoned, which is true either way.
+    ///
+    /// **The fence.** This is only half of the bound: never touching `self.cancel` keeps an
+    /// interrupt from ENDING the turn, but the applier can still take one at the assembly that
+    /// builds the answer request, where it rides a request with no successor and changes nothing.
+    /// That is why the loop rolls the firing back
+    /// ([`crate::companion_steer::SteerDesk::roll_back_interrupt`]) when the reply proves to be the
+    /// answer — see the call site inside `run_with_inner`.
     fn apply_companion_interrupt(&self, messages: &mut Vec<Message>) {
         let Some(desk) = &self.companion_steer else {
             return;

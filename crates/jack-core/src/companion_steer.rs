@@ -66,7 +66,15 @@
 //! [`SteerDesk::arm_interrupt`] is the whole of S4's switch and defaults to OFF, so an S3 session
 //! keeps S3's behaviour byte for byte: T4 still fires, but as the advise it degraded to before, and
 //! an ignored steer is still merely suppressed. The loop applies a child interrupt at its assembly
-//! seam ([`SteerDesk::take_interrupt`]), never mid-answer.
+//! seam ([`SteerDesk::take_interrupt`]), never mid-call.
+//!
+//! ## The answer is fenced
+//!
+//! "Never mid-call" is not enough on its own. The assembly seam cannot know whether the request it
+//! is building is the last one, and when it is, the interrupt is taken, counted, cancels nothing and
+//! rides a request with no successor — an interrupt that changed not one byte. Only the reply can
+//! settle it, so the loop rolls the firing back ([`SteerDesk::roll_back_interrupt`]) when the reply
+//! proves to be the answer. The stage can therefore delay the answer and can never replace it.
 //!
 //! ## The evidence seams, named honestly
 //!
@@ -387,6 +395,9 @@ struct Inner {
     directive_delivered: bool,
     /// The queued interrupt, awaiting [`SteerDesk::take_interrupt`].
     interrupt: Option<(InterruptTarget, String)>,
+    /// An interrupt was TAKEN and no reply has yet proved the turn continues past it. Committed by
+    /// [`SteerDesk::commit_interrupt`], retracted by [`SteerDesk::roll_back_interrupt`].
+    interrupt_pending: bool,
     /// Child id → failing calls since its last success (T4).
     child_failures: HashMap<String, u32>,
 }
@@ -558,7 +569,58 @@ impl SteerDesk {
     /// Drained on the same rule as the directive: the loop cancels the child once. An armed desk
     /// with nothing to interrupt returns `None` and costs nothing.
     pub fn take_interrupt(&self) -> Option<(InterruptTarget, String)> {
-        self.inner.lock_ok().interrupt.take()
+        let mut inner = self.inner.lock_ok();
+        let queued = inner.interrupt.take();
+        if queued.is_some() {
+            inner.interrupt_pending = true;
+        }
+
+        queued
+    }
+
+    /// The reply proved the turn continues past this interrupt, so the take stands.
+    ///
+    /// The commit is the other half of [`Self::roll_back_interrupt`] and the reason the fence is
+    /// not simply "retract every interrupt at the answer": a take that was followed by another model
+    /// call really did stop something while the turn still had work to do, and erasing it at the end
+    /// would report a child as never cancelled. Only a take with NO tool call after it is retracted.
+    pub fn commit_interrupt(&self) {
+        self.inner.lock_ok().interrupt_pending = false;
+    }
+
+    /// Put back an interrupt that fired and turned out to have no successor request.
+    ///
+    /// **This is the answer fence.** The assembly that takes an interrupt runs between model calls,
+    /// so it cannot know whether the request it is assembling is the last one — and when it is, the
+    /// answer is already the reply to it: the take has happened, the child cancel has reached
+    /// nothing (there is no in-flight call to stop at an assembly), and the note rides a request
+    /// with no successor. Measured: the S4 escalation is judged on the turn's last tool result, so
+    /// exactly that happened, and the frame reported an interrupt that changed not one byte.
+    ///
+    /// Only the reply can settle it, so the rollback happens there: the model's answer came back
+    /// with no tool call and the run is concluding, which is the only shape that proves nothing
+    /// followed. The firing is then recounted as a suppression — what it was — so the tally reports
+    /// what the stage achieved, not what it attempted.
+    ///
+    /// The frame is written at the end, so nobody observes the intermediate count; `Relaxed` is
+    /// enough and no ordering against the other counters is needed.
+    pub fn roll_back_interrupt(&self) {
+        let mut inner = self.inner.lock_ok();
+        // Nothing taken, or a take the turn already continued past — either way this answer owes
+        // nothing back.
+        if !inner.interrupt_pending {
+            return;
+        }
+        inner.interrupt_pending = false;
+        drop(inner);
+        self.interrupts.fetch_sub(1, Ordering::Relaxed);
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        // On the wire in the shape [`crate::companion::CompanionEvent::line`] uses, because the
+        // counts alone cannot show a retraction: a zero is equally what a stage that never fired
+        // reads as. `agent=turn` because the rollback is only ever the lead's answer.
+        jack_provider::debug::log(
+            "jack-companion: agent=turn event=interrupt action=rolled_back reason=the_final_answer",
+        );
     }
 
     /// Arm (or disarm) S4's interrupt stage. Off is the exact S3 behaviour, and the default.
@@ -1370,6 +1432,50 @@ mod tests {
             desk.observe(&result("a5", true)),
             Some((Trigger::LoopNoProgress, Action::Interrupt)),
             "the ignored steer still escalates after extra assemblies got None"
+        );
+    }
+
+    /// The answer fence: a firing rolled back is recounted as the suppression it was.
+    ///
+    /// This is the desk half of the bound. The counter is the read-out the frame and the CLI test
+    /// both grade, so a rollback that only stopped the cancel and left `interrupts` at one would
+    /// report an interrupt the turn never felt — exactly the lie the fence exists to stop.
+    #[test]
+    fn a_rolled_back_interrupt_is_recounted_as_a_suppression() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        assert_eq!(
+            fail_child(&desk, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Interrupt))
+        );
+        assert_eq!(desk.counts().2, 1, "the firing is counted where it happens");
+        desk.take_interrupt().expect("and it is taken at the seam");
+
+        desk.roll_back_interrupt();
+        assert_eq!(
+            desk.counts().2,
+            0,
+            "the firing reached nothing, so it is not an interrupt"
+        );
+        assert_eq!(desk.counts().3, 1, "it is the suppression it actually was");
+
+        // Nothing is put back either: the take stands, so the next assembly does not re-cancel.
+        assert_eq!(
+            desk.take_interrupt(),
+            None,
+            "a rolled-back interrupt is not re-taken"
+        );
+    }
+
+    /// The rollback is a no-op when nothing fired, so it can be called on every answer.
+    #[test]
+    fn a_rollback_with_no_firing_is_free() {
+        let desk = SteerDesk::new();
+        desk.roll_back_interrupt();
+        assert_eq!(
+            desk.counts(),
+            (0, 0, 0, 0),
+            "an unfired turn keeps four zeros"
         );
     }
 
