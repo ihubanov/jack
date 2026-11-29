@@ -1355,7 +1355,11 @@ mod tests {
 
         // Only the prompt is conversation; the bookkeeping never becomes a model message.
         let messages = store.load_messages(&id).unwrap();
-        assert_eq!(messages.len(), 1, "bookkeeping must not replay: {messages:?}");
+        assert_eq!(
+            messages.len(),
+            1,
+            "bookkeeping must not replay: {messages:?}"
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 
