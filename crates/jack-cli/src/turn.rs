@@ -2776,9 +2776,14 @@ struct TaskGraphFacts {
 /// A pure function of its arguments so the line's exact shape is testable without a `Prepared`, a
 /// provider, a store or a journal — which is what keeps this cheap to pin.
 ///
-/// Eight arguments, and every one of them is a separate fact the line must report. Bundling them
-/// into a struct would move the same eight fields behind a name without making the call harder to
+/// Nine arguments, and every one of them is a separate fact the line must report. Bundling them
+/// into a struct would move the same nine fields behind a name without making the call harder to
 /// read, and the unit test would then build the bundle instead of passing what it means to assert.
+///
+/// `model` joined the list for #721, and it is not decoration: the directive counts are only
+/// readable **per model**, because the finding behind the issue is that one model answers with an
+/// option's NAME where the grammar wants its letter. A run cannot attribute `directives_malformed`
+/// to anything without saying which model produced it.
 #[allow(clippy::too_many_arguments)]
 fn task_end_summary(
     kind: jack_core::reasoning::RunKind,
@@ -2789,6 +2794,7 @@ fn task_end_summary(
     inert: Option<&jack_graph::InertCounts>,
     choices: usize,
     scope: &jack_core::reasoning::LessonScope,
+    model: &str,
 ) -> String {
     let generation = match write.stored_generation() {
         Some(number) => number.to_string(),
@@ -2826,18 +2832,25 @@ fn task_end_summary(
         // continuation would put a run of blanks inside the line it greps. The counters are the
         // `Arc` the loop wrote into, so `consulted=1` here and `kind=consulted` on the decision line
         // are ONE reading of one counter, which is the whole claim the seeded arm makes.
-        "jack: reasoning: turn-summary kind={} steer={} verified={} consults={} consulted={} \
-         declined={} abandoned={} store_failed={} steers={} lessons_written={} write={} \
-         generation={} choices={} inert={} share={} reasons={} scope={} role={}",
+        "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
+         consulted={} declined={} abandoned={} store_failed={} steers={} {} \
+         lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
+         scope={} role={}",
         kind.as_str(),
         steer.as_str(),
         verified,
+        // `-` for a run with no model, for the same reason as `generation`: an empty field would
+        // read as a model named nothing, and a count against it would be unattributable.
+        if model.trim().is_empty() { "-" } else { model },
         tally.consults,
         tally.consulted,
         tally.declined,
         tally.abandoned,
         tally.store_failed,
         tally.steers,
+        // #721: the four directive counts, rendered by their own type so the field set and the
+        // counters cannot drift apart.
+        tally.directives.to_fields(),
         lessons_written,
         write.as_str(),
         generation,
@@ -2922,6 +2935,7 @@ fn write_task_end_lessons(
         facts.inert.as_ref(),
         choices,
         window.scope(),
+        window.model(),
     ));
     Some(write)
 }
@@ -8157,7 +8171,7 @@ mod task_end_summary_tests {
     //! a journal read it did not make.
     use super::task_end_summary;
     use jack_core::reasoning::{
-        DecisionTally, LessonScope, LessonSkip, LessonWrite, RunKind, SteerMode,
+        DecisionTally, DirectiveCounts, LessonScope, LessonSkip, LessonWrite, RunKind, SteerMode,
     };
 
     /// The scope every assertion below is read under, named once so the line's `scope=`/`role=`
@@ -8185,6 +8199,14 @@ mod task_end_summary_tests {
             abandoned: 0,
             store_failed: 0,
             steers: 1,
+            // #721: asked is one MORE than the three reply buckets, because a fourth reply was a
+            // call that never answered — the partition the summary must keep readable.
+            directives: DirectiveCounts {
+                asked: 4,
+                applied: 2,
+                not_relevant: 1,
+                malformed: 0,
+            },
         };
         let line = task_end_summary(
             RunKind::Training,
@@ -8195,6 +8217,7 @@ mod task_end_summary_tests {
             None,
             7,
             &scope(),
+            "stub-lead-704",
         );
         assert!(
             line.starts_with("jack: reasoning: turn-summary "),
@@ -8219,6 +8242,12 @@ mod task_end_summary_tests {
             "inert=unreadable",
             "scope=recovery",
             "role=actor",
+            // #721: the counts are reported per MODEL, so the model must be on the line.
+            "model=stub-lead-704",
+            "directives_asked=4",
+            "directives_applied=2",
+            "directives_not_relevant=1",
+            "directives_malformed=0",
         ] {
             assert!(line.contains(field), "missing {field} in {line}");
         }
@@ -8239,6 +8268,7 @@ mod task_end_summary_tests {
             None,
             0,
             &scope(),
+            "",
         );
         for field in [
             "write=trigger-silent",
@@ -8249,6 +8279,13 @@ mod task_end_summary_tests {
             "consults=0",
             "consulted=0",
             "steers=0",
+            // #721: the four directive counts are present at zero too, and the model field renders
+            // `-` rather than an empty value a parser would read as a model named nothing.
+            "directives_asked=0",
+            "directives_applied=0",
+            "directives_not_relevant=0",
+            "directives_malformed=0",
+            "model=-",
         ] {
             assert!(line.contains(field), "missing {field} in {line}");
         }

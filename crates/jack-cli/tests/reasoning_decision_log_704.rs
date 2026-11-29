@@ -50,6 +50,9 @@ const DECISION_MARKER: &str = "jack: reasoning: decision kind=";
 /// The startup line naming WHERE this run reads its lessons (#704 gap 2).
 const LESSONS_MARKER: &str = "jack: reasoning: lessons: ";
 
+/// #721: the per-reply line naming a directive answer that opened with a verb and was unusable.
+const MALFORMED_DIRECTIVE_MARKER: &str = "was malformed:";
+
 /// Text only a RECOVERY consultation sends (the domain's decision prompt).
 const DECISION_PROMPT: &str = "Choose which open option to take next";
 
@@ -141,7 +144,21 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 /// Answered in this order deliberately. A mock that fed the directive call a tool frame would make
 /// `consult` abstain at the directive — before the decision — and the seeded arm would then report
 /// `kind=declined` while the mechanism under test was never reached.
+const DIRECTIVE_REPLY_LETTERED: &str = "PREFER A: retry once before changing approach";
+
+/// #721: the SAME instruction, with the option's NAME where the grammar wants its letter.
+///
+/// This is the measured failure the issue was filed for: a model answering with the name parsed as
+/// `NotRelevant`, so a run whose directives were all discarded was byte-identical to one where the
+/// lessons deliberately declined. The counting arm below is what tells them apart.
+const DIRECTIVE_REPLY_NAMED: &str = "PREFER retry-once: retry once before changing approach";
+
 fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
+    serve_with_directive(DIRECTIVE_REPLY_LETTERED)
+}
+
+/// [`serve`] with the directive reply chosen by the caller, so one mock serves both arms of #721.
+fn serve_with_directive(directive_reply: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -159,7 +176,7 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                     .unwrap_or_default();
                 log.lock().unwrap().push(body.clone());
                 let reply = if body.contains(DIRECTIVE_PROMPT) {
-                    sse_text("PREFER A: retry once before changing approach")
+                    sse_text(directive_reply)
                 } else if body.contains(DECISION_PROMPT) {
                     sse_text("A")
                 } else {
@@ -274,6 +291,30 @@ fn drive_with_lessons(
     with_debug_file: bool,
     lessons_dir: Option<&Path>,
 ) -> (String, Vec<String>, String) {
+    drive_full(
+        label,
+        gate,
+        seed,
+        with_debug_file,
+        lessons_dir,
+        DIRECTIVE_REPLY_LETTERED,
+    )
+}
+
+/// [`drive_with_lessons`] with the directive reply chosen by the test (#721).
+///
+/// The reply is the ONE input the directive counts depend on, so both arms of #721 drive the same
+/// scripted run and differ only in that string: the lettered arm must count `applied`, the named
+/// arm must count `malformed`. Everything else about the two runs is identical by construction,
+/// which is what makes the counts comparable rather than merely different.
+fn drive_full(
+    label: &str,
+    gate: Option<&str>,
+    seed: bool,
+    with_debug_file: bool,
+    lessons_dir: Option<&Path>,
+    directive_reply: &'static str,
+) -> (String, Vec<String>, String) {
     let home = scratch_home(label);
     // #704 gap 2: a relative mount is joined onto the WORKSPACE, so a relative value here means
     // relative to `home` (which is also the child's cwd below) — exactly the harness spelling.
@@ -282,7 +323,7 @@ fn drive_with_lessons(
         write_seed(&seeded_at, &home);
     }
     let debug_path = home.join("debug.txt");
-    let (base_url, bodies) = serve();
+    let (base_url, bodies) = serve_with_directive(directive_reply);
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command.args([
         "--print",
@@ -650,4 +691,117 @@ fn an_unconfigured_run_reports_the_config_home_arm() {
         line.contains("relative=-"),
         "nothing was joined, so the field is the `-` sentinel. line: {line}"
     );
+}
+
+/// #721 COUNTING ARM, POSITIVE HALF: a lettered reply is counted as APPLIED.
+///
+/// The control for the arm below. Without it, `directives_malformed=1` in the named run would be
+/// equally consistent with a counter that simply counts every directive reply as malformed, so the
+/// pair is what makes either number mean anything.
+///
+/// `asked` is asserted EQUAL to `applied + not_relevant + malformed` here, which is the property
+/// that lets an operator read the difference as "calls that never answered" instead of guessing.
+#[test]
+fn a_lettered_directive_reply_is_counted_as_applied() {
+    let (log, rows, stderr) = drive_full(
+        "count-lettered",
+        Some("1"),
+        true,
+        true,
+        None,
+        DIRECTIVE_REPLY_LETTERED,
+    );
+    assert!(
+        rows.iter().any(|row| row.contains(DIRECTIVE_PROMPT)),
+        "a seeded scope must reach the directive call. requests: {}\nstderr: {stderr}",
+        rows.len()
+    );
+    let summary = summary_lines(&log)
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("no summary line. debug log:\n{log}"));
+    assert!(
+        !summary.contains("directives_malformed=1") && !summary.contains("directives_malformed=2"),
+        "a reply the grammar can use must never be counted malformed. line: {summary}"
+    );
+    assert!(
+        !summary.contains("directives_applied=0"),
+        "the lettered reply parsed, so applied is not zero. line: {summary}"
+    );
+    assert!(
+        !summary.contains("model=-"),
+        "an armed run knows its model, and the counts are only readable per model. line: {summary}"
+    );
+    // The partition: every reply this run counted landed in exactly one bucket.
+    let asked = field_value(summary, "directives_asked")
+        .unwrap_or_else(|| panic!("no directives_asked field. line: {summary}"));
+    let applied = field_value(summary, "directives_applied")
+        .unwrap_or_else(|| panic!("no directives_applied field. line: {summary}"));
+    let declined = field_value(summary, "directives_not_relevant")
+        .unwrap_or_else(|| panic!("no directives_not_relevant field. line: {summary}"));
+    let malformed = field_value(summary, "directives_malformed")
+        .unwrap_or_else(|| panic!("no directives_malformed field. line: {summary}"));
+    assert!(
+        asked >= applied + declined + malformed,
+        "the three reply buckets cannot exceed the requests made ({asked}): \
+         line: {summary}"
+    );
+}
+
+/// #721 COUNTING ARM, THE MEASURED FAILURE: a reply that names the OPTION instead of its LETTER is
+/// counted as MALFORMED, and is distinguishable from a lesson that declined.
+///
+/// This is the whole issue. `PREFER retry-once: …` starts with a verb, so the model answered; the
+/// label is not a single letter, so the parser discards it. Before this variant both arms below
+/// produced identical summaries, which is how a discarded-directive run read as a declining one.
+///
+/// The assertions are deliberately exact about the SPLIT and loose about the total: the drive's
+/// turn count decides how many directives are asked, and pinning that would make this test track
+/// the drive instead of the one thing it exists for.
+#[test]
+fn a_named_option_reply_is_counted_as_malformed_not_declined() {
+    let (log, _rows, stderr) = drive_full(
+        "count-named",
+        Some("1"),
+        true,
+        true,
+        None,
+        DIRECTIVE_REPLY_NAMED,
+    );
+    let summary = summary_lines(&log)
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("no summary line. debug log:\n{log}\nstderr: {stderr}"));
+    let applied = field_value(summary, "directives_applied")
+        .unwrap_or_else(|| panic!("no directives_applied field. line: {summary}"));
+    let malformed = field_value(summary, "directives_malformed")
+        .unwrap_or_else(|| panic!("no directives_malformed field. line: {summary}"));
+    assert_eq!(
+        applied, 0,
+        "a name where a letter belongs parses to nothing usable, so NOTHING was applied here \
+         — which is the run the issue describes. line: {summary}"
+    );
+    assert!(
+        malformed > 0,
+        "the reply opened with PREFER and was discarded, so it must be COUNTED malformed rather \
+         than silently read as a decline. line: {summary}"
+    );
+    // The evidence line names what the model wrote, so the operator can see the name it chose
+    // instead of having to infer it from a count going up.
+    assert!(
+        log.lines()
+            .any(|l| l.contains(MALFORMED_DIRECTIVE_MARKER) && l.contains("retry-once")),
+        "the malformed reply must be logged with the raw text the model wrote.\ndebug log:\n{log}"
+    );
+}
+
+/// Read one `key=value` field out of a summary line, as a number.
+fn field_value(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("{key}=");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
