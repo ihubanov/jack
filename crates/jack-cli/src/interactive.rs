@@ -140,6 +140,32 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
     }
 }
 
+/// #626: fire the schedules that are due into the queued-prompt channel.
+///
+/// This is where a promise stops being a promise: the tick calls the store's pure `fire`, and every
+/// row it hands back becomes ONE queued prompt — a single autonomous turn over the batch, exactly
+/// as [`drain_team_inbox_into_queue`] does for an inbox. A queued prompt is picked up at the top of
+/// the loop, so the idle session wakes and runs the turn.
+///
+/// The tick only runs while the REPL is idle, so a schedule that comes due mid-turn is NOT skipped:
+/// `fire` leaves `next_fire_ms` where it was until a pass actually consumes it, and the next idle
+/// tick fires it then. A read or lock error is reported but never fatal — the poll retries.
+fn fire_due_schedules(config_home: &std::path::Path, queue: &jack_core::PromptQueue) {
+    match jack_tools::schedule_store::fire(config_home, jack_tools::schedule_store::now_ms()) {
+        Ok(fired) if fired.due.is_empty() => {}
+        Ok(fired) => {
+            let text = fired
+                .due
+                .iter()
+                .map(|due| due.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            queue.enqueue(jack_core::QueuedPrompt::new(text));
+        }
+        Err(err) => eprintln!("error: schedule: {err}"),
+    }
+}
+
 /// #552: wait for a relay burst to go quiet, with a ceiling on the TOTAL wait.
 ///
 /// The quiet window restarts whenever another report lands, so a burst of reports is relayed as
@@ -1023,6 +1049,13 @@ pub async fn run_interactive(
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #626: `Schedule` takes the same capture-less route for the same reason — the tool capture
+    // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
+    // session's resolved home so the tool writes the store the idle tick below reads, rather than
+    // resolving the home a second time from the environment.
+    set.register(Arc::new(jack_tools::ScheduleTool::with_config_home(
+        config_home.clone(),
+    )));
     // 3b. (#442) The per-tier startup notices, moved here from before the screen grab. Two of
     //     them read state that only exists once the node is up, and the first call
     //     (`startup_notice` → `from_env` → `sage_node::ensure`) is what STARTS the node — attach,
@@ -2515,6 +2548,10 @@ pub async fn run_interactive(
                 // loop, so the idle lead wakes and runs an autonomous turn over the message.
                 _ = inbox_tick.tick() => {
                     drain_team_inbox_into_queue(&team_inbox, &queued_prompts);
+                    // #626: the same tick fires this session's due schedules. It shares the poll
+                    // rather than adding a second timer: both are "something outside this process
+                    // wants a turn", or have identical cost when idle (one read of a small file).
+                    fire_due_schedules(&config_home, &queued_prompts);
                     continue;
                 }
             }

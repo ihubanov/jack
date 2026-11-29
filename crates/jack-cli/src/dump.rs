@@ -838,6 +838,10 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // (`conformance/fixtures/tools/tools.json`). Placed before the removal below, so
     // `--disallowed-tools Config` can still drop it.
     set.register(std::sync::Arc::new(jack_tools::ConfigTool::new()));
+    // #626: `Schedule` registers beside it on the same route — capture-less, so it cannot live in
+    // `jack_tools::default_set`, and before the removal below so `--disallowed-tools Schedule`
+    // still drops it.
+    set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
     // ONE removal set for the whole surface (#348): the `ToolSet` drop, the two cli-level
     // launchers, and the deferred pool the loader re-registers from.
     let removed = crate::toolsel::denied_names(disallowed);

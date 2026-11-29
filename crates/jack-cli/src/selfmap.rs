@@ -242,6 +242,9 @@ fn tools_section() -> Value {
     // `description::tests::every_advertised_tool_description_matches_the_capture`, because the
     // tool capture has no `Config`.
     set.register(std::sync::Arc::new(jack_tools::ConfigTool::new()));
+    // #626: `Schedule` is capture-less on the same route, and registered after both snapshots for
+    // the reason above: the classifier labels it `cli`, so the tool capture stays untouched.
+    set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
 
     let mut rows: Vec<(String, Value)> = Vec::new();
     for name in &builtins {

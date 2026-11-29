@@ -15245,3 +15245,93 @@ fn gate114_ctrl_a_moves_the_caret_to_the_line_start() {
         sess.composer_row()
     );
 }
+
+/// GATE 115 (#626) — a due schedule wakes the idle session exactly ONCE, and a removed one never
+/// fires at all.
+///
+/// The store file is seeded rather than armed through the model: the tool's own round trip is
+/// covered in `jack_tools::schedule`, and the point HERE is the seam the issue names — the idle tick
+/// waking the session. Two rows are seeded: a repeater already due, and a repeater due in twenty
+/// seconds. The first one is deliberately an HOUR period so it survives its own firing and its
+/// `fires` counter can be read back from disk, which is a stabler proof of "once, not twice" than
+/// counting rows on a scrolling screen; the second is removed at human speed and must stay silent.
+#[test]
+fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
+    let _serial = pty_lock();
+    let home = private_home("626-schedule");
+    let store_path = home.join("schedules.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_millis() as u64;
+    // Written before boot, so the FIRST idle tick already sees row 1 due; row 2 waits long enough
+    // for the removal turn below to land first.
+    let store = format!(
+        r#"{{"schedules":[
+            {{"id":"s1","prompt":"G115_FIRE_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0}},
+            {{"id":"s2","prompt":"G115_CANCELLED_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0}}
+        ]}}"#,
+        now.saturating_sub(1_000),
+        now + 20_000
+    );
+    std::fs::write(&store_path, store).expect("seed the schedule store");
+
+    let base = serve_seq(vec![
+        text_turn_body("G115_FIRED_ACK"),
+        tool_use_turn_body("c626", "Schedule", r#"{"action":"remove","id":"s2"}"#),
+        text_turn_body("G115_REMOVED_ACK"),
+    ]);
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G115_FIRE_MARK")),
+        "the due schedule never woke the idle session (#626) — grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the fired turn never handed the composer back — grid:\n{}",
+        sess.grid_text()
+    );
+
+    sess.submit_prompt("remove s2");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G115_REMOVED_ACK")),
+        "the removal turn never completed — grid:\n{}",
+        sess.grid_text()
+    );
+
+    // Read the store back: `fires` is the counter that tells one firing from two, and it outlives
+    // the row a one-shot would have removed.
+    let reread = std::fs::read_to_string(&store_path).expect("the store is still there");
+    assert!(
+        !reread.contains("\"s2\""),
+        "the removal turn did not take s2 out of the store:\n{reread}"
+    );
+    assert!(
+        reread.contains("\"fires\": 1"),
+        "the due schedule must have fired EXACTLY once by now (#626):\n{reread}"
+    );
+
+    // Past row 2's original due time: it was removed, so nothing may fire for it, and nothing may
+    // fire a second time for row 1 either. The wait is computed from the clock rather than fixed,
+    // so a slow boot cannot spend row 2's whole margin before the removal lands.
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    while jack_tools::schedule_store::now_ms() < now + 21_000 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for the cancelled schedule's due time overran 25 s — grid:\n{}",
+            sess.grid_text()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let after = std::fs::read_to_string(&store_path).expect("the store is still there");
+    assert!(
+        after.contains("\"fires\": 1"),
+        "the schedule fired a second time (#626):\n{after}"
+    );
+    assert!(
+        !sess.grid_text().contains("G115_CANCELLED_MARK"),
+        "a removed schedule fired anyway (#626):\n{}",
+        sess.grid_text()
+    );
+}

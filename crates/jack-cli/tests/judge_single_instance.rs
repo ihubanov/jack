@@ -98,9 +98,13 @@ gate_on = os.environ.get("JUDGE_TEST_GATE_ON", "0") == "1"
 managed_runtime = os.environ.get("JUDGE_TEST_MANAGED_RUNTIME", "")
 
 # #524: SAGE embeds its `engineRelease` pin as this release URL. Jack reads it to prove a local
-# runtime is the SAME pinned version. 0.0.0 is the stand-in's default so no test can seed from a
-# developer machine's real ~/.jack runtime; the seed test rewrites it to 0.31.1.
-ENGINE_RELEASE_PIN = "https://github.com/ollama/ollama/releases/download/v0.0.0/"
+# runtime is the SAME pinned version. `99.99.99` is the stand-in's default so no test can seed from
+# a developer machine's real ~/.jack runtime; the seed test rewrites it to 0.31.1. A sentinel must
+# be a version no real runtime binary carries AS A STANDALONE TOKEN: `0.0.0` was the default until
+# #626, but every Ollama binary carries `0.0.0` (Go's `%d.%d.%d` and dependency paths), so the two
+# "no reusable runtime" arms seeded from the host's real runtime and went red (157 token hits
+# measured in the 0.31.1 binary).
+ENGINE_RELEASE_PIN = "https://github.com/ollama/ollama/releases/download/v99.99.99/"
 
 def managed_runtime_installed():
     if not managed_runtime:
@@ -2701,11 +2705,12 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
 // --- #524: the pinned managed-Ollama RUNTIME is seeded before the first boot ---------------------
 
 /// The fake node's embedded `engineRelease` pin, rewritten to the version a scratch source carries
-/// (#524). The default (`0.0.0`) is deliberately a version no real runtime carries, so a test can
-/// never seed from a developer machine's `~/.jack` runtime.
+/// (#524). The default (`99.99.99`) is deliberately a version no real runtime carries, so a test
+/// can never seed from a developer machine's `~/.jack` runtime. See [`ENGINE_RELEASE_PIN`] for why
+/// the sentinel cannot be `0.0.0`.
 fn fake_node_pinned(version: &str) -> String {
     FAKE_NODE.replace(
-        "releases/download/v0.0.0/",
+        "releases/download/v99.99.99/",
         &format!("releases/download/v{version}/"),
     )
 }
@@ -2830,8 +2835,8 @@ fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
 }
 
 /// #524: with no local runtime at all, the download route is the fallback and the normal line says
-/// so. The fake pin is the stand-in default (0.0.0), which no real runtime carries, so the result is
-/// independent of a developer machine's `~/.jack`.
+/// so. The fake pin is the stand-in default (99.99.99), which no real runtime carries, so the
+/// result is independent of a developer machine's `~/.jack`.
 #[test]
 fn a_fresh_install_without_a_local_runtime_downloads_it() {
     let _serial = serial();
@@ -2885,7 +2890,7 @@ fn a_fresh_install_without_a_local_runtime_downloads_it() {
 
 /// #524: a COMPLETE local runtime of another version must never be reused — the mismatch is named
 /// and the download fallback runs. This is the "do not reuse a mismatched runtime" arm; the fake pin
-/// (0.0.0) cannot match any real runtime, so the arm is deterministic on any host.
+/// (99.99.99) cannot match any real runtime, so the arm is deterministic on any host.
 #[test]
 fn a_complete_local_runtime_of_another_version_is_not_reused() {
     let _serial = serial();

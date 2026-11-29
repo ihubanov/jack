@@ -587,6 +587,11 @@ mod scan;
 // #680: whether a tool's BACKEND exists on this machine. A tool whose backend is absent at session
 // start is withdrawn from the advertised set rather than offered and failed on every call.
 pub mod availability;
+// #626: a turn could not arm a later run. `schedule_store` is the durable store and the pure due
+// decision the idle tick makes — public because `jack-cli`'s REPL owns the tick and fires it
+// without a model call, exactly as `team` owns the inbox for `SendMessage`.
+mod schedule;
+pub mod schedule_store;
 // #544: an oversized tool result is written to disk and the model is handed the path plus a
 // bounded preview, so a cut result can never be read as a complete one.
 mod spill;
@@ -643,6 +648,8 @@ pub use notebook_edit::NotebookEdit;
 pub use outside_read::{OutsideRead, Posture, OUTSIDE_READ_ENV};
 pub use read::Read;
 pub use runtime::ToolRuntime;
+pub use schedule::ScheduleTool;
+pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};
 pub use todo::TodoWrite;
 pub use webfetch::WebFetch;
 pub use websearch::WebSearch;

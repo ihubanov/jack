@@ -599,6 +599,14 @@ struct Cli {
     #[arg(long = "resident-stats", value_name = "budget_kib", hide = true)]
     resident_stats: Option<usize>,
 
+    // Jack's own test surface (#626): one idle-tick pass over the schedule store, printing the
+    // prompt text of every row that came due. The pty gate proves the REPL's tick; this is the
+    // other half — a due decision a plain `Command` test can drive without a terminal, which is
+    // what makes the cap, the expiry and the one-shot's single firing gradeable off the store.
+    /// Fire every schedule that is due, once.
+    #[arg(long = "fire-schedules", hide = true)]
+    fire_schedules: bool,
+
     // Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print the
     // classified outcome. Empty and broken are distinct (empty prints the "no memories matched"
     // line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden — not part of
@@ -1916,6 +1924,24 @@ async fn run(cli: Cli) -> ExitCode {
         .await;
     }
 
+    // #626: one idle-tick pass, printing what came due — the off-terminal half of the gate. Exit 0
+    // whether or not anything fired (an idle pass is not a failure); only a store fault is 1.
+    if cli.fire_schedules {
+        let home = config_home();
+        return match jack_tools::schedule_store::fire(&home, jack_tools::schedule_store::now_ms()) {
+            Ok(fired) => {
+                for due in &fired.due {
+                    println!("{}", due.text);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: schedule: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     // #170 S8: an `--mcp-config` that names a file which does not exist is refused with the
     // observed two-line diagnostic and exit 1, BEFORE any session or provider work (the sweep's
     // `--mcp-config /nonexistent-xyz.json -p hi` case). A value beginning with `{` is inline JSON
@@ -2440,6 +2466,9 @@ async fn invoke_tool(
     if !discovered.is_empty() {
         set.register(Arc::new(skills::SkillTool::new(discovered)));
     }
+    // #626: the shipped `Schedule` register (a live launch and the dump both do it), so
+    // `--invoke-tool Schedule` drives the real tool and its durable store rather than a copy.
+    set.register(Arc::new(jack_tools::ScheduleTool::new()));
     let Some(tool) = set.get(name) else {
         println!(
             "{}",
