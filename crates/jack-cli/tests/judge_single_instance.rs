@@ -613,7 +613,10 @@ fn port_outside_ephemeral_range() -> u16 {
         }
         offset = (offset + 1) % SPAN;
     }
-    panic!("no free loopback port in {LOW}..{} for the engine stand-in", LOW + SPAN);
+    panic!(
+        "no free loopback port in {LOW}..{} for the engine stand-in",
+        LOW + SPAN
+    );
 }
 
 /// Start [`FAKE_EMBED`] and return `(child, full /v1/embeddings URL)` once it publishes its port.
