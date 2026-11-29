@@ -993,7 +993,7 @@ fn t1_repeated_failure_steers_once() {
          distinct: {distinct:#?}\ncounts: {}",
         ran.counts
     );
-    let (role, text) = distinct[0];
+    let (_role, text) = distinct[0];
 
     // EVERY occurrence, not only the first: a row re-emitted later in the wrong role is the failure
     // mode this whole arm exists for.
@@ -1202,7 +1202,7 @@ fn witness_rejects_an_assistant_row() {
         ]
     })
     .to_string();
-    let rows = steer_rows_on_wire(&[body.clone()]);
+    let rows = steer_rows_on_wire(std::slice::from_ref(&body));
     assert_eq!(
         rows.len(),
         1,
@@ -1222,7 +1222,7 @@ fn witness_rejects_a_row_without_is_meta() {
         "type": "user",
         "message": { "role": "user", "content": "[companion steer] retry the calibrate" },
     });
-    let rows = steer_rows_in_journal(&[dropped.clone()]);
+    let rows = steer_rows_in_journal(std::slice::from_ref(&dropped));
     assert_eq!(rows.len(), 1, "the row itself is still found");
     assert!(
         !rows[0].2,
@@ -1525,11 +1525,7 @@ fn s4_a_child_going_nowhere_is_fenced_from_the_final_answer() {
     // The note really rode: the applier pushes it into the messages BEFORE the call, so it is in
     // the answer request's body. This separates "applied and then retracted" from "never applied",
     // which the log line alone cannot — a queue that was never taken logs nothing at all.
-    let notes = ran
-        .bodies
-        .iter()
-        .filter(|b| b.contains(NOTE_MARK))
-        .count();
+    let notes = ran.bodies.iter().filter(|b| b.contains(NOTE_MARK)).count();
     assert!(
         notes >= 1,
         "the child's interrupt note never reached the wire, so the interrupt was never APPLIED and \
@@ -1589,7 +1585,12 @@ fn s4_arms_without_s3_and_still_escalates() {
     // The pair the arm site ORs: interrupt on, steer off. The desk must still exist (its switch
     // armed the bus) and the escalation must still happen — S4's own evidence, so it cannot depend
     // on the neighbouring switch being on.
-    let ran = run_arm_s4("s4_int_only", Script::EscalatedPastTheFence, None, Some("1"));
+    let ran = run_arm_s4(
+        "s4_int_only",
+        Script::EscalatedPastTheFence,
+        None,
+        Some("1"),
+    );
     report("S4 int-only", ran.counts);
 
     assert_escalated("s4_int_only", &ran);
