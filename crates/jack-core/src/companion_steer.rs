@@ -748,9 +748,27 @@ impl Inner {
                     return repeated.then_some(Trigger::LoopNoProgress);
                 }
                 let canonical = crate::companion_identity::canonical(name, input);
-                self.identity
-                    .note(name, &canonical)
-                    .map(|_| Trigger::LoopNoProgress)
+                // Adjacency is recorded EVERY call, whatever fires below: it is what tells a repeat
+                // that interrupted a run apart from one that did not.
+                let sig = signature(name);
+                let adjacent = self.last_sig == Some(sig);
+                self.last_sig = Some(sig);
+                let waste = self.identity.note(name, &canonical);
+                match waste {
+                    // A re-read of an unwritten path is T2's outright, adjacent or not — that is
+                    // the whole reason the identity exists, and the file is the same file.
+                    Some(crate::companion_identity::Waste::Reread { .. }) => {
+                        Some(Trigger::LoopNoProgress)
+                    }
+                    // A repeat keeps the OLD adjacency rule. T1 fires on the *result*, so on the
+                    // second of two failing calls T2 would otherwise claim the call first, spend
+                    // the turn's steer, and leave T1's escalation (S4) with nothing to escalate —
+                    // it degraded to an advise and the copy was told the same thing twice. With
+                    // a different call in between (the T1 arms deliberately put one there) the
+                    // repeat is not adjacent and the result handler keeps it.
+                    Some(_) => adjacent.then_some(Trigger::LoopNoProgress),
+                    None => None,
+                }
             }
             CompanionEvent::ToolResult {
                 agent,
