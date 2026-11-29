@@ -3046,9 +3046,14 @@ async fn prepare(
     // request — so `JACK_COMPANION_STEER` alone must arm the bus as well. With the switch on and
     // this arm missing, the desk would exist nowhere to be fed and every trigger would read as
     // zero forever.
+    //
+    // #711 S4: the interrupt stage lives on that same desk (it escalates S3's triggers and adds
+    // T4), so its switch arms the bus too — for the same reason and with the same failure if it
+    // did not: an armed interrupt with no bus has no desk to fire from.
     let companion_armed = jack_config::companion_from_env()
         || jack_config::companion_memory_from_env()
-        || jack_config::companion_steer_from_env();
+        || jack_config::companion_steer_from_env()
+        || jack_config::companion_interrupt_from_env();
     let _ = jack_core::companion::arm(companion_armed);
 
     // One live wire for the whole session: the lead and every background child talk through this
@@ -3842,11 +3847,15 @@ async fn prepare(
     // this is `None`, nothing is drained, and the agent's message assembly is byte-identical to the
     // turn it made before S3 existed.
     .with_companion_steer(
-        jack_config::companion_steer_from_env()
+        (jack_config::companion_steer_from_env() || jack_config::companion_interrupt_from_env())
             .then(jack_core::companion::armed_bus)
             .flatten()
             .map(|bus| bus.steer()),
     )
+    // #711 S4: the interrupt stage rides the SAME desk (it is what already sees T1/T2 and T4), on
+    // its own switch. With this off the desk behaves exactly as it did in S3 and an interrupt
+    // trigger degrades to a steer; with it on, the stage is armed and T4/ignored-steers cancel.
+    .with_companion_interrupt(jack_config::companion_interrupt_from_env())
     // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
     // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
     // bounds the wire call so an unreachable node can never stall the turn.
@@ -5021,11 +5030,14 @@ fn memory_duty_counts_of(counts: Option<(u64, u64, u64, u64)>) -> stream_json::M
 /// Same rule as [`memory_duty_counts_of`] directly above: `None` is reported as **zeros**, not as an
 /// absent block, so "armed and inert" and "never armed" are both readable in the frame rather than
 /// indistinguishable from each other. The zeros here are a measurement, not a guess.
-fn companion_steer_counts_of(counts: Option<(u64, u64, u64)>) -> stream_json::CompanionSteerCounts {
+fn companion_steer_counts_of(
+    counts: Option<(u64, u64, u64, u64)>,
+) -> stream_json::CompanionSteerCounts {
     match counts {
-        Some((advises, steers, suppressed)) => stream_json::CompanionSteerCounts::new(
+        Some((advises, steers, interrupts, suppressed)) => stream_json::CompanionSteerCounts::new(
             u32::try_from(advises).unwrap_or(u32::MAX),
             u32::try_from(steers).unwrap_or(u32::MAX),
+            u32::try_from(interrupts).unwrap_or(u32::MAX),
             u32::try_from(suppressed).unwrap_or(u32::MAX),
         ),
         None => stream_json::CompanionSteerCounts::none(),

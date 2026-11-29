@@ -2,23 +2,26 @@
 //!
 //! ## What this is
 //!
-//! S1 ([`crate::companion`]) records every observed fact and acts on nothing. This is the first
-//! stage that *acts*, and it acts only two ways: an **advise** (a note left for the context) and a
-//! **steer** (one directive on the model's next call). Interrupt is S4's, so nothing here can stop
-//! anything.
+//! S1 ([`crate::companion`]) records every observed fact and acts on nothing. The desk acts three
+//! ways: an **advise** (a note left for the context), a **steer** (one directive on the model's
+//! next call), and — since S4 — an **interrupt** of mid-turn work.
 //!
 //! The trigger list is **closed** and taken from the design page §3: T1 repeated failure, T2 a loop
-//! with no progress, T3 plan drift, T5 a contradicting memory. T4 (a sub-agent going nowhere) is
-//! S4's, because its repair is the interrupt. A trigger not on that list is a design change, not a
-//! tuning choice, so the evaluator adds nothing of its own.
+//! with no progress, T3 plan drift, T4 a sub-agent going nowhere, T5 a contradicting memory. A
+//! trigger not on that list is a design change, not a tuning choice, so the evaluator adds nothing
+//! of its own.
 //!
 //! ## The bound: the answer is never touched
 //!
 //! The operator's rule (§3) is absolute — a companion that can interrupt the answer to the user is
-//! a companion that can suppress it. So this module only ever *adds*: a note is an extra meta row,
-//! a directive rides the next model request. Nothing here rewrites, truncates or withholds an
-//! assistant message, and no tool result is re-classified. An observation stays *evidence*, never a
-//! verdict.
+//! a companion that can suppress it. The interrupt keeps that bound **by construction**, and the
+//! construction is the whole safety argument: an interrupt cancels a *sub-agent*
+//! ([`crate::tasks::TaskRegistry::cancel`]) and nothing else. The lead's own turn is never aborted,
+//! so whatever the model was going to say it still says, and an interrupt can only ever shorten
+//! work the answer was going to summarise anyway.
+//!
+//! Nothing here rewrites, truncates or withholds an assistant message, and no tool result is
+//! re-classified. An observation stays *evidence*, never a verdict.
 //!
 //! ## Why all of this runs on the consumer thread
 //!
@@ -41,6 +44,37 @@
 //!    is already spent it is **downgraded to an advise** — never dropped, because the acceptance
 //!    (design §3, and this stage's own) is that every fired trigger produces exactly one advise or
 //!    steer. A firing therefore always yields exactly one action, never two.
+//! 3. **At most one interrupt per turn.** An interrupt cancels work, so it is spent once and only
+//!    on evidence that the softer action already failed — see below.
+//!
+//! ## The escalation, and what "ignored" means
+//!
+//! A steer is advice the model may ignore. When it demonstrably did — the directive actually rode a
+//! request ([`SteerDesk::take_directive`]) and the same failure or the same call came straight back
+//! — repeating the identical advice is the one thing already known not to work, so the second
+//! occurrence **escalates to an interrupt**. Two details keep it honest: only a *delivered*
+//! directive counts (a steer spent but never taken is not an ignored steer), and the escalation is
+//! latched to once per turn, so a long thrash cannot spend the regulator on a single fact.
+//!
+//! The escalation is a *lead*-attributed interrupt, and the lead cannot be aborted. So it degrades
+//! where it must: escalated T1/T2 keep their directive (the model is still told what to change) and
+//! gain only the fact that the advice was already ignored. Only T4 names a child, and only T4 is
+//! therefore cancellable.
+//!
+//! ## Arming
+//!
+//! [`SteerDesk::arm_interrupt`] is the whole of S4's switch and defaults to OFF, so an S3 session
+//! keeps S3's behaviour byte for byte: T4 still fires, but as the advise it degraded to before, and
+//! an ignored steer is still merely suppressed. The loop applies a child interrupt at its assembly
+//! seam ([`SteerDesk::take_interrupt`]), never mid-call.
+//!
+//! ## The answer is fenced
+//!
+//! "Never mid-call" is not enough on its own. The assembly seam cannot know whether the request it
+//! is building is the last one, and when it is, the interrupt is taken, counted, cancels nothing and
+//! rides a request with no successor — an interrupt that changed not one byte. Only the reply can
+//! settle it, so the loop rolls the firing back ([`SteerDesk::roll_back_interrupt`]) when the reply
+//! proves to be the answer. The stage can therefore delay the answer and can never replace it.
 //!
 //! ## The evidence seams, named honestly
 //!
@@ -68,7 +102,7 @@ use std::sync::{Arc, Mutex};
 use crate::companion::{AgentId, CompanionEvent};
 use crate::mutex::MutexExt;
 
-/// The four triggers S3 acts on (design page §3; T4 is S4's).
+/// The five triggers the desk judges — S3's four plus T4, which is S4's (design page §3).
 ///
 /// Deliberately not `#[non_exhaustive]`: the list is closed, and a new variant is a design change
 /// that should make every `match` in the workspace stop compiling.
@@ -80,6 +114,8 @@ pub enum Trigger {
     LoopNoProgress,
     /// T3: the turn settles having used fewer distinct tools than the plan named.
     PlanDrift,
+    /// T4: a sub-agent has failed this many calls in a row without one success.
+    SubagentGoingNowhere,
     /// T5: a write naming a decision arrived after a recall the seam called contradictory.
     MemoryContradicts,
 }
@@ -92,6 +128,7 @@ impl Trigger {
             Self::RepeatedFailure => "T1",
             Self::LoopNoProgress => "T2",
             Self::PlanDrift => "T3",
+            Self::SubagentGoingNowhere => "T4",
             Self::MemoryContradicts => "T5",
         }
     }
@@ -100,11 +137,14 @@ impl Trigger {
     ///
     /// A repetition is a fact about *this* loop, and only the loop can break it, so the two
     /// repetition triggers steer. Drift and a contradicting memory are frame facts the model can
-    /// weigh itself, so they advise.
+    /// weigh itself, so they advise. A child going nowhere is the one case where the work itself is
+    /// the problem and can be stopped, so T4 interrupts — and degrades to the steer when the
+    /// interrupt is not armed.
     #[must_use]
     pub fn action(self) -> Action {
         match self {
             Self::RepeatedFailure | Self::LoopNoProgress => Action::Steer,
+            Self::SubagentGoingNowhere => Action::Interrupt,
             Self::PlanDrift | Self::MemoryContradicts => Action::Advise,
         }
     }
@@ -135,6 +175,33 @@ impl Trigger {
                 "[companion] A memory that conflicts with where this path has gone was just \
                  written. Reconcile the two before relying on the earlier one."
             }
+            Self::SubagentGoingNowhere => {
+                "[companion] A sub-agent is failing call after call without one success. It has \
+                 been stopped; take the result it had, or respawn it with a narrower brief."
+            }
+        }
+    }
+
+    /// Whether this trigger escalates to an interrupt when its earlier steer was ignored (S4).
+    ///
+    /// Only the two repetition triggers escalate. A steering advise (T3, T5) becoming an interrupt
+    /// would cancel a child for a fact the model was already told; T4 is the interrupt already.
+    #[must_use]
+    pub fn escalates(self) -> bool {
+        matches!(self, Self::RepeatedFailure | Self::LoopNoProgress)
+    }
+
+    /// The trigger a delivered-and-ignored steer escalates to.
+    ///
+    /// Each repetition escalates to its *other* form, so the escalation is attributable: a fired
+    /// T1 that comes back as a repeat is T2's evidence, and it appears in the tally under the
+    /// trigger that actually matched rather than under a number the caller never saw fire.
+    #[must_use]
+    pub fn escalated(self) -> Self {
+        match self {
+            Self::RepeatedFailure => Self::LoopNoProgress,
+            Self::LoopNoProgress => Self::RepeatedFailure,
+            other => other,
         }
     }
 
@@ -144,19 +211,44 @@ impl Trigger {
             Self::RepeatedFailure => 0,
             Self::LoopNoProgress => 1,
             Self::PlanDrift => 2,
+            Self::SubagentGoingNowhere => 4,
             Self::MemoryContradicts => 3,
         }
     }
 }
 
-/// The two actions S3 can take. Interrupt is S4's, so there is no third.
+/// The three actions the desk can take.
+///
+/// Ordered by escalation: an advise changes nothing, a steer asks for a change, an interrupt stops
+/// work the answer was going to carry. §3's bound holds at every step — none of the three can end
+/// the lead's turn or stand in for its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// A note left in the context; the turn carries on untouched.
     Advise,
     /// One directive on the model's next call; at most one of these per turn.
     Steer,
+    /// Cancel a named sub-agent. The lead's own turn is never aborted, so a lead-attributed
+    /// interrupt degrades to its directive text.
+    Interrupt,
 }
+
+/// What an interrupt points at, carried to the loop's assembly seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptTarget {
+    /// A sub-agent's spawn id — the one thing an interrupt may cancel.
+    Child(String),
+    /// The lead's own turn, which cannot be aborted and so only gains the text.
+    Turn,
+}
+
+/// How many calls a sub-agent must fail in a row, with no success between, before T4 fires (#711
+/// S4).
+///
+/// Three, not two: a single retry is normal work and cancelling on it would interrupt children that
+/// were about to recover, while a third identical failure is a child that is not reading its own
+/// errors. A success anywhere in the streak resets the count.
+const T4_FAILURES: u32 = 3;
 
 /// The words a [`CompanionEvent::MemoryWrite`] detail uses when the write **names a decision**.
 ///
@@ -266,13 +358,15 @@ pub struct SteerDesk {
     advises: AtomicU64,
     steers: AtomicU64,
     suppressed: AtomicU64,
+    /// S4's read-out (§7). Kept off the §7 line's existing three so the S3 shape does not move.
+    interrupts: AtomicU64,
 }
 
 /// The latches, the evidence buffer and the queue. Everything under the one lock.
 #[derive(Default)]
 struct Inner {
     /// Rule 1: which triggers have already fired this turn.
-    fired: [bool; 4],
+    fired: [bool; 5],
     /// Rule 2: whether the turn's one steer has been spent.
     steer_taken: bool,
     /// Notes awaiting [`SteerDesk::drain_notes`].
@@ -293,6 +387,19 @@ struct Inner {
     contradicting_recall: bool,
     /// The id of the last recall, so T5's note can name what it is arguing with.
     last_recall: Option<String>,
+    /// Whether S4's interrupt arm is on. Off is the exact S3 behaviour.
+    interrupt_armed: bool,
+    /// Whether this turn's one interrupt is spent (rule 3).
+    interrupt_taken: bool,
+    /// Whether a steer's directive actually rode a request — the test of "ignored".
+    directive_delivered: bool,
+    /// The queued interrupt, awaiting [`SteerDesk::take_interrupt`].
+    interrupt: Option<(InterruptTarget, String)>,
+    /// An interrupt was TAKEN and no reply has yet proved the turn continues past it. Committed by
+    /// [`SteerDesk::commit_interrupt`], retracted by [`SteerDesk::roll_back_interrupt`].
+    interrupt_pending: bool,
+    /// Child id → failing calls since its last success (T4).
+    child_failures: HashMap<String, u32>,
 }
 
 impl SteerDesk {
@@ -304,6 +411,7 @@ impl SteerDesk {
             advises: AtomicU64::new(0),
             steers: AtomicU64::new(0),
             suppressed: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
         })
     }
 
@@ -316,18 +424,49 @@ impl SteerDesk {
     /// exactly one entry in the tally and one in the notes — never two, never none.
     pub fn observe(&self, event: &CompanionEvent) -> Option<(Trigger, Action)> {
         let mut inner = self.inner.lock_ok();
-        let trigger = inner.judge(event)?;
+        let mut trigger = inner.judge(event)?;
 
-        // Rule 1: the first firing of a trigger is the informative one.
-        let slot = &mut inner.fired[trigger.idx()];
-        if *slot {
-            self.suppressed.fetch_add(1, Ordering::Relaxed);
-            return None;
+        // Rule 1: the first firing of a trigger is the informative one — with ONE exception. A
+        // repetition whose steer the model was handed and ignored is not more of the same advice;
+        // it is the proof that advice does not work here, and it escalates (rule 3).
+        let mut escalated = false;
+        if inner.fired[trigger.idx()] {
+            escalated = trigger.escalates()
+                && inner.interrupt_armed
+                && inner.directive_delivered
+                && !inner.interrupt_taken
+                && !inner.fired[trigger.escalated().idx()];
+            if !escalated {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            // The delivery is what was ignored, and it is now spent.
+            inner.directive_delivered = false;
+            trigger = trigger.escalated();
         }
-        *slot = true;
+        inner.fired[trigger.idx()] = true;
 
         // Rule 2: one steer a turn; a second steer becomes an advise, never a drop.
-        let mut action = trigger.action();
+        //
+        // An escalation is an interrupt whatever its trigger's normal action is: it matched because
+        // its own steer went ignored, which is exactly the evidence that steering does not work
+        // here. Falling back to the escalated trigger's `action()` would degrade T1→T2 into another
+        // steer and then, the slot being spent, into the very advise that had already failed.
+        let mut action = if escalated {
+            Action::Interrupt
+        } else {
+            match trigger.action() {
+                // S4 off: the interrupt stage degrades to the action it had before it existed, so
+                // an unarmed desk behaves exactly as it did in S3.
+                Action::Interrupt if !inner.interrupt_armed => Action::Steer,
+                other => other,
+            }
+        };
+        // Rule 3: one interrupt a turn, and its subjects (work) are stricter than a steer's
+        // (words), so a second one is a steer rather than another cancellation.
+        if action == Action::Interrupt && inner.interrupt_taken {
+            action = Action::Steer;
+        }
         if action == Action::Steer {
             if inner.steer_taken {
                 action = Action::Advise;
@@ -335,11 +474,15 @@ impl SteerDesk {
                 inner.steer_taken = true;
             }
         }
+        if action == Action::Interrupt {
+            inner.interrupt_taken = true;
+        }
 
-        // Rule 3: exactly one action for this firing.
+        // Rule 4: exactly one action for this firing.
         match action {
             Action::Advise => self.advises.fetch_add(1, Ordering::Relaxed),
             Action::Steer => self.steers.fetch_add(1, Ordering::Relaxed),
+            Action::Interrupt => self.interrupts.fetch_add(1, Ordering::Relaxed),
         };
 
         // A T5 note names the recall it is arguing with, which is why the recall id is kept.
@@ -348,12 +491,45 @@ impl SteerDesk {
                 Some(id) => format!("{} (contradicting recall {id})", trigger.note()),
                 None => trigger.note().to_string(),
             },
+            Trigger::SubagentGoingNowhere => match inner.worst_child_name() {
+                Some(id) => format!("{} (agent {id})", trigger.note()),
+                None => trigger.note().to_string(),
+            },
             _ => trigger.note().to_string(),
+        };
+        // An escalation says why it is louder than the advise the model already had.
+        let note = if action == Action::Interrupt && trigger.escalates() {
+            format!("{note} The steer was not followed and the same problem came straight back.")
+        } else {
+            note
         };
         if action == Action::Steer {
             inner.directive = Some(note.clone());
+            // Delivery is settled HERE, when the steer is put on the wire for the next request —
+            // not when an assembly takes it. The model can reach the repeat that proves this steer
+            // was ignored without the assembly having got to the take (measured: one run in five),
+            // and an escalation decided on `take_directive` alone then reads "never delivered" and
+            // is suppressed. A steer queued here IS delivered: it rides the very request the repeat
+            // is judged in.
+            inner.directive_delivered = true;
         }
-        inner.notes.push(note);
+        // Which interrupt, if any. A child is the only cancellable subject; the lead's own turn is
+        // not, so a lead-attributed escalation still needs the text carried.
+        let target = (action == Action::Interrupt).then(|| match inner.worst_child_name() {
+            Some(id) if trigger == Trigger::SubagentGoingNowhere => {
+                InterruptTarget::Child(id.to_string())
+            }
+            _ => InterruptTarget::Turn,
+        });
+        if let Some(target) = target.clone() {
+            inner.interrupt = Some((target, note.clone()));
+        }
+        // The note travels one way only. A child interrupt is announced by the applier beside the
+        // cancel it performs, so queueing it here too would hand the model the same sentence twice;
+        // a Turn-targeted interrupt is never applied, so its note must go out as an ordinary note.
+        if !matches!(target, Some(InterruptTarget::Child(_))) {
+            inner.notes.push(note);
+        }
         Some((trigger, action))
     }
 
@@ -370,17 +546,104 @@ impl SteerDesk {
     /// Taken, not read: the directive is for the next model call only, and a directive the model
     /// keeps seeing every call is one it learns to ignore.
     pub fn take_directive(&self) -> Option<String> {
-        self.inner.lock_ok().directive.take()
+        let mut inner = self.inner.lock_ok();
+        let directive = inner.directive.take();
+        // Delivery is already recorded at the queue site; taking it here must not clear or re-set
+        // it. A LATCH, not an assignment: later assemblies of the turn all get `None`, and an
+        // assignment would un-deliver the steer under the repeat that is judging it.
+        directive
     }
 
-    /// (advises, steers, suppressed) — `suppressed` = triggers that fired after their one action.
+    /// Record or revoke the delivery of the current directive.
     ///
-    /// Total and honest: a desk that was never given an event returns three zeros, not garbage.
+    /// Delivery is set at the queue site, because a steer queued for the next request has ridden
+    /// it. This exists for callers that know a steer was dropped before it was sent, and for tests
+    /// that need the never-sent case stated exactly.
+    pub fn set_delivered(&self, delivered: bool) {
+        self.inner.lock_ok().directive_delivered = delivered;
+    }
+
+    /// Take the turn's ONE interrupt for the assembly seam. `None` when none fired, or when the
+    /// turn's interrupt was already applied.
+    ///
+    /// Drained on the same rule as the directive: the loop cancels the child once. An armed desk
+    /// with nothing to interrupt returns `None` and costs nothing.
+    pub fn take_interrupt(&self) -> Option<(InterruptTarget, String)> {
+        let mut inner = self.inner.lock_ok();
+        let queued = inner.interrupt.take();
+        if queued.is_some() {
+            inner.interrupt_pending = true;
+        }
+
+        queued
+    }
+
+    /// The reply proved the turn continues past this interrupt, so the take stands.
+    ///
+    /// The commit is the other half of [`Self::roll_back_interrupt`] and the reason the fence is
+    /// not simply "retract every interrupt at the answer": a take that was followed by another model
+    /// call really did stop something while the turn still had work to do, and erasing it at the end
+    /// would report a child as never cancelled. Only a take with NO tool call after it is retracted.
+    pub fn commit_interrupt(&self) {
+        self.inner.lock_ok().interrupt_pending = false;
+    }
+
+    /// Put back an interrupt that fired and turned out to have no successor request.
+    ///
+    /// **This is the answer fence.** The assembly that takes an interrupt runs between model calls,
+    /// so it cannot know whether the request it is assembling is the last one — and when it is, the
+    /// answer is already the reply to it: the take has happened, the child cancel has reached
+    /// nothing (there is no in-flight call to stop at an assembly), and the note rides a request
+    /// with no successor. Measured: the S4 escalation is judged on the turn's last tool result, so
+    /// exactly that happened, and the frame reported an interrupt that changed not one byte.
+    ///
+    /// Only the reply can settle it, so the rollback happens there: the model's answer came back
+    /// with no tool call and the run is concluding, which is the only shape that proves nothing
+    /// followed. The firing is then recounted as a suppression — what it was — so the tally reports
+    /// what the stage achieved, not what it attempted.
+    ///
+    /// The frame is written at the end, so nobody observes the intermediate count; `Relaxed` is
+    /// enough and no ordering against the other counters is needed.
+    pub fn roll_back_interrupt(&self) {
+        let mut inner = self.inner.lock_ok();
+        // Nothing taken, or a take the turn already continued past — either way this answer owes
+        // nothing back.
+        if !inner.interrupt_pending {
+            return;
+        }
+        inner.interrupt_pending = false;
+        drop(inner);
+        self.interrupts.fetch_sub(1, Ordering::Relaxed);
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        // On the wire in the shape [`crate::companion::CompanionEvent::line`] uses, because the
+        // counts alone cannot show a retraction: a zero is equally what a stage that never fired
+        // reads as. `agent=turn` because the rollback is only ever the lead's answer.
+        jack_provider::debug::log(
+            "jack-companion: agent=turn event=interrupt action=rolled_back reason=the_final_answer",
+        );
+    }
+
+    /// Arm (or disarm) S4's interrupt stage. Off is the exact S3 behaviour, and the default.
+    pub fn arm_interrupt(&self, armed: bool) {
+        self.inner.lock_ok().interrupt_armed = armed;
+    }
+
+    /// Whether S4's interrupt stage is armed.
     #[must_use]
-    pub fn counts(&self) -> (u64, u64, u64) {
+    pub fn interrupt_armed(&self) -> bool {
+        self.inner.lock_ok().interrupt_armed
+    }
+
+    /// (advises, steers, interrupts, suppressed) — `suppressed` = triggers that fired after their
+    /// one action.
+    ///
+    /// Total and honest: a desk that was never given an event returns four zeros, not garbage.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64, u64, u64) {
         (
             self.advises.load(Ordering::Relaxed),
             self.steers.load(Ordering::Relaxed),
+            self.interrupts.load(Ordering::Relaxed),
             self.suppressed.load(Ordering::Relaxed),
         )
     }
@@ -392,8 +655,11 @@ impl SteerDesk {
     /// never built.
     #[must_use]
     pub fn line(&self) -> String {
-        let (advises, steers, suppressed) = self.counts();
-        format!("jack-companion-steer: advises={advises} steers={steers} suppressed={suppressed}")
+        let (advises, steers, interrupts, suppressed) = self.counts();
+        format!(
+            "jack-companion-steer: advises={advises} steers={steers} interrupts={interrupts} \
+             suppressed={suppressed}"
+        )
     }
 
     /// Supply the plan's step count, so T3 has something to call drift.
@@ -414,7 +680,14 @@ impl SteerDesk {
     /// one steer was spent), because those are per-turn by definition.
     pub fn reset_turn(&self) {
         let mut inner = self.inner.lock_ok();
-        *inner = Inner::default();
+        // The ARM is not turn state: it was resolved once from the switch at construction, so
+        // rebuilding `Inner` wholesale would silently disarm the stage after the first turn and
+        // make S4 an armed-once-then-inert stage.
+        let armed = inner.interrupt_armed;
+        *inner = Inner {
+            interrupt_armed: armed,
+            ..Inner::default()
+        };
     }
 
     /// Record that a recall was admitted, and whether the recall seam judged it contradictory.
@@ -437,8 +710,19 @@ impl Inner {
     /// event is judged against. Arms return `None` for events they do not read at all.
     fn judge(&mut self, event: &CompanionEvent) -> Option<Trigger> {
         match event {
-            CompanionEvent::ToolCall { call_id, name, .. } => {
+            CompanionEvent::ToolCall {
+                agent,
+                call_id,
+                name,
+            } => {
                 self.calls.insert(call_id.clone(), name.clone());
+                // T1/T2/T3 are the LEAD's. A child's failures are T4's evidence, and a child
+                // repeating its own call must not take the turn's one steer out from under it;
+                // T3's plan is likewise the lead's, so a child's tools are not steps the lead took.
+                // `calls` is kept for both, because a result carries no name and needs attributing.
+                if *agent != AgentId::Turn {
+                    return None;
+                }
                 self.distinct_tools.insert(name.clone());
                 // T2: the same call again with no success since. Set-then-compare so the very
                 // first call of the turn cannot look like a repeat of itself.
@@ -448,11 +732,32 @@ impl Inner {
                 repeated.then_some(Trigger::LoopNoProgress)
             }
             CompanionEvent::ToolResult {
-                call_id, is_error, ..
+                agent,
+                call_id,
+                is_error,
             } => {
                 // The result carries no name; the call before it does. A dropped call event means
                 // no attribution, and an unattributed result is skipped rather than guessed at.
                 let name = self.calls.get(call_id).cloned()?;
+                // T4: a CHILD failing call after call with nothing succeeding. Lead results are
+                // T1's — a lead that fails three times is the turn's own problem and has the
+                // directive for it, while a child's streak is evidence that the child itself is
+                // the problem and is the one thing an interrupt can stop.
+                //
+                // A child result is T4's and nothing else's. Letting it fall through into T1 fired
+                // a second, louder trigger on the same evidence, spent the turn's one steer on the
+                // downgraded T1, and left T4 to degrade to an advise — the three child arms in this
+                // module are what caught it.
+                if let AgentId::Child(id) = agent {
+                    if *is_error {
+                        let streak = self.child_failures.entry(id.clone()).or_insert(0);
+                        *streak += 1;
+                        return (*streak >= T4_FAILURES).then_some(Trigger::SubagentGoingNowhere);
+                    }
+                    // A success is progress, so the child's streak starts over.
+                    self.child_failures.remove(id);
+                    return None;
+                }
                 if *is_error {
                     // T1: the same failing tool a second time.
                     let seen = self.failures.entry(name).or_insert(0);
@@ -476,19 +781,37 @@ impl Inner {
             CompanionEvent::MemoryWrite { detail, .. } => (self.contradicting_recall
                 && names_decision(detail))
             .then_some(Trigger::MemoryContradicts),
-            CompanionEvent::ModelCallStart { .. }
-            | CompanionEvent::SubagentStarted { .. }
-            | CompanionEvent::SubagentFinished { .. } => None,
+            CompanionEvent::SubagentFinished { agent, .. } => {
+                // A child that has finished cannot still be going nowhere.
+                if let AgentId::Child(id) = agent {
+                    self.child_failures.remove(id);
+                }
+                None
+            }
+            CompanionEvent::ModelCallStart { .. } | CompanionEvent::SubagentStarted { .. } => None,
         }
+    }
+
+    /// The child with the longest failing streak — the subject of a T4 interrupt.
+    ///
+    /// Ties break on the id so the same evidence always names the same child (a read-out that
+    /// changes its subject run to run cannot be compared across trials). `None` when no child has
+    /// failed at all, which is why a lead-attributed escalation has no subject.
+    fn worst_child_name(&self) -> Option<&str> {
+        self.child_failures
+            .iter()
+            .max_by(|(id_a, a), (id_b, b)| a.cmp(b).then_with(|| id_b.cmp(id_a)))
+            .map(|(id, _)| id.as_str())
     }
 }
 
 impl std::fmt::Debug for SteerDesk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (advises, steers, suppressed) = self.counts();
+        let (advises, steers, interrupts, suppressed) = self.counts();
         f.debug_struct("SteerDesk")
             .field("advises", &advises)
             .field("steers", &steers)
+            .field("interrupts", &interrupts)
             .field("suppressed", &suppressed)
             .finish()
     }
@@ -531,6 +854,35 @@ mod tests {
         }
     }
 
+    /// A child's tool call on `child`.
+    fn child_call(child: &str, call_id: &str, name: &str) -> CompanionEvent {
+        CompanionEvent::ToolCall {
+            agent: AgentId::child(child),
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    /// The result answering a child's `call_id`.
+    fn child_result(child: &str, call_id: &str, is_error: bool) -> CompanionEvent {
+        CompanionEvent::ToolResult {
+            agent: AgentId::child(child),
+            call_id: call_id.to_string(),
+            is_error,
+        }
+    }
+
+    /// Fail `child` `n` times in a row, returning the last observe result.
+    fn fail_child(desk: &SteerDesk, child: &str, n: u32) -> Option<(Trigger, Action)> {
+        let mut last = None;
+        for i in 0..n {
+            let id = format!("{child}-{i}");
+            desk.observe(&child_call(child, &id, "Bash"));
+            last = desk.observe(&child_result(child, &id, true));
+        }
+        last
+    }
+
     /// Drive T1 to its firing as the turn's steer, leaving the steer slot spent.
     ///
     /// A *different* tool sits between the two `Bash` failures on purpose: otherwise the second
@@ -556,15 +908,17 @@ mod tests {
         assert_eq!(Trigger::LoopNoProgress.as_str(), "T2");
         assert_eq!(Trigger::PlanDrift.as_str(), "T3");
         assert_eq!(Trigger::MemoryContradicts.as_str(), "T5");
-        // T4 is S4's, so no id may ever be "T4".
+        assert_eq!(Trigger::SubagentGoingNowhere.as_str(), "T4");
         assert_eq!(Trigger::RepeatedFailure.action(), Action::Steer);
         assert_eq!(Trigger::LoopNoProgress.action(), Action::Steer);
         assert_eq!(Trigger::PlanDrift.action(), Action::Advise);
         assert_eq!(Trigger::MemoryContradicts.action(), Action::Advise);
+        assert_eq!(Trigger::SubagentGoingNowhere.action(), Action::Interrupt);
         for t in [
             Trigger::RepeatedFailure,
             Trigger::LoopNoProgress,
             Trigger::PlanDrift,
+            Trigger::SubagentGoingNowhere,
             Trigger::MemoryContradicts,
         ] {
             // Every note is itself usable as the row text: imperative and marked as harness words.
@@ -598,8 +952,8 @@ mod tests {
         desk.observe(&call("b5", "Bash"));
         assert_eq!(desk.observe(&result("b5", true)), None);
 
-        let (advises, steers, suppressed) = desk.counts();
-        assert_eq!((advises, steers), (1, 1));
+        let (advises, steers, interrupts, suppressed) = desk.counts();
+        assert_eq!((advises, steers, interrupts), (1, 1, 0));
         assert_eq!(
             suppressed, 2,
             "each second firing of a spent trigger must show up in the tally"
@@ -624,8 +978,8 @@ mod tests {
             Some((Trigger::LoopNoProgress, Action::Advise)),
             "a steer trigger with the slot spent is downgraded, not dropped"
         );
-        let (advises, steers, suppressed) = desk.counts();
-        assert_eq!((advises, steers, suppressed), (1, 1, 0));
+        let (advises, steers, interrupts, suppressed) = desk.counts();
+        assert_eq!((advises, steers, interrupts, suppressed), (1, 1, 0, 0));
         assert_eq!(
             desk.take_directive().as_deref(),
             Some(Trigger::RepeatedFailure.note()),
@@ -667,12 +1021,12 @@ mod tests {
             Some((Trigger::PlanDrift, Action::Advise))
         );
 
-        let (advises, steers, suppressed) = desk.counts();
-        assert_eq!((advises, steers, suppressed), (3, 1, 0));
+        let (advises, steers, interrupts, suppressed) = desk.counts();
+        assert_eq!((advises, steers, interrupts, suppressed), (3, 1, 0, 0));
         assert_eq!(desk.drain_notes().len(), 4);
         assert_eq!(
             desk.counts(),
-            (3, 1, 0),
+            (3, 1, 0, 0),
             "the tally is unchanged by draining"
         );
     }
@@ -822,13 +1176,323 @@ mod tests {
     #[test]
     fn an_inert_desk_reports_zero_rather_than_nothing() {
         let desk = SteerDesk::new();
-        assert_eq!(desk.counts(), (0, 0, 0));
+        assert_eq!(desk.counts(), (0, 0, 0, 0));
         assert_eq!(
             desk.line(),
-            "jack-companion-steer: advises=0 steers=0 suppressed=0"
+            "jack-companion-steer: advises=0 steers=0 interrupts=0 suppressed=0"
         );
         assert!(desk.drain_notes().is_empty());
         assert_eq!(desk.take_directive(), None);
+    }
+
+    /// §3's bound, as a test: an interrupt NEVER ends the lead's turn, and the lead keeps its row.
+    ///
+    /// The bound is structural — an interrupt only reaches `TaskRegistry::cancel`, never the lead's
+    /// own `CancelToken` — so what is asserted here is the desk half of it: a lead-attributed
+    /// interrupt still queues its note and directive (nothing is swallowed), and a child-attributed
+    /// one names the child so the loop can cancel it.
+    #[test]
+    fn an_interrupt_never_withholds_the_lead_row() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        // T1 fires as the steer, then the model is handed it and ignores it.
+        fire_repeated_failure(&desk);
+        let ignored = desk.drain_notes();
+        assert_eq!(ignored.len(), 1, "the steer leaves its row");
+        assert!(desk.take_directive().is_some(), "and rides the request");
+
+        // The same failure comes back: escalation, and it is an INTERRUPT this time.
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        let fired = desk.observe(&result("a5", true));
+        assert_eq!(
+            fired,
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "an ignored steer escalates to an interrupt"
+        );
+
+        // The lead is the subject, so nothing is cancellable — the interrupt degrades to its text
+        // and the text is still delivered. Nothing of the answer's context is lost.
+        let (target, note) = desk.take_interrupt().expect("the interrupt is queued");
+        assert_eq!(target, InterruptTarget::Turn);
+        assert!(
+            note.contains("not followed"),
+            "the escalation says why it is louder: {note}"
+        );
+        assert_eq!(
+            desk.drain_notes().len(),
+            1,
+            "a Turn-targeted interrupt delivers its note, exactly once"
+        );
+        assert_eq!(desk.counts().2, 1, "and it is counted as an interrupt");
+    }
+
+    /// A child interrupt names the child and does NOT double-deliver its note (the applier pushes
+    /// the same text beside the cancel).
+    #[test]
+    fn a_child_interrupt_names_the_child_and_delivers_its_note_once() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        assert_eq!(
+            fail_child(&desk, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Interrupt)),
+            "three failures with no success fire T4"
+        );
+        let (target, note) = desk.take_interrupt().expect("queued");
+        assert_eq!(target, InterruptTarget::Child("sub-1".to_string()));
+        assert!(note.contains("sub-1"), "the note names the child: {note}");
+        assert!(
+            desk.drain_notes().is_empty(),
+            "the applier carries a Child note, so the desk must not queue it as well"
+        );
+        assert_eq!(desk.take_interrupt(), None, "and it is drained once");
+    }
+
+    /// T4 needs a CHILD, a streak of three, and a success anywhere restarts it.
+    #[test]
+    fn a_child_going_nowhere_needs_three_failures_and_a_success_restarts_it() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        assert_eq!(
+            fail_child(&desk, "sub-1", 2),
+            None,
+            "two failures are normal work"
+        );
+
+        // A success resets the streak, so a third failure is no longer a third in a row.
+        desk.observe(&child_call("sub-1", "ok", "Bash"));
+        desk.observe(&child_result("sub-1", "ok", false));
+        assert_eq!(fail_child(&desk, "sub-1", 2), None, "the streak restarted");
+
+        // The LEAD's own failures are T1's, not T4's: three lead failures must not fire T4.
+        let lead = SteerDesk::new();
+        lead.arm_interrupt(true);
+        for (i, name) in ["Bash", "Glob", "Grep"].iter().enumerate() {
+            let id = format!("l{i}");
+            lead.observe(&call(&id, name));
+            lead.observe(&result(&id, true));
+        }
+        assert_eq!(lead.counts().2, 0, "no interrupt for a lead-only thrash");
+    }
+
+    /// The switch: off is the exact S3 behaviour — T4 still fires, but as the steer it degraded to;
+    /// an ignored steer is merely suppressed. On, both escalate.
+    /// A child repeating its own call must not take the turn's one steer — that is T4's evidence.
+    ///
+    /// T2 counted children, so a child repeating `Bash` fired LoopNoProgress as the turn's steer;
+    /// T4 then reached the same desk with the slot already spent and could only ever advise. The
+    /// repeat is real and would escalate loudly on the lead, which is the point of keeping T2 —
+    /// so this asserts the slot survives it rather than that repeats go unjudged.
+    #[test]
+    fn a_child_repeating_its_own_call_does_not_spend_the_turn_steer() {
+        let desk = SteerDesk::new();
+        for i in 0..2 {
+            let id = format!("sub-1-{i}");
+            desk.observe(&child_call("sub-1", &id, "Bash"));
+            assert_eq!(
+                desk.observe(&child_result("sub-1", &id, true)),
+                None,
+                "call {i} is T4's streak, not T2's repeat"
+            );
+        }
+        // The third failure is T4 and still reaches its trigger — unarmed, a steer.
+        let id = "sub-1-2";
+        desk.observe(&child_call("sub-1", id, "Bash"));
+        assert_eq!(
+            desk.observe(&child_result("sub-1", id, true)),
+            Some((Trigger::SubagentGoingNowhere, Action::Steer)),
+            "T4 still fires on the third failure"
+        );
+        // And a further child failure is T4's, never a downgraded T1 advise.
+        let id = "sub-1-3";
+        desk.observe(&child_call("sub-1", id, "Bash"));
+        assert_eq!(
+            desk.observe(&child_result("sub-1", id, true)),
+            None,
+            "past the threshold a child failure is still nothing"
+        );
+    }
+
+    #[test]
+    fn the_interrupt_switch_off_degrades_to_the_s3_behaviour() {
+        // One desk per half: the T4 half legitimately spends the turn's one steer, so reusing the
+        // desk would leave the escalation half unable to steer for reasons unrelated to the switch.
+        let off = SteerDesk::new();
+        assert!(!off.interrupt_armed(), "off is the default");
+        assert_eq!(
+            fail_child(&off, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Steer)),
+            "unarmed, T4 is a steer"
+        );
+        assert_eq!(
+            off.take_interrupt(),
+            None,
+            "and nothing is queued for a cancel"
+        );
+
+        let s3 = SteerDesk::new();
+        fire_repeated_failure(&s3);
+        s3.take_directive();
+        s3.observe(&call("a4", "Glob"));
+        s3.observe(&result("a4", true));
+        s3.observe(&call("a5", "Bash"));
+        let fired = s3.observe(&result("a5", true));
+        assert_eq!(
+            fired, None,
+            "unarmed, an ignored steer is suppressed rather than escalated"
+        );
+        assert_eq!(s3.counts().3, 1, "and it shows in the suppressed tally");
+    }
+
+    /// The escalation is once per turn, and only a DELIVERED directive can be ignored.
+    #[test]
+    fn the_escalation_is_once_per_turn_and_needs_a_delivered_directive() {
+        // A steer spent but never SENT was not ignored, so nothing escalates. Queuing alone now
+        // counts as delivery (it is how a race with the model is closed), so "never sent" is stated
+        // explicitly rather than implied by the absence of a take.
+        let undelivered = SteerDesk::new();
+        undelivered.arm_interrupt(true);
+        fire_repeated_failure(&undelivered);
+        undelivered.set_delivered(false);
+        undelivered.observe(&call("a4", "Glob"));
+        undelivered.observe(&result("a4", true));
+        undelivered.observe(&call("a5", "Bash"));
+        assert_eq!(
+            undelivered.observe(&result("a5", true)),
+            None,
+            "a never-delivered steer cannot be an ignored one"
+        );
+
+        // Delivered and ignored escalates; the one interrupt a turn is then spent.
+        let once = SteerDesk::new();
+        once.arm_interrupt(true);
+        fire_repeated_failure(&once);
+        once.take_directive();
+        once.observe(&call("a4", "Glob"));
+        once.observe(&result("a4", true));
+        once.observe(&call("a5", "Bash"));
+        assert_eq!(
+            once.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt))
+        );
+        // Another ignored steer cannot spend a second interrupt.
+        once.take_directive();
+        once.observe(&call("a6", "Read"));
+        once.observe(&result("a6", true));
+        once.observe(&call("a7", "Bash"));
+        assert_eq!(
+            once.observe(&result("a7", true)),
+            None,
+            "the turn's one interrupt is spent"
+        );
+        assert_eq!(once.counts().2, 1);
+    }
+
+    /// A steer queued for the next request counts as delivered there — the model may reach the
+    /// repeat before any assembly has taken it (measured: one run in five), so escalation must not
+    /// wait for the take.
+    #[test]
+    fn a_queued_steer_escalates_even_if_no_assembly_has_taken_it_yet() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        // Deliberately NO `take_directive()` here.
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        assert_eq!(
+            desk.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "the steer is on the wire for this request, so ignoring it escalates"
+        );
+    }
+
+    /// Delivery is a LATCH: further assemblies of the same turn must not un-deliver the steer.
+    ///
+    /// Found as a load-dependent red in the gate, never in a direct run. The bus is asynchronous, so
+    /// the repeat that proves the steer was ignored can be judged after the request that carried it
+    /// has already been assembled — and every later assembly calls [`SteerDesk::take_directive`] and
+    /// gets `None`. When that assignment cleared the flag, the repeat read "never delivered" and was
+    /// suppressed instead of escalated: S3's verdict for evidence that had in fact escalated.
+    #[test]
+    fn a_delivered_steer_stays_delivered_across_later_assemblies() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        assert!(desk.take_directive().is_some(), "the steer rides a request");
+        // Every later request of the turn takes nothing; none of them un-delivers it.
+        assert_eq!(desk.take_directive(), None, "the slot is spent");
+        assert_eq!(desk.take_directive(), None, "and stays spent");
+
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        assert_eq!(
+            desk.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "the ignored steer still escalates after extra assemblies got None"
+        );
+    }
+
+    /// The answer fence: a firing rolled back is recounted as the suppression it was.
+    ///
+    /// This is the desk half of the bound. The counter is the read-out the frame and the CLI test
+    /// both grade, so a rollback that only stopped the cancel and left `interrupts` at one would
+    /// report an interrupt the turn never felt — exactly the lie the fence exists to stop.
+    #[test]
+    fn a_rolled_back_interrupt_is_recounted_as_a_suppression() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        assert_eq!(
+            fail_child(&desk, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Interrupt))
+        );
+        assert_eq!(desk.counts().2, 1, "the firing is counted where it happens");
+        desk.take_interrupt().expect("and it is taken at the seam");
+
+        desk.roll_back_interrupt();
+        assert_eq!(
+            desk.counts().2,
+            0,
+            "the firing reached nothing, so it is not an interrupt"
+        );
+        assert_eq!(desk.counts().3, 1, "it is the suppression it actually was");
+
+        // Nothing is put back either: the take stands, so the next assembly does not re-cancel.
+        assert_eq!(
+            desk.take_interrupt(),
+            None,
+            "a rolled-back interrupt is not re-taken"
+        );
+    }
+
+    /// The rollback is a no-op when nothing fired, so it can be called on every answer.
+    #[test]
+    fn a_rollback_with_no_firing_is_free() {
+        let desk = SteerDesk::new();
+        desk.roll_back_interrupt();
+        assert_eq!(
+            desk.counts(),
+            (0, 0, 0, 0),
+            "an unfired turn keeps four zeros"
+        );
+    }
+
+    /// The arm survives a turn reset — otherwise S4 would be armed once and inert after that.
+    #[test]
+    fn a_turn_reset_keeps_the_arm_but_clears_the_latches() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fail_child(&desk, "sub-1", 3);
+        desk.take_interrupt();
+        desk.reset_turn();
+        assert!(desk.interrupt_armed(), "the arm is not turn state");
+        assert_eq!(
+            fail_child(&desk, "sub-1", 3),
+            Some((Trigger::SubagentGoingNowhere, Action::Interrupt)),
+            "and the new turn can fire again"
+        );
     }
 
     /// The line keeps the counts after a run, so a trial's read-out can tell the three apart.
@@ -841,7 +1505,7 @@ mod tests {
         desk.observe(&call("b3", "Grep"));
         assert_eq!(
             desk.line(),
-            "jack-companion-steer: advises=1 steers=1 suppressed=1"
+            "jack-companion-steer: advises=1 steers=1 interrupts=0 suppressed=1"
         );
     }
 }

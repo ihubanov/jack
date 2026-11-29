@@ -829,6 +829,35 @@ reaches the `--debug` sink as `verdict: FAILED to have a child: <cause>`, and `s
 design), so a container that misspells it posts to a service that is not running and gets no judging
 at all. Provisioning must be checked through §7's three checks, not inferred from a green turn.
 
+# Provenance — dynmem — the companion's interrupt, and the bound that it never touches the answer (#711 S4)
+
+**Jack's own design, graded against the spec's own bound.** S4 adds no reference behaviour to port:
+its contract is `docs/spec/dynmem/companion.md` §3 (interrupt is reserved for mid-turn work, never
+the final answer; "that is the operator's bound and it is absolute") and the S4 stage row at
+`:242` ("interrupt for mid-turn work only (T4 among the triggers)", done when the A/B shows the
+answer-never-interrupted bound proven). The bound is graded from the inside too, and the first arms
+written for S4 failed it: an escalation is judged on the turn's **last** tool result, so its
+interrupt was taken at the assembly that builds the answer request, counted, cancelled nothing
+(there is no in-flight call to stop between calls) and rode a request with no successor. The frame
+reported an interrupt and not one byte of the answer had changed. The loop now rolls such a firing
+back (`SteerDesk::roll_back_interrupt`) when the reply proves to be the answer, recounting it as
+the suppression it was, and commits a take that a following tool call proves was mid-turn
+(`commit_interrupt`). The reference `node dist/cli.mjs` has no companion, so
+there is nothing to observe on it and no conformance fixture to capture. What is pinned instead is
+that each arm can go RED, and — for the bound, the one thing §3 forbids breaking — that the answer
+still arrives.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-28 | **An ignored steer escalates to exactly one interrupt, and the answer still arrives (#711 S4).** T1 fires, the steer is delivered on the next provider request, and the same failure returns behind a directive the model has already been given — the escalation's entire precondition, reachable on a scripted gateway. These arms run the `EscalatedPastTheFence` script, which leaves one further `Bash` failure before the answer so the interrupt has a request to be applied at; the argument counts are identical (T1 is latched on its second firing), so this is the same condition the fence arm holds, only with the one thing the fence lacks: a successor request. The first firing must still ride as one steer (`steers == 1`, so the escalation is a SECOND action and not a replacement), the repeat must escalate (`interrupts == 1`), and nothing downgrades to an advise. **The bound is asserted first, on every escalated arm:** the interrupt is lead-attributed, so it cancels nothing and the model's answer must still be in stdout; an arm that ended without it means the interrupt withheld the user's answer. `s4_arms_without_s3_and_still_escalates` pins the arm site's OR — interrupt on with steer off must still escalate, so S4's evidence cannot depend on S3 also being on. | Jack-internal: three `CARGO_BIN_EXE_jack` arms in `crates/jack-cli/tests/companion_steer_711.rs` against a scripted mock gateway (no egress), green on the Jetson with the `live-transport` feature (13 passed, 0 failed) | `docs/spec/dynmem/companion.md` §3 (the interrupt bound), §8 S4 row | — (inline scripted arms, no conformance fixture) |
+| 2026-11-29 | **An interrupt raised with nothing but the final answer left does NOT fire, and the same condition DOES fire when a request remains (#711 S4, the operator's absolute bound).** `s4_the_final_answer_is_fenced_from_the_interrupt` runs the escalation so that its second firing lands on the turn's last tool result: the answer is the next thing the model emits, the fence holds the interrupt, `interrupts == 0`, and the model's answer reaches stdout intact. The zero is made attributable three ways rather than one: the steer still rode (`steers == 1`, so the fence withholds the escalation and not the trigger's first action), the escalation was SEEN (`suppressed >= 1`, so it is not a desk that never repeats), and the retraction is on the wire as `event=interrupt action=rolled_back reason=the_final_answer` — a bare zero cannot tell a fence from a stage that never fired. `s4_the_same_condition_interrupts_when_a_request_remains` is the negative control: the same script and switches one call further on, where a request remains after the escalation, and there `interrupts == 1`. Both halves of the fence were proved load-bearing by breaking them — removing the rollback fails the fence arm only, neutering the commit fails the control only, so neither can be deleted without a red. | Jack-internal: two `CARGO_BIN_EXE_jack` arms, same file and gateway; the rollback's unit half is `a_rolled_back_interrupt_is_recounted_as_a_suppression` and `a_rollback_with_no_firing_is_free` in `crates/jack-core/src/companion_steer.rs`. Green on the Jetson (13 passed in the CLI file, 1303 in the jack-core lib, `clippy --workspace --all-targets -D warnings` clean) | `docs/spec/dynmem/companion.md` §3 (the absolute bound) | — (inline scripted arms) |
+| 2026-11-28 | **The switch gates it, and OFF restores S3 byte for byte (#711 S4).** `s4_off_leaves_the_ignored_steer_suppressed` runs the identical script and identical S3 switch with `JACK_COMPANION_INTERRUPT` absent: the first firing still steers once, nothing is counted as an interrupt, and the ignored repeat is held as SUPPRESSED — the exact count the interrupt replaces. Gating on the script alone would prove nothing, and asserting `suppressed >= 1` stops the control passing on a script that never repeated at all. The switch defaults OFF, so this is what every existing turn still does. | same arms, OFF contrasted against the identical ON script | `docs/spec/dynmem/companion.md` §8 (`JACK_COMPANION_INTERRUPT`, default OFF) | — (inline scripted arms) |
+
+**Non-coverage:** no A/B yet. The stage's stated exit criterion (`:242`) is an A/B on passes and
+time, which needs a built binary, a live node and a model endpoint — none of which exist in CI. This
+row pins the *mechanism* and the bound; the pass difference is unmeasured until the S2+S3+S4 arm is
+run, and `conformance/ab/flag-gated/PROTOCOL.md` is its pre-registration.
+
 # Provenance — the T2 call identity (#711, #696)
 
 **Measured, then implemented.** The waste population below comes from the block-5 **control** arm

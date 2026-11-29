@@ -454,6 +454,10 @@
           "path": "crates/jack-cli/tests/companion_steer_711.rs"
         },
         {
+          "name": "JACK_COMPANION_INTERRUPT",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_COMPANION_MEMORY",
           "path": "crates/jack-cli/tests/companion_memory_711.rs"
         },

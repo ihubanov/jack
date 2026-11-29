@@ -949,6 +949,9 @@ pub struct CompanionSteerCounts {
     advises: u32,
     /// Times the desk concluded and asked the model to change course. At most one per request.
     steers: u32,
+    /// #711 S4: times mid-turn work was stopped — a child cancelled. At most one per turn, and
+    /// never the lead's own answer (see `companion_steer`).
+    interrupts: u32,
     /// Triggers that matched but were held back — a debounce, a repeat of the same trigger, or a
     /// request that already carried one. Counted so "the trigger fires constantly" is visible.
     suppressed: u32,
@@ -957,10 +960,11 @@ pub struct CompanionSteerCounts {
 impl CompanionSteerCounts {
     /// The counts as the desk tallied them.
     #[must_use]
-    pub fn new(advises: u32, steers: u32, suppressed: u32) -> Self {
+    pub fn new(advises: u32, steers: u32, interrupts: u32, suppressed: u32) -> Self {
         Self {
             advises,
             steers,
+            interrupts,
             suppressed,
         }
     }
@@ -969,7 +973,7 @@ impl CompanionSteerCounts {
     /// armed at all.
     #[must_use]
     pub fn none() -> Self {
-        Self::new(0, 0, 0)
+        Self::new(0, 0, 0, 0)
     }
 }
 
@@ -1699,10 +1703,13 @@ mod tests {
             },
             "u",
         )
-        .with_companion_steer(CompanionSteerCounts::new(4, 2, 7));
+        .with_companion_steer(CompanionSteerCounts::new(4, 2, 3, 7));
         let v = serde_json::to_value(&spent).unwrap();
         assert_eq!(v["companion_steer"]["advises"], 4);
         assert_eq!(v["companion_steer"]["steers"], 2);
+        // #711 S4: asserted, not merely passed — a dropped field would otherwise serialise as a
+        // default and this arm would pass with the counter missing from the frame entirely.
+        assert_eq!(v["companion_steer"]["interrupts"], 3);
         assert_eq!(v["companion_steer"]["suppressed"], 7);
 
         // The activation rule itself: an armed stage that never fired keeps its block, as zeros.
@@ -1727,6 +1734,12 @@ mod tests {
         assert_eq!(
             iv["companion_steer"]["advises"], 0,
             "an inert stage is a REPORTED zero, not an absent key"
+        );
+        // and S4's counter is a reported zero too, not an omitted key: an inert interrupt stage
+        // must read as zero rather than look like a pre-S4 frame.
+        assert_eq!(
+            iv["companion_steer"]["interrupts"], 0,
+            "an inert interrupt stage is a REPORTED zero"
         );
     }
 
