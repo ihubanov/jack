@@ -34,6 +34,8 @@ One tool, three actions, one schema:
 | `prompt` | for `add` — the text the fired turn is given |
 | `everyMinutes` | for `add` — repeat on this period (a delay when `once`) |
 | `inMinutes` | for `add` — fire ONCE after this delay |
+| `maxFires` | for `add` — drop the row after this many firings (see §4.1) |
+| `expiresInMinutes` | for `add` — stop renewing after this many minutes (see §4.1) |
 | `id` | for `remove` — the id `list` reported |
 
 `everyMinutes` and `inMinutes` are **exclusive**: both, neither, and `0` are each a named refusal,
@@ -81,6 +83,30 @@ are visible in the `due` state.
 - **an idle pass writes nothing** — one read, and the file's mtime does not move, which is what
   makes a 500 ms tick over an idle store affordable.
 
+### 4.1 The two bounds — a cap and an expiry
+
+"Armed a later run" and "left a wake nobody remembers adding" differ only by a bound, so every
+schedule carries one. Both are decided by whether a **next** fire exists, which is why neither can
+skip the firing it costs: the last firing inside the bound is served, and the row is dropped after
+it.
+
+- **`maxFires`** is the recurrence cap. A repeater with no cap named gets `DEFAULT_MAX_FIRES` (24) —
+  "none named" is not "unbounded", because an unbounded repeat is the defect this answers. A cap
+  below `MIN_MAX_FIRES` (2) is raised to it; a cap above `MAX_MAX_FIRES` (96) is a named refusal
+  rather than a silent clamp, so a model that asked for 1000 is told. A one-shot never recurs, so a
+  cap on it is normalised away (accepted, ignored) instead of refused — the model may not know which
+  form it just wrote.
+- **`expiresInMinutes`** is the expiry. It is a bound on the next fire, not on the clock alone: a
+  repeater whose next fire would fall past the stored instant is served once more and dropped. The
+  value is clamped, not refused, for the silly cases — stretched to just past the first fire (so an
+  expiry can never truncate the one firing the schedule was added for) and clipped to the cap's own
+  last fire (so the two bounds cannot disagree by one outliving the other).
+
+Both bounds are clamped at the single point a row is born (`schedule_store::add`), so a store can
+never hold a row that promises an unbounded recurrence by accident. `list` shows the count against
+the cap (`0/5 fired`) and the time to the expiry (`expires in 10m`, `expired` once passed), so a
+scheduled wake is inspectable rather than merely armed.
+
 The fired text is framed so the model can tell a schedule from an operator:
 `[schedule s3: every 10m] <prompt>` (`once` replaces the period on a one-shot).
 
@@ -119,7 +145,13 @@ registers before the removal set so `--disallowed-tools Schedule` still drops it
 - `crates/jack-tools/src/schedule_store.rs` — the pure decisions: a late tick keeps its phase,
   a one-shot is removed and named in the text, an idle pass does not rewrite the store, two passes
   at one instant cannot double fire, ids survive a removal, an unknown id is named, a corrupt store
-  is reported, a stale lock is broken.
+  is reported, a stale lock is broken, the cap is served on its last fire and then dropped, a repeat
+  with no cap gets the default, the cap floor is clamped, the expiry stops the row after its last
+  fire inside it, and both bounds clamp against each other.
+- `crates/jack-cli/tests/schedule_cap_expiry_626.rs` — the same bounds through the real binary: the
+  cap reported by `add`, listed as `0/2 fired`, and honoured across two `--fire-schedules` passes, an
+  expiry stored as reported and stopping the row, a one-shot firing on one pass only, a removed row
+  never firing, and the cap ceiling refused by name.
 - `crates/jack-tools/src/schedule.rs` — the model-facing round trip through `Tool::call` (add, list,
   remove, gone), the empty-store wording, the interval refusals, the blank-prompt refusal, and the
   unknown-removal message.

@@ -687,6 +687,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/schedule_cap_expiry_626.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/scratch_cleanup_604.rs"
         },
         {

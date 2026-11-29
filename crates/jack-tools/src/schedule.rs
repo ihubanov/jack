@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use crate::schedule_store::{self, MIN_EVERY_MINUTES};
+use crate::schedule_store::{self, MAX_MAX_FIRES, MIN_EVERY_MINUTES, MIN_EXPIRY_MINUTES};
 use crate::{Outcome, Tool, ToolContext};
 
 /// The pinned one-line description. Its first line is what the self-map records as the summary.
@@ -109,7 +109,6 @@ fn positive(input: &Value, field: &str) -> Result<Option<u64>, String> {
         },
     }
 }
-
 #[async_trait]
 impl Tool for ScheduleTool {
     fn name(&self) -> &str {
@@ -143,6 +142,14 @@ impl Tool for ScheduleTool {
                 "inMinutes": {
                     "type": "integer",
                     "description": "For `add`: fire ONCE after this many minutes. Give this or `everyMinutes`, not both."
+                },
+                "maxFires": {
+                    "type": "integer",
+                    "description": "For `add` with `everyMinutes`: drop the schedule after this many firings. Defaults to 24, raised from below 2, clamped to 96. Ignored for `inMinutes`."
+                },
+                "expiresInMinutes": {
+                    "type": "integer",
+                    "description": "For `add`: stop renewing after this many minutes — the row is served once more and then dropped. Stretched past the first fire and never past the cap."
                 },
                 "id": {
                     "type": "string",
@@ -231,20 +238,61 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
             )
         }
     };
-    match schedule_store::add(home, prompt.to_string(), minutes * 60_000, once, now) {
-        Ok(stored) => Outcome::ok_with_data(
-            format!(
+    // The two bounds. A cap on a one-shot is normalised away by the store, so it is accepted (and
+    // reported as ignored) rather than refused — the model may not know which form it just wrote.
+    let max_fires = match positive(input, "maxFires") {
+        Ok(cap) => cap,
+        Err(reason) => return Outcome::error(reason),
+    };
+    let expires = match positive(input, "expiresInMinutes") {
+        Ok(minutes) => minutes,
+        Err(reason) => return Outcome::error(reason),
+    };
+    if let Some(cap) = max_fires {
+        if cap > MAX_MAX_FIRES {
+            return Outcome::error(format!(
+                "`maxFires` is clamped to {MAX_MAX_FIRES} — {cap} was asked"
+            ));
+        }
+    }
+    // Clamped, not refused: an expiry short of the interval is stretched to the floor, and the
+    // report names the value actually stored rather than the one asked for.
+    let expiring = expires.map(|minutes| minutes.max(MIN_EXPIRY_MINUTES).to_string() + "m");
+    match schedule_store::add(
+        home,
+        prompt.to_string(),
+        minutes * 60_000,
+        once,
+        now,
+        max_fires,
+        expires,
+    ) {
+        Ok(stored) => {
+            let mut said = format!(
                 "scheduled {} — fires {} in {minutes}m",
                 stored.id,
                 if once { "once" } else { "every" }
-            ),
-            json!({
-                "id": stored.id,
-                "prompt": stored.prompt,
-                "next_fire_ms": stored.next_fire_ms,
-                "once": stored.once,
-            }),
-        ),
+            );
+            // A one-shot never recurs, so the store normalises any cap on it away — the report must
+            // describe the row actually stored, not the cap that was asked for.
+            if let Some(cap) = stored.max_fires {
+                said.push_str(&format!(", up to {cap} times"));
+            }
+            if let Some(when) = expiring {
+                said.push_str(&format!(", expiring {when} after the first fire"));
+            }
+            Outcome::ok_with_data(
+                said,
+                json!({
+                    "id": stored.id,
+                    "prompt": stored.prompt,
+                    "next_fire_ms": stored.next_fire_ms,
+                    "once": stored.once,
+                    "max_fires": stored.max_fires,
+                    "expires_at_ms": stored.expires_at_ms,
+                }),
+            )
+        }
         Err(reason) => Outcome::error(reason),
     }
 }
@@ -390,5 +438,107 @@ mod tests {
             .await;
         let text = err_text(&out);
         assert!(text.contains("s7") && text.contains("s1"), "{text}");
+    }
+
+    /// A cap is reported back and shows in the list against its count — the model can see how much
+    /// of the bound a wake has left, so "up to 24 times" is not a promise it has to remember.
+    #[tokio::test]
+    async fn schedule_reports_the_cap_and_the_list_counts_against_it() {
+        let home = scratch("cap");
+        let tool = ScheduleTool::with_config_home(&home);
+        let added = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5,"maxFires":4}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            ok_text(&added).contains("up to 4 times"),
+            "{}",
+            ok_text(&added)
+        );
+        let listed = tool.call(json!({"action":"list"}), &ctx()).await;
+        assert!(
+            ok_text(&listed).contains("0/4 fired"),
+            "{}",
+            ok_text(&listed)
+        );
+    }
+
+    /// A repeat with no cap still gets the default one, and a cap on a one-shot is normalised away
+    /// rather than refused — the model may not know which form it just wrote.
+    #[tokio::test]
+    async fn schedule_defaults_the_cap_and_ignores_it_on_a_one_shot() {
+        let home = scratch("capdefault");
+        let tool = ScheduleTool::with_config_home(&home);
+        let repeat = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            ok_text(&repeat).contains("up to 24 times"),
+            "{}",
+            ok_text(&repeat)
+        );
+        let once = tool
+            .call(
+                json!({"action":"add","prompt":"p","inMinutes":5,"maxFires":3}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            !ok_text(&once).contains("times"),
+            "a one-shot has no cap to name: {}",
+            ok_text(&once)
+        );
+    }
+
+    /// A cap above the ceiling is a named refusal; a cap below the floor is raised, not refused.
+    #[tokio::test]
+    async fn schedule_refuses_a_cap_above_the_ceiling_and_raises_one_below_the_floor() {
+        let home = scratch("capbounds");
+        let tool = ScheduleTool::with_config_home(&home);
+        let high = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5,"maxFires":500}),
+                &ctx(),
+            )
+            .await;
+        assert!(err_text(&high).contains("96"), "{}", err_text(&high));
+        let low = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5,"maxFires":1}),
+                &ctx(),
+            )
+            .await;
+        assert!(ok_text(&low).contains("up to 2 times"), "{}", ok_text(&low));
+    }
+
+    /// An expiry is reported and shown in the list, so a bounded wake is inspectable rather than
+    /// merely armed. (The store's sub-minute floor is graded in `schedule_store`, where a direct
+    /// caller can reach it; through the tool, `positive` already refuses a zero.)
+    #[tokio::test]
+    async fn schedule_reports_the_expiry_and_lists_it() {
+        let home = scratch("expiry");
+        let tool = ScheduleTool::with_config_home(&home);
+        let added = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5,"expiresInMinutes":30}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            ok_text(&added).contains("expiring 30m"),
+            "{}",
+            ok_text(&added)
+        );
+        let listed = tool.call(json!({"action":"list"}), &ctx()).await;
+        assert!(
+            ok_text(&listed).contains("expires in"),
+            "{}",
+            ok_text(&listed)
+        );
     }
 }
