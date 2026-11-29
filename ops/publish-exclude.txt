@@ -37,6 +37,9 @@ ops/
 # Internal CI configuration and its local includes (#242 ruling 1/3: the GitHub export has no CI).
 .gitlab-ci.yml
 ci/
+# The GitHub-Actions port (#709): a copy of the internal CI, same wording and same internal paths.
+.github/workflows/internal.yml
+.github/actions/egress-proxy/
 
 # Conformance corpora — fixtures and captures RECORDED FROM the reference (#242 A). Observing
 # the running reference is the clean-room method; the recordings are internal evidence, not
