@@ -1,0 +1,56 @@
+# The egress proxy, as the first step of every job that does NOT replace the egress route.
+#
+# Relates to #709. GitLab's `default: before_script` built this from CI_EGRESS_PROXY_* and it is
+# the reason Tauri/GitHub/npm fetches succeed at all; the bare host:port form fails with "proxy
+# authorization required", so the credentials go in the URL.
+#
+# The whole thing is a no-op unless CI_EGRESS_PROXY_HOST is set, so a host with its own direct
+# route (the mac mini, or any host where the operator sets JACK_CI_DIRECT_EGRESS=1) still works:
+# with JACK_CI_DIRECT_EGRESS=1 the proxy variables are UNSET rather than left over from the
+# runner environment.
+#
+# The jobs whose GitLab form sets its own `before_script:` (board-sync, and the artifact gates
+# that inherit `.artifact-gate`/`.evidence-shared`) do NOT use this action: their own script
+# fails hard when there is no route, which a silent no-op would hide. The `.macos-job` jobs get
+# no egress step at all, exactly as GitLab sets `before_script: []` on them.
+#
+# Secrets this needs (operator, repo settings): CI_EGRESS_PROXY_HOST, CI_EGRESS_PROXY_USER,
+# CI_EGRESS_PROXY_PASS.
+
+name: egress proxy
+description: Point the shell at the authenticated egress proxy, unless the runner declares a direct route
+
+runs:
+  using: composite
+  steps:
+    - name: route
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${JACK_CI_DIRECT_EGRESS:-}" = "1" ]; then
+          # The runner declares its own route: no proxy at all.
+          {
+            echo "HTTP_PROXY="
+            echo "HTTPS_PROXY="
+            echo "http_proxy="
+            echo "https_proxy="
+          } >> "$GITHUB_ENV"
+          echo "egress: direct route declared by the runner (JACK_CI_DIRECT_EGRESS=1)"
+        elif [ -n "${CI_EGRESS_PROXY_HOST:-}" ]; then
+          proxy="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
+          {
+            printf 'HTTP_PROXY=%s\n' "$proxy"
+            printf 'HTTPS_PROXY=%s\n' "$proxy"
+            printf 'http_proxy=%s\n' "$proxy"
+            printf 'https_proxy=%s\n' "$proxy"
+          } >> "$GITHUB_ENV"
+          echo "egress: via $CI_EGRESS_PROXY_HOST"
+        else
+          # GitLab's default before_script tolerates this; jobs that really need a route
+          # assert it themselves, so this stays a warning and not a failure.
+          echo "::warning::CI_EGRESS_PROXY_HOST is unset - dialing with whatever route the host has"
+        fi
+        {
+          printf 'NO_PROXY=%s\n' "gitlab,${CI_SERVER_HOST:-},localhost,127.0.0.1"
+          printf 'no_proxy=%s\n' "gitlab,${CI_SERVER_HOST:-},localhost,127.0.0.1"
+        } >> "$GITHUB_ENV"

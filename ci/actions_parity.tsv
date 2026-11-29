@@ -1,0 +1,91 @@
+# GitLab job -> GitHub Actions job. Relates to #709.
+#
+# One row per GitLab job; `ci/actions_parity.py` reds if a job has no row, if a row names a
+# job the workflow does not have, or if the workflow carries a job no row names. The Actions
+# job id is the GitLab name VERBATIM, so this is a pure twin list and a row's absence is a
+# missing port, not a naming choice.
+#
+# `-` means "explicitly not ported" and is allowed ONLY with the reason as a trailing comment.
+
+anthropic-trace	anthropic-trace
+board-sync	board-sync
+build	build
+build-macos	build-macos
+bundle-install-gate-selftest	bundle-install-gate-selftest
+bundle-sandbox-gate	bundle-sandbox-gate
+bundle-session-smoke	bundle-session-smoke
+bundle-session-smoke-macos	bundle-session-smoke-macos
+bundle-smoke	bundle-smoke
+bundle-smoke-macos	bundle-smoke-macos
+ci-freshness	ci-freshness
+clean-room-guard-selftest	clean-room-guard-selftest
+conformance	conformance
+docs-gate	docs-gate
+dynmem-resident-budget	dynmem-resident-budget
+export-test-compile	export-test-compile
+fact-promotion-gate	fact-promotion-gate
+feature-grep-tool	feature-grep-tool
+feature-herdr	feature-herdr
+feature-linux-sandbox	feature-linux-sandbox
+feature-live-transport	feature-live-transport
+feature-mcp-remote	feature-mcp-remote
+feature-tui	feature-tui
+feature-webfetch	feature-webfetch
+first-set-gate	first-set-gate
+flag-gated-gate	flag-gated-gate
+fmt-clippy	fmt-clippy
+fresh-node-activation-gate	fresh-node-activation-gate
+gate-verdict	gate-verdict
+gh-workflow-lint	gh-workflow-lint
+hunch-zipapp	hunch-zipapp
+install-smoke	install-smoke
+ip-provenance	ip-provenance
+ip-provenance-report	ip-provenance-report
+ip-publication	ip-publication
+kanban-e2e	kanban-e2e
+licence-coherence	licence-coherence
+lint-gates	lint-gates
+m5-report	m5-report
+m6-peer-gate-selftest	m6-peer-gate-selftest
+m7-crown-jewels-report	m7-crown-jewels-report
+m7-crown-jewels-selftest	m7-crown-jewels-selftest
+m8-clean-container-gate-selftest	m8-clean-container-gate-selftest
+m8-evidence-drift	m8-evidence-drift
+m8-evidence-staleness	m8-evidence-staleness
+memory-receipt-gate	memory-receipt-gate
+mr-closing-guard	mr-closing-guard
+msrv-floor	msrv-floor
+msrv-tightness	msrv-tightness
+no-local-build-selftest	no-local-build-selftest
+openai-adapter-gate	openai-adapter-gate
+openai-observe	openai-observe
+peer-gate-two-jack	peer-gate-two-jack
+plugin-confinement	plugin-confinement
+plugin-freshness	plugin-freshness
+plugin-payload-kinds	plugin-payload-kinds
+prefix-cache-gate	prefix-cache-gate
+provenance	provenance
+publish	publish
+publish-push-selftest	publish-push-selftest
+publish-route-probe	publish-route-probe
+publish-surface	publish-surface
+runner-smoke	runner-smoke
+sage-bundle	sage-bundle
+sage-node	sage-node
+sage-node-darwin	sage-node-darwin
+sage-url-ownership	sage-url-ownership
+skills-advertised-gate	skills-advertised-gate
+squire-stub-gate	squire-stub-gate
+surface-coverage-gate	surface-coverage-gate
+system-prompt	system-prompt
+task-board-gate	task-board-gate
+test	test
+test-macos-census	test-macos-census
+tool-descriptions-gate	tool-descriptions-gate
+tui-parity	tui-parity
+vendor-voice-gate	vendor-voice-gate
+version-gate	version-gate
+windows-msvc-check	-	# LEFT OUT of internal.yml on purpose: the GitHub port keeps Windows out. .github/workflows/windows.yml is a separate hosted-runner workflow, out of scope.
+workspace-trust-gate	workspace-trust-gate
+worktree-gc-gate	worktree-gc-gate
+worktree-gc-live	worktree-gc-live
