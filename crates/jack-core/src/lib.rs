@@ -50,6 +50,13 @@ pub mod companion;
 // thread so the turn loop never waits. See the module docs for the once-per-trigger and
 // one-steer-per-turn rules and for the evidence seams T2/T3/T5 are bounded by.
 pub mod companion_steer;
+// #711 T2 / #696: the call identity T2 is blind without. The steer bus carries no call input, so
+// T2 can only ever see a repeat of the same *tool name*; this reduces a call to tool + canonical
+// input and calls a re-read or a re-run waste only when nothing changed in between. Pure and
+// synchronous — no bus, no clock, no lock — so every arm is reachable by calling `note` directly.
+// Kept out of `companion_steer` itself so it does not collide with S4. See the module docs for the
+// no-intervening-change rule and for the bounds of the mutation scan.
+pub mod companion_identity;
 // #604 stage 2: the cwd snapshot and the after-turn diff — OBSERVATION ONLY. It produces the list
 // of paths a turn left new or changed in the cwd (the candidate list the Hunch judge and the move
 // step will consume); it moves nothing, classifies nothing, and is off unless `JACK_CWD_SNAPSHOT`
