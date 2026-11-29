@@ -380,7 +380,16 @@ struct Inner {
     /// Every distinct tool requested this turn (T3's "what was actually done").
     distinct_tools: HashSet<String>,
     /// The previous call's signature, cleared by any successful result (T2).
+    ///
+    /// Only consulted for a call that carries NO input. A call with an input is judged by
+    /// [`Self::identity`] instead, which can tell two calls of one tool apart (#711 T2).
     last_sig: Option<u32>,
+    /// Call identities already seen this turn, and what has changed since (#711 T2, #696).
+    ///
+    /// The module behind this measures 378 wasted rounds on passing trials in the block-5 control
+    /// arm — re-reads, repeats and near-repeats — and none of them were visible to the old
+    /// name-level signature.
+    identity: crate::companion_identity::IdentityDesk,
     /// How many steps the plan claimed; zero means no plan was supplied (T3).
     plan_steps: usize,
     /// Whether a recall the seam called contradictory has been admitted (T5).
@@ -714,6 +723,7 @@ impl Inner {
                 agent,
                 call_id,
                 name,
+                input,
             } => {
                 self.calls.insert(call_id.clone(), name.clone());
                 // T1/T2/T3 are the LEAD's. A child's failures are T4's evidence, and a child
@@ -724,12 +734,46 @@ impl Inner {
                     return None;
                 }
                 self.distinct_tools.insert(name.clone());
-                // T2: the same call again with no success since. Set-then-compare so the very
-                // first call of the turn cannot look like a repeat of itself.
+                // T2: this call repeats an earlier one with nothing changing in between (#711 T2).
+                //
+                // The identity carries the call's input, so two `Read`s of different files are no
+                // longer the same call, and a repeat is only a repeat while nothing has been
+                // written since. An input-less call (a test that only cares that a call happened)
+                // falls back to the name-level signature this arm used before, so it keeps the
+                // exact behaviour the older arms were written against.
+                if input.is_null() {
+                    let sig = signature(name);
+                    let repeated = self.last_sig == Some(sig);
+                    self.last_sig = Some(sig);
+                    return repeated.then_some(Trigger::LoopNoProgress);
+                }
+                let canonical = crate::companion_identity::canonical(name, input);
+                // Adjacency is recorded EVERY call: an input-less call and the repeat arms below
+                // still need the previous signature, whichever branch fires.
                 let sig = signature(name);
-                let repeated = self.last_sig == Some(sig);
+                let adjacent = self.last_sig == Some(sig);
                 self.last_sig = Some(sig);
-                repeated.then_some(Trigger::LoopNoProgress)
+                let waste = self.identity.note(name, &canonical);
+                match waste {
+                    Some(crate::companion_identity::Waste::Reread { .. }) => {
+                        // A re-read of a tool that has ALREADY failed is T1's, not T2's. Both are
+                        // true at once — the call is a re-read *and* the tool's second failure — but
+                        // T1 only learns of it on the RESULT, a step later than this call, so
+                        // claiming it here spends the turn's steer and leaves T1's escalation (S4)
+                        // with its own slot already taken: interrupts fell to 0 and the copy got an
+                        // advise for the one thing an interrupt exists for.
+                        //
+                        // Nothing is lost by deferring: the result immediately below reaches the
+                        // tool's second failure, so T1 fires on the same evidence, one step later
+                        // and with the louder action.
+                        let already_failed = self.failures.get(name).is_some_and(|n| *n >= 1);
+                        (!already_failed).then_some(Trigger::LoopNoProgress)
+                    }
+                    // A repeat keeps the OLD adjacency rule: T1 fires on the result, so on the second
+                    // of two failing calls a non-adjacent repeat must not pre-claim the slot either.
+                    Some(_) => adjacent.then_some(Trigger::LoopNoProgress),
+                    None => None,
+                }
             }
             CompanionEvent::ToolResult {
                 agent,
@@ -768,6 +812,7 @@ impl Inner {
                 } else {
                     // A success is progress, so the next identical call is no longer a loop.
                     self.last_sig = None;
+                    self.identity.success();
                 }
                 None
             }
@@ -821,12 +866,21 @@ impl std::fmt::Debug for SteerDesk {
 mod tests {
     use super::*;
 
-    /// A lead tool call.
+    /// A lead tool call with no input.
+    ///
+    /// Most arms only care that a call happened; an absent input reduces to an empty identity, so
+    /// those arms keep the name-level behaviour they were written against.
     fn call(call_id: &str, name: &str) -> CompanionEvent {
+        call_with(call_id, name, serde_json::Value::Null)
+    }
+
+    /// A lead tool call carrying `input`, which is what T2's identity is read from.
+    fn call_with(call_id: &str, name: &str, input: serde_json::Value) -> CompanionEvent {
         CompanionEvent::ToolCall {
             agent: AgentId::turn(),
             call_id: call_id.to_string(),
             name: name.to_string(),
+            input,
         }
     }
 
@@ -860,6 +914,7 @@ mod tests {
             agent: AgentId::child(child),
             call_id: call_id.to_string(),
             name: name.to_string(),
+            input: serde_json::Value::Null,
         }
     }
 
@@ -1094,7 +1149,83 @@ mod tests {
         );
     }
 
-    /// T3: drift is a settle under the plan's step count, and only for the lead.
+    /// T2 with a real input: a call's identity now carries what it was called ON (#711 T2).
+    ///
+    /// The old signature hashed the tool name alone, so both halves of this test were impossible:
+    /// two `Read`s of DIFFERENT files looked like one repeated call, and a re-read of a file that
+    /// had just been rewritten looked like a loop rather than the one necessary read it is.
+    #[test]
+    fn a_loop_is_the_same_call_not_the_same_tool() {
+        let read = |path: &str| serde_json::json!({ "file_path": path });
+
+        // Two reads of two different files are not a repeat.
+        let desk = SteerDesk::new();
+        desk.observe(&call_with("a1", "Read", read("/a.rs")));
+        assert_eq!(
+            desk.observe(&call_with("a2", "Read", read("/b.rs"))),
+            None,
+            "the tool name matching is not enough — the path has to match too"
+        );
+        // The same path again IS the loop.
+        assert_eq!(
+            desk.observe(&call_with("a3", "Read", read("/b.rs"))),
+            Some((Trigger::LoopNoProgress, Action::Steer)),
+            "the same path read twice is the repeat T2 exists for"
+        );
+    }
+
+    /// A re-read is waste only while nothing has written the path in between.
+    ///
+    /// This is the "no intervening change" rule: after an `Edit`, reading the file back is the
+    /// necessary confirmation, so firing here would steer the model off a read it needs.
+    #[test]
+    fn a_re_read_after_a_write_is_not_waste() {
+        let read = |path: &str| serde_json::json!({ "file_path": path });
+        let desk = SteerDesk::new();
+        desk.observe(&call_with("a1", "Read", read("/a.rs")));
+        // Read back with nothing written: waste, so the turn's steer is spent on it.
+        assert_eq!(
+            desk.observe(&call_with("a2", "Read", read("/a.rs"))),
+            Some((Trigger::LoopNoProgress, Action::Steer))
+        );
+        // Write the path, then read it again. T2 already fired once this turn, so this compares
+        // the ARM rather than the action: it must NOT fire again (a firing would be Suppressed).
+        desk.observe(&call_with("a3", "Edit", read("/a.rs")));
+        assert_eq!(
+            desk.observe(&call_with("a4", "Read", read("/a.rs"))),
+            None,
+            "after an intervening write the re-read is a necessary read, not a loop"
+        );
+    }
+
+    /// A shell redirect is a write, so the command it targets is no longer a bare repeat.
+    ///
+    /// `Bash` has no path field — the path has to be read out of the command itself, which is what
+    /// makes this the arm the Bash half of the identity can go wrong on.
+    #[test]
+    fn a_command_rewriting_a_file_makes_its_re_read_not_waste() {
+        let desk = SteerDesk::new();
+        desk.observe(&call_with(
+            "a1",
+            "Bash",
+            serde_json::json!({ "command": "wc -l src/lib.rs" }),
+        ));
+        desk.observe(&call_with(
+            "a2",
+            "Bash",
+            serde_json::json!({ "command": "sed -i s/a/b/ src/lib.rs" }),
+        ));
+        assert_eq!(
+            desk.observe(&call_with(
+                "a3",
+                "Bash",
+                serde_json::json!({ "command": "wc -l src/lib.rs" }),
+            )),
+            None,
+            "the sed -i rewrote the file between the two identical wc calls"
+        );
+    }
+
     #[test]
     fn plan_drift_fires_only_when_the_settle_undershoots_the_plan() {
         let desk = SteerDesk::new();

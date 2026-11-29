@@ -107,6 +107,13 @@ pub enum CompanionEvent {
         call_id: String,
         /// The tool's advertised name.
         name: String,
+        /// The call's input, so T2 can tell two calls of one tool apart (#711 T2, #696).
+        ///
+        /// Without it T2 saw only a tool NAME, so two `Read`s of different files were the same
+        /// call — and the commonest way a run wastes rounds, reading a path it just read, was
+        /// invisible to it. Carried as the raw `Value`: the reduction to an identity belongs to
+        /// [`crate::companion_identity`], not to the bus.
+        input: Value,
     },
     /// A tool call finished; `is_error` is the fact S1's acceptance test hinges on.
     ToolResult {
@@ -658,6 +665,7 @@ impl TurnObserver for CompanionTap {
             agent: self.default_agent.clone(),
             call_id: call_id.to_string(),
             name: name.to_string(),
+            input: input.clone(),
         });
         self.inner.tool_call(call_id, name, input);
     }
@@ -758,6 +766,7 @@ impl TurnObserver for CompanionTap {
             agent: AgentId::child(id),
             call_id: call_id.to_string(),
             name: name.to_string(),
+            input: input.clone(),
         });
         self.inner.subagent_tool(id, call_id, name, input);
     }
