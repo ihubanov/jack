@@ -46,8 +46,8 @@ use serde_json::json;
 /// The session's guard counters, parked here so the in-session `vitals` watch can read them (#710).
 ///
 /// The watch lives in another crate and must read the counters WHILE the session runs; the agent's
-/// tally sits behind its own handle, which the watch cannot reach. The agent parks a clone of the
-/// same `Arc` here, so both sides read one count rather than a copy.
+/// tally sits behind its own handle, which the watch cannot reach. The agent parks a second handle
+/// to the same `Arc` here, so both sides read one count rather than a copy.
 static LIVE_STATS: Mutex<Option<Arc<Mutex<GuardStats>>>> = Mutex::new(None);
 
 /// A snapshot of the live guard counters for the in-session `vitals` watch, or `None` when no
