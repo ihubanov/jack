@@ -1140,6 +1140,96 @@ impl SageSurface {
         }
     }
 
+    /// #260 (§148 §5.2): make an agent added **after setup** addressable, without re-running
+    /// setup.
+    ///
+    /// Under one key per user (#238) a later agent is a later SESSION of the one principal, so
+    /// there is no second identity to mint and nothing to copy (`docs/spec/sage/
+    /// sage-later-agent-addressability.md` §7 rule 1). This therefore runs, for one process, what a
+    /// session's own startup runs — and nothing more:
+    ///
+    /// 1. attach Jack's OWN node, starting it when it is not running (never a foreign brain, #207);
+    /// 2. make the companion key available, minting it only when this install has none;
+    /// 3. enroll, classifying the answer exactly as a session does (#523/#260).
+    ///
+    /// What it prints is the point: the `agent_id` the shared key derives. That id — not the
+    /// registration name, which is write-once and not unique — is how the agent is now addressable
+    /// (§7 rule 3, `sage-lane-identity.md` §2.2-§2.3).
+    ///
+    /// # Errors
+    ///
+    /// The reason, human-readable, when the node is unavailable, the identity cannot be prepared,
+    /// or the node REFUSES the enrollment. Answers that are not refusals — already enrolled, a name
+    /// the key cannot take, an approval still pending — are returned as lines with the address,
+    /// because the agent is addressable and a non-zero exit would report the opposite.
+    ///
+    /// Ungated on purpose: the transport, [`jack_sage::Enrollment`], [`crate::sage_node::ensure`]
+    /// and `ensure_key` are all unconditional, so a default-feature build can run this too — and a
+    /// `sage join` that were compiled out would be an unknown subcommand in exactly the build most
+    /// users have.
+    pub(crate) fn join(requested: Option<&str>) -> Result<Vec<String>, String> {
+        let url = crate::sage_node::ensure()?;
+        std::env::set_var("JACK_SAGE_URL", &url);
+        SageSurface::ensure_key();
+        let Some(live) = HttpSageTransport::from_env().map_err(|err| format!("jack: {err}"))?
+        else {
+            return Err(format!(
+                "jack: Jack's node is up at {url} but gave no live transport"
+            ));
+        };
+        let id = agent_id_prefix(live.agent_id());
+        // The name is a courtesy, never the discriminator: an explicit `--name` wins, then the
+        // lane's own role, then plain `jack` (#537).
+        let role = sage_role();
+        let name = requested
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| register_name(role.as_deref()));
+
+        let mut lines = Vec::new();
+        match live.register_agent(name, None) {
+            Ok(jack_sage::Enrollment::Registered) => {}
+            // Already enrolled under a name this key bound at its first registration. Nothing is
+            // refused — but say it, or "joined as {name}" would be false (§7 rule 4).
+            Ok(jack_sage::Enrollment::NameMismatch {
+                requested,
+                registered,
+            }) => lines.push(format!(
+                "warning: this identity is enrolled as `{registered}`, not `{requested}` — a \
+                 registration name is bound at first registration and one key per user means every \
+                 agent of the user shares it. This is PERMANENT, not a retry case; address the \
+                 agent by its id below."
+            )),
+            // The node accepted the enrollment but an operator must still approve it (#523).
+            Ok(jack_sage::Enrollment::PendingReview { detail }) => lines.push(format!(
+                "warning: enrollment of {id} is PENDING APPROVAL ({}). It is addressable but the \
+                 node refuses memory writes (`principal_pending_review`) until it is approved.",
+                detail.trim()
+            )),
+            // The genesis admin is a permanent, structural refusal — a retry cannot fix it.
+            Ok(jack_sage::Enrollment::RootIdentity) => {
+                return Err(format!(
+                    "jack: SAGE identity {id} is this node's genesis admin (CEREBRUM Root), so the \
+                     node will not register it as an ordinary agent. This is PERMANENT for this \
+                     node: remedy is identity separation at NODE CREATION."
+                ));
+            }
+            Ok(jack_sage::Enrollment::Rejected { status, detail }) => {
+                return Err(format!(
+                    "jack: the SAGE node refused enrollment for {id} (HTTP {status}): {}",
+                    detail.trim()
+                ));
+            }
+            Err(err) => return Err(format!("jack: SAGE enrollment for {id} failed: {err}")),
+        }
+        lines.push(format!("SAGE: agent {id} is enrolled on {url} as `{name}`"));
+        lines.push(format!(
+            "SAGE: address it by that agent id — every call it makes signs as {id} — never by the \
+             name. No setup re-run was needed and no second key was minted."
+        ));
+        Ok(lines)
+    }
+
     /// #260 §3: when this session ATTACHED to a brain another Jack session already started, say so
     /// once, on one line, naming the agent id the board will record. The operator ruling is ONE key
     /// per user (#238), so "a later agent" is a later session of the same identity — there is no
