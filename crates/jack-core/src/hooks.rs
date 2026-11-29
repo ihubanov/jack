@@ -331,7 +331,13 @@ pub fn open_session_seam(
 /// The session's hooks config: the user → project → local layers, then each plugin root's
 /// `hooks/hooks.json`, in argument order (#282). A layer or plugin file that will not parse
 /// contributes nothing — fail-open, as the bus itself is.
-fn session_hooks(
+///
+/// `pub` since #715: the vitals row and the startup warning have to inspect the SAME config a
+/// session runs, from a process that has no session (`jack vitals`), and a second resolver in
+/// jack-cli would be a second set of merge rules to keep in step. The caller supplies the roots;
+/// this module's own session path passes the ones the launch resolved.
+#[must_use]
+pub fn session_hooks(
     config_home: &Path,
     cwd: &Path,
     plugin_dirs: &[std::path::PathBuf],

@@ -110,6 +110,13 @@ pub enum Expectation {
     /// language they do not read. Like [`Self::DenseTierEngaged`], the evidence is the session's own
     /// live counters; a fresh `jack vitals` process has none and SKIPs.
     LanguageDrift,
+    /// Every configured hook command resolves to a runnable file — #715.
+    ///
+    /// The miss this exists for is a plugin hook whose script is not on disk: the shell exits
+    /// `127`, and until #715 that was an ordinary `Failed` — a notice, which reads like a guard
+    /// that ran and had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so
+    /// the state is reported at startup rather than discovered on the first refused tool call.
+    HookCommandsResolve,
 }
 
 impl Expectation {
@@ -127,6 +134,7 @@ impl Expectation {
             Self::LessonStoreLoads => "lesson-store-loads",
             Self::DenseTierEngaged => "dense-tier-engaged",
             Self::LanguageDrift => "language-drift",
+            Self::HookCommandsResolve => "hook-commands-resolve",
         }
     }
 
@@ -158,6 +166,9 @@ impl Expectation {
             }
             Self::LanguageDrift => {
                 "the reply-language guard's drift rate is visible while the session runs (#710)"
+            }
+            Self::HookCommandsResolve => {
+                "every configured hook command resolves to a runnable file (#715)"
             }
         }
     }
@@ -198,6 +209,10 @@ impl Expectation {
                 "check the #515 directive reaches the model (system prompt and request tail) and \
                  that the judge is reachable; a rate here means replies are arriving in the wrong \
                  language",
+            ),
+            Self::HookCommandsResolve => Some(
+                "install the plugin payload that ships the missing script, or correct the \
+                 plugin-root path in the hook command",
             ),
         }
     }
@@ -317,6 +332,7 @@ pub fn run_all() -> Vec<Check> {
         check_lesson_store(config_home.as_deref()),
         check_dense_tier_engaged(),
         check_language_drift(),
+        check_hooks(config_home.as_deref()),
     ]
 }
 
@@ -408,6 +424,10 @@ pub fn report_json(checks: &[Check]) -> Value {
 /// recall lane, judge) are exactly the STATES layer 3 watches as they change mid-session. A
 /// startup pass that blocked on the network would trade the operator's first prompt for a report
 /// the in-session watch can deliver anyway.
+///
+/// `hook-commands-resolve` belongs here for the same reason (#715): it stats the probe paths a
+/// plugin merge already recorded, which is a local filesystem read, and a guard whose script is
+/// absent protects nothing from the first tool call onwards.
 #[must_use]
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn run_fast() -> Vec<Check> {
@@ -416,6 +436,7 @@ pub fn run_fast() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
+        check_hooks(config_home.as_deref()),
     ]
 }
 
@@ -1509,6 +1530,69 @@ fn dense_line(stats: &jack_core::transcript_dense::DenseSnapshot) -> String {
     )
 }
 
+/// Every configured hook command resolves to a runnable file (#715).
+///
+/// The miss this exists for: a plugin hook whose script is not on disk exits `127`, and before
+/// #715 that was an ordinary `Failed` — a notice, which reads exactly like a guard that ran and
+/// had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so the state is
+/// reported before the first tool call rather than discovered by the turn it failed to refuse.
+///
+/// It reads the SAME config a session runs ([`jack_core::hooks::session_hooks`]), reached through
+/// the same merge the launch uses, so a second resolver cannot drift from the real one. What a
+/// fresh `jack vitals` process cannot see is `--plugin-dir`: those roots are session-scoped and
+/// exist only on the launch that named them. The installed payloads it CAN see are the ones that
+/// outlive a launch, which is also where a stale script goes missing.
+fn check_hooks(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::HookCommandsResolve;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let roots = crate::plugin_install::installed_roots(&crate::plugin_install::Store::at(home));
+    hooks_resolve(
+        expectation,
+        &jack_core::hooks::session_hooks(home, &cwd, &roots),
+    )
+}
+
+/// The pure core of [`check_hooks`]: a config in, a verdict out, so every arm — including the two
+/// that are awkward to provoke in a live process — is directly testable.
+fn hooks_resolve(expectation: Expectation, config: &jack_hooks::HooksConfig) -> Check {
+    let total: usize = config
+        .0
+        .values()
+        .flatten()
+        .map(|container| container.hooks.len())
+        .sum();
+    // No hook configured is not a pass (#217): nothing was checked. A machine that runs no guards
+    // has not shown that its guards resolve.
+    if total == 0 {
+        return Check::skip(
+            expectation,
+            "no hook is configured, so there is no hook command to resolve",
+        );
+    }
+    let offending = jack_hooks::unrunnable_hooks(config);
+    if offending.is_empty() {
+        return Check::pass(
+            expectation,
+            format!("{total} configured hook command(s) resolve to a file on disk"),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "{} of {total} configured hook command(s) cannot run: {}",
+            offending.len(),
+            offending.join("; ")
+        ),
+    )
+    .with_fix(
+        "install the payload that ships the missing script, or correct the plugin-root path in \
+         the hook command",
+    )
+}
+
 /// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
 /// the CLI uses, so `vitals` inspects the store the session would actually write.
 pub(crate) fn config_home() -> Option<PathBuf> {
@@ -2212,6 +2296,55 @@ mod tests {
         );
     }
 
+    /// A config with one `PreToolUse`/`Bash` command hook, whose `probe_paths` the test sets by hand
+    /// so the check is exercised without a plugin root on disk.
+    fn config_with_one_guard(probe: Option<std::path::PathBuf>) -> jack_hooks::HooksConfig {
+        let hook = jack_hooks::Hook {
+            kind: "command".to_string(),
+            command: Some("bash /plugins/x/hooks/deny.sh".to_string()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: None,
+            probe_paths: probe.into_iter().collect(),
+        };
+        jack_hooks::HooksConfig(std::collections::BTreeMap::from([(
+            jack_hooks::PRE_TOOL_USE.to_string(),
+            vec![jack_hooks::HookMatcher {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![hook],
+            }],
+        )]))
+    }
+
+    /// No hook configured is NOT a pass (#217): nothing was checked, so it SKIPs and says so.
+    #[test]
+    fn a_config_with_no_hooks_skips_rather_than_passing() {
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &jack_hooks::HooksConfig::default(),
+        );
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// The healthy arm: a probe path that exists passes and reports how many were checked.
+    #[test]
+    fn a_hook_whose_script_exists_passes() {
+        let script = std::env::temp_dir().join(format!("jack-715-vitals-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\n").expect("write probe script");
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &config_with_one_guard(Some(script.clone())),
+        );
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("1 configured"),
+            "{}",
+            check.evidence
+        );
+    }
+
     /// The failure outranks the warning in the same tally: a marked turn is the worse outcome and
     /// must not be reported as a mere warn because a redo also happened.
     #[test]
@@ -2247,5 +2380,26 @@ mod tests {
                 Expectation::LanguageDrift
             );
         }
+    }
+
+    /// The defect row: a guard whose script is gone WARNs, names the missing path, and carries the
+    /// fix — never a silent pass, which is the whole of #715.
+    #[test]
+    fn a_hook_whose_script_is_missing_warns_and_names_the_path() {
+        let missing = std::env::temp_dir().join("jack-715-definitely-not-here/hooks/deny.sh");
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &config_with_one_guard(Some(missing)),
+        );
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("deny.sh"),
+            "the missing path must be named: {}",
+            check.evidence
+        );
+        assert!(
+            check.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
     }
 }
