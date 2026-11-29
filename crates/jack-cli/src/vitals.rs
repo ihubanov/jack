@@ -102,6 +102,14 @@ pub enum Expectation {
     /// row speaks INSIDE a run — under a fresh `jack vitals` process there is no live tier and it
     /// SKIPs.
     DenseTierEngaged,
+    /// The reply-language guard's drift rate — #710 (a lane answered in Chinese for the rest of a
+    /// six-hour session and nothing put a number on it).
+    ///
+    /// The guard has counted its verdicts since #515, but only a `--debug` line ever read them, so
+    /// an operator who does not run with the log on could not see that answers were arriving in a
+    /// language they do not read. Like [`Self::DenseTierEngaged`], the evidence is the session's own
+    /// live counters; a fresh `jack vitals` process has none and SKIPs.
+    LanguageDrift,
 }
 
 impl Expectation {
@@ -118,6 +126,7 @@ impl Expectation {
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
             Self::DenseTierEngaged => "dense-tier-engaged",
+            Self::LanguageDrift => "language-drift",
         }
     }
 
@@ -146,6 +155,9 @@ impl Expectation {
             }
             Self::DenseTierEngaged => {
                 "the dense transcript tier, when armed, looks and fuses a vector (#714)"
+            }
+            Self::LanguageDrift => {
+                "the reply-language guard's drift rate is visible while the session runs (#710)"
             }
         }
     }
@@ -181,6 +193,11 @@ impl Expectation {
             Self::DenseTierEngaged => Some(
                 "confirm JACK_TRANSCRIPT_DENSE is set in this process's environment, then point \
                  JACK_EMBED_URL/JACK_EMBED_MODEL at an embedder that answers",
+            ),
+            Self::LanguageDrift => Some(
+                "check the #515 directive reaches the model (system prompt and request tail) and \
+                 that the judge is reachable; a rate here means replies are arriving in the wrong \
+                 language",
             ),
         }
     }
@@ -299,6 +316,7 @@ pub fn run_all() -> Vec<Check> {
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_dense_tier_engaged(),
+        check_language_drift(),
     ]
 }
 
@@ -1398,6 +1416,79 @@ fn dense_tier_engaged(
     )
 }
 
+/// The reply-language guard's drift, read from the session's live counters (#710).
+///
+/// The defect: a lane answered in Chinese for the rest of a six-hour session and only a `--debug`
+/// line ever said so. The counters have existed since #515, but an operator who does not run with
+/// the log on could not see that answers were arriving in a language they do not read.
+///
+/// The severity ladder is the guard's own outcome, not a rate threshold:
+///
+/// * a `marked` turn is a reply that was STILL wrong after its one redo, so it reached the user in
+///   the wrong language — a FAIL;
+/// * a `redo` with no `marked` is drift that was caught and corrected — a WARN, because it costs a
+///   model call and is worth knowing about even though the output was right;
+/// * otherwise there is no drift, and the counters still ride the line so "no drift" is measured
+///   rather than assumed.
+///
+/// Same raise site and same reason as [`check_dense_tier_engaged`]: a fresh `jack vitals` process
+/// has no session and SKIPs.
+fn check_language_drift() -> Check {
+    language_drift(jack_core::language_guard::live_stats())
+}
+
+/// The pure core of [`check_language_drift`]: no process handle, so every arm is testable.
+fn language_drift(stats: Option<jack_core::language_guard::GuardStats>) -> Check {
+    let expectation = Expectation::LanguageDrift;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed the language guard, so there are no counters to \
+             read; the row speaks inside a run",
+        );
+    };
+    // The counters in the guard's own `--debug` line shape, so this row and the trace log are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if stats.checked == 0 {
+        return Check::skip(
+            expectation,
+            format!("armed but no turn inspected yet: {counters}"),
+        );
+    }
+    if stats.marked > 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "{} reply(ies) were still in the wrong language after the one redo, so they \
+                 reached the user that way: {counters}",
+                stats.marked
+            ),
+        );
+    }
+    if stats.redos > 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} drifted reply(ies) were caught and regenerated: {counters}",
+                stats.redos
+            ),
+        );
+    }
+    // Nothing judged is not a drift: the same-script skip is the guard saying the reply WAS in the
+    // user's script, so this is a measured pass rather than an empty one.
+    if stats.judged() == 0 {
+        return Check::pass(
+            expectation,
+            format!("no drift: every inspected reply was in the user's own script; {counters}"),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!("no drift in {} judged turn(s): {counters}", stats.judged()),
+    )
+}
+
 /// The tier's counters as one `jack-transcript-dense:` line — the same prefix and field order the
 /// session-exit summary uses (#714), so one grep and one parser cover both surfaces.
 ///
@@ -2048,6 +2139,113 @@ mod tests {
                     assert_eq!(check.expectation, Expectation::DenseTierEngaged);
                 }
             }
+        }
+    }
+
+    /// A guard tally with `checked` results and the given outcomes, so each arm is one literal.
+    fn drift(checked: u32, redos: u32, marked: u32) -> jack_core::language_guard::GuardStats {
+        jack_core::language_guard::GuardStats {
+            checked,
+            mismatches: redos + marked,
+            redos,
+            marked,
+            ..jack_core::language_guard::GuardStats::default()
+        }
+    }
+
+    /// No session ⇒ SKIP, naming the reason rather than a healthy-looking zero (#710).
+    ///
+    /// This is the fresh-`jack vitals` case and the one that matters most: a process with no
+    /// session must not claim "no drift", because nothing was ever inspected.
+    #[test]
+    fn the_language_row_skips_with_no_session_registering_counters() {
+        let check = language_drift(None);
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::LanguageDrift);
+        assert!(check.evidence.contains("no session"), "{}", check.evidence);
+    }
+
+    /// Armed but nothing inspected is also a SKIP, not a pass — and the counters still ride the
+    /// line so the zero is visible.
+    #[test]
+    fn the_language_row_skips_when_the_guard_has_inspected_nothing_yet() {
+        let check = language_drift(Some(drift(0, 0, 0)));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("no turn inspected"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("language-guard:"),
+            "the counters ride the SKIP: {}",
+            check.evidence
+        );
+    }
+
+    /// A corrected drift is a WARN: the answer was right, but it cost a model call.
+    #[test]
+    fn a_caught_and_regenerated_drift_warns() {
+        let check = language_drift(Some(drift(4, 1, 0)));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("caught and regenerated"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("redos=1"),
+            "the counters are the evidence: {}",
+            check.evidence
+        );
+    }
+
+    /// A reply still wrong after its one redo reached the user that way ⇒ FAIL.
+    #[test]
+    fn a_reply_still_foreign_after_the_redo_fails() {
+        let check = language_drift(Some(drift(6, 1, 1)));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("still in the wrong language"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// The failure outranks the warning in the same tally: a marked turn is the worse outcome and
+    /// must not be reported as a mere warn because a redo also happened.
+    #[test]
+    fn a_marked_turn_outranks_a_successful_redo() {
+        assert_eq!(language_drift(Some(drift(9, 3, 1))).level, Level::Fail);
+    }
+
+    /// No drift at all is a measured PASS — every inspected turn was in the user's own script, and
+    /// the counters are shown so the claim is not bare.
+    #[test]
+    fn a_clean_session_passes_and_shows_the_counters() {
+        let check = language_drift(Some(drift(5, 0, 0)));
+        assert_eq!(check.level, Level::Pass);
+        assert!(check.evidence.contains("no drift"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("checked=5"),
+            "the denominator rides the PASS: {}",
+            check.evidence
+        );
+    }
+
+    /// Every arm names the same registry row.
+    #[test]
+    fn every_language_drift_arm_reports_under_its_expectation() {
+        for stats in [
+            None,
+            Some(drift(0, 0, 0)),
+            Some(drift(4, 1, 0)),
+            Some(drift(6, 1, 1)),
+        ] {
+            assert_eq!(
+                language_drift(stats).expectation,
+                Expectation::LanguageDrift
+            );
         }
     }
 }

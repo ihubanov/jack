@@ -29,6 +29,24 @@ pub fn render(f: &Facts) -> String {
     format!("# Language\n\nRespond in {language}.")
 }
 
+/// The same anchor for a language **name** already resolved elsewhere (#710).
+///
+/// The per-call re-assert in `Agent::system_for_request` sits on the live request path, where no
+/// [`Facts`] is in hand — the name comes from the session pin or the configuration. Rendering it
+/// through [`render`] there would mean rebuilding a whole `Facts` per model call, and a second
+/// `format!` would let the two copies of the sentence drift. So this is the one body both entry
+/// points use, and the heading stays exactly as pinned.
+#[must_use]
+pub fn render_for(language: &str) -> String {
+    let language = language.trim();
+    let language = if language.is_empty() {
+        DEFAULT_LANGUAGE
+    } else {
+        language
+    };
+    format!("# Language\n\nRespond in {language}.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
