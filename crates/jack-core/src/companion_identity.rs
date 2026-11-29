@@ -129,8 +129,16 @@ pub fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
 pub struct IdentityDesk {
     /// Bumped by every state-changing call; an entry is comparable only at the same generation.
     generation: u64,
-    /// Identities already seen, with the generation they were last seen at.
-    seen: Vec<(String, String, u64)>,
+    /// Bumped by every successful result; an entry is a REPEAT only at the same epoch.
+    ///
+    /// T2 is "the same call again with no *successful* result in between", so a success has to
+    /// break the chain as well as a write does. It is a separate counter from `generation` because
+    /// the two answer different questions: a re-read is waste whenever the path was not written,
+    /// whether or not anything succeeded — the file is the same file. A repeat is not waste once
+    /// the loop has moved on.
+    progress: u64,
+    /// Identities already seen, with the generation and progress epoch they were last seen at.
+    seen: Vec<(String, String, u64, u64)>,
     /// Path → the generation it was last read at.
     read_at: HashMap<String, u64>,
     /// Path → the generation it was last written at.
@@ -191,8 +199,10 @@ impl IdentityDesk {
         let mut near = None;
         let mine = tokens(canonical);
 
-        for (seen_tool, seen, generation) in &self.seen {
-            if *generation != self.generation {
+        for (seen_tool, seen, generation, progress) in &self.seen {
+            // A state change or a success since this identity was seen ends the chain, so the
+            // same call after either is not a loop.
+            if *generation != self.generation || *progress != self.progress {
                 continue;
             }
             if seen_tool == tool && seen == canonical {
@@ -222,9 +232,22 @@ impl IdentityDesk {
         }
 
         if !canonical.is_empty() {
-            self.seen
-                .push((tool.to_string(), canonical.to_string(), self.generation));
+            self.seen.push((
+                tool.to_string(),
+                canonical.to_string(),
+                self.generation,
+                self.progress,
+            ));
         }
+    }
+
+    /// Note that a call succeeded, which ends the current repeat chain.
+    ///
+    /// T2 is a repeat with no *successful* result in between, so this is the loop moving on. Only
+    /// repeats are affected: [`Self::note`] still calls a re-read of an unwritten path waste after
+    /// any number of successes, because the file has not changed under it.
+    pub fn success(&mut self) {
+        self.progress += 1;
     }
 }
 

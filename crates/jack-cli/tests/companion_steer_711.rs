@@ -94,6 +94,23 @@ const PLAIN_OK: &str = "echo ok";
 /// A path that cannot exist, so a `Read` on it fails for a real reason.
 const MISSING: &str = "/nonexistent-711-s3/witness.txt";
 
+/// A file that DOES exist in the scratch home, so the T2 arms read real content.
+///
+/// Relative on purpose: each arm runs with the scratch home as its cwd, so this needs no absolute
+/// path and both the `Read` and the `Edit` resolve to the same file.
+const REREAD_PATH: &str = "rig-notes.txt";
+
+/// What [`REREAD_PATH`] is seeded with. The T2 negative arm edits the first word, so the write is a
+/// real content change and not a `touch` that leaves the bytes identical.
+const REREAD_TEXT: &str = "UNIT=INCHES\n";
+
+/// A second seeded file, read only by the negative-control arm.
+///
+/// It carries the pair that proves the desk is still alive after the post-write read of
+/// [`REREAD_PATH`] stayed silent — without it, "the re-read after a write did not fire" is also
+/// true of a desk that stopped working.
+const REREAD_OTHER: &str = "rig-notes-b.txt";
+
 /// The fact the T5 arm records. It names a **decision** on purpose: T5's write arm only fires for a
 /// write whose detail reads as "a decision changed", and this is the text the model would write.
 const FACT: &str =
@@ -159,6 +176,27 @@ fn tool_use_turn(call_id: &str, name: &str, input: &serde_json::Value) -> String
          data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
          event: message_stop\n\
          data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// One turn that `Read`s `path` — the T2 arms' call, carrying the one input T2 keys on.
+fn read_path(call_id: &str, path: &str) -> String {
+    tool_use_turn(call_id, "Read", &serde_json::json!({ "file_path": path }))
+}
+
+/// One turn that `Edit`s `path`, replacing the first word of [`REREAD_TEXT`].
+///
+/// A real content change, so the "was it written?" half of the rule is exercised rather than a
+/// no-op write that would let a broken rule pass.
+fn edit_path(call_id: &str, path: &str) -> String {
+    tool_use_turn(
+        call_id,
+        "Edit",
+        &serde_json::json!({
+            "file_path": path,
+            "old_string": "INCHES",
+            "new_string": "MILLIMETRES",
+        }),
     )
 }
 
@@ -231,6 +269,19 @@ enum Script {
     /// exactly one interrupt here. Without this arm, "no interrupt" could pass on a desk that
     /// simply never interrupts at all.
     EscalatedPastTheFence,
+    /// #711 T2 with a real identity: the SAME path read twice with nothing written in between. It
+    /// is a re-read, and it steers.
+    ///
+    /// Before the identity existed this arm could not be distinguished from reading two different
+    /// files, because the signature was the tool NAME alone.
+    RereadUnchanged,
+    /// T2's negative control: the identical re-read, but with an `Edit` of that path in between.
+    ///
+    /// T2 already fires for `RereadUnchanged` and would only re-fire on a later pair, so the
+    /// interesting half here is that the post-write read does NOT count. A second, independent pair
+    /// on a DIFFERENT file follows it: if the desk had simply gone dead, that pair would fire too
+    /// and the arm would pass for the wrong reason.
+    RereadAfterWrite,
 }
 
 impl Script {
@@ -356,6 +407,26 @@ impl Script {
                 2 => always_fail("toolu-s4-past-2", 2),
                 3 => missing_read("toolu-s4-past-3"),
                 4 => always_fail("toolu-s4-past-4", 3),
+            // 0 reads a real path, 1 reads it AGAIN with nothing written — the re-read T2 exists
+            // for, and the steer fires on 1. 2 answers.
+            Self::RereadUnchanged => match i {
+                0 => read_path("toolu-t2-reread-0", REREAD_PATH),
+                1 => read_path("toolu-t2-reread-1", REREAD_PATH),
+                _ => text_turn(ANSWER),
+            },
+            // 0 read A, 1 read A again (fires on the old name-only rule too), 2 Edit A, 3 read A —
+            // must NOT fire, because A was written. 4 read B, 5 read B again — must fire, so the
+            // desk is provably still live after the negative half. 6 answers.
+            //
+            // Note the pairs are broken up rather than adjacent: 1→2 is a call of a different
+            // tool, and 3→4 is a different path, so neither pair can be read as the other's.
+            Self::RereadAfterWrite => match i {
+                0 => read_path("toolu-t2-write-0", REREAD_PATH),
+                1 => read_path("toolu-t2-write-1", REREAD_PATH),
+                2 => edit_path("toolu-t2-write-2", REREAD_PATH),
+                3 => read_path("toolu-t2-write-3", REREAD_PATH),
+                4 => read_path("toolu-t2-write-4", REREAD_OTHER),
+                5 => read_path("toolu-t2-write-5", REREAD_OTHER),
                 _ => text_turn(ANSWER),
             },
         }
@@ -545,6 +616,10 @@ fn seeded_home(label: &str, session: &str) -> ScratchHome {
         "meta": { "sessionId": session },
     });
     std::fs::write(store.join("chunks.jsonl"), format!("{row}\n")).expect("seed the dynmem store");
+    // The T2 arms read these back. Seeded for EVERY arm, so the files' presence is not a variable
+    // between an on and an off run.
+    std::fs::write(dir.join(REREAD_PATH), REREAD_TEXT).expect("seed the re-read fixture");
+    std::fs::write(dir.join(REREAD_OTHER), REREAD_TEXT).expect("seed the second re-read fixture");
     ScratchHome { path: dir }
 }
 
@@ -571,6 +646,8 @@ fn session_id_for(label: &str) -> &'static str {
         "s4_past" => "71153014-0000-4000-8000-000000000014",
         "s4_kid" => "71153015-0000-4000-8000-000000000015",
         "s4_kidpast" => "71153016-0000-4000-8000-000000000016",
+        "t2_reread" => "71153017-0000-4000-8000-000000000017",
+        "t2_after_write" => "71153018-0000-4000-8000-000000000018",
         other => panic!("arm {other} has no session id"),
     }
 }
@@ -1059,6 +1136,55 @@ fn t2_loop_no_progress_steers_once() {
     report("T2 (loop)", ran.counts);
 
     assert_exactly_one("t2", &ran, true);
+}
+
+#[test]
+fn t2_reread_of_an_unchanged_file_steers_once() {
+    // The SAME path read twice with nothing written in between. Under the old name-level signature
+    // this was indistinguishable from reading two different files; the identity is what makes the
+    // re-read — the commonest way a run wastes a round — visible to T2 at all.
+    let ran = run_arm("t2_reread", Script::RereadUnchanged, Some("1"));
+    report("T2 (reread)", ran.counts);
+
+    assert_exactly_one("t2_reread", &ran, true);
+}
+
+#[test]
+fn t2_reread_after_a_write_is_not_a_steer() {
+    // The negative control the identity exists for. Script: read A, read A (fires), EDIT A, read A,
+    // then the same pair on a second file B. The post-write read of A must not count — and B still
+    // fires, so "did not count" cannot pass by the desk having gone dead.
+    let ran = run_arm("t2_after_write", Script::RereadAfterWrite, Some("1"));
+    report("T2 (after write)", ran.counts);
+
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the arm never produced the answer, so its counters describe a truncated run.\ncounts: {}\n\
+         stdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+
+    // Exactly one suppression, and it is an exact count rather than a floor:
+    //  * 0 suppressions — the second pair (B) never fired, so the desk is dead and the post-write
+    //    read's silence proves nothing;
+    //  * 2 — the post-write read of A fired as an extra loop.
+    // The firing on A's first pair is the steer; B's pair is the evidence that T2 is still live.
+    assert_eq!(
+        ran.counts.suppressed,
+        1,
+        "the post-write read of A must NOT fire, and the second pair on B MUST (suppressed by the \
+         spent latch). A count of 0 means the desk went dead; 2 means the Edit did not break the \
+         chain.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    assert_eq!(
+        ran.counts.steers,
+        1,
+        "the one firing must be a steer.\ncounts: {}",
+        ran.counts
+    );
 }
 
 #[test]
