@@ -654,7 +654,10 @@ impl StopFrame {
             // #711 S2: from the handle, so a killed run still says whether the duty ever fired.
             memory_duty_counts_of(self.counters.memory_duty_counts()),
             // #711 S3: from the handle, so a killed run still says whether the stage ever fired.
-            companion_steer_counts_of(self.counters.companion_steer_counts()),
+            companion_steer_counts_of(
+                self.counters.companion_steer_counts(),
+                self.counters.companion_steer_waste_counts(),
+            ),
             &mut seq,
             self.herdr_stream.as_ref(),
         );
@@ -4648,6 +4651,7 @@ fn emit_result(
     // fired must read as three zeros, and an unarmed one the same, never an absent key.
     .with_companion_steer(companion_steer_counts_of(
         prep.agent.companion_steer_counts(),
+        prep.agent.companion_steer_waste_counts(),
     ))
     // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
     // `0` included, by the same "surface the zero" rule the two counts above follow: only the
@@ -4763,7 +4767,10 @@ fn emit_stopped_result(
         // #711 S2: a stopped run reports the duty too.
         memory_duty_counts_of(prep.agent.companion_memory_counts()),
         // #711 S3: a stopped run reports the steer stage too, by the same "surface the zero" rule.
-        companion_steer_counts_of(prep.agent.companion_steer_counts()),
+        companion_steer_counts_of(
+            prep.agent.companion_steer_counts(),
+            prep.agent.companion_steer_waste_counts(),
+        ),
         &mut seq,
         herdr_stream,
     );
@@ -5062,14 +5069,23 @@ fn memory_duty_counts_of(counts: Option<(u64, u64, u64, u64)>) -> stream_json::M
 /// indistinguishable from each other. The zeros here are a measurement, not a guess.
 fn companion_steer_counts_of(
     counts: Option<(u64, u64, u64, u64)>,
+    waste: Option<(u64, u64)>,
 ) -> stream_json::CompanionSteerCounts {
+    let (reread, repeat) = match waste {
+        Some((reread, repeat)) => (
+            u32::try_from(reread).unwrap_or(u32::MAX),
+            u32::try_from(repeat).unwrap_or(u32::MAX),
+        ),
+        None => (0, 0),
+    };
     match counts {
         Some((advises, steers, interrupts, suppressed)) => stream_json::CompanionSteerCounts::new(
             u32::try_from(advises).unwrap_or(u32::MAX),
             u32::try_from(steers).unwrap_or(u32::MAX),
             u32::try_from(interrupts).unwrap_or(u32::MAX),
             u32::try_from(suppressed).unwrap_or(u32::MAX),
-        ),
+        )
+        .with_waste(reread, repeat),
         None => stream_json::CompanionSteerCounts::none(),
     }
 }

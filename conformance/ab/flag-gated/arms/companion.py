@@ -8,7 +8,7 @@ proves a companion switch reached the process.
 The design's read-out is §7 item 3: per-trial action counts by type, "the read-out that makes
 inertness impossible to report as 'no effect'". The counts are the two always-attached blocks
 `memory_duty` (`prefetches/hits/invalidations/misses`) and `companion_steer`
-(`advises/steers/suppressed`), attached on every CLI terminal emitter
+(`advises/steers/interrupts/suppressed`), attached on every CLI terminal emitter
 (`crates/jack-cli/src/turn.rs`, the `with_memory_duty`/`with_companion_steer` calls) and shaped in
 `crates/jack-tui/src/stream_json.rs`.
 
@@ -35,7 +35,16 @@ import os
 
 #: The block key in the frame -> the per-type counters the design reads out.
 COUNTERS = {
-    "companion_steer": ("advises", "steers", "suppressed"),
+    "companion_steer": (
+        "advises",
+        "steers",
+        "interrupts",
+        "suppressed",
+        # #711 T2 split: the call identity separates a re-read from a repeat, and the two are what
+        # H2's step-economy measure is supposed to move. Kept apart, never summed.
+        "reread_steers",
+        "repeat_steers",
+    ),
     "memory_duty": ("prefetches", "hits", "invalidations", "misses"),
 }
 
@@ -68,16 +77,60 @@ def _count(frame, metric):
     return None
 
 
+#: H2's second half: model rounds per task. Not a frame counter — it is counted from the
+#: `jack-round: n=` debug lines (#696's step-economy measure), which the case below explains.
+ROUNDS = "rounds_per_task"
+
+
+def round_lines(debug_path):
+    """How many model rounds this session issued, from its own debug log."""
+    n = 0
+    try:
+        with open(debug_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("jack-round: "):
+                    n += 1
+    except OSError:
+        return None
+    return n
+
+
+def _rounds(outputs):
+    """Model rounds per task: total rounds for the session, divided by the turns it ran.
+
+    Why the debug log and not the frame: the frame carries `num_turns` (the run-level turn
+    count), not the model's ROUNDS, and the counter blocks are per-action rather than per-step.
+    `jack-round` is written before every request precisely so a round is observable
+    (`crates/jack-core/src/exit_stage.rs`), and it is written by the product, not by the harness.
+
+    Divided by the turns DRAVEN, not by the fixture's length: a session that lost a turn to a
+    timeout would otherwise look cheaper per task than one that ran them all. Returns None when
+    the log is absent or empty, which the harness records as unscored rather than as zero.
+    """
+    run = outputs.get("run")
+    if not isinstance(run, dict):
+        return None
+    debug, turns = run.get("debug"), run.get("turns")
+    if not debug or not turns:
+        return None
+    n = round_lines(debug)
+    if not n:
+        return None
+    return {"value": n / float(turns), "evidence": f"{n} model round(s) / {turns} turn(s)"}
+
+
 def extract(rec, truth, outputs):
     """Return {'value': <count>, 'evidence': str} for one measured truth entry, or None.
 
     Never guesses: an absent block, an absent key, or a non-numeric value is None, which the
     harness records as `scored: false` with a reason rather than as a zero.
     """
+    metric = truth["metric"]
+    if metric == ROUNDS:
+        return _rounds(outputs)
     frame = _frame(outputs, truth["turn"])
     if frame is None:
         return None
-    metric = truth["metric"]
     value = _count(frame, metric)
     if value is None:
         return None

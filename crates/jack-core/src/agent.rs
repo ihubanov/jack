@@ -2561,6 +2561,16 @@ impl RunCounters {
         self.companion_steer.as_ref().map(|desk| desk.counts())
     }
 
+    /// #711 T2: the split of the steers above - `(reread_steers, repeat_steers)`.
+    ///
+    /// `None` when the switch was off, like the totals: an unarmed stage has no kinds either.
+    #[must_use]
+    pub fn companion_steer_waste_counts(&self) -> Option<(u64, u64)> {
+        self.companion_steer
+            .as_ref()
+            .map(|desk| desk.waste_counts())
+    }
+
     /// #669: the run's live turn count and token total, for a frame written from a signal thread.
     ///
     /// `calls == 0` is the "nothing measured yet" state, which the frame renders as `null` — so a
@@ -3807,6 +3817,16 @@ impl Agent {
     #[must_use]
     pub fn companion_steer_counts(&self) -> Option<(u64, u64, u64, u64)> {
         self.companion_steer.as_ref().map(|desk| desk.counts())
+    }
+
+    /// #711 T2: the split of the steers above - `(reread_steers, repeat_steers)`.
+    ///
+    /// `None` when the switch was off, like the totals: an unarmed stage has no kinds either.
+    #[must_use]
+    pub fn companion_steer_waste_counts(&self) -> Option<(u64, u64)> {
+        self.companion_steer
+            .as_ref()
+            .map(|desk| desk.waste_counts())
     }
 
     /// #346: arm the fold's **recall source only** — the sub-agent counterpart of

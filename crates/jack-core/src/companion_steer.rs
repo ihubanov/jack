@@ -379,6 +379,14 @@ pub struct SteerDesk {
     /// The mutex `judged_cv` waits on. Separate from `inner`: a waiter must not block a judge, and
     /// the wait predicate reads an atomic, so nothing needs the inner lock held while waiting.
     judged_guard: Mutex<()>,
+    /// #711 T2 read-out, split by the identity that caused it: a steer spent on RE-READING a path.
+    ///
+    /// T2 used to be name-level, so "a loop with no progress" collapsed a re-read and an identical
+    /// repeat into one number. The call identity separates them, and #696's step-economy measure is
+    /// exactly what the two of them move, so they are counted apart rather than summed.
+    reread_steers: AtomicU64,
+    /// #711 T2 read-out: a steer spent on an identical (or near-identical) REPEAT of a call.
+    repeat_steers: AtomicU64,
 }
 
 /// How long [`SteerDesk::settle`] will wait before giving up.
@@ -410,6 +418,14 @@ struct Inner {
     /// Only consulted for a call that carries NO input. A call with an input is judged by
     /// [`Self::identity`] instead, which can tell two calls of one tool apart (#711 T2).
     last_sig: Option<u32>,
+    /// The kind of waste the LAST call judgement found, if any - `reread`, `repeat`,
+    /// `near_repeat`, else `None` (#711 T2).
+    ///
+    /// `Inner::judge` returns only the trigger, so by the time `SteerDesk::observe` takes the
+    /// action the kind it was decided on is gone. The #711 A/B reads a re-read and a repeat as
+    /// SEPARATE counters - that is what #711's call identity exists to make visible - so the kind
+    /// is kept here for the attribution in `observe`.
+    last_waste: Option<&'static str>,
     /// Call identities already seen this turn, and what has changed since (#711 T2, #696).
     ///
     /// The module behind this measures 378 wasted rounds on passing trials in the block-5 control
@@ -451,6 +467,8 @@ impl SteerDesk {
             judged: AtomicU64::new(0),
             judged_cv: Condvar::new(),
             judged_guard: Mutex::new(()),
+            reread_steers: AtomicU64::new(0),
+            repeat_steers: AtomicU64::new(0),
         })
     }
 
@@ -535,6 +553,19 @@ impl SteerDesk {
             Action::Steer => self.steers.fetch_add(1, Ordering::Relaxed),
             Action::Interrupt => self.interrupts.fetch_add(1, Ordering::Relaxed),
         };
+
+        // #711 T2: a steer spent on a repeat is split by the kind of repeat it was. Only a
+        // NON-escalated T2 can be classified: an escalated T1 becomes T2 by name, but its evidence
+        // arrived on a result, which carries no identity.
+        if !escalated && trigger == Trigger::LoopNoProgress && action == Action::Steer {
+            match inner.last_waste {
+                Some("reread") => self.reread_steers.fetch_add(1, Ordering::Relaxed),
+                Some("repeat" | "near_repeat") => {
+                    self.repeat_steers.fetch_add(1, Ordering::Relaxed)
+                }
+                _ => 0,
+            };
+        }
 
         // A T5 note names the recall it is arguing with, which is why the recall id is kept.
         let note = match trigger {
@@ -752,6 +783,18 @@ impl SteerDesk {
         }
     }
 
+    /// `(reread_steers, repeat_steers)` — the #711 T2 split of the steers above.
+    ///
+    /// Kept out of [`Self::counts`] so the tuple the S3/S4 arms were written against does not move;
+    /// the two kinds sum to at most the `steers` of that tuple.
+    #[must_use]
+    pub fn waste_counts(&self) -> (u64, u64) {
+        (
+            self.reread_steers.load(Ordering::Relaxed),
+            self.repeat_steers.load(Ordering::Relaxed),
+        )
+    }
+
     /// (advises, steers, interrupts, suppressed) — `suppressed` = triggers that fired after their
     /// one action.
     ///
@@ -774,9 +817,10 @@ impl SteerDesk {
     #[must_use]
     pub fn line(&self) -> String {
         let (advises, steers, interrupts, suppressed) = self.counts();
+        let (reread, repeat) = self.waste_counts();
         format!(
             "jack-companion-steer: advises={advises} steers={steers} interrupts={interrupts} \
-             suppressed={suppressed}"
+             suppressed={suppressed} reread_steers={reread} repeat_steers={repeat}"
         )
     }
 
@@ -851,6 +895,8 @@ impl Inner {
                 // falls back to the name-level signature this arm used before, so it keeps the
                 // exact behaviour the older arms were written against.
                 if input.is_null() {
+                    // Name-level only: there is no input to classify, so there is no kind either.
+                    self.last_waste = None;
                     let sig = signature(name);
                     let repeated = self.last_sig == Some(sig);
                     self.last_sig = Some(sig);
@@ -863,6 +909,8 @@ impl Inner {
                 let adjacent = self.last_sig == Some(sig);
                 self.last_sig = Some(sig);
                 let waste = self.identity.note(name, &canonical);
+                // Kept for `observe`: the trigger alone loses which kind of waste caused it.
+                self.last_waste = waste.as_ref().map(crate::companion_identity::Waste::as_str);
                 match waste {
                     Some(crate::companion_identity::Waste::Reread { .. }) => {
                         // A re-read of a tool that has ALREADY failed is T1's, not T2's. Both are
@@ -991,6 +1039,11 @@ mod tests {
             name: name.to_string(),
             input,
         }
+    }
+
+    /// The input a read tool carries: the path, which is what makes a re-read a re-read.
+    fn path(p: &str) -> serde_json::Value {
+        serde_json::json!({ "file_path": p })
     }
 
     /// The result answering `call_id`; `is_error` is the only fact T1 reads.
@@ -1477,7 +1530,8 @@ mod tests {
         assert_eq!(desk.counts(), (0, 0, 0, 0));
         assert_eq!(
             desk.line(),
-            "jack-companion-steer: advises=0 steers=0 interrupts=0 suppressed=0"
+            "jack-companion-steer: advises=0 steers=0 interrupts=0 suppressed=0 reread_steers=0 \
+             repeat_steers=0"
         );
         assert!(desk.drain_notes().is_empty());
         assert_eq!(desk.take_directive(), None);
@@ -1827,16 +1881,22 @@ mod tests {
     }
 
     /// The line keeps the counts after a run, so a trial's read-out can tell the three apart.
+    ///
+    /// Every call here carries an INPUT, because that is what the T2 split reads: an input-less
+    /// call takes the name-level arm, which has no kind to classify and so moves neither split.
     #[test]
     fn the_line_carries_the_live_counts() {
         let desk = SteerDesk::new();
-        fire_repeated_failure(&desk);
-        desk.observe(&call("b1", "Grep"));
-        desk.observe(&call("b2", "Grep"));
-        desk.observe(&call("b3", "Grep"));
+        desk.observe(&call_with("b1", "Read", path("a.txt")));
+        desk.observe(&result("b1", false));
+        // The same path again with nothing written: a re-read, T2's steer, and the split's first
+        // half. It is recorded on the line because a read-out nobody prints is not a read-out.
+        desk.observe(&call_with("b2", "Read", path("a.txt")));
+        desk.observe(&call_with("b3", "Read", path("a.txt")));
         assert_eq!(
             desk.line(),
-            "jack-companion-steer: advises=1 steers=1 interrupts=0 suppressed=1"
+            "jack-companion-steer: advises=0 steers=1 interrupts=0 suppressed=1 reread_steers=1 \
+             repeat_steers=0"
         );
     }
 
@@ -1894,5 +1954,71 @@ mod tests {
             desk.take_interrupt().is_some(),
             "the escalation the turn recorded must be visible once the desk has judged it"
         );
+    }
+
+    /// #711 T2: a steer spent on a RE-READ and one spent on an identical repeat land in different
+    /// counters, so the two shapes the call identity exists to tell apart are not summed away.
+    ///
+    /// `Read` of one path twice with nothing written is a re-read; `Bash` of the same command twice
+    /// is a repeat. Both are T2, and only the counter they land in separates them.
+    #[test]
+    fn a_reread_and_a_repeat_are_counted_apart() {
+        let reread_desk = SteerDesk::new();
+        reread_desk.observe(&call_with("r1", "Read", path("a.txt")));
+        reread_desk.observe(&result("r1", false));
+        assert_eq!(
+            reread_desk.observe(&call_with("r2", "Read", path("a.txt"))),
+            Some((Trigger::LoopNoProgress, Action::Steer))
+        );
+        assert_eq!(
+            reread_desk.waste_counts(),
+            (1, 0),
+            "a re-read is not a repeat"
+        );
+
+        let repeat_desk = SteerDesk::new();
+        let cmd = serde_json::json!({ "command": "cargo test -p jack-core" });
+        repeat_desk.observe(&call_with("s1", "Bash", cmd.clone()));
+        // An ERROR, not a success: a success bumps the progress epoch and `repeat_of` will not
+        // match an identity seen before it. One failure is also short of T1's second, so the
+        // repeat is still T2's to claim rather than deferred to the louder trigger.
+        repeat_desk.observe(&result("s1", true));
+        assert_eq!(
+            repeat_desk.observe(&call_with("s2", "Bash", cmd)),
+            Some((Trigger::LoopNoProgress, Action::Steer))
+        );
+        assert_eq!(
+            repeat_desk.waste_counts(),
+            (0, 1),
+            "a repeat is not a re-read"
+        );
+    }
+
+    /// The split never exceeds the steers it is a split OF, and an escalated steer is not in it.
+    ///
+    /// An escalated T1 becomes T2 by name but its evidence arrives on a RESULT, which carries no
+    /// identity, so there is no kind to attribute — it must not be guessed into one.
+    #[test]
+    fn the_split_never_outruns_the_steers() {
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+        fire_repeated_failure(&desk);
+        desk.take_directive();
+        // The same failure comes back: T1 latching, the steer already delivered, so it ESCALATES.
+        desk.observe(&call("a4", "Glob"));
+        desk.observe(&result("a4", true));
+        desk.observe(&call("a5", "Bash"));
+        assert_eq!(
+            desk.observe(&result("a5", true)),
+            Some((Trigger::LoopNoProgress, Action::Interrupt))
+        );
+        let (advises, steers, _interrupts, _suppressed) = desk.counts();
+        let (reread, repeat) = desk.waste_counts();
+        assert_eq!(
+            reread + repeat,
+            0,
+            "an escalation carries no identity, so neither kind is claimed for it"
+        );
+        assert_eq!((advises, steers), (0, 1));
     }
 }
