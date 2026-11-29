@@ -183,7 +183,7 @@ impl IdentityDesk {
         read_paths(tool, canonical).into_iter().find_map(|p| {
             let read = *self.read_at.get(&p)?;
             let wrote = self.wrote_at.get(&p).is_some_and(|w| *w >= read);
-            (!wrote).then(|| Waste::Reread { path: p })
+            (!wrote).then_some(Waste::Reread { path: p })
         })
     }
 
