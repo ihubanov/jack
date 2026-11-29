@@ -15681,7 +15681,7 @@ fn assert_paste_then_enter_submits(bytes: usize) {
     // The verdict is the TURN with its own attribution row, not a cleared composer: a cleared row
     // alone can be satisfied by a predicate that was never true (see `paste_landed`), and the
     // acceptance is "the turn starts", so the row is what is waited on and timed together.
-    let submitted = sess.wait_for(5, |s| s.grid_text().contains(USER_LABEL));
+    let submitted = sess.wait_until(|s| s.grid_text().contains(USER_LABEL));
     assert!(
         submitted,
         "Enter was swallowed after a {} B paste (#718): {:#?} after the Enter, no turn had been \
@@ -15780,7 +15780,7 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
     let started = std::time::Instant::now();
     sess.send(b"\r");
     // The verdict is the TURN, not a cleared composer — same reason as the bracketed helper.
-    let submitted = sess.wait_for(3, |s| s.grid_text().contains(USER_LABEL));
+    let submitted = sess.wait_until(|s| s.grid_text().contains(USER_LABEL));
     assert!(
         submitted,
         "the Enter after a literal 2.3 kB send-text was swallowed: {:#?} after it, no turn had \
