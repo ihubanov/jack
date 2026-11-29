@@ -30,7 +30,7 @@
 
 mod common;
 
-use common::{pid_alive, write_executable};
+use common::{pid_alive, write_executable, StubChild};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -579,17 +579,19 @@ fn free_port() -> u16 {
 }
 
 /// Start [`FAKE_EMBED`] and return `(child, full /v1/embeddings URL)` once it publishes its port.
-fn start_remote_embedder(dir: &Path) -> (Child, String) {
+fn start_remote_embedder(dir: &Path) -> (StubChild, String) {
     let bin = write_executable(&dir.join("remote-embedder"), FAKE_EMBED);
     let port_file = dir.join("embed.port");
-    let mut child = Command::new(&bin)
-        .env("JUDGE_TEST_EMBED_PORT", &port_file)
-        .env("JUDGE_TEST_EMBED_HITS", dir.join("embed.hits"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the remote embedder stand-in");
+    let mut child = StubChild::new(
+        Command::new(&bin)
+            .env("JUDGE_TEST_EMBED_PORT", &port_file)
+            .env("JUDGE_TEST_EMBED_HITS", dir.join("embed.hits"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the remote embedder stand-in"),
+    );
     let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         if let Ok(port) = std::fs::read_to_string(&port_file) {
@@ -605,16 +607,18 @@ fn start_remote_embedder(dir: &Path) -> (Child, String) {
 
 /// Start [`FAKE_ANSWERING_OLLAMA`] and return `(child, "127.0.0.1:<port>")` once it publishes the
 /// address. The stand-in ANSWERS `/api/tags`, so the #509 refusal sees another instance's engine.
-fn start_answering_ollama(dir: &Path) -> (Child, String) {
+fn start_answering_ollama(dir: &Path) -> (StubChild, String) {
     let bin = write_executable(&dir.join("answering-ollama"), FAKE_ANSWERING_OLLAMA);
     let port_file = dir.join("answering-ollama.port");
-    let mut child = Command::new(&bin)
-        .env("JUDGE_TEST_OLLAMA_PORTFILE", &port_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the answering Ollama stand-in");
+    let mut child = StubChild::new(
+        Command::new(&bin)
+            .env("JUDGE_TEST_OLLAMA_PORTFILE", &port_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the answering Ollama stand-in"),
+    );
     let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         if let Ok(port) = std::fs::read_to_string(&port_file) {
@@ -763,7 +767,7 @@ fn base_command(
 /// Used by the #525 gate-off arm, where the gate must NOT be on.
 fn wait_attached(
     dir: &Path,
-    jacks: &mut [&mut Child],
+    jacks: &mut [&mut StubChild],
     want: usize,
     stderr_names: &[&str],
 ) -> serde_json::Value {
@@ -807,7 +811,7 @@ fn wait_attached(
 /// node built the gate, returning the parsed sentinel. Fails with both Jacks' stderr.
 fn wait_attached_with_judge(
     dir: &Path,
-    jacks: &mut [&mut Child],
+    jacks: &mut [&mut StubChild],
     want: usize,
     stderr_names: &[&str],
 ) -> serde_json::Value {
@@ -1119,7 +1123,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     //    for install + start ONCE and restarts the node (SAGE builds its judge at boot).
     let mut jack_a = {
         let mut cmd = base_command(&dir, "jack-a.err", &routes, &env_record, &embed_url);
-        cmd.spawn().expect("spawn jack A")
+        StubChild::new(cmd.spawn().expect("spawn jack A"))
     };
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack_a], 1, &["jack-a.err"]);
     let node_pid = snap
@@ -1212,7 +1216,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     // 2. Jack B attaches beside A, to the SAME node.
     let mut jack_b = {
         let mut cmd = base_command(&dir, "jack-b.err", &routes, &env_record, &embed_url);
-        cmd.spawn().expect("spawn jack B")
+        StubChild::new(cmd.spawn().expect("spawn jack B"))
     };
     let snap_b = wait_attached_with_judge(
         &dir,
@@ -1332,7 +1336,7 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
         // The node still builds a gate (it may even reach the foreign engine) — Jack must not
         // dress that up as this install's healthy judge.
         cmd.env("JUDGE_TEST_GATE_ON", "1");
-        cmd.spawn().expect("spawn jack")
+        StubChild::new(cmd.spawn().expect("spawn jack"))
     };
 
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-foreign.err"]);
@@ -1431,7 +1435,7 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
         cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
             .env("JUDGE_TEST_OLLAMA_RECORD", &record)
             .env("JUDGE_TEST_GATE_ON", "1");
-        cmd.spawn().expect("spawn jack")
+        StubChild::new(cmd.spawn().expect("spawn jack"))
     };
 
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh.err"]);
@@ -1493,7 +1497,7 @@ fn spawn_fresh_install_jack(
     env_record: &Path,
     embed_url: &str,
     device_mib: &str,
-) -> (Child, PathBuf) {
+) -> (StubChild, PathBuf) {
     spawn_fresh_install_jack_with(
         dir,
         stderr_name,
@@ -1514,7 +1518,7 @@ fn spawn_fresh_install_jack_with(
     embed_url: &str,
     device_mib: &str,
     extra_env: &[(&str, String)],
-) -> (Child, PathBuf) {
+) -> (StubChild, PathBuf) {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     // The script the installer copies. Kept at a different path so "the engine exists" is decided
@@ -1543,12 +1547,12 @@ fn spawn_fresh_install_jack_with(
         !engine.exists(),
         "the plan-time device probe must see no managed engine"
     );
-    let child = cmd.spawn().expect("spawn jack");
+    let child = StubChild::new(cmd.spawn().expect("spawn jack"));
     (child, engine)
 }
 
 /// Kill the managed-Ollama stand-in (SAGE's engine is not Jack's to stop) and the remote embedder.
-fn reap_fresh_install(dir: &Path, embedder: &mut Child) {
+fn reap_fresh_install(dir: &Path, embedder: &mut StubChild) {
     if let Some(pid) = std::fs::read_to_string(dir.join("sage").join("ollamad.pid"))
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -1828,22 +1832,24 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
     // runner the CPU plan does not contain. It carries the #474 cost knobs so the only mismatch
     // measured here is the backend, not the knobs.
     let ollama_addr = format!("127.0.0.1:{}", free_port());
-    let mut orphan = Command::new(&ollama_bin)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
-        .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
-        .env("JUDGE_TEST_OLLAMA_RECORD", &record)
-        .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
-        .env("OLLAMA_HOST", &ollama_addr)
-        .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
-        .env("OLLAMA_KEEP_ALIVE", "30m")
-        .env("LLAMA_ARG_THREADS", "4")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the GPU-mode Ollama stand-in");
+    let mut orphan = StubChild::new(
+        Command::new(&ollama_bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+            .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+            .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
+            .env("OLLAMA_HOST", &ollama_addr)
+            .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
+            .env("OLLAMA_KEEP_ALIVE", "30m")
+            .env("LLAMA_ARG_THREADS", "4")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the GPU-mode Ollama stand-in"),
+    );
     let orphan_pid = u64::from(orphan.id());
     // A killed process stays visible as a zombie until its PARENT reaps it, and the product's
     // liveness probe is `/proc/<pid>` on Linux. In production the orphan's parent is dead (init
@@ -1875,7 +1881,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
             // `crates/**` (integration tests included), so a copied name here would drift it.
             .env(jack_sage::embed_server::BIN_ENV, &device_probe)
             .env("JUDGE_TEST_DEVICE_MIB", "128");
-        cmd.spawn().expect("spawn jack")
+        StubChild::new(cmd.spawn().expect("spawn jack"))
     };
 
     // The restart is the observable: the replacement records the library it inherited. Wait for
@@ -2015,22 +2021,24 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     // THE MATCHING ENGINE: the GPU runner the 2048 MiB / compute-5.0 plan selects, plus the #474
     // cost knobs. It is already serving, so SAGE adopts it.
     let ollama_addr = format!("127.0.0.1:{}", free_port());
-    let mut orphan = Command::new(&ollama_bin)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
-        .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
-        .env("JUDGE_TEST_OLLAMA_RECORD", &record)
-        .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
-        .env("OLLAMA_HOST", &ollama_addr)
-        .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
-        .env("OLLAMA_KEEP_ALIVE", "30m")
-        .env("LLAMA_ARG_THREADS", "4")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the GPU-mode Ollama stand-in");
+    let mut orphan = StubChild::new(
+        Command::new(&ollama_bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr)
+            .env("JUDGE_TEST_OLLAMA_PIDFILE", &pidfile)
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+            .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
+            .env("OLLAMA_HOST", &ollama_addr)
+            .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
+            .env("OLLAMA_KEEP_ALIVE", "30m")
+            .env("LLAMA_ARG_THREADS", "4")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the GPU-mode Ollama stand-in"),
+    );
     let orphan_pid = u64::from(orphan.id());
     let orphan_reaper = std::thread::spawn(move || {
         let _ = orphan.wait();
@@ -2057,7 +2065,7 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
             // `crates/**` (integration tests included), so a copied name here would drift it.
             .env(jack_sage::embed_server::BIN_ENV, &device_probe)
             .env("JUDGE_TEST_DEVICE_MIB", "2048");
-        cmd.spawn().expect("spawn jack")
+        StubChild::new(cmd.spawn().expect("spawn jack"))
     };
 
     // Wait for the attacher record (NOT for a gate-ON report: the fixture ties that to a `start`
@@ -2427,9 +2435,11 @@ fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
     let source_manifest = write_judge_store(&source, None);
     let source_bytes = std::fs::read(&source_manifest).expect("source manifest");
 
-    let mut jack = base_command(&dir, "jack-seed.err", &routes, &env_record, &embed_url)
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, "jack-seed.err", &routes, &env_record, &embed_url)
+            .spawn()
+            .expect("spawn jack"),
+    );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed.err"]);
 
     let install = dir.join("sage").join("ollama-models");
@@ -2508,9 +2518,17 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
     let source = dir.join(".jack").join("sage").join("ollama-models");
     write_judge_store(&source, Some("a different store must not overwrite this"));
 
-    let mut jack = base_command(&dir, "jack-seed-noop.err", &routes, &env_record, &embed_url)
+    let mut jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-seed-noop.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
         .spawn()
-        .expect("spawn jack");
+        .expect("spawn jack"),
+    );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-noop.err"]);
 
     assert_eq!(
@@ -2564,16 +2582,18 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
     let old_bytes = std::fs::read(&old).expect("old manifest");
 
     // 1. The old release's node is up (its process runs with the gate off, so it seeded nothing).
-    let mut old_jack = base_command(
-        &dir,
-        "jack-upgrade-old.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .env("JACK_SAGE_MEMORY_GATE", "off")
-    .spawn()
-    .expect("spawn the pre-upgrade jack");
+    let mut old_jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-upgrade-old.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .env("JACK_SAGE_MEMORY_GATE", "off")
+        .spawn()
+        .expect("spawn the pre-upgrade jack"),
+    );
     let _ = wait_attached(&dir, &mut [&mut old_jack], 1, &["jack-upgrade-old.err"]);
     let downloads_before = count(&routes, "judge-download");
 
@@ -2583,15 +2603,17 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
     let source_manifest = write_judge_store(&source, None);
     let new_bytes = std::fs::read(&source_manifest).expect("source manifest");
 
-    let mut new_jack = base_command(
-        &dir,
-        "jack-upgrade-new.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .spawn()
-    .expect("spawn the upgraded jack");
+    let mut new_jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-upgrade-new.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .spawn()
+        .expect("spawn the upgraded jack"),
+    );
     let snap = wait_attached(
         &dir,
         &mut [&mut old_jack, &mut new_jack],
@@ -2663,15 +2685,17 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
         &source,
         Some("a second upgrade with an unchanged pin must not reseed"),
     );
-    let mut replacement = base_command(
-        &dir,
-        "jack-upgrade-replacement.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .spawn()
-    .expect("spawn the replacement jack");
+    let mut replacement = StubChild::new(
+        base_command(
+            &dir,
+            "jack-upgrade-replacement.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .spawn()
+        .expect("spawn the replacement jack"),
+    );
     let _ = wait_attached_with_judge(
         &dir,
         &mut [&mut replacement],
@@ -2758,16 +2782,18 @@ fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
     let source_bin = std::fs::read(source.join("bin").join("ollama")).expect("source binary");
     let install = dir.join("sage").join("ollama");
 
-    let mut jack = base_command(
-        &dir,
-        "jack-seed-runtime.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
-    .spawn()
-    .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-seed-runtime.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+        .spawn()
+        .expect("spawn jack"),
+    );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-runtime.err"]);
 
     assert_eq!(
@@ -2848,16 +2874,18 @@ fn a_fresh_install_without_a_local_runtime_downloads_it() {
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
     let install = dir.join("sage").join("ollama");
 
-    let mut jack = base_command(
-        &dir,
-        "jack-seed-nosource.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
-    .spawn()
-    .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-seed-nosource.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+        .spawn()
+        .expect("spawn jack"),
+    );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-nosource.err"]);
 
     assert_eq!(
@@ -2906,16 +2934,18 @@ fn a_complete_local_runtime_of_another_version_is_not_reused() {
     let source = dir.join(".jack").join("sage").join("ollama");
     write_managed_runtime(&source, "0.34.4");
 
-    let mut jack = base_command(
-        &dir,
-        "jack-seed-mismatch.err",
-        &routes,
-        &env_record,
-        &embed_url,
-    )
-    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
-    .spawn()
-    .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(
+            &dir,
+            "jack-seed-mismatch.err",
+            &routes,
+            &env_record,
+            &embed_url,
+        )
+        .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+        .spawn()
+        .expect("spawn jack"),
+    );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-mismatch.err"]);
 
     assert!(

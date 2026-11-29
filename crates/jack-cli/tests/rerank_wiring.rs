@@ -42,7 +42,7 @@
 
 mod common;
 
-use common::write_executable;
+use common::{write_executable, StubChild};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -543,21 +543,23 @@ fn disabled_reranking_posts_the_off_save_despite_a_masked_read_and_a_foreign_sid
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "1")
-        .env("RERANK_TEST_MANAGED", "1")
-        .env("RERANK_TEST_SAVED_PREF", "1")
-        // The regression: the effective surface reads off while the saved preference stays on.
-        .env("RERANK_TEST_EFFECTIVE_DISABLED", "1")
-        .env("RERANK_TEST_ENABLED", "0")
-        // Foreign :8082: the answering sidecar has no record under this install's home.
-        .env("RERANK_TEST_OWNED", "0")
-        // The node reports enabled for the first two reads AFTER the save, then converges.
-        .env("RERANK_TEST_DISABLE_AFTER", "2")
-        .env("SAGE_RERANK_ENABLED", "0")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "1")
+            .env("RERANK_TEST_MANAGED", "1")
+            .env("RERANK_TEST_SAVED_PREF", "1")
+            // The regression: the effective surface reads off while the saved preference stays on.
+            .env("RERANK_TEST_EFFECTIVE_DISABLED", "1")
+            .env("RERANK_TEST_ENABLED", "0")
+            // Foreign :8082: the answering sidecar has no record under this install's home.
+            .env("RERANK_TEST_OWNED", "0")
+            // The node reports enabled for the first two reads AFTER the save, then converges.
+            .env("RERANK_TEST_DISABLE_AFTER", "2")
+            .env("SAGE_RERANK_ENABLED", "0")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_disabled(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
@@ -635,15 +637,17 @@ fn disabled_reranking_posts_the_off_save_even_when_every_read_says_off() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "0")
-        .env("RERANK_TEST_MANAGED", "0")
-        .env("RERANK_TEST_ENABLED", "0")
-        .env("RERANK_TEST_OWNED", "0")
-        .env("SAGE_RERANK_ENABLED", "0")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "0")
+            .env("RERANK_TEST_MANAGED", "0")
+            .env("RERANK_TEST_ENABLED", "0")
+            .env("RERANK_TEST_OWNED", "0")
+            .env("SAGE_RERANK_ENABLED", "0")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_disabled(&dir, &mut jack);
     let seen = calls(&dir);
@@ -675,13 +679,15 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "0")
-        // #536: the managed CPU tier is reachable ONLY through the explicit opt-in.
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "0")
+            // #536: the managed CPU tier is reachable ONLY through the explicit opt-in.
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
@@ -750,13 +756,15 @@ fn an_adopted_sidecar_is_not_started_again() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "1")
-        .env("RERANK_TEST_MANAGED", "1")
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "1")
+            .env("RERANK_TEST_MANAGED", "1")
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     // #532: the attach snapshot is not the adoption event — wait for the managed record before
     // grading the route log, or the status probe may not have landed yet (`calls` reads `[]`,
@@ -800,15 +808,17 @@ fn a_sidecar_owned_by_another_instance_is_not_adopted() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "1")
-        .env("RERANK_TEST_MANAGED", "1")
-        // No record under this home: the answering sidecar is the host instance's.
-        .env("RERANK_TEST_OWNED", "0")
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "1")
+            .env("RERANK_TEST_MANAGED", "1")
+            // No record under this home: the answering sidecar is the host instance's.
+            .env("RERANK_TEST_OWNED", "0")
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
@@ -862,13 +872,15 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_CALLS", dir.join("calls"))
-        .env("RERANK_TEST_RUNNING", "1")
-        .env("RERANK_TEST_MANAGED", "0")
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_CALLS", dir.join("calls"))
+            .env("RERANK_TEST_RUNNING", "1")
+            .env("RERANK_TEST_MANAGED", "0")
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
@@ -897,11 +909,13 @@ fn no_managed_reranker_is_loud() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_AVAILABLE", "0")
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_AVAILABLE", "0")
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
@@ -931,11 +945,13 @@ fn a_health_without_the_reranker_block_is_reported_unverified() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
-    let mut jack = base_command(&dir, &node, &env_file)
-        .env("RERANK_TEST_HEALTH_BLOCK", "0")
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
+    let mut jack = StubChild::new(
+        base_command(&dir, &node, &env_file)
+            .env("RERANK_TEST_HEALTH_BLOCK", "0")
+            .env("SAGE_RERANK_ENABLED", "1")
+            .spawn()
+            .expect("spawn jack"),
+    );
 
     let snap = wait_attached_with_rerank(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
