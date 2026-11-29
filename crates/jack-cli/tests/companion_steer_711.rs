@@ -1180,8 +1180,7 @@ fn t2_reread_after_a_write_is_not_a_steer() {
         companion_tail(&ran.log)
     );
     assert_eq!(
-        ran.counts.steers,
-        1,
+        ran.counts.steers, 1,
         "the one firing must be a steer.\ncounts: {}",
         ran.counts
     );
