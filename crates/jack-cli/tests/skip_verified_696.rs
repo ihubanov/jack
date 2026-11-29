@@ -44,15 +44,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The task. It names an explicit end-state (`localhost:8080`), which is what
-/// `TaskStatement::from_text` recognises and what arm `unproved-on` then fails to reach.
-const TASK: &str = "Serve http://localhost:8080/hello.html and verify it is up.";
-
-/// The port the `proved` arms curl, and the end-state the task named.
-const REACHED_PORT: u16 = 8080;
-
-/// The port the `unproved` arm curls instead: a real endpoint, just not the one the task named.
-const MISSED_PORT: u16 = 9090;
+/// The task. It names an explicit end-state URL, which is what `TaskStatement::from_text`
+/// recognises and what arm `unproved-on` then fails to reach. The port is passed in rather than
+/// fixed: a hard `8080` passes on a machine where something happens to hold that port and fails on
+/// a CI runner where nothing does, which is exactly how this test first went red.
+fn task_text(port: u16) -> String {
+    format!("Serve http://localhost:{port}/hello.html and verify it is up.")
+}
 
 /// The dispatch's own prompt, so a spawned child is a real verification and not a bare agent.
 const VERIFIER_PROMPT: &str = "Verify that the task's named end-state was reached.";
@@ -99,6 +97,37 @@ fn tool_turn(id: &str, name: &str, input: serde_json::Value) -> String {
          event: message_stop\n\
          data: {{\"type\":\"message_stop\"}}\n\n"
     )
+}
+
+/// An end-state endpoint that is really UP on an ephemeral port: it answers every request with 200
+/// and the file body, so the run's `curl` succeeds. The listener is owned by the thread, so it stays
+/// bound for the rest of the test; the port is returned for the task text and the curl.
+fn end_state_up() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the end-state endpoint");
+    let port = listener.local_addr().expect("end-state addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let body = "hello\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    port
+}
+
+/// A port that is really DOWN: bound to learn an ephemeral number, then closed again, so a curl to it
+/// fails at once. Handing `end_state_up` and this the same task shape is what makes `unproved-on` a
+/// real "never reached" arm rather than a wrong-string arm.
+fn end_state_down() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a closed port");
+    let port = listener.local_addr().expect("reserved addr").port();
+    drop(listener);
+    port
 }
 
 /// The scripted session: the `Write`, the `curl` that may or may not prove the task, and the
@@ -237,19 +266,22 @@ fn scratch_home(label: &str) -> ScratchHome {
 /// Drive one scripted run, returning (stdout, request count, debug log).
 ///
 /// `switch_on` is the ONLY variable between the `proved` arms; `curl_port` is the only one between
-/// the two switch-on arms. `JACK_VERIFY_SKIP_VERIFIED` is removed explicitly on the off arm so an
-/// ambient harness value cannot switch it on.
-fn drive(label: &str, switch_on: bool, curl_port: u16) -> (String, usize, String) {
+/// the two switch-on arms. `task_port` is what the TASK names — the same in every arm — so
+/// `unproved-on` reaches a real endpoint on the wrong port rather than a made-up one.
+/// `JACK_VERIFY_SKIP_VERIFIED` is removed explicitly on the off arm so an ambient harness value
+/// cannot switch it on.
+fn drive(label: &str, switch_on: bool, task_port: u16, curl_port: u16) -> (String, usize, String) {
     let home = scratch_home(label);
     let target = home.path.join("hello.html");
     let (base_url, bodies) = serve(session(&target.to_string_lossy(), curl_port));
     let debug = home.path.join("jack-debug.txt");
+    let task = task_text(task_port);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
         .args([
             "--print",
-            TASK,
+            &task,
             "--output-format",
             "json",
             "--permission-mode",
@@ -320,8 +352,11 @@ fn tool_result_text(record: &serde_json::Value) -> String {
 
 #[test]
 fn a_proved_burst_skips_the_verifier_only_with_the_switch_on() {
-    let (on_out, on_requests, on_log) = drive("proved-on", true, REACHED_PORT);
-    let (off_out, off_requests, _off_log) = drive("proved-off", false, REACHED_PORT);
+    // One real endpoint, up for the whole test; the task names it and both arms curl it, so the
+    // criterion is reached in both and the SWITCH is the only thing that differs.
+    let port = end_state_up();
+    let (on_out, on_requests, on_log) = drive("proved-on", true, port, port);
+    let (off_out, off_requests, _off_log) = drive("proved-off", false, port, port);
 
     let (on_end, off_end) = (terminal(&on_out), terminal(&off_out));
 
@@ -373,9 +408,12 @@ fn a_proved_burst_skips_the_verifier_only_with_the_switch_on() {
 
 #[test]
 fn a_burst_that_never_reached_the_named_end_state_still_spawns_with_the_switch_on() {
-    // The safety arm. The switch is ON, but the run curls the wrong port, so `unexercised_end_state`
-    // still finds the criterion `Unattempted`: nothing has been proved and a verifier is owed.
-    let (out, requests, log) = drive("unproved-on", true, MISSED_PORT);
+    // The safety arm. The switch is ON, the task names `up`, but the run curls `down` — a port that
+    // is really closed. So `unexercised_end_state` still finds the criterion unproved and a verifier
+    // is owed. Both ports are ephemeral: nothing here depends on the runner having 8080 free.
+    let up = end_state_up();
+    let down = end_state_down();
+    let (out, requests, log) = drive("unproved-on", true, up, down);
     let end = terminal(&out);
     let answer = tool_result_text(&end);
 
