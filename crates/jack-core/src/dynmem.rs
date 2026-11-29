@@ -326,6 +326,14 @@ pub struct StoreRecall {
     /// from the same model, or the query vector and the row vectors would live in different spaces
     /// (#227).
     dense: Option<Arc<crate::transcript_dense::TranscriptDense>>,
+    /// Whether `JACK_TRANSCRIPT_DENSE` is on, resolved **once** at construction (#714).
+    ///
+    /// Separate from `dense` because the two answer different questions. `dense: None` covers both
+    /// "the switch is off" (the shipped default, silent) and "the switch is on but no embedder
+    /// knobs resolved" (a misconfiguration that must be visible). Without this field the reader
+    /// could not tell them apart, and the armed-but-inert case — the whole point of the exit line —
+    /// would read as the default.
+    dense_armed: bool,
 }
 
 impl StoreRecall {
@@ -347,28 +355,124 @@ impl StoreRecall {
     /// The dense tier is **not** armed here; a caller that has one attaches it with
     /// [`StoreRecall::with_dense`]. That keeps this constructor's contract unchanged for every
     /// existing caller: no tier means sparse-only, exactly as before #706.
+    ///
+    /// `JACK_TRANSCRIPT_DENSE` is resolved here rather than left to the caller, because `dense:
+    /// None` alone cannot answer the question the debug line asks: with no field for it, a reader
+    /// built this way could not tell "the switch is off" from "the tier exists but answered no
+    /// vector", and the two need different words (#714).
     #[must_use]
     pub fn from_shared(store: Arc<Mutex<VectorStore>>, scope: RecallScope) -> Self {
         Self {
             store,
             scope,
             dense: None,
+            dense_armed: crate::transcript_dense::dense_enabled(),
         }
     }
 
     /// Attach a dense tier to this reader (#706). The seam a caller holding the shared tier uses so
     /// the read and write halves embed through the same model.
+    ///
+    /// Also marks the reader armed (#714): an explicitly attached tier IS the switch, so the exit
+    /// line must not suppress it just because the process env knob is unset.
     #[must_use]
     pub fn with_dense(mut self, dense: Arc<crate::transcript_dense::TranscriptDense>) -> Self {
         self.dense = Some(dense);
+        self.dense_armed = true;
         self
     }
 
     /// The dense tier's counters, if one is armed — the one line that makes an armed-but-inert tier
     /// visible rather than a mystery (#322).
+    ///
+    /// `None` when no tier is armed at all. [`StoreRecall::dense_exit_summary`] is the session-exit
+    /// form, which also speaks for an armed switch that could not build a tier.
     #[must_use]
     pub fn dense_summary(&self) -> Option<String> {
         self.dense.as_ref().map(|dense| dense.summary())
+    }
+
+    /// Carry the store's switch state onto this reader without attaching a tier (#714).
+    ///
+    /// Used when the switch is on but [`crate::transcript_dense::TranscriptDense::from_env`] could
+    /// not build one — an armed switch with unresolved embedder knobs. That state is a
+    /// misconfiguration, and the whole point of the exit line is that it stop being invisible.
+    #[must_use]
+    pub fn with_dense_armed(mut self, armed: bool) -> Self {
+        self.dense_armed = armed;
+        self
+    }
+
+    /// The **session-exit** line: the counters when the switch is on, else `None` (#714).
+    ///
+    /// `None` is the whole contract under the default — the caller emits nothing at all rather than
+    /// a row of zeroes, so "the tier is off" is told by the line's absence, not by reading numbers.
+    ///
+    /// With the switch ON but no tier built the counters are reported as the true zeroes they are
+    /// (`looks=0 …`): an armed process that never embedded is exactly the armed-but-inert signature
+    /// this line exists for, and it must not be quiet.
+    #[must_use]
+    pub fn dense_exit_summary(&self) -> Option<String> {
+        exit_summary(self.dense_armed, self.dense.as_deref())
+    }
+}
+
+/// The one shape both [`StoreRecall`] and [`DynmemStore`] report an exit line with (#714).
+///
+/// A free function so the armed-but-inert zero row cannot drift between the two handles: with the
+/// switch off there is no line, and with it on there is always one. Spell the zero row out from
+/// [`crate::transcript_dense::DenseStats::default`] rather than hand-writing the fields, so adding
+/// a counter cannot leave the inert arm describing a shape the live one no longer has.
+fn exit_summary(
+    armed: bool,
+    tier: Option<&crate::transcript_dense::TranscriptDense>,
+) -> Option<String> {
+    if !armed {
+        return None;
+    }
+    Some(
+        tier.map(crate::transcript_dense::TranscriptDense::summary)
+            .unwrap_or_else(|| crate::transcript_dense::DenseStats::default().summary()),
+    )
+}
+
+/// Emits the dense exit line **at most once per session** (#714).
+///
+/// The session-end site can legitimately run twice for one process (a `quit` path and a
+/// terminal-error path both reach it), and a summary repeated N times is noise an operator has to
+/// de-duplicate by eye. One guard held for the session makes the "exactly once" half of the
+/// contract structural rather than a property of the call site staying single.
+///
+/// A second call is a no-op **even when the first wrote nothing** — with the switch off the answer
+/// cannot change mid-session, and re-asking would only re-prove it.
+#[derive(Debug, Default)]
+pub struct DenseExitLine {
+    emitted: AtomicBool,
+}
+
+impl DenseExitLine {
+    /// Write `summary` to the debug channel unless this session already reported, returning whether
+    /// a line was written.
+    ///
+    /// `None` (the switch off) is silent but still consumes the once-guard. `jack_provider::debug`
+    /// is itself a no-op when `--debug` is not installed, so this costs nothing on a normal run.
+    pub fn emit_once(&self, summary: Option<String>) -> bool {
+        // AcqRel/Acquire: the winner has finished storing before the loser reads `true`, though
+        // there is no data under the flag today — the ordering is the habit, not a requirement.
+        if self
+            .emitted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        match summary {
+            Some(line) => {
+                jack_provider::debug::log(&line);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -398,6 +502,12 @@ impl RecallDeps for StoreRecall {
         query_text: &str,
         k: usize,
     ) -> Vec<RecalledItem> {
+        // #714: count this search by which half ranked it. The tier is armed by the time this runs —
+        // with the switch off there is no tier at all and this is a no-op, which is what keeps the
+        // counters meaningful (they only climb when the tier was asked).
+        if let Some(dense) = self.dense.as_ref() {
+            dense.note_search(query_vec.is_some());
+        }
         let store = self.store.lock_ok();
         let scope = &self.scope;
         // #706: a vector is only rankable when the model that produced it is *known*, because the
@@ -487,6 +597,11 @@ pub struct DynmemStore {
     /// `JACK_TRANSCRIPT_DENSE` is off — which is the default, and in which case every write is the
     /// sparse-only write it has always been.
     dense: Option<Arc<crate::transcript_dense::TranscriptDense>>,
+    /// Whether `JACK_TRANSCRIPT_DENSE` is on, resolved once at construction (#714). `dense: None`
+    /// alone cannot say why there is no tier, and the two reasons need different words: unarmed is
+    /// the shipped default and must stay quiet, armed-with-no-endpoint is a misconfiguration that
+    /// must be visible.
+    dense_armed: bool,
     /// At most one backfill in flight. Shared with the worker thread so a turn that writes many
     /// chunks queues one backfill rather than one per chunk.
     backfilling: Arc<AtomicBool>,
@@ -519,6 +634,7 @@ impl DynmemStore {
             // #706: default off. An unarmed switch is "no dense tier", not a misconfiguration —
             // the store then writes and recalls exactly as it did before this field existed.
             dense: crate::transcript_dense::TranscriptDense::from_env().map(Arc::new),
+            dense_armed: crate::transcript_dense::dense_enabled(),
             backfilling: Arc::new(AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(Vec::new())),
             queued: Arc::new(Mutex::new(Vec::new())),
@@ -531,7 +647,28 @@ impl DynmemStore {
     #[must_use]
     pub fn with_dense(mut self, dense: Arc<crate::transcript_dense::TranscriptDense>) -> Self {
         self.dense = Some(dense);
+        // An explicitly attached tier IS the switch, whatever the process env said: the seam exists
+        // precisely to bypass it (the tests use it), so leaving `dense_armed` false here would make
+        // an armed store look unarmed on its exit line (#714).
+        self.dense_armed = true;
         self
+    }
+
+    /// The dense tier's counters as one line — the raw form, without the switch consulted.
+    #[must_use]
+    pub fn dense_summary(&self) -> Option<String> {
+        self.dense.as_ref().map(|dense| dense.summary())
+    }
+
+    /// The **session-exit** line for this store (#714) — see [`StoreRecall::dense_exit_summary`].
+    ///
+    /// This is the form the session-end site calls and logs: `None` (no line at all) with
+    /// `JACK_TRANSCRIPT_DENSE` off, the counters with it on. It honours the switch whether or not a
+    /// tier was built, so an armed switch that resolved no embedder reports its honest zeroes
+    /// instead of nothing.
+    #[must_use]
+    pub fn dense_exit_summary(&self) -> Option<String> {
+        exit_summary(self.dense_armed, self.dense.as_deref())
     }
 
     /// Tag every chunk this store **writes** with the workspace (folder) it was produced in, so
@@ -554,7 +691,10 @@ impl DynmemStore {
         let reader = StoreRecall::from_shared(Arc::clone(&self.store), scope);
         match self.dense.as_ref() {
             Some(dense) => Box::new(reader.with_dense(Arc::clone(dense))),
-            None => Box::new(reader),
+            // #714: the reader still needs the switch, even with no tier to attach. The session
+            // exit line is built from a reader, and an armed switch whose embedder knobs did not
+            // resolve must read as an inert tier rather than as the default.
+            None => Box::new(reader.with_dense_armed(self.dense_armed)),
         }
     }
 
@@ -1861,6 +2001,197 @@ mod tests {
             "the tail is bounded and non-empty: {} of {}",
             tail.len(),
             history.len()
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #714: the dense exit line — emitted once per session, and not at all with the switch off.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Serialise the `JACK_TRANSCRIPT_DENSE` tests: `DynmemStore::open` and `StoreRecall::from_shared`
+    /// read the **process** environment, which is shared across this binary's threads.
+    ///
+    /// Held for the whole test, restore included, so the switch cannot be put back under another
+    /// test's feet.
+    fn dense_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Put `JACK_TRANSCRIPT_DENSE` wherever a test wants it, restoring the previous value on drop.
+    struct SwitchGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SwitchGuard {
+        fn set(value: Option<&str>) -> Self {
+            let lock = dense_env_lock();
+            let previous = std::env::var_os("JACK_TRANSCRIPT_DENSE");
+            match value {
+                Some(value) => std::env::set_var("JACK_TRANSCRIPT_DENSE", value),
+                None => std::env::remove_var("JACK_TRANSCRIPT_DENSE"),
+            }
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for SwitchGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("JACK_TRANSCRIPT_DENSE", value),
+                None => std::env::remove_var("JACK_TRANSCRIPT_DENSE"),
+            }
+        }
+    }
+
+    /// (a) Switch OFF ⇒ `dense_exit_summary()` is `None`, so the exit site has nothing to log.
+    ///
+    /// This is the half that is easy to lose: a row of zeroes would satisfy "a line was emitted"
+    /// while telling an operator that a tier they never armed had done nothing. Also proves the
+    /// guard still consumes the once-token, so a later call cannot sneak one out either.
+    #[test]
+    fn the_dense_exit_line_is_absent_with_the_switch_off() {
+        let _switch = SwitchGuard::set(None);
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-714off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DynmemStore::open(&dir);
+        assert!(!store.dense_armed, "an absent switch is off");
+        assert!(
+            store.dense_exit_summary().is_none(),
+            "the switch being off must produce no line at all"
+        );
+        assert!(
+            store.dense_exit_summary().is_none(),
+            "and still none on a second ask"
+        );
+
+        // The reader carries the same answer, which is the form the armed case is reported from.
+        let reader = StoreRecall::from_shared(
+            Arc::new(Mutex::new(open_vector_store(dir.join("dynmem")))),
+            RecallScope::project(),
+        );
+        assert!(
+            reader.dense_exit_summary().is_none(),
+            "a reader built with the switch off must not speak either"
+        );
+    }
+
+    /// (a, cont.) An explicit `with_dense` is the switch for the store, whatever the env says — the
+    /// seam exists to bypass it, so its line must never be suppressed by an unset knob.
+    #[test]
+    fn an_explicitly_attached_tier_reports_even_with_the_switch_off() {
+        let _switch = SwitchGuard::set(None);
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-714arm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tier = crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            std::sync::Arc::new(crate::lesson_embed::StdHttp),
+        );
+        let store = DynmemStore::open(&dir).with_dense(std::sync::Arc::new(tier));
+        let line = store
+            .dense_exit_summary()
+            .expect("an attached tier reports regardless of the env switch");
+        assert!(line.starts_with("jack-transcript-dense:"), "{line}");
+    }
+
+    /// The counters increment where the events actually happen: one `search_transcript` is one
+    /// count, and the arm is chosen by whether a vector was supplied.
+    ///
+    /// A `Some` vector on a tier whose model namespaces the row keeps the search hybrid; `None` is
+    /// the BM25 fallback. Both go through the REAL pub-API path, so a counter wired at the wrong
+    /// seam (or wired to the writer instead of the reader) shows up here rather than only in a
+    /// hand-driven unit test of `note_search`.
+    #[test]
+    fn a_recall_search_counts_the_half_it_ran_on() {
+        let _switch = SwitchGuard::set(None);
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-714count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tier = std::sync::Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            std::sync::Arc::new(crate::lesson_embed::StdHttp),
+        ));
+        let store = DynmemStore::open(&dir).with_dense(std::sync::Arc::clone(&tier));
+        let reader = store.recall_deps(RecallScope::project());
+
+        // No vector ⇒ the search ran on BM25 alone.
+        let _ = reader.search_transcript(None, "alpha deploy port", 5);
+        assert_eq!(
+            tier.stats().bm25_fallbacks,
+            1,
+            "a sparse search is a fallback"
+        );
+        assert_eq!(tier.stats().hybrid_recalls, 0, "and not a hybrid one");
+
+        // A vector ⇒ the dense ranking was fused.
+        let _ = reader.search_transcript(Some(&[1.0, 0.0]), "alpha deploy port", 5);
+        assert_eq!(tier.stats().hybrid_recalls, 1, "a fused search is hybrid");
+        assert_eq!(
+            tier.stats().bm25_fallbacks,
+            1,
+            "the earlier one still counts"
+        );
+    }
+
+    /// (b) Switch ON ⇒ exactly one line, even when the session-end site runs twice.
+    ///
+    /// The double end is real (`quit` and `terminal-error` both reach the same site), so "once per
+    /// session" cannot rest on the call site staying single.
+    #[test]
+    fn the_dense_exit_line_is_emitted_exactly_once_even_when_the_session_end_fires_twice() {
+        let _switch = SwitchGuard::set(Some("1"));
+        let log = crate::test_support::install_debug_sink();
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-714once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DynmemStore::open(&dir);
+        assert!(store.dense_armed, "the switch is on");
+
+        // A distinctive stand-in for what the tier would format, so the assertions find THIS test's
+        // line and not any other session's in the shared file.
+        let marker = format!(
+            "jack-transcript-dense: looks=0 hits=0 refreshes=0 failures=0 backfills=0 \
+             hybrid_recalls=0 bm25_fallbacks=0 marker=714oncetest-{}",
+            std::process::id()
+        );
+        let line = DenseExitLine::default();
+        assert!(line.emit_once(Some(marker.clone())), "the first end writes");
+        assert!(
+            !line.emit_once(Some(marker.clone())),
+            "the second end must write nothing"
+        );
+        assert!(!line.emit_once(store.dense_exit_summary()), "nor a third");
+
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let seen = written
+            .matches(&format!("marker=714oncetest-{}", std::process::id()))
+            .count();
+        assert_eq!(
+            seen, 1,
+            "the line must appear exactly once in the debug log, saw {seen}"
+        );
+    }
+
+    /// (b, cont.) A second end is a no-op **even when the first wrote nothing** — with the switch
+    /// off the answer cannot change mid-session, and the guard is per session, not per outcome.
+    #[test]
+    fn the_once_guard_is_spent_by_a_silent_first_end() {
+        let line = DenseExitLine::default();
+        assert!(!line.emit_once(None), "a silent first end writes nothing");
+        assert!(
+            !line.emit_once(Some("jack-transcript-dense: late".to_string())),
+            "the token is already spent"
         );
     }
 }

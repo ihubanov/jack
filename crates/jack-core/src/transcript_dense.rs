@@ -121,6 +121,18 @@ pub struct DenseStats {
     failures: AtomicU64,
     /// Vectors produced for the **write** side (a backfill batch), the other half of a dense tier.
     backfills: AtomicU64,
+    /// Transcript searches that fused a vector into the ranking — the read half's counterpart to
+    /// `backfills`, incremented in [`TranscriptDense::note_search`] (#714).
+    hybrid_recalls: AtomicU64,
+    /// Transcript searches that ran on BM25 alone because the tier answered no vector — the same
+    /// call site, so counts here stay scarce exactly when the tier went inert (#714).
+    bm25_fallbacks: AtomicU64,
+    /// Embeddings actually **completed** — cue vectors and backfilled rows both (#714).
+    ///
+    /// Distinct from `looks` (cue asks, cache hits included) and from `refreshes` (a refresh is
+    /// *started*, and may still fail). This is the one counter that moves on success alone, so it is
+    /// what "the tier did work" means; `looks` far above `embeds` is the armed-but-inert signature.
+    embeds: AtomicU64,
 }
 
 impl DenseStats {
@@ -133,6 +145,9 @@ impl DenseStats {
             refreshes: self.refreshes.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             backfills: self.backfills.load(Ordering::Relaxed),
+            hybrid_recalls: self.hybrid_recalls.load(Ordering::Relaxed),
+            bm25_fallbacks: self.bm25_fallbacks.load(Ordering::Relaxed),
+            embeds: self.embeds.load(Ordering::Relaxed),
         }
     }
 
@@ -141,8 +156,16 @@ impl DenseStats {
     pub fn summary(&self) -> String {
         let s = self.snapshot();
         format!(
-            "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={}",
-            s.looks, s.hits, s.refreshes, s.failures, s.backfills
+            "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={} \
+             hybrid_recalls={} bm25_fallbacks={} embeds={}",
+            s.looks,
+            s.hits,
+            s.refreshes,
+            s.failures,
+            s.backfills,
+            s.hybrid_recalls,
+            s.bm25_fallbacks,
+            s.embeds
         )
     }
 }
@@ -160,6 +183,41 @@ pub struct DenseSnapshot {
     pub failures: u64,
     /// Vectors produced for the write side.
     pub backfills: u64,
+    /// Transcript searches that fused a vector (the read half of `backfills`, #714).
+    pub hybrid_recalls: u64,
+    /// Transcript searches that ran on BM25 alone (#714).
+    pub bm25_fallbacks: u64,
+    /// Embeddings actually completed, cue and backfill alike (#714).
+    pub embeds: u64,
+}
+
+/// The counters of the session's live tier, if one registered (#714).
+///
+/// The in-session `vitals` watch lives in another crate and must be able to read the tier's
+/// counters *while* the session runs — a per-session value in the store handle is unreachable from
+/// there, so the tier parks a handle here when the CLI builds it.
+static LIVE_STATS: std::sync::Mutex<Option<Arc<DenseStats>>> = std::sync::Mutex::new(None);
+
+/// A snapshot of the live tier's counters for the in-session `vitals` watch (#714).
+///
+/// `None` when no tier has registered: with the switch off there is nothing to watch, and the watch
+/// row then SKIPs rather than reporting a healthy-looking zero.
+#[must_use]
+pub fn live_stats() -> Option<DenseSnapshot> {
+    LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|stats| stats.snapshot())
+}
+
+/// Forget the live handle. Test-only: a unit test points it at its own tier, and one process runs
+/// several cases, whereas a real session registers exactly once.
+#[cfg(test)]
+pub fn clear_live_stats() {
+    *LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// How many cue vectors the tier remembers at once.
@@ -265,7 +323,12 @@ impl TranscriptDense {
     /// misconfiguration to fail on: the caller keeps its sparse path, which is a working recall.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        Self::from_env_with(env_first_set)
+        // Registered here rather than in `from_env_with`: that one is the pure core the unit tests
+        // call with a hand-supplied getter, and registering from there would have every test case
+        // claim the process handle. This is the one entry a live session builds its tier through.
+        let tier = Self::from_env_with(env_first_set)?;
+        tier.register_live_stats();
+        Some(tier)
     }
 
     /// The pure, testable core of [`Self::from_env`]: the caller supplies the key getter, so no test
@@ -285,10 +348,44 @@ impl TranscriptDense {
         self.stats.snapshot()
     }
 
+    /// Register this tier's counters as the process's live ones for the in-session `vitals` watch
+    /// (#714).
+    ///
+    /// A session builds **one** tier and the watch is a different crate, so the counters need a
+    /// process-wide handle to be reachable at all. Last writer wins rather than first: a lane that
+    /// rebuilds a store gets the newer tier's numbers instead of a stale one's, and a unit test can
+    /// point the handle at its own tier just by constructing it.
+    pub fn register_live_stats(&self) {
+        let mut live = LIVE_STATS.lock().unwrap_or_else(|p| p.into_inner());
+        *live = Some(Arc::clone(&self.stats));
+    }
+
     /// The one-line summary naming every counter.
     #[must_use]
     pub fn summary(&self) -> String {
         self.stats.summary()
+    }
+
+    /// Count one transcript search this tier just answered, by which half ranked it (#714).
+    ///
+    /// The split is **`Some`/`None`, not a second judgement of quality**: the caller is
+    /// [`crate::dynmem::StoreRecall::search_transcript`], whose `query_vec` is exactly what
+    /// [`Self::embed_cue`] returned, so `Some` means a vector really was fused into that ranking and
+    /// `None` means the search ran on BM25 alone. Nothing else has to agree.
+    ///
+    /// Called only when a tier is armed. An unarmed store therefore emits no line at all rather than
+    /// a row of zeroes that would read as "the tier ran and did nothing".
+    ///
+    /// The pair is the **narrow** signal the exit line exists for: `looks` climbs on every cue
+    /// whether or not the embedder answers, but `hybrid_recalls` can only climb when a vector was
+    /// actually there — so an armed tier that has gone inert shows `looks` far above
+    /// `hybrid_recalls` (with `failures`/`refreshes` naming why) instead of a healthy-looking count.
+    pub fn note_search(&self, fused: bool) {
+        if fused {
+            self.stats.hybrid_recalls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.bm25_fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Embed `cue` for the dense transcript search — **never blocking on the embedder**.
@@ -327,6 +424,7 @@ impl TranscriptDense {
         }
         match embed_once(&self.config, self.timeout, self.transport.as_ref(), cue) {
             Some(vector) => {
+                self.stats.embeds.fetch_add(1, Ordering::Relaxed);
                 self.cache.remember(cue.to_string(), vector.clone());
                 Some(vector)
             }
@@ -371,6 +469,9 @@ impl TranscriptDense {
         self.stats
             .backfills
             .fetch_add(vectors.len() as u64, Ordering::Relaxed);
+        self.stats
+            .embeds
+            .fetch_add(vectors.len() as u64, Ordering::Relaxed);
         Some(vectors)
     }
 
@@ -403,7 +504,10 @@ impl TranscriptDense {
             .name("jack-transcript-dense".to_string())
             .spawn(move || {
                 match embed_once(&config, timeout, transport.as_ref(), &cue) {
-                    Some(vector) => cache.remember(cue, vector),
+                    Some(vector) => {
+                        stats.embeds.fetch_add(1, Ordering::Relaxed);
+                        cache.remember(cue, vector);
+                    }
                     // #322: fail open, but count it. A broken endpoint and a cold tier must not
                     // both read as "the store had nothing".
                     None => {
@@ -877,12 +981,93 @@ mod tests {
         let _ = tier.embed_batch(&["a".to_string()]);
         let _ = tier.embed_now("cue a");
         let summary = tier.summary();
-        for needle in ["looks=", "hits=", "refreshes=", "failures=", "backfills="] {
+        for needle in [
+            "looks=",
+            "hits=",
+            "refreshes=",
+            "failures=",
+            "backfills=",
+            // #714: the read-side pair, and the reason the exit line can tell an inert tier from a
+            // working one. Asserted here with the rest so a later edit cannot drop them silently.
+            "hybrid_recalls=",
+            "bm25_fallbacks=",
+            "embeds=",
+        ] {
             assert!(
                 summary.contains(needle),
                 "{needle} missing from {summary:?}"
             );
         }
+        assert!(
+            summary.starts_with("jack-transcript-dense:"),
+            "the marker Part B greps for must lead the line: {summary:?}"
+        );
+    }
+
+    #[test]
+    fn a_search_is_counted_on_the_half_that_actually_ranked_it() {
+        // #714: `note_search` is the only writer of the pair, and the argument is the caller's
+        // `query_vec.is_some()` — i.e. whether a vector really was fused. Both arms must move their
+        // own counter and only their own, or the two would stop distinguishing anything.
+        let (tier, _transport) = tier(Canned::answering(200, r#"{"data":[{"embedding":[1.0]}]}"#));
+        assert_eq!(tier.stats().hybrid_recalls, 0, "a fresh tier has neither");
+        assert_eq!(tier.stats().bm25_fallbacks, 0);
+
+        tier.note_search(true);
+        tier.note_search(true);
+        tier.note_search(false);
+        let snapshot = tier.stats();
+        assert_eq!(snapshot.hybrid_recalls, 2, "fused searches: {snapshot:?}");
+        assert_eq!(snapshot.bm25_fallbacks, 1, "sparse searches: {snapshot:?}");
+        // Counting a search is not a look: `looks` is `embed_cue`'s own counter and must not move.
+        assert_eq!(snapshot.looks, 0, "note_search must not touch looks");
+        assert!(
+            tier.summary().contains("hybrid_recalls=2"),
+            "the counts reach the line: {}",
+            tier.summary()
+        );
+    }
+
+    #[test]
+    fn a_zeroed_summary_names_every_counter_at_zero() {
+        // The armed-but-inert row a Part B exit line prints when the switch is on but no tier could
+        // be built. It must be the SAME shape as a live line, or Part B would parse two formats.
+        let zeroed = DenseStats::default().summary();
+        for needle in [
+            "hybrid_recalls=0",
+            "bm25_fallbacks=0",
+            "looks=0",
+            "backfills=0",
+            "embeds=0",
+        ] {
+            assert!(zeroed.contains(needle), "{needle} missing from {zeroed:?}");
+        }
+    }
+
+    #[test]
+    fn a_registered_tier_is_reachable_through_the_live_handle() {
+        // #714: the in-session `vitals` watch reads the counters through this process-wide handle,
+        // because the watch lives in another crate and a per-store value is unreachable from there.
+        clear_live_stats();
+        assert!(live_stats().is_none(), "a fresh handle has no tier");
+        let (tier, _transport) = tier(Canned::broken());
+        // Counters an inert-but-armed tier would show, so the handle is proved to carry the LIVE
+        // numbers rather than any default.
+        let _ = tier.embed_now("cue a");
+        tier.note_search(false);
+        tier.register_live_stats();
+        let seen = live_stats().expect("the registered tier is reachable");
+        assert_eq!(seen.bm25_fallbacks, 1, "the live numbers, not a default");
+        assert_eq!(seen.hybrid_recalls, 0);
+
+        // Last writer wins: a second tier must not leave the first one's numbers in place. Spelled
+        // `self::tier` because the local binding above shadows the helper of the same name.
+        let (second, _transport) = self::tier(Canned::broken());
+        second.note_search(true);
+        second.register_live_stats();
+        assert_eq!(live_stats().expect("reachable").hybrid_recalls, 1);
+        clear_live_stats();
+        assert!(live_stats().is_none(), "clearing leaves nothing behind");
     }
 
     #[test]

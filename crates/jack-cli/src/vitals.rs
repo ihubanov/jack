@@ -93,6 +93,15 @@ pub enum Expectation {
     /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
     /// spent a whole batch against a store that never loaded, and nothing said so).
     LessonStoreLoads,
+    /// The dense transcript tier, when armed, actually **engages** — it looks, it hits its cache,
+    /// and it fuses a vector into at least one ranking (#714).
+    ///
+    /// The defect this exists for is a tier armed and inert: the counters were written but had no
+    /// reader, so a session could run its whole life with the switch on and nothing said the tier
+    /// had done nothing. The evidence is the tier's own counters at the moment of asking, so this
+    /// row speaks INSIDE a run — under a fresh `jack vitals` process there is no live tier and it
+    /// SKIPs.
+    DenseTierEngaged,
 }
 
 impl Expectation {
@@ -108,6 +117,7 @@ impl Expectation {
             Self::ManagedJudgeAnswers => "managed-judge",
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
+            Self::DenseTierEngaged => "dense-tier-engaged",
         }
     }
 
@@ -133,6 +143,9 @@ impl Expectation {
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
             Self::LessonStoreLoads => {
                 "the reasoning agent's lesson store loads when the agent is on (#640)"
+            }
+            Self::DenseTierEngaged => {
+                "the dense transcript tier, when armed, looks and fuses a vector (#714)"
             }
         }
     }
@@ -165,6 +178,10 @@ impl Expectation {
             Self::LessonStoreLoads => {
                 Some("fix the seed under jack-lessons/<project>/<role>/recovery, or re-seed it")
             }
+            Self::DenseTierEngaged => Some(
+                "confirm JACK_TRANSCRIPT_DENSE is set in this process's environment, then point \
+                 JACK_EMBED_URL/JACK_EMBED_MODEL at an embedder that answers",
+            ),
         }
     }
 }
@@ -281,6 +298,7 @@ pub fn run_all() -> Vec<Check> {
         check_managed_judge(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
+        check_dense_tier_engaged(),
     ]
 }
 
@@ -1260,6 +1278,146 @@ fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     )
 }
 
+/// The dense transcript tier engages, when the switch arms it (#714).
+///
+/// The defect: `StoreRecall::dense_summary()` had no caller, so an armed tier could run a whole
+/// session inert and nothing said so. This row is what makes the tier's own counters visible while
+/// the session runs, so "is the tier engaging?" is answerable in-session instead of by inference.
+///
+/// **Pull, not push**, and deliberately so: the counters only mean anything to a caller that can
+/// read them at the moment of asking, and the raise site a layer-3 `Cause` would need lives in
+/// `dynmem`'s search path — a file a sibling split owns. The row therefore hangs off the registry,
+/// which the in-session `/vitals` already runs (`interactive.rs`), and the counters it names are the
+/// session's own live ones (`transcript_dense::live_stats`).
+///
+/// Three things this must NOT do:
+///
+/// * **Speak when the switch is off.** With `JACK_TRANSCRIPT_DENSE` unset no tier exists and the
+///   counters would be a row of zeroes describing nothing, so the row SKIPs and names the switch.
+/// * **Claim a verdict it did not measure.** A fresh `jack vitals` process has no live tier even
+///   with the switch on — the counters are per-session — so that is a SKIP ("nothing measured"),
+///   never a PASS, per #217.
+/// * **Send an operator to a working subsystem.** `backfills` is the WRITE half: when it is
+///   non-zero the embedder is demonstrably answering, so a read-side stall must not be advised as
+///   "check the embedder". Observed state picks the line, exactly as the #708 `transcript-vectors`
+///   branch above does.
+fn check_dense_tier_engaged() -> Check {
+    dense_tier_engaged(
+        jack_core::transcript_dense::dense_enabled(),
+        jack_dynmem::embed_config().is_some(),
+        jack_core::transcript_dense::live_stats(),
+    )
+}
+
+/// The pure core of [`check_dense_tier_engaged`]: no environment and no process handle, so the
+/// whole state machine — including the arms that are hard to provoke in a live process — is
+/// directly testable.
+fn dense_tier_engaged(
+    armed: bool,
+    embed_configured: bool,
+    stats: Option<jack_core::transcript_dense::DenseSnapshot>,
+) -> Check {
+    let expectation = Expectation::DenseTierEngaged;
+    if !armed {
+        return Check::skip(
+            expectation,
+            "JACK_TRANSCRIPT_DENSE is off, so no dense tier is armed",
+        );
+    }
+    let Some(stats) = stats else {
+        // No live tier. Two very different causes, and the armed-but-unbuildable one is a
+        // misconfiguration this row exists to name: with the switch on and no embedder knobs
+        // `TranscriptDense::from_env` returns `None`, so no turn will ever arm the tier however
+        // long the session runs. Reported as a FAIL, not the "not yet" SKIP, because it will not
+        // resolve on its own.
+        if !embed_configured {
+            return Check::fail(
+                expectation,
+                "JACK_TRANSCRIPT_DENSE is on, but no embedder is configured, so no tier can be \
+                 built at all",
+            );
+        }
+        // Armed and buildable, but no store has been opened in this process yet. That is the
+        // ordinary fresh-`jack vitals` case — the counters are per-session — so it is a SKIP
+        // ("nothing measured") and never a PASS (#217).
+        return Check::skip(
+            expectation,
+            "the switch is on, but no session in this process has built a tier yet, so there are \
+             no counters to read; the row speaks inside a run",
+        );
+    };
+    // The counters, in the tier's own line shape, so this row and the session-exit line are greppable
+    // with ONE pattern and cannot describe the same tier two different ways. Every MEASURED arm below
+    // carries it; only the SKIP arms omit it, because a skip has nothing measured to report.
+    let counters = dense_line(&stats);
+    if stats.hybrid_recalls > 0 {
+        return Check::pass(
+            expectation,
+            format!(
+                "{} fused ranking(s) from {} look(s), {} cache hit(s), {} refresh failure(s), \
+                 {} backfilled chunk(s); {counters}",
+                stats.hybrid_recalls, stats.looks, stats.hits, stats.failures, stats.backfills
+            ),
+        );
+    }
+
+    // Nothing fused. The tier is inert so far, and the counters say WHY — which is the whole point
+    // of surfacing them. `failures` first: refreshes that produced no vector mean the endpoint is
+    // the suspect, and that is a real breakage rather than merely "no turn has run yet".
+    if stats.failures > 0 {
+        let check = Check::fail(expectation, format!("armed and inert: {counters}"));
+        return if stats.backfills > 0 {
+            // The write half is landing vectors, so the embedder answers and only the READ half is
+            // failing. Sending the operator to re-check the embedder here would be the wrong advice.
+            check.with_fix(
+                "the embedder is answering (backfills are landing), so the read half is the \
+                 suspect: look at the refresh failures for this cue, and confirm the fused search \
+                 is the path being taken rather than a spare one",
+            )
+        } else {
+            check.with_fix(
+                "every refresh so far produced no vector: point JACK_EMBED_URL/JACK_EMBED_MODEL at \
+                 an embedder that answers, and note that `jack vitals` reports embedder-dim for the \
+                 endpoint itself",
+            )
+        };
+    }
+    if stats.looks == 0 && stats.backfills == 0 {
+        // Armed, registered, untouched: no turn has reached a cue yet. A WARN would be crying
+        // wolf on the first prompt, so this SKIPs.
+        return Check::skip(
+            expectation,
+            format!("armed but not yet exercised: {counters}"),
+        );
+    }
+    // It looked (or backfilled) and still fused nothing, with no failure to blame: the narrowest
+    // and most suspicious state — work happening, no vector reaching the ranking.
+    Check::warn(expectation, format!("no fused ranking yet: {counters}")).with_fix(
+        "the tier is active but nothing has been fused into a ranking; confirm recall is reaching \
+         the transcript store and that `hybrid_recalls` moves on a turn with a repeated cue",
+    )
+}
+
+/// The tier's counters as one `jack-transcript-dense:` line — the same prefix and field order the
+/// session-exit summary uses (#714), so one grep and one parser cover both surfaces.
+///
+/// Spelled from the snapshot's fields rather than reusing `DenseStats::summary()`, because the live
+/// handle hands out a [`jack_core::transcript_dense::DenseSnapshot`], not the stats themselves.
+fn dense_line(stats: &jack_core::transcript_dense::DenseSnapshot) -> String {
+    format!(
+        "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={} \
+         hybrid_recalls={} bm25_fallbacks={} embeds={}",
+        stats.looks,
+        stats.hits,
+        stats.refreshes,
+        stats.failures,
+        stats.backfills,
+        stats.hybrid_recalls,
+        stats.bm25_fallbacks,
+        stats.embeds
+    )
+}
+
 /// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
 /// the CLI uses, so `vitals` inspects the store the session would actually write.
 pub(crate) fn config_home() -> Option<PathBuf> {
@@ -1740,5 +1898,156 @@ mod tests {
         assert_eq!(parsed.path, "/v1/embeddings");
         let parsed = parse_url("http://127.0.0.1:9501").expect("parse");
         assert_eq!(parsed.path, "/");
+    }
+
+    // ---- #714: the dense tier's engagement row ----------------------------------------------
+    //
+    // The row's whole job is to tell three states apart that all look like "no vectors" from the
+    // outside: the switch is off, the switch is on but nothing can be built, and the tier exists
+    // and is inert. Each arm below is one of them, because a check that collapsed them would
+    // report the same thing for a switched-off install and a broken one.
+
+    /// A snapshot with the read side inert — the shape an armed tier has before it fuses anything.
+    fn inert_stats(backfills: u64) -> jack_core::transcript_dense::DenseSnapshot {
+        jack_core::transcript_dense::DenseSnapshot {
+            looks: 4,
+            hits: 1,
+            refreshes: 4,
+            failures: 0,
+            backfills,
+            hybrid_recalls: 0,
+            bm25_fallbacks: 4,
+            embeds: backfills,
+        }
+    }
+
+    /// Switch off ⇒ SKIP, and the reason names the switch rather than implying a fault.
+    #[test]
+    fn the_dense_row_skips_with_the_switch_off_even_if_a_tier_is_live() {
+        let check = dense_tier_engaged(false, true, Some(inert_stats(0)));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("JACK_TRANSCRIPT_DENSE"),
+            "{}",
+            check.evidence
+        );
+        // The counters are NOT repeated: with the switch off they describe a tier the operator
+        // never armed, so a row of zeroes here would read as a measured fault.
+        assert!(
+            !check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Switch on, embedder unset ⇒ FAIL: no tier can EVER be built, so the switch alone is a
+    /// half-configured state that will not resolve however long the session runs.
+    #[test]
+    fn armed_with_no_embedder_fails_because_no_tier_can_be_built() {
+        let check = dense_tier_engaged(true, false, None);
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("no embedder is configured"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Switch on, embedder set, no live tier yet (a fresh `jack vitals`) ⇒ SKIP, never PASS: the
+    /// counters are per-session, so a fresh process has measured nothing (#217).
+    #[test]
+    fn armed_and_buildable_but_unmeasured_skips_rather_than_passing() {
+        let check = dense_tier_engaged(true, true, None);
+        assert_eq!(check.level, Level::Skip);
+        assert!(check.evidence.contains("no session"), "{}", check.evidence);
+    }
+
+    /// A fused ranking ⇒ PASS, and the evidence carries the counters behind that verdict.
+    #[test]
+    fn a_fused_ranking_passes_and_names_the_counters() {
+        let mut stats = inert_stats(0);
+        stats.hybrid_recalls = 3;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Pass);
+        assert!(
+            check.evidence.contains("3 fused ranking"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Registered but untouched ⇒ SKIP, so the first prompt is not warned at.
+    #[test]
+    fn an_armed_tier_with_no_work_yet_skips() {
+        let stats = jack_core::transcript_dense::DenseSnapshot::default();
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("not yet exercised"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Refresh failures with NO backfills ⇒ FAIL, and the fix points at the embedder, because no
+    /// write has landed either so the endpoint really is the suspect.
+    #[test]
+    fn refresh_failures_without_backfills_fail_and_blame_the_embedder() {
+        let mut stats = inert_stats(0);
+        stats.failures = 4;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Fail);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("JACK_EMBED_URL"), "{fix}");
+    }
+
+    /// The #708 rule in its #714 form: with the write half landing vectors the embedder is
+    /// demonstrably working, so the fix must NOT send the operator back to it.
+    #[test]
+    fn refresh_failures_with_backfills_point_at_the_read_half_not_the_embedder() {
+        let mut stats = inert_stats(12);
+        stats.failures = 2;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Fail);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("read half is the suspect"), "{fix}");
+        assert!(!fix.contains("JACK_EMBED_URL"), "wrong advice: {fix}");
+    }
+
+    /// Active with nothing fused and no failure ⇒ WARN with the counters, the narrowest signal.
+    #[test]
+    fn looking_without_fusing_warns_and_shows_the_counters() {
+        let check = dense_tier_engaged(true, true, Some(inert_stats(0)));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
+        for field in [
+            "looks=",
+            "hybrid_recalls=0",
+            "bm25_fallbacks=",
+            "backfills=",
+        ] {
+            assert!(
+                check.evidence.contains(field),
+                "{field} missing: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// Every arm names the same registry row, so a layer-3-style reader never has to map ids.
+    #[test]
+    fn every_arm_reports_under_the_dense_expectation() {
+        for armed in [false, true] {
+            for embed in [false, true] {
+                for stats in [None, Some(inert_stats(0))] {
+                    let check = dense_tier_engaged(armed, embed, stats);
+                    assert_eq!(check.expectation, Expectation::DenseTierEngaged);
+                }
+            }
+        }
     }
 }

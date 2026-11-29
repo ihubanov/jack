@@ -1542,6 +1542,13 @@ pub async fn run_interactive(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
+    // here because `dynmem` itself is moved into the agent's builder far below
+    // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
+    // its state is behind `Arc`s — and the once-guard lives beside it, so a session end that
+    // fires twice still emits one line.
+    let dense_exit = std::sync::Arc::new(jack_core::dynmem::DenseExitLine::default());
+    let dense_exit_store = dynmem.clone();
     // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
     // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
     // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
@@ -3814,6 +3821,13 @@ pub async fn run_interactive(
         };
         capture.record_session_end(reason, None);
     }
+    // #714: the dense tier's counters, once per session and only when the switch is on. The summary
+    // is `None` with `JACK_TRANSCRIPT_DENSE` off, so the default costs no line at all rather than a
+    // row of zeroes that would read as a tier which ran and did nothing. `emit_once` is what makes
+    // the "once" structural — the guard lives on `dense_exit` rather than the call site being
+    // single — and `debug::log` is a no-op without `--debug`, so nothing here pays for a line
+    // nobody can see.
+    dense_exit.emit_once(dense_exit_store.dense_exit_summary());
     ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
 }
 
