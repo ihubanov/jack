@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -201,11 +201,53 @@ fn read_request(sock: &mut TcpStream) -> (String, String) {
 /// A connection to it is an immediate `ECONNREFUSED`, which is the "unreachable endpoint" case the
 /// probes must report. (`http://127.0.0.1:1` is the repo's other idiom for this; a fresh ephemeral
 /// port is used here so a root-privileged CI runner cannot have something on port 1.)
+///
+/// #719: `drop(listener)` alone is a REQUEST, not a proof. The port is only chosen-not-held, so
+/// any process on the shared runner can take it in the window between this call and the run — most
+/// likely one of the stub nodes other fixtures leak (#716), which answers the probe and turns the
+/// "dead" node live before `vitals` ever sees it. That is exactly the reported red (`PASS
+/// node-reachable` with nothing to heal). So the port is verified REFUSING before it is handed
+/// back, and a port that was stolen during the drop is abandoned for a fresh one rather than
+/// returned still-live.
 fn dead_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    let port = listener.local_addr().expect("probe addr").port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}")
+    for _ in 0..20 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let port = listener.local_addr().expect("probe addr").port();
+        drop(listener);
+        // A connect that REFUSES proves nothing is listening on the port right now. Anything else
+        // (accepted, or a timeout) means something took it — try a different port.
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
+        return format!("http://127.0.0.1:{port}");
+    }
+    panic!("no loopback port refused a connection in 20 tries");
+}
+
+/// Block until `url`'s port REFUSES a connection, or fail naming what still answers (#719).
+///
+/// [`dead_url`] proves the port was free when it was chosen, but a test then writes a sentinel,
+/// builds a stub, and only after that runs the binary — a window of milliseconds in which a
+/// leaked stand-in from another fixture (#716) can take the port. Checking the recorded address
+/// immediately before the run closes the gap between "was dead" and "is dead when measured", so a
+/// failure is reported here as a lost port instead of surfacing later as the misleading
+/// `PASS node-reachable` with nothing to heal.
+fn wait_provably_dead(url: &str) {
+    let addr = url.trim_start_matches("http://").to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match TcpStream::connect(addr.as_str()) {
+            Err(_) => return,
+            // Something accepted: it may be a stand-in that exits any moment, so retry until the
+            // deadline rather than failing on the first hit.
+            Ok(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    panic!("{addr} still answers; the `dead` managed node is not provably dead");
 }
 
 /// A healthy stack: every probe route answers 200 with the shape its caller parses.
@@ -1588,7 +1630,10 @@ fn an_armed_run_respawns_a_dead_managed_node_and_the_check_passes() {
     // The managed node is recorded but DEAD: the first check is a FAIL, which is the trigger.
     let dead = dead_url();
     scratch.managed_node(&dead);
-
+    // #719: the sentinel and stub above take milliseconds, so prove the port is STILL dead at the
+    // moment the binary reads it. Without this a leaked stand-in that took the port in between
+    // turned the "dead" node live and the run reported PASS with nothing to heal.
+    wait_provably_dead(&dead);
     let stub = stack(DIM);
     let envs = [
         // No `JACK_SAGE_URL`: the managed path is the one under test.

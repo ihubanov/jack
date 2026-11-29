@@ -136,6 +136,80 @@ pub fn write_executable_with_guard<T>(
     path.to_path_buf()
 }
 
+/// A spawned stand-in that KILLS AND REAPS ITSELF when it goes out of scope (#716).
+///
+/// The #436 fixtures used to return a bare `Child`, which left the stub alive on every path that
+/// did not reach an explicit teardown — most importantly a PANIC, where no `Drop` in the test body
+/// runs but this type's does, because unwinding drops locals. On the Jetson that accumulated 29
+/// `remote-embedder`/`sage-gui serve`/`answering-ollama` stubs orphaned under init, each holding a
+/// port for tens of hours.
+///
+/// `kill()` then `wait()` is deliberate and ordered. `kill` alone leaves a ZOMBIE until someone
+/// reaps it, and the product's own liveness probe (`/proc/<pid>` on Linux, `kill(pid, 0)` where
+/// there is no procfs) calls a zombie ALIVE — so a guard that only killed would still let a later
+/// fixture observe a "running" node on a recycled pid. `wait` both reaps and closes that window.
+///
+/// Derefs to `Child` so a call site keeps using it as one (`child.id()`, `&mut child` for helpers
+/// taking `&mut Child`). No `try_wait`-gated kill: `Child::kill` on an already-reaped child returns
+/// `ECHILD` and is ignored, and the `wait` that follows returns the cached status, so double
+/// teardown (a passing test that stopped it, then `Drop`) is a no-op rather than an error.
+pub struct StubChild {
+    child: std::process::Child,
+}
+
+impl StubChild {
+    /// Take ownership of an already-spawned stand-in.
+    pub fn new(child: std::process::Child) -> Self {
+        Self { child }
+    }
+
+    /// Stop and reap now, so a passing test does not leave the work to `Drop`. Idempotent with it.
+    pub fn stop(&mut self) {
+        // `killpg` on the child's own pid reaches a forked grandchild too. The leader itself is
+        // then killed by `Child::kill` below as well, so a killpg that raced its own exit still
+        // leaves the handle reapable rather than a zombie the product would call alive.
+        //
+        // The `getpgid` check is what makes marking safe everywhere: if the spawn did not set
+        // `process_group(0)` the pid is not a leader and its "group" is really the TEST binary's,
+        // so a blind `killpg` would signal the test itself.
+        let pid = self.child.id() as libc::pid_t;
+        // SAFETY: plain query on a live pid we started; `-1` means it already went away.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid == pid {
+            // SAFETY: the child is a live group leader; an emptied group answers `ESRCH`, ignored
+            // exactly like the `ECHILD` from the kill below.
+            unsafe { libc::killpg(pid, libc::SIGTERM) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The pid, for the `signal(pid, ..)` helpers, which take a number rather than a handle.
+    pub fn pid(&self) -> u64 {
+        u64::from(self.child.id())
+    }
+}
+
+impl std::ops::Deref for StubChild {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &std::process::Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for StubChild {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
+}
+
+impl Drop for StubChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Is `pid` alive? The procfs probe where the host has procfs, `kill(pid, 0)` where it does not
 /// (#357 S3, macOS).
 ///
