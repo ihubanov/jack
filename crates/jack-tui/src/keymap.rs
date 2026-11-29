@@ -1269,10 +1269,19 @@ mod tests {
         );
         // Exactly one action owns the chord, and the action owns exactly one key.
         let km = Keymap::defaults();
-        assert_eq!(km.composer_bindings(ComposerKey::LineStart), vec![Key::CTRL_A]);
+        assert_eq!(
+            km.composer_bindings(ComposerKey::LineStart),
+            vec![Key::CTRL_A]
+        );
         // Parsable as a settings override, under the action name the docs use.
-        assert_eq!(ComposerKey::parse("line-start"), Some(ComposerKey::LineStart));
-        assert_eq!(ComposerKey::parse("line_start"), Some(ComposerKey::LineStart));
+        assert_eq!(
+            ComposerKey::parse("line-start"),
+            Some(ComposerKey::LineStart)
+        );
+        assert_eq!(
+            ComposerKey::parse("line_start"),
+            Some(ComposerKey::LineStart)
+        );
         assert_eq!(Key::parse("ctrl+a"), Some(Key::CTRL_A));
         assert_eq!(Key::CTRL_A.label(), "^A");
     }
