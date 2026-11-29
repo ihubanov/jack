@@ -956,6 +956,64 @@ mod tests {
         );
     }
 
+    /// The `EscalatedPastTheFence` script, replayed through the desk with NO subprocess.
+    ///
+    /// Same five calls and five failing results as the integration arm, and the same assembly
+    /// discipline: an interrupt is taken at the seam before a following tool call and COMMITTED
+    /// when that call really runs; only a take with no successor is rolled back at the answer.
+    ///
+    /// This exists because that arm is a race on the real loop and passed in isolation while the
+    /// full suite failed it — the evidence has to be reproducible without the timing.
+    #[test]
+    fn replayed_s4_past_fence_script_escalates_once_and_keeps_it() {
+        let always_fail = serde_json::json!({ "command": "test -f /nonexistent/f || exit 1" });
+        let missing = serde_json::json!({ "file_path": "/nonexistent-711/f" });
+        let desk = SteerDesk::new();
+        desk.arm_interrupt(true);
+
+        let mut trace: Vec<(String, Option<(Trigger, Action)>)> = Vec::new();
+        let steps = [
+            ("b0", "Bash", &always_fail),
+            ("r1", "Read", &missing),
+            ("b2", "Bash", &always_fail),
+            ("r3", "Read", &missing),
+            ("b4", "Bash", &always_fail),
+        ];
+        for (id, name, input) in steps {
+            // The assembly seam: is an interrupt waiting to ride THIS request?
+            if desk.take_interrupt().is_some() {
+                desk.commit_interrupt();
+            }
+            trace.push((
+                format!("{id} call"),
+                desk.observe(&call_with(id, name, input.clone())),
+            ));
+            trace.push((format!("{id} result"), desk.observe(&result(id, true))));
+        }
+        // The answer came back with no tool call, so any take is unproven.
+        desk.roll_back_interrupt();
+
+        // T1 steers on the second Bash failure; the repeat on r3 escalates that spent steer to an
+        // interrupt. The interrupt rides the b4 request, which runs, so it survives the answer.
+        assert_eq!(
+            trace[5].1,
+            Some((Trigger::RepeatedFailure, Action::Steer)),
+            "the first steer must be T1's on the second Bash failure.\ntrace:\n{trace:#?}"
+        );
+        assert_eq!(
+            trace[7].1,
+            Some((Trigger::LoopNoProgress, Action::Interrupt)),
+            "the ignored steer must escalate to an interrupt on the repeated Read.\ntrace:\n{trace:#?}"
+        );
+        assert_eq!(
+            desk.counts(),
+            (0, 1, 1, 1),
+            "(advises, steers, interrupts, suppressed): one steer, one interrupt kept, one stale \
+             firing. Zero interrupts means the escalation landed on the turn's LAST event, where \
+             the answer fence retracts it.\ntrace:\n{trace:#?}"
+        );
+    }
+
     /// The contract the two other workers code against: stable ids, and the action mapping.
     #[test]
     fn trigger_ids_and_actions_are_fixed() {
