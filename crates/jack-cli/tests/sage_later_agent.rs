@@ -1120,13 +1120,21 @@ fn sage_join_makes_a_later_agent_addressable_without_setup_rerun() {
         cmd.arg("--dump-tasks");
         cmd
     });
-    let _ = wait_sentinel(&mut fresh, &dir, |pid, n| n >= 1 && common::pid_alive(pid), "setup");
+    let _ = wait_sentinel(
+        &mut fresh,
+        &dir,
+        |pid, n| n >= 1 && common::pid_alive(pid),
+        "setup",
+    );
     let fresh_out = collect(fresh);
     assert_eq!(fresh_out.status.code(), Some(0), "setup must complete");
     let id = id_of(&read_key(&key));
     let before = read_key(&key);
     // Setup's exit stopped the node (#218), so A must START it again.
-    assert!(sentinel_state(&dir).is_none(), "setup stops the node on exit");
+    assert!(
+        sentinel_state(&dir).is_none(),
+        "setup stops the node on exit"
+    );
     // Reset the request record so the enrollment count below covers A and the later agent ALONE.
     // The setup run's own register is not one of the two; it also claims no ordinal, because the
     // ordinal counter only advances when the enrollment gate is armed (hold_board).
@@ -1140,7 +1148,12 @@ fn sage_join_makes_a_later_agent_addressable_without_setup_rerun() {
         spawn_jack(cmd)
     };
     let (a_pid, _) = wait_sentinel(&mut session_a, &dir, |_, n| n >= 1, "session A to attach");
-    wait_record_line(&mut session_a, &io.record, "/v1/agent/register", "session A's enrollment");
+    wait_record_line(
+        &mut session_a,
+        &io.record,
+        "/v1/agent/register",
+        "session A's enrollment",
+    );
 
     // 3. The LATER agent. Nothing here re-runs setup: it is one `sage join`, on the same home.
     let mut later = spawn_jack({
@@ -1198,13 +1211,26 @@ fn sage_join_makes_a_later_agent_addressable_without_setup_rerun() {
     );
 
     // Setup was NOT re-run: no new identity, no changed identity.
-    assert_eq!(read_key(&key), before, "join must not re-mint or edit the identity");
-    assert_eq!(key_files(&dir), vec![key.clone()], "join must mint no second key");
+    assert_eq!(
+        read_key(&key),
+        before,
+        "join must not re-mint or edit the identity"
+    );
+    assert_eq!(
+        key_files(&dir),
+        vec![key.clone()],
+        "join must mint no second key"
+    );
 
     // 4. A is the last attacher; releasing it tears the node down.
     std::fs::write(io.release_dir.join("1"), b"go").expect("release session A");
     let out_a = collect(session_a);
-    assert_eq!(out_a.status.code(), Some(0), "A must complete;\n{}", stderr_of(&out_a));
+    assert_eq!(
+        out_a.status.code(),
+        Some(0),
+        "A must complete;\n{}",
+        stderr_of(&out_a)
+    );
     assert_sentinel_gone(&dir);
 
     let _ = std::fs::remove_dir_all(&dir);

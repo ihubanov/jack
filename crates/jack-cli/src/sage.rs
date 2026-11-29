@@ -1171,7 +1171,8 @@ impl SageSurface {
         let url = crate::sage_node::ensure()?;
         std::env::set_var("JACK_SAGE_URL", &url);
         SageSurface::ensure_key();
-        let Some(live) = HttpSageTransport::from_env().map_err(|err| format!("jack: {err}"))? else {
+        let Some(live) = HttpSageTransport::from_env().map_err(|err| format!("jack: {err}"))?
+        else {
             return Err(format!(
                 "jack: Jack's node is up at {url} but gave no live transport"
             ));
