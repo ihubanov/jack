@@ -598,7 +598,7 @@ fn free_port() -> u16 {
 /// place of the old one. This keeps the node's own selection untouched.
 ///
 /// A per-process start offset keeps two test binaries (this file and the others that bind stand-in
-/// engines) from both landing on the first free port of the range.
+/// engines) from both landing on the first free port in the range.
 fn port_outside_ephemeral_range() -> u16 {
     // Well below Linux's default `ip_local_port_range` lower bound (32768), high enough to stay
     // clear of the common service ports.
