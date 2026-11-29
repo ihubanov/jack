@@ -579,6 +579,43 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// A loopback port the OS will **not** hand out from `bind(0)` (#720).
+///
+/// The managed engine's address and the node's REST port must never be the same. They are chosen
+/// by two independent deciders: the engine's here, and the node's by the PRODUCT
+/// (`select_ports` -> `pick_port`), which binds `0` and re-checks `port_is_free`. Both draw from
+/// the kernel's `ip_local_port_range` (32768-60999 on Linux), so nothing keeps the two draws
+/// apart. When they coincide the node binds the port first, the engine's `bind()` fails
+/// `EADDRINUSE`, and because the stand-in's output is `DEVNULL` it dies silently: `spawn_managed_ollama`
+/// sees a dead child, `start-ollama` records `start-failed`, and the warm-up is never attempted.
+/// The giveaway in the recorded CI trace is `held /api/tags`: the node received a request meant
+/// for the engine, which only happens if the engine's address WAS the node's.
+///
+/// Choosing the engine's port BELOW the ephemeral range makes the two mutually exclusive by
+/// construction, so there is no race to retry around. Pinning the node's port instead
+/// (`JACK_NODE_ADDR`) would fix it too, but that forced port is re-verified free on every node
+/// start, so a restart while the previous node still holds it would fail loudly — a new flake in
+/// place of the old one. This keeps the node's own selection untouched.
+///
+/// A per-process start offset keeps two test binaries (this file and the others that bind stand-in
+/// engines) from both landing on the first free port of the range.
+fn port_outside_ephemeral_range() -> u16 {
+    // Well below Linux's default `ip_local_port_range` lower bound (32768), high enough to stay
+    // clear of the common service ports.
+    const LOW: u16 = 20000;
+    const SPAN: u16 = 12000; // 20000..=31999
+    let mut offset = (std::process::id() % u32::from(SPAN)) as u16;
+    for _ in 0..SPAN {
+        let candidate = LOW + offset;
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+            drop(listener);
+            return candidate;
+        }
+        offset = (offset + 1) % SPAN;
+    }
+    panic!("no free loopback port in {LOW}..{} for the engine stand-in", LOW + SPAN);
+}
+
 /// Start [`FAKE_EMBED`] and return `(child, full /v1/embeddings URL)` once it publishes its port.
 fn start_remote_embedder(dir: &Path) -> (StubChild, String) {
     let bin = write_executable(&dir.join("remote-embedder"), FAKE_EMBED);
@@ -737,6 +774,12 @@ fn base_command(
         // #716: the node stand-in defaults to the shared :8097, so two fixtures running at once
         // fight for it and the loser's Jack talks to the winner's node. A per-test port removes the
         // sharing; the stub publishes what it bound, and the sentinel records that.
+        //
+        // #720: this is NOT what keeps the engine's port distinct from the node's. The product's
+        // `spawn_command` overwrites `REST_ADDR` on the node child with its own `ports.rest`, so the
+        // value here never reaches the stand-in. The engine's address below IS drawn independently
+        // and could land on the REST port the product picked; what prevents that is drawing it
+        // outside the ephemeral range (`port_outside_ephemeral_range`).
         .env("REST_ADDR", format!("127.0.0.1:{}", free_port()))
         .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
         // #522: the stand-in records a `judge-download` at boot when THIS install's store lacks
@@ -756,9 +799,11 @@ fn base_command(
         .env("JUDGE_TEST_OWNER_PID", std::process::id().to_string())
         // A scratch-loopback endpoint for the health probe: nothing listens there, so the probe is
         // refused instead of touching the host's 11434. Adopt tests override this with their engine.
+        // #720: drawn OUTSIDE the ephemeral range so it can never collide with the node REST port
+        // the product selects (see `port_outside_ephemeral_range`).
         .env(
             "JUDGE_TEST_OLLAMA_ADDR",
-            format!("127.0.0.1:{}", free_port()),
+            format!("127.0.0.1:{}", port_outside_ephemeral_range()),
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
