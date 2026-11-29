@@ -15624,11 +15624,19 @@ fn paste_payload(bytes: usize, tag: &str) -> String {
 /// the one-row composer.
 fn paste_landed(sess: &Session, payload: &str) -> bool {
     let row = sess.composer_row();
-    if payload.len() > 200 {
-        row.contains("[pasted #")
-    } else {
-        row.contains(&payload[..payload.len().min(8)])
-    }
+    // EITHER landing shape counts. A paste that reaches the binary as one `Event::Paste` past the
+    // T-15 threshold shows the placeholder; one whose wrapper was broken into literal keys shows
+    // the text itself. Keying on the placeholder alone is VACUOUS for the literal case — the
+    // predicate is then never true, so "the composer cleared" reads true from the first frame and
+    // a swallowed Enter passes. Both shapes are checked so the predicate means "the payload is in
+    // the composer" either way.
+    row.contains("[pasted #") || row.contains(payload_head(payload))
+}
+
+/// The distinctive front of a payload — enough to identify it on the composer row without the
+/// comparison touching kilobytes on every frame.
+fn payload_head(payload: &str) -> &str {
+    &payload[..payload.len().min(16)]
 }
 
 /// Write `payload` in bounded chunks. A single `libc::write` of 8 kB can overfill the pty buffer
@@ -15639,11 +15647,6 @@ fn feed_payload(sess: &Session, payload: &str) {
         sess.send(chunk);
         std::thread::sleep(Duration::from_millis(2));
     }
-}
-
-/// Measure how long an accepted-Enter takes to clear the composer, or `None` inside the bound.
-fn submit_within(sess: &Session, secs: u64, payload: &str) -> bool {
-    sess.wait_for(secs, |s| !paste_landed(s, payload))
 }
 
 /// #718: a LARGE bracketed paste must not leave the composer swallowing Enter for tens of
@@ -15675,19 +15678,17 @@ fn assert_paste_then_enter_submits(bytes: usize) {
     std::thread::sleep(Duration::from_millis(500));
     let started = std::time::Instant::now();
     sess.send(b"\r");
+    // The verdict is the TURN with its own attribution row, not a cleared composer: a cleared row
+    // alone can be satisfied by a predicate that was never true (see `paste_landed`), and the
+    // acceptance is "the turn starts", so the row is what is waited on and timed together.
+    let submitted = sess.wait_for(5, |s| s.grid_text().contains(USER_LABEL));
     assert!(
-        submit_within(&sess, 5, &payload),
-        "Enter was swallowed after a {} B paste (#718): {:#?} after the Enter a second Enter was \
-         still needed. composer row = {:?}\n{}",
+        submitted,
+        "Enter was swallowed after a {} B paste (#718): {:#?} after the Enter, no turn had been \
+         rendered — a second Enter was still needed. composer row = {:?}\n{}",
         bytes,
         started.elapsed(),
         sess.composer_row(),
-        sess.grid_text()
-    );
-    // Acceptance is the TURN, not just a cleared buffer.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(USER_LABEL)),
-        "the composer cleared but no turn was rendered:\n{}",
         sess.grid_text()
     );
 }
@@ -15778,16 +15779,13 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
     );
     let started = std::time::Instant::now();
     sess.send(b"\r");
+    // The verdict is the TURN, not a cleared composer — same reason as the bracketed helper.
+    let submitted = sess.wait_for(3, |s| s.grid_text().contains(USER_LABEL));
     assert!(
-        submit_within(&sess, 3, &payload),
-        "the Enter after a literal 2.3 kB send-text was swallowed for {:#?} — the issue's bar is \
-         well under 1 s (#718). composer row = {:?}",
+        submitted,
+        "the Enter after a literal 2.3 kB send-text was swallowed: {:#?} after it, no turn had \
+         been rendered — the issue's bar is well under 1 s (#718). composer row = {:?}",
         started.elapsed(),
         sess.composer_row()
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains(USER_LABEL)),
-        "the composer cleared but no turn was rendered:\n{}",
-        sess.grid_text()
     );
 }
