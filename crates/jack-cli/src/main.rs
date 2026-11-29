@@ -1068,6 +1068,17 @@ enum SageCommand {
         #[arg(long)]
         yes: bool,
     },
+    // #260 (§148 §5.2): make an agent added AFTER setup addressable, without re-running setup.
+    // Under one key per user (#238) a later agent is a later SESSION of the same principal, so
+    // this mints no second key: it runs the whole setup path for THIS process (attach-or-start the
+    // node, mint the one companion key when absent, enroll it) and prints the identity the agent
+    // is now addressable AS.
+    /// Make an agent added after setup addressable, without re-running setup
+    Join {
+        /// Name to enroll as (defaults to $JACK_SAGE_ROLE, else `jack`)
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 // The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
@@ -1421,6 +1432,20 @@ async fn run(cli: Cli) -> ExitCode {
                     }
                 }
             }
+            // #260: mint nothing — run the setup path for THIS process and enroll, so an agent
+            // added afterwards is addressable on the node without re-running setup.
+            SageCommand::Join { name } => match sage::SageSurface::join(name.as_deref()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    ExitCode::from(1)
+                }
+            },
         };
     }
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.

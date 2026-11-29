@@ -1089,6 +1089,127 @@ fn stand_in_node_keys_the_board_on_the_agent_header() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #260 (§148 §5.2) — **the mint/registration path**: `jack sage join` makes an agent that did not
+/// exist at setup addressable on the running node, WITHOUT re-running setup.
+///
+/// Before this, `jack sage` was `Stop`|`Wipe` only: an agent added after setup had no way onto the
+/// node at all. The rule is unchanged (one key per user, #238), so join mints NOTHING — it runs the
+/// setup path for one process on the identity that already exists and enrolls it.
+///
+/// What is asserted, in order: a fresh run mints the one identity; a held session A keeps the node
+/// up; `jack sage join --name jack-dev` ATTACHES to that same node (same sentinel pid, two
+/// attachers — it started no second brain) and exits 0; its output names the agent id the shared
+/// key derives; the node saw that register carry that same `X-Agent-Id`; and afterwards the key is
+/// byte-identical with still exactly ONE key file, which is the proof setup was not re-run.
+///
+/// The name is deliberately `jack-dev`, not `jack`: join must run at all when it asks for a name
+/// the key does not hold. The stand-in echoes no `registered_name`, so the answer classifies as
+/// `Registered` and stays silent — the id, not the name, is what this test measures (spec §7 r3).
+#[cfg(unix)]
+#[test]
+fn sage_join_makes_a_later_agent_addressable_without_setup_rerun() {
+    let dir = scratch("join-cmd");
+    let node = write_stand_in(&dir);
+    let io = NodeIo::in_dir(&dir);
+    let sage_dir = dir.join("sage");
+    let key = sage_dir.join("agents").join("jack").join("agent.key");
+
+    // 1. Fresh setup: the one identity, minted by a plain run.
+    let mut fresh = spawn_jack({
+        let mut cmd = jack_cmd(&dir, &node, &io, false);
+        cmd.arg("--dump-tasks");
+        cmd
+    });
+    let _ = wait_sentinel(&mut fresh, &dir, |pid, n| n >= 1 && common::pid_alive(pid), "setup");
+    let fresh_out = collect(fresh);
+    assert_eq!(fresh_out.status.code(), Some(0), "setup must complete");
+    let id = id_of(&read_key(&key));
+    let before = read_key(&key);
+    // Setup's exit stopped the node (#218), so A must START it again.
+    assert!(sentinel_state(&dir).is_none(), "setup stops the node on exit");
+    // Reset the request record so the enrollment count below covers A and the later agent ALONE.
+    // The setup run's own register is not one of the two; it also claims no ordinal, because the
+    // ordinal counter only advances when the enrollment gate is armed (hold_board).
+    std::fs::write(&io.record, b"").expect("reset the recorded requests");
+
+    // 2. Session A: held, so the brain stays up and there is something for the later agent to
+    //    join. Its enrollment is register ordinal 1.
+    let mut session_a = {
+        let mut cmd = jack_cmd(&dir, &node, &io, true);
+        cmd.arg("--dump-tasks");
+        spawn_jack(cmd)
+    };
+    let (a_pid, _) = wait_sentinel(&mut session_a, &dir, |_, n| n >= 1, "session A to attach");
+    wait_record_line(&mut session_a, &io.record, "/v1/agent/register", "session A's enrollment");
+
+    // 3. The LATER agent. Nothing here re-runs setup: it is one `sage join`, on the same home.
+    let mut later = spawn_jack({
+        let mut cmd = jack_cmd(&dir, &node, &io, true);
+        cmd.args(["sage", "join", "--name", "jack-dev"]);
+        cmd
+    });
+    let (ab_pid, attachers) = wait_sentinel(
+        &mut later,
+        &dir,
+        |_, n| n >= 2,
+        "the later agent to attach beside A",
+    );
+    assert_eq!(
+        a_pid, ab_pid,
+        "join must attach to A's node, not start a second brain"
+    );
+    assert_eq!(attachers, 2, "join is a second attacher on the SAME node");
+    // Its enrollment is ordinal 2 — release it, keep A attached as the last attacher (#218).
+    std::fs::write(io.release_dir.join("2"), b"go").expect("release the later agent");
+    let out_later = collect(later);
+
+    let later_out = stdout_of(&out_later);
+    let later_err = stderr_of(&out_later);
+    assert_eq!(
+        out_later.status.code(),
+        Some(0),
+        "`sage join` must succeed against a live node; stdout:\n{later_out}\nstderr:\n{later_err}\n\
+         recorded requests:\n{:?}",
+        recorded_requests(&io.record)
+    );
+    // It names the agent id — the discriminator a caller addresses — not just the name.
+    assert!(
+        later_out.contains(&id[..16]),
+        "join must print the agent id the shared key derives ({id}), got:\n{later_out}"
+    );
+    assert!(
+        later_out.contains("jack-dev"),
+        "join must report the name it enrolled under, got:\n{later_out}"
+    );
+
+    // The enrollment reached the node carrying the SHARED identity, not a new one.
+    let registers: Vec<_> = recorded_requests(&io.record)
+        .into_iter()
+        .filter(|(method, path, _)| method == "POST" && path == "/v1/agent/register")
+        .collect();
+    assert_eq!(
+        registers.len(),
+        2,
+        "exactly two enrollments: A, then the later agent"
+    );
+    assert!(
+        registers.iter().all(|(_, _, seen)| seen == &id),
+        "every register must sign as the ONE shared identity; saw:\n{registers:?}"
+    );
+
+    // Setup was NOT re-run: no new identity, no changed identity.
+    assert_eq!(read_key(&key), before, "join must not re-mint or edit the identity");
+    assert_eq!(key_files(&dir), vec![key.clone()], "join must mint no second key");
+
+    // 4. A is the last attacher; releasing it tears the node down.
+    std::fs::write(io.release_dir.join("1"), b"go").expect("release session A");
+    let out_a = collect(session_a);
+    assert_eq!(out_a.status.code(), Some(0), "A must complete;\n{}", stderr_of(&out_a));
+    assert_sentinel_gone(&dir);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #323: a wait that misses its deadline must fail with the child's own words, not a bare
 /// "jack did not finish within 60s". The flake this guards is the diagnostic, not the timing.
 ///
