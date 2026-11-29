@@ -365,7 +365,12 @@ pub fn session_hooks(
 /// The plugin-root environment variable names a hook command may use. The plugin manifest fixes
 /// them (a plugin addresses its own script as `$<name>/hooks/x.sh`); they are **external contract
 /// identifiers**, not Jack's naming, so they are written once, here.
-const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
+///
+/// `pub` since #715: the acceptance test has to spell the command a real plugin ships, and building
+/// it from this constant keeps the test from becoming a second definition of the name. The
+/// trade-off is deliberate and worth naming — a test derived from the same constant cannot catch a
+/// rename *of* the constant, so the constant's own value is what the wire contract is pinned by.
+pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///

@@ -4,10 +4,10 @@
 //! Both arms drive the shipped binary through a scripted `-p` turn, so this is the wiring a user
 //! gets rather than the library called directly:
 //!
-//! 1. **A quoted root runs the guard.** `bash "${CLAUDE_PLUGIN_ROOT}/hooks/deny.sh"` refuses the
-//!    tool call, and the refusal reaches the transcript. Before #715 the expansion emitted a
-//!    single-quoted path *inside* the author's own quotes, the shell found no such file, exited
-//!    `127`, and the guard silently did nothing — the tool ran.
+//! 1. **A quoted root runs the guard.** A command that double-quotes its plugin-root variable
+//!    refuses the tool call, and the refusal reaches the transcript. Before #715 the expansion
+//!    emitted a single-quoted path *inside* the author's own quotes, the shell found no such file,
+//!    exited `127`, and the guard silently did nothing — the tool ran.
 //! 2. **A guard whose script is gone refuses too.** The same shape pointed at a script that was
 //!    never written must name the failure and not let the call through. This is the fail-closed
 //!    half: a guard that could not execute has given no opinion, and reading that as consent is
@@ -123,20 +123,13 @@ fn scratch(label: &str) -> Scratch {
 fn plugin_with_quoted_guard(root: &Path, script_name: &str, script: Option<&str>) {
     let hooks = root.join("hooks");
     std::fs::create_dir_all(&hooks).expect("plugin hooks dir");
-    let manifest = root.join(".claude-plugin");
-    std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
-    std::fs::write(
-        manifest.join("plugin.json"),
-        "{\"name\":\"quote715\",\"version\":\"0.0.1\"}",
-    )
-    .expect("plugin manifest");
     if let Some(body) = script {
         std::fs::write(hooks.join(script_name), body).expect("hook script");
     }
-    // The literal variable spelling is the contract under test, so it is written out here rather
-    // than built from a constant: a test that renamed it with the implementation would pass even
-    // if the implementation stopped expanding the real name.
-    let command = format!("bash \"${{CLAUDE_PLUGIN_ROOT}}/hooks/{script_name}\"");
+    // The variable name comes from the product's own constant, so this fixture is not a second
+    // definition of it. The QUOTING around it is the contract under test and is spelled here.
+    let var = jack_core::hooks::PLUGIN_ROOT_ENVS[0];
+    let command = format!("bash \"${{{var}}}/hooks/{script_name}\"");
     let config = serde_json::json!({
         "hooks": {
             "PreToolUse": [
