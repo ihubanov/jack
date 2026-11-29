@@ -327,3 +327,60 @@ fn a_doubled_slash_is_model_bound_and_not_a_lookup() {
     );
     std::fs::remove_dir_all(&home).ok();
 }
+
+/// #638 — the acceptance's binary witness: a DEEP task runs more than one execute round.
+///
+/// Driven through `--dump-orchestrate` rather than a `-p` turn so the block is produced without a
+/// backend (the wrapped prompt is not echoed by `-p`), against a scratch cwd the test controls.
+/// The request carries two distinct searchable words, so the plan expands to two rounds; a
+/// single-word request must keep the observed three-step shape, which is asserted alongside so the
+/// pipeline is not simply always deep.
+#[test]
+fn orchestrate_plans_and_executes_more_than_one_round_for_a_deep_task() {
+    let home = scratch("deep-rounds");
+    std::fs::write(home.join("alpha.rs"), "gateway\nprovenance\n").expect("write alpha");
+
+    let (code, stdout, stderr) = run(&home, &["--dump-orchestrate", "gateway provenance"]);
+    assert_eq!(code, 0, "stderr={stderr:?}");
+    // Two structural steps plus two execute rounds; the synthesise section is not counted.
+    assert!(
+        stdout.contains("### Search for keywords (round 2: provenance)"),
+        "a deep task must run a second execute round: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("*Executed 4 exploration steps (4 successful)*"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("alpha.rs:1: gateway"), "{stdout:?}");
+    assert!(stdout.contains("### Synthesise"), "{stdout:?}");
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
+/// The shallow contrast on the same surface: one searchable word means one round and the observed
+/// three-step block, so `--dump-orchestrate` reports the pipeline honestly rather than always
+/// expanding.
+#[test]
+fn orchestrate_keeps_one_round_for_a_shallow_task() {
+    let home = scratch("shallow-rounds");
+    std::fs::write(home.join("alpha.rs"), "needle\n").expect("write alpha");
+
+    let (code, stdout, stderr) = run(&home, &["--dump-orchestrate", "find needle"]);
+    assert_eq!(code, 0, "stderr={stderr:?}");
+    assert!(
+        stdout.contains("*Executed 3 exploration steps (3 successful)*"),
+        "{stdout:?}"
+    );
+    // The heading itself must be the bare observed title — `!contains("round 2")` alone would also
+    // pass if a FILE's text said "round 2", so assert the heading prefix and its absence.
+    assert!(
+        stdout.contains("### Search for keywords\n"),
+        "the single round keeps the observed bare title: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("### Search for keywords (round"),
+        "a shallow request must not number its only round: {stdout:?}"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+}

@@ -244,7 +244,7 @@ pub use agent::{
     SHELL_REPORT_MARKER,
 };
 pub use agents::{
-    agent_tool_definition, agent_type_line, agent_types_reminder_message,
+    agent_tool_definition, agent_type_line, agent_type_refusal, agent_types_reminder_message,
     agent_types_reminder_text, agent_types_reminder_text_with_plugins, agent_types_section,
     agent_types_section_for, agent_types_section_with_plugins, ensure_agent_types_reminder,
     ensure_agent_types_reminder_with, is_agent_types_reminder, is_read_only_subagent,

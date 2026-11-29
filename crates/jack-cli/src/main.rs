@@ -649,6 +649,12 @@ struct Cli {
     #[arg(long = "dump-commands", hide = true)]
     dump_commands: bool,
 
+    // Jack's own test surface (#638): print the `/orchestrate <args>` expansion for the cwd without
+    // a backend, so a test can observe the plan/execute rounds deterministically. Hidden.
+    /// Print the `/orchestrate <args>` block the cwd would produce.
+    #[arg(long = "dump-orchestrate", hide = true)]
+    dump_orchestrate: Option<String>,
+
     // Jack's own test surface (#282): list the `output-styles/*.md` payload of each `--plugin-dir`
     // root. Accounting only — selection is not observed. Hidden.
     /// List the output styles each plugin directory contributes.
@@ -1753,6 +1759,11 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_commands {
         return dump::dump_commands(cli.json, &roots);
+    }
+    if let Some(args) = &cli.dump_orchestrate {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        println!("{}", orchestrate::expand(args, &cwd));
+        return ExitCode::SUCCESS;
     }
     if cli.dump_output_styles {
         return dump::dump_output_styles(cli.json, &roots);
