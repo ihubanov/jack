@@ -748,24 +748,29 @@ impl Inner {
                     return repeated.then_some(Trigger::LoopNoProgress);
                 }
                 let canonical = crate::companion_identity::canonical(name, input);
-                // Adjacency is recorded EVERY call, whatever fires below: it is what tells a repeat
-                // that interrupted a run apart from one that did not.
+                // Adjacency is recorded EVERY call: an input-less call and the repeat arms below
+                // still need the previous signature, whichever branch fires.
                 let sig = signature(name);
                 let adjacent = self.last_sig == Some(sig);
                 self.last_sig = Some(sig);
                 let waste = self.identity.note(name, &canonical);
                 match waste {
-                    // A re-read of an unwritten path is T2's outright, adjacent or not — that is
-                    // the whole reason the identity exists, and the file is the same file.
                     Some(crate::companion_identity::Waste::Reread { .. }) => {
-                        Some(Trigger::LoopNoProgress)
+                        // A re-read of a tool that has ALREADY failed is T1's, not T2's. Both are
+                        // true at once — the call is a re-read *and* the tool's second failure — but
+                        // T1 only learns of it on the RESULT, a step later than this call, so
+                        // claiming it here spends the turn's steer and leaves T1's escalation (S4)
+                        // with its own slot already taken: interrupts fell to 0 and the copy got an
+                        // advise for the one thing an interrupt exists for.
+                        //
+                        // Nothing is lost by deferring: the result immediately below reaches the
+                        // tool's second failure, so T1 fires on the same evidence, one step later
+                        // and with the louder action.
+                        let already_failed = self.failures.get(name).is_some_and(|n| *n >= 1);
+                        (!already_failed).then_some(Trigger::LoopNoProgress)
                     }
-                    // A repeat keeps the OLD adjacency rule. T1 fires on the *result*, so on the
-                    // second of two failing calls T2 would otherwise claim the call first, spend
-                    // the turn's steer, and leave T1's escalation (S4) with nothing to escalate —
-                    // it degraded to an advise and the copy was told the same thing twice. With
-                    // a different call in between (the T1 arms deliberately put one there) the
-                    // repeat is not adjacent and the result handler keeps it.
+                    // A repeat keeps the OLD adjacency rule: T1 fires on the result, so on the second
+                    // of two failing calls a non-adjacent repeat must not pre-claim the slot either.
                     Some(_) => adjacent.then_some(Trigger::LoopNoProgress),
                     None => None,
                 }
