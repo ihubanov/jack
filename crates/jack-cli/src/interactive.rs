@@ -5336,6 +5336,16 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                 echo(&composer);
                             }
                         }
+                        // #178 site 2: `ctrl+a` is readline's `beginning-of-line`, the chord a
+                        // herdr-web client presses to open the entry. Unlike `Home` it keeps that
+                        // meaning on an empty composer instead of scrolling the transcript, so a
+                        // pane-driven press is never a surprise view change; at column 0 it is a
+                        // no-op. It is the movement partner of `ctrl+u` (`DeleteToLineStart`,
+                        // #530) and uses the same line-start walk.
+                        Some(ComposerKey::LineStart) => {
+                            composer.line_start();
+                            echo(&composer);
+                        }
                         Some(ComposerKey::EndOrScrollTail) => {
                             if composer.is_empty() {
                                 on_scroll(ScrollCmd::End);

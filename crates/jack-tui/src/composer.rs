@@ -260,6 +260,18 @@ impl Composer {
         self.caret = 0;
     }
 
+    /// Move the caret to the start of its physical LINE (`Ctrl-A`, readline's `beginning-of-line`).
+    ///
+    /// Distinct from [`Composer::home`], which is offset 0 of the WHOLE buffer: on a multiline
+    /// draft `home` jumps above the caret's own line. Same walk as
+    /// [`Composer::kill_to_line_start`] — `line_col`'s column IS the distance back to the line
+    /// start — so the two chords agree about where the line begins, and `ctrl+u` at column 0
+    /// matches `ctrl+a` being a no-op there.
+    pub fn line_start(&mut self) {
+        let (_, col) = self.line_col();
+        self.caret -= col;
+    }
+
     /// Move the caret to the end of the line.
     pub fn end(&mut self) {
         self.caret = self.len();
@@ -410,6 +422,35 @@ mod tests {
         assert_eq!(c.caret(), 0);
         c.end();
         assert_eq!(c.caret(), 5);
+    }
+
+    /// #178 site 2: `ctrl+a` is readline's `beginning-of-line`. Same trap as the `ctrl+u` kill test
+    /// above — [`Composer::home`] is offset 0 of the WHOLE buffer, so on a multiline draft the
+    /// movement must stop at the caret's own line start, not jump above it.
+    #[test]
+    fn line_start_stops_at_the_current_line_not_the_buffer() {
+        let mut c = Composer::new();
+        c.set("one\ntwo\nthree");
+        c.home();
+        for _ in 0..6 {
+            c.move_right(); // past "one\n" (4) and into "two" (col 2)
+        }
+        assert_eq!(c.line_col(), (1, 2));
+        c.line_start();
+        assert_eq!(c.line_col(), (1, 0), "the caret is at the start of line 1");
+        assert_eq!(c.caret(), 4, "line 1 start is offset 4, NOT offset 0");
+        assert_eq!(c.text(), "one\ntwo\nthree", "a move changes no text");
+
+        // At column 0 it is a no-op, matching `ctrl+u` having nothing to kill there.
+        c.line_start();
+        assert_eq!(c.caret(), 4);
+
+        // It also agrees with the kill: whatever `line_start` reaches, `kill_to_line_start`
+        // empties. One walk, so the two chords cannot drift apart.
+        c.move_right();
+        c.move_right();
+        c.line_start();
+        assert_eq!(c.caret(), 4);
     }
 
     #[test]

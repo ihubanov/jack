@@ -188,6 +188,17 @@ impl Key {
     pub const BACKSPACE: Self = Self::plain(KeyCode::Backspace);
     /// Delete — delete under the caret (#289, T-48).
     pub const DELETE: Self = Self::plain(KeyCode::Delete);
+    /// Ctrl+A — the start of the caret's line (`beginning-of-line`), and the keystroke a
+    /// herdr-web client presses to open the composer entry (#178, site 2 of 6).
+    ///
+    /// This is readline's `beginning-of-line`, not an entry toggle: readline's `Ctrl-A` was the
+    /// one keystroke the herdr harness could rely on, and its pane-driving script presses it
+    /// before typing. Binding it to a movement (instead of leaving it to the raw fall-through,
+    /// which swallows every unbound ctrl character) is what makes the chord do the thing the
+    /// convention already means, without inventing a second, Jack-only meaning for it.
+    ///
+    /// At column 0 it is a no-op, so a reflex press on a fresh line surprises nobody.
+    pub const CTRL_A: Self = Self::ctrl_char('a');
     /// Ctrl+C — interrupt a running turn (§9.5/§10); double-press to exit on an idle composer.
     pub const CTRL_C: Self = Self::ctrl_char('c');
     /// Ctrl+D — exit on an empty composer (§9.5/§10).
@@ -489,6 +500,14 @@ pub enum ComposerKey {
     NextEntryOrScrollDown,
     /// `Home` — the start of the caret's line while editing, the top of the transcript while empty.
     HomeOrScrollTop,
+    /// `Ctrl-A` — the start of the caret's line, always, with no transcript meaning (#178, site 2).
+    ///
+    /// Distinct from [`ComposerKey::HomeOrScrollTop`] on purpose: `Home` on an empty composer is
+    /// the transcript's top, which is useful and must not move, whereas `Ctrl-A` is the chord a
+    /// herdr client presses to put the caret at the line start mid-entry — so it keeps its
+    /// readline meaning whatever the composer holds, and an empty-composer press is a no-op
+    /// rather than a scroll.
+    LineStart,
     /// `End` — the end of the caret's line while editing, the tail of the transcript while empty.
     EndOrScrollTail,
     /// `ctrl+End` — the live tail from anywhere, even mid-edit (#343).
@@ -539,6 +558,7 @@ impl ComposerKey {
                 Some(Self::NextEntryOrScrollDown)
             }
             "home-or-scroll-top" | "home_or_scroll_top" => Some(Self::HomeOrScrollTop),
+            "line-start" | "line_start" => Some(Self::LineStart),
             "end-or-scroll-tail" | "end_or_scroll_tail" => Some(Self::EndOrScrollTail),
             "scroll-tail" | "scroll_tail" => Some(Self::ScrollTail),
             "scroll-page-up" | "scroll_page_up" => Some(Self::ScrollPageUp),
@@ -706,6 +726,10 @@ impl Keymap {
                 (Key::CTRL_C, ComposerKey::InterruptExit),
                 (Key::CTRL_D, ComposerKey::ExitIfEmpty),
                 (Key::CTRL_Q, ComposerKey::Exit),
+                // #178 site 2: the chord a herdr-web client presses to reach the start of the
+                // entry. It takes the chord from nothing — no composer action claims `ctrl+a` —
+                // and it is not on the `Ctrl-C`/`Ctrl-D` policy paths.
+                (Key::CTRL_A, ComposerKey::LineStart),
                 (Key::SHIFT_TAB, ComposerKey::CycleMode),
                 (Key::CTRL_O, ComposerKey::ToggleTranscript),
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
@@ -1220,6 +1244,46 @@ mod tests {
         );
         assert_eq!(Key::parse("ctrl+u"), Some(Key::CTRL_U));
         assert_eq!(Key::CTRL_U.label(), "^U");
+    }
+
+    /// #178 site 2: `ctrl+a` is readline's `beginning-of-line` — the chord a herdr-web client
+    /// presses to open the entry. Before this it was unbound, and an unbound ctrl character is
+    /// SWALLOWED by the reader's raw fall-through, so the keystroke did nothing at all.
+    ///
+    /// The chord must be free (no composer action claimed it), must not sit on the
+    /// `Ctrl-C`/`Ctrl-D` policy paths, and must be a composer action only — never a dialog one,
+    /// since a dialog owns the keyboard while open.
+    #[test]
+    fn ctrl_a_moves_to_the_line_start() {
+        assert_eq!(composer_key(Key::CTRL_A), Some(ComposerKey::LineStart));
+        assert_eq!(dialog_key(Key::CTRL_A), None, "a dialog never sees it");
+        // The policy paths keep their own actions: binding this one moved nothing.
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        assert_eq!(composer_key(Key::CTRL_D), Some(ComposerKey::ExitIfEmpty));
+        // `Home` keeps its own dual action — `ctrl+a` must not have taken it.
+        assert_eq!(composer_key(Key::HOME), Some(ComposerKey::HomeOrScrollTop));
+        assert_eq!(
+            composer_key(Key::CTRL_U),
+            Some(ComposerKey::DeleteToLineStart),
+            "the movement partner stays put"
+        );
+        // Exactly one action owns the chord, and the action owns exactly one key.
+        let km = Keymap::defaults();
+        assert_eq!(
+            km.composer_bindings(ComposerKey::LineStart),
+            vec![Key::CTRL_A]
+        );
+        // Parsable as a settings override, under the action name the docs use.
+        assert_eq!(
+            ComposerKey::parse("line-start"),
+            Some(ComposerKey::LineStart)
+        );
+        assert_eq!(
+            ComposerKey::parse("line_start"),
+            Some(ComposerKey::LineStart)
+        );
+        assert_eq!(Key::parse("ctrl+a"), Some(Key::CTRL_A));
+        assert_eq!(Key::CTRL_A.label(), "^A");
     }
 
     /// T-24: `ctrl+r` collapses/expands the rendered thinking block on the composer, and nothing

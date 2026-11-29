@@ -15173,3 +15173,42 @@ fn gate113_a_plain_prefix_line_is_submitted_verbatim() {
         "a non-envelope line must pass through untouched: {line}"
     );
 }
+
+/// GATE 114 (#178, site 2 of 6) — `ctrl+a` (`0x01`) is the entry chord, and it is reachable.
+///
+/// A herdr-web client drives the composer by pressing `ctrl+a` and then typing. Jack had no
+/// `ctrl+a` binding anywhere, and — the part that hid it — the reader's raw fall-through SWALLOWS
+/// every unbound ctrl character (`if !ctrl`), so the byte arrived and did nothing: no error, no
+/// echo, no move. Gates 112/113 could not see it because they drive the unwrap by raw text.
+///
+/// The keystroke is readline's `beginning-of-line`. Proved by effect, not by introspecting the
+/// table: type `world`, press `0x01`, type `X`, and `X` must land BEFORE `world`. Swallowed, `X`
+/// would append. Shown failing first: before the binding the composer read `worldX`.
+#[test]
+fn gate114_ctrl_a_moves_the_caret_to_the_line_start() {
+    let _serial = pty_lock();
+    let home = private_home("178-ctrl-a");
+    let sess = boot_home(&home);
+
+    sess.send(b"world");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("world")),
+        "the seed text never reached the composer; composer = {:?}",
+        sess.composer_row()
+    );
+
+    // The control byte a herdr client writes. Not `Key` introspection — the real bytes.
+    sess.send(b"\x01");
+    sess.send(b"X");
+
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("Xworld")),
+        "ctrl+a did not move the caret to the line start — it was swallowed; composer = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.composer_row().contains("worldX"),
+        "the character must land BEFORE the seed text, not after it: {:?}",
+        sess.composer_row()
+    );
+}
