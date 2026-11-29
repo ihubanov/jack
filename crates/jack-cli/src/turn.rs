@@ -1725,6 +1725,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             if let Some(write) = lesson_write {
                 eprintln!("reasoning agent: {}", write.as_str());
             }
+            // #714: the dense tier's counters, once per session and only when the switch is on. Same
+            // contract as the interactive host's: `None` with the switch off, so the default costs no
+            // line rather than a row of zeroes reading as a tier that ran and did nothing. Logged
+            // before the `#661` total line below, because that one is meant to be the last line this
+            // driver writes.
+            prep.dense_exit.emit_once(prep.dense_exit_store.dense_exit_summary());
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
@@ -2376,6 +2382,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             eprintln!("reasoning agent: {}", write.as_str());
         }
     }
+    // #714: the dense tier's counters, once per session and only when the switch is on. Same
+    // contract as the other two drivers. This is the path the benchmark takes, so the line has to be
+    // here or the arm's own runs would be the one place it never appears.
+    prep.dense_exit.emit_once(prep.dense_exit_store.dense_exit_summary());
     if relay_abandoned {
         ExitCode::from(1)
     } else {
@@ -2979,6 +2989,13 @@ struct Prepared {
     /// deferred selector, the active-thread tier and the reply-language guard use, so the session
     /// still runs one Hunch child rather than one for this feature.
     cwd_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #714: the once-per-session guard for the dense exit line, and the store handle its summary is
+    /// read from. `agent` owns the store, so the driver cannot reach it any other way.
+    ///
+    /// The `Arc` guard is held (not consumed) so a driver reaching the session end twice emits one
+    /// line; see [`jack_core::dynmem::DenseExitLine`].
+    dense_exit: Arc<jack_core::dynmem::DenseExitLine>,
+    dense_exit_store: jack_core::dynmem::DynmemStore,
     /// #604 stage 4: this session's scratch directory, removed when this value drops.
     ///
     /// Armed here — not in each driver — because `Prepared` is exactly what a *started* session
@@ -3662,6 +3679,13 @@ async fn prepare(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    // #714: the dense tier's counters, reported ONCE at session end. A clone of the store handle is
+    // kept because `dynmem` itself is moved into the agent's builder below (`with_dynmem_store`,
+    // which leaves the handle with the agent). The handle is cheap to clone — its state is behind
+    // `Arc`s — and the once-guard lives beside it, so an exit path that reaches the session end twice
+    // still emits one line.
+    let dense_exit = Arc::new(jack_core::dynmem::DenseExitLine::default());
+    let dense_exit_store = dynmem.clone();
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
@@ -3998,6 +4022,10 @@ async fn prepare(
         // one) is what keeps the arm-then-hand-off a single guard: two guards would remove the
         // same path twice, which is harmless but would make "armed once" untrue.
         _scratch: scratch,
+        // #714: the once-per-session guard and the handle its line is read from, moved to the driver
+        // so the session end can report the dense tier's counters after `agent` owns the store.
+        dense_exit,
+        dense_exit_store,
     })
 }
 
