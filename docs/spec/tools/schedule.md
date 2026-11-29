@@ -42,7 +42,9 @@ One tool, three actions, one schema:
 never a silently chosen default. A blank prompt is refused at `add` because it would fire an empty
 turn later, where the fault is harder to attribute.
 
-`add` reports the assigned id and the fire time; `list` renders one line per schedule and the words
+`add` reports the assigned id and the fire time — and, for a bounded row, the cap and the expiry
+**as stored**, never as asked, so the report and the store cannot disagree; `list` renders one line
+per schedule and the words
 `no schedules` for an empty store (never a bare `[]`, so "nothing scheduled" cannot be read as "the
 call failed"); `remove` returns the removed prompt. Removing an unknown id is an **error naming the
 ids that do exist**, because a stale id carried in an old fired prompt otherwise does nothing.

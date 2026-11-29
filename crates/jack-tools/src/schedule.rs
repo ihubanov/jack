@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use crate::schedule_store::{self, MAX_MAX_FIRES, MIN_EVERY_MINUTES, MIN_EXPIRY_MINUTES};
+use crate::schedule_store::{self, MAX_MAX_FIRES, MIN_EVERY_MINUTES};
 use crate::{Outcome, Tool, ToolContext};
 
 /// The pinned one-line description. Its first line is what the self-map records as the summary.
@@ -255,9 +255,9 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
             ));
         }
     }
-    // Clamped, not refused: an expiry short of the interval is stretched to the floor, and the
-    // report names the value actually stored rather than the one asked for.
-    let expiring = expires.map(|minutes| minutes.max(MIN_EXPIRY_MINUTES).to_string() + "m");
+    // The expiry is CLAMPED by the store, not here: it is stretched to the first fire and clipped
+    // to the cap, and the report below names the instant actually STORED rather than the one asked
+    // for, so the two can never disagree.
     match schedule_store::add(
         home,
         prompt.to_string(),
@@ -278,8 +278,14 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
             if let Some(cap) = stored.max_fires {
                 said.push_str(&format!(", up to {cap} times"));
             }
-            if let Some(when) = expiring {
-                said.push_str(&format!(", expiring {when} after the first fire"));
+            // From the STORED instant, not the minutes asked: the store stretches an expiry to the
+            // first fire and clips it to the cap, so the two can differ and the report must not.
+            if let Some(at) = stored.expires_at_ms {
+                let _ = expiring;
+                said.push_str(&format!(
+                    ", expiring {}m after the first fire",
+                    (at.saturating_sub(now)) / 60_000
+                ));
             }
             Outcome::ok_with_data(
                 said,
@@ -514,6 +520,36 @@ mod tests {
             )
             .await;
         assert!(ok_text(&low).contains("up to 2 times"), "{}", ok_text(&low));
+    }
+
+    /// The reported expiry is the STORED one, not the one asked for. A window shorter than the
+    /// period is stretched by the store to just past the first fire, so echoing the asked minutes
+    /// would name a bound the row does not have — the report and the store must agree.
+    #[tokio::test]
+    async fn schedule_reports_the_stored_expiry_not_the_short_one_asked_for() {
+        let home = scratch("expiry-short");
+        let tool = ScheduleTool::with_config_home(&home);
+        // One minute's expiry on a five-minute period: the first fire is at 5, so the stored bound
+        // is stretched past it and the report must say so rather than "1m".
+        let now = schedule_store::now_ms();
+        let added = tool
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5,"expiresInMinutes":1}),
+                &ctx(),
+            )
+            .await;
+        let said = ok_text(&added);
+        let stored = added["data"]["expires_at_ms"].as_u64().expect("stored expiry");
+        let next = added["data"]["next_fire_ms"].as_u64().expect("next fire");
+        assert!(
+            stored > next,
+            "the expiry must clear the first fire: {said}"
+        );
+        assert!(
+            said.contains(&format!("expiring {}m", (stored - now) / 60_000)),
+            "the report must name the stored window, not the asked one: {said}"
+        );
+        assert!(!said.contains("expiring 1m"), "asked value leaked: {said}");
     }
 
     /// An expiry is reported and shown in the list, so a bounded wake is inspectable rather than
