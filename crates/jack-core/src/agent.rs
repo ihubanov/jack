@@ -5695,6 +5695,7 @@ impl Agent {
             // is known; the rollback's own site knows only that the reply was an `EndTurn`.
             if !calls.is_empty() {
                 if let Some(desk) = self.companion_steer.as_ref() {
+                    desk.settle();
                     desk.commit_interrupt();
                 }
             }
@@ -6417,6 +6418,10 @@ impl Agent {
             // answer, and its interrupt stands. Unarmed, this is one `Option` short-circuit.
             if let Some(desk) = self.companion_steer.as_ref() {
                 if matches!(outcome, TurnOutcome::EndTurn | TurnOutcome::ChildBound(_)) {
+                    // First let a take that raced this reply show up: the other failure CI caught
+                    // was the rollback arriving before its own take, leaving `interrupt_pending`
+                    // false and an interrupt counted for nothing (`SteerDesk::settle`).
+                    desk.settle();
                     desk.roll_back_interrupt();
                 }
             }
@@ -8058,6 +8063,10 @@ impl Agent {
         let Some(desk) = &self.companion_steer else {
             return;
         };
+        // The escalation is judged on the bus's consumer thread and, at the answer, the seam can
+        // run BEFORE that judgement lands (see `roll_back_interrupt`). Without this the take reads
+        // an empty queue and returns `None` for a firing that did happen.
+        desk.settle();
         let Some((target, note)) = desk.take_interrupt() else {
             return;
         };
