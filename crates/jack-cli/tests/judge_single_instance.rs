@@ -31,8 +31,8 @@
 mod common;
 
 use common::{pid_alive, write_executable, StubChild};
-use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -737,7 +737,8 @@ fn base_command(
         // #716: the node stand-in defaults to the shared :8097, so two fixtures running at once
         // fight for it and the loser's Jack talks to the winner's node. A per-test port removes the
         // sharing; the stub publishes what it bound, and the sentinel records that.
-        .env("REST_ADDR", format!("127.0.0.1:{}", free_port()))        .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
+        .env("REST_ADDR", format!("127.0.0.1:{}", free_port()))
+        .env("JUDGE_TEST_LAUNCH_RECORD", dir.join("judge-launches.txt"))
         // #522: the stand-in records a `judge-download` at boot when THIS install's store lacks
         // the pinned manifest/blobs — SAGE's own EnsureJudgeModel pull. A seeded first start must
         // never produce that line.
@@ -2526,15 +2527,9 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
     write_judge_store(&source, Some("a different store must not overwrite this"));
 
     let mut jack = StubChild::new(
-        base_command(
-            &dir,
-            "jack-seed-noop.err",
-            &routes,
-            &env_record,
-            &embed_url,
-        )
-        .spawn()
-        .expect("spawn jack"),
+        base_command(&dir, "jack-seed-noop.err", &routes, &env_record, &embed_url)
+            .spawn()
+            .expect("spawn jack"),
     );
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-noop.err"]);
 

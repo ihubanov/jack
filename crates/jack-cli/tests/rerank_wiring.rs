@@ -43,8 +43,8 @@
 mod common;
 
 use common::{write_executable, StubChild};
-use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
