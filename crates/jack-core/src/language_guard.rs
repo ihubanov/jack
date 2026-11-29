@@ -65,7 +65,9 @@ pub fn live_stats() -> Option<GuardStats> {
         Arc::clone(live.as_ref()?)
     };
     // Bound, not inlined: the guard is a temporary that would otherwise outlive `handle`.
-    let stats = *handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stats = *handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(stats)
 }
 
@@ -663,7 +665,12 @@ mod tests {
     /// The session-language shape: the configured script wins, and `user_text` is then only judge
     /// context rather than the baseline the script ratio is measured against.
     fn session_verdict(answer: Option<f64>, session: char, reply: &str) -> Verdict {
-        check_reply(&StubJudge { answer }, Some(session), "Deploy the fix now.", reply)
+        check_reply(
+            &StubJudge { answer },
+            Some(session),
+            "Deploy the fix now.",
+            reply,
+        )
     }
 
     /// The reopened #710 exactly: the session is ENGLISH and its late reply is Chinese, while the
@@ -810,7 +817,10 @@ mod tests {
         let user = "Deploy the fix now.";
         // One borrowed word in a mostly-English sentence is well under the threshold.
         let share = foreign_share(user, "The fix is installed; the log says Поправката.").unwrap();
-        assert!(share > 0.0 && share < FOREIGN_SHARE_CATCH, "share was {share}");
+        assert!(
+            share > 0.0 && share < FOREIGN_SHARE_CATCH,
+            "share was {share}"
+        );
         // A whole reply that switched is at the top of the scale.
         assert_eq!(foreign_share(user, "修复已部署。"), Some(1.0));
         // Nothing to divide: no user text, and a reply with no prose letters.
@@ -978,7 +988,10 @@ mod tests {
         register_live_stats(Arc::clone(&tally));
         assert_eq!(live_stats().map(|s| s.checked), Some(4));
         // Writing through the shared handle moves the reader too: it is one counter, not a copy.
-        tally.lock().unwrap_or_else(std::sync::PoisonError::into_inner).checked = 5;
+        tally
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .checked = 5;
         assert_eq!(live_stats().map(|s| s.checked), Some(5));
         clear_live_stats();
         assert!(live_stats().is_none(), "clearing hides it again");

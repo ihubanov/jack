@@ -2188,7 +2188,11 @@ mod tests {
     fn a_caught_and_regenerated_drift_warns() {
         let check = language_drift(Some(drift(4, 1, 0)));
         assert_eq!(check.level, Level::Warn);
-        assert!(check.evidence.contains("caught and regenerated"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("caught and regenerated"),
+            "{}",
+            check.evidence
+        );
         assert!(
             check.evidence.contains("redos=1"),
             "the counters are the evidence: {}",
@@ -2232,7 +2236,12 @@ mod tests {
     /// Every arm names the same registry row.
     #[test]
     fn every_language_drift_arm_reports_under_its_expectation() {
-        for stats in [None, Some(drift(0, 0, 0)), Some(drift(4, 1, 0)), Some(drift(6, 1, 1))] {
+        for stats in [
+            None,
+            Some(drift(0, 0, 0)),
+            Some(drift(4, 1, 0)),
+            Some(drift(6, 1, 1)),
+        ] {
             assert_eq!(
                 language_drift(stats).expectation,
                 Expectation::LanguageDrift
