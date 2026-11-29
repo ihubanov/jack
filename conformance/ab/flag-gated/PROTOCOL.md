@@ -142,8 +142,24 @@ a result and is not scored.
 
 ## 7. Scoring, and the stopping rule
 
-`score --thresholds thresholds/companion.json` (pre-registered; `primary: advises`, `steers` floor
-1.0 as a guard, `min_n=3`, every count metric `type: score` → exact Mann-Whitney U).
+`score --thresholds thresholds/companion.json` (pre-registered; `primary: advises`, `steers` and
+`interrupts` floors of 1.0 as guards, `min_n=3`, every count metric `type: score` → exact
+Mann-Whitney U).
+
+The `primary` in that file is `advises`, which is a STAND-IN, not a demotion of passes: a count arm
+cannot grade a pass rate it never measures, so §1's order stands unamended behind it (§1's
+falsifier 2 is exactly this — H3 holding while H1 does not is a KILL). The pass arm runs after and
+is reported on its own (§10); nothing here may be read as the exit criterion being met.
+
+Both guarded floors are 1.0 for a FIXTURE reason, not a model one: the fixture plants the whole
+condition of T1 in every session, and S4's escalation is the second firing of that same condition,
+so a zero on either means a wire is broken rather than that the model behaved differently. Neither
+floor is 2, because one action per trigger per turn is the rule.
+
+`advises` is the primary and not `steers` because the two are not symmetric under that one-action
+rule (§9.4): T3's first firing IS an advise, and any second action in a turn is downgraded to one,
+so a correct run can fire T1 after T3 and read `advises`-only. A primary on `steers` would fail
+exactly that run.
 
 The H2 rows (`wall_s_on_passed`, `rounds_on_passed`, and each with `_top3_excluded`) are
 **descriptive**: they are a subset's means over pairs that already passed, so they carry a
