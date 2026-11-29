@@ -531,6 +531,7 @@ mod tests {
             headers: None,
             prompt: prompt.map(str::to_owned),
             timeout,
+            probe_paths: Vec::new(),
         }
     }
 

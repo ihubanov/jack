@@ -152,6 +152,19 @@ pub struct Hook {
     /// Optional timeout in **seconds** (§1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// The **absolute paths this command addresses through the plugin root**, filled in by whoever
+    /// expanded the root (`jack_core::hooks::merge_plugin_hooks`) and empty otherwise.
+    ///
+    /// A plugin hook whose script is not there cannot run at all, and until #715 the failure looked
+    /// like an ordinary `Failed` — a notice, i.e. a passing guard. Keeping the words here (rather
+    /// than re-parsing the command later) lets [`unrunnable_hooks`] check the very paths the command
+    /// will open, and lets a caller report them at startup, before the first tool call.
+    ///
+    /// Expansion single-quotes each path, so a whitespace split of the command would be ambiguous;
+    /// this is the unambiguous record of the same words. It is **not** serialized: the field is
+    /// derived from the command, and a round-trip through JSON passes the unexpanded text anyway.
+    #[serde(skip)]
+    pub probe_paths: Vec<std::path::PathBuf>,
 }
 
 /// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
@@ -682,10 +695,21 @@ pub enum HookOutcome {
         /// Why it was skipped.
         reason: String,
     },
-    /// The hook **failed** (spawn error, a non-zero exit **other than `2`**, or a timeout) —
-    /// warn, do not block.
+    /// The hook **failed**: it ran and came back with a non-zero exit **other than `2`** (whose
+    /// stderr names the cause), or it timed out — warn, do not block. It came back at all, so this
+    /// stays on the measured fail-open side (§8.1).
     Failed {
         /// Why it failed.
+        reason: String,
+    },
+    /// The hook **could not run at all** — a spawn error, or the shell's `command not found` /
+    /// `not executable` exits `127` and `126`. Distinct from [`Self::Failed`] because there is no
+    /// hook answer at all, only the absence of one: a guard whose script is missing reports `127`,
+    /// and letting that pass silently is the #715 bug. A `PreToolUse` guard that is `Unrunnable`
+    /// therefore **fails closed** at the [`crate::PRE_TOOL_USE`] gate (see
+    /// `SubagentHookSeam::pre_tool_use_gate`), while [`Self::Failed`] stays fail-open.
+    Unrunnable {
+        /// The command, the concrete cause, and the exit code when there was one.
         reason: String,
     },
 }
@@ -695,10 +719,12 @@ pub enum HookOutcome {
 /// Every `command` hook in each matcher container that matches the payload is attempted; each
 /// result is returned in order. A `command` hook that has no `command`, exits non-zero (**other
 /// than `2`**), or times out is reported as [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — it
-/// never blocks the calling turn (plan §5). A child that exits **`2`** (or prints a deny control
-/// object) yields [`HookOutcome::Blocked`]. The caller (the turn engine) holds the payload and
-/// decides what to do with the outcomes; each command's stdout is interpreted by
-/// [`interpret_control`] into a [`HookOutcome`], but this crate never aborts a tool call itself.
+/// never blocks the calling turn (plan §5). A hook that never came back at all — a spawn error, or
+/// the shell's own `127`/`126` — is [`HookOutcome::Unrunnable`] instead (#715). A child that exits
+/// **`2`** (or prints a deny control object) yields [`HookOutcome::Blocked`]. The caller (the turn
+/// engine) holds the payload and decides what to do with the outcomes; each command's stdout is
+/// interpreted by [`interpret_control`] into a [`HookOutcome`], but this crate never aborts a tool
+/// call itself.
 ///
 /// Two kinds are **left alone rather than reported**: a `prompt`/`agent` hook (never implemented —
 /// §7/§8) yields [`HookOutcome::Skipped`], and an `http` hook is **not touched at all**, because it
@@ -839,6 +865,13 @@ fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
 /// The timeout is a parameter rather than read here so a test can drive the timeout path with a
 /// short, deterministic deadline instead of waiting on a production-length one.
 ///
+/// **Did it run at all?** Two outcomes mean it did not: a failed `spawn` (no `/bin/sh`), and the
+/// shell's own **exit `126` / `127`** — 126 is "found but not executable", 127 "not found", and
+/// both are what a hook whose script path is wrong reports (#715). They are
+/// [`HookOutcome::Unrunnable`], not `Failed`, because the caller has to tell "the guard said no
+/// trouble" apart from "the guard never spoke". The reason names the command and the offending
+/// probe path when there is one, so the operator can see WHICH script is absent.
+///
 /// **Exit-code handling — measured vs declared.** The capture measured **`exit 1`** as
 /// **fail-open**: the tool ran, so a non-zero exit that is not `2` yields [`HookOutcome::Failed`]
 /// (a warn-and-continue, never a block). Treating **exit code `2`** as **blocking** is a
@@ -878,8 +911,8 @@ fn run_one_with_timeout(
     {
         Ok(child) => child,
         Err(err) => {
-            return HookOutcome::Failed {
-                reason: format!("could not spawn hook: {err}"),
+            return HookOutcome::Unrunnable {
+                reason: format!("hook command `{command}` could not be spawned: {err}"),
             }
         }
     };
@@ -906,6 +939,28 @@ fn run_one_with_timeout(
                         text => text.to_string(),
                     };
                     HookOutcome::Blocked { reason }
+                } else if let Some(code) = status.code().filter(|code| *code == 126 || *code == 127)
+                {
+                    // #715: the shell itself never reached the script. Exit 127 is "not found",
+                    // 126 "found but not executable"; either way the hook produced no answer, so
+                    // this cannot be an ordinary fail-open failure. The static probe paths say
+                    // WHICH script is absent, which the exit code alone does not.
+                    let missing = match first_missing_probe(hook) {
+                        Some(path) => format!(" ({} does not exist)", path.display()),
+                        None => String::new(),
+                    };
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stderr = stderr.trim();
+                    let detail = if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    };
+                    HookOutcome::Unrunnable {
+                        reason: format!(
+                            "hook command `{command}` could not run: exit {code}{missing}{detail}"
+                        ),
+                    }
                 } else {
                     HookOutcome::Failed {
                         reason: format!(
@@ -962,6 +1017,70 @@ fn zero_exit_status() -> std::process::ExitStatus {
     std::process::ExitStatus::from_raw(0)
 }
 
+/// The first entry of [`Hook::probe_paths`] that is not a **readable file**, if any (#715).
+///
+/// Readability is checked by opening, not just by `is_file`: a script that exists but cannot be
+/// read is refused by the shell with `126` exactly like a missing one reports `127`, so "a file is
+/// there" alone would let that case through as a pass.
+///
+/// One definition serves both the runtime reason ([`run_one_with_timeout`]) and the startup
+/// report ([`unrunnable`]) so the two can never disagree about which path is the problem.
+fn first_missing_probe(hook: &Hook) -> Option<&std::path::Path> {
+    hook.probe_paths
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .find(|path| !path.is_file() || std::fs::File::open(path).is_err())
+}
+
+/// Why this hook **cannot run at all**, or `None` when its probe paths are all readable files
+/// (#715).
+///
+/// A `command` hook whose script is missing exits `127` and — before #715 — looked exactly like a
+/// guard that ran and had nothing to say. Checking the static probe paths catches that before the
+/// first tool call, which is what the startup warning and the vitals row print. The reason names
+/// the command and the offending path so the operator can fix the config rather than guess.
+///
+/// Only a `command` hook has paths to check, and only a command that addressed one has probe paths
+/// at all; anything else (an `http`/`prompt`/`agent` hook, or a command with no plugin root in it)
+/// is `None` — reporting those here would be a guess about a different kind's requirements.
+#[must_use]
+pub fn unrunnable(hook: &Hook) -> Option<String> {
+    if hook.kind != "command" {
+        return None;
+    }
+    let path = first_missing_probe(hook)?;
+    let command = hook.command.as_deref().unwrap_or("(no command)");
+    Some(format!(
+        "hook command `{command}` cannot run: {} does not exist",
+        path.display()
+    ))
+}
+
+/// Every hook in `config` that cannot run, one fully-formatted report per hook (#715).
+///
+/// The startup warning and the vitals row both print exactly these lines, so the two surfaces
+/// agree word for word instead of each re-deriving the sentence. Each line names the **event**, the
+/// **matcher**, the offending path and the **command** — the four things needed to find the entry
+/// in the config that produced it.
+///
+/// Only `command` hooks are counted (see [`unrunnable`]).
+#[must_use]
+pub fn unrunnable_hooks(config: &HooksConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    for (event, matchers) in &config.0 {
+        for container in matchers {
+            let matcher = container.matcher.as_deref().unwrap_or("*");
+            for hook in &container.hooks {
+                let Some(reason) = unrunnable(hook) else {
+                    continue;
+                };
+                out.push(format!("{event} [{matcher}]: {reason}"));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1122,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         let payload =
@@ -1030,6 +1150,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
@@ -1049,6 +1170,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
@@ -1068,6 +1190,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         let outcomes = run_command_hooks(&quiet, &json!({}), &dir);
@@ -1129,6 +1252,7 @@ mod tests {
             headers: None,
             prompt: None,
             timeout: Some(5),
+            probe_paths: Vec::new(),
         };
         let with_matcher = |m: Option<&str>| {
             vec![HookMatcher {
@@ -1186,6 +1310,7 @@ mod tests {
                     headers: None,
                     prompt: None,
                     timeout: None,
+                    probe_paths: Vec::new(),
                 },
                 Hook {
                     kind: "command".into(),
@@ -1194,6 +1319,7 @@ mod tests {
                     headers: None,
                     prompt: None,
                     timeout: None,
+                    probe_paths: Vec::new(),
                 },
             ],
         }];
@@ -1344,6 +1470,7 @@ mod tests {
             headers: None,
             prompt: None,
             timeout: Some(600),
+            probe_paths: Vec::new(),
         };
         let started = Instant::now();
         let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_millis(100));
@@ -1381,6 +1508,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         let outcomes = run_command_hooks(
@@ -1406,6 +1534,121 @@ mod tests {
         assert_eq!(interpret_control(r#"{"decision":"ask"}"#), None);
     }
 
+    /// #715: a hook that never came back is `Unrunnable`, not `Failed` — the distinction the whole
+    /// fail-closed arm rests on. Exit 127 is the shell's "not found"; the reason must carry the exit
+    /// code AND the probe path, or an operator is told only that something went wrong.
+    #[test]
+    fn a_missing_executed_script_is_unrunnable_not_failed() {
+        let dir = tmp();
+        let missing = dir.join("not-there-715.sh");
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some(missing.display().to_string()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(5),
+            probe_paths: vec![missing.clone()],
+        };
+        let outcome = run_command_hooks(
+            &[HookMatcher {
+                matcher: None,
+                hooks: vec![hook],
+            }],
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
+            &dir,
+        );
+        let HookOutcome::Unrunnable { reason } = &outcome[0] else {
+            panic!("a missing script must be Unrunnable, got {:?}", outcome[0]);
+        };
+        assert!(reason.contains("127"), "{reason}");
+        assert!(reason.contains("not-there-715.sh"), "{reason}");
+    }
+
+    /// The counterpart: exit 1 means the hook RAN and failed, and must stay `Failed` (fail-open).
+    #[test]
+    fn exit_one_stays_failed_and_is_not_unrunnable() {
+        let dir = tmp();
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some("exit 1".into()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(5),
+            probe_paths: Vec::new(),
+        };
+        let outcome = run_command_hooks(
+            &[HookMatcher {
+                matcher: None,
+                hooks: vec![hook],
+            }],
+            &json!({}),
+            &dir,
+        );
+        assert!(
+            matches!(outcome[0], HookOutcome::Failed { .. }),
+            "{:?}",
+            outcome[0]
+        );
+    }
+
+    /// `unrunnable` and `unrunnable_hooks` are what both jack-cli surfaces print, so the wording is
+    /// part of the contract: the report names event, matcher, path and command, and a readable file
+    /// (or a non-command kind, or a hook with no probe paths) reports nothing.
+    #[test]
+    fn unrunnable_hooks_reports_only_missing_command_paths() {
+        let dir = tmp();
+        let present = dir.join("present-715.sh");
+        std::fs::write(&present, "#!/bin/sh\nexit 0\n").unwrap();
+        let missing = dir.join("absent-715.sh");
+        let hook = |command: &std::path::Path, probe: Vec<std::path::PathBuf>| Hook {
+            kind: "command".into(),
+            command: Some(command.display().to_string()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(5),
+            probe_paths: probe,
+        };
+        let mut cfg = HooksConfig::default();
+        cfg.0.insert(
+            "PreToolUse".into(),
+            vec![
+                HookMatcher {
+                    matcher: Some("Bash".into()),
+                    hooks: vec![hook(&present, vec![present.clone()])],
+                },
+                HookMatcher {
+                    matcher: None,
+                    hooks: vec![
+                        hook(&missing, vec![missing.clone()]),
+                        // A non-command kind never reports, even with paths on it.
+                        Hook {
+                            kind: "http".into(),
+                            probe_paths: vec![missing.clone()],
+                            ..hook(&missing, Vec::new())
+                        },
+                        // Neither does a command with no plugin root in it.
+                        hook(std::path::Path::new("exit 0"), Vec::new()),
+                    ],
+                },
+            ],
+        );
+
+        let reports = unrunnable_hooks(&cfg);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let line = &reports[0];
+        assert!(line.starts_with("PreToolUse [*]:"), "{line}");
+        assert!(line.contains("absent-715.sh"), "{line}");
+        assert!(line.contains("cannot run"), "{line}");
+        assert_eq!(
+            unrunnable(&cfg.0["PreToolUse"][0].hooks[0]),
+            None,
+            "a readable file reports nothing"
+        );
+    }
+
     #[test]
     fn matcher_is_a_tool_name_filter() {
         let dir = tmp();
@@ -1418,6 +1661,7 @@ mod tests {
                 headers: None,
                 prompt: None,
                 timeout: Some(5),
+                probe_paths: Vec::new(),
             }],
         }];
         // a Bash call does not match matcher "Read" → the hook did not fire (no outcomes).
