@@ -1282,9 +1282,42 @@ impl Session {
         }
     }
 
+    /// Write EVERY byte to the pty, retrying short writes and `EINTR`.
+    ///
+    /// #718: this used to call `libc::write` ONCE and discard the return. A pty write is allowed to
+    /// come up short, so a burst past that boundary silently lost its tail — and in the
+    /// literal-send-text repro the tail is the payload's end AND the operator's Enter. A gate
+    /// built on this could not distinguish "jack ate the key" from "the harness never sent it",
+    /// which is exactly the ambiguity that made #718 hard to pin down.
+    ///
+    /// The master stays BLOCKING: the capture thread in [`Session::start`] reads the same fd with
+    /// a plain `libc::read`, and `O_NONBLOCK` there would turn its first `EAGAIN` into the end of
+    /// the capture. So a write on a full line discipline blocks with no way for this loop to bound
+    /// it; the wedge it could hide is bounded by the gate's own deadline instead. `WouldBlock` is
+    /// kept because the fd's mode is a property of this helper's caller, not of the loop.
     fn send(&self, bytes: &[u8]) {
-        unsafe {
-            libc::write(self.master, bytes.as_ptr() as *const c_void, bytes.len());
+        let mut off = 0;
+        while off < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master,
+                    bytes[off..].as_ptr() as *const c_void,
+                    bytes.len() - off,
+                )
+            };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                _ => panic!("#718: pty write failed after {off} bytes: {err}"),
+            }
         }
     }
 
