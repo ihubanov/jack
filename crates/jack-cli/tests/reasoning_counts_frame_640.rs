@@ -164,8 +164,10 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// A per-test scratch config home, trusted once so the workspace gate does not refuse the run.
 fn scratch_home(label: &str) -> PathBuf {
-    let home =
-        std::env::temp_dir().join(format!("jack-counts-frame-640-{}-{label}", std::process::id()));
+    let home = std::env::temp_dir().join(format!(
+        "jack-counts-frame-640-{}-{label}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))

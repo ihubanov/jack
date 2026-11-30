@@ -1007,6 +1007,7 @@ impl CompanionSteerCounts {
     pub fn none() -> Self {
         Self::new(0, 0, 0, 0)
     }
+}
 
 /// #721 / #640: the reasoning agent's per-run **directive** counts, as the run tallied them.
 ///
@@ -1060,7 +1061,6 @@ impl DirectiveCounts {
     pub fn none() -> Self {
         Self::new(0, 0, 0, 0, 0)
     }
-}
 }
 
 impl ResultEvent {
