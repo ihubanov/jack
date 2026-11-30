@@ -12,14 +12,63 @@ fn jack() -> Command {
 }
 
 /// A unique scratch dir under the system temp dir (no `tempfile` dep).
+///
+/// The name carries a **process-wide counter** as well as the clock (#715). It used to be
+/// `pid + SystemTime nanos` only, and on a runner whose clock is coarse enough two tests in one
+/// process computed the SAME path. `main` paid for it once: `a_bin_payload_directory_is_refused_628`
+/// and `a_docs_payload_directory_is_refused_628` both call `scratch("payload-unknown-kind")`, landed
+/// in one directory, each wrote its own unknown entry, and each then saw BOTH entries refused — one
+/// sentence per test, for one bad entry apiece (job `msrv-floor`, pipeline 12048, `left: 2 right: 1`).
+/// The counter is what makes the name unique without depending on clock resolution, which differs
+/// between a 1ns-resolution host and a paravirtualized CI runner.
 fn scratch(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("jack-cli-{name}-{}-{nanos}", std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "jack-cli-{name}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// `scratch` hands out a distinct directory per call even when many tests ask at once (#715).
+///
+/// This is the regression guard for the collision above, written so it has teeth on the machine
+/// that actually failed: it only reds where the clock is coarse enough for two calls to share a
+/// nanosecond. On a 1ns-resolution host it passes either way, which is expected — the counter, not
+/// the clock, is what the assertion depends on.
+#[test]
+fn scratch_directories_are_unique_under_concurrency_715() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    const THREADS: usize = 8;
+    const EACH: usize = 50;
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let mut handles = Vec::new();
+    for _ in 0..THREADS {
+        let seen = Arc::clone(&seen);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..EACH {
+                let dir = scratch("concurrent");
+                seen.lock().unwrap().insert(dir);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        THREADS * EACH,
+        "two scratch() calls shared a directory"
+    );
 }
 
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
