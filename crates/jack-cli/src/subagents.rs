@@ -2868,8 +2868,11 @@ mod tests {
             ) -> Result<EventStream, ProviderError> {
                 // The options must arrive INTACT, not merely arrive: a wrapper that forwarded a
                 // default would still be dropping the thinking mode the reasoning call set.
-                self.0.store(options.thinking == Some("disabled"), Ordering::SeqCst);
-                Err(ProviderError::Transport("reached the knobbed stream".into()))
+                self.0
+                    .store(options.thinking == Some("disabled"), Ordering::SeqCst);
+                Err(ProviderError::Transport(
+                    "reached the knobbed stream".into(),
+                ))
             }
         }
 
