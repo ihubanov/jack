@@ -1,0 +1,162 @@
+[
+ {
+  "created_at": "2026-10-28T18:03:09.787Z",
+  "id": 7269,
+  "ref": "ci/261-anchor-resolution-gate",
+  "sha": "336fb614f5ab4a3060dd3f21e25dd34856be172c",
+  "source": "push",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:52:47.903Z",
+  "id": 7265,
+  "ref": "harness/254-relay-wait-bound",
+  "sha": "14c6922d86d83d99a8bc603430851bf43e9a077e",
+  "source": "push",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:42:11.523Z",
+  "id": 7260,
+  "ref": "refs/merge-requests/850/head",
+  "sha": "534f20c9dfbce66168370b3c10fa6346a7fd571f",
+  "source": "merge_request_event",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:28:21.003Z",
+  "id": 7255,
+  "ref": "jack-tools/358-fold-816",
+  "sha": "1fc976555abeace378198e873a99c8316c07539c",
+  "source": "push",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:27:10.486Z",
+  "id": 7253,
+  "ref": "refs/merge-requests/848/head",
+  "sha": "3b468ffdea35fa64daf9b6ef9ae870a3ef2d1aa8",
+  "source": "merge_request_event",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:26:52.184Z",
+  "id": 7252,
+  "ref": "ci/234-change-filters",
+  "sha": "3b468ffdea35fa64daf9b6ef9ae870a3ef2d1aa8",
+  "source": "push",
+  "status": "canceled"
+ },
+ {
+  "created_at": "2026-10-28T17:24:25.284Z",
+  "id": 7251,
+  "ref": "refs/merge-requests/847/head",
+  "sha": "af26b8a322943c78da3cf479c0e30e3fef727a4e",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:24:11.030Z",
+  "id": 7250,
+  "ref": "jack-core/364-activation",
+  "sha": "af26b8a322943c78da3cf479c0e30e3fef727a4e",
+  "source": "push",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:20:16.490Z",
+  "id": 7249,
+  "ref": "spec/357-darwin-liveness",
+  "sha": "6488838fba5d6c7ef9418134a1e01b5453327a91",
+  "source": "push",
+  "status": "success"
+ },
+ {
+  "created_at": "2026-10-28T17:11:36.634Z",
+  "id": 7246,
+  "ref": "refs/merge-requests/842/head",
+  "sha": "ff0170eabad4b7145c442fb200b787a4a038e916",
+  "source": "merge_request_event",
+  "status": "success"
+ },
+ {
+  "created_at": "2026-10-28T17:09:38.050Z",
+  "id": 7245,
+  "ref": "refs/merge-requests/846/head",
+  "sha": "5d9a7c168d6a0fb18d97597765ad6947b6a5a60f",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:09:26.592Z",
+  "id": 7244,
+  "ref": "refs/merge-requests/845/head",
+  "sha": "a5e6b9a126fae8666a1636545ed820f9b0ea0dd9",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:08:11.462Z",
+  "id": 7242,
+  "ref": "refs/merge-requests/830/head",
+  "sha": "5270b1ff889fd54740df9064e777634a37dc13b9",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:07:06.263Z",
+  "id": 7241,
+  "ref": "refs/merge-requests/846/head",
+  "sha": "91e02b78fe081dcd8b5989fd1d332b8a952fc1db",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T17:00:14.755Z",
+  "id": 7240,
+  "ref": "refs/merge-requests/845/head",
+  "sha": "489ab7c6c5ffb045aad50a8eb368c6efbc29d3b7",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T16:35:32.476Z",
+  "id": 7236,
+  "ref": "refs/merge-requests/846/head",
+  "sha": "ace65ea22bb626a1daca51775ac0d530581c03c2",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T16:35:30.535Z",
+  "id": 7235,
+  "ref": "refs/merge-requests/845/head",
+  "sha": "08b235133d93b4993242eaf8ba510e3cb372ae03",
+  "source": "merge_request_event",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T16:35:17.614Z",
+  "id": 7234,
+  "ref": "jack-tools/358-tool-headers",
+  "sha": "ace65ea22bb626a1daca51775ac0d530581c03c2",
+  "source": "push",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T16:35:08.190Z",
+  "id": 7233,
+  "ref": "jack-tools/358-reasoning-fold",
+  "sha": "08b235133d93b4993242eaf8ba510e3cb372ae03",
+  "source": "push",
+  "status": "failed"
+ },
+ {
+  "created_at": "2026-10-28T16:31:32.617Z",
+  "id": 7231,
+  "ref": "main",
+  "sha": "2e43bb9dc8b85bdf4cfbf80ebcfef5f4a96bd54b",
+  "source": "push",
+  "status": "canceled"
+ }
+]
