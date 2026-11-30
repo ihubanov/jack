@@ -8206,6 +8206,9 @@ mod task_end_summary_tests {
                 applied: 2,
                 not_relevant: 1,
                 malformed: 0,
+                // #721 phase 2: one of the two applied replies needed the kind-name fallback, so
+                // the rendered line carries the subset rather than leaving it unstated.
+                mapped: 1,
             },
         };
         let line = task_end_summary(
@@ -8248,6 +8251,9 @@ mod task_end_summary_tests {
             "directives_applied=2",
             "directives_not_relevant=1",
             "directives_malformed=0",
+            // #721 phase 2: `mapped` is on the line as a SUBSET of applied — a reader that added
+            // the two would double-count a mapped reply.
+            "directives_mapped=1",
         ] {
             assert!(line.contains(field), "missing {field} in {line}");
         }
