@@ -10617,6 +10617,35 @@ fn scratch_git_repo() -> std::path::PathBuf {
     std::fs::write(repo.join("README.md"), "scratch\n").expect("seed README");
     run(&["add", "README.md"]);
     run(&["commit", "--quiet", "-m", "seed"]);
+    // #729: a SELF-CONTAINED `origin/main`, so these gates never inherit a host's git layout.
+    //
+    // What reads it: the two worktree sweeps, `gc::main_ref` and `worktree_gc::main_ref`, each try
+    // `origin/main` before `main`. The `--worktree` LAUNCH does not consult it — `Worktree` runs
+    // `git worktree add -b <branch> <path>` with no start point, so it branches from HEAD. A fixture
+    // with only a local `main` therefore left the ref the sweeps measure against absent, and a
+    // gate on such a repo could only be trusted while nothing on the host happened to supply it.
+    //
+    // The ref is WRITTEN, not published. A push to `main` is refused by the operator's `main-protect`
+    // pre-push hook, and standing up a real remote would put the gate's outcome at the mercy of a
+    // host policy it is not testing. `update-ref` creates exactly what a push leaves on the pushing
+    // side — `refs/remotes/origin/main` — with no hook, no network and no remote config; the
+    // subagents suite's own pushed-branch row establishes this technique. The gates'
+    // `remove_dir_all(&repo)` cleans it up with the rest of the fixture.
+    run(&["update-ref", "refs/remotes/origin/main", "main"]);
+    // The fixture's CONTRACT, asserted rather than assumed: if `origin/main` does not resolve, the
+    // gate built on this repo is measuring a checkout that is not the one it thinks it has.
+    let resolved = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "origin/main"])
+        .current_dir(&repo)
+        .output()
+        .expect("resolve the fixture's origin/main");
+    assert!(
+        resolved.status.success(),
+        "the #729 fixture did not supply origin/main; `git rev-parse --verify origin/main` exited \
+         {:?}: {}",
+        resolved.status.code(),
+        String::from_utf8_lossy(&resolved.stderr)
+    );
     repo
 }
 
@@ -10682,20 +10711,27 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
         branch.starts_with("jack-wt-") && branch.ends_with("-gate"),
         "the checkout is not on a Jack worktree branch: {branch:?}"
     );
-    // The header is `jack · <model> · <cwd> · <branch>`, and BOTH halves must name the checkout:
-    // the path segment proves the session's cwd MOVED, and the branch (`jack-wt-<child pid>-gate`)
-    // proves it moved to a checkout this launch grew. Both are matched on the ANNOUNCEMENT-free
-    // grid, so the assertion reads what the TUI drew, not the stderr line above it. On the pre-fix
-    // binary there is no checkout; on a half-fix (checkout grown, session left in the repo) the
-    // header names the repo path and `main`, and this fails.
+    // The header is `jack · <model> · <cwd> · <branch>`: the PATH proves the session's cwd MOVED
+    // into the checkout this launch grew. On the pre-fix binary there is no checkout at all; on a
+    // half-fix (checkout grown, session left in the repo) the header names the repo path and this
+    // fails.
     await_or_block!(
-        sess.wait_until(|s| {
-            let grid = s.grid_text();
-            grid.contains("/worktrees/gate") && grid.contains(&branch)
-        }),
-        "the session header does not name the checkout and its branch {branch:?} — the session \
-         did not run in its checkout\ngrid:\n{}",
+        sess.wait_until(|s| s.grid_text().contains("/worktrees/gate")),
+        "the session header does not name the checkout — the session did not run in its \
+         checkout\ngrid:\n{}",
         sess.grid_text()
+    );
+    // #729: the BRANCH is asserted on the raw stream, never on the grid. The header is a single
+    // line at `COLS` and it CLIPS: the checkout path is long, so at 120 columns the branch is cut
+    // to `jac`. Because the path length comes from the host's `temp_dir`, "the branch is on the
+    // grid" passed on CI's short `/tmp` and failed on a long `temp_dir` — a host-dependent
+    // assertion, which is the flake this gate was reddening on. The announcement line carries the
+    // branch UNCLIPPED, and it is the launch's own statement of the checkout it carved.
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), branch.as_bytes())),
+        "no launch announcement named the checkout's branch {branch:?} — the checkout was grown \
+         but never reported as this launch's\nraw:\n{}",
+        String::from_utf8_lossy(&sess.raw_bytes())
     );
     sess.quit();
     // #330: the wait is ASSERTED, not discarded. `let _ =` here let a session that never exited
@@ -10726,10 +10762,19 @@ fn gate_worktree_flag_refuses_outside_a_git_repository() {
         "a --worktree launch outside a repository must exit 1, got {code:?}\ngrid:\n{}",
         sess.grid_text()
     );
-    let raw = String::from_utf8_lossy(&sess.raw_bytes()).into_owned();
-    assert!(
-        raw.contains("--worktree") && raw.contains("not a git repository"),
-        "the refusal must name the flag and the reason:\n{raw}"
+    // #729: the exit code proves the refusal HAPPENED; it does not prove the pty has finished
+    // DELIVERING it. `wait_exit_code` reaps the child while the capture thread can still be
+    // behind, so a single read of the stream races the last write — under load the refusal line
+    // was still in flight and the read saw only the ZZPREEXISTING filler (MR 1858, feature-tui).
+    // Wait on the EVENT (both halves of the refusal painted) under the shared #209 deadline
+    // instead of sampling the stream once.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let raw = s.raw_bytes();
+            contains(&raw, b"--worktree") && contains(&raw, b"not a git repository")
+        }),
+        "the refusal never reached the pty — it must name the flag AND the reason:\n{}",
+        String::from_utf8_lossy(&sess.raw_bytes())
     );
     assert!(
         !dir.join(".jack").exists(),
