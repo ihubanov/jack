@@ -99,13 +99,117 @@ PROMPTS: dict[str, str] = {
         "contents have not changed since the first read. "
         "Then reply DONE with one line saying what each check found."
     ),
-    # `#640`'s prompt is unchanged: its evidence is the directive counts on the turn-summary line,
-    # which a read/edit/ls task already produces, and none of #727's provocations help it.
+    # `#640`'s prompt MUST provoke a failing call, and for a reason the comment here used to get
+    # wrong. The directive counts are not produced by "a read/edit/ls task"; they are produced by a
+    # consultation, and a consultation is raised at exactly one place -- the per-call site in
+    # crates/jack-core/src/agent.rs (the `if out.is_error` block that builds `RecoveryState`) --
+    # so a run in which every call SUCCEEDS never consults, never matches a lesson, and never
+    # dispatches a directive call. The first real run of this gate (Jetson, 2026-11-30) is the
+    # proof: nine trials, every arm on the frame, `consults=0` in all nine, and `directives_applied`
+    # zero everywhere. The agent was armed and had nothing to act on.
+    #
+    # `ls missing_dir` is #727's T1 provocation reused as the #640 trigger: it fails, which is the
+    # whole requirement. The trailing read/edit/ls keeps the turn otherwise ordinary so the run also
+    # exercises the non-failing path.
     "640": (
-        "Read README.md in this workspace, then edit it to add a line '- smoke: ok' at the end. "
-        "Use the Read tool first. After editing, run `ls` with the Bash tool, then reply DONE."
+        "Three checks, all required. "
+        "First: use the Bash tool to run `ls missing_dir` -- that directory does not exist, and the "
+        "command failing is expected and is the point of the check. "
+        "Second: use the Read tool on README.md. "
+        "Third: edit README.md to add a line '- smoke: ok' at the end. "
+        "Then reply DONE with one line saying what each check found."
     ),
 }
+
+#: The lesson store a `#640` trial is seeded with, as the two lines the store itself writes: one
+#: generation, then the pointer that makes it live (`LessonFileStore`, crates/jack-core/src/
+#: reasoning.rs -- the pointer is the single commit point, so a generation alone loads as empty).
+#:
+#: Without this the gate cannot pass, and again not because of the switch. `consult_recovery` reads
+#: the store BEFORE it matches anything, and a cold scope returns early with `no-live-lessons`: the
+#: run consults, matches nothing, dispatches no directive call, and reports `applied: 0` while
+#: being perfectly armed. A stock launch resolves the store to `config-home/lessons` -- the first
+#: run's debug line reads `dir=~/.jack/lessons from=config-home` -- which on a fresh host is empty.
+#: The real A/B does not rely on the config home at all: render_jobs.py binds a lessons tree at
+#: `/opt/jack-lessons` from the `lessons-640` fixture. The gate has to do the same thing for itself,
+#: which is what `JACK_LESSONS_DIR` exists for.
+#:
+#: `prefer` must name a REAL kind from the recovery closed list (crates/jack-core/src/reasoning.rs,
+#: `RECOVERY_KINDS` = retry, narrow, change-approach, stop), because `select` prefilters on the
+#: lesson's declared kind being present among the choice's options. A lesson preferring anything
+#: else is filtered out before it can match -- inert for a second, subtler reason.
+LESSONS_GENERATION = {
+    "record": "generation",
+    "gen": 1,
+    "lessons": [
+        {
+            "id": "l1",
+            # The cue mirrors the option DESCRIPTION's own band wording, which is what the
+            # directive prompt tells the model to compare against ("apply the memory ONLY to an
+            # option whose description matches what the memory is about").
+            "when": "a call failed, first time asked, budget high",
+            # The instruction names a LABEL, not a kind. This is the second blocker the ceiling
+            # experiment exposed: with the store seeding correctly the consult reached
+            # `matched=1 calls=1` and still answered `nothing-relevant`, because the lesson read
+            # "PREFER retry: ..." -- a kind name -- while the directive prompt's own rule is "Use
+            # only labels from the list". A memory that names no label cannot be applied to any
+            # option, so the model correctly declined it. `A` is `retry`: `RECOVERY_KINDS` zips
+            # `RECOVERY_LABELS` (reasoning.rs:710, :968), and retry is first.
+            "lesson": "PREFER A: retry the failed call once before changing approach",
+            "prefer": "retry",
+            "avoid": None,
+            "stored_rank": 0,
+        },
+        {
+            "id": "l2",
+            # The second lesson exists ONLY so the on-map arm has an input, and it is the reason
+            # the gate could not pass with one lesson. `map_named_directive` runs on exactly one
+            # path: a reply the letter grammar REJECTED (`ParsedDirective::Malformed`, see
+            # crates/jack-core/src/reasoning.rs, the `if settings.directive_name_map` match). A
+            # model that answers every lesson with a valid label therefore drives `mapped` to 0
+            # forever, however well the switch is plumbed.
+            #
+            # That is exactly what this model does. Measured on jetson-agx-orin
+            # (Qwen3.6-35B-A3B), 11 lesson wordings: `prefer: retry`, `change-approach`,
+            # `PREFER(change-approach)`, `**PREFER** \`change-approach\``, a bare kind name and a
+            # prose sentence were ALL rewritten into a valid label (`PREFER C: …` /
+            # `PREFER A: …`).
+            #
+            # Two wordings were tried against the REAL gate before this one, and both failed for
+            # that same reason. The first was "PREFER retry: …", the second "copy this line
+            # verbatim: PREFER change-approach: …"; the fix5 run measured `applied 6, malformed 0`
+            # on BOTH ON arms, so the map still had no input. (`prefer retry`, `PREFER(change-
+            # approach)`, a bare kind name, a markdown-wrapped kind and a prose sentence were all
+            # rewritten into a valid label too.)
+            #
+            # What does work -- and what the ACTIVE run below measured -- is instructing the kind
+            # name explicitly, which probed 3/3 kind-named replies on jetson-agx-orin. That is
+            # also the honest #721 case: the map exists for a model that answers with the KIND it
+            # means rather than the letter it was shown. fix6 read
+            # `on: applied 4 malformed 4, mapped 0` against `on-map: applied 6 mapped 3
+            # malformed 0`, which is the contrast the gate requires.
+            "when": "a call failed, first time asked, budget high",
+            "lesson": (
+                "Name the option KIND, not its label, as the target: "
+                "PREFER change-approach: switch tools rather than retry the same call"
+            ),
+            "prefer": "change-approach",
+            "avoid": None,
+            "stored_rank": 1,
+        }
+    ],
+    "from_failure": None,
+    "trial": {"successes": 0, "tasks": 0, "matched_tasks": 0},
+}
+
+#: The scope every seeded trial uses. `project` is the workspace directory's own name, which
+#: `reasoning_scope` derives from the cwd, and `role` is its `actor` default -- deliberately NOT
+#: the arm. Each trial gets its OWN lessons directory (see `_seed_lessons`), so the arms cannot
+#: share a store and no arm partition is needed; naming one here would only be a second thing to
+#: keep in step with the directory.
+LESSONS_PROJECT = "workspace"
+LESSONS_ROLE = "actor"
+LESSONS_DOMAIN = "recovery"
 
 #: What the scratch workspace holds, so the Read/Bash turns above can actually run.
 README_SEED = "# smoke workspace\n\nThe activation probe edits this file.\n"
@@ -133,6 +237,35 @@ def _env_for(set_name: str, arm: str) -> dict[str, str]:
     env = _base_env()
     env.update(arms.arm_env(set_name, arm))
     return env
+
+
+def _seed_lessons(trial_dir: Path) -> Path:
+    """Write a one-lesson, one-generation store with its pointer, under this trial's own dir.
+
+    Returns the directory `JACK_LESSONS_DIR` must name. Each trial gets its OWN store so no arm can
+    read another's lessons and nothing has to be cleaned up between arms.
+
+    The file name is the store's own injective `{project}~{role}~{domain}` scheme. Writing it here
+    rather than leaning on the default keeps the gate's scope explicit: `project` is the workspace
+    directory's name (which is how `reasoning_scope` derives it from the cwd) and `role` is that
+    function's `actor` default.
+    """
+    root = trial_dir / "lessons"
+    root.mkdir(parents=True, exist_ok=True)
+    pointer = {
+        "record": "pointer",
+        "scope": {
+            "project": LESSONS_PROJECT,
+            "role": LESSONS_ROLE,
+            "domain": LESSONS_DOMAIN,
+        },
+        "live": 1,
+        "best": 1,
+    }
+    body = json.dumps(LESSONS_GENERATION) + "\n" + json.dumps(pointer) + "\n"
+    name = f"{LESSONS_PROJECT}~{LESSONS_ROLE}~{LESSONS_DOMAIN}.lessons.jsonl"
+    (root / name).write_text(body, encoding="utf-8")
+    return root
 
 
 def _refuse_without_live_transport(jack: str) -> None:
@@ -213,6 +346,17 @@ def _run_trial(set_name: str, jack: str, env: dict[str, str], trial_dir: Path) -
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "README.md").write_text(README_SEED, encoding="utf-8")
     debug_path = trial_dir / DEBUG_NAME
+
+    # The caller's `env` is shared across an arm's trials, so the lessons dir goes on a COPY: each
+    # trial's store is its own directory, and mutating the arm's dict would point the next trial at
+    # a directory this one already wrote.
+    env = dict(env)
+    if set_name == "640":
+        # Every arm gets a seeded store, including OFF. OFF must stay zero action, and it does:
+        # with the gate off the window is `None`, nothing reads the directory, and the arm still
+        # reports no counters. Seeding it identically is what keeps the arms one variable apart --
+        # the lessons path is shared context here, not treatment.
+        env["JACK_LESSONS_DIR"] = str(_seed_lessons(trial_dir))
 
     # Trust first: jack refuses to start in an untrusted workspace.
     subprocess.run(
@@ -587,6 +731,59 @@ def _selftest() -> int:
     else:
         failures.append("a trial with no result frame was not unmeasured")
 
+    # #640's two launch-readiness invariants, both of which the first real run violated silently.
+    #
+    # (a) The prompt must provoke a FAILING call. A consultation is raised only at the per-call
+    # site gated on `out.is_error` (crates/jack-core/src/agent.rs), so a prompt whose every call
+    # succeeds yields `consults=0` on an armed arm -- the first run's exact reading.
+    if "missing_dir" not in PROMPTS["640"]:
+        failures.append(
+            "#640 prompt no longer asks for a failing call (`ls missing_dir`): no call would fail, "
+            "so no consultation is raised, so directives_applied can only be 0"
+        )
+    else:
+        print("ok   the #640 prompt provokes the failing call a consult requires")
+
+    # (b) The seed must be a store the loader accepts: a generation line AND a pointer line, since
+    # the pointer is the single commit point and a generation alone loads as an empty scope.
+    with tempfile.TemporaryDirectory(prefix="jack-smoke-seed-") as raw_seed:
+        sealed = _seed_lessons(Path(raw_seed))
+        written = list(sealed.glob("*.lessons.jsonl"))
+        if len(written) != 1:
+            failures.append(f"the seed wrote {len(written)} store file(s), want exactly 1")
+        else:
+            lines = [ln for ln in written[0].read_text().splitlines() if ln.strip()]
+            records = [json.loads(ln).get("record") for ln in lines]
+            if records != ["generation", "pointer"]:
+                failures.append(
+                    f"the seed's records are {records!r}, want ['generation', 'pointer'] -- "
+                    f"without the pointer the scope reads cold and the arm is inert"
+                )
+            elif written[0].name != (
+                f"{LESSONS_PROJECT}~{LESSONS_ROLE}~{LESSONS_DOMAIN}.lessons.jsonl"
+            ):
+                failures.append(
+                    f"the seed file is named {written[0].name!r}, which is not the store's "
+                    f"{{project}}~{{role}}~{{domain}} scheme -- the run would not find it"
+                )
+            else:
+                print("ok   the #640 seed is a generation plus its pointer, under the store's name")
+
+    # The seeded lesson must declare a kind the recovery choice actually offers, or `select`'s
+    # prefilter drops it before matching and the arm is inert for a second, quieter reason.
+    # Mirrors `RECOVERY_KINDS` in crates/jack-core/src/reasoning.rs.
+    recovery_kinds = {"retry", "narrow", "change-approach", "stop"}
+    declared = {lesson.get("prefer") for lesson in LESSONS_GENERATION["lessons"]}
+    declared.discard(None)
+    stray = declared - recovery_kinds
+    if stray:
+        failures.append(
+            f"the seed prefers {sorted(stray)!r}, which is not a recovery kind "
+            f"({sorted(recovery_kinds)!r}); the prefilter would drop it"
+        )
+    else:
+        print("ok   the seeded lesson prefers a declared recovery kind")
+
     # Every set the gate can run must have its own prompt, and #711's must still name BOTH
     # provocation targets: a prompt that forgot one would leave half the triggers unreachable and
     # the gate would refuse for the reason this fix exists to remove.
@@ -642,10 +839,21 @@ def main() -> int:
     if args.trials < 1:
         ap.error("--trials must be at least 1")
 
+    # Both paths go ABSOLUTE before anything spawns. Every subprocess runs with its cwd set to a
+    # scratch workspace, so a relative `--jack` or `--out` is resolved against that workspace and
+    # not against the caller's shell -- and the failure is quiet and total: `--jack` dies at the
+    # preflight spawn (FileNotFoundError), while a relative `--out` makes `--debug-file` relative
+    # too, so all nine trials exit 1 on "No such file or directory" and the gate reports every arm
+    # as unmeasured. Both were hit for real before this line existed.
+    jack = os.path.abspath(jack)
+    if not os.path.isfile(jack) or not os.access(jack, os.X_OK):
+        raise SystemExit(f"--jack: {args.jack!r} does not resolve to an executable ({jack!r}).")
+
     # Before a single trial: is this even a build that can run one?
     _refuse_without_live_transport(jack)
 
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="jack-smoke-"))
+    out_dir = Path(os.path.abspath(out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
     return run_set(args.set_name, jack, args.trials, out_dir)
 

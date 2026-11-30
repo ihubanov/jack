@@ -64,6 +64,28 @@ BASE_ENV: dict[str, str] = {
     "JACK_JUDGE_MANAGED_CONFIG": "/opt/jack-config/judge-managed.json",
     "JACK_REASONING_AGENT": "off",
     "JACK_SAGE_MEMORY_GATE": "off",
+    # The two reasoning ceilings, raised from their shipped defaults for THIS deployment.
+    #
+    # These are base keys, not treatment: both arms of a pair get them, so the pair still differs
+    # by exactly its treatment. They belong here because latency is a property of the deployment
+    # and not of the domain -- docs/spec/dynmem/reasoning-agent.md:920 says exactly that, and makes
+    # both per-run overridable for this reason.
+    #
+    # The shipped defaults abort every directive call on this hardware, which is not a quality
+    # claim but an unreachability one. Measured on jetson-agx-orin, Qwen3.6-35B-A3B on :8080:
+    # `model-call ttfb_ms=2417 total_ms=6206`, i.e. the first token alone arrives three times after
+    # JACK_DIRECTIVE_TIMEOUT_MS (800). The symptom is not a slow arm, it is a dead one: every
+    # consult reads `reason=directive-unanswered`, which the product correctly reports and which
+    # reads in the A/B as "the agent did nothing". Raising the ceiling is what turned that into an
+    # answered call in the smoke (`reason=nothing-relevant`, `matched=1 calls=1`).
+    #
+    # Precedent: JACK_DECISION_TIMEOUT_MS carries the same story in its own doc comment
+    # (crates/jack-core/src/reasoning.rs:432) -- raised 400 -> 1 500 after a run in which "every
+    # decision call failed" at 565-600 ms of endpoint latency. 8 000 clears the measured 6.2 s
+    # worst case with margin; the whole-choice budget self-widens to
+    # max(3 000, directive + decision) so the guard stays above the sum.
+    "JACK_REASONING_DIRECTIVE_MS": "8000",
+    "JACK_REASONING_DECISION_MS": "8000",
 }
 
 #: #711 S1-S4: the companion switches, as one group. The group is the treatment -- the frozen
