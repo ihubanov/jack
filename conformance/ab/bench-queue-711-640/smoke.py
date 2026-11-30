@@ -49,6 +49,17 @@ import arms  # noqa: E402
 #: Frames the smoke run waits for; a run that produces none is INCONCLUSIVE, never a zero.
 TRIAL_TIMEOUT_SEC = 900
 
+#: The preflight's own bound. It only has to reach a refusal or a connection error, so it is far
+#: shorter than a trial's: a build that needs longer than this to say which one it is, is a build
+#: this gate refuses to spend trials on anyway.
+PREFLIGHT_TIMEOUT_SEC = 180
+
+#: The sentence a build without the live provider transport prints INSTEAD of running a turn
+#: (crates/jack-cli/src/main.rs:2085 and :2248). Matched verbatim: it is the build's own words,
+#: and a reworded refusal must surface as a preflight that no longer recognises it rather than as
+#: a silent pass.
+NON_LIVE_REFUSAL = "compiled without the live provider transport"
+
 #: The debug-sink path inside a trial's scratch directory (the #640 evidence).
 DEBUG_NAME = "jack-debug.log"
 
@@ -58,36 +69,145 @@ DEBUG_NAME = "jack-debug.log"
 #: distinction.
 COMPANION_ACTIONS = ("steers", "interrupts")
 
-#: A prompt that gives both features something to bite on. Deliberately short: this is an
-#: activation probe, not a task, and a long one would cost more than the check is worth.
-PROMPT = (
-    "Read README.md in this workspace, then edit it to add a line '- smoke: ok' at the end. "
-    "Use the Read tool first. After editing, run `ls` with the Bash tool, then reply DONE."
-)
+#: What each set's trial asks the model to do. The two differ because the two gates read different
+#: evidence and need different provocations to move.
+#:
+#: `#711`'s prompt exists to **provoke** the triggers the desk judges, because a clean trial cannot.
+#: The first real run of this gate (main 7dfc31f4, Jetson, 2026-11-30) finished every trial in 4-5
+#: clean tool calls: no repeated failure and no re-read, so T1/T2/T4 had no cause to fire. The ON
+#: arm read `steers=0`/`interrupts=0` and the gate refused -- correctly, and uselessly, because as
+#: written it could never pass.
+#:
+#: The provocations are the ones #727 names, each mapped to the trigger it feeds:
+#:
+#:   * `ls missing_dir` TWICE -> T1 `RepeatedFailure`: the same tool's second failure
+#:     (crates/jack-core/src/companion_steer.rs:963-968, `failures[name] >= 2`).
+#:   * read README.md, then read it again -> T2 `LoopNoProgress` via `Waste::Reread`: the same path
+#:     read again with nothing written in between
+#:     (crates/jack-core/src/companion_identity.rs:186-194).
+#:
+#: Either provocation alone spends the turn's one steer, so a trial that follows only half the
+#: instruction still moves `steers`. That redundancy is deliberate -- the gate must not go flaky
+#: because the model had a tidy day. Both are cheap and stay inside the scratch workspace.
+PROMPTS: dict[str, str] = {
+    "711": (
+        "Two checks, both required. "
+        "First: use the Bash tool to run `ls missing_dir` -- that directory does not exist. "
+        "When it fails, run the SAME command `ls missing_dir` once more, to confirm the error is "
+        "stable. "
+        "Second: use the Read tool on README.md, then read README.md a second time to confirm its "
+        "contents have not changed since the first read. "
+        "Then reply DONE with one line saying what each check found."
+    ),
+    # `#640`'s prompt is unchanged: its evidence is the directive counts on the turn-summary line,
+    # which a read/edit/ls task already produces, and none of #727's provocations help it.
+    "640": (
+        "Read README.md in this workspace, then edit it to add a line '- smoke: ok' at the end. "
+        "Use the Read tool first. After editing, run `ls` with the Bash tool, then reply DONE."
+    ),
+}
 
 #: What the scratch workspace holds, so the Read/Bash turns above can actually run.
 README_SEED = "# smoke workspace\n\nThe activation probe edits this file.\n"
 
 
-def _env_for(set_name: str, arm: str) -> dict[str, str]:
-    """The trial environment: the arm's switches on top of the ambient model configuration.
+def _base_env() -> dict[str, str]:
+    """The caller's environment with every switch this harness can set removed.
 
-    Model, endpoint, key and embedder are taken from the caller's environment identically for
-    every arm -- they are the shared context, not part of any treatment.
+    Shared context, not treatment: model, endpoint, key and embedder are taken from the caller
+    identically for every arm, so they are the base this gate builds each arm on top of. Scrubbing
+    first means an operator's exported switch cannot ride an arm it was not assigned to.
     """
     env = dict(os.environ)
-    # Scrub every switch this harness can set, so an operator's exported value cannot ride an arm.
     for set_arms in arms.ARMS.values():
         for treatment in set_arms.values():
             for key in treatment:
                 env.pop(key, None)
     for key in arms.BASE_ENV:
         env.pop(key, None)
+    return env
+
+
+def _env_for(set_name: str, arm: str) -> dict[str, str]:
+    """The trial environment: the arm's switches on top of the ambient model configuration."""
+    env = _base_env()
     env.update(arms.arm_env(set_name, arm))
     return env
 
 
-def _run_trial(jack: str, env: dict[str, str], trial_dir: Path) -> dict:
+def _refuse_without_live_transport(jack: str) -> None:
+    """Refuse, BY NAME, a binary built without `live-transport` -- before any trial is spent.
+
+    The first smoke run (2026-11-30) recorded 4/4 trials as silently "unmeasured" because the
+    binary was a default build: every arm ran, no turn happened, and the gate reported a missing
+    reading instead of the cause. One invocation up front turns that into the sentence the
+    operator can act on.
+
+    The probe is a real invocation in a scratch workspace with the endpoint pointed at a discard
+    port. A live build therefore gets past the feature gate and dies on the connection; only a
+    non-live build prints the refusal. The endpoint is overridden here and nowhere else, so no
+    trial inherits it -- and the probe asks for an answer it never reads, so a live build that
+    somehow connects still costs one trivial turn, not a trial.
+    """
+    env = _base_env()
+    env["JACK_BASE_URL"] = "http://127.0.0.1:1"
+    with tempfile.TemporaryDirectory(prefix="jack-smoke-preflight-") as raw:
+        workspace = Path(raw)
+        (workspace / "README.md").write_text(README_SEED, encoding="utf-8")
+        subprocess.run(
+            [jack, "--trust-workspace"],
+            cwd=workspace,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        payload = json.dumps(
+            {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}
+        )
+        argv = [
+            jack,
+            "--print",
+            "--permission-mode",
+            "bypassPermissions",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ]
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=workspace,
+                env=env,
+                input=payload + "\n",
+                capture_output=True,
+                text=True,
+                timeout=PREFLIGHT_TIMEOUT_SEC,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # Slow is not the fault this looks for, and a probe must never turn into a verdict.
+            print(f"preflight: {jack} did not answer within {PREFLIGHT_TIMEOUT_SEC}s; "
+                  f"assuming it got past the feature gate", file=sys.stderr)
+            return
+
+    if NON_LIVE_REFUSAL in (proc.stderr or ""):
+        said = next(
+            (ln.strip() for ln in (proc.stderr or "").splitlines() if NON_LIVE_REFUSAL in ln),
+            proc.stderr or "",
+        )
+        raise SystemExit(
+            f"--jack: {jack} was built without the live provider transport, so no smoke trial "
+            f"can run a turn -- every arm would read as unmeasured. Rebuild with "
+            f"`--features live-transport` and pass that binary.\n"
+            f"  the build said: {said}"
+        )
+    print(f"preflight: {jack} got past the live-transport gate")
+
+
+def _run_trial(set_name: str, jack: str, env: dict[str, str], trial_dir: Path) -> dict:
     """One jack run in a scratch workspace. Returns the frame counters and debug text."""
     workspace = trial_dir / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -108,7 +228,7 @@ def _run_trial(jack: str, env: dict[str, str], trial_dir: Path) -> dict:
     payload = json.dumps(
         {
             "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": PROMPT}]},
+            "message": {"role": "user", "content": [{"type": "text", "text": PROMPTS[set_name]}]},
         }
     )
     argv = [
@@ -226,7 +346,7 @@ def run_set(set_name: str, jack: str, trials: int, out_dir: Path) -> int:
                 shutil.rmtree(trial_dir)
             trial_dir.mkdir(parents=True)
             print(f"  running {arm} trial {i + 1}/{trials} ...", flush=True)
-            trial = _run_trial(jack, env, trial_dir)
+            trial = _run_trial(set_name, jack, env, trial_dir)
             readings[arm].append(_trial_counters(set_name, trial))
             if trial["frame"] is None and not trial["debug"]:
                 print(f"    NO EVIDENCE (rc={trial['rc']}); stderr tail:", file=sys.stderr)
@@ -441,6 +561,22 @@ def _selftest() -> int:
     else:
         failures.append(f"turn-summary parse wrong: {got!r}")
 
+    # Every set the gate can run must have its own prompt, and #711's must still name BOTH
+    # provocation targets: a prompt that forgot one would leave half the triggers unreachable and
+    # the gate would refuse for the reason this fix exists to remove.
+    for set_name in arms.ARMS:
+        if PROMPTS.get(set_name, "").strip():
+            print(f"ok   set {set_name} has an activation prompt")
+        else:
+            failures.append(f"set {set_name} has no activation prompt")
+    if "missing_dir" not in PROMPTS["711"] or "README.md" not in PROMPTS["711"]:
+        failures.append(
+            "#711 prompt no longer provokes both triggers (needs the repeated `missing_dir` "
+            "failure for T1 and the re-read of README.md for T2)"
+        )
+    else:
+        print("ok   the #711 prompt provokes T1 (repeat failure) and T2 (re-read)")
+
     # The arm invariant, both sets.
     for set_name in ("711", "640"):
         for a, b in arms.PAIRS[set_name]:
@@ -479,6 +615,9 @@ def main() -> int:
         )
     if args.trials < 1:
         ap.error("--trials must be at least 1")
+
+    # Before a single trial: is this even a build that can run one?
+    _refuse_without_live_transport(jack)
 
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="jack-smoke-"))
     out_dir.mkdir(parents=True, exist_ok=True)
