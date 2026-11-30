@@ -88,6 +88,69 @@ a wrong number.
    prints **Unavailable** rather than falling back, so a wrong chain cannot be mistaken for a
    measured one.
 
+## Why the remaining minutes are not a cache/artifact problem (#635)
+
+#635 concluded with `conformance` consuming the shipped build artifact. The natural next step —
+"the other heavy jobs must be recompiling the same workspace, so let them consume it too" — was
+measured on 2026-11-30 and is **false**. The measurement is recorded here so the idea is not
+re-litigated from intuition.
+
+Every job that extends `.cargo-job` (or inherits `default:`) restores the shared cargo cache, whose
+`paths` are `['.cargo/registry/', 'target/']` keyed on `Cargo.lock`. The traces confirm it: each
+one logs `Restoring cache … Successfully extracted cache` before compiling. A full-workspace
+compile therefore lands at 11–16 s, not minutes.
+
+Compile time as a share of job time, summed from the `Finished … in Ns` lines of the actual job
+traces (pipeline 12227 unless noted):
+
+| job | job time | compile | compile share |
+|---|---|---|---|
+| `test` | 348.7 s | 11.66 s | 3.3 % |
+| `feature-tui` | 231.9 s | 15.56 s | 6.7 % |
+| `feature-live-transport` (job 306114) | 419.7 s | 48.81 s | 11.6 % |
+| `export-test-compile` | 24.2 s | 16.40 s | 67.8 % |
+| `msrv-floor` (MR arm) | 128.1 s | 120.23 s | 93.9 % |
+
+Read the table the other way round: `test` and `feature-live-transport` are **88–97 % test
+execution**, not compilation. There is no duplicate compile left to harvest, and an artifact cannot
+shorten a job whose time is spent running tests. `export-test-compile`'s compile is deliberate — it
+compiles the *published export tree* in a temp dir, and that is the assertion.
+
+`msrv-floor` is the only compile-dominated job, and its compile **is** the gate: it proves all seven
+feature sets build at rustc 1.86. Two reasons it is not a candidate for the same treatment:
+
+- Its toolchain is the point. An artifact built on the CI image's newer rustc says nothing about
+  1.86, so it cannot consume `build`'s artifact and keep its meaning.
+- Its seven plain `cargo build` lines duplicate the package/feature sets of the seven
+  `cargo test --no-run` lines that follow, so a dedup looks free. It is not: #124 requires those
+  sets be built **plain** at the floor ("no `--ignore-rust-version`, since the point is the
+  user-facing promise"), and the plain build is the readable evidence of it.
+
+So the remaining runner-minutes are execution and MSRV-floor compile. Cutting them is a coverage or
+a correctness trade-off, not a mechanical dedup — which is why this page records the measurement
+rather than a change.
+
+Measured-before/after for the merged `conformance` change is the one number that moved:
+
+| | job time |
+|---|---|
+| before (#635 baseline, `cargo build -p jack-cli` in the job) | ~26.6 s local build |
+| after (shipped artifact from `build`) | 24.5 s (MR pipeline 12227) / 16.4 s (main pipeline 12234) |
+
+Verification for that change, including the two proofs the earlier MR left unconfirmed:
+
+- **Red on a real broken test.** A graded expectation in `conformance/fixtures/harness/jack-add-dir-flag.meta.json`
+  was set to a flag that cannot exist; `bash conformance/run.sh` then printed
+  `58 active passed, 38 pending, 1 failing` and exited 1. Restored afterwards.
+- **No false red on a main-shaped pipeline.** Main pipeline 12234's `conformance` job (306575)
+  succeeded in 16.4 s reading the artifact — the same shape as an MR, green.
+
+One incidental finding while doing that negative control: flipping `expect.current_ask_in_last_request`
+to `False` leaves the suite **green**. That key appears in `runner.py` only in the set of permitted
+manifest keys (line ~1500); the arm-A check runs unconditionally and never reads it. It is a
+documentary key, not a graded one, and a manifest that sets it wrongly cannot fail. Filed as a side
+observation, not fixed here.
+
 ## Declared limits
 
 - It cannot see a job a `rules: changes` filter did not create. A job absent from the inventory is
