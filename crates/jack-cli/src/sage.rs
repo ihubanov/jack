@@ -207,6 +207,53 @@ pub(crate) fn memory_tier_notice() -> Option<String> {
     resolve_memory_tier(std::env::var(MEMORY_TIER_ENV).ok().as_deref()).1
 }
 
+/// Why every SAGE call answers nothing on a `JACK_MEMORY=off` session (#726).
+///
+/// Deliberately NOT the wording of a breakage: the operator asked for no memory, so a tool that
+/// says "unreachable" or "broken" would be reporting a fault that does not exist. It names the
+/// switch, says the tier is absent by request, and says how to restore it — the same three things
+/// the launch line says, in the shorter form a tool result has room for.
+pub(crate) fn memory_off_reason() -> String {
+    format!(
+        "memory is OFF by request ({}=off): this session has no SAGE node and makes no SAGE \
+         recall or write. Jack's own task board still answers. Set {}=managed (or remote) to \
+         restore it.",
+        jack_config::MEMORY_KEYS[0],
+        jack_config::MEMORY_KEYS[0]
+    )
+}
+
+/// Why a `JACK_MEMORY=remote` session refuses the MANAGED node (#726).
+///
+/// `remote` authorises exactly one node — the one `JACK_SAGE_URL` names — and forbids provisioning
+/// locally. Any caller that reached `sage_node::ensure` under this arm is asking Jack to start its
+/// own node, which the arm forbids; the text says which switch produced that, so the refusal is
+/// never read as a broken install.
+pub(crate) fn remote_forbids_managed_reason() -> String {
+    format!(
+        "memory is REMOTE by request ({}=remote): this session never starts or provisions a \
+         managed SAGE node or judge. Point JACK_SAGE_URL at the remote node, or set \
+         {}=managed to let Jack run its own.",
+        jack_config::MEMORY_KEYS[0],
+        jack_config::MEMORY_KEYS[0]
+    )
+}
+
+/// Why a `JACK_MEMORY=remote` session with no `JACK_SAGE_URL` cannot reach memory (#726).
+///
+/// The arm authorises a remote node and forbids a local one, so the missing half is the URL — not
+/// an unreachable node. Starting the managed node here would silently contradict the switch, which
+/// is exactly what this issue exists to stop.
+pub(crate) fn remote_without_url_reason() -> String {
+    format!(
+        "memory is REMOTE by request ({}=remote) but JACK_SAGE_URL is unset, so there is no node \
+         to use and this session will not start or provision one. Set JACK_SAGE_URL to the \
+         remote SAGE node's address, or set {}=managed to run Jack's own node.",
+        jack_config::MEMORY_KEYS[0],
+        jack_config::MEMORY_KEYS[0]
+    )
+}
+
 /// The ONE decision on whether the cross-session decisions tier is armed (#697) — made here so
 /// `turn.rs` and `interactive.rs` cannot disagree.
 ///
@@ -1014,11 +1061,34 @@ impl SageSurface {
     /// [`SageError::Config`] when a Jack-owned node is configured but the agent key is
     /// missing/invalid.
     pub(crate) fn from_env() -> Result<Self, SageError> {
+        // #726: the memory switch decides whether there is a node at all. `off` answers BEFORE
+        // anything is read, ensured or spawned: no `sage_node::ensure` (so no managed node, no
+        // managed judge, no `install-ollama`), no key, no transport. The transport is `Broken` and
+        // NOT `Refused`, deliberately: a refused *configuration* (#207) must not be papered over by
+        // the local task board, but an operator who asked for no memory still gets Jack's own
+        // locally-served task tools (#436) — those are Jack's bookkeeping, not SAGE memory.
+        if jack_config::memory_mode() == jack_config::MemoryMode::Off {
+            return Ok(Self::wrap(CliTransport::with_store(
+                TransportMode::Broken(SageError::Transport(memory_off_reason())),
+                Arc::new(jack_tasks::LocalTaskStore::from_env()),
+            )));
+        }
+
         // The ONLY node knobs jack-cli consults. A stray `SAGE_API_URL` in the environment (e.g.
         // another agent's session `.env.profile`) is invisible here.
         let explicit = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+
+        // #726: `remote` means the configured node is the ONLY node — never a managed one. With no
+        // `JACK_SAGE_URL` there is nothing to reach and nothing to start, so the surface is broken
+        // with a reason that says which switch produced that, not "your node is unreachable".
+        if explicit.is_none() && jack_config::memory_mode() == jack_config::MemoryMode::Remote {
+            return Ok(Self::wrap(CliTransport::with_store(
+                TransportMode::Broken(SageError::Transport(remote_without_url_reason())),
+                Arc::new(jack_tasks::LocalTaskStore::from_env()),
+            )));
+        }
 
         // The lane's own SAGE identity (#537). Read ONCE here so both live branches enrol under
         // the same name: before this, `enroll` hardcoded `"jack"`, so a lane was never registered

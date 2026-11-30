@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 11] = [
+const CHECK_IDS: [&str; 12] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -66,6 +66,8 @@ const CHECK_IDS: [&str; 11] = [
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
+    // #726: last, because it explains the SKIPs above it on a no-memory session.
+    "memory-mode",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------

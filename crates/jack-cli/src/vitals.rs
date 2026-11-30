@@ -117,6 +117,14 @@ pub enum Expectation {
     /// that ran and had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so
     /// the state is reported at startup rather than discovered on the first refused tool call.
     HookCommandsResolve,
+    /// The memory switch is the one the operator set — #726.
+    ///
+    /// The miss this exists for is an absence read as a fault: a sandbox that forbids Jack's SAGE
+    /// node had no supported way to say so, so every node-dependent check FAILed and the report
+    /// described a broken install instead of a stated choice. This row names the arm, so `off` and
+    /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
+    /// has a row that explains why.
+    MemoryMode,
 }
 
 impl Expectation {
@@ -135,6 +143,7 @@ impl Expectation {
             Self::DenseTierEngaged => "dense-tier-engaged",
             Self::LanguageDrift => "language-drift",
             Self::HookCommandsResolve => "hook-commands-resolve",
+            Self::MemoryMode => "memory-mode",
         }
     }
 
@@ -169,6 +178,10 @@ impl Expectation {
             }
             Self::HookCommandsResolve => {
                 "every configured hook command resolves to a runnable file (#715)"
+            }
+            Self::MemoryMode => {
+                "the memory tier is the one JACK_MEMORY selects, and an absent tier is by \
+                 request (#726)"
             }
         }
     }
@@ -213,6 +226,10 @@ impl Expectation {
             Self::HookCommandsResolve => Some(
                 "install the plugin payload that ships the missing script, or correct the \
                  plugin-root path in the hook command",
+            ),
+            Self::MemoryMode => Some(
+                "set JACK_MEMORY to managed, remote or off — an unreadable value keeps memory \
+                 MANAGED and is reported here",
             ),
         }
     }
@@ -314,6 +331,48 @@ impl Check {
     }
 }
 
+/// #726: is the memory tier the one the operator asked for — and is an absent tier stated as a
+/// choice rather than reported as breakage?
+///
+/// This is the row that makes the rest of the report readable on a no-memory install. Without it,
+/// `off` shows up only as a pile of SKIPs and FAILs from the node-dependent checks, which is
+/// exactly the "absence read as a fault" shape the issue was filed for. A readable switch value is
+/// a PASS naming the arm; an unreadable one is a WARN naming the value, because the resolution keeps
+/// memory MANAGED — a typo must never be able to remove a backend silently.
+#[must_use]
+fn check_memory_mode() -> Check {
+    let expectation = Expectation::MemoryMode;
+    let raw = jack_config::env_first_set(jack_config::MEMORY_KEYS);
+    let (mode, notice) = jack_config::resolve_memory_mode(raw.as_deref());
+    match mode {
+        jack_config::MemoryMode::Managed => match notice {
+            // Unset or explicitly `managed`: today's behaviour, nothing to report.
+            None => Check::pass(expectation, "memory is MANAGED (the default)"),
+            // Set but unreadable: the arm above is why this is a WARN and not a FAIL — the
+            // backend is intact, and what is wrong is that the operator's word was not understood.
+            Some(warning) => Check::warn(expectation, warning),
+        },
+        jack_config::MemoryMode::Off => Check::pass(
+            expectation,
+            "memory is OFF by request — no SAGE node, no local judge, no SAGE recall or write; \
+             this is the operator's choice, not a fault",
+        ),
+        jack_config::MemoryMode::Remote => Check::pass(
+            expectation,
+            match raw.as_deref().map(str::trim) {
+                Some(_) if jack_config::env_first_set(jack_config::SAGE_URL_KEYS).is_some() => {
+                    "memory is REMOTE by request — using JACK_SAGE_URL, and never starting or \
+                     provisioning a local node or judge"
+                }
+                _ => {
+                    "memory is REMOTE by request but JACK_SAGE_URL is unset — no node is in use \
+                     and none will be started"
+                }
+            },
+        ),
+    }
+}
+
 /// Run every check against the live environment and return the results in registry order.
 ///
 /// This is the whole of layer 1: the registry is a plain list, so layer 2 can run a named fast
@@ -333,6 +392,7 @@ pub fn run_all() -> Vec<Check> {
         check_dense_tier_engaged(),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
+        check_memory_mode(),
     ]
 }
 
@@ -615,6 +675,22 @@ impl NodeTarget {
     /// The SKIP text. It names BOTH facts, so an operator can tell "unconfigured" from "configured
     /// but broken" — the distinction a bare "unset" was erasing.
     fn skip_reason(&self) -> String {
+        // #726: name the SWITCH when it is the reason there is no node. A bare "unset" would again
+        // read as an install that lost its node, which is the shape the issue was filed for.
+        let mode = jack_config::memory_mode();
+        if mode == jack_config::MemoryMode::Off {
+            return format!(
+                "memory is OFF by request ({}=off), so this session has no SAGE node to check",
+                jack_config::MEMORY_KEYS[0]
+            );
+        }
+        if mode == jack_config::MemoryMode::Remote {
+            return format!(
+                "memory is REMOTE by request ({}=remote) and JACK_SAGE_URL is unset, so there is \
+                 no node to check and none will be started",
+                jack_config::MEMORY_KEYS[0]
+            );
+        }
         "no node to check: JACK_SAGE_URL is unset and no managed node address is recorded in \
          sage/jack-node.json"
             .to_string()
@@ -631,12 +707,27 @@ impl NodeTarget {
 }
 
 /// Resolve the node to probe: the explicit env endpoint first, else the managed node's sentinel.
+///
+/// #726: the memory switch decides whether a node is even this session's to probe. `off` has no
+/// node — not even one that is listening — and `remote` may only look at the configured endpoint,
+/// so a managed sentinel on this device is not reported as this session's tier. Both arms return
+/// [`NodeTarget::Unset`] here, whose SKIP text is paired with the `memory-mode` row that explains
+/// the absence is a stated choice — this is what keeps an `off` install from reading as broken.
 fn node_target(config_home: Option<&Path>) -> NodeTarget {
+    let mode = jack_config::memory_mode();
+    if mode == jack_config::MemoryMode::Off {
+        return NodeTarget::Unset;
+    }
     if let Some(url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
         return NodeTarget::Configured(url.trim_end_matches('/').to_string());
+    }
+    // `remote` never falls back to the managed sentinel: the arm authorises one node, the one the
+    // operator named, and starting or adopting a local one is the thing it forbids.
+    if mode == jack_config::MemoryMode::Remote {
+        return NodeTarget::Unset;
     }
     let Some(home) = config_home else {
         return NodeTarget::Unset;

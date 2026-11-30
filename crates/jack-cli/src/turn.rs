@@ -3269,6 +3269,12 @@ async fn prepare(
     if let Some(line) = crate::sage::memory_tier_notice() {
         eprintln!("{line}");
     }
+    // #726: the same rule for the whole memory tier, and read FIRST on purpose — `off`/`remote`
+    // decide whether a node exists at all, so saying it before the tier line makes the two
+    // read in cause order. On the default arm nothing is printed, so a normal launch is unchanged.
+    if let Some(line) = jack_config::memory_mode_notice() {
+        eprintln!("{line}");
+    }
     // #579: `Config` is a capture-less Jack tool, so it is registered HERE rather than in
     // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
     // Same route `Brief` takes at the CLI layer.
