@@ -209,6 +209,36 @@ pub const LLAMA_ARG_THREADS_ENV: &str = "LLAMA_ARG_THREADS";
 /// 1.576 s), so four is the smallest cap that does not break the reranker.
 pub const JUDGE_THREADS: &str = "4";
 
+/// Ollama's cap on **parallel requests** per loaded model (#603).
+///
+/// Ollama reserves a KV cache per parallel slot, so the engine's resident size is
+/// `parallel x context` before a single token is judged. The default is chosen for a serving box
+/// with many concurrent clients, not for a judge that one turn asks at a time. Documented in
+/// `ollama serve --help` as "Maximum number of parallel requests"; the literal is present in the
+/// pinned 0.34.4 binary.
+pub const OLLAMA_NUM_PARALLEL_ENV: &str = "OLLAMA_NUM_PARALLEL";
+
+/// The judge's parallel-slot cap (#603): one. SAGE asks the judge one verdict at a time, so a
+/// second slot is reserved memory with no reader.
+pub const JUDGE_NUM_PARALLEL: &str = "1";
+
+/// Ollama's environment form of the context window a model loads with **when its tag specifies
+/// none** (#603).
+///
+/// Deliberately NOT `OLLAMA_NUM_CTX`: that literal is absent from the pinned 0.34.4 binary while
+/// this one carries a hit, and `ollama serve --help` documents it as "Context length to use unless
+/// otherwise specified (default: 4k/32k/256k based on VRAM)". That default is the defect — a judge
+/// on a big-VRAM box silently loads at 32k or 256k because the VRAM was there, not because the
+/// judge needed it.
+pub const OLLAMA_CONTEXT_LENGTH_ENV: &str = "OLLAMA_CONTEXT_LENGTH";
+
+/// The context the managed judge loads with when its tag carries no `num_ctx` (#603).
+///
+/// The value is [`JUDGE_GPU_NUM_CTX`] on purpose: the derived GPU tag already pins that window
+/// (#505), so this does not narrow the judge — it holds the STOCK tag to the window the derived
+/// one was measured at, instead of letting the runtime pick a window from the VRAM it finds.
+pub const JUDGE_CONTEXT_LENGTH: &str = "4096";
+
 /// The pid record SAGE keeps for the managed Ollama it spawned, under the node's home (#452).
 ///
 /// The pinned node's `internal/ollamad.Manager` writes `<SAGE_HOME>/ollamad.pid` (mode 0600) each
