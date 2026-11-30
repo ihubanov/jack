@@ -1409,9 +1409,7 @@ fn check_held_backlog(config_home: Option<&Path>) -> Check {
     }
     let body: Value = match serde_json::from_slice(&response.body) {
         Ok(value) => value,
-        Err(err) => {
-            return held_backlog_row(Err(format!("the {url} body did not parse: {err}")))
-        }
+        Err(err) => return held_backlog_row(Err(format!("the {url} body did not parse: {err}"))),
     };
     match parse_held_backlog(&body) {
         Some(read) => held_backlog_row(Ok(read)),
@@ -2720,7 +2718,10 @@ mod tests {
     /// silence — 609 rows, a fortnight, no surface saying a number.
     #[test]
     fn an_absent_voter_block_is_unread_not_drained() {
-        assert_eq!(parse_held_backlog(&serde_json::json!({"status": "ready"})), None);
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"status": "ready"})),
+            None
+        );
         // A block with no `pending_proposed` is equally unread: the count is the measurement.
         assert_eq!(
             parse_held_backlog(&serde_json::json!({"voter": {"running": true, "checked": true}})),
