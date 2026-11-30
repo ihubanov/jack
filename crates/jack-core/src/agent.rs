@@ -8062,6 +8062,24 @@ impl Agent {
         let Some(desk) = &self.companion_steer else {
             return;
         };
+
+        // #724: FENCE, on the desk's own events — the same one `apply_companion_interrupt` uses.
+        //
+        // The desk is judged on the bus's CONSUMER thread, so a `ToolResult` the loop recorded
+        // before this assembly can still be in the channel. Without this wait the assembly reads an
+        // empty directive and emits no row, the consumer then judges that very result and counts
+        // the steer, and the turn ends `steers=1` with 0 rows on the wire — the t1 run on main
+        // 12089. Count and injection then disagree, and which one happens is thread scheduling.
+        //
+        // It sits BEFORE the `Settled` observe below on purpose. `observe` bumps `judged` for an
+        // event the loop did NOT enqueue (`seen` does not move for it), so observing first would let
+        // `judged` reach `seen` while a real bus event was still unjudged: `settle` would return on
+        // its first comparison and this fence would be decorative. Settling first compares the two
+        // counters as the bus maintains them; only then does this thread add its own judgement.
+        //
+        // Bounded, so a stuck consumer cannot wedge the turn (see `SteerDesk::settle`), and a
+        // settled desk returns on the first comparison, so the fence costs nothing when it holds.
+        desk.settle();
         // T3 is judged HERE, not only on the bus's `Settled` event: that event is raised after
         // `run_with_inner` has returned (agent.rs:4333), by which point there is no request left
         // for the note to ride and an advise raised from it is never delivered. The question the
@@ -8069,6 +8087,13 @@ impl Agent {
         // answerable on any request after the first, and the desk's own latch keeps it to one.
         // `ok` is true because a request is being built: the turn is alive, not failed.
         if turns >= 1 {
+            // #724: the bookkeeping that keeps `settle` honest. This `observe` is the loop's OWN
+            // judgement, not a bus event, so `seen` would not move for it while `observe` still
+            // bumps `judged`. Left unbalanced, `judged` runs one ahead of `seen` per turn and from
+            // the second turn on `settle` returns on its first comparison — a fence that silently
+            // stops fencing, which is worse than no fence because it reads as synchronised. Pairing
+            // it here keeps `seen`/`judged` the same difference the bus maintains.
+            desk.note_enqueued();
             desk.observe(&crate::companion::CompanionEvent::Settled {
                 agent: crate::companion::AgentId::turn(),
                 ok: true,

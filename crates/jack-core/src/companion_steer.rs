@@ -2021,4 +2021,69 @@ mod tests {
         );
         assert_eq!((advises, steers), (0, 1));
     }
+
+    /// #724: the reported interleaving, forced by ORDER rather than raced.
+    ///
+    /// main 12089 failed t1 with `steers=1` and 0 steer rows on the wire. The arithmetic is not at
+    /// fault: the loop assembles a request on its own thread while the bus consumer thread is still
+    /// judging the `ToolResult` that fires the steer, so the assembly finds an empty directive and
+    /// emits no row, and the consumer then counts a steer queued too late to ride. The reply comes
+    /// back, the turn ends, and the count and the injection disagree. Nothing there is a clock: it
+    /// is which thread got there first, which is why CI saw it once and the retry was cancelled.
+    ///
+    /// Both halves are stated below, in the one order that reproduces it, with no thread and no
+    /// sleep: the assembly runs against an unjudged desk and finds nothing (the lost row), and the
+    /// consumer then judges the same events and counts the steer. The fence is `settle`, and after
+    /// it the rows a seam can emit equal the steers the tally reports.
+    #[test]
+    fn an_assembly_made_before_the_judgement_loses_the_row_until_the_desk_settles() {
+        // The T1 script exactly as the loop hands it to the bus, and in the same way: the bus
+        // bumps `seen` BEFORE it sends, so every event is in flight and none is judged yet.
+        let script = [
+            call("a1", "Bash"),
+            result("a1", true),
+            call("a2", "Read"),
+            result("a2", true),
+            call("a3", "Bash"),
+            result("a3", true),
+        ];
+        let desk = SteerDesk::new();
+        // One `note_enqueued` per scripted event: the bus does exactly this before each send, so
+        // `seen` counts all six and `judged` is still zero.
+        for _ in &script {
+            desk.note_enqueued();
+        }
+
+        // THE BUG, in one line: the assembly runs here, before any judgement, so there is no
+        // directive to take and it appends no row. An unfenced seam never comes back to take again,
+        // which is why this row is lost rather than delayed.
+        assert_eq!(
+            desk.take_directive(),
+            None,
+            "no steer can be taken before the event that decides it has been judged — an assembly \
+             at this point emits no row, which is the reported 0-rows half"
+        );
+
+        // The consumer catches up. NOW the steer exists, and it is counted: the `steers=1` half.
+        // Counted against a take that already happened, so it rides nothing — the disagreement.
+        for event in &script {
+            desk.observe(event);
+        }
+        let (advises, steers, _interrupts, _suppressed) = desk.counts();
+        assert_eq!(
+            (advises, steers),
+            (0, 1),
+            "the scripted repeat must resolve to exactly one steer, or this arm proves nothing"
+        );
+
+        // THE FENCE, as the seam now uses it: wait for the judgement this assembly caused, then
+        // take. `settle` returns only once every event handed to the bus has been judged, so the
+        // directive that the unfenced take above missed is available here.
+        desk.settle();
+        let rows = usize::from(desk.take_directive().is_some());
+        assert_eq!(
+            rows, steers as usize,
+            "#724: the steer count and the number of steer rows must agree on every interleaving"
+        );
+    }
 }
