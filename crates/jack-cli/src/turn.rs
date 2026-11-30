@@ -4895,9 +4895,9 @@ fn emit_interrupted_result(
     // #711 S3: the steer stage's counts, resolved by the caller for the same reason: the signal
     // threads hold a `RunCounters` handle and never a `Prepared`. A zero is a measurement here too.
     companion_steer: stream_json::CompanionSteerCounts,
-    /// #721 / #640: the directive counts. `Option` here, unlike the blocks above, because "the
-    /// agent was off" is a real state this frame must be able to report by OMISSION - see
-    /// [`reasoning_directives_of`].
+    // #721 / #640: the directive counts. `Option` here, unlike the blocks above, because "the
+    // agent was off" is a real state this frame must be able to report by OMISSION — see
+    // `reasoning_directives_of`.
     reasoning_directives: Option<stream_json::DirectiveCounts>,
     seq: &mut u64,
     herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
