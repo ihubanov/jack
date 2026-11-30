@@ -107,6 +107,74 @@ pub fn advertised_tool_definitions(
     if !removed.contains("TaskStop") {
         tools.push(jack_core::task_stop_tool_definition());
     }
+    // #680 step 2: the description cap, applied at the ONE builder every launch path shares so a
+    // capped surface is what `--dump-tools` reports and what the model is handed. OFF unless
+    // `JACK_TOOL_DESC_CAP` names a positive budget, and off is byte-identical (`None` returns the
+    // list untouched). The measured reason: 73–77% of the 19.5k-token tool block is description
+    // prose, headed by `Agent` at 4,329 tokens of prose against a 466-token schema.
+    cap_descriptions(tools, jack_config::tool_desc_cap_from_env())
+}
+
+/// The marker a capped description carries, so a model can tell a shortened text from a whole one
+/// and so [`cap_description`] can recognise its own output.
+const TRUNCATION_MARKER: &str = "[description truncated at ";
+
+/// Cut one tool description to at most `cap` bytes of text (#680 step 2), keeping the opening.
+///
+/// The opening is where a description carries what the tool does, its argument guidance and any
+/// load-bearing warning; the tail is elaboration the model can re-derive. The cut prefers a
+/// sentence boundary at or after half the budget, so what survives does not stop mid-clause, and a
+/// short marker records that the text was shortened — a model that cannot see the truncation would
+/// read a clipped warning as the whole warning.
+///
+/// `cap` counts **bytes** of UTF-8: it is a character budget in the practical sense and never
+/// splits a code point. A description already inside the budget is returned **unchanged**, which is
+/// what makes the switch's off arm byte-identical.
+#[must_use]
+pub fn cap_description(description: &str, cap: usize) -> String {
+    // Idempotent: a description that already carries the marker has been capped once, and cutting
+    // it again would stack a second marker on the first. The cap must be safe to apply at every
+    // seam that advertises a surface (the shared builder and a launch's post-MCP re-append) without
+    // the order deciding the text.
+    if description.contains(TRUNCATION_MARKER) {
+        return description.to_string();
+    }
+    let trimmed = description.trim_end();
+    if trimmed.len() <= cap {
+        return description.to_string();
+    }
+    // The largest char boundary at or below the budget.
+    let mut end = cap;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &trimmed[..end];
+    // Prefer a sentence end in the tail half, so the kept text is a whole thought.
+    let sentence_end = [". ", "! ", "? ", ".\n", "\n"]
+        .iter()
+        .filter_map(|sep| head.rfind(*sep).map(|i| i + sep.trim_end().len()))
+        .max();
+    let keep = match sentence_end {
+        Some(i) if i >= cap / 2 => &head[..i],
+        _ => head,
+    };
+    format!(
+        "{}\n\n{}{} bytes this session (#680 JACK_TOOL_DESC_CAP); the full text is in the \
+         tool's module]",
+        keep.trim_end(),
+        TRUNCATION_MARKER,
+        cap
+    )
+}
+
+/// Apply [`cap_description`] to every definition. `None` returns `tools` untouched.
+#[must_use]
+pub fn cap_descriptions(mut tools: Vec<ToolDefinition>, cap: Option<usize>) -> Vec<ToolDefinition> {
+    if let Some(cap) = cap {
+        for def in &mut tools {
+            def.description = cap_description(&def.description, cap);
+        }
+    }
     tools
 }
 
@@ -205,6 +273,12 @@ pub(crate) fn without_removed(
 pub(crate) fn extend_absent(tools: &mut Vec<ToolDefinition>, defs: Vec<ToolDefinition>) {
     let present: std::collections::BTreeSet<String> =
         tools.iter().map(|def| def.name.clone()).collect();
+    // #680 step 2: the bridge-appended tools (MCP, the built-in squire roster) reach the request
+    // through THIS seam rather than the shared builder, so the description cap is applied here too
+    // — otherwise "every advertised description is capped" would hold only for the built-ins, and
+    // an MCP server's own prose would ride every request untouched. Idempotent, so a definition
+    // already capped by the builder is returned unchanged.
+    let defs = cap_descriptions(defs, jack_config::tool_desc_cap_from_env());
     tools.extend(defs.into_iter().filter(|def| !present.contains(&def.name)));
 }
 
@@ -498,5 +572,147 @@ mod tests {
             unadvertised_tool_references(&without, &vocabulary).contains("ListPeers"),
             "the check must catch a description naming an unadvertised tool"
         );
+    }
+    /// #680 step 2: a description already inside the budget comes back **byte-identical**.
+    ///
+    /// This is what makes the switch's off arm indistinguishable from pre-#680 on the tools that
+    /// were never large: the cap must be a trim, never a reformatter.
+    #[test]
+    fn cap_description_leaves_a_short_text_untouched() {
+        let text = "Executes a given bash command and returns its output.";
+        assert_eq!(cap_description(text, 800), text);
+        assert_eq!(cap_description(text, text.len()), text);
+        // Trailing whitespace alone must not be enough to trigger a rewrite.
+        let padded = format!("{text}\n\n");
+        assert_eq!(cap_description(&padded, text.len()), padded);
+    }
+
+    /// #680 step 2: a long description keeps its opening, is cut at a sentence boundary, and says
+    /// so. The marker is load-bearing: a model that cannot see the truncation would read a clipped
+    /// warning as the whole warning.
+    #[test]
+    fn cap_description_keeps_the_opening_and_marks_the_cut() {
+        let text = "Executes a given bash command. The working directory persists between \
+                    commands, but shell state does not. Prefer a dedicated tool where one exists, \
+                    because a shell command is a request to run arbitrary code."
+            .repeat(4);
+        let capped = cap_description(&text, 200);
+
+        assert!(
+            capped.starts_with("Executes a given bash command."),
+            "the opening must survive: {capped:?}"
+        );
+        assert!(
+            capped.contains(TRUNCATION_MARKER),
+            "the cut must be visible"
+        );
+        assert!(
+            capped.contains("200"),
+            "the marker names the budget: {capped:?}"
+        );
+        let kept = capped
+            .split(TRUNCATION_MARKER)
+            .next()
+            .unwrap_or_default()
+            .len();
+        assert!(kept <= 200 + 2, "kept {kept} bytes over a 200-byte budget");
+        assert!(
+            capped.len() < text.len(),
+            "the cap did not shorten anything"
+        );
+        // The sentence preference held: the kept text ends on a full stop, not mid-clause.
+        assert!(
+            capped.trim_end().contains('.'),
+            "the kept text should end at a sentence: {capped:?}"
+        );
+    }
+
+    /// #680 step 2: capping is idempotent, so it can be applied at both seams — the shared builder
+    /// and a launch's post-MCP re-append — without the order deciding the text.
+    #[test]
+    fn cap_description_is_idempotent() {
+        let text = "One sentence here. Another sentence follows it. A third one closes the text."
+            .repeat(6);
+        let once = cap_description(&text, 120);
+        let twice = cap_description(&once, 120);
+        assert_eq!(once, twice, "a second cap must not stack a second marker");
+        assert_eq!(once.matches(TRUNCATION_MARKER).count(), 1);
+    }
+
+    /// #680 step 2: the budget never splits a UTF-8 code point — the cap is a byte budget applied
+    /// on char boundaries, so a description full of non-ASCII prose still yields valid text.
+    #[test]
+    fn cap_description_never_splits_a_code_point() {
+        let text =
+            "Grüße — a description with multi-byte characters, repeated for length. ".repeat(20);
+        for cap in [40, 41, 42, 43, 100, 101] {
+            let capped = cap_description(&text, cap);
+            let kept = capped.split(TRUNCATION_MARKER).next().unwrap_or_default();
+            assert!(kept.len() <= cap + 2, "cap {cap} kept {} bytes", kept.len());
+            // The kept text is a PREFIX of the original: the cut landed on a char boundary and
+            // no code point was mangled (a byte-offset cut would have panicked or mis-sliced).
+            assert!(
+                text.starts_with(kept.trim_end()),
+                "cap {cap}: the kept text is not a prefix of the original"
+            );
+        }
+    }
+
+    /// #680 step 2: with no budget, the definition list is returned **untouched** — the switch's
+    /// off arm, asserted on the same shape the launch actually passes through.
+    #[test]
+    fn cap_descriptions_with_no_budget_changes_nothing() {
+        let defs = vec![ToolDefinition {
+            name: "Bash".to_string(),
+            description: "Executes a given bash command. ".repeat(200),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let after = cap_descriptions(defs.clone(), None);
+        assert_eq!(
+            after, defs,
+            "no budget must mean byte-identical definitions"
+        );
+    }
+
+    /// #680 step 2: with a budget, EVERY definition is capped and nothing else about the tool
+    /// changes — same names, same order, same schemas. A switch that also dropped or reordered a
+    /// tool would be the #680 stop-gate defect in a new form.
+    #[test]
+    fn cap_descriptions_caps_every_definition_and_changes_nothing_else() {
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        let defs = vec![
+            ToolDefinition {
+                name: "Small".to_string(),
+                description: "Short and sweet.".to_string(),
+                input_schema: schema.clone(),
+            },
+            ToolDefinition {
+                name: "Large".to_string(),
+                description: "A long preamble sentence. ".repeat(300),
+                input_schema: schema.clone(),
+            },
+        ];
+        let after = cap_descriptions(defs.clone(), Some(100));
+
+        assert_eq!(
+            after.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["Small", "Large"],
+            "names and order are unchanged"
+        );
+        for (before, capped) in defs.iter().zip(&after) {
+            assert_eq!(
+                before.input_schema, capped.input_schema,
+                "the schema is untouched"
+            );
+        }
+        assert_eq!(
+            after[0].description, defs[0].description,
+            "a small tool is untouched"
+        );
+        assert!(
+            after[1].description.len() < defs[1].description.len(),
+            "the large tool must actually shrink"
+        );
+        assert!(after[1].description.contains(TRUNCATION_MARKER));
     }
 }
