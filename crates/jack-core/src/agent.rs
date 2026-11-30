@@ -2544,6 +2544,16 @@ pub struct RunCounters {
     /// appear on those frames too. `None` is the switch off — the block is still attached, as
     /// zeros, so an inert stage can never read as an absent key.
     companion_steer: Option<Arc<crate::companion_steer::SteerDesk>>,
+    /// #721 / #640: the reasoning agent's decision counters, when the agent is **ON**.
+    ///
+    /// Arming the window is not the same as turning the agent on: the CLI always installs a window
+    /// and `JACK_REASONING_AGENT` decides whether it acts. So this cell holds the counters only
+    /// when the switch is on, and `None` therefore means "the agent was off" rather than "nothing
+    /// was measured" — the distinction the terminal frame reports by omitting the field.
+    ///
+    /// Shared through this handle for the same reason every counter above is: a run stopped from
+    /// outside is reported by a signal thread that cannot borrow the agent.
+    reasoning_directives: Option<Arc<crate::reasoning::DecisionCounters>>,
 }
 
 impl RunCounters {
@@ -2573,6 +2583,20 @@ impl RunCounters {
         self.companion_steer
             .as_ref()
             .map(|desk| desk.waste_counts())
+    }
+
+    /// #721 / #640: the reasoning agent's directive counts — `asked`, `applied`, `not_relevant`,
+    /// `malformed`, `mapped`.
+    ///
+    /// `None` when the agent is OFF, which is what makes the terminal frame omit the field
+    /// entirely: with the switch off no directive call is ever made, so a zero would report a
+    /// measurement that was never taken. When it is ON this returns `Some`, zeros included — an
+    /// armed agent that asked for nothing reads as five zeros, which is a measurement.
+    #[must_use]
+    pub fn reasoning_directive_counts(&self) -> Option<crate::reasoning::DirectiveCounts> {
+        self.reasoning_directives
+            .as_ref()
+            .map(|counters| counters.tally().directives)
     }
 
     /// #669: the run's live turn count and token total, for a frame written from a signal thread.
@@ -3627,6 +3651,14 @@ impl Agent {
             children_usage: Arc::clone(&self.children_usage),
             memory_duty: self.companion_memory.clone(),
             companion_steer: self.companion_steer.clone(),
+            // #721 / #640: armed AND on. `with_reasoning` is called on every CLI path, so the
+            // gate bit — not the window's presence — is what decides whether these counts are a
+            // measurement or an absence.
+            reasoning_directives: self
+                .reasoning
+                .as_ref()
+                .filter(|window| window.settings().gate)
+                .map(|window| window.decision_counters()),
         }
     }
 

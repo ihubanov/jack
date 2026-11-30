@@ -650,6 +650,15 @@ pub struct ResultEvent {
     /// environment, which the frame does not carry.
     #[serde(skip_serializing_if = "Option::is_none")]
     companion_steer: Option<CompanionSteerCounts>,
+    /// #721 / #640: the reasoning agent's per-run directive counts, attached by
+    /// [`Self::with_reasoning_directives`] when the agent is ON.
+    ///
+    /// Present-with-zeros when armed, ABSENT when off — the one place in this frame where the
+    /// "surface the zero" rule is deliberately inverted, because here the zero would be a claim
+    /// that a measurement was taken which never was. Omitted from a pinned capture for the same
+    /// reason every counter above is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_directives: Option<DirectiveCounts>,
     /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
     /// issue requires the count in the terminal frame, and it is what separates "the model never
     /// hit the fault" from "it hit it once and recovered" — a distinction the outcome vocabulary
@@ -1000,6 +1009,60 @@ impl CompanionSteerCounts {
     }
 }
 
+/// #721 / #640: the reasoning agent's per-run **directive** counts, as the run tallied them.
+///
+/// This is the read-out the #640 A/B was missing. The numbers already existed, but only as fields
+/// of the debug-only `jack: reasoning: turn-summary` line, which a harness that launches `jack`
+/// ordinarily does not collect — so a scored trial could not tell "the agent was never armed" from
+/// "it was armed and asked for nothing". On the terminal frame they are readable with no adapter
+/// flags and no debug sink.
+///
+/// The §7 activation rule applies, and here it has two halves. When the agent is **ON** the CLI
+/// always attaches this block, zeros included: an armed agent that asked for no directive must read
+/// as five zeros, which is a measurement. When the agent is **OFF** the field is absent entirely,
+/// because in that case nothing was measured and a zero would claim otherwise. That is why this is
+/// an `Option` and not a defaulted struct — the two halves are the distinction the A/B needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DirectiveCounts {
+    /// Directive requests made, counted at dispatch exactly as `Calls::directive` is.
+    asked: u32,
+    /// Replies the parser made a usable instruction of — the count the activation gate reads.
+    applied: u32,
+    /// Replies that said `not relevant` in the grammar's own terms.
+    not_relevant: u32,
+    /// Replies that OPENED with `PREFER`/`AVOID` and were still unusable (#721).
+    ///
+    /// Behaviourally identical to `not_relevant` on purpose: both issue no proposal and neither is
+    /// unanswered. The split is a MEASUREMENT, never a branch.
+    malformed: u32,
+    /// How many of `applied` were reached through the KIND-NAME fallback (#721 phase 2).
+    ///
+    /// A **subset of `applied`**, never a fifth bucket: a mapped reply IS applied, so counting it
+    /// separately would double-count it. Read it as "of the directives that landed, this many
+    /// needed the name translated".
+    mapped: u32,
+}
+
+impl DirectiveCounts {
+    /// The counts as the run tallied them.
+    #[must_use]
+    pub fn new(asked: u32, applied: u32, not_relevant: u32, malformed: u32, mapped: u32) -> Self {
+        Self {
+            asked,
+            applied,
+            not_relevant,
+            malformed,
+            mapped,
+        }
+    }
+
+    /// Every counter zero — the honest shape of an agent that was armed and asked for nothing.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(0, 0, 0, 0, 0)
+    }
+}
+
 impl ResultEvent {
     /// The terminal result for a run. `result` echoes the final assistant text; token usage
     /// comes from the caller (the assembled turn). Cost fields are left `null`/omitted (M1 gap).
@@ -1067,6 +1130,8 @@ impl ResultEvent {
             // #711 S3: omitted until a caller attaches it, exactly like the block above, so an
             // embedder that never heard of the stage emits a byte-identical frame.
             companion_steer: None,
+            // #721 / #640: absent unless the agent is ON and a caller attached the counts.
+            reasoning_directives: None,
             malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
@@ -1120,6 +1185,17 @@ impl ResultEvent {
     #[must_use]
     pub fn with_companion_steer(mut self, counts: CompanionSteerCounts) -> Self {
         self.companion_steer = Some(counts);
+        self
+    }
+
+    /// #721 / #640: attach the reasoning agent's directive counts.
+    ///
+    /// Unlike the companion counters above, the CLI does NOT always call this: it passes `None`
+    /// through when the agent is off, so the field stays absent. See [`DirectiveCounts`] for why
+    /// the two halves of the rule point in opposite directions here.
+    #[must_use]
+    pub fn with_reasoning_directives(mut self, counts: Option<DirectiveCounts>) -> Self {
+        self.reasoning_directives = counts;
         self
     }
 

@@ -20,16 +20,14 @@ Run it where a binary and an endpoint exist (the Jetson), never on the Mac:
     python3 smoke.py --set 711 --jack ~/Documents/jack-fleet-targets/target/debug/jack
     python3 smoke.py --set 640 --jack ... --trials 3
 
-The counters come from two different places, and that difference is the whole reason the two sets
-cannot share one reader (see `arms.EVIDENCE`):
+Both sets read their counters off the terminal `result` frame, and neither needs an adapter flag
+(see `arms.EVIDENCE`):
 
-  * #711 -- `companion_steer`/`memory_duty` ride the terminal `result` frame, in both arms, zeros
-    included (crates/jack-tui/src/stream_json.rs:643,652).
-  * #640 -- the directive counts exist only on the `jack: reasoning: turn-summary` line, which
-    goes to the debug sink and is rendered only while the agent is on
-    (crates/jack-cli/src/turn.rs::write_task_end_lessons -> task_end_summary). An OFF trial
-    therefore has NO line at all: that absence is the OFF arm's zero, and it must never be read
-    as an unmeasured trial.
+  * #711 -- `companion_steer`/`memory_duty` are attached in both arms, zeros included.
+  * #640 -- `reasoning_directives` is attached when the agent is ARMED, zeros included, and the
+    key is ABSENT when it is off. The asymmetry is deliberate: with the agent off no directive
+    call is ever made, so five zeros would claim a measurement nobody took. The OFF arm's reading
+    is therefore "no field" -- zero action, never an unmeasured trial.
 """
 
 from __future__ import annotations
@@ -60,7 +58,9 @@ PREFLIGHT_TIMEOUT_SEC = 180
 #: a silent pass.
 NON_LIVE_REFUSAL = "compiled without the live provider transport"
 
-#: The debug-sink path inside a trial's scratch directory (the #640 evidence).
+#: The debug-sink path inside a trial's scratch directory. Diagnostic only: no arm's counters are
+#: read from here any more (both sets read the terminal frame), but the sink stays armed so a
+#: failing trial hands back the run's own account of itself.
 DEBUG_NAME = "jack-debug.log"
 
 #: The companion counters a #711 ON arm must move at least one of: a steer (the desk asked for a
@@ -240,8 +240,8 @@ def _run_trial(set_name: str, jack: str, env: dict[str, str], trial_dir: Path) -
         "stream-json",
         "--output-format",
         "stream-json",
-        # The #640 witness exists ONLY here, so the sink is armed for every arm alike. For #711 it
-        # is simply unused; arming it in both arms keeps the two sets' runs identical in shape.
+        # Not a counter source: both sets read the terminal frame. Armed in every arm alike so a
+        # trial that fails the gate still hands back the run's own account of itself.
         "--debug",
         "--debug-file",
         str(debug_path),
@@ -292,27 +292,27 @@ def _counters_from_frame(frame: dict | None) -> dict[str, int]:
     return out
 
 
-def _directives_from_debug(text: str) -> dict[str, int] | None:
-    """The directive counts from the LAST turn-summary line, or None when there is no line.
+def _directives_from_frame(frame: dict | None) -> dict[str, int] | None:
+    """The directive counts off the terminal `result` frame.
 
-    None is the OFF arm's honest reading: the line is rendered only while the agent is on, so its
-    absence says "not armed", which is exactly what an OFF arm should say. It must never be
-    turned into zeros -- those would read as "armed and fired nothing", the opposite claim.
+    Three outcomes, and the whole gate depends on keeping them apart:
+
+    * `None`  -- the frame carries NO `reasoning_directives` key. That is the agent OFF: no
+      directive call is ever made, so the field is omitted rather than rendered as five zeros
+      that would claim a measurement nobody took.
+    * a dict  -- the agent was ARMED. Zeros are expected and meaningful here: an armed agent
+      that asked for nothing reads as five zeros, which is a measurement.
+    * `None` for a frame that is not a dict at all -- no run happened, so nothing was measured.
+
+    The OFF and unmeasured cases both come back as `None` from this function on purpose; it is
+    `_trial_counters` that tells them apart, using the frame's existence rather than this field.
     """
-    found = None
-    for line in text.splitlines():
-        if "jack: reasoning: turn-summary" not in line:
-            continue
-        parsed = {}
-        for token in line.split():
-            if "=" not in token:
-                continue
-            key, _, value = token.partition("=")
-            if key.startswith("directives_") and value.isdigit():
-                parsed[key] = int(value)
-        if parsed:
-            found = parsed
-    return found
+    if not isinstance(frame, dict):
+        return None
+    got = frame.get("reasoning_directives")
+    if not isinstance(got, dict):
+        return None
+    return {f"directives_{key}": value for key, value in got.items() if isinstance(value, int)}
 
 
 def _trial_counters(set_name: str, trial: dict) -> dict[str, int] | None:
@@ -320,12 +320,13 @@ def _trial_counters(set_name: str, trial: dict) -> dict[str, int] | None:
     if set_name == "711":
         counters = _counters_from_frame(trial["frame"])
         return counters or None
-    directives = _directives_from_debug(trial["debug"])
-    # A #640 OFF trial is EXPECTED to have no line; that is zero action, not a missing reading.
-    # Distinguishing the two needs the frame: a run that produced neither is unmeasured.
-    if directives is None:
-        return {} if trial["frame"] is not None else None
-    return directives
+    if trial["frame"] is None:
+        # No result frame at all: the run never reached its terminal emitter (crash, kill,
+        # refused turn). That is an ABSENT reading, not a zero, and the gate must say so.
+        return None
+    # A #640 OFF trial is EXPECTED to carry no `reasoning_directives` key; that is zero action,
+    # not a missing reading. The frame's presence is what separates the two.
+    return _directives_from_frame(trial["frame"]) or {}
 
 
 def run_set(set_name: str, jack: str, trials: int, out_dir: Path) -> int:
@@ -547,19 +548,44 @@ def _selftest() -> int:
         ),
         3,
     )
-    # The #640 OFF-arm reading must be "no line", not zeros: _directives_from_debug returns None.
-    if _directives_from_debug("no summary here\n") is None:
-        print("ok   an absent turn-summary line reads as None, never as zeros")
+    # --- The frame reader, and the ON/OFF/UNMEASURED trichotomy it has to keep apart -------------
+    # Armed: the block is present and every count is read.
+    armed = {"type": "result", "reasoning_directives": {
+        "asked": 5, "applied": 2, "not_relevant": 1, "malformed": 2, "mapped": 1}}
+    got = _directives_from_frame(armed)
+    want = {"directives_asked": 5, "directives_applied": 2, "directives_not_relevant": 1,
+            "directives_malformed": 2, "directives_mapped": 1}
+    if got == want:
+        print("ok   an armed frame\'s reasoning_directives parses to all five counts")
     else:
-        failures.append("absent turn-summary did not read as None")
-    line = ("jack: reasoning: turn-summary kind=task directives_asked=5 directives_applied=2 "
-            "directives_not_relevant=1 directives_malformed=2 directives_mapped=1")
-    got = _directives_from_debug(line)
-    if got == {"directives_asked": 5, "directives_applied": 2, "directives_not_relevant": 1,
-               "directives_malformed": 2, "directives_mapped": 1}:
-        print("ok   the real to_fields() line parses to all five counts")
+        failures.append(f"frame directive parse wrong: {got!r}")
+
+    # OFF: no block -> None from the reader, and {} (zero action) through _trial_counters.
+    if _directives_from_frame({"type": "result"}) is None:
+        print("ok   an absent reasoning_directives key reads as None, never as five zeros")
     else:
-        failures.append(f"turn-summary parse wrong: {got!r}")
+        failures.append("an absent reasoning_directives key did not read as None")
+    if _trial_counters("640", {"frame": {"type": "result"}, "debug": ""}) == {}:
+        print("ok   the agent OFF reads as zero action, not as an unmeasured trial")
+    else:
+        failures.append("an unarmed frame did not reduce to zero action")
+
+    # ARMED BUT INERT: five zeros, which is a measurement and NOT the same as the OFF arm.
+    zeros = {"type": "result", "reasoning_directives": {
+        "asked": 0, "applied": 0, "not_relevant": 0, "malformed": 0, "mapped": 0}}
+    if _trial_counters("640", {"frame": zeros, "debug": ""}) == {
+        "directives_asked": 0, "directives_applied": 0, "directives_not_relevant": 0,
+        "directives_malformed": 0, "directives_mapped": 0,
+    }:
+        print("ok   an armed-but-inert agent reads as five zeros, distinct from OFF")
+    else:
+        failures.append("an armed-but-inert frame did not read as five zeros")
+
+    # UNMEASURED: no frame at all is None, never a zero.
+    if _trial_counters("640", {"frame": None, "debug": "anything"}) is None:
+        print("ok   a trial with no result frame is unmeasured, not zero")
+    else:
+        failures.append("a trial with no result frame was not unmeasured")
 
     # Every set the gate can run must have its own prompt, and #711's must still name BOTH
     # provocation targets: a prompt that forgot one would leave half the triggers unreachable and
