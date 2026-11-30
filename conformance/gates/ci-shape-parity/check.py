@@ -719,6 +719,32 @@ def judge(text, root, label=CI_REL, jobs=None):
                     "C: %s skips work behind a merge_request_event guard and `exit 0`s — the MR "
                     "shape proves strictly less than main" % name)
 
+    # --- RULE E: a `changes:` list may not repeat a path ---------------------------------
+    # #662 found `tui-parity`'s rule listing `capture-160x40-u3-fault/**/*` twice. Harmless as a
+    # set-membership test, but it is a SECOND source of truth for the same path: the day the two
+    # copies disagree (one edited, one not) the list stops meaning what a reader thinks it means,
+    # and nothing says so. This gate already refuses to accept that class for `needs:`; the same
+    # refusal belongs here. Checked over EVERY arm, not just the first, because a job may carry a
+    # list per `rules:` item and the duplicate can be inside any one of them.
+    for name, job in sorted(jobs.items()):
+        seen_lists = []
+        if job.get("changes"):
+            seen_lists.append(("changes", job["changes"]))
+        for i, r in enumerate(job.get("rules") or []):
+            if r.get("changes"):
+                seen_lists.append(("rules[%d].changes" % i, r["changes"]))
+        for field, paths in seen_lists:
+            seen, dups = set(), []
+            for p in paths:
+                if p in seen and p not in dups:
+                    dups.append(p)
+                seen.add(p)
+            if dups:
+                findings.append(
+                    "E: %s %s lists %s more than once — a repeated path is a second source of "
+                    "truth for the same trigger; delete the extra copy"
+                    % (name, field, ", ".join(sorted(dups))))
+
     # a declaration for a job that no longer exists is stale guidance, not coverage
     for (rule, job) in sorted(set(decl) - {(r, n) for r in "ABC" for n in jobs}):
         findings.append("DECLARATION: %s %s names a job not in %s — remove the stale entry"
@@ -933,6 +959,37 @@ feature-live-transport:
     d4 = tree(wide, dep_tree)
     (d4 / "Cargo.toml").unlink()
     expect("root manifest missing => RED, never green", False, d4, "root manifest")
+
+    # (l) RULE E: a `changes:` list that repeats a path is a RED. #662 found `tui-parity` listing
+    # `capture-160x40-u3-fault/**/*` twice on main, so this arm replays exactly that shape: the
+    # duplicate is real, the job is otherwise well-formed, and the finding must NAME both the job
+    # and the repeated path — a RED that does not say which path is a scavenger hunt, not a guard.
+    dup_ci = """\
+build:
+  script:
+    - cargo build --workspace
+  rules:
+    - changes: ["crates/**/*", "conformance/fixtures/x/**/*", "conformance/fixtures/x/**/*"]
+"""
+    d5 = tree(dup_ci, {"jack-core": set()})
+    expect("E: a repeated `changes:` path is RED", False, d5, "more than once")
+    ok5, f5 = judge((d5 / CI_REL).read_text(), str(d5), "dup")
+    if not any("conformance/fixtures/x/**/*" in x for x in f5):
+        print("%-54s %s" % ("E: ...the finding NAMES the repeated path", "SELFTEST FAILED"))
+        fails += 1
+    else:
+        print("%-54s %s" % ("E: ...the finding NAMES the repeated path", "ok"))
+    # ...and the control: the same list with the duplicate removed is GREEN on E, so the arm above
+    # is proving the duplicate and not merely that any `changes:` list trips the rule.
+    d6 = tree(dup_ci.replace(', "conformance/fixtures/x/**/*"', "", 1), {"jack-core": set()})
+    ok6, f6 = judge((d6 / CI_REL).read_text(), str(d6), "nodup")
+    e6 = [x for x in f6 if x.startswith("E:")]
+    if e6:
+        print("%-54s %s" % ("E: ...deduped list raises NO E finding", "SELFTEST FAILED"))
+        fails += 1
+        print("   got=%r" % e6[:2])
+    else:
+        print("%-54s %s" % ("E: ...deduped list raises NO E finding", "ok"))
 
     if fails:
         print("SELFTEST FAILED: %d case(s) did not behave — a guard only ever seen to pass is a claim"
