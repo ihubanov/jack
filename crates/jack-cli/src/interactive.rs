@@ -1116,8 +1116,29 @@ pub async fn run_interactive(
             reports_inbox.clone(),
             Some(Arc::new(move || report_wake_for_monitor.notify_one())),
         )
-        .with_on_change(Arc::new(move |count| {
-            let _ = monitor_count_tx.send(UiEvent::MonitorsChanged { count });
+        .with_on_change(Arc::new(move |watches| {
+            // #617: the watches themselves ride the same event as their count, so the
+            // background-task panel can list one under the `description` it was armed with and the
+            // footer's figure can never disagree with that list. A monitor is deliberately not a
+            // `TaskRegistry` row, so this is the only path by which it reaches the surface.
+            let rows: Vec<jack_tui::BackgroundTaskRow> = watches
+                .iter()
+                .map(|watch| jack_tui::BackgroundTaskRow {
+                    id: watch.id.clone(),
+                    label: watch.description.clone(),
+                    agent_type: None,
+                    // The command line is the operator's second identifier for a watch whose
+                    // label repeats — `Monitor` accepts two pollers differing only in command.
+                    activity: watch.command.clone(),
+                    status: "running".to_string(),
+                    kind: jack_tui::KIND_MONITOR.to_string(),
+                    elapsed_secs: Some(watch.age_secs),
+                })
+                .collect();
+            let _ = monitor_count_tx.send(UiEvent::MonitorsChanged {
+                count: rows.len(),
+                rows,
+            });
         })),
     );
     // The relay is kept (not moved) so Ctrl-K can stop the watches it lists (#471). The `dyn`
@@ -1528,6 +1549,9 @@ pub async fn run_interactive(
                         agent_type: entry.agent_type.clone(),
                         activity: entry.activity.clone(),
                         status: entry.status.as_str().to_string(),
+                        // #617: this producer's rows are detached children; the monitor panel's
+                        // rows carry `KIND_MONITOR`, and the stop path branches on it.
+                        kind: jack_tui::KIND_CHILD.to_string(),
                         elapsed_secs: entry.elapsed_secs(now),
                     })
                     .collect();
@@ -2098,6 +2122,9 @@ pub async fn run_interactive(
     // #295 gap 2b: the key reader opens/closes the live background-task list.
     let background_list_ui = Arc::clone(&ui);
     let background_list_query = Arc::clone(&ui);
+    // #617: the panel's own arrows move its selection, and the stop key reads the row it marks.
+    let background_move_ui = Arc::clone(&ui);
+    let background_selected_query = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
     // #178: the key reader says so when a herdr envelope arrives with an unrecoverable body.
     let json_ui = Arc::clone(&ui);
@@ -2341,6 +2368,10 @@ pub async fn run_interactive(
         // session with nothing detached ignores the key rather than opening an empty panel.
         move || background_list_ui.toggle_background_tasks(),
         move || background_list_query.background_list_open(),
+        // #617: an open panel owns the arrows — they move its selection, so the marked row is the
+        // row the stop key acts on.
+        move |delta| background_move_ui.background_move_selection(delta),
+        move || background_selected_query.background_selected_row(),
         // #178: say so when a herdr envelope's body is unrecoverable, rather than submitting
         // mangled JSON. `push_notice` is the synchronous path reachable from this thread.
         move |message| json_ui.push_notice(message),
@@ -3369,6 +3400,13 @@ pub async fn run_interactive(
                             Some(InputEvent::StopAgents) => {
                                 stop_running_agents(&*ui, &tasks, &monitor_relay).await;
                             }
+                            // #617: the background panel's stop key, pressed while a turn runs. The
+                            // panel is reachable mid-turn, so the request has to be honoured here
+                            // too — a key that only worked at the idle composer would be a key the
+                            // operator cannot rely on.
+                            Some(InputEvent::StopBackgroundRow { id, kind }) => {
+                                stop_background_row(&*ui, &tasks, &monitor_relay, &id, &kind).await;
+                            }
                             // #247: the permission dialog was answered — release the asking turn.
                             Some(InputEvent::PermissionResolved { decision }) => {
                                 if let Some(reply) = pending_ask.take() {
@@ -3694,6 +3732,11 @@ pub async fn run_interactive(
             // turn's interrupt keys never reach, and any foreground child left over.
             InputEvent::StopAgents => {
                 stop_running_agents(&*ui, &tasks, &monitor_relay).await;
+            }
+            // #617: the background panel's stop key. It names ONE row rather than the whole
+            // session, which is what the panel was missing — see `stop_background_row`.
+            InputEvent::StopBackgroundRow { id, kind } => {
+                stop_background_row(&*ui, &tasks, &monitor_relay, &id, &kind).await;
             }
             InputEvent::Quit => break,
             // #329: the input stream died. Record the cause and leave; the status is decided
@@ -4039,6 +4082,58 @@ async fn stop_running_agents(
             message.push_str(&format!("; {monitors_stopped} live monitor(s) stopped"));
         }
         message
+    };
+    ui.emit(UiEvent::Notice {
+        level: jack_tui::NoticeLevel::Info,
+        message,
+    })
+    .await;
+}
+
+/// Stop ONE row of the background-task list (#617), reporting what happened on the pane.
+///
+/// This is the panel's instrument, and it is deliberately NOT [`stop_running_agents`]: that one
+/// ends every live child and every live watch, which is what #617's operator had and could not use
+/// when one of three armed pollers had wedged. Here the key reader names exactly one row, and the
+/// row's `kind` says which registry owns the stop:
+///
+/// * [`jack_tui::KIND_MONITOR`] — a `Monitor` watch. It is deliberately not a
+///   [`jack_core::TaskRegistry`] entry (see `monitor_relay`), so it is stopped by its own process
+///   group through `MonitorRelay::stop_one`. The relay clears the entry itself, so the panel shrinks
+///   at the key press rather than one sampler tick later.
+/// * anything else (an empty kind from a runner that predates the field, or
+///   [`jack_tui::KIND_CHILD`]) — a detached `run_in_background` shell or subagent, stopped through
+///   the registry's own `cancel`, which runs the stopper the shell registered (a process-group kill
+///   for a shell, a token for an agent).
+///
+/// The notice names the row, so the operator can tell WHICH one ended — a bare "stopped 1" would
+/// leave them unable to check that they stopped the wedged one and not a healthy one. A row that
+/// has already gone (a watch that exited under the open panel, a child that settled) reports that
+/// rather than pretending, because the alternative is a key that silently does nothing.
+async fn stop_background_row(
+    ui: &dyn Ui,
+    tasks: &jack_core::TaskRegistry,
+    monitors: &crate::monitor_relay::MonitorRelay,
+    id: &str,
+    kind: &str,
+) {
+    let monitor = kind == jack_tui::KIND_MONITOR;
+    let stopped = if monitor {
+        monitors.stop_one(id)
+    } else {
+        tasks.cancel(id)
+    };
+    let noun = if monitor {
+        "monitor"
+    } else {
+        "background task"
+    };
+    let message = if stopped {
+        format!("stopped {noun} {id}")
+    } else {
+        // Nothing was signalled: the row is gone, or this platform has no process group to signal.
+        // Said on the pane rather than swallowed, so the operator knows the key was received.
+        format!("could not stop {noun} {id} — it is no longer live")
     };
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,
@@ -4920,7 +5015,7 @@ impl PermissionEngine for UiEngine {
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, J>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, P, N, J>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -4947,6 +5042,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     task_list_open: Q,
     on_background_list: E,
     background_list_open: H,
+    // #617: move the open background panel's selection by `delta`, wrapping at either end.
+    on_background_move: P,
+    // #617: the row the open background panel has selected, or `None` when it holds none. Read at
+    // key time rather than cached in the reader, so a watch that exits under an open panel can
+    // never have its stale row addressed by a stop.
+    background_selected: N,
     on_notice: J,
 ) where
     F: Fn(&str, usize) + Send + 'static,
@@ -4970,6 +5071,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     Q: Fn() -> bool + Send + 'static,
     E: Fn() + Send + 'static,
     H: Fn() -> bool + Send + 'static,
+    P: Fn(isize) + Send + 'static,
+    N: Fn() -> Option<jack_tui::BackgroundTaskRow> + Send + 'static,
     J: Fn(&str) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -5231,6 +5334,22 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                         // the task list, the renderer owns the view and the rows; the reader only
                         // asks it to flip. A session with nothing detached ignores the key.
                         Some(ComposerKey::ToggleBackgroundTasks) => on_background_list(),
+                        // #617: `ctrl+x` stops the row the OPEN background panel has selected.
+                        // Deliberately not `StopAgents`: that key ends EVERY live child and watch,
+                        // which is what left an operator with three pollers no way to end the one
+                        // that was wedged. The row is resolved HERE, at key time, from the panel's
+                        // own view — so a watch that exited under the open panel is never the id
+                        // this sends. A closed panel selects nothing, so the arm is a no-op then.
+                        Some(ComposerKey::StopBackgroundRow) => {
+                            if background_list_open() {
+                                if let Some(row) = background_selected() {
+                                    let _ = tx.send(InputEvent::StopBackgroundRow {
+                                        id: row.id,
+                                        kind: row.kind,
+                                    });
+                                }
+                            }
+                        }
                         // #530: `ctrl+u` clears from the caret back to the start of its line —
                         // readline's `unix-line-discard`, and `deleteToLineStart` in
                         // `TUI_ARCHITECTURE_SPEC` §3.2. It is a LINE kill, not a buffer clear: the
@@ -5358,7 +5477,13 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                         // history. History is reached only when editing, so after a submit the
                         // composer is empty and Up scrolls, exactly as #215 specifies.
                         Some(ComposerKey::PrevEntryOrScrollUp) => {
-                            if on_menu(MenuKey::Up).is_none() {
+                            // #617: an OPEN background panel owns the arrows — they move its
+                            // selection, which is the row the stop key acts on. Behind the panel
+                            // the transcript is not on screen, so scrolling it would be a change
+                            // the operator cannot see.
+                            if background_list_open() {
+                                on_background_move(-1);
+                            } else if on_menu(MenuKey::Up).is_none() {
                                 if composer.is_empty() {
                                     on_scroll(ScrollCmd::LineUp);
                                 } else {
@@ -5368,7 +5493,9 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                             }
                         }
                         Some(ComposerKey::NextEntryOrScrollDown) => {
-                            if on_menu(MenuKey::Down).is_none() {
+                            if background_list_open() {
+                                on_background_move(1);
+                            } else if on_menu(MenuKey::Down).is_none() {
                                 if composer.is_empty() {
                                     on_scroll(ScrollCmd::LineDown);
                                 } else {

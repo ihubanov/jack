@@ -239,6 +239,12 @@ impl Key {
     /// `Ctrl-K` is the readline partner for kill-to-line-END and is **not** available: it stops the
     /// background sub-agents (#371). Only the line-start half is wired, and `/help` says so.
     pub const CTRL_U: Self = Self::ctrl_char('u');
+    /// Ctrl+X — stop the row the open background-task list has selected (#617).
+    ///
+    /// Free: no other composer action binds a `Ctrl-X`, it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
+    /// binding it here takes the chord from nothing.
+    pub const CTRL_X: Self = Self::ctrl_char('x');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -460,6 +466,17 @@ pub enum ComposerKey {
     /// A multiplexer that claims it can be answered with a settings rebind; the hint follows the
     /// live binding (T-50) rather than naming a hard-coded key.
     ToggleBackgroundTasks,
+    /// `Ctrl-X` — stop the row the **open background-task list** has selected (#617).
+    ///
+    /// `Ctrl-K` ([`ComposerKey::StopAgents`]) stops EVERY live child of the session, which is the
+    /// wrong instrument once the panel exists: with three pollers armed and one wedged, the operator
+    /// could see which row was dead and had no key that acted on that row alone. This is that key.
+    /// It does nothing unless the panel is open with a row selected, so a composer press with
+    /// nothing in the background keeps its old (no-op) meaning.
+    ///
+    /// `Ctrl-X` is free: no other composer action claims it, it is not on the `Ctrl-C`/`Ctrl-D`
+    /// policy paths, and the reader's raw fall-through ignores an unbound ctrl letter.
+    StopBackgroundRow,
     /// `Ctrl-U` — delete from the caret back to the start of its physical line (#530).
     ///
     /// Readline's line-discard, and §3.2's `cursor.deleteToLineStart()`. Distinct from the
@@ -540,6 +557,7 @@ impl ComposerKey {
             "toggle-background-tasks" | "toggle_background_tasks" => {
                 Some(Self::ToggleBackgroundTasks)
             }
+            "stop-background-row" | "stop_background_row" => Some(Self::StopBackgroundRow),
             "delete-to-line-start" | "delete_to_line_start" => Some(Self::DeleteToLineStart),
             // #289 (T-48): the completion action, so `tab` is an override like any other chord.
             "complete" => Some(Self::Complete),
@@ -742,6 +760,9 @@ impl Keymap {
                 // #295 gap 2b: the live background-task list. One binding in the one table, so the
                 // footer hint is derived from it (T-50) rather than hard-coded.
                 (Key::CTRL_B, ComposerKey::ToggleBackgroundTasks),
+                // #617: the panel's stop key. One binding in the one table, so the panel's footer
+                // hint derives from it (T-50) rather than naming a hard-coded chord.
+                (Key::CTRL_X, ComposerKey::StopBackgroundRow),
                 // #530: readline's Ctrl-U — kill from the caret back to the start of its line.
                 // The partner kill (`Ctrl-K`, kill-to-line-END) cannot live here: that chord stops
                 // the background sub-agents (#371), so only the line-start half is bound.

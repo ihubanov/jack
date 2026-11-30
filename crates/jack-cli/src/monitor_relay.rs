@@ -150,9 +150,15 @@ pub struct MonitorRelay {
     /// #471: the watches themselves, so the model can be told what is live, a duplicate can be
     /// replaced instead of doubled, and the session (Ctrl-K) can stop them by process group.
     live: Arc<Mutex<Vec<LiveEntry>>>,
-    /// #471: fired with the live count whenever it changes, so the TUI's status row can show it
-    /// without polling. `None` where the driver has no renderer to tell (`-p`).
-    on_change: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// #471: fired with the live watches whenever the set changes, so the TUI's status row can show
+    /// how many without polling. `None` where the driver has no renderer to tell (`-p`).
+    ///
+    /// #617 carries the watches THEMSELVES, not a bare count: the background-task panel lists a
+    /// watch under the `description` it was armed with, and a count and a list pushed as two
+    /// separate reads could disagree about a watch that ended between them. A caller that wants
+    /// only the figure takes `watches.len()` — one snapshot, so the figure and the list can never
+    /// describe different sets.
+    on_change: Option<Arc<dyn Fn(Vec<LiveWatch>) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for MonitorRelay {
@@ -215,20 +221,15 @@ impl MonitorRelay {
         }
     }
 
-    /// #471: tell `on_change` how many watches are live whenever that changes.
+    /// #471/#617: tell `on_change` WHICH watches are live whenever that changes.
     ///
-    /// The interactive driver wires this to a `UiEvent::MonitorsChanged`, so the status row can
-    /// draw the count from the session's own registry rather than from a number it invented.
+    /// The interactive driver wires this to `UiEvent::MonitorsChanged`, whose `count` the status row
+    /// draws and whose `rows` the background-task view lists. One snapshot feeds both, so the
+    /// figure and the list can never describe different sets.
     #[must_use]
-    pub fn with_on_change(mut self, on_change: Arc<dyn Fn(usize) + Send + Sync>) -> Self {
+    pub fn with_on_change(mut self, on_change: Arc<dyn Fn(Vec<LiveWatch>) + Send + Sync>) -> Self {
         self.on_change = Some(on_change);
         self
-    }
-
-    /// How many watches this session is still running (#471).
-    #[must_use]
-    pub fn live_count(&self) -> usize {
-        self.live.lock().map(|live| live.len()).unwrap_or(0)
     }
 
     /// Stop every live watch (#471) and return how many were running.
@@ -253,11 +254,43 @@ impl MonitorRelay {
         count
     }
 
-    /// Fire the count callback, if the driver asked for one.
+    /// Fire the change callback, if the driver asked for one.
+    ///
+    /// #617: the callback takes the live set (id, label, command, age) rather than a bare figure —
+    /// see the `on_change` field for why one snapshot must feed both the count and the panel's rows.
     fn notify_change(&self) {
         if let Some(on_change) = &self.on_change {
-            on_change(self.live_count());
+            on_change(self.live());
         }
+    }
+
+    /// Stop ONE live watch by its job id (#617), reporting whether it was signalled.
+    ///
+    /// This is the background panel's stop: Ctrl-K ends every watch at once, and the issue is
+    /// precisely that an operator with several live pollers had no way to end the dead one. The
+    /// signal is the same process-group kill the session-wide stop uses; the terminal event that
+    /// follows clears the entry, and this method clears it here too so the panel's list shrinks the
+    /// moment the operator presses the key rather than one sampler tick later.
+    ///
+    /// `false` means nothing was stopped — no such id, or a watch with no process group on this
+    /// platform (the same refusal [`MonitorSink::stop`] reports, for the same reason).
+    pub fn stop_one(&self, id: &str) -> bool {
+        let Ok(mut live) = self.live.lock() else {
+            return false;
+        };
+        let Some(at) = live.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        // A watch with no process group cannot be signalled on this platform: no stop is issued,
+        // and the entry stays so the duplicate check still sees it.
+        let Some(group) = live[at].process_group else {
+            return false;
+        };
+        live.remove(at);
+        drop(live);
+        jack_tools::stop_shell_group(group);
+        self.notify_change();
+        true
     }
 }
 
@@ -703,8 +736,12 @@ mod tests {
         assert!(relay.live().is_empty(), "the exit clears the live set");
     }
 
-    /// #471 point 4's producer: the count the TUI draws is pushed on every change, so the renderer
-    /// never invents it. A start reports 1; the exit reports 0.
+    /// #471 point 4's producer: the live set the TUI draws is pushed on every change, so the
+    /// renderer never invents it. A start reports the watch; the exit reports an empty set.
+    ///
+    /// #617: the callback carries the watches themselves, so the same assertion covers both the
+    /// figure (`len()`) and the label the background panel lists — one read, so the two cannot
+    /// drift.
     #[test]
     fn the_live_count_is_pushed_on_every_change() {
         let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -715,9 +752,13 @@ mod tests {
             NotificationChannel::new(),
             None,
         )
-        .with_on_change(Arc::new(move |count| {
+        .with_on_change(Arc::new(move |watches| {
             if let Ok(mut sink) = sink.lock() {
-                sink.push(count);
+                let labels: Vec<String> = watches
+                    .iter()
+                    .map(|watch| watch.description.clone())
+                    .collect();
+                sink.push(labels);
             }
         }));
         relay.started(job("monitor-1", "sleep 5", None));
@@ -727,7 +768,11 @@ mod tests {
             Some(jack_tools::MonitorExit::Exited(Some(0))),
         ));
         let seen = counts.lock().map(|c| c.clone()).unwrap_or_default();
-        assert_eq!(seen, vec![1, 0], "one push per transition: {seen:?}");
+        assert_eq!(
+            seen,
+            vec![vec!["sleep 5".to_string()], Vec::new()],
+            "one push per transition, carrying the labels: {seen:?}"
+        );
     }
 
     /// A watch with no process group cannot be signalled, so the stop path reports failure and

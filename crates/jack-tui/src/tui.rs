@@ -943,9 +943,20 @@ pub struct TuiUi<B: Backend> {
     /// suppresses both the key hint and the panel — the dead-key rule (#145/T-50), exactly as the
     /// task list's own state does (#295 gap 4).
     background_rows: Mutex<Vec<crate::BackgroundTaskRow>>,
+    /// #617: the live `Monitor` watches as rows, pushed on the SAME `MonitorsChanged` event as
+    /// their count. A monitor is deliberately not a `TaskRegistry` entry (see `monitor_relay`), so
+    /// `background_rows` above never carries one; the panel draws these beside the detached
+    /// children so a watch is visible under the `description` it was armed with. Held apart from
+    /// `background_rows` because the two are pushed by different producers and must not overwrite
+    /// each other's list.
+    monitor_rows: Mutex<Vec<crate::BackgroundTaskRow>>,
     /// Whether the background-task list is open (#295 gap 2b). It replaces the frame, like the
     /// task list and the card pager, rather than overlaying a chat row.
     background_list_open: Mutex<bool>,
+    /// #617: which row of the background-task panel the operator has selected. Only an OPEN panel
+    /// uses it; the up/down keys move it and the stop key acts on it, so one named watch can be
+    /// ended without ending the others. Clamped to the live row set on every push.
+    background_selected: Mutex<usize>,
     /// #295 gap 5: how many earlier messages the last **request** folded away — on disk, off the
     /// wire — pushed by the core's `TurnObserver::history_folded` as `HistoryFolded`. `0` draws
     /// nothing, so a session that never folded renders exactly as before. The renderer cannot
@@ -1286,7 +1297,9 @@ impl<B: Backend> TuiUi<B> {
             live_notice: Mutex::new(None),
             background_tasks: Mutex::new(0),
             background_rows: Mutex::new(Vec::new()),
+            monitor_rows: Mutex::new(Vec::new()),
             background_list_open: Mutex::new(false),
+            background_selected: Mutex::new(0),
             folded_history: Mutex::new(0),
             context_window: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
@@ -3963,13 +3976,14 @@ impl<B: Backend> TuiUi<B> {
     /// names the key only when there is a list to open, so the operator is never told about a key
     /// that does nothing.
     pub fn toggle_background_tasks(&self) {
-        if self.background_rows.lock().unwrap().is_empty() {
+        if self.background_row_total() == 0 {
             return;
         }
         {
             let mut open = self.background_list_open.lock().unwrap();
             *open = !*open;
         }
+        self.clamp_background_selection();
         self.draw();
     }
 
@@ -3980,11 +3994,69 @@ impl<B: Backend> TuiUi<B> {
         *self.background_list_open.lock().unwrap()
     }
 
-    /// How many live detached children the background-task list holds (#295 gap 2b). `0` means
-    /// "no list", which is what suppresses both the key hint and the panel.
+    /// How many live rows the background-task list holds (#295 gap 2b): detached children plus
+    /// #617 live monitor watches. `0` means "no list", which is what suppresses both the key hint
+    /// and the panel.
     #[must_use]
     pub fn background_task_count(&self) -> usize {
-        self.background_rows.lock().unwrap().len()
+        self.background_row_total()
+    }
+
+    /// The panel's rows in draw order (#617): detached children first, then live monitors, each
+    /// group keeping its producer's order. One list, because the panel draws one list — and the
+    /// selection index the stop key reads must address the same sequence the operator sees.
+    #[must_use]
+    pub fn background_panel_rows(&self) -> Vec<crate::BackgroundTaskRow> {
+        let mut rows = self.background_rows.lock().unwrap().clone();
+        rows.extend(self.monitor_rows.lock().unwrap().iter().cloned());
+        rows
+    }
+
+    /// `background_panel_rows().len()`, read without cloning the rows — the toggle and the count
+    /// only need the figure.
+    fn background_row_total(&self) -> usize {
+        self.background_rows.lock().unwrap().len() + self.monitor_rows.lock().unwrap().len()
+    }
+
+    /// #617: move the panel's selection by `delta`, wrapping at either end. A panel with no rows
+    /// keeps the selection at 0, so the stop key can never address a row that is not there.
+    pub fn background_move_selection(&self, delta: isize) {
+        let total = self.background_row_total();
+        let mut sel = self.background_selected.lock().unwrap();
+        if total == 0 {
+            *sel = 0;
+            return;
+        }
+        let len = total as isize;
+        let next = (*sel as isize + delta).rem_euclid(len);
+        *sel = next as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// Keep the selection inside the current row set (#617). Called whenever either producer's
+    /// list changes: a watch that exits under an open panel must not leave the cursor past the
+    /// end, where the stop key would address nothing.
+    fn clamp_background_selection(&self) {
+        let total = self.background_row_total();
+        let mut sel = self.background_selected.lock().unwrap();
+        if total == 0 {
+            *sel = 0;
+        } else if *sel >= total {
+            *sel = total - 1;
+        }
+    }
+
+    /// #617: the row the panel has selected, or `None` when the panel holds nothing. The key
+    /// reader turns this into a stop request for exactly one background row.
+    #[must_use]
+    pub fn background_selected_row(&self) -> Option<crate::BackgroundTaskRow> {
+        let rows = self.background_panel_rows();
+        if rows.is_empty() {
+            return None;
+        }
+        let sel = *self.background_selected.lock().unwrap();
+        rows.get(sel.min(rows.len() - 1)).cloned()
     }
 
     /// Open or close the expand pager for the **last finished** card (#319). The transcript pager
@@ -4879,7 +4951,9 @@ impl<B: Backend> TuiUi<B> {
             // same non-reentrant `Mutex` when it writes the flag back).
             let background_panel_open = *self.background_list_open.lock().unwrap();
             if background_panel_open {
-                let rows = self.background_rows.lock().unwrap().clone();
+                // #617: children AND live monitors, in the one order the selection index
+                // addresses — so the marked row is the row the stop key will act on.
+                let rows = self.background_panel_rows();
                 if rows.is_empty() {
                     // Everything finished underneath an open panel: close it rather than leave a
                     // view of nothing on screen.
@@ -4893,26 +4967,70 @@ impl<B: Backend> TuiUi<B> {
                         .map_or_else(String::new, |key| {
                             format!(" \u{b7} {} to close", key.label())
                         });
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .title(format!("background tasks \u{b7} {}{close}", rows.len()));
+                    // #617: the panel names its own two new chords in the same derived way (T-50) —
+                    // the arrows that move the cursor and the key that stops the row it marks.
+                    // Hard-coding either would let a rebind leave the panel advertising a dead
+                    // chord, and the stop key especially has to be taught: the instrument it
+                    // replaces was session-wide, so nothing on the pane introduced this one.
+                    let (moves, stops) = {
+                        let keymap = self.keymap.lock().unwrap();
+                        let once = |action: ComposerKey| {
+                            keymap
+                                .composer_binding(action)
+                                .map_or_else(String::new, |key| key.label())
+                        };
+                        let (up, down) = (
+                            once(ComposerKey::PrevEntryOrScrollUp),
+                            once(ComposerKey::NextEntryOrScrollDown),
+                        );
+                        let stop = once(ComposerKey::StopBackgroundRow);
+                        let moves = if up.is_empty() || down.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" \u{b7} {up}/{down} to select")
+                        };
+                        let stops = if stop.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" \u{b7} {stop} to stop")
+                        };
+                        (moves, stops)
+                    };
+                    let selected = (*self.background_selected.lock().unwrap()).min(rows.len() - 1);
+                    let block = Block::default().borders(Borders::ALL).title(format!(
+                        "background tasks \u{b7} {}{moves}{stops}{close}",
+                        rows.len()
+                    ));
                     let body = Paragraph::new(
                         rows.iter()
-                            .map(|row| {
+                            .enumerate()
+                            .map(|(at, row)| {
                                 let (mark, token) = match row.status.as_str() {
                                     "stalled" => ("\u{26a0}", Token::Warning),
                                     "settled" => ("\u{25fc}", Token::SpeakerJackDim),
                                     _ => ("\u{25cf}", Token::SpeakerJack),
                                 };
+                                // The selection cursor is a separate column so the status mark
+                                // keeps its meaning; the selected row's label is bolded, which is
+                                // how this frame says "stop acts on THIS one".
+                                let cursor = if at == selected { "\u{276f} " } else { "  " };
+                                let label_style = if at == selected {
+                                    Style::default()
+                                        .fg(theme.resolve(Token::StatusText))
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(theme.resolve(Token::StatusText))
+                                };
                                 Line::from(vec![
+                                    Span::styled(
+                                        cursor,
+                                        Style::default().fg(theme.resolve(Token::Hint)),
+                                    ),
                                     Span::styled(
                                         format!("{mark} "),
                                         Style::default().fg(theme.resolve(token)),
                                     ),
-                                    Span::styled(
-                                        row.label.clone(),
-                                        Style::default().fg(theme.resolve(Token::StatusText)),
-                                    ),
+                                    Span::styled(row.label.clone(), label_style),
                                     Span::styled(
                                         row_detail(row),
                                         Style::default().fg(theme.resolve(Token::DimDetail)),
@@ -5380,6 +5498,15 @@ impl<B: Backend> TuiUi<B> {
                 // needs their width to know how much of the row its hints may take.
                 let monitors = *self.monitors.lock().unwrap();
                 let background_tasks = *self.background_tasks.lock().unwrap();
+                // #617: the watches' own labels, in arm order. Cloned here (the rows are the same
+                // list `ctrl+b` draws) so the row names the same watches in the same order.
+                let monitor_labels: Vec<String> = self
+                    .monitor_rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.label.clone())
+                    .collect();
                 let row = match working {
                     Some((turn, mut metrics)) => {
                         if let Some(started) = turn_started {
@@ -5462,6 +5589,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 row_spans(
                     &row.with_monitors(monitors)
+                        .with_monitor_labels(monitor_labels)
                         .with_background_tasks(background_tasks),
                     &theme,
                 )
@@ -7900,8 +8028,23 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             }
             // #471: the session's live monitor count. The row reads it on the next paint; the
             // count itself is the sink's, so this arm only stores what the runner pushed.
-            UiEvent::MonitorsChanged { count } => {
+            //
+            // #617: the same event now carries the watches as ROWS, from the one registry read
+            // that produced the count, so the panel can list a watch under the `description` it
+            // was armed with. They are held apart from `background_rows`: the two lists have
+            // different producers and neither may overwrite the other.
+            UiEvent::MonitorsChanged { count, rows } => {
                 *self.monitors.lock().unwrap() = count;
+                *self.monitor_rows.lock().unwrap() = rows;
+                // #617: a push can shrink the list under an open panel, so the cursor is brought
+                // back inside the live set on EVERY change — a watch that exits while the panel is
+                // open must not leave the stop key aimed past the end.
+                //
+                // Deliberately NOT closing the panel here when the watches drop to zero: the panel
+                // lists detached children too, and the draw path already closes it once BOTH lists
+                // are empty. Closing on the monitors' count alone would shut a panel that still has
+                // live children to show.
+                self.clamp_background_selection();
             }
             // #295 gap 2: the session's live detached-children count. Same shape as the monitors
             // arm above — the registry owns the number, this only stores what the runner pushed.
@@ -14541,7 +14684,24 @@ mod tests {
             agent_type: Some("general-purpose".into()),
             activity: activity.into(),
             status: "running".into(),
+            // #617: a child row, which is what this helper has always built — the monitor variant
+            // is `monitor_row` below.
+            kind: crate::KIND_CHILD.into(),
             elapsed_secs: Some(12),
+        }
+    }
+
+    /// #617: one armed `Monitor` watch, as the relay's `on_change` callback maps it — the same
+    /// shape the panel draws, with the label being the `description` the operator armed it with.
+    fn monitor_row(id: &str, label: &str, age_secs: u64) -> crate::BackgroundTaskRow {
+        crate::BackgroundTaskRow {
+            id: id.into(),
+            label: label.into(),
+            agent_type: None,
+            activity: "sleep 300".into(),
+            status: "running".into(),
+            kind: crate::KIND_MONITOR.into(),
+            elapsed_secs: Some(age_secs),
         }
     }
 
@@ -14685,6 +14845,89 @@ mod tests {
                 .find(|line| line.contains("background tasks"))
                 .unwrap_or("")
         ));
+    }
+
+    /// #617: a `Monitor` watch is a ROW of the background surface, not a second panel.
+    ///
+    /// The surface is where an operator already looks for background work (`ctrl+b`, the one #295
+    /// gap 2b built), so a watch belongs on it beside the detached children rather than on a view of
+    /// its own — and the renderer needs no per-kind branch to draw one: a watch row carries the same
+    /// fields, `label` being the `description` the operator armed and `activity` the command line.
+    /// That is what this pins at the renderer seam, with both kinds in one push so the mix is the
+    /// case under test rather than two separate ones.
+    ///
+    /// The second half is the CURSOR: `ctrl+x` stops the row the panel marks, so a push that
+    /// shrinks the list must bring the mark back inside the live set. A watch that exits under an
+    /// open panel previously left the index past the end, and the stop key would then have aimed at
+    /// a row that no longer existed.
+    #[tokio::test]
+    async fn a_monitor_watch_is_a_row_of_the_background_surface() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![monitor_row("mon1", "BG_MONITOR_WATCH_617", 42)],
+        })
+        .await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![bg_row("bg1", "BG_CHILD_ROW_617", "sleep 300")],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        assert!(
+            ui.background_list_open(),
+            "the panel must open when a watch is armed, exactly as it does for a child"
+        );
+        let text = frame(&ui);
+        for marker in ["BG_MONITOR_WATCH_617", "BG_CHILD_ROW_617", "sleep 300"] {
+            assert!(
+                text.contains(marker),
+                "the background surface does not list {marker} (#617) — a watch is a row of this \
+                 panel, not a view of its own:\n{text}"
+            );
+        }
+        // The panel names its own stop key, derived from the table (T-50).
+        assert!(
+            text.contains("\u{b7} ^X to stop"),
+            "the panel must advertise the stop key it owns (#617):\n{text}"
+        );
+
+        // The cursor follows a shrinking list: with two rows the mark can sit on the second, and a
+        // push down to one has to pull it back rather than leave it aimed past the end. The panel
+        // orders detached children first and watches after (`background_panel_rows`), so the second
+        // row is the watch.
+        ui.background_move_selection(1);
+        assert_eq!(
+            ui.background_selected_row().map(|row| row.id),
+            Some("mon1".to_string()),
+            "the cursor did not move to the second row"
+        );
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
+        let shrunk = frame(&ui);
+        assert!(
+            ui.background_list_open(),
+            "one live child remains, so the panel must stay open — closing on the monitors' count \
+             alone would hide a row that is still running (#617):\n{shrunk}"
+        );
+        assert!(
+            ui.background_selected_row().is_some(),
+            "an open panel always marks a row: a cursor left past the end would make `ctrl+x` \
+             address nothing (#617)"
+        );
+        assert!(
+            shrunk.contains("BG_CHILD_ROW_617"),
+            "the surviving child must still be listed after the watch ended:\n{shrunk}"
+        );
+        assert!(
+            !shrunk.contains("BG_MONITOR_WATCH_617"),
+            "the ended watch must leave the panel:\n{shrunk}"
+        );
     }
 
     /// #295 U4: a live chip must survive a terminal as wide as the bare hint line itself.

@@ -214,11 +214,38 @@ pub struct BackgroundTaskRow {
     /// The most recent activity the child reported, rendered for the live view.
     #[serde(default)]
     pub activity: String,
-    /// The lifecycle state, in the registry's wire spelling (`running`, `stalled`, `settled`).
+    /// The lifecycle state, in the wire spelling (`running`, `stalled`, `settled`).
     pub status: String,
+    /// What kind of background work this row is (#617): [`KIND_CHILD`] for a detached
+    /// `run_in_background` shell or subagent, [`KIND_MONITOR`] for an armed `Monitor` watch.
+    ///
+    /// The panel needs the distinction because the STOP path differs: a child is cancelled
+    /// through the task registry, a monitor through its own process group on the monitor sink.
+    /// Empty reads as `child`, so a payload from a runner that predates this field still renders
+    /// every row it sends.
+    #[serde(default)]
+    pub kind: String,
     /// Seconds since the spawn, when the registry recorded a start time.
     #[serde(default)]
     pub elapsed_secs: Option<u64>,
+}
+
+/// A row for a detached `run_in_background` shell or subagent (#617) — the registry's own kind.
+pub const KIND_CHILD: &str = "child";
+
+/// A row for an armed `Monitor` watch (#617): a detached shell that is not a registry entry.
+///
+/// The model's `Monitor.txt` promises its `description` is "a short label shown in the background
+/// tasks indicator" and that a watch can be killed "via the background tasks dialog", so a watch
+/// has to appear on this surface under its own label and be stoppable from it.
+pub const KIND_MONITOR: &str = "monitor";
+
+impl BackgroundTaskRow {
+    /// Whether this row is a live `Monitor` watch (#617). An empty kind reads as a child.
+    #[must_use]
+    pub fn is_monitor(&self) -> bool {
+        self.kind == KIND_MONITOR
+    }
 }
 
 /// Severity for [`UiEvent::Notice`].
@@ -518,6 +545,14 @@ pub enum UiEvent {
     MonitorsChanged {
         /// Live watches, session-wide.
         count: usize,
+        /// #617: the same watches as rows, in arm order — what the background-task view lists
+        /// beside the detached children, each under the `description` it was armed with.
+        ///
+        /// The count and the rows come from ONE registry read on the same event, for the reason
+        /// `BackgroundTasksChanged` states below: a figure and a list that are pushed separately can
+        /// disagree about a watch that ended between the two.
+        #[serde(default)]
+        rows: Vec<BackgroundTaskRow>,
     },
     /// #295 gap 2: how many **detached** children this session still has live — the background-task
     /// count the status row draws.
@@ -588,6 +623,20 @@ pub enum InputEvent {
     /// needs its own stop. The driver cancels every live background child it owns and reports how
     /// many it stopped.
     StopAgents,
+    /// The user asked to stop ONE row of the open background-task list (#617).
+    ///
+    /// `StopAgents` is the session-wide instrument: it cancels every live child and signals every
+    /// live monitor. With several background rows alive — two detached shells, or three armed
+    /// `Monitor` watches where the operator is chasing one — that ended the healthy ones too, which
+    /// is what this issue is about. The key reader resolves the panel's SELECTED row and sends its
+    /// id; `kind` tells the driver which registry owns the stop, because a `Monitor` watch is
+    /// deliberately not a `TaskRegistry` entry (see `monitor_relay`) and a detached shell is.
+    StopBackgroundRow {
+        /// The id of the selected row, as pushed by its producer.
+        id: String,
+        /// [`KIND_MONITOR`] for a watch, [`KIND_CHILD`] (or empty) for a detached child.
+        kind: String,
+    },
     /// The user wants to quit.
     Quit,
     /// A **modal was resolved by a keystroke** (#247): the open permission dialog was answered.
