@@ -797,8 +797,33 @@ impl<R: BufRead> SseDecoder<R> {
             }
             "message_delta" => {
                 if let Some(usage) = parsed.get("usage") {
+                    // #680: on THIS wire the `message_delta` frame's `input_tokens` is the
+                    // UNCACHED REMAINDER of the prompt, not the prompt. The cache counts beside it
+                    // are the rest, and together they sum to the total `message_start` states:
+                    // `sse-text-turn.sse` gives 24290 + 2560 = 26850, `sse-tool-turn.sse` gives
+                    // 108 + 26752 = 26860, and the identity holds in every captured fixture and on
+                    // the live gateway (91 + 1152 = 1243).
+                    //
+                    // Reporting the remainder as `input_tokens` understated every cached turn by
+                    // the cache's whole share, and leaving the breakdown unmapped is why
+                    // `cached_tokens` was `null` on EVERY record in the operator's ledger (114,860
+                    // rows when measured for #680). `Usage::input_tokens` is the total with the
+                    // cache *inside* it (see `Usage`'s doc), so the total is what is reported here.
+                    //
+                    // The same ledger's `prompt_tokens` also topped out at 127, but that is NOT
+                    // explained by this arm and is not claimed to be: those rows came through
+                    // whichever wire the run used, and a 127 ceiling needs its own account. Only
+                    // the null cache breakdown is attributed here, because only that is proven.
+                    let remainder = usage["input_tokens"].as_u64();
+                    let cache_read = usage["cache_read_input_tokens"].as_u64();
+                    let cache_creation = usage["cache_creation_input_tokens"].as_u64();
+                    let total = remainder
+                        .unwrap_or(0)
+                        .saturating_add(cache_read.unwrap_or(0))
+                        .saturating_add(cache_creation.unwrap_or(0));
+                    let u32_of = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
                     self.pending.push_back(Ok(Event::Usage {
-                        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
+                        input_tokens: u32_of(total),
                         output_tokens: usage["output_tokens"].as_u64().unwrap_or(0) as u32,
                         // #599: the Messages-API wire carries NO reasoning breakdown.
                         // Thinking is billed inside `output_tokens` and the wire does
@@ -807,12 +832,11 @@ impl<R: BufRead> SseDecoder<R> {
                         // not "none happened" — the streamed `thinking_chars` on the turn is the
                         // evidence of reasoning on this wire, and it is what the cap retry reads.
                         reasoning_tokens: 0,
-                        // #661: this wire spells its cache counts `cache_creation`/`cache_read`
-                        // with a DIFFERENT shape (`cache_creation_input_tokens` under
-                        // `message_start`, not `prompt_tokens_details`). This arm does not map
-                        // them, so it must say "not reported" (`None`), never a fabricated `0`.
-                        cache_read_input_tokens: None,
-                        cache_creation_input_tokens: None,
+                        // #661/#680: this wire carries its cache counts right here. Mapped as the
+                        // breakdown they are; an absent field stays `None` ("not reported"), never
+                        // a fabricated `0`.
+                        cache_read_input_tokens: cache_read.map(u32_of),
+                        cache_creation_input_tokens: cache_creation.map(u32_of),
                     }));
                 }
                 if let Some(reason) = parsed["delta"]["stop_reason"].as_str() {
@@ -1378,9 +1402,27 @@ mod tests {
         let turn = assemble(&text_turn);
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(turn.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
+        // #680: the TOTAL, not the remainder. `sse-text-turn.sse` states the total in
+        // `message_start` (26850) and splits it in `message_delta` as 24290 uncached + 2560
+        // cached. The old assertion pinned 24290 — the remainder — which is the defect.
+        let usage = turn.usage.expect("the turn reports usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (26850, 3));
         assert_eq!(
-            turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
-            Some((24290, 3))
+            usage.cache_read_input_tokens,
+            Some(2560),
+            "the cached share must be recorded as the breakdown it is, or the ledger stays null"
+        );
+        assert_eq!(
+            usage.cache_creation_input_tokens,
+            Some(0),
+            "the fixture states a zero write; a stated zero is not the same as unreported"
+        );
+        // The invariant, asserted on the assembled turn: the cache is INSIDE the total.
+        assert_eq!(
+            usage.input_tokens,
+            usage.cache_read_input_tokens.unwrap_or(0)
+                + usage.cache_creation_input_tokens.unwrap_or(0)
+                + 24290
         );
     }
 

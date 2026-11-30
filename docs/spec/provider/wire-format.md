@@ -89,6 +89,24 @@ blank line. Event names are **snake_case**.
 
 **Observation:** fixture `provider/sse-frame-catalog.json`.
 
+**The `usage` split (#680).** The two frames state the prompt size two different ways, and the
+difference is not cosmetic:
+
+- `message_start.usage.input_tokens` is the **total** prompt.
+- `message_delta.usage.input_tokens` is the **uncached remainder**, and the cache counts beside it
+  are the rest of the same prompt.
+
+The identity `message_delta.input_tokens + cache_read_input_tokens + cache_creation_input_tokens ==
+message_start.input_tokens` holds in every captured fixture — `sse-text-turn.sse` 24290 + 2560 +
+0 = 26850, `sse-tool-turn.sse` 108 + 26752 + 0 = 26860, `sse-cap-inside-thinking.sse` 97 + 768 + 0
+= 865 — and on the live gateway (91 + 1152 = 1243). Jack reports the **total** as `input_tokens`
+with the cache as a breakdown *inside* it, never added to it, so a warm turn's prompt cost is not
+double-counted. A reader that took the `message_delta` figure as the prompt size would understate
+every cached turn by the cache's whole share.
+
+**Observation:** `provider/sse-text-turn.sse`, `provider/sse-tool-turn.sse`,
+`provider/sse-cap-inside-thinking.sse`.
+
 ### 3.1 Content-block variants
 
 | Block | `content_block_start` | `content_block_delta` |
