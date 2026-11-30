@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::{Agent, AgentConfig, EmptyTurn, TurnOutcome, TurnVerdict};
 use jack_provider::{
-    AnthropicWire, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
+    build_provider, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
+    ADAPTER_NAMES,
 };
 
 /// The empty stream exactly as the wire delivers it: a healthy `message_start`, then `message_stop`
@@ -86,9 +87,14 @@ fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsi
         bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),
         calls: Arc::clone(&calls),
     };
-    let provider = AnthropicWire::with_transport("http://localhost", Box::new(transport));
+    // Resolve the adapter BY NAME through the shipped selection path rather than naming the
+    // concrete adapter type: this test ships in the publish export, and the wire name is not
+    // something a shipped file may say (publish-voice-gate). `ADAPTER_NAMES[0]` is the default
+    // adapter, so this builds exactly the same wire adapter the binary would.
+    let provider = build_provider(ADAPTER_NAMES[0], "http://localhost", Box::new(transport))
+        .expect("the default adapter builds");
     let agent = Agent::new(
-        Box::new(provider),
+        provider,
         AgentConfig {
             model: "nvidia/DeepSeek-V4.1-Flash-NVFP4".into(),
             ..Default::default()
