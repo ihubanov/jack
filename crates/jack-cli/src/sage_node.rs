@@ -2803,6 +2803,16 @@ pub(crate) fn ensure() -> Result<String, String> {
     if cfg!(test) {
         return Err("SAGE node lifecycle is disabled under unit tests".into());
     }
+    // #726: the memory switch is answered BEFORE anything is read, locked or spawned. `off` and
+    // `remote` both forbid a MANAGED node — `off` forbids every node, `remote` permits only the one
+    // `JACK_SAGE_URL` names — so neither may reach the attach-or-start path below. The guard lives
+    // here, not only at the callers, so "a turn with JACK_MEMORY=off spawns no sage-gui" is a
+    // property of the process rather than of one call site.
+    match jack_config::memory_mode() {
+        jack_config::MemoryMode::Managed => {}
+        jack_config::MemoryMode::Off => return Err(crate::sage::memory_off_reason()),
+        jack_config::MemoryMode::Remote => return Err(crate::sage::remote_forbids_managed_reason()),
+    }
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
@@ -2979,6 +2989,7 @@ pub(crate) fn ensure() -> Result<String, String> {
         // With no local source SAGE's own fetch remains the fallback, named on the normal stream.
         if judge_server::gate_enabled()
             && may_provision_judge(embed_up, judge_server::gate_requested())
+            && managed_judge_provisionable()
         {
             // #524: the runtime is the larger artifact and the node's status reads it at boot, so
             // place it FIRST; the model seed follows. Both are before the first `start_locked`, so
@@ -2990,7 +3001,12 @@ pub(crate) fn ensure() -> Result<String, String> {
         // so seed it on every gate-on run, before the first boot, regardless of the #448 opt-in.
         // Skipping it there left exactly the issue's shape: the node fetches the model at boot and
         // holds every gated write while it downloads.
-        if judge_server::gate_enabled() && find_bin(&home).is_some() {
+        // #726: seeding the managed store is provisioning the managed judge too, so an
+        // operator-named `JACK_JUDGE_URL` (or a no-memory session) skips it as well.
+        if judge_server::gate_enabled()
+            && find_bin(&home).is_some()
+            && managed_judge_provisionable()
+        {
             seed_managed_judge_model(&home);
         }
         if let Err(e) = start_locked(
@@ -3021,8 +3037,13 @@ pub(crate) fn ensure() -> Result<String, String> {
         // run them when the operator asked for the gate explicitly. On the darwin bundle (no
         // judge, no local embedder, no remote, gate at its default) that download turned a 1 s
         // turn into a 300 s kill (job 155484).
+        // #726: `prepare_managed_judge` is the route that can call `install-ollama` and
+        // `start-ollama`, so it is gated by the same predicate as the seeds above: a
+        // session with no memory, or one whose judge the operator already named, asks for
+        // neither.
         judge_prep = if judge_server::gate_enabled()
             && may_provision_judge(embed_up, judge_server::gate_requested())
+            && managed_judge_provisionable()
         {
             match sentinel_addr(&home) {
                 Some(addr) => {
@@ -3112,7 +3133,9 @@ pub(crate) fn ensure() -> Result<String, String> {
         // manifest is written last, so writing beside a running engine is safe. With no local copy
         // of the new pin the seed's fallback line states that SAGE fetches it at the next boot and
         // that the gate holds writes until it loads.
-        if judge_server::gate_enabled() {
+        // #726: the same predicate the owner path uses — seeding the managed store provisions
+        // the managed judge, so an operator-named judge skips it here too.
+        if judge_server::gate_enabled() && managed_judge_provisionable() {
             seed_managed_judge_model(&home);
         }
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
@@ -3284,6 +3307,20 @@ pub(crate) fn ensure() -> Result<String, String> {
 /// Jack's own recorded address, and with no opt-in a live Jack sentinel must answer — but a node
 /// that is not up is reported as absent instead of being spawned.
 pub(crate) fn live_node_url() -> Option<String> {
+    // #726: a session with no memory has no node to report, whatever is or is not listening — this
+    // probe is what the prompt and the TUI read, so answering `Some` here would describe a tier the
+    // session does not run.
+    match jack_config::memory_mode() {
+        jack_config::MemoryMode::Off => return None,
+        // `remote` may only report the configured node; a managed sentinel is not this session's.
+        jack_config::MemoryMode::Remote => {
+            return jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .filter(|url| owns_url(url));
+        }
+        jack_config::MemoryMode::Managed => {}
+    }
     if let Some(url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
@@ -3331,6 +3368,26 @@ fn embed_tier_answered(record: Option<&serde_json::Value>) -> Option<bool> {
 /// behaviour rather than inventing a verdict from an older sentinel.
 fn may_provision_judge(embed_up: Option<bool>, gate_requested: bool) -> bool {
     embed_up != Some(false) || gate_requested
+}
+
+/// #726: may this process provision SAGE's managed judge **at all**?
+///
+/// Two independent ways to say no, and both are statements of intent rather than symptoms:
+///
+/// * `JACK_MEMORY=off` — there is no node, so there is no managed judge to prepare. Every one of
+///   these routes talks to the node, so on this arm they could not run anyway; saying so here means
+///   no route is asked and none logs a confusing failure.
+/// * `JACK_JUDGE_URL` names a judge — the operator already has one. Installing or starting a SECOND
+///   engine on a device whose judge lives elsewhere is the waste this answers: before #726
+///   `install-ollama` could stream its 900 s download on a machine that never needed it, and
+///   nothing said why. The configured judge IS the judge in use — `vitals`' `managed-judge` row
+///   already SKIPs on the same fact, so the two surfaces now agree.
+///
+/// Consulted at every seeding and provisioning site, so the rule is one predicate rather than a
+/// condition each route restates (and can get wrong).
+fn managed_judge_provisionable() -> bool {
+    jack_config::memory_mode() != jack_config::MemoryMode::Off
+        && !jack_dynmem::judge_config().configured
 }
 
 /// The engine binaries whose `--list-devices` may answer for this install (#505).

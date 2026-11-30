@@ -155,6 +155,109 @@ pub const PROVIDER_KEYS: &[&str] = &["JACK_PROVIDER"];
 /// (#207). Reading it is what let Jack answer from another tool's store while every output looked
 /// right.
 pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
+/// The env name for the **memory switch** (#726): `JACK_MEMORY`, one of `managed` (the default),
+/// `remote` or `off`.
+///
+/// This is the ONE switch that says how a session relates to long-term memory and to the judge that
+/// governs it. It exists because there was no supported way to run Jack without its managed SAGE
+/// node and local judge: a sandbox that forbids the node had no way to say so, so every absence
+/// looked like a fault instead of a choice.
+pub const MEMORY_KEYS: &[&str] = &["JACK_MEMORY"];
+
+/// How this session relates to SAGE and its judge (#726).
+///
+/// Three arms, and the names are the ones an operator types: an absent switch is [`Self::Managed`],
+/// so every install that never heard of this behaves exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Default: Jack's OWN managed SAGE node — attach if it is listening, else start it — and the
+    /// local judge the node provisions.
+    Managed,
+    /// `JACK_MEMORY=remote`: use the node named by `JACK_SAGE_URL` and **never** start or provision
+    /// anything locally. The ownership check is unchanged: a configured node that cannot be proven
+    /// Jack's own is still refused loudly, never read silently (#207).
+    Remote,
+    /// `JACK_MEMORY=off`: no node, no judge, no SAGE recall and no SAGE write. The transcript tier
+    /// may still use `JACK_EMBED_URL` — it is a separate tier with its own switch.
+    Off,
+}
+
+impl MemoryMode {
+    /// The word this arm is selected by (and prints as).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::Remote => "remote",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Resolve the switch from its raw env value: the arm, plus the line to say about it (if any).
+///
+/// Pure, so the rule is a test rather than something only a launch can exercise — the same shape as
+/// `resolve_memory_tier` in `jack-cli`'s `sage` module and `recall_dedupe_enabled_from` in
+/// `jack-sage`.
+///
+/// Only an explicit, readable value selects a non-default arm. An unset variable, an explicit
+/// `managed`, and an UNREADABLE value are all the default: a typo in the *disabling* direction
+/// fails invisibly, so it must never be able to switch a whole backend off. The unreadable case
+/// still returns a line, because silence about a typo is the other failure.
+#[must_use]
+pub fn resolve_memory_mode(raw: Option<&str>) -> (MemoryMode, Option<String>) {
+    let Some(value) = raw else {
+        return (MemoryMode::Managed, None);
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return (
+            MemoryMode::Off,
+            Some(format!(
+                "{}=off: this session runs with NO SAGE node, NO local judge and no SAGE recall \
+                 or write — the operator stated that, so it is a choice and not a breakage. \
+                 `jack vitals` reports memory OFF by request. The transcript tier is unaffected \
+                 (it uses JACK_EMBED_URL). Set {}=(managed|remote) to restore the tier.",
+                MEMORY_KEYS[0], MEMORY_KEYS[0]
+            )),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("remote") {
+        return (
+            MemoryMode::Remote,
+            Some(format!(
+                "{}=remote: memory runs against the node named by JACK_SAGE_URL and this session \
+                 never starts or provisions one locally — no managed node, no managed judge.",
+                MEMORY_KEYS[0]
+            )),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("managed") {
+        return (MemoryMode::Managed, None);
+    }
+    (
+        MemoryMode::Managed,
+        Some(format!(
+            "warning: {}=`{value}` is not a value this build reads (accepted: managed, remote, \
+             off), so memory stays MANAGED. A switch that cannot be read must never silently \
+             remove a backend; set {}=off if that is what you meant.",
+            MEMORY_KEYS[0], MEMORY_KEYS[0]
+        )),
+    )
+}
+
+/// The switch as the current process resolves it. Reads the environment once per call site.
+#[must_use]
+pub fn memory_mode() -> MemoryMode {
+    resolve_memory_mode(env_first_set(MEMORY_KEYS).as_deref()).0
+}
+
+/// The launch line for the switch, or `None` on the unchanged default (#726).
+#[must_use]
+pub fn memory_mode_notice() -> Option<String> {
+    resolve_memory_mode(env_first_set(MEMORY_KEYS).as_deref()).1
+}
+
 /// The env name for the **embedding endpoint** used by the dynamic-memory transcript tier
 /// (`POST /v1/embeddings`): `JACK_EMBED_URL`. Jack's own name (#153 class 2) — never a
 /// vendor-shared or tool-shared one (#207 is what happens when we break that rule). **Absent is a
@@ -1230,6 +1333,81 @@ mod tests {
         assert_eq!(first_set(get, &["MISSING"]), None);
     }
 
+    /// #726: the memory switch's rule, pinned as a value rather than only through a launch.
+    ///
+    /// Three things matter and each is its own assertion: the default is UNCHANGED (an install that
+    /// never heard of `JACK_MEMORY` must run exactly as before), the two non-default arms are
+    /// selected by the words an operator types, and an UNREADABLE value never disables anything —
+    /// the typo direction that fails invisibly.
+    #[test]
+    fn resolve_memory_mode_defaults_to_managed_and_never_disables_on_a_typo() {
+        // Unset: today's behaviour, and nothing said about it.
+        assert_eq!(resolve_memory_mode(None), (MemoryMode::Managed, None));
+        // An explicit `managed` is the default too, and is silent for the same reason.
+        assert_eq!(
+            resolve_memory_mode(Some("managed")),
+            (MemoryMode::Managed, None)
+        );
+        assert_eq!(
+            resolve_memory_mode(Some(" MANAGED ")),
+            (MemoryMode::Managed, None)
+        );
+
+        // The two arms the issue names; each says what it did.
+        for raw in ["off", "OFF", " off "] {
+            let (mode, notice) = resolve_memory_mode(Some(raw));
+            assert_eq!(mode, MemoryMode::Off, "{raw:?}");
+            let notice = notice.expect("an OFF tier must state itself at launch");
+            assert!(notice.contains("NO SAGE node"), "{notice}");
+            assert!(
+                notice.contains("choice and not a breakage"),
+                "an absent tier must never read as broken: {notice}"
+            );
+        }
+        for raw in ["remote", "REMOTE"] {
+            let (mode, notice) = resolve_memory_mode(Some(raw));
+            assert_eq!(mode, MemoryMode::Remote, "{raw:?}");
+            let notice = notice.expect("the remote arm must name the node it uses");
+            assert!(notice.contains("JACK_SAGE_URL"), "{notice}");
+            assert!(notice.contains("never starts or provisions"), "{notice}");
+        }
+
+        // The typo direction: `of`, `remot`, the empty string. Each stays MANAGED and warns, so a
+        // misspelling can never remove a backend silently.
+        for raw in ["of", "remot", "", "yes", "on", "local"] {
+            let (mode, notice) = resolve_memory_mode(Some(raw));
+            assert_eq!(mode, MemoryMode::Managed, "{raw:?} must not disable memory");
+            let notice = notice.expect("an unreadable value must be reported, never silent");
+            assert!(notice.contains("warning:"), "{notice}");
+            assert!(notice.contains("stays MANAGED"), "{notice}");
+        }
+        // The empty string is the one subtle case: it is SET but carries no word, so it is not a
+        // readable arm. `first_set` skips it and falls through to the next key, which is what
+        // keeps the process-level read on the default when an operator exports an empty switch.
+        // Both cases are pinned through the pure `first_set` with a supplied getter: reading the
+        // REAL environment here would make the test depend on how the runner was invoked.
+        let empty_then_value = |key: &str| match key {
+            "EMPTY_PROBE" => Some(String::new()),
+            "VALUE_PROBE" => Some("off".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_set(empty_then_value, &["EMPTY_PROBE", "VALUE_PROBE"]),
+            Some("off".to_string()),
+            "an exported-but-empty switch is skipped, never read as a value"
+        );
+        assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
+    }
+
+    /// #726: the arms' own spellings, so a log line or a vitals row cannot drift from the word the
+    /// operator typed.
+    #[test]
+    fn memory_mode_words_are_the_ones_an_operator_types() {
+        assert_eq!(MemoryMode::Managed.as_str(), "managed");
+        assert_eq!(MemoryMode::Remote.as_str(), "remote");
+        assert_eq!(MemoryMode::Off.as_str(), "off");
+    }
+
     /// The env chains carry the `JACK_*` name ONLY — the legacy vendor fallbacks were removed
     /// (#153 class 2; operator ruling 2026-10-13). A vendor name reappearing here would silently
     /// re-admit legacy resolution, so this is asserted, not assumed.
@@ -1241,6 +1419,9 @@ mod tests {
             MODEL_KEYS,
             CONFIG_DIR_KEYS,
             SAGE_URL_KEYS,
+            // #726: the memory switch. Jack's own name like every other knob — a shared spelling
+            // here would let another tool's profile decide whether Jack runs a memory tier.
+            MEMORY_KEYS,
             PROVIDER_KEYS,
             JUDGE_URL_KEYS,
             JUDGE_MODEL_KEYS,

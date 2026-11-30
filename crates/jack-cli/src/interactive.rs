@@ -1046,6 +1046,10 @@ pub async fn run_interactive(
     if let Some(line) = crate::sage::memory_tier_notice() {
         jack_provider::debug::log(&line);
     }
+    // #726: the memory switch takes the same route for the same reason — the TUI owns the screen.
+    if let Some(line) = jack_config::memory_mode_notice() {
+        jack_provider::debug::log(&line);
+    }
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));

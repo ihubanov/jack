@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 12] = [
+const CHECK_IDS: [&str; 13] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -67,6 +67,8 @@ const CHECK_IDS: [&str; 12] = [
     "language-drift",
     "hook-commands-resolve",
     "empty-stream",
+    // #726: last, because it explains the SKIPs above it on a no-memory session.
+    "memory-mode",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------
@@ -747,8 +749,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Eleven SKIPs of twelve: the 12th, `binary-not-replaced`, PASSes (nothing swapped the binary), and
-    // `lesson-store-loads` joins the skips because the agent switch is off in this environment — a
+    // Eleven SKIPs of thirteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
+    // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `dense-tier-engaged` skips for
     // the same reason: with `JACK_TRANSCRIPT_DENSE` unset no tier is armed, so there is nothing to
     // measure. `language-drift` skips too: a fresh `jack vitals` process runs no session, so there
