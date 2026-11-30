@@ -1,0 +1,194 @@
+//! #725: an empty stream — no content blocks and **no stop reason** — must be discarded and the
+//! same request retried exactly once (the §4.4 degenerate-output rung, #543), and only a second
+//! empty stream may end the turn, with the visible error.
+//!
+//! The reported cell: `stop_reason=none` with zero content, twice in one night, each time stalling a
+//! lane mid-task. #686 owns the empty reply that carries a stop word (`end_turn`); this file is the
+//! sibling shape where the stream simply ends, so the wire never says why.
+//!
+//! These tests drive the REAL agent loop over the real wire adapter with a replaying transport, so
+//! the retry and the named ending are exercised without egress.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, Cursor};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use jack_core::{Agent, AgentConfig, EmptyTurn, TurnOutcome, TurnVerdict};
+use jack_provider::{
+    AnthropicWire, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
+};
+
+/// The empty stream exactly as the wire delivers it: a healthy `message_start`, then `message_stop`
+/// — no `message_delta`, so no stop reason ever arrives, and no content block in between.
+const EMPTY_NOREASON: &str =
+    include_str!("../../../conformance/fixtures/provider/sse-empty-noreason.sse");
+/// A normal text answer, used as the retry's recovery.
+const TEXT_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+
+/// A [`Transport`] that replays a queue of SSE bodies, one per `stream()` call, and counts them.
+struct ReplayTransport {
+    bodies: Mutex<VecDeque<Vec<u8>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Transport for ReplayTransport {
+    fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let body = self.bodies.lock().unwrap().pop_front().unwrap_or_default();
+        Ok(Box::new(Cursor::new(body)))
+    }
+}
+
+/// Build an agent whose transport replays `bodies`, returning the shared call counter.
+fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = ReplayTransport {
+        bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),
+        calls: Arc::clone(&calls),
+    };
+    let provider = AnthropicWire::with_transport("http://localhost", Box::new(transport));
+    let agent = Agent::new(
+        Box::new(provider),
+        AgentConfig {
+            model: "nvidia/DeepSeek-V4.1-Flash-NVFP4".into(),
+            ..Default::default()
+        },
+    );
+    (agent, calls)
+}
+
+/// The prompt every case sends.
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_string(),
+        }],
+        is_meta: false,
+    }
+}
+
+/// Acceptance (a): the no-stop empty stream is discarded and the turn completes on the retry.
+///
+/// The observable is the CALL COUNT — two model calls means exactly one retry, which is the whole
+/// contract ("retry once", not a budget) — plus the retry's text as the turn's answer.
+#[tokio::test]
+async fn an_empty_stream_is_retried_once_and_recovers() {
+    let (agent, calls) = agent_over([EMPTY_NOREASON.to_string(), TEXT_TURN.to_string()]);
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the empty stream must be retried EXACTLY once — one ask, not a loop"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(
+        result.verdict("nvidia/DeepSeek-V4.1-Flash-NVFP4"),
+        TurnVerdict::Success,
+        "the retry answered, so the turn is a real success"
+    );
+    assert_eq!(
+        result.last_turn.stop_reason,
+        Some(jack_provider::StopReason::EndTurn),
+        "`last_turn` describes the RETRY, which did carry a stop reason — the absence belonged to \
+         the discarded first stream"
+    );
+    let last = result
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .expect("an assistant message");
+    match &last.content[0] {
+        ContentBlock::Text { text } => assert_eq!(text, "ok"),
+        other => panic!("expected the retry's text, got {other:?}"),
+    }
+    // #725: the retry is COUNTED, so the exit summary / `jack vitals` can report it.
+    let tally = agent.run_counters().empty_stream();
+    assert_eq!(tally.retries, 1, "one retry must be counted");
+    assert_eq!(
+        tally.stranded, 0,
+        "the retry recovered, so no turn ended on an empty stream"
+    );
+}
+
+/// Acceptance (b): two empty streams end the turn after exactly ONE retry, with the visible error.
+#[tokio::test]
+async fn a_second_empty_stream_ends_with_the_named_cause() {
+    let (agent, calls) = agent_over([EMPTY_NOREASON.to_string(), EMPTY_NOREASON.to_string()]);
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "\"retry once\" must stay once: the second empty stream ends the turn"
+    );
+    assert_eq!(
+        result.verdict("nvidia/DeepSeek-V4.1-Flash-NVFP4"),
+        TurnVerdict::Empty(EmptyTurn::NoContent),
+        "an empty final reply is never a success"
+    );
+    assert_eq!(
+        result.last_turn.answer_chars, 0,
+        "the final turn carried no answer text"
+    );
+    // The visible error must name the wire's own stop word — `none` is the whole diagnosis for this
+    // shape: the provider never said why the stream ended.
+    let named = result
+        .last_turn
+        .empty_reply_error(Some("nvidia/DeepSeek-V4.1-Flash-NVFP4"));
+    assert!(
+        named.contains("stop_reason=none"),
+        "the error must carry the wire's stop word: {named}"
+    );
+    assert!(
+        named.contains("before a stop reason"),
+        "the error must say the stream ended before a stop reason: {named}"
+    );
+    // The counters are the other half of the report: one retry spent, one turn stranded.
+    let tally = agent.run_counters().empty_stream();
+    assert_eq!(tally.retries, 1, "exactly one retry, counted");
+    assert_eq!(
+        tally.stranded, 1,
+        "the retry was empty too, so the turn is counted as stranded"
+    );
+}
+
+/// The retry must not put two user turns back-to-back on the wire (#686's rule, same path).
+#[tokio::test]
+async fn the_empty_stream_retry_keeps_the_transcript_alternating() {
+    let (agent, _calls) = agent_over([EMPTY_NOREASON.to_string(), TEXT_TURN.to_string()]);
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    let roles: Vec<Role> = result.messages.iter().map(|m| m.role).collect();
+    for pair in roles.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "two consecutive turns share a role, which the wire rejects: {roles:?}"
+        );
+    }
+    let nudged = result.messages.iter().any(|m| {
+        m.content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains("[empty-reply]"),
+            _ => false,
+        })
+    });
+    assert!(
+        nudged,
+        "the retry instruction must reach the model: {roles:?}"
+    );
+}
