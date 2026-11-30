@@ -87,13 +87,18 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 #: * #711 -- `companion_steer`/`memory_duty` are attached to EVERY terminal `result` frame,
 #:   zeros included (crates/jack-tui/src/stream_json.rs:643,652). The agent's teed stream
 #:   (`agent/jack.txt`) carries them, so the gate reads the frame and needs nothing special.
-#: * #640 -- the directive counts exist on NO frame field. They are rendered by
-#:   `task_end_summary` (crates/jack-cli/src/turn.rs), which `write_task_end_lessons` emits to
-#:   the debug sink and returns from early while the agent is off. So the gate reads the DEBUG
-#:   LOG, and a trial without one is UNMEASURED -- never zero. See `smoke.py`.
+#: * #640 -- `reasoning_directives` now rides the SAME terminal frame, built the same way
+#:   (crates/jack-tui/src/stream_json.rs), so a scored trial reads it with no adapter flags --
+#:   which is exactly what made it invisible before.
+#:   The one asymmetry with #711 is deliberate: when the agent is ARMED the block is attached
+#:   zeros-included; when it is OFF the key is ABSENT, because no directive call is ever made and
+#:   five zeros would claim a measurement nobody took. So the OFF arm's reading is "no field",
+#:   and that is zero action rather than an unmeasured trial.
+#:
+#: Both sets therefore read the frame, and nothing here needs `--debug`.
 EVIDENCE: dict[str, str] = {
     "711": "frame",
-    "640": "debug",
+    "640": "frame",
 }
 
 

@@ -19,8 +19,8 @@ arms show non-zero action and the OFF arms show zero:
 | set | ON arm must show | OFF arm must show |
 | --- | --- | --- |
 | `#711` | `steers` or `interrupts` non-zero | both zero |
-| `#640` plain ON | `directives_applied` non-zero | no `turn-summary` line |
-| `#640` name-map | `directives_mapped > 0` **and** `directives_malformed` lower than plain ON | no line |
+| `#640` plain ON | `directives_applied` non-zero | no `reasoning_directives` field |
+| `#640` name-map | `directives_mapped > 0` **and** `directives_malformed` lower than plain ON | no field |
 
 It emits no effect size, no CI and no verdict. Its closing line says so, because an activation
 check that looked like a result would be read as one.
@@ -58,8 +58,8 @@ form is the shipped default.
 
 ## Where each set's evidence lives — and why it changes the plan
 
-This is the one real difference between the two sets, and it is a fact about the tree, not a
-choice:
+**Both sets read their counters off the terminal `result` frame**, and neither needs an adapter
+flag. The adapter tees the stream to `/logs/agent/jack.txt`, so a stock harbor trial carries them:
 
 - **`#711`** counters (`companion_steer`, `memory_duty`) are attached to every terminal `result`
   frame, zeros included (`crates/jack-tui/src/stream_json.rs:643,652`). The adapter tees the
@@ -73,23 +73,21 @@ choice:
   decide activation ride the frame, and are present **with zeros** when the desk was armed and
   fired nothing. Grading the debug lines instead is how an earlier run reported the companion
   "armed" while the frame it was actually graded on read zero.
-- **`#640`** directive counts exist on **no frame field**. They are rendered by
-  `task_end_summary` (`crates/jack-cli/src/turn.rs:2829`) into a `jack: reasoning: turn-summary`
-  line, which `write_task_end_lessons` emits **to the debug sink** and returns from early while
-  the agent is off. The sink is armed by `--debug`/`--debug-file`
-  (`crates/jack-cli/src/main.rs:1710`, `jack_provider::debug::install`) — **not** by an env var:
-  `JACK_DYN_MEM_DEBUG_FILE` only redirects the path, and the env-alone path installs no provider
-  sink, so a `turn-summary` line would go nowhere.
+- **`#640`** directive counts ride the same frame as `reasoning_directives`, built the same way
+  (`crates/jack-tui/src/stream_json.rs`). They used to exist only on the
+  `jack: reasoning: turn-summary` debug line, which the stock adapter never collects — so a scored
+  `#640` trial could see its scores and not whether the agent had done anything. That gap is what
+  the frame field closes.
 
-One consequence worth stating plainly: **the stock benchmark adapter passes neither flag**, so a
-`#640` trial launched straight from a rendered yaml yields no directive counts. `smoke.py` is what
-reads its evidence — it invokes `jack` directly with `--debug-file`, which is why the `#640`
-activation check is meaningful even though a scored harbor run needs the adapter to gain those two
-flags first. The rendered yaml says this in a comment at the exact spot a launcher would look.
+The one asymmetry is deliberate: for `#640` the block is **present-with-zeros when the agent is
+armed** and **absent when it is off**. With the switch off no directive call is ever made, so five
+zeros would claim a measurement nobody took — and an OFF trial would become indistinguishable from
+an armed-but-silent one, which is exactly the confusion the activation rule exists to prevent. For
+`#711` the blocks are always attached, because both arms do measure.
 
-For `#640`, an OFF trial has **no `turn-summary` line at all**. That absence is the OFF arm's
-zero and is never converted into zeros — a rendered `0` would claim "armed and fired nothing",
-the opposite of what happened.
+So a `#640` OFF trial has **no `reasoning_directives` field at all**. That absence is the OFF
+arm's zero and is never converted into zeros — a rendered `0` would claim "armed and fired
+nothing", the opposite of what happened.
 
 ## Files
 
@@ -151,8 +149,9 @@ are what `gate.sh` runs in CI.
   them is the finding.
 - **`reward_valid is True` is the only validity signal.** An invalid trial is excluded from the
   rate and counted separately. Folding it in would charge the treatment for the runner.
-- **Unmeasured is never zero.** Everywhere: an absent counter block, an absent `turn-summary` line,
-  a trial with no `result.json`, a rate over zero valid trials.
+- **Unmeasured is never zero.** Everywhere: an absent counter block, an absent
+  `reasoning_directives` field on a trial with no `result` frame, a trial with no `result.json`,
+  a rate over zero valid trials.
 
 ## What this directory does not do
 

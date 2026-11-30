@@ -658,6 +658,8 @@ impl StopFrame {
                 self.counters.companion_steer_counts(),
                 self.counters.companion_steer_waste_counts(),
             ),
+            // #721 / #640: from the handle, so a killed run still says what the agent had asked.
+            reasoning_directives_of(self.counters.reasoning_directive_counts()),
             &mut seq,
             self.herdr_stream.as_ref(),
         );
@@ -4712,6 +4714,12 @@ fn emit_result(
         prep.agent.companion_steer_counts(),
         prep.agent.companion_steer_waste_counts(),
     ))
+    // #721 / #640: the agent's directive counts. UNLIKE the block above this one is NOT always
+    // attached: with `JACK_REASONING_AGENT` off nothing is measured, so the field is omitted
+    // rather than rendered as zeros that would read as a measured silence.
+    .with_reasoning_directives(reasoning_directives_of(
+        prep.agent.run_counters().reasoning_directive_counts(),
+    ))
     // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
     // `0` included, by the same "surface the zero" rule the two counts above follow: only the
     // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
@@ -4830,6 +4838,8 @@ fn emit_stopped_result(
             prep.agent.companion_steer_counts(),
             prep.agent.companion_steer_waste_counts(),
         ),
+        // #721 / #640: a stopped run reports the agent's directive counts too.
+        reasoning_directives_of(prep.agent.run_counters().reasoning_directive_counts()),
         &mut seq,
         herdr_stream,
     );
@@ -4885,6 +4895,10 @@ fn emit_interrupted_result(
     // #711 S3: the steer stage's counts, resolved by the caller for the same reason: the signal
     // threads hold a `RunCounters` handle and never a `Prepared`. A zero is a measurement here too.
     companion_steer: stream_json::CompanionSteerCounts,
+    /// #721 / #640: the directive counts. `Option` here, unlike the blocks above, because "the
+    /// agent was off" is a real state this frame must be able to report by OMISSION - see
+    /// [`reasoning_directives_of`].
+    reasoning_directives: Option<stream_json::DirectiveCounts>,
     seq: &mut u64,
     herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
 ) {
@@ -4910,6 +4924,9 @@ fn emit_interrupted_result(
     // #711 S3: and the steer stage's counters, on a killed run too — a truncated trial should say
     // whether the companion had already spoken before the stop.
     .with_companion_steer(companion_steer)
+    // #721 / #640: a killed run reports the directive counts too, so a truncated trial still says
+    // whether the agent had asked for a directive before the stop. `None` stays absent.
+    .with_reasoning_directives(reasoning_directives)
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls)
@@ -5005,6 +5022,12 @@ fn emit_hook_refusal(
             // so nothing can have been delivered into it — the held session's previous-turn
             // counters would blame this turn for rows it never carried.
             .with_companion_steer(stream_json::CompanionSteerCounts::none())
+            // #721 / #640: a refused turn ran no loop, so nothing was asked for. Read from the
+            // agent rather than forced to zero, so an ARMED agent reads as five zeros (armed,
+            // never reached) while an unarmed one omits the field (not measured).
+            .with_reasoning_directives(reasoning_directives_of(
+                prep.agent.run_counters().reasoning_directive_counts(),
+            ))
             // #660: a refused turn put no `tool_use` on the wire, so nothing could be left
             // unanswered. `0` here is a measurement, not an omission — and it is the literal `0`
             // rather than the process tally on purpose: a held session reaches this seam with the
@@ -5147,6 +5170,31 @@ fn companion_steer_counts_of(
         .with_waste(reread, repeat),
         None => stream_json::CompanionSteerCounts::none(),
     }
+}
+
+/// #721 / #640: the reasoning agent's directive counts for the terminal frame.
+///
+/// The ONE place these cross from `jack-core`'s counters into the frame's block, so the two crates
+/// cannot drift. `None` in means **no field** out - and `None` means the agent is OFF, not "nothing
+/// measured": with the switch off no directive call is ever made, so a zero would claim a
+/// measurement that never happened. `Some` in means zeros ARE attached, because an armed agent that
+/// asked for nothing must be able to read as exactly that.
+///
+/// The `u64 -> u32` narrowing saturates rather than wrapping, matching the two converters above: a
+/// counter past `u32::MAX` is a measurement artifact, and a wrapped number would read as a small
+/// real one.
+fn reasoning_directives_of(
+    counts: Option<jack_core::reasoning::DirectiveCounts>,
+) -> Option<stream_json::DirectiveCounts> {
+    counts.map(|c| {
+        stream_json::DirectiveCounts::new(
+            u32::try_from(c.asked).unwrap_or(u32::MAX),
+            u32::try_from(c.applied).unwrap_or(u32::MAX),
+            u32::try_from(c.not_relevant).unwrap_or(u32::MAX),
+            u32::try_from(c.malformed).unwrap_or(u32::MAX),
+            u32::try_from(c.mapped).unwrap_or(u32::MAX),
+        )
+    })
 }
 
 /// #621: the same summary, from a [`jack_core::RunCounters`] handle — see

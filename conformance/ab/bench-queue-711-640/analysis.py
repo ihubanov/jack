@@ -102,24 +102,22 @@ def read_trial(path: Path) -> dict:
                 if isinstance(value, int):
                     out["counters"][key] = value
 
-    # The reasoning counters, from the debug sink. Absent when the trial ran without
-    # `--debug`/`--debug-file`, which is the honest state of a stock harbor trial -- so this is
-    # reported as `no_line`, never as zeros.
-    out["directives"] = None
-    debug_path = path / "agent" / "jack-debug.log"
-    if debug_path.is_file():
-        for line in debug_path.read_text(errors="replace").splitlines():
-            if "jack: reasoning: turn-summary" not in line:
-                continue
-            parsed = {}
-            for token in line.split():
-                if "=" not in token:
-                    continue
-                key, _, value = token.partition("=")
-                if key.startswith("directives_") and value.isdigit():
-                    parsed[key] = int(value)
-            if parsed:
-                out["directives"] = parsed
+    # The reasoning counters, off the SAME terminal frame. This is the fix the whole change is
+    # for: they used to exist only on the `jack: reasoning: turn-summary` debug line, which a
+    # stock harbor trial never collects, so a scored #640 run could see its scores but not whether
+    # the agent had done anything.
+    #
+    # `None` here means the frame carried NO `reasoning_directives` key -- the agent OFF, where no
+    # directive call is ever made. That is reported as "no field", never as five zeros: zeros
+    # would read as "armed and asked for nothing", the opposite claim. An ARMED agent contributes
+    # real zeros, and `directive_trials` below counts those trials, which is what distinguishes
+    # the two states in the printed summary.
+    got = frame.get("reasoning_directives") if isinstance(frame, dict) else None
+    out["directives"] = (
+        {f"directives_{key}": value for key, value in got.items() if isinstance(value, int)}
+        if isinstance(got, dict)
+        else None
+    )
     return out
 
 
@@ -213,16 +211,21 @@ def print_arm(name: str, rows: dict[str, dict], tasks: list[str], *, strict: boo
             directives[k] = directives.get(k, 0) + v
         with_line += rows[task]["directive_trials"]
     if directives:
-        print("  directives (trials with the line: "
+        print("  directives (trials with the field: "
               f"{with_line}): " + ", ".join(f"{k}={v}" for k, v in sorted(directives.items())))
     else:
-        print("  directives: NO turn-summary line in any trial of this arm")
-        print("    (expected unless the adapter passed --debug/--debug-file; NOT a zero reading)")
+        print("  directives: NO reasoning_directives field on any frame of this arm")
+        print("    (expected while the agent is OFF: it is an ABSENT field, NOT a zero reading)")
 
 
 def _write_trial(root: Path, job: str, task: str, attempt: int, *, valid: bool, passed: bool,
-                 steers: int = 0, debug: bool = False) -> None:
-    """Lay down one trial in harbor's shape, for the selftest only."""
+                 steers: int = 0, armed: bool = False) -> None:
+    """Lay down one trial in harbor's shape, for the selftest only.
+
+    `armed` decides whether the frame carries `reasoning_directives` -- which is exactly the
+    distinction the reader has to preserve: present (zeros or not) means the agent was ON, absent
+    means it was OFF. No debug sink is written: nothing reads one any more.
+    """
     d = root / job / f"{task}__{attempt}"
     (d / "agent").mkdir(parents=True, exist_ok=True)
     result = {
@@ -231,13 +234,11 @@ def _write_trial(root: Path, job: str, task: str, attempt: int, *, valid: bool, 
     }
     (d / "result.json").write_text(json.dumps(result), encoding="utf-8")
     frame = {"type": "result", "companion_steer": {"steers": steers, "interrupts": 0}}
+    if armed:
+        frame["reasoning_directives"] = {
+            "asked": 4, "applied": 2, "not_relevant": 1, "malformed": 1, "mapped": 1,
+        }
     (d / "agent" / "jack.txt").write_text(json.dumps(frame) + "\n", encoding="utf-8")
-    if debug:
-        (d / "agent" / "jack-debug.log").write_text(
-            "jack: reasoning: turn-summary kind=task directives_asked=4 directives_applied=2 "
-            "directives_not_relevant=1 directives_malformed=1 directives_mapped=1\n",
-            encoding="utf-8",
-        )
 
 
 def _selftest() -> int:
@@ -276,16 +277,20 @@ def _selftest() -> int:
         eq("a suffixed task name is not collected by `alpha`", sorted(rows), ["alpha", "beta",
                                                                              "gamma"])
 
-        # The directives line: present in one arm, absent in the other.
-        _write_trial(root, "bench-640-on", "alpha", 1, valid=True, passed=True, debug=True)
-        _write_trial(root, "bench-640-off", "alpha", 1, valid=True, passed=True, debug=False)
+        # The directives field: present in the armed arm, absent in the unarmed one.
+        _write_trial(root, "bench-640-on", "alpha", 1, valid=True, passed=True, armed=True)
+        _write_trial(root, "bench-640-off", "alpha", 1, valid=True, passed=True, armed=False)
         on_rows = arm_rows(root, "640", "640", "on", ["alpha"])
         off_rows = arm_rows(root, "640", "640", "off", ["alpha"])
-        eq("on: directives_applied read from the sink", on_rows["alpha"]["directives"][
+        eq("on: directives_applied read from the frame field", on_rows["alpha"]["directives"][
             "directives_applied"], 2)
-        eq("on: one trial carried the line", on_rows["alpha"]["directive_trials"], 1)
-        eq("off: no line is no directives, not zeros", off_rows["alpha"]["directives"], {})
-        eq("off: zero trials carried the line", off_rows["alpha"]["directive_trials"], 0)
+        eq("on: the field carries all five counts", on_rows["alpha"]["directives"], {
+            "directives_asked": 4, "directives_applied": 2, "directives_not_relevant": 1,
+            "directives_malformed": 1, "directives_mapped": 1,
+        })
+        eq("on: one trial carried the field", on_rows["alpha"]["directive_trials"], 1)
+        eq("off: an absent field is no directives, not zeros", off_rows["alpha"]["directives"], {})
+        eq("off: zero trials carried the field", off_rows["alpha"]["directive_trials"], 0)
 
     # The bootstrap is a function of its seed alone.
     vals = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
