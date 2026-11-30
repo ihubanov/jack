@@ -64,6 +64,15 @@ choice:
 - **`#711`** counters (`companion_steer`, `memory_duty`) are attached to every terminal `result`
   frame, zeros included (`crates/jack-tui/src/stream_json.rs:643,652`). The adapter tees the
   stream to `/logs/agent/jack.txt`, so a stock harbor trial carries them. **Nothing extra needed.**
+
+  **The result frame is the arming evidence; the `jack-companion` debug lines are not.** Those
+  lines (`jack-companion: ...` from `crates/jack-core/src/companion.rs:181`, and
+  `jack-companion-steer: ...` from `crates/jack-core/src/companion_steer.rs:822`) go to the debug
+  sink and report per-event judgement — what the desk saw and how it ruled. They say nothing about
+  delivery or counting, and they are written whether or not an action was taken. The counters that
+  decide activation ride the frame, and are present **with zeros** when the desk was armed and
+  fired nothing. Grading the debug lines instead is how an earlier run reported the companion
+  "armed" while the frame it was actually graded on read zero.
 - **`#640`** directive counts exist on **no frame field**. They are rendered by
   `task_end_summary` (`crates/jack-cli/src/turn.rs:2829`) into a `jack: reasoning: turn-summary`
   line, which `write_task_end_lessons` emits **to the debug sink** and returns from early while

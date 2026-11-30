@@ -1976,7 +1976,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // turn's preamble: the per-turn group (one `init` leading each turn) is preserved below by
     // emitting one at the start of every SUBSEQUENT turn, never a second one for this turn.
     let stream_seq = Arc::new(AtomicU64::new(0));
-    let stream_observer = {
+    let stream_observer = Arc::new({
         let mut init = build_init(&prep, &permission);
         init.uuid = next_event_id(&mut seq);
         stream_seq.store(seq, Ordering::Relaxed);
@@ -1989,6 +1989,27 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             prep.session_id.clone(),
             prep.model.clone(),
         )
+    });
+    // #727: the companion's tap must be layered on THIS driver too. `prepare` arms the steer desk
+    // on the agent for both drivers, but the desk is fed only by what the tap records, and the tap
+    // was built in `run_turn` alone. The held driver is the one the benchmark adapter and the
+    // #711/#640 smoke gate use (`--input-format stream-json`), so on this path every tool call and
+    // its result went unrecorded: the desk sat armed with nothing to judge, `companion_steer` read
+    // three zeros, and the smoke gate refused an ON arm that had never been shown any evidence.
+    // Gated on the same `armed_bus()`, which is `None` when the switches are off, so the unarmed
+    // held path is byte-identical to the pre-#727 one.
+    let companion_tap: Option<jack_core::companion::CompanionTap> =
+        jack_core::companion::armed_bus().map(|bus| {
+            jack_core::companion::CompanionTap::new(
+                bus,
+                jack_core::companion::AgentId::turn(),
+                std::sync::Arc::clone(&stream_observer)
+                    as std::sync::Arc<dyn jack_core::TurnObserver>,
+            )
+        });
+    let held_observer: &dyn jack_core::TurnObserver = match companion_tap.as_ref() {
+        Some(tap) => tap,
+        None => &*stream_observer,
     };
     // #621: the counters the terminal frame reports, read through a handle so the session's signal
     // thread can write that same frame without borrowing `prep` (which it cannot do from its task).
@@ -2220,7 +2241,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         held_result_written.store(false, Ordering::SeqCst);
         jack_core::exit_stage::log_start("held-run-with-return-start");
         let held_run_start = Instant::now();
-        match prep.agent.run_with(messages, Some(&stream_observer)).await {
+        match prep.agent.run_with(messages, Some(held_observer)).await {
             Ok(result) => {
                 // #661 item 2: the held driver is the path the BENCHMARK takes
                 // (`--input-format stream-json` → `main.rs:1875` → `run_held`), so the exit stages
