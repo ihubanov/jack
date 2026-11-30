@@ -2494,6 +2494,10 @@ pub struct RunCounters {
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
     /// #658: how many tool calls this run discarded for malformed arguments.
     malformed_tool_calls: Arc<AtomicU32>,
+    /// #725: the empty-stream tally — retries spent and turns stranded. Shared through this handle
+    /// for the same reason the counters above are: the exit summary and the `vitals` watch cannot
+    /// borrow the agent.
+    empty_stream: Arc<crate::empty_stream::EmptyStreamCounters>,
     /// #659: the stop gate's own tally for this run — evaluations, refusals handed back, and every
     /// verdict. Shared through this handle for the same reason the counters above are: the frame
     /// writer on a signal path cannot borrow the agent.
@@ -2620,6 +2624,13 @@ impl RunCounters {
     #[must_use]
     pub fn malformed_tool_calls(&self) -> u32 {
         self.malformed_tool_calls.load(Ordering::Relaxed)
+    }
+
+    /// #725: the empty-stream tally, as the exit summary and `jack vitals` report it — zeros
+    /// included, because "the rung never fired" is a measurement rather than an absence.
+    #[must_use]
+    pub fn empty_stream(&self) -> crate::empty_stream::EmptyStreamStats {
+        self.empty_stream.snapshot()
     }
 
     /// #680 / #684: model-call milliseconds this run has spent on the wire, **sub-agents
@@ -2885,6 +2896,9 @@ pub struct Agent {
     /// inferring it from an outcome it never predicted. Shared through [`RunCounters`] for the same
     /// reason the graph counters are: the frame writer may not be able to borrow the agent.
     malformed_tool_calls: Arc<AtomicU32>,
+    /// #725: the empty-stream tally for this session. Interior-mutable and shared, because both the
+    /// turn loop and the exit summary report the same cell rather than a copy.
+    empty_stream: Arc<crate::empty_stream::EmptyStreamCounters>,
     /// #659: the stop gate's tally for the run in progress. Interior-mutable because a turn borrows
     /// the agent rather than owning it, and shared through [`RunCounters`] so the terminal frame
     /// reports the same storage the loop wrote — a snapshot would be a different claim.
@@ -3213,6 +3227,7 @@ impl Agent {
             max_width_used: Arc::new(AtomicU32::new(0)),
             write_set_violations: Arc::new(AtomicU32::new(0)),
             malformed_tool_calls: Arc::new(AtomicU32::new(0)),
+            empty_stream: Arc::new(crate::empty_stream::EmptyStreamCounters::default()),
             stop_gate: Arc::new(Mutex::new(StopGateTally::default())),
             turns_spent: Arc::new(AtomicU32::new(0)),
             usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
@@ -3242,6 +3257,8 @@ impl Agent {
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
         crate::language_guard::register_live_stats(Arc::clone(&agent.language_stats));
+        // #725: publish the empty-stream tally for the same in-session `vitals` watch.
+        crate::empty_stream::register_live_stats(Arc::clone(&agent.empty_stream));
         agent
     }
 
@@ -3526,6 +3543,12 @@ impl Agent {
         *self.language_stats.lock_ok()
     }
 
+    /// #725: this session's empty-stream tally, for the exit summary at every driver.
+    #[must_use]
+    pub fn empty_stream_stats(&self) -> crate::empty_stream::EmptyStreamStats {
+        self.empty_stream.snapshot()
+    }
+
     /// #612 observability: how many planner inferences this run actually SPENT, and how many
     /// subtask runs its worker pool performed, as the terminal `result` frame reports them
     /// (`planner_inferences=`, `worker_runs=`).
@@ -3595,6 +3618,7 @@ impl Agent {
             write_set_violations: Arc::clone(&self.write_set_violations),
             language_stats: Arc::clone(&self.language_stats),
             malformed_tool_calls: Arc::clone(&self.malformed_tool_calls),
+            empty_stream: Arc::clone(&self.empty_stream),
             stop_gate: Arc::clone(&self.stop_gate),
             turns_spent: Arc::clone(&self.turns_spent),
             usage_spent: Arc::clone(&self.usage_spent),
@@ -5446,6 +5470,9 @@ impl Agent {
                 let cause = last_turn.empty_cause();
                 if !empty_retried {
                     empty_retried = true;
+                    // #725: counted where the retry is decided, so the number and the retry cannot
+                    // disagree about whether one was spent.
+                    self.empty_stream.note_retry();
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} \
                          reasoning_tokens={} cause={cause} action=retry",
@@ -5479,6 +5506,9 @@ impl Agent {
                     }
                     continue;
                 }
+                // #725: the retry was empty too, so this turn is STRANDED — counted beside the
+                // `action=end` line so the number and the ending are written at one decision point.
+                self.empty_stream.note_stranded();
                 jack_provider::debug::log(&format!(
                     "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} action=end",
                     last_turn.stop_word(),
