@@ -46,11 +46,33 @@ another.
 | `on` | `JACK_REASONING_AGENT=1` |
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
 
-Every arm of both sets also carries `JACK_VERIFY_DONE_CHECK=1` and `JACK_SAGE_MEMORY_GATE=1`,
-because the `#592` control ran with both (`conformance/ab/graph-planner/592-ab611-split-queue.sh:168`).
-A pair that dropped them would differ by more than the switch under test. `on-map` is judged
-against `on`, not against `off`: `mapped` is a subset of `applied`, so comparing it to the control
-would say nothing about the name map.
+Every arm of both sets also carries the **`#698` r2 base env**, copied key-for-key from the
+reference yamls of the one run that produced a valid result:
+
+```
+JACK_VERIFY_STOP_GATE_RELAY=0   JACK_VERIFY_DONE_CHECK=1
+JACK_JUDGE_MODE=library         JACK_JUDGE_CHILD=/opt/jack-judge/bin/jack-hunch
+JACK_JUDGE_MANAGED_CONFIG=/opt/jack-config/judge-managed.json
+JACK_REASONING_AGENT=off        JACK_SAGE_MEMORY_GATE=off
+```
+
+Two of those are worth stating explicitly, because an earlier revision of this directory got them
+from the `#592` control instead and was wrong on both counts:
+
+- **`JACK_SAGE_MEMORY_GATE` is `off`, not `1`.** `#592` pinned it on; `#698` pinned it off. The
+  gate is not the memory-tier switch (`JACK_SAGE_MEMORY_TIER` is), and leaving it on makes the
+  managed local judge fetch a sidecar before the first turn.
+- **The library judge is provisioned.** `#592` had no judge at all. `#698` ran with
+  `JACK_JUDGE_MODE=library` against a mounted child and managed config, so the renderer emits
+  those three mounts (`/opt/jack-judge`, `/opt/jack-config`, `/opt/jack-lessons`). Render them
+  without the trees and the renderer *drops* the three keys rather than point them at paths that
+  do not exist — library mode is fail-open, so a missing child judges over HTTP while the yaml
+  says `library`.
+
+`JACK_REASONING_AGENT` sits in the base as `off` and is the `#640` treatment; the ON arms raise it
+to `1`, which is the one key that pair is about. `on-map` is judged against `on`, not against
+`off`: `mapped` is a subset of `applied`, so comparing it to the control would say nothing about
+the name map.
 
 The control is **absent, not falsy** — the rule `build_arm_envs` already enforces in the frozen
 instrument. A switch set to `0` is a different environment from one never set, and only the absent
@@ -162,6 +184,30 @@ python3 analysis.py --jobs-dir ~/Documents/jack698/tb/jobs --set 640
 
 Each script has a `--self-test` that needs no binary, no prefix, no model and no harbor. Those
 are what `gate.sh` runs in CI.
+
+## How this yaml relates to the `#698` r2 reference
+
+The rendered OFF yaml is the `#698` r2 OFF yaml. It differs in exactly four ways, and each is
+deliberate rather than drift:
+
+| field | r2 | here | why |
+| --- | --- | --- | --- |
+| `job_name`, `jobs_dir` | r2's own | `bench-<set>-<arm>` | one job per arm per set |
+| `import_path` | `jack_agent_699:JackAgent` | `jack_agent:JackAgent` | the `_699` adapter exists only on the bench host, not in this repo; see below |
+| `task_names` | all 89 tbench tasks | the 25 in `bench/tbench2-holdout/tasks.txt` | the frozen hold-out, fixed order |
+| `n_attempts`, `n_concurrent_trials` | `1`, `1` | `2`, `2` | the 2-repeat rule, scored in one job instead of two launches |
+
+Everything else — the agent block, `base_url`, `model_name`, the cache declarations, the seven-key
+base env and all six mounts — is byte-identical, and `gate.sh` re-derives the env comparison from
+`arms.BASE_ENV` so the two cannot drift apart again.
+
+The one entry above that is **not** a free choice is `import_path`. r2 imported
+`jack_agent_699:JackAgent`, a patched copy of the adapter that lived only on the bench host; this
+repository has never contained it (`git log --all -S'jack_agent_699'` is empty). The stock
+`jack_agent:JackAgent` here differs from it in how the environment reaches the in-container
+process, which is precisely what `harbor_smoke.py` exists to prove: it runs arms through real
+harbor and reads the companion counters back out of the trial frames. Run it before spending a
+queue, and if the ON arm comes back inert, the adapter is the first place to look.
 
 ## The scoring rules this encodes
 

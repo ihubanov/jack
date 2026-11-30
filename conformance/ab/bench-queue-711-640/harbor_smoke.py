@@ -141,14 +141,30 @@ def run_arm(
         )
 
 
-def render(*, prefix: Path, jobs_dir: Path, out_dir: Path) -> None:
-    """Render the yamls for this prefix, with the same renderer the real queue uses."""
+def render(
+    *,
+    prefix: Path,
+    jobs_dir: Path,
+    out_dir: Path,
+    judge_prefix: Path | None = None,
+    judge_config: Path | None = None,
+    lessons: Path | None = None,
+) -> None:
+    """Render the yamls for this prefix, with the same renderer the real queue uses.
+
+    The judge and lessons trees are threaded through rather than omitted. Without them the
+    renderer drops `JACK_JUDGE_MODE`/`_CHILD`/`_MANAGED_CONFIG` (library mode is fail-open) and the
+    smoke would exercise a container judging over HTTP -- a different system from the one #698
+    scored, which is the whole thing this script exists to rule out.
+    """
     script = Path(__file__).resolve().parent / "render_jobs.py"
-    proc = subprocess.run(
-        [sys.executable, str(script), "--prefix", str(prefix),
-         "--jobs-dir", str(jobs_dir), "--out", str(out_dir)],
-        check=False, capture_output=True, text=True,
-    )
+    argv = [sys.executable, str(script), "--prefix", str(prefix),
+            "--jobs-dir", str(jobs_dir), "--out", str(out_dir)]
+    if judge_prefix and judge_config:
+        argv += ["--judge-prefix", str(judge_prefix), "--judge-config", str(judge_config)]
+    if lessons:
+        argv += ["--lessons", str(lessons)]
+    proc = subprocess.run(argv, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(f"render_jobs.py failed:\n{proc.stdout}\n{proc.stderr}")
 
@@ -236,6 +252,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--set", dest="set_name", choices=sorted(arms.ARMS))
     ap.add_argument("--prefix", help="the installed bundle prefix render_jobs.py mounts")
+    ap.add_argument("--judge-prefix", default=None,
+                    help="the judge tree bound at /opt/jack-judge (r2: judge-prefix-661-35A)")
+    ap.add_argument("--judge-config", default=None,
+                    help="the managed judge config bound at /opt/jack-config")
+    ap.add_argument("--lessons", default=None,
+                    help="the lessons tree bound at /opt/jack-lessons (r2: lessons-640)")
     ap.add_argument("--jobs-dir", help="where harbor writes the trials")
     ap.add_argument("--task", action="append", default=None,
                     help="restrict the smoke to this task (repeatable; default: all 25)")
@@ -271,12 +293,29 @@ def main() -> int:
     if not (harbor_root / DATASET_REL).is_dir():
         raise SystemExit(f"--harbor-root: no {DATASET_REL} under {harbor_root}")
 
+    if bool(args.judge_prefix) != bool(args.judge_config):
+        raise SystemExit(
+            "--judge-prefix and --judge-config go together (the library judge needs the child "
+            "and its managed config, or it degrades to a single-token mode silently)."
+        )
+    judge_prefix = Path(args.judge_prefix).expanduser() if args.judge_prefix else None
+    judge_config = Path(args.judge_config).expanduser() if args.judge_config else None
+    lessons = Path(args.lessons).expanduser() if args.lessons else None
+    if judge_prefix and not (judge_prefix / "bin" / "jack-hunch").exists():
+        raise SystemExit(f"--judge-prefix: no bin/jack-hunch under {judge_prefix}")
+    if judge_config and not (judge_config / "judge-managed.json").exists():
+        raise SystemExit(f"--judge-config: no judge-managed.json under {judge_config}")
+    if not judge_prefix:
+        print("note: no --judge-prefix/--judge-config; the library-judge keys are dropped and "
+              "this smoke judges over HTTP, unlike #698 r2.", file=sys.stderr)
+
     jobs_dir = Path(args.jobs_dir).expanduser().resolve()
     jobs_dir.mkdir(parents=True, exist_ok=True)
 
     out_dir = Path(tempfile.mkdtemp(prefix="jack-harbor-smoke-"))
     try:
-        render(prefix=prefix, jobs_dir=jobs_dir, out_dir=out_dir)
+        render(prefix=prefix, jobs_dir=jobs_dir, out_dir=out_dir,
+               judge_prefix=judge_prefix, judge_config=judge_config, lessons=lessons)
 
         arm_names = list(arms.ARMS[args.set_name])
         print(f"#728 harbor smoke -- set {args.set_name}")

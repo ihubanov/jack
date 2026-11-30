@@ -52,13 +52,17 @@ if arms.ARMS["640"]["on-map"] != {
 }:
     bad.append("640: on-map is not on + NAME_MAP_SWITCH")
 
-# The base env must reach every arm identically.
+# The base env must reach every arm: a base key is copied unless THAT ARM's declared treatment
+# overrides it. `JACK_REASONING_AGENT` is the one such key -- r2 pins it "off" in the base, and
+# #640's ON arms raise it to "1", which is the treatment. Everything else must be identical, and
+# a base key that no arm's treatment names must arrive verbatim everywhere.
 for set_name, set_arms in arms.ARMS.items():
-    for arm in set_arms:
+    for arm, own in set_arms.items():
         env = arms.arm_env(set_name, arm)
         for key, value in arms.BASE_ENV.items():
-            if env.get(key) != value:
-                bad.append(f"{set_name}/{arm}: base key {key} is {env.get(key)!r}, want {value!r}")
+            want = own.get(key, value)
+            if env.get(key) != want:
+                bad.append(f"{set_name}/{arm}: base key {key} is {env.get(key)!r}, want {want!r}")
 
 if bad:
     for b in bad:
@@ -142,9 +146,17 @@ for b in jack sage-gui; do
   printf '#!/bin/sh\nexit 0\n' > "$stub_prefix/bin/$b"; chmod +x "$stub_prefix/bin/$b"
 done
 : > "$stub_prefix/lib/jack/hunch.pyz"
+# The judge and lessons trees too, because the #698 r2 base env names paths under them: without
+# these the renderer drops the library-judge keys (fail-open to HTTP) and the base-key assertion
+# below would be checking a render nobody will launch.
+stub_judge="$tmp1/judge"; stub_jcfg="$tmp1/judge-config"; stub_lessons="$tmp1/lessons"
+mkdir -p "$stub_judge/bin" "$stub_jcfg" "$stub_lessons"
+: > "$stub_judge/bin/jack-hunch"; : > "$stub_jcfg/judge-managed.json"
 rendered=0
 for d in "$tmp1/out" "$tmp2/out"; do
-  if python3 render_jobs.py --prefix "$stub_prefix" --jobs-dir /tmp/jobs --out "$d" >/dev/null; then
+  if python3 render_jobs.py --prefix "$stub_prefix" --jobs-dir /tmp/jobs --out "$d" \
+       --judge-prefix "$stub_judge" --judge-config "$stub_jcfg" --lessons "$stub_lessons" \
+       >/dev/null 2>&1; then
     rendered=$((rendered + 1))
   fi
 done
@@ -175,8 +187,16 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import arms
+
 out = Path(sys.argv[1])
 bad = []
+
+# The base is read from arms.BASE_ENV rather than restated here: a hardcoded copy is exactly how
+# the renderer and the gate drifted apart in the first place (the gate allowed two base keys while
+# #728 requires the seven-key #698 r2 base).
+BASE = set(arms.BASE_ENV)
 
 def env_keys(path):
     """The keys under the agent's `env:` block, read from the rendered yaml text."""
@@ -196,16 +216,20 @@ def env_keys(path):
     return keys
 
 off = env_keys(out / "job-711-off.yaml")
-if off - {"JACK_VERIFY_DONE_CHECK", "JACK_SAGE_MEMORY_GATE"}:
-    bad.append(f"711-off sets treatment keys: {sorted(off)}")
+if off - BASE:
+    bad.append(f"711-off sets treatment keys: {sorted(off - BASE)}")
+if BASE - off:
+    bad.append(f"711-off is missing base keys: {sorted(BASE - off)}")
 on = env_keys(out / "job-711-on.yaml")
 if not {"JACK_COMPANION", "JACK_COMPANION_MEMORY", "JACK_COMPANION_STEER",
         "JACK_COMPANION_INTERRUPT"} <= on:
     bad.append(f"711-on is missing part of the group: {sorted(on)}")
 
 off = env_keys(out / "job-640-off.yaml")
-if "JACK_REASONING_AGENT" in off or "JACK_DIRECTIVE_NAME_MAP" in off:
-    bad.append(f"640-off sets a treatment key: {sorted(off)}")
+if "JACK_DIRECTIVE_NAME_MAP" in off:
+    bad.append(f"640-off sets the name map: {sorted(off)}")
+if off - BASE:
+    bad.append(f"640-off sets treatment keys: {sorted(off - BASE)}")
 on = env_keys(out / "job-640-on.yaml")
 if "JACK_REASONING_AGENT" not in on or "JACK_DIRECTIVE_NAME_MAP" in on:
     bad.append(f"640-on is wrong: {sorted(on)}")
