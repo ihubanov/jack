@@ -336,6 +336,11 @@ pub enum Row {
         /// #471: how many background monitors are live. `0` draws nothing, so a session with no
         /// monitors renders exactly as before.
         monitors: usize,
+        /// #617: the live watches' own labels, in arm order — the `description` each was armed
+        /// with. A count alone told the operator that one poller was alive and not which one, so
+        /// several watches on one lane were indistinguishable on this row. Empty draws the count
+        /// alone (a caller that has only the figure is not made to invent labels).
+        monitor_labels: Vec<String>,
         /// #295 gap 2: how many **detached** children (a `run_in_background` shell or subagent) are
         /// still live. The registry is the source, pushed here by
         /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
@@ -364,6 +369,10 @@ pub enum Row {
         /// #471: how many background monitors are live. The count is the session's (the registry
         /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
         monitors: usize,
+        /// #617: the live watches' own labels, in arm order — the `description` each was armed
+        /// with, drawn after the count so several pollers on one lane are told apart. Empty draws
+        /// the count alone.
+        monitor_labels: Vec<String>,
         /// #295 gap 2: how many **detached** children (a `run_in_background` shell or subagent) are
         /// still live. The registry is the source, pushed here by
         /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
@@ -387,6 +396,7 @@ impl Row {
             return Row::Idle {
                 hints: Vec::new(),
                 monitors: 0,
+                monitor_labels: Vec::new(),
                 background_tasks: 0,
             };
         }
@@ -396,6 +406,7 @@ impl Row {
                 token: Token::Hint,
             }],
             monitors: 0,
+            monitor_labels: Vec::new(),
             background_tasks: 0,
         }
     }
@@ -412,6 +423,7 @@ impl Row {
                 token: Token::Hint,
             }],
             monitors: 0,
+            monitor_labels: Vec::new(),
             background_tasks: 0,
         }
     }
@@ -427,6 +439,7 @@ impl Row {
             interrupt: interrupt.map(str::to_string),
             waiting: None,
             monitors: 0,
+            monitor_labels: Vec::new(),
             background_tasks: 0,
         }
     }
@@ -471,6 +484,35 @@ impl Row {
         self
     }
 
+    /// #617: the live watches' own labels, drawn after their count on either row.
+    ///
+    /// The count alone answered "how many" and never "which": with several pollers armed on one
+    /// lane the operator could not tell the dead one from the healthy ones, which is the whole
+    /// complaint. The labels are the `description` each watch was armed with, in arm order, so the
+    /// row and the `ctrl+b` list name the same watches in the same order. An empty list draws the
+    /// count alone, so a caller holding only the figure is not made to invent labels.
+    #[must_use]
+    pub fn with_monitor_labels<I, S>(mut self, labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+        match &mut self {
+            Row::Idle {
+                monitor_labels: slot,
+                ..
+            }
+            | Row::Working {
+                monitor_labels: slot,
+                ..
+            } => {
+                *slot = labels;
+            }
+        }
+        self
+    }
+
     /// #295 gap 2: how many detached children are live, drawn on either row. `0` draws nothing.
     #[must_use]
     pub fn with_background_tasks(mut self, background_tasks: usize) -> Self {
@@ -496,10 +538,11 @@ impl Row {
             Row::Idle {
                 hints,
                 monitors,
+                monitor_labels,
                 background_tasks,
             } => {
                 let mut segs = hints.clone();
-                push_monitors(&mut segs, *monitors);
+                push_monitors(&mut segs, *monitors, monitor_labels);
                 push_background_tasks(&mut segs, *background_tasks);
                 segs
             }
@@ -510,6 +553,7 @@ impl Row {
                 interrupt,
                 waiting,
                 monitors,
+                monitor_labels,
                 background_tasks,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
@@ -585,7 +629,7 @@ impl Row {
                         token: Token::StatusText,
                     });
                 }
-                push_monitors(&mut segs, *monitors);
+                push_monitors(&mut segs, *monitors, monitor_labels);
                 push_background_tasks(&mut segs, *background_tasks);
                 if let Some(hint) = interrupt {
                     segs.push(Segment {
@@ -601,13 +645,30 @@ impl Row {
 
 /// #471: append the live-monitor count to a row. `0` draws nothing, so an ordinary session's row
 /// is byte-identical; one live watch reads `1 monitor`, several read `N monitors`.
-fn push_monitors(segs: &mut Vec<Segment>, monitors: usize) {
+///
+/// #617: the watches' own labels follow the count — `1 monitor (poll CI)`, `2 monitors (poll CI,
+/// watch jobs)` — because the figure told the operator how many pollers were alive and never which
+/// one to stop. An empty label list draws exactly the #471 text, so a caller with only the count is
+/// unchanged to the byte.
+fn push_monitors(segs: &mut Vec<Segment>, monitors: usize, labels: &[String]) {
     if monitors == 0 {
         return;
     }
     let noun = if monitors == 1 { "monitor" } else { "monitors" };
+    let named = labels
+        .iter()
+        .map(|label| label.trim())
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>();
+    if named.is_empty() {
+        segs.push(Segment {
+            text: format!(" · {monitors} {noun}"),
+            token: Token::StatusText,
+        });
+        return;
+    }
     segs.push(Segment {
-        text: format!(" · {monitors} {noun}"),
+        text: format!(" · {monitors} {noun} ({})", named.join(", ")),
         token: Token::StatusText,
     });
 }

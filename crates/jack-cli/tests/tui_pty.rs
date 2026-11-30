@@ -15436,3 +15436,165 @@ TABLE_END_717";
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// #617 — an armed `Monitor` watch is a first-class row of the background-tasks surface.
+//
+// The surface is `ctrl+b` (`ComposerKey::ToggleBackgroundTasks`) — the one `#295 gap 2b` built for
+// the detached children and the one whose footer chip is `^B bg`. It is NOT `ctrl+t`: that panel
+// lists the MODEL's `TodoWrite` tasks (`TuiUi::toggle_task_list` reads `self.tasks`), a different
+// set with a different owner, so a watch has never had a place there and does not get one here.
+//
+// Three claims, each of which fails independently:
+//   1. the footer INDICATOR names the watch's own `description`, not only a count — with the count
+//      alone, several pollers on one lane are indistinguishable, which is #617's complaint;
+//   2. the open panel LISTS the watch under that label with its status, beside the detached
+//      children the panel already showed;
+//   3. the panel's own stop key (`ctrl+x`) ends THAT row and only that row — the instrument the
+//      issue says was missing, because `ctrl+k` ends every live child and every live watch at once.
+//
+// The script is `sleep 60` with no output on purpose: a watch that printed would make the relay
+// deliver a mid-stream window and the turn flow would be about delivery (#431's subject) rather
+// than about the surface. Sixty seconds is also far past the gate's own lifetime, so the row is
+// provably live at every assertion point rather than one that could have ended on its own.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate117_a_live_monitor_is_listed_and_stoppable_from_the_background_surface() {
+    let _serial = pty_lock();
+    let home = private_home("617-monitor-surface");
+    let label = "POLL-CI-617";
+    let monitor_input = serde_json::json!({
+        "command": "sleep 60",
+        "description": label,
+        "timeoutSeconds": 120,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-617", "Monitor", &monitor_input)),
+            GatewayReply::now(text_turn_body("Armed it; the poller is running.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that pipeline for me");
+
+    // Squashed throughout: the pty places the row's glyphs with cursor escapes, so a literal-space
+    // match would be a match on the escape layout rather than on the text.
+    let squashed = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+
+    // (1) THE INDICATOR. Asserted on the STATUS ROW specifically (the grid's last line), because a
+    // label anywhere in the frame could be the transcript echoing the tool call. This is the #617
+    // half that a count alone could never satisfy: the label, not just `1 monitor`.
+    let labelled = sess.wait_until(|s| {
+        let row: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        row.contains(&format!("1monitor({label})"))
+    });
+    assert!(
+        labelled,
+        "the footer indicator never named the live watch's own label (#617): with the watch armed \
+         the status row must read `1 monitor ({label})`, and it read {:?}.\n\
+         A count alone leaves several pollers on one lane indistinguishable.\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
+    // (2) THE LIST. `ctrl+b` opens the surface; the watch has to be a row on it.
+    sess.send(&[0x02]);
+    let opened = sess.wait_until(|s| squashed(s).contains("backgroundtasks"));
+    assert!(
+        opened,
+        "`ctrl+b` did not open the background surface while a watch was armed (#617): the watch \
+         must make the panel exist, exactly as a detached child does.\ngrid:\n{}",
+        sess.grid_text()
+    );
+    let open = sess.grid_text();
+    assert!(
+        open.contains(label),
+        "the open background surface does not list the live watch under its label (#617), so it \
+         still cannot answer 'which pollers are running?':\n{open}"
+    );
+    // The row carries the status the surface reads for its mark, so a wedged poller is separable
+    // from a healthy one rather than every watch looking alike.
+    assert!(
+        open.contains("running"),
+        "the watch's row names no status (#617), so the surface cannot tell a stalled poller from a \
+         healthy one:\n{open}"
+    );
+    // The stop chord is TAUGHT on the panel, derived from the live keymap (T-50) rather than
+    // hard-coded: nothing on the pane introduced this instrument, so a panel that did not name it
+    // would leave the operator with `ctrl+k` — the key that ends everything, which is the issue.
+    let title_squashed = squashed(&sess);
+    assert!(
+        title_squashed.contains("^Xtostop"),
+        "the panel does not name its stop key (#617): the panel title must advertise the live \
+         binding, so a rebind is named under its new key and an unbind drops the hint (T-50).\n\
+         grid:\n{open}"
+    );
+
+    // (3) THE STOP. The watch is the ONLY row, so it is the selected one, and `ctrl+x` must end it
+    // without touching anything else — that is the whole difference from `ctrl+k`.
+    sess.send(&[0x18]);
+    let stopped = sess.wait_until(|s| {
+        let text = s.grid_text();
+        text.contains("stopped monitor") || !text.contains(label)
+    });
+    assert!(
+        stopped,
+        "`ctrl+x` did not stop the watch the panel had selected (#617): the row must go, and the \
+         pane must say which row it stopped.\ngrid:\n{}",
+        sess.grid_text()
+    );
+    // The panel closes because the row that held it open is gone, and the conversation comes back:
+    // a surface left painted over an emptied list would be a view of nothing.
+    let closed = sess.wait_until(|s| s.composer_row_index().is_some());
+    assert!(
+        closed,
+        "the background surface stayed painted after its last row was stopped (#617):\n{}",
+        sess.grid_text()
+    );
+    let after = sess.grid_text();
+    // The label has to be gone from the LISTING, which is the panel — not from the whole frame.
+    // The transcript keeps its `» Monitor POLL-CI-617` tool card as history, and that is correct:
+    // the watch did run, and #617 asks for it to be stoppable and no longer listed, not for the
+    // record of having armed it to be rewritten. Asserting on the frame as a whole would demand
+    // the transcript forget the call, which no other stop in this surface does either.
+    assert!(
+        !after.contains("background tasks"),
+        "the background surface is still painted after its last row was stopped (#617), so the \
+         watch is still listed:\n{after}"
+    );
+    assert!(
+        after.contains("stopped monitor"),
+        "the stop said nothing on the pane (#617): the operator has to be able to tell WHICH row \
+         ended, or they cannot check that they stopped the wedged poller rather than a healthy \
+         one.\ngrid:\n{after}"
+    );
+    // The indicator follows the row: the watch is gone, so the figure goes with it. Same shape as
+    // #431's positive half, asserted here because this gate is what made the watch disappear.
+    let cleared = sess.wait_until(|s| {
+        let row: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        !row.contains("monitor")
+    });
+    assert!(
+        cleared,
+        "the footer still counts a watch that was stopped (#617): status row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    sess.quit();
+}
