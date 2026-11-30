@@ -115,6 +115,10 @@
       "env_names": [
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
@@ -196,6 +200,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -491,6 +499,10 @@
         },
         {
           "name": "JACK_COMPANION",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_COMPANION",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -500,6 +512,10 @@
         {
           "name": "JACK_COMPANION_INTERRUPT",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION_INTERRUPT",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_COMPANION_INTERRUPT",
@@ -519,6 +535,10 @@
         },
         {
           "name": "JACK_COMPANION_MEMORY",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_COMPANION_MEMORY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -528,6 +548,10 @@
         {
           "name": "JACK_COMPANION_STEER",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION_STEER",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_COMPANION_STEER",
@@ -572,6 +596,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -999,6 +1027,10 @@
         },
         {
           "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
         },
         {
@@ -1072,6 +1104,10 @@
         {
           "name": "JACK_FUNCTION_RESULT_CLEARING",
           "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_GRAPH",
@@ -1291,6 +1327,10 @@
         },
         {
           "name": "JACK_MEMORY_HOTSET",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
@@ -1312,6 +1352,10 @@
         {
           "name": "JACK_MEMORY_PREFETCH",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_MEMORY_PREFETCH",
@@ -1340,6 +1384,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1472,6 +1520,10 @@
         {
           "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_REASONING_AGENT",
@@ -1751,6 +1803,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -1816,6 +1872,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -1931,6 +1991,10 @@
         },
         {
           "name": "JACK_STAGNATION",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
+        },
+        {
+          "name": "JACK_STAGNATION",
           "path": "crates/jack-core/src/planner.rs"
         },
         {
@@ -1940,6 +2004,10 @@
         {
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-core/src/tasks.rs"
+        },
+        {
+          "name": "JACK_STALL_TERMINATE",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_STALL_TERMINATE",
@@ -2080,6 +2148,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
