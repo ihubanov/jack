@@ -2818,7 +2818,6 @@ tui-parity:
         - "conformance/fixtures/tui/capture-80x40-u8-words/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -4067,6 +4066,32 @@ tui-parity:
       --script conformance/tools/tui_parity_script.txt
       --cols 160 --rows 40 --theme light
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} light"
+    # #662: THE DETERMINISM PAIR FOR THE LIGHT AXIS — the one asymmetry the dark chain does not have.
+    # Every dark capture above is recorded twice and `--diff`ed, so before any dark frame is graded
+    # the job has proven THAT BINARY reproduces the same grid. The light capture had no re-record,
+    # so its frame was graded without ever being shown reproducible — this axis was the one place a
+    # `--diff` row could have been capture noise and nothing would have said so.
+    #
+    # `--diff` pairs on the palette axis (`tui_parity_gate.py:3507-3511` refuses a theme mismatch),
+    # so the second recording has to carry `--theme light` too; pairing it with a dark capture is a
+    # refusal, not a comparison. Cost is real but small, and measured rather than guessed: on job
+    # 302133 (2026-11-30) a full capture session is 0.96 s mean / 1.78 s max across 32 sessions,
+    # so this buys the same precondition the dark chain has for about a second.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40-light/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt
+      --cols 160 --rows 40 --theme light
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} light (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-160x40-light/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40-light/capture-b" | tee /tmp/capture-repro-light.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-light.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-light.txt'
     # The assertion. Three separate ways this could be a lie, each checked: the manifest must NAME
     # the table it claims to have recorded (a capture that says light but painted dark is the exact
     # failure this axis exists to make impossible), the settled frame must carry colour at all (a
