@@ -4897,7 +4897,54 @@ impl Agent {
             // #612 Stage 3: offer the graph's ready subtasks to a worker pool. Returns before
             // touching the pool unless the pilot is on AND the deprecated size parse is above its
             // default of 1, so the single-worker path is the one that ran before this line existed.
-            self.run_graph_pool();
+            // #723 (d): the pool's report now reaches THIS turn. `run_ready` drains the frontier
+            // in successive rounds, so a serialised chain of writers can keep it busy for the whole
+            // turn while the parent's own footer reads as if the parent were working. What the
+            // parent needs is the two facts the report carries: how many rows are still open
+            // (`pending`) and how many ended `Exhausted` — a failed subtask it must re-plan around.
+            if let Some(report) = self.run_graph_pool() {
+                if report.pending > 0 || report.exhausted > 0 {
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "graph subtasks: {} finished, {} failed, {} still open — waiting",
+                            report.done, report.exhausted, report.pending
+                        ));
+                    }
+                }
+                // A failed row is the parent's to act on: one line in its context, so its next
+                // request sees the failure without the operator having to press ^K and ask.
+                if report.exhausted > 0 {
+                    // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
+                    // nothing it can act on; "todo-x: ended on its read budget" tells it the brief
+                    // asked for more reading than the budget allows, which is what a re-plan needs.
+                    let failed: Vec<String> = report
+                        .tasks
+                        .iter()
+                        .filter(|task| {
+                            task.outcome == Some(jack_graph::workers::Outcome::Exhausted)
+                        })
+                        .map(
+                            |task| match report.reasons.iter().find(|(id, _)| *id == task.id) {
+                                Some((_, why)) => format!("{}: {}", task.id, why.trim()),
+                                None => task.id.clone(),
+                            },
+                        )
+                        .collect();
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{} graph subtask(s) ended without completing: {}. Re-plan: do the \
+                                 work yourself, or decompose it again with a brief that fits the \
+                                 budget.",
+                                failed.len(),
+                                failed.join("; ")
+                            ),
+                        }],
+                        is_meta: true,
+                    });
+                }
+            }
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
@@ -8996,6 +9043,36 @@ impl Agent {
 
     /// #378: whether the loop should now ask the child for its report in words — after
     /// [`crate::read_budget::REFUSAL_LIMIT`] refused calls in one budget window, once per window.
+    /// #723 (a): whether this run spent its read budget and never wrote anything.
+    ///
+    /// The pool and the lead have to tell "a subtask that produced work" from "a subtask that only
+    /// read until the harness stopped allowing it". The second used to be recorded `Done`, which is
+    /// how a lane could look busy for 35 minutes with no edit to show for it. Three facts, all
+    /// required, so this can never fire on a child that was merely stopped early:
+    ///
+    /// * it is a **child** — a lead is never gated by this budget at all;
+    /// * it **holds a write tool** — an `Explore`/`Plan` child cannot edit, so "no edit" says
+    ///   nothing about it (the same guard `read_budget_refusal` applies);
+    /// * the budget actually **refused** at least one call, and the transcript contains **zero**
+    ///   edits. A child that edited and then read a lot is a normal run.
+    #[must_use]
+    pub fn exhausted_without_edits(&self, result: &RunResult) -> bool {
+        self.config.agent_id.is_some()
+            && crate::read_budget::has_write_tool(&self.tools)
+            && self.read_budget_refusals.load(Ordering::Relaxed) > 0
+            && crate::read_budget::write_calls(&result.messages) == 0
+    }
+
+    /// The note prepended to that run's report, naming the budget and what it never did. Written as
+    /// one line so it survives `ReportFold` and reads first.
+    #[must_use]
+    pub fn read_budget_exhausted_note(&self, result: &RunResult) -> String {
+        format!(
+            "subagent ended on its read budget: {} read-only calls with no edit, so it produced no              change. Its report below is what it found, not what it did.",
+            crate::read_budget::reads_since_edit(&result.messages)
+        )
+    }
+
     fn read_budget_should_report(&self) -> bool {
         if self.config.agent_id.is_none()
             || self.read_budget_refusals.load(Ordering::Relaxed)

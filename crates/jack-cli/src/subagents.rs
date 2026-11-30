@@ -1417,7 +1417,14 @@ pub fn agent_tool_runner(
                 let output = handle.block_on(shared.spawn(spec));
                 let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match jack_core::graph_workers::failure_for(output.is_error) {
-                    Some(failure) => jack_core::graph_workers::SubtaskRun::failed(failure, wall_ms),
+                    // #723 (a): carry the reason. `SubtaskRun::failed` drops `output.content`, so a
+                    // child that ended on its read budget reached the parent as a bare `Exhausted`
+                    // row with nothing saying why. The child's exit already put the reason there.
+                    Some(failure) => jack_core::graph_workers::SubtaskRun::failed_with(
+                        output.content,
+                        failure,
+                        wall_ms,
+                    ),
                     None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
                 }
             },

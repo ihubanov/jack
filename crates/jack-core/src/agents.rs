@@ -2531,10 +2531,19 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         };
         match run {
             Ok(result) => {
+                // #723 (a): a child that spent its read budget and never wrote anything produced no
+                // change. It used to be recorded `Completed` with `is_error: false`, so the graph
+                // retired its row `Done` and the parent read "done" for work nobody did — the lane
+                // in #723 looked busy for 35 minutes on exactly this. The verdict is decided HERE,
+                // before `child` is moved into `spawned.record` below.
+                let exhausted = child.exhausted_without_edits(&result);
+                let exhausted_note = exhausted.then(|| child.read_budget_exhausted_note(&result));
                 self.finish_task(
                     &agent_id,
                     if cancelled {
                         crate::tasks::TaskStatus::Cancelled
+                    } else if exhausted {
+                        crate::tasks::TaskStatus::Failed
                     } else {
                         crate::tasks::TaskStatus::Completed
                     },
@@ -2585,11 +2594,18 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                         None => report,
                     }
                 };
+                // The note reads FIRST, so the lead cannot mistake the findings below for work
+                // that was done. `is_error` is what makes the pool exhaust the row rather than
+                // retire it `Done` — the same path a failed run takes.
+                let content = match exhausted_note {
+                    Some(note) => format!("{note}\n\n{content}"),
+                    None => content,
+                };
                 ToolOutput {
                     content,
                     blocks: None,
                     transcript: None,
-                    is_error: false,
+                    is_error: exhausted,
                     outcome: None,
                 }
             }

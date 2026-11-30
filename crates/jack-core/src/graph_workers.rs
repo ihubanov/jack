@@ -89,9 +89,11 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
 /// `claims_dir` is where the CAS files live; `execute` runs one subtask and reports what it spent.
 /// A round is the set of ready subtasks that may safely share one checkout: any number of readers,
 /// plus at most one non-isolated writer. When the frontier needs more than one round — three writers
-/// in one turn — they run in succession, so every ready row is still executed in this call. Each row
-/// is offered at most once per call; whether to call this at all is the graph pilot's switch, checked
-/// by [`pool_workers`].
+/// at one non-isolated slot are three rounds — **one round runs per call** and the rest are reported
+/// in [`RunReport::pending`] for the caller's next turn (#723 d). That is deliberate: draining the
+/// frontier here is what blocked a parent for 17/46/37 minutes inside a single turn while its footer
+/// said it was working. Each row is offered at most once per call; whether to call this at all is
+/// the graph pilot's switch, checked by [`pool_workers`].
 ///
 /// # Errors
 ///
@@ -120,53 +122,44 @@ where
     // offering another is how two writers could still collide: a worker count is only a ceiling, and
     // `Pool` hands every worker the whole slice to CAS-claim from. So the round is what goes in.
     //
-    // A frontier can need more than one round — three writers at width one are three rounds — and
-    // every row must still be executed in this call, because the caller runs the pool once per turn
-    // and a row left behind would wait for a turn that may never come. Each round is claimed and
-    // executed, then the graph is re-read so the completed rows are no longer ready.
-    let mut total = RunReport::default();
+    // #723 (d): exactly ONE round per call, and no loop. This used to keep offering the frontier
+    // until it was drained, which is the operator's report verbatim: serialised writers ran 17 min,
+    // then 46 min, then 37 min inside a single turn while the parent's footer read "Writing" and
+    // the parent never got to see what the first round produced. A `Transient` retry made it worse —
+    // the row returns to `Open`, so the old loop re-offered a frontier it had already run.
+    //
+    // Ending after one round is what lets the parent resume when a subtask ends: the caller invokes
+    // the pool once per request it assembles, so the next round is offered on the parent's NEXT
+    // turn. `pending` below says how many rows are left, so a row this call did not reach is
+    // visible to the caller rather than stranded. The width invariants are untouched: the round is
+    // still sized and offered by `safe_round`, so at most one non-isolated writer runs at once.
+    //
     // Each subtask is offered at most ONCE per call. A `Transient` failure returns its row to `Open`
-    // (`retry_state_for`) and `ready_subtasks` filters only `Done` / `Exhausted`, so re-reading the
-    // graph would offer that same row again — spinning until it happened to succeed. The pool's own
-    // contract is that a row is never re-run inside one run, so the frontier is filtered here rather
-    // than trusted to come back smaller.
-    let mut attempted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    loop {
-        let graph = journal.replay()?;
-        let ready_now: Vec<String> = ready_subtasks(&graph)
-            .into_iter()
-            .filter(|id| !attempted.contains(id))
-            .collect();
-        if ready_now.is_empty() {
-            break;
-        }
-        let round = safe_round(&graph, &ready_now);
-        if round.is_empty() {
-            // Nothing can be offered this round; the remaining rows wait for a later frontier.
-            break;
-        }
+    // (`retry_state_for`) and `ready_subtasks` filters only `Done` / `Exhausted`, so a second round
+    // in this call would offer that same row again — spinning until it happened to succeed. One
+    // round per call makes that impossible by construction rather than by filtering.
+    let graph = journal.replay()?;
+    let ready_now = ready_subtasks(&graph);
+    let round = safe_round(&graph, &ready_now);
+    let total = if round.is_empty() {
+        // Every ready row is already held by another worker; the frontier waits, it is not lost.
+        RunReport::default()
+    } else {
         // `max(1)` on both sides: `clamp` PANICS when its upper bound is below its lower one, and a
         // cap of zero is a configuration mistake, not a reason to abort a turn.
         let width = round.len().clamp(1, max_width().max(1));
-        let report = Pool::new(&claims, journal)
+        Pool::new(&claims, journal)
             .with_workers(width)
-            .run(&round, &execute)?;
-        total.claimed += report.claimed;
-        total.done += report.done;
-        total.retried += report.retried;
-        total.exhausted += report.exhausted;
-        total.already_claimed += report.already_claimed;
-        total.lost += report.lost;
-        total.swept += report.swept;
-        total.max_width_used = total.max_width_used.max(report.max_width_used);
-        total.tasks.extend(report.tasks);
-        // A round that claimed nothing would re-read the same frontier forever.
-        if report.claimed == 0 {
-            break;
-        }
-        attempted.extend(round);
-    }
-    Ok(total)
+            .run(&round, &execute)?
+    };
+    // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
+    // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
+    // is still open. This is the number a renderer puts in "waiting on N subtasks", and what tells a
+    // caller that this turn did not finish the work.
+    Ok(RunReport {
+        pending: ready_subtasks(&journal.replay()?).len(),
+        ..total
+    })
 }
 
 /// The width this round should run at: the round's size, bounded by `cap` (#609).
@@ -401,6 +394,25 @@ impl SubtaskRun {
         }
     }
 
+    /// A failed run that also explains itself: the pool's class plus the text the parent reads.
+    ///
+    /// #723 (a): [`Self::failed`] leaves `content` empty, so a subtask that ended on its read
+    /// budget reached the parent as a bare `Exhausted` row with no reason. The issue's Expected
+    /// list asks for the failure **with the reason**, and the reason is exactly what the child's
+    /// exit already put in its `ToolOutput`.
+    #[must_use]
+    pub fn failed_with(content: impl Into<String>, failure: Failure, wall_ms: u64) -> Self {
+        Self {
+            content: content.into(),
+            failure: Some(failure),
+            spent: Spent {
+                steps: 1,
+                wall_ms,
+                ..Spent::default()
+            },
+        }
+    }
+
     /// A failed run, classed as the pool should treat it.
     #[must_use]
     pub fn failed(failure: Failure, wall_ms: u64) -> Self {
@@ -443,11 +455,22 @@ pub fn failure_for(is_error: bool) -> Option<Failure> {
 /// observations are named, in a stable order, so the same subtask builds the same prompt twice.
 #[must_use]
 pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
-    let summary = graph
-        .node(id)
-        .and_then(|node| node.fields.get("summary"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(id);
+    // #723 (c): the task text comes from `summary` **or** `content`. A `todo-` subtask is
+    // journalled by `TodoWrite` under `content` (see `jack_tools::todo`), while a planner
+    // decomposition uses `summary`. Reading only `summary` fell through to the opaque id for every
+    // todo-derived row, so a child's whole brief was `todo-07df2ad4741f1d8a-0` — one real subtask
+    // grepped its parent's transcript to discover what it had been asked to do. Both writers are
+    // first-class, so the task text is whichever field the node actually carries, and only a node
+    // carrying neither reads as its id.
+    let summary = graph.node(id).map_or_else(
+        || id.to_string(),
+        |node| {
+            ["summary", "content"]
+                .iter()
+                .find_map(|key| node.fields.get(*key).and_then(serde_json::Value::as_str))
+                .map_or_else(|| id.to_string(), str::to_string)
+        },
+    );
     let mut derived: Vec<String> = graph
         .edges()
         .iter()
@@ -465,6 +488,21 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
         }
     }
     prompt
+}
+
+/// Whether `text` is the placeholder a **promoted** run hands back instead of an answer.
+///
+/// A pooled subtask is dispatched through the session's own child runner, and that runner promotes
+/// a foreground spawn that outlives its budget (`with_auto_background`, #576). So the "report" a
+/// subtask can be handed back is [`crate::promotion::promoted_text`], whose whole message is *"the
+/// work continues without you, wait for the report"* — the opposite of a result.
+///
+/// Matched on the marker alone, never on the words around it: [`crate::promotion::hint_text`] is a
+/// display-only notice that says much the same thing and deliberately does **not** carry the marker
+/// (`promotion`'s own test pins that), so a hint can never be mistaken for a hand-off.
+#[must_use]
+pub fn is_promoted_placeholder(text: &str) -> bool {
+    text.contains(crate::promotion::PROMOTED_MARKER)
 }
 
 /// Record a subtask's result as an observation node it `yields`.
@@ -527,7 +565,16 @@ pub fn run_graph_workers(
     // Returning an empty report here instead would leave the row unclaimed, which is a different
     // thing from "run it on one worker" — and it is the caller (`agent.rs`, via `pool_workers`)
     // that decides whether a frontier goes through the loop's own inference or through a pool.
-    run_ready(journal, claims_dir, |id| {
+    // #723 (a): the reason a row failed, carried out of the executor closure.
+    //
+    // The pool's own vocabulary is `(Outcome, Spent)` — a state and a cost — so a failure reaches
+    // the parent as "this row is Exhausted" and nothing else. The issue asks for the failure **with
+    // the reason** ("read budget"), and the only place that reason exists is the child's own
+    // `SubtaskRun::content`, which is consumed right here. It cannot ride `Spent`, and writing it as
+    // an `Observation` would be exactly defect (b) in reverse — a successor deriving findings from a
+    // task that produced none. So it is collected beside the run and merged into the report.
+    let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut report = run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
         // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
         // that starts after an earlier one finished must see the observations the earlier round
@@ -552,7 +599,27 @@ pub fn run_graph_workers(
             .wall_ms
             .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if let Some(failure) = run.failure {
+            if !run.content.trim().is_empty() {
+                reasons
+                    .lock()
+                    .map(|mut held| held.push((id.to_string(), run.content.clone())))
+                    .ok();
+            }
             return Err(failure);
+        }
+        // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
+        // says the work is still going and its report will arrive on another channel. Recording
+        // that as this row's result is the defect: the pool would retire the row `Done` on text
+        // that explicitly is not one, and a successor deriving from it would read "moved to the
+        // background" as a finding.
+        //
+        // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
+        // dispatch the same subtask again while the promoted child is still running it — the one
+        // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
+        // interest in it without claiming the work failed, and leaves the row's state visible to
+        // the parent, which is what #723's item 1 asks for.
+        if is_promoted_placeholder(&run.content) {
+            return Err(Failure::Hard);
         }
         // Record what the sub-agent produced as an observation the next subtask can derive from.
         append_observation(journal, id, &run.content, wall_ms);
@@ -563,7 +630,9 @@ pub fn run_graph_workers(
             cost_micros: run.spent.cost_micros,
             wall_ms,
         })
-    })
+    })?;
+    report.reasons = reasons.into_inner().unwrap_or_default();
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -671,7 +740,12 @@ mod tests {
     }
 
     #[test]
-    fn one_worker_executes_every_ready_row_once() {
+    fn one_worker_executes_every_ready_row_exactly_once_across_rounds() {
+        // #723 (d): "every ready row in ONE pass" is the behaviour that was removed. Two rows that
+        // declare no write set are undetermined, so `safe_round` admits exactly one per round; the
+        // old loop then re-offered the frontier until it drained, and that is what held a parent for
+        // hours behind serialised children. The property this test exists for -- each row runs
+        // EXACTLY ONCE -- still holds; it now holds across successive calls.
         let dir = scratch("one");
         let journal = Journal::new(dir.join("g.ndjson"));
         for event in [
@@ -698,7 +772,7 @@ mod tests {
         }
 
         let calls: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
-        let report = run_ready(&journal, dir.join("claims"), |id| {
+        let execute = |id: &str| {
             *calls
                 .lock()
                 .expect("lock")
@@ -708,21 +782,48 @@ mod tests {
                 steps: 1,
                 ..Spent::default()
             })
-        })
-        .expect("no store fault");
+        };
+        let first = run_ready(&journal, dir.join("claims"), execute).expect("no store fault");
+        assert_eq!(
+            first.claimed, 1,
+            "silence is not independence: one undeclared row per round"
+        );
+        assert_eq!(first.done, 1);
+        assert_eq!(
+            first.pending, 1,
+            "and the parent is told one row is still open"
+        );
 
-        assert_eq!(report.claimed, 2, "one worker claims both rows in its pass");
-        assert_eq!(report.done, 2);
+        let second = run_ready(&journal, dir.join("claims"), execute).expect("no store fault");
+        assert_eq!(
+            second.claimed, 1,
+            "the next call retires the row the first left"
+        );
+        assert_eq!(
+            second.pending, 0,
+            "the frontier is empty once every row has had a turn"
+        );
+
         let calls = calls.into_inner().expect("lock");
         for id in ["a", "b"] {
-            assert_eq!(calls.get(id).copied().unwrap_or(0), 1, "{id} ran once");
+            assert_eq!(
+                calls.get(id).copied().unwrap_or(0),
+                1,
+                "{id} ran exactly once"
+            );
         }
-        assert_eq!(report.spent().steps, 2, "steps are the rows' sum");
         assert_eq!(
-            journal.replay().expect("replay").state("a"),
-            Some(NodeState::Done),
-            "a finished row is recorded done"
+            first.spent().steps + second.spent().steps,
+            2,
+            "steps are the rows' sum across the rounds"
         );
+        for id in ["a", "b"] {
+            assert_eq!(
+                journal.replay().expect("replay").state(id),
+                Some(NodeState::Done),
+                "{id} is recorded done"
+            );
+        }
     }
 
     #[test]
@@ -1411,6 +1512,65 @@ mod tests {
         );
     }
 
+    /// #723 (b): a promoted run's placeholder is not a result.
+    ///
+    /// The executor here returns exactly what the CLI builds when a foreground child outlives its
+    /// budget, so this drives the real text and the real marker rather than a stand-in string. The
+    /// row must not be `Done`, and — the half that actually corrupts a successor's prompt — no
+    /// observation may be written.
+    #[test]
+    fn a_promoted_placeholder_is_never_recorded_as_the_subtasks_result() {
+        let dir = scratch("promoted-placeholder");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({ "summary": "fix the parser" }),
+            })
+            .expect("append");
+        let placeholder = crate::promotion::promoted_text(
+            "spawn-1",
+            "graph subtask a",
+            std::time::Duration::from_secs(crate::promotion::PROMOTE_SECS),
+        );
+        assert!(
+            is_promoted_placeholder(&placeholder),
+            "the helper must recognise the text the CLI actually produces: {placeholder}"
+        );
+
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            SubtaskRun::done(placeholder.clone(), 9)
+        })
+        .expect("a promoted row is not a pool error");
+
+        assert_eq!(report.done, 0, "a placeholder never retires the row Done");
+        assert_eq!(
+            report.exhausted, 1,
+            "the row is ended, with a state the parent can see"
+        );
+        let graph = journal.replay().expect("replay");
+        assert_ne!(
+            graph.state("a"),
+            Some(NodeState::Done),
+            "the row must not read as finished"
+        );
+        assert_eq!(
+            graph.state("a"),
+            Some(NodeState::Exhausted),
+            "and it is offered to the pool no more, since the child is still running it"
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .filter(|node| node.kind == NodeKind::Observation)
+                .count(),
+            0,
+            "the placeholder is never stored as a result a successor could derive from"
+        );
+    }
+
     #[test]
     fn a_failed_sub_agent_exhausts_its_row_and_writes_no_observation() {
         let dir = scratch("pooled-fail");
@@ -1558,17 +1718,37 @@ mod tests {
         // Watch the peak concurrency from inside each execution, so the claim "no two writers were
         // ever in flight together" is measured where it matters rather than inferred from a count.
         let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let narrow = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+        let execute = |_id: &str, _prompt: &str, _declared: Option<Vec<String>>| {
             let now = live.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(20));
             live.fetch_sub(1, Ordering::SeqCst);
             SubtaskRun::done("done", 1)
-        })
-        .expect("no store fault");
+        };
+        // #723 (d): one round per call, so the three serialised writers take three CALLS — which is
+        // exactly the parent-resumes behaviour under test. The old loop drained all three here and
+        // held the caller for the whole chain; the assertion that they all still run is kept, and
+        // `pending` must count down as each call retires one row.
+        let mut narrow =
+            run_graph_workers(&journal, dir.join("claims"), execute).expect("no store fault");
+        assert_eq!(narrow.done, 1, "one round ran, not the whole frontier");
         assert_eq!(
-            narrow.done, 3,
-            "all three writers still ran — in successive rounds, not at once"
+            narrow.pending, 2,
+            "and the parent is TOLD two rows are still open"
+        );
+        for (call, expected_done) in [(2, 2), (3, 3)] {
+            let more =
+                run_graph_workers(&journal, dir.join("claims"), execute).expect("no store fault");
+            narrow.done += more.done;
+            narrow.pending = more.pending;
+            assert_eq!(
+                narrow.done, expected_done,
+                "call {call} retires one more writer"
+            );
+        }
+        assert_eq!(
+            narrow.pending, 0,
+            "the frontier is empty once every row has had its turn"
         );
         assert_eq!(
             narrow.max_width_used, 1,

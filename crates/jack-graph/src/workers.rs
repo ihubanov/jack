@@ -352,6 +352,21 @@ pub struct RunReport {
     /// Every subtask this run was offered, one row each, sorted by id — including the ones it
     /// never executed, so a caller can see a refusal as a row rather than as a missing one.
     pub tasks: Vec<TaskReport>,
+    /// Why each failed row failed, as `(subtask id, the executor's own words)` (#723 a).
+    ///
+    /// The tally says *that* a row ended `Exhausted`; this says **why**, which is what the issue
+    /// asks the parent to see ("failed, reason: read budget"). It cannot ride [`Spent`] — that is a
+    /// cost, not a cause — and it must not be written as an `Observation`, which is the opposite
+    /// defect: a successor deriving findings from a task that produced none.
+    pub reasons: Vec<(String, String)>,
+    /// Ready subtasks still open when this call returned (#723 d).
+    ///
+    /// A frontier can need more than one round, and the caller runs the pool once per turn, so a
+    /// non-zero value here is the exact number the parent is still **waiting on** — the fact that
+    /// lets a renderer say "parent waiting on N subtasks" instead of showing the parent as if it
+    /// were doing the work. It is read from the graph after the last round rather than assumed, so
+    /// a row another writer holds is counted like any other open one.
+    pub pending: usize,
 }
 
 impl RunReport {

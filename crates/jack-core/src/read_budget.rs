@@ -222,6 +222,20 @@ pub(crate) fn reads_since_edit(messages: &[Message]) -> usize {
     reads
 }
 
+/// How many **edits** the whole transcript holds. Unlike [`reads_since_edit`] this never resets:
+/// it is the run's total, which is what tells "it never wrote anything" apart from "it wrote once and
+/// then read a lot".
+///
+/// #723 (a): a child that ends on its read budget with **zero** edits produced nothing, and the
+/// graph must not record that as a finished subtask.
+pub(crate) fn write_calls(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if is_write_call(name)))
+        .count()
+}
+
 /// Whether this tool call only inspects the workspace — the budget's unit.
 pub(crate) fn is_read_only_call(name: &str, input: &Value) -> bool {
     if READ_ONLY_TOOLS.contains(&name) {
