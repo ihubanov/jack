@@ -81,6 +81,18 @@ else
 fi
 
 echo
+echo "== harbor-smoke self-test: the reader and the judge agree on harbor's own layout"
+# #728: the activation gate proved the switches reach a process THIS repo starts. The same claim
+# one layer down -- that they reach jack inside a harbor container, from the installed prefix --
+# needs its own reader, and that reader must reach the same verdict on the same bytes. This is the
+# seam between the two harnesses, so it is asserted rather than assumed.
+if python3 harbor_smoke.py --self-test >/dev/null; then
+  ok "harbor reader reads the teed frame and applies smoke._judge"
+else
+  fail "harbor_smoke.py is wrong (run: python3 harbor_smoke.py --self-test)"
+fi
+
+echo
 echo "== analysis self-test: repeats aggregate, invalid is excluded, absence is not zero"
 if python3 analysis.py --self-test >/dev/null; then
   ok "analysis reductions and validity rule"
@@ -120,11 +132,19 @@ echo "== render: every arm renders, and two renders are byte-identical"
 # renderer that emitted a different file each time would make "which arm was this" unknowable.
 tmp1="$(mktemp -d)"; tmp2="$(mktemp -d)"
 trap 'rm -rf "$tmp1" "$tmp2"' EXIT
-stub="$tmp1/jack-stub"
-printf '#!/bin/sh\nexit 0\n' > "$stub"; chmod +x "$stub"
+# A stub PREFIX, not a stub binary. #728 replaced the single-file mount with the installed bundle
+# tree the #698 run scored, and render_jobs.py refuses a prefix without bin/jack and bin/sage-gui
+# so a brainless mount cannot be rendered at all. The stub is therefore shaped like a real install,
+# or this check would be asserting the refusal instead of the render.
+stub_prefix="$tmp1/prefix"
+mkdir -p "$stub_prefix/bin" "$stub_prefix/lib/jack"
+for b in jack sage-gui; do
+  printf '#!/bin/sh\nexit 0\n' > "$stub_prefix/bin/$b"; chmod +x "$stub_prefix/bin/$b"
+done
+: > "$stub_prefix/lib/jack/hunch.pyz"
 rendered=0
 for d in "$tmp1/out" "$tmp2/out"; do
-  if python3 render_jobs.py --binary "$stub" --jobs-dir /tmp/jobs --out "$d" >/dev/null; then
+  if python3 render_jobs.py --prefix "$stub_prefix" --jobs-dir /tmp/jobs --out "$d" >/dev/null; then
     rendered=$((rendered + 1))
   fi
 done

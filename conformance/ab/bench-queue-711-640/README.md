@@ -94,38 +94,65 @@ nothing", the opposite of what happened.
 | file | role |
 | --- | --- |
 | `arms.py` | the arm definitions, the judging pairs, and where each set's evidence lives |
-| `render_jobs.py` | renders one harbor yaml per arm from `arms.py` |
+| `render_jobs.py` | renders one harbor yaml per arm from `arms.py`, mounting an installed prefix |
+| `install_bench_prefix.sh` | installs a CI bundle into a prefix on the bench host, then pins + health-checks it |
 | `smoke.py` | the activation gate; 2-3 trials per arm, fails on an inert or leaking arm |
+| `harbor_smoke.py` | the same gate one layer down: 2 trials per arm THROUGH harbor, from the prefix |
 | `analysis.py` | per-arm per-task counts, repeats aggregated, seeded paired CI |
-| `gate.sh` | CI: proves all of the above still works, with no binary and no model |
+| `gate.sh` | CI: proves all of the above still works, with no binary, prefix or model |
 | `../jobs/` | where `render_jobs.py` writes the yamls (generated, not committed) |
 
 ## Running it
 
-**1. Render the yamls.** Both the binary and its sha256 are required arguments: the artifact under
-test does not exist until `#698` finishes, and a yaml carrying a plausible-looking hash would be
-worse than one carrying none.
+**0. Install the prefix.** The arm must see the same artifact `#698` scored: the CI linux-x64
+bundle installed into a prefix inside a linux/amd64 container, so `jack` sits beside `sage-gui`
+(the managed memory node) and `hunch.pyz` (the library judge). A single bind-mounted binary is
+what `#728` exists to stop — both arms would run brainless, and the companion's S2 memory duty and
+the verify gate both touch memory, so that would measure a different system.
+
+```sh
+# on the bench host
+conformance/ab/bench-queue-711-640/install_bench_prefix.sh \
+    --ci-job 304765 \
+    --prefix ~/jack592/prefix-<sha256>
+```
+
+It refuses a bundle that carries no `install.sh` (a binary-only artifact cannot make a prefix) and
+runs the bundle's own `bundle-pin-check.sh` / `bundle-health-check.sh` against the result, so a
+tree that installed but cannot answer is caught here rather than at trial time.
+
+**1. Render the yamls.** The prefix is a required argument and is checked: a directory without
+`bin/jack` and `bin/sage-gui` is refused, because that is the brainless mount in another spelling.
 
 ```sh
 python3 render_jobs.py \
-    --binary ~/Documents/jack698/binaries/jack-<sha>\<sha256> \
-    --jobs-dir ~/Documents/jack698/tb/jobs \
+    --prefix ~/jack592/prefix-<sha256> \
+    --jobs-dir ~/jack592/tb/jobs \
     --out ../jobs
 ```
 
 It prints the exact `harbor run` line for each arm. **The supervisor launches; this directory
 never does.**
 
-**2. Pass the activation gate before spending a block.** On the Jetson, where a binary and an
-endpoint exist:
+**2. Pass the two activation gates before spending a block.** The first proves the switches reach a
+process; the second proves the arm keys and the prefix reach jack *inside a harbor container* and
+that the counters still arrive on the trial's terminal frame:
 
 ```sh
+# (a) the switches reach a process -- on the Jetson, where a live binary and an endpoint exist
 python3 smoke.py --set 711 --jack ~/Documents/.../target/debug/jack --trials 2
 python3 smoke.py --set 640 --jack ... --trials 3
+
+# (b) the keys and the prefix reach jack inside harbor -- on the bench host
+python3 harbor_smoke.py --set 711 \
+    --prefix ~/jack592/prefix-<sha256> \
+    --jobs-dir ~/jack592/tb/smoke-jobs \
+    --task build-cython-ext
 ```
 
 Exit `0` is ACTIVE. Exit `3` is INCONCLUSIVE and names which arm failed and why — inert (ON never
-fired) or leaking (OFF moved, so the arms differ by more than the switch).
+fired) or leaking (OFF moved, so the arms differ by more than the switch). `harbor_smoke.py` applies
+`smoke._judge`, the same rule, so the two harnesses cannot disagree about the same bytes.
 
 **3. Score the queue.**
 
@@ -133,7 +160,7 @@ fired) or leaking (OFF moved, so the arms differ by more than the switch).
 python3 analysis.py --jobs-dir ~/Documents/jack698/tb/jobs --set 640
 ```
 
-Each of the three steps has a `--self-test` that needs no binary, no model and no harbor. Those
+Each script has a `--self-test` that needs no binary, no prefix, no model and no harbor. Those
 are what `gate.sh` runs in CI.
 
 ## The scoring rules this encodes

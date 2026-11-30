@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Install a CI-built jack bundle into a PREFIX on the bench host, then prove it with the bundle's
+# own pin and health checks (#728).
+#
+# Why this exists:
+#   The #711/#640 bench queue used to bind-mount one binary at /usr/local/bin/jack. The valid #698
+#   run did not: it installed the CI linux-x64 bundle into a prefix inside a linux/amd64 container,
+#   so `jack` sat beside `sage-gui` (the managed memory node) and `hunch.pyz` (the library judge),
+#   and bundle-pin-check / bundle-health-check passed against that tree. With only the binary both
+#   arms run without a node and without a judge -- not production, and not comparable to #698,
+#   because the companion's S2 memory duty and the verify gate both touch memory.
+#
+#   This script reproduces the #698 install the supervisor can run without hand steps. It is the
+#   "install the main build into a prefix" step the queue's render_jobs.py then mounts.
+#
+# What it does, in order:
+#   1. obtain the bundle (a local tarball, a URL, or a CI job id to fetch with glab/curl);
+#   2. verify its .sha256 sidecar when one came with it, and refuse on a mismatch;
+#   3. run the bundle's OWN install.sh inside a linux/amd64 container with the prefix bind-mounted
+#      at /usr/local -- the adapter's INSTALL_PREFIX (bench/tbench2-adapter/jack_agent.py:112);
+#   4. run bundle-pin-check.sh and bundle-health-check.sh against that prefix, IN the container,
+#      so a bundle that installed but cannot answer is caught here rather than at trial time;
+#   5. prove on the HOST that the prefix is a mountable tree (bin/jack + bin/sage-gui readable).
+#
+# Usage (on the bench host; this is the only host where the prefix lives):
+#   scripts/install_bench_prefix.sh --bundle ~/Downloads/jack-0.2.0-linux-x64.tar.gz \
+#                                   --prefix ~/jack592/prefix-<sha256>
+#   scripts/install_bench_prefix.sh --ci-job 304765 --prefix ~/jack592/prefix-<sha256>
+#   scripts/install_bench_prefix.sh --url https://.../jack-0.2.0-linux-x64.tar.gz --prefix DIR
+#
+# Env: DOCKER (default docker), JACK_BUNDLE_PLATFORM (default linux/amd64)
+# Exit: 0 prefix installed and both checks passed; 1 a named step failed; 2 usage.
+set -euo pipefail
+
+PROG=install_bench_prefix
+say()  { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+
+DOCKER="${DOCKER:-docker}"
+PLATFORM="${JACK_BUNDLE_PLATFORM:-linux/amd64}"
+BUNDLE=""; URL=""; CI_JOB=""; PREFIX=""; KEEP=0
+
+usage() {
+    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bundle)   [ $# -ge 2 ] || die "--bundle needs a path"; BUNDLE=$2; shift 2 ;;
+        --bundle=*) BUNDLE=${1#*=}; shift ;;
+        --url)      [ $# -ge 2 ] || die "--url needs a URL"; URL=$2; shift 2 ;;
+        --url=*)    URL=${1#*=}; shift ;;
+        --ci-job)   [ $# -ge 2 ] || die "--ci-job needs a job id"; CI_JOB=$2; shift 2 ;;
+        --ci-job=*) CI_JOB=${1#*=}; shift ;;
+        --prefix)   [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift 2 ;;
+        --prefix=*) PREFIX=${1#*=}; shift ;;
+        --keep)     KEEP=1; shift ;;
+        -h|--help)  usage ;;
+        *)          die "unknown argument '$1'" ;;
+    esac
+done
+
+[ -n "$PREFIX" ] || die "--prefix is required (the directory render_jobs.py will mount)"
+command -v "$DOCKER" >/dev/null 2>&1 || die "no '$DOCKER' on PATH -- the bundle is linux/amd64 and must install in a container"
+[ -n "$BUNDLE$URL$CI_JOB" ] || die "give one of --bundle, --url or --ci-job"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/jack-prefix.XXXXXX")"
+cleanup() { [ "$KEEP" -eq 1 ] || rm -rf "$work"; }
+trap cleanup EXIT
+
+# --- 1. obtain the bundle ------------------------------------------------------------------
+tarball=""
+if [ -n "$BUNDLE" ]; then
+    [ -f "$BUNDLE" ] || die "--bundle: no file at $BUNDLE"
+    tarball="$BUNDLE"
+elif [ -n "$URL" ]; then
+    tarball="$work/bundle.tar.gz"
+    say "fetching $URL"
+    curl -LsSf "$URL" -o "$tarball" || die "--url: download failed"
+elif [ -n "$CI_JOB" ]; then
+    # The CI `build` job publishes one artifact. `glab` is preferred because it carries the token;
+    # curl with a bare-url fallback keeps this usable on a host without glab.
+    tarball="$work/bundle.tar.gz"
+    say "fetching artifacts for CI job $CI_JOB"
+    if command -v glab >/dev/null 2>&1; then
+        glab api "projects/13/jobs/$CI_JOB/artifacts" > "$work/artifacts.zip" 2>/dev/null ||
+            die "--ci-job: glab could not fetch job $CI_JOB"
+        ( cd "$work" && unzip -qo artifacts.zip ) || die "--ci-job: could not unzip the artifact"
+        found="$(find "$work" -maxdepth 2 -name 'jack-*-linux-x64.tar.gz' | head -1)"
+        [ -n "$found" ] || die "--ci-job: the artifact carries no jack-*-linux-x64.tar.gz"
+        tarball="$found"
+    else
+        die "--ci-job: glab is not installed; use --url or --bundle instead"
+    fi
+fi
+
+# --- 2. verify the sidecar when present ----------------------------------------------------
+if [ -f "$tarball.sha256" ]; then
+    say "verifying $(basename "$tarball") against its .sha256"
+    ( cd "$(dirname "$tarball")" && shasum -a 256 -c "$(basename "$tarball").sha256" ) ||
+        die "sha256 MISMATCH -- the artifact is not the one its sidecar names"
+else
+    say "note: no .sha256 sidecar beside $(basename "$tarball"); provenance is unverified"
+fi
+
+# --- 3-4. install + prove, inside a linux/amd64 container ----------------------------------
+mkdir -p "$PREFIX"
+prefix_abs="$(cd "$PREFIX" && pwd)"
+say "installing into $prefix_abs (mounted at /usr/local)"
+
+# The container gets the bundle read-only at /bundle and the prefix writable at /usr/local.
+# install.sh's own pin checks run as part of the install; the two checks after it are what prove
+# the RESULT, which is the #698 acceptance ("bundle-pin-check / bundle-health-check PASS").
+"$DOCKER" run --rm \
+    --platform "$PLATFORM" \
+    -v "$(cd "$(dirname "$tarball")" && pwd)/$(basename "$tarball")":/bundle.tar.gz:ro \
+    -v "$prefix_abs":/usr/local \
+    -w /tmp \
+    debian:bookworm-slim \
+    bash -eu -c '
+        set -o pipefail
+        mkdir -p /tmp/bundle
+        tar -xzf /bundle.tar.gz -C /tmp/bundle
+        echo "install_bench_prefix: bundle members:"
+        ls -1 /tmp/bundle | sed "s/^/  /"
+        if [ ! -f /tmp/bundle/install.sh ]; then
+            echo "install_bench_prefix: FAIL: the bundle carries no install.sh; it is a'\
+' binary-only artifact and cannot produce a PREFIX (#728)" >&2
+            exit 1
+        fi
+        # The two skip knobs match the adapter own install command: no local embedder, no rerank.
+        JACK_EMBED_LOCAL=skip JACK_RERANK=skip sh /tmp/bundle/install.sh --prefix /usr/local
+        echo "install_bench_prefix: install.sh completed"
+
+        # Pin + health, from the bundle own ops/ copies, against the PREFIX just written.
+        rc=0
+        if [ -x /tmp/bundle/ops/bundle-pin-check.sh ]; then
+            PREFIX=/usr/local bash /tmp/bundle/ops/bundle-pin-check.sh || rc=1
+        else
+            echo "install_bench_prefix: FAIL: the bundle carries no ops/bundle-pin-check.sh" >&2
+            rc=1
+        fi
+        if [ -x /tmp/bundle/ops/bundle-health-check.sh ]; then
+            bash /tmp/bundle/ops/bundle-health-check.sh --prefix /usr/local || rc=1
+        else
+            echo "install_bench_prefix: FAIL: the bundle carries no ops/bundle-health-check.sh" >&2
+            rc=1
+        fi
+        exit "$rc"
+    ' || die "install or a bundle check FAILED inside the container (see above)"
+
+# --- 5. prove the HOST sees a mountable prefix ---------------------------------------------
+for rel in bin/jack bin/sage-gui lib/jack/hunch.pyz; do
+    if [ ! -e "$prefix_abs/$rel" ]; then
+        die "installed prefix is missing $rel -- the mount would be brainless"
+    fi
+done
+say "host prefix is a full bundle tree: bin/jack, bin/sage-gui, lib/jack/hunch.pyz"
+say "PASS: prefix ready at $prefix_abs"
+say "next: python3 conformance/ab/bench-queue-711-640/render_jobs.py --prefix $prefix_abs --jobs-dir <jobs> --out <out>"

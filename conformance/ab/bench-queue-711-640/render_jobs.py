@@ -8,20 +8,39 @@ and the resulting table would attribute that difference to the flag.
 
 So `arms.py` is the only place an arm is defined, and this file only formats it.
 
-Two things are deliberately NOT in source:
+## What is mounted, and why it is a PREFIX (#728)
 
-  * the binary and its sha256 -- the artifact under test does not exist until #698 finishes, and a
-    yaml carrying a plausible-looking hash would be worse than one carrying none;
+This used to bind-mount ONE file at `/usr/local/bin/jack`. That is not the artifact the #698 run
+scored: #698 installed the CI linux-x64 bundle into a prefix inside a linux/amd64 container, so
+`jack` sat beside `sage-gui`, `hunch.pyz` and the judge's own interpreter, and
+`bundle-pin-check`/`bundle-health-check` passed against that tree.
+
+With only the binary, both arms run without the managed memory node and the library judge. That is
+not production and not comparable to #698: the companion's S2 memory duty and the verify gate both
+touch memory, so a binary-only mount would measure a different system and call the difference a
+treatment effect.
+
+The mount target is `/usr/local` because that is the adapter's own `INSTALL_PREFIX`
+(`bench/tbench2-adapter/jack_agent.py:112`): the adapter looks for `jack` under
+`<prefix>/bin`, and the bundle's installer places it there. Mounting the prefix at that path is
+what makes the container see a *installed bundle* rather than one file.
+
+## What is deliberately NOT in source
+
+  * the prefix path -- the artifact under test does not exist until the CI `build` job finishes,
+    and a yaml carrying a plausible-looking path would be worse than one carrying none;
   * the jobs directory -- it is the operator's, and harbor writes results under it.
 
 Both are required arguments. That makes "ready to run" a command the supervisor runs rather than
 a file that looks ready and is stale.
 
     python3 render_jobs.py \
-        --binary ~/Documents/jack698/binaries/jack-<sha256> \
-        --sha256 <sha256> \
-        --jobs-dir ~/Documents/jack698/tb/jobs \
+        --prefix ~/jack592/prefix-<sha256> \
+        --jobs-dir ~/jack592/tb/jobs \
         --out ../jobs
+
+`--bundle-sha256` is optional provenance: it records which bundle produced the prefix, in the
+header comment where a launcher will see it, without being required.
 
 Writes one yaml per arm: `job-711-off.yaml`, `job-711-on.yaml`, `job-640-off.yaml`,
 `job-640-on.yaml`, `job-640-on-map.yaml`.
@@ -30,7 +49,6 @@ Writes one yaml per arm: `job-711-off.yaml`, `job-711-on.yaml`, `job-640-off.yam
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sys
 from pathlib import Path
 
@@ -56,6 +74,12 @@ CONCURRENT_TRIALS = 2
 MODEL_NAME = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
 MODEL_BASE_URL = "http://172.30.40.9:9510"
 
+#: Where the installed bundle is mounted INSIDE the container. This is the adapter's own
+#: `INSTALL_PREFIX` (bench/tbench2-adapter/jack_agent.py:112) -- the path the bundle's installer
+#: targets and the path the adapter resolves `jack` under. It is a constant for that reason, not a
+#: knob: mounting the prefix anywhere else would put the binaries where the adapter does not look.
+MOUNT_TARGET = "/usr/local"
+
 
 def task_names(path: Path = TASKS_FILE) -> list[str]:
     """The task names, in file order, skipping comments and blanks.
@@ -75,10 +99,16 @@ def task_names(path: Path = TASKS_FILE) -> list[str]:
     return names
 
 
-def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) -> str:
+def render(
+    set_name: str,
+    arm: str,
+    *,
+    prefix: str,
+    jobs_dir: str,
+    bundle_sha256: str | None = None,
+) -> str:
     """One job yaml. Every byte outside the env block is identical across every arm."""
     env = arms.arm_env(set_name, arm)
-    treatment = arms.ARMS[set_name][arm]
     set_note = {
         "711": "the four companion switches (S1-S4), moved whole",
         "640": "the reasoning agent, plus #721's name map on the third arm",
@@ -89,17 +119,23 @@ def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) 
         f"# Treatment: {set_note}.",
         f"# Env diff vs the OFF arm of this set: "
         f"{', '.join(sorted(arms.expected_diff(set_name, 'off', arm))) or '(none: this IS the control)'}",
-        f"# Binary sha256: {sha256}",
-        f"job_name: bench-{set_name}-{arm}",
-        f"jobs_dir: {jobs_dir}",
-        "agents:",
-        "  - name: jack",
-        '    import_path: "jack_agent:JackAgent"',
-        f'    model_name: "{MODEL_NAME}"',
-        f'    base_url: "{MODEL_BASE_URL}"',
-        "    model_api_format: openai_chat_completions",
-        "    model_api_key_name: JACK_API_KEY",
+        f"# Prefix mounted at {MOUNT_TARGET}: {prefix}",
     ]
+    if bundle_sha256:
+        lines.append(f"# Bundle sha256: {bundle_sha256}")
+    lines.extend(
+        [
+            f"job_name: bench-{set_name}-{arm}",
+            f"jobs_dir: {jobs_dir}",
+            "agents:",
+            "  - name: jack",
+            '    import_path: "jack_agent:JackAgent"',
+            f'    model_name: "{MODEL_NAME}"',
+            f'    base_url: "{MODEL_BASE_URL}"',
+            "    model_api_format: openai_chat_completions",
+            "    model_api_key_name: JACK_API_KEY",
+        ]
+    )
     if env:
         lines.append("    env:")
         lines.extend(arms.env_lines(env))
@@ -108,18 +144,6 @@ def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) 
         # yaml and, worse, invites an editor to "fill it in" with the shipped defaults -- which
         # would make the control something other than the shipped default.
         lines.append(f"    # control arm: no {set_name} treatment keys are set (see arms.py)")
-    if set_name == "640" and treatment:
-        # The one thing this yaml CANNOT carry, said where a launcher will see it.
-        lines.extend(
-            [
-                "    # The reasoning counters exist only on the `jack: reasoning: turn-summary`",
-                "    # line, which jack writes to its DEBUG sink -- and the sink is armed by",
-                "    # `--debug`/`--debug-file` (crates/jack-cli/src/main.rs), not by any env var.",
-                "    # The stock adapter passes neither flag, so a trial launched from this yaml",
-                "    # yields NO directive counts. Use smoke.py for the activation reading; a",
-                "    # scored run needs the adapter to add those two flags (see README.md).",
-            ]
-        )
     lines.extend(
         [
             "datasets:",
@@ -127,9 +151,13 @@ def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) 
             "environment:",
             "  type: docker",
             "  mounts:",
+            "    # The FULL installed bundle prefix, not one binary: jack has to sit beside",
+            "    # sage-gui (the managed memory node) and hunch.pyz (the library judge) or both",
+            "    # arms run brainless and are not comparable to #698. Read-only: the prefix is",
+            "    # installed on the host by install_bench_prefix.sh and never written in-trial.",
             "    - type: bind",
-            f"      source: {binary}",
-            "      target: /usr/local/bin/jack",
+            f"      source: {prefix}",
+            f"      target: {MOUNT_TARGET}",
             "      read_only: true",
             f"n_attempts: {REPEATS}",
             f"n_concurrent_trials: {CONCURRENT_TRIALS}",
@@ -139,43 +167,58 @@ def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) 
     return "\n".join(lines)
 
 
-def render_all(*, binary: str, sha256: str, jobs_dir: str) -> dict[str, str]:
+def render_all(
+    *, prefix: str, jobs_dir: str, bundle_sha256: str | None = None
+) -> dict[str, str]:
     """Every arm of every set, keyed by file name."""
     out: dict[str, str] = {}
     for set_name, set_arms in arms.ARMS.items():
         for arm in set_arms:
             name = f"job-{set_name}-{arm}.yaml"
             out[name] = render(
-                set_name, arm, binary=binary, sha256=sha256, jobs_dir=jobs_dir
+                set_name,
+                arm,
+                prefix=prefix,
+                jobs_dir=jobs_dir,
+                bundle_sha256=bundle_sha256,
             )
     return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--binary", required=True,
-                    help="path to the built jack binary on the launch host")
-    ap.add_argument("--sha256", default=None,
-                    help="its sha256 (default: computed from --binary)")
+    ap.add_argument(
+        "--prefix",
+        required=True,
+        help="an installed bundle prefix (jack + sage-gui + hunch.pyz), mounted at /usr/local",
+    )
+    ap.add_argument(
+        "--bundle-sha256",
+        default=None,
+        help="optional: sha256 of the bundle the prefix was installed from (provenance)",
+    )
     ap.add_argument("--jobs-dir", required=True, help="where harbor writes the trials")
     ap.add_argument("--out", required=True, help="directory to write the yamls into")
     args = ap.parse_args()
 
-    binary = Path(args.binary).expanduser()
-    if not binary.is_file():
-        raise SystemExit(f"--binary: no file at {binary}")
-    sha = args.sha256
-    if not sha:
-        digest = hashlib.sha256()
-        with binary.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        sha = digest.hexdigest()
+    prefix = Path(args.prefix).expanduser()
+    if not prefix.is_dir():
+        raise SystemExit(f"--prefix: no directory at {prefix}")
+    # Fail here rather than at trial time. A prefix without these is exactly the brainless
+    # configuration #728 exists to prevent, and the mount would succeed while the run was wrong.
+    missing = [name for name in ("bin/jack", "bin/sage-gui") if not (prefix / name).exists()]
+    if missing:
+        raise SystemExit(
+            f"--prefix: {prefix} is not an installed bundle; missing {', '.join(missing)}. "
+            f"Run install_bench_prefix.sh first."
+        )
 
     out_dir = Path(args.out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, text in render_all(
-        binary=str(binary), sha256=sha, jobs_dir=str(Path(args.jobs_dir).expanduser())
+        prefix=str(prefix),
+        jobs_dir=str(Path(args.jobs_dir).expanduser()),
+        bundle_sha256=args.bundle_sha256,
     ).items():
         (out_dir / name).write_text(text, encoding="utf-8")
         print(f"wrote {out_dir / name}")
