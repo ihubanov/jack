@@ -1,0 +1,5 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"chatcmpl-empty-725","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
+
+event: message_stop
+data: {"type":"message_stop"}

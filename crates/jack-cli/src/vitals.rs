@@ -117,6 +117,14 @@ pub enum Expectation {
     /// that ran and had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so
     /// the state is reported at startup rather than discovered on the first refused tool call.
     HookCommandsResolve,
+    /// The empty-stream rung's counters — #725 (a lane's turn ended on a stream carrying no content
+    /// and no stop reason, several times in one night, and nothing put a number on it).
+    ///
+    /// The loop already discarded such a stream and asked once more (#543's §4.4 rung, #686's empty
+    /// reply); what was missing was the COUNT, so a stall could recur unnoticed. Like
+    /// [`Self::DenseTierEngaged`] and [`Self::LanguageDrift`], the evidence is the session's own live
+    /// counters: a fresh `jack vitals` process has no session and SKIPs.
+    EmptyStream,
     /// The memory switch is the one the operator set — #726.
     ///
     /// The miss this exists for is an absence read as a fault: a sandbox that forbids Jack's SAGE
@@ -143,6 +151,7 @@ impl Expectation {
             Self::DenseTierEngaged => "dense-tier-engaged",
             Self::LanguageDrift => "language-drift",
             Self::HookCommandsResolve => "hook-commands-resolve",
+            Self::EmptyStream => "empty-stream",
             Self::MemoryMode => "memory-mode",
         }
     }
@@ -178,6 +187,9 @@ impl Expectation {
             }
             Self::HookCommandsResolve => {
                 "every configured hook command resolves to a runnable file (#715)"
+            }
+            Self::EmptyStream => {
+                "an empty stream is discarded and retried, and the counts are visible (#725)"
             }
             Self::MemoryMode => {
                 "the memory tier is the one JACK_MEMORY selects, and an absent tier is by \
@@ -226,6 +238,11 @@ impl Expectation {
             Self::HookCommandsResolve => Some(
                 "install the plugin payload that ships the missing script, or correct the \
                  plugin-root path in the hook command",
+            ),
+            Self::EmptyStream => Some(
+                "a stranded count means a turn ended with no answer: check the model routing \
+                 (JACK_MODEL / the gateway) and re-read the `empty-turn … action=end` debug line for \
+                 the cause it named",
             ),
             Self::MemoryMode => Some(
                 "set JACK_MEMORY to managed, remote or off — an unreadable value keeps memory \
@@ -392,6 +409,7 @@ pub fn run_all() -> Vec<Check> {
         check_dense_tier_engaged(),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
+        check_empty_stream(),
         check_memory_mode(),
     ]
 }
@@ -1547,6 +1565,49 @@ fn dense_tier_engaged(
 /// has no session and SKIPs.
 fn check_language_drift() -> Check {
     language_drift(jack_core::language_guard::live_stats())
+}
+
+/// #725: the empty-stream row — retries spent, and turns stranded by an equally empty retry.
+fn check_empty_stream() -> Check {
+    empty_stream_row(jack_core::empty_stream::live_stats())
+}
+
+/// The pure core of [`check_empty_stream`]: no process handle, so every arm is testable.
+fn empty_stream_row(stats: Option<jack_core::empty_stream::EmptyStreamStats>) -> Check {
+    let expectation = Expectation::EmptyStream;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed an agent, so there are no counters to read; the \
+             row speaks inside a run",
+        );
+    };
+    // The counters in the module's own `--debug` line shape, so this row and the exit line are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if stats.stranded > 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "{} turn(s) ended on an empty stream — no content and no usable answer: {counters}",
+                stats.stranded
+            ),
+        );
+    }
+    if stats.retries > 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} empty stream(s) were discarded and retried, and the retry answered: {counters}",
+                stats.retries
+            ),
+        );
+    }
+    // No retry at all is a measured pass: the rung never had to fire.
+    Check::pass(
+        expectation,
+        format!("no empty stream this session: {counters}"),
+    )
 }
 
 /// The pure core of [`check_language_drift`]: no process handle, so every arm is testable.

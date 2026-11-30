@@ -3912,6 +3912,9 @@ pub async fn run_interactive(
     // single — and `debug::log` is a no-op without `--debug`, so nothing here pays for a line
     // nobody can see.
     dense_exit.emit_once(dense_exit_store.dense_exit_summary());
+    // #725: the empty-stream counts at the interactive session's exit. The other two drivers write
+    // the same line, so a lane stalled in the TUI leaves the same evidence as one stalled in `-p`.
+    jack_core::empty_stream::emit_session_exit(agent.empty_stream_stats());
     ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
 }
 

@@ -119,6 +119,10 @@
         },
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
@@ -192,6 +196,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -544,6 +552,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1007,6 +1019,10 @@
         },
         {
           "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
@@ -1095,6 +1111,10 @@
         },
         {
           "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
@@ -1120,6 +1140,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -1252,6 +1276,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1940,6 +1968,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

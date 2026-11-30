@@ -7674,6 +7674,19 @@ fn apply_judge_env(
             .env(
                 judge_server::LLAMA_ARG_THREADS_ENV,
                 judge_server::JUDGE_THREADS,
+            )
+            // #603: the judge's RESIDENT SIZE, not just its duration. The two knobs above bound
+            // how long it stays and how many cores it may use; neither bounds how much memory it
+            // takes while loaded. These do: one parallel slot (SAGE asks one verdict at a time)
+            // and a fixed context window, so the KV cache is `1 x 4096` by construction instead
+            // of Ollama's VRAM-derived default.
+            .env(
+                judge_server::OLLAMA_NUM_PARALLEL_ENV,
+                judge_server::JUDGE_NUM_PARALLEL,
+            )
+            .env(
+                judge_server::OLLAMA_CONTEXT_LENGTH_ENV,
+                judge_server::JUDGE_CONTEXT_LENGTH,
             );
         match judge_library {
             Some(library) => {
@@ -7688,7 +7701,11 @@ fn apply_judge_env(
         }
     } else {
         cmd.env_remove(judge_server::LOCAL_JUDGE_MODEL_ENV)
-            .env_remove(judge_server::OLLAMA_LLM_LIBRARY_ENV);
+            .env_remove(judge_server::OLLAMA_LLM_LIBRARY_ENV)
+            // #603: with the gate off the engine is not the judge's, so a bound sized for the
+            // judge must not be forced on whatever the operator runs there.
+            .env_remove(judge_server::OLLAMA_NUM_PARALLEL_ENV)
+            .env_remove(judge_server::OLLAMA_CONTEXT_LENGTH_ENV);
     }
     cmd.env_remove("SAGE_HUNCH_URL")
         .env_remove("SAGE_HUNCH_INCLUDE_DOMAINS");
@@ -8836,6 +8853,58 @@ mod tests {
         assert!(
             env_of(&off, judge_server::LLAMA_ARG_THREADS_ENV).is_none(),
             "the gate-off arm must not force a thread cap on the managed runtime"
+        );
+    }
+
+    /// #603: the judge's RESIDENT SIZE is bounded, not just its duration and its cores. Keep-alive
+    /// says how long the judge stays loaded and the thread cap says how many cores one call may
+    /// take; neither bounds how much memory the loaded engine holds. One parallel slot and a fixed
+    /// context window do: the KV cache is `1 x 4096` by construction instead of Ollama's
+    /// VRAM-derived default. The failure this test catches is the pre-fix state, where BOTH vars
+    /// are absent and the engine picks its own slot count and window.
+    #[test]
+    fn the_managed_judge_is_bounded_in_resident_size_not_just_in_duration() {
+        let mut on = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(
+            &mut on,
+            true,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            judge_server::JUDGE_MODEL,
+        );
+        assert_eq!(
+            env_of(&on, judge_server::OLLAMA_NUM_PARALLEL_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::JUDGE_NUM_PARALLEL)),
+            "the managed judge must run ONE parallel slot; Ollama reserves a KV cache per slot"
+        );
+        assert_eq!(
+            env_of(&on, judge_server::OLLAMA_CONTEXT_LENGTH_ENV).as_deref(),
+            Some(std::ffi::OsStr::new(judge_server::JUDGE_CONTEXT_LENGTH)),
+            "the managed judge must load at a fixed context, not one derived from free VRAM"
+        );
+        assert_eq!(judge_server::JUDGE_NUM_PARALLEL, "1");
+        // The bound is the window the derived GPU tag was already measured at (#505), not a
+        // narrower one: this holds the stock tag to the same place rather than shrinking the judge.
+        assert_eq!(
+            judge_server::JUDGE_CONTEXT_LENGTH.parse::<u32>().ok(),
+            Some(judge_server::JUDGE_GPU_NUM_CTX),
+            "the stock tag's window must match the derived tag's, or the two disagree"
+        );
+
+        // The operator's own engine is not the judge's, so the gate-off arm forces neither bound.
+        let mut off = Command::new("/nonexistent/sage-gui");
+        apply_judge_env(
+            &mut off,
+            false,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            judge_server::JUDGE_MODEL,
+        );
+        assert!(
+            env_of(&off, judge_server::OLLAMA_NUM_PARALLEL_ENV).is_none(),
+            "the gate-off arm must not force a slot cap on an engine that is not the judge's"
+        );
+        assert!(
+            env_of(&off, judge_server::OLLAMA_CONTEXT_LENGTH_ENV).is_none(),
+            "the gate-off arm must not force a context window on an engine that is not the judge's"
         );
     }
 

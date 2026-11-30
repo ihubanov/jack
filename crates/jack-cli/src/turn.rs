@@ -1739,6 +1739,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // wrong language leaves a number behind instead of only a trace line. Silent when no
             // reply was ever inspected, and written at most once per process.
             jack_core::language_guard::emit_session_exit(prep.agent.language_stats());
+            // #725: the empty-stream counts at the session exit, so a lane stranded by a stream with
+            // no content and no stop reason leaves a number behind instead of only a trace line.
+            // Silent when the rung never fired, and written at most once per process.
+            jack_core::empty_stream::emit_session_exit(prep.agent.empty_stream_stats());
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
@@ -2398,6 +2402,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #710: the same exit count on the path the benchmark takes, or the arm's own runs would be the
     // one place drift is never counted.
     jack_core::language_guard::emit_session_exit(prep.agent.language_stats());
+    // #725: the same exit counts on the path the benchmark takes, or the arm's own runs would be
+    // the one place an empty-stream stall is never counted.
+    jack_core::empty_stream::emit_session_exit(prep.agent.empty_stream_stats());
     if relay_abandoned {
         ExitCode::from(1)
     } else {
