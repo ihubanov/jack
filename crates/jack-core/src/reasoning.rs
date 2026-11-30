@@ -218,6 +218,21 @@ pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
 /// A/B that judges it varies this switch and nothing else.
 pub const ENV_REASONING_INERT_DECISION_CALL: &str = "JACK_REASONING_INERT_DECISION_CALL";
 
+/// #721 phase 2: the BEHAVIOUR switch for the kind-name fallback — accept an option's KIND NAME
+/// where the grammar wants its letter. Default **off**, and shipped that way.
+///
+/// A model answering `PREFER read-the-docs: ...` made a usable instruction in every respect except
+/// the spelling of the label: it named one of the options offered, exactly. Phase 1 measured how
+/// often that happened (it was invisible before it existed). The measured arm on DeepSeek V4.1
+/// Flash improved every order it was run in — tools A1 30 to 52, the true-lesson ceiling 31 to 73,
+/// and applied directives from 69 to roughly 300.
+///
+/// **Default off, and enabled per model rather than globally.** The same mapping measured as noise
+/// on Qwen 3.6, which already answers with letters. Off, the parser is byte-for-byte what phase 1
+/// shipped: a named reply is still [`ParsedDirective::Malformed`], still counted, and still issues
+/// no proposal.
+pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -270,6 +285,14 @@ pub struct ReasoningSettings {
     /// of an inert consult is unconditional, and only the behaviour that would stop making one is
     /// behind a switch. Off by default.
     pub inert_decision_call: bool,
+    /// #721 phase 2: accept an option's KIND NAME where the grammar wants its letter
+    /// ([`ENV_REASONING_DIRECTIVE_NAME_MAP`]). Off by default.
+    ///
+    /// The one switch here that changes what the parser ACCEPTS rather than what a run costs, so it
+    /// is separate from every ceiling above. Off, a named reply stays `Malformed`; on, a name that
+    /// matches exactly one offered option's kind becomes that option's label, which is the only
+    /// behaviour the measured arm changed.
+    pub directive_name_map: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -283,6 +306,7 @@ impl Default for ReasoningSettings {
             decision_ms: JACK_DECISION_TIMEOUT_MS,
             directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
             inert_decision_call: false,
+            directive_name_map: false,
         }
     }
 }
@@ -322,6 +346,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_INERT_DECISION_CALL) {
             settings.inert_decision_call = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_DIRECTIVE_NAME_MAP) {
+            settings.directive_name_map = truthy(&value);
         }
         settings
     }
@@ -5443,10 +5470,7 @@ pub fn parse_directive(reply: &str) -> ParsedDirective {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     let first = raw.trim();
-    for (verb, prefix) in [
-        (DirectiveVerb::Prefer, "PREFER"),
-        (DirectiveVerb::Avoid, "AVOID"),
-    ] {
+    for (verb, prefix) in DIRECTIVE_PREFIXES {
         let Some(rest) = first.strip_prefix(prefix) else {
             continue;
         };
@@ -5477,6 +5501,95 @@ pub fn parse_directive(reply: &str) -> ParsedDirective {
         };
     }
     ParsedDirective::NotRelevant
+}
+
+/// The wire prefixes a directive may open with, in the order both parsers try them.
+///
+/// ONE list on purpose. [`parse_directive`] reads a label after these, and [`map_named_directive`]
+/// reads a KIND NAME after them, so a second copy would let the two drift about what counts as a
+/// verb — which would show up as a reply the letter parser counts as malformed and the fallback
+/// does not recognise, or the reverse.
+const DIRECTIVE_PREFIXES: [(DirectiveVerb, &str); 2] = [
+    (DirectiveVerb::Prefer, "PREFER"),
+    (DirectiveVerb::Avoid, "AVOID"),
+];
+
+/// Take one option's **kind name** where the directive grammar wants its label (#721 phase 2).
+///
+/// The measured failure phase 1 counted: asked for `PREFER <label>`, DeepSeek V4.1 Flash with
+/// thinking off answers `PREFER read-the-docs: ...` — the option's NAME, which is one of the kinds
+/// code offered, spelled exactly. That is a usable instruction in everything but the label's
+/// spelling, and with this mapping on it becomes one.
+///
+/// ## The rule, exactly (and nothing beyond it)
+///
+/// 1. The first non-empty line must open with `PREFER` or `AVOID`; anything else is not an attempt.
+/// 2. Split at the **first** `:` — the head before it is the verb plus a name.
+/// 3. The head is **exactly two parts**. `PREFER read-the-docs extra: x` is not a name, and is left
+///    alone rather than guessed at.
+/// 4. The name is stripped of surrounding `<>*`'"` and lowercased, then compared to each offered
+///    option's kind for **equality** — never a prefix and never fuzzy. `search` must not resolve to
+///    `search-the-code` or `search-the-web`, which is precisely why a prefix match was refused: it
+///    would turn an ambiguous reply into a confident wrong pick.
+/// 5. **Exactly one** option may match. Two matches is not a tie to break; it is an ambiguous reply,
+///    and the honest reading is to leave it malformed.
+///
+/// Without a colon the whole line is the head (`PREFER Read-The-Docs`), so the reply keeps its
+/// meaning and simply carries an empty reason — the measured failure produced both spellings.
+///
+/// A mapped reply is returned as an ordinary [`ParsedDirective::Instruction`] whose `raw` is the
+/// normal form `<VERB> <label>:<rest>`, so every downstream consumer sees the shape it already
+/// handles and none of them has to know this fallback exists.
+#[must_use]
+pub fn map_named_directive(reply: &str, options: &[ChoiceOption]) -> Option<ParsedDirective> {
+    let cleaned = clean_reply(reply);
+    let raw = cleaned
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let first = raw.trim();
+    // No verb at all is not an attempt, so the fallback declines it (`?`).
+    let (verb, prefix, after) = DIRECTIVE_PREFIXES
+        .iter()
+        .find_map(|&(verb, prefix)| first.strip_prefix(prefix).map(|rest| (verb, prefix, rest)))?;
+    let (head, rest) = match after.split_once(':') {
+        Some((head, rest)) => (head, rest),
+        None => (after, ""),
+    };
+    // Rule 3: two parts, no more. A head that is not exactly one token is not a name.
+    let mut parts = head.split_whitespace();
+    let (Some(name), None) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    let name = name.trim_matches(|c| matches!(c, '<' | '>' | '*' | '`' | '\'' | '"'));
+    if name.is_empty() {
+        return None;
+    }
+    let wanted = name.to_ascii_lowercase();
+    // Rules 4 and 5: an exact kind match, and exactly one of them.
+    let mut found: Option<&ChoiceOption> = None;
+    for option in options {
+        let Some(kind) = option.kind.as_deref() else {
+            continue;
+        };
+        if !kind.eq_ignore_ascii_case(&wanted) {
+            continue;
+        }
+        if found.is_some() {
+            // A second match is an ambiguous reply, not a tie to break.
+            return None;
+        }
+        found = Some(option);
+    }
+    let option = found?;
+    Some(ParsedDirective::Instruction {
+        verb,
+        label: option.label.clone(),
+        reason: rest.trim().to_string(),
+        // The SAME prefix the reply was read with, so the normal form cannot spell the verb
+        // differently from the grammar that accepted it.
+        raw: format!("{prefix} {}:{}", option.label, rest),
+    })
 }
 
 /// Parse a decision call's reply (§9.2 / A.6): the first label letter among `remaining`, or — for an
@@ -8285,6 +8398,8 @@ pub struct DecisionCounters {
     /// its letter produced a run indistinguishable from a lesson set deliberately declining, which
     /// is the exact conflation the issue was filed about.
     directives_malformed: AtomicU64,
+    /// #721 phase 2: of `applied`, how many needed the kind-name fallback.
+    directives_mapped: AtomicU64,
 }
 
 impl DecisionCounters {
@@ -8333,6 +8448,8 @@ impl DecisionCounters {
             .fetch_add(counts.not_relevant, AtomicOrdering::Relaxed);
         self.directives_malformed
             .fetch_add(counts.malformed, AtomicOrdering::Relaxed);
+        self.directives_mapped
+            .fetch_add(counts.mapped, AtomicOrdering::Relaxed);
     }
 
     /// The counts as plain data, for a summary line or a trace object.
@@ -8350,6 +8467,7 @@ impl DecisionCounters {
                 applied: self.directives_applied.load(AtomicOrdering::Relaxed),
                 not_relevant: self.directives_not_relevant.load(AtomicOrdering::Relaxed),
                 malformed: self.directives_malformed.load(AtomicOrdering::Relaxed),
+                mapped: self.directives_mapped.load(AtomicOrdering::Relaxed),
             },
         }
     }
@@ -8398,6 +8516,14 @@ pub struct DirectiveCounts {
     /// unanswered. The split is a MEASUREMENT, never a branch — see
     /// [`ParsedDirective::Malformed`].
     pub malformed: u64,
+    /// How many of `applied` were reached through the KIND-NAME fallback (#721 phase 2).
+    ///
+    /// A **subset of `applied`**, never a fifth bucket: a mapped reply IS applied — that is the
+    /// whole point — so counting it separately from `applied` would double-count it and break the
+    /// partition phase 1 established. Read it as "of the directives that landed, this many needed
+    /// the name translated", which is the number that goes to zero when a model starts answering
+    /// with letters of its own accord.
+    pub mapped: u64,
 }
 
 impl DirectiveCounts {
@@ -8406,8 +8532,8 @@ impl DirectiveCounts {
     pub fn to_fields(self) -> String {
         format!(
             "directives_asked={} directives_applied={} directives_not_relevant={} \
-             directives_malformed={}",
-            self.asked, self.applied, self.not_relevant, self.malformed
+             directives_malformed={} directives_mapped={}",
+            self.asked, self.applied, self.not_relevant, self.malformed, self.mapped
         )
     }
 }
@@ -8792,10 +8918,34 @@ pub fn consult(
                     prompt_tokens += answer.prompt_tokens;
                     output_tokens += answer.output_tokens;
                     let parsed = parse_directive(&answer.text);
+                    // #721 phase 2: the KIND-NAME fallback, and it runs on EXACTLY ONE path —
+                    // a reply the letter grammar could not use. A reply the letter parse already
+                    // accepted is never reconsidered, so with the switch on nothing that worked
+                    // before changes meaning; with it off this branch does not run at all.
+                    //
+                    // `mapped` is bumped only when the fallback is what produced the instruction,
+                    // which is what lets the summary say how many landed directives needed the
+                    // translation instead of merely that it is switched on.
+                    let (parsed, mapped) = match parsed {
+                        ParsedDirective::Malformed { .. } if settings.directive_name_map => {
+                            match map_named_directive(&answer.text, &choice.options) {
+                                Some(mapped) => (mapped, true),
+                                // No exact match, or more than one: still malformed, still counted,
+                                // still no proposal. The switch never turns a bad reply into a pick.
+                                None => (parsed, false),
+                            }
+                        }
+                        other => (other, false),
+                    };
                     // #721: the classification is made HERE, once, from the same value the join
                     // consumes — so the counts and the proposals cannot disagree about a reply.
                     match &parsed {
-                        ParsedDirective::Instruction { .. } => directive_counts.applied += 1,
+                        ParsedDirective::Instruction { .. } => {
+                            directive_counts.applied += 1;
+                            if mapped {
+                                directive_counts.mapped += 1;
+                            }
+                        }
                         ParsedDirective::NotRelevant => directive_counts.not_relevant += 1,
                         ParsedDirective::Malformed { .. } => directive_counts.malformed += 1,
                     }
@@ -12978,6 +13128,155 @@ mod tests {
         );
     }
 
+    /// #721 phase 2: THE SIX SPEC CASES for the kind-name fallback, verbatim from the note.
+    ///
+    /// Five are mappings and one is the refusal; every one is asserted against the option list the
+    /// producer would actually offer, so the test cannot pass by matching a name this code invented.
+    #[test]
+    fn a_named_directive_maps_to_its_label_when_the_switch_is_on() {
+        let options = vec![
+            option("A", "retry", Relation::Part),
+            option("B", "read-the-docs", Relation::Part),
+            option("C", "run-it", Relation::Part),
+            option("D", "search-the-web", Relation::Alternative),
+            option("E", "search-the-code", Relation::Alternative),
+        ];
+        // 1. the measured failure, plain.
+        assert_eq!(
+            map_named_directive("PREFER read-the-docs: x", &options),
+            Some(ParsedDirective::Instruction {
+                verb: DirectiveVerb::Prefer,
+                label: "B".into(),
+                reason: "x".into(),
+                raw: "PREFER B: x".into(),
+            }),
+            "the option's kind name must resolve to its label"
+        );
+        // 2. the same rule on AVOID.
+        assert_eq!(
+            map_named_directive("AVOID search-the-web: no", &options),
+            Some(ParsedDirective::Instruction {
+                verb: DirectiveVerb::Avoid,
+                label: "D".into(),
+                reason: "no".into(),
+                raw: "AVOID D: no".into(),
+            })
+        );
+        // 3. the surrounding decoration a model wraps names in is stripped.
+        assert_eq!(
+            map_named_directive("PREFER <run-it>: x", &options).map(|parsed| parsed_label(&parsed)),
+            Some("C".to_string())
+        );
+        // 4. the case is folded, so a capitalised name still matches.
+        assert_eq!(
+            map_named_directive("PREFER Read-The-Docs: x", &options)
+                .map(|parsed| parsed_label(&parsed)),
+            Some("B".to_string())
+        );
+        // 5. NO PREFIX MATCHING: "search" names neither of the two search kinds, and guessing one
+        // would turn an ambiguous reply into a confident wrong pick.
+        assert_eq!(
+            map_named_directive("PREFER search: vague", &options),
+            None,
+            "a prefix must never resolve to one of search-the-code / search-the-web"
+        );
+        // 6. a letter is already the normal form, so the fallback leaves it alone. It cannot be
+        // reached for this reply (the letter parse accepted it), and if it were asked it declines
+        // rather than inventing a kind-to-label mapping for a letter.
+        assert_eq!(
+            map_named_directive("PREFER B: ok", &options),
+            None,
+            "the fallback only ever translates a NAME; a letter is not a kind"
+        );
+    }
+
+    /// #721 phase 2: the fallback is refused wherever the spec says it must be, so that turning the
+    /// switch on can never turn an unusable reply into a guess.
+    ///
+    /// Each arm is a distinct way to be ambiguous or malformed, kept separate so a future change
+    /// that breaks exactly one of them is named by the failing assertion.
+    #[test]
+    fn a_named_directive_that_does_not_resolve_stays_malformed() {
+        let options = vec![
+            option("A", "retry", Relation::Part),
+            option("B", "read-the-docs", Relation::Part),
+        ];
+        // Two offered options carrying the SAME kind: a tie is not broken, it is refused.
+        let duplicated = vec![
+            option("A", "retry", Relation::Part),
+            option("B", "retry", Relation::Alternative),
+        ];
+        assert_eq!(
+            map_named_directive("PREFER retry: x", &duplicated),
+            None,
+            "two exact matches is an ambiguous reply, not a tie to break"
+        );
+        // A name that matches no offered kind resolves to nothing.
+        assert_eq!(
+            map_named_directive("PREFER search-the-web: x", &options),
+            None
+        );
+        // An option code could not assign a kind to is invisible, so it can never be matched.
+        let kindless = vec![ChoiceOption {
+            kind: None,
+            ..option("A", "retry", Relation::Part)
+        }];
+        assert_eq!(map_named_directive("PREFER retry: x", &kindless), None);
+        // Rule 3: the head must be exactly two parts — verb plus ONE name.
+        assert_eq!(
+            map_named_directive("PREFER read-the-docs extra: x", &options),
+            None,
+            "a three-part head is not a name"
+        );
+        // No verb at all is not an attempt, so it is not the fallback's business.
+        assert_eq!(
+            map_named_directive("I do not think this lesson applies here", &options),
+            None
+        );
+        assert_eq!(map_named_directive("", &options), None);
+    }
+
+    /// #721 phase 2: the decoration stripping is exactly the set the spec names, and an empty name
+    /// is not a name.
+    #[test]
+    fn a_named_directive_strips_only_the_surrounding_decoration() {
+        let options = vec![option("B", "read-the-docs", Relation::Part)];
+        for raw in [
+            "PREFER <read-the-docs>: x",
+            "PREFER *read-the-docs*: x",
+            "PREFER `read-the-docs`: x",
+            "PREFER 'read-the-docs': x",
+            "PREFER \"read-the-docs\": x",
+        ] {
+            assert_eq!(
+                map_named_directive(raw, &options).map(|parsed| parsed_label(&parsed)),
+                Some("B".to_string()),
+                "decoration around the name must be stripped: {raw}"
+            );
+        }
+        // A colon-less head is still a name, with an empty reason: the measured failure wrote both.
+        assert_eq!(
+            map_named_directive("PREFER Read-The-Docs", &options),
+            Some(ParsedDirective::Instruction {
+                verb: DirectiveVerb::Prefer,
+                label: "B".into(),
+                reason: String::new(),
+                raw: "PREFER B:".into(),
+            })
+        );
+        // Stripping everything leaves no name to match.
+        assert_eq!(map_named_directive("PREFER <>: x", &options), None);
+    }
+
+    /// Read the label a parsed directive carries, so a mapping assertion names the label rather than
+    /// re-asserting the whole `raw` rewrite in every arm.
+    fn parsed_label(parsed: &ParsedDirective) -> String {
+        match parsed {
+            ParsedDirective::Instruction { label, .. } => label.clone(),
+            other => panic!("expected an instruction, got {other:?}"),
+        }
+    }
+
     /// #721: a reply that OPENS with a verb and then fails is `Malformed`, never `NotRelevant`.
     ///
     /// The three shapes below are the ones a name-answering model actually produced. The point of
@@ -13034,12 +13333,16 @@ mod tests {
             applied: 1,
             not_relevant: 1,
             malformed: 1,
+            // #721 phase 2: one of the applied replies arrived through the name fallback, so
+            // `mapped` accumulates too — and as a SUBSET, which the final assertion pins.
+            mapped: 1,
         });
         counters.bump_directives(DirectiveCounts {
             asked: 2,
             applied: 0,
             not_relevant: 1,
             malformed: 1,
+            mapped: 0,
         });
         // A consultation that asked nothing must add nothing, not inflate `asked`.
         counters.bump_directives(DirectiveCounts::default());
@@ -13052,6 +13355,7 @@ mod tests {
                 applied: 1,
                 not_relevant: 2,
                 malformed: 2,
+                mapped: 1,
             },
             "the two consultations add up, and a no-call consultation is a no-op"
         );
@@ -13061,6 +13365,11 @@ mod tests {
         assert!(
             c.applied + c.not_relevant + c.malformed <= c.asked,
             "the reply buckets are a partition of the requests: {c:?}"
+        );
+        // #721 phase 2: `mapped` is a subset of `applied`, never a fifth bucket of its own.
+        assert!(
+            c.mapped <= c.applied,
+            "mapped is not a fifth bucket: every mapped reply is an applied one: {c:?}"
         );
         // And the rendered fields carry every count, so a reader cannot miss one.
         let fields = c.to_fields();

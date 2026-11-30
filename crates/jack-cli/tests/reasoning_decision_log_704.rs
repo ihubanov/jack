@@ -153,6 +153,15 @@ const DIRECTIVE_REPLY_LETTERED: &str = "PREFER A: retry once before changing app
 /// lessons deliberately declined. The counting arm below is what tells them apart.
 const DIRECTIVE_REPLY_NAMED: &str = "PREFER retry-once: retry once before changing approach";
 
+/// The SAME instruction naming a kind the domain ACTUALLY offers — `retry`, one of
+/// [`RECOVERY_KINDS`] — so the exact-match fallback has something to resolve (#721 phase 2).
+///
+/// Kept separate from [`DIRECTIVE_REPLY_NAMED`] on purpose. That constant is the near-miss the
+/// switch must still REFUSE (`retry-once` is no kind), so it belongs to the "stays malformed" arm;
+/// folding them together would leave the positive arm with nothing that legitimately matches and
+/// the negative arm testing a name that resolves.
+const DIRECTIVE_REPLY_NAMED_KIND: &str = "PREFER retry: retry once before changing approach";
+
 fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
     serve_with_directive(DIRECTIVE_REPLY_LETTERED)
 }
@@ -315,6 +324,34 @@ fn drive_full(
     lessons_dir: Option<&Path>,
     directive_reply: &'static str,
 ) -> (String, Vec<String>, String) {
+    drive_switched(
+        label,
+        gate,
+        seed,
+        with_debug_file,
+        lessons_dir,
+        directive_reply,
+        None,
+    )
+}
+
+/// [`drive_full`] with the KIND-NAME switch set, so the two arms of #721 phase 2 differ in exactly
+/// one environment variable and nothing else.
+///
+/// `name_map` is `Some("1")` for the arm that translates a named reply and `None` for the shipped
+/// default, in which the same reply must still be counted malformed. Driving one scripted run twice
+/// is what makes the pair comparable: the reply, the seed, the model and the turn count are held
+/// constant by construction rather than by two hand-maintained fixtures.
+#[allow(clippy::too_many_arguments)]
+fn drive_switched(
+    label: &str,
+    gate: Option<&str>,
+    seed: bool,
+    with_debug_file: bool,
+    lessons_dir: Option<&Path>,
+    directive_reply: &'static str,
+    name_map: Option<&str>,
+) -> (String, Vec<String>, String) {
     let home = scratch_home(label);
     // #704 gap 2: a relative mount is joined onto the WORKSPACE, so a relative value here means
     // relative to `home` (which is also the child's cwd below) — exactly the harness spelling.
@@ -360,6 +397,16 @@ fn drive_full(
         }
         None => {
             command.env_remove("JACK_REASONING_AGENT");
+        }
+    }
+    match name_map {
+        Some(value) => {
+            command.env("JACK_DIRECTIVE_NAME_MAP", value);
+        }
+        None => {
+            // Removed, not set to "0": the shipped default is the absence of the variable, and an
+            // arm that set it explicitly would not exercise what an operator actually gets.
+            command.env_remove("JACK_DIRECTIVE_NAME_MAP");
         }
     }
     match lessons_dir {
@@ -792,6 +839,99 @@ fn a_named_option_reply_is_counted_as_malformed_not_declined() {
         log.lines()
             .any(|l| l.contains(MALFORMED_DIRECTIVE_MARKER) && l.contains("retry-once")),
         "the malformed reply must be logged with the raw text the model wrote.\ndebug log:\n{log}"
+    );
+}
+
+/// #721 PHASE 2, THE SWITCH ON: a reply that names the option is APPLIED and counted as mapped.
+///
+/// This is the behaviour the measured arm bought: the same reply that phase 1 could only COUNT now
+/// becomes a usable instruction, because the name resolves to exactly one offered kind.
+#[test]
+fn a_named_option_reply_is_applied_and_counted_as_mapped_when_the_switch_is_on() {
+    let (log, rows, stderr) = drive_switched(
+        "name-map-on",
+        Some("1"),
+        true,
+        true,
+        None,
+        DIRECTIVE_REPLY_NAMED_KIND,
+        Some("1"),
+    );
+    assert!(
+        rows.iter().any(|row| row.contains(DIRECTIVE_PROMPT)),
+        "a seeded scope must reach the directive call. requests: {}\nstderr: {stderr}",
+        rows.len()
+    );
+    let summary = summary_lines(&log)
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("no summary line. debug log:\n{log}\nstderr: {stderr}"));
+    let applied = field_value(summary, "directives_applied")
+        .unwrap_or_else(|| panic!("no directives_applied field. line: {summary}"));
+    let mapped = field_value(summary, "directives_mapped")
+        .unwrap_or_else(|| panic!("no directives_mapped field. line: {summary}"));
+    let malformed = field_value(summary, "directives_malformed")
+        .unwrap_or_else(|| panic!("no directives_malformed field. line: {summary}"));
+    assert!(
+        applied > 0,
+        "with the switch on the named reply resolves to its option, so something was applied. \
+         line: {summary}"
+    );
+    assert!(
+        mapped > 0,
+        "and it arrived through the fallback, which is what `mapped` exists to say. line: {summary}"
+    );
+    assert_eq!(
+        malformed, 0,
+        "the reply is no longer discarded, so it must not be counted malformed as well. \
+         line: {summary}"
+    );
+    // `mapped` is a SUBSET of `applied`, never a fifth bucket: counting it separately would
+    // double-count a mapped reply and break the partition phase 1 established.
+    assert!(
+        mapped <= applied,
+        "mapped ({mapped}) cannot exceed applied ({applied}). line: {summary}"
+    );
+}
+
+/// #721 PHASE 2, THE SWITCH OFF — the shipped default: the SAME reply stays malformed, and the run
+/// behaves exactly as it did before this change.
+///
+/// Paired with the arm above, this is the claim the MR makes: the switch changes the meaning of a
+/// named reply, and its absence changes nothing.
+#[test]
+fn a_named_option_reply_stays_malformed_when_the_switch_is_off() {
+    let (log, _rows, stderr) = drive_switched(
+        "name-map-off",
+        Some("1"),
+        true,
+        true,
+        None,
+        // The SAME reply the on-arm drives, so the pair differs in exactly one variable: the
+        // switch. Using the near-miss here instead would stay malformed either way and prove
+        // nothing about what the switch changes.
+        DIRECTIVE_REPLY_NAMED_KIND,
+        None,
+    );
+    let summary = summary_lines(&log)
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("no summary line. debug log:\n{log}\nstderr: {stderr}"));
+    let applied = field_value(summary, "directives_applied")
+        .unwrap_or_else(|| panic!("no directives_applied field. line: {summary}"));
+    let mapped = field_value(summary, "directives_mapped")
+        .unwrap_or_else(|| panic!("no directives_mapped field. line: {summary}"));
+    let malformed = field_value(summary, "directives_malformed")
+        .unwrap_or_else(|| panic!("no directives_malformed field. line: {summary}"));
+    assert_eq!(
+        (applied, mapped),
+        (0, 0),
+        "off is the shipped default and changes no behaviour: nothing is applied and nothing was \
+         mapped. line: {summary}"
+    );
+    assert!(
+        malformed > 0,
+        "the reply is still counted malformed, exactly as phase 1 shipped it. line: {summary}"
     );
 }
 
