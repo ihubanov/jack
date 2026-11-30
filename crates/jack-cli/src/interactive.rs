@@ -65,6 +65,33 @@ const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis
 /// composer, so this second gate catches it. Anything multi-line, or longer than this, is "large".
 const PASTE_INLINE_MAX_CHARS: usize = 200;
 
+/// #718: how long the input loop waits for a key before it re-checks the terminal.
+///
+/// MEASURED, on the Jetson pty harness, with a 2300-byte literal `send-text` brief: the reader
+/// consumes exactly ONE of crossterm's 1024-byte tty chunks (the composer freezes at 1023 chars)
+/// and then stops, although the remaining bytes are still queued on the terminal — a single further
+/// byte from the writer resumes it and unlocks exactly one more chunk. That is a missed wakeup, not
+/// lost data: `Session::send` writes every byte (measured: 2300 of 2300 in 15 µs, zero short
+/// writes) and the tail is genuinely there. Blocking in `event::read()` inherits the stall, so the
+/// loop POLLS with this tick instead: every tick re-tests the descriptor from scratch, so a wakeup
+/// that crossterm's internal parser state swallowed cannot park the loop indefinitely. The Enter
+/// that follows a burst is then read within one tick.
+///
+/// It also settles a deferred repaint: a tick with no input means the burst is over, so the
+/// composer is repainted ONCE with its finished text.
+///
+/// Why the repaint is deferred at all: a `herdr pane send-text` brief reaches the key reader as ONE
+/// `Event::Key` per byte, and every one repainted the whole composer and re-ran the completion
+/// matcher (~5.3 ms per character measured), so a 2.3 kB brief cost ~12 s of CPU and pushed a full
+/// composer frame per byte at the terminal. A burst now repaints ONCE, when input goes quiet.
+/// Typing is unaffected: a key is followed by silence, so its repaint lands one tick later.
+///
+/// **The poll timeout must be non-zero.** `crossterm::event::poll(Duration::ZERO)` looks like the
+/// obvious "is more input buffered?" test but answers `false` unconditionally — its own loop is
+/// `while leftover().map_or(true, |t| !t.is_zero())`, never entered at zero — so a gate written as
+/// `if due || !poll(ZERO)` repaints on EVERY key and coalesces nothing.
+const INPUT_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// How long two `Esc` presses may be apart and still count as the **double-Esc clear** (**T-16**,
 /// spec §3.5: "Esc twice quickly"). A modest window — the two presses are deliberate, so it need
 /// not be as wide as [`CTRL_C_EXIT_WINDOW`]. Used only in the key reader.
@@ -2500,7 +2527,13 @@ pub async fn run_interactive(
         // is delivered after their turn ends. Nothing is ever lost, and a relay never overtakes
         // the user's own turn.
         let (event, autonomous) = if let Some(text) = take_queued_turn(&queued_prompts) {
-            (InputEvent::Submit { text }, false)
+            (
+                InputEvent::Submit {
+                    text,
+                    display: String::new(),
+                },
+                false,
+            )
         } else if !reports_inbox.is_empty() {
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
@@ -2542,6 +2575,7 @@ pub async fn run_interactive(
                                     (
                                         InputEvent::Submit {
                                             text: String::new(),
+                                            display: String::new(),
                                         },
                                         true,
                                     )
@@ -2592,7 +2626,7 @@ pub async fn run_interactive(
             }
         };
         match event {
-            InputEvent::Submit { mut text } => {
+            InputEvent::Submit { mut text, display } => {
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -3054,11 +3088,16 @@ pub async fn run_interactive(
                 history.extend(crate::turn::drain_peer_messages(&peer_inbox));
                 let start = history.len();
                 if !autonomous {
-                    ui.emit(UiEvent::UserTurn {
-                        turn,
-                        text: text.clone(),
-                    })
-                    .await;
+                    // #718: show the operator what they SAW. A large paste was echoed to the
+                    // transcript as its expanded blob (~100 wrapped rows for 8 kB), which scrolled
+                    // the turn's own attribution row off the viewport; the compact placeholder is
+                    // what belongs on screen. The history below keeps the full text.
+                    let shown = if display.trim().is_empty() {
+                        text.clone()
+                    } else {
+                        display.clone()
+                    };
+                    ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
                     history.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text { text: text.clone() }],
@@ -3448,7 +3487,7 @@ pub async fn run_interactive(
                             // user row when it lands, and #332's acceptance row pins that the steer
                             // appears in the transcript exactly ONCE (`accept_332_…`,
                             // tests/tui_pty.rs). Echoing would count twice without adding a fact.
-                            Some(InputEvent::Submit { text }) => {
+                            Some(InputEvent::Submit { text, .. }) => {
                                 if !text.trim().is_empty() {
                                     queued_prompts.enqueue(jack_core::QueuedPrompt::new(text));
                                     ui.emit(jack_tui::UiEvent::Notice {
@@ -5114,6 +5153,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
         let mut next_paste_id: u32 = 0;
         // Echo the current composer (text + caret) to the renderer after each edit.
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
+        // #718: whether an edit has landed that the renderer has not been told about yet. Burst text
+        // always sets it and never repaints; the loop head settles it the moment input goes quiet
+        // (and a non-character key settles it before dispatching), so the composer is never left
+        // showing stale text — and a burst costs ONE frame instead of one per byte.
+        let mut echo_owed = false;
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
         let mut last_ctrl_c: Option<std::time::Instant> = None;
         // T-16 (§3.5): Esc has TWO handling sites in this loop — the table's
@@ -5157,6 +5201,35 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
             }
         };
         loop {
+            // #718: POLL, then read — never block on `read()` alone. See `INPUT_TICK`: a literal
+            // burst can leave the terminal holding unread bytes while the blocking read sleeps, and
+            // the operator's Enter is the last of them. Re-testing the descriptor every tick means
+            // the loop always makes forward progress. A tick with nothing pending also means the
+            // burst has ended, so that is when a deferred repaint goes out — once, with the
+            // finished text.
+            match crossterm::event::poll(INPUT_TICK) {
+                Ok(true) => {}
+                // A tick with nothing pending: the burst is over, so this is where the one
+                // deferred repaint goes out.
+                Ok(false) => {
+                    if echo_owed {
+                        echo(&composer);
+                        echo_owed = false;
+                    }
+                    continue;
+                }
+                // A poll that FAILS is not "no input yet" (#329's rule for `read`). Swallowing it
+                // as `Ok(false)` would `continue` straight back into a poll that keeps failing, so
+                // a dead terminal would spin at 100 % CPU forever instead of ending the session —
+                // and the `Fatal` arm below, which `read` used to reach on a dead pty, would
+                // become unreachable. Report it the same way.
+                Err(err) => {
+                    let _ = tx.send(InputEvent::Fatal {
+                        reason: format!("terminal input: {err}"),
+                    });
+                    break;
+                }
+            }
             match crossterm::event::read() {
                 Ok(Event::Key(key)) => {
                     // On Unix reads are presses; ignore any release/repeat delivery.
@@ -5209,6 +5282,13 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     // all (a `null` unbind, or a state the table never covered), which used to fall
                     // through the `None if mapped_key.is_some()` arm below and do nothing while the
                     // typed text sat in the composer.
+                    // #718: settle a paced-out repaint BEFORE dispatching anything that is not
+                    // burst text. Enter is the key that matters: it submits whatever the composer
+                    // holds, so the frame must already show it.
+                    if echo_owed && !matches!(key.code, KeyCode::Char(_)) {
+                        echo(&composer);
+                        echo_owed = false;
+                    }
                     let action = composer_action(&keymap, key.code, key.modifiers);
                     match action {
                         // #358: `Enter` on an EMPTY composer belongs to the focused block. With a
@@ -5283,12 +5363,21 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                     // history keeps the PLACEHOLDER text the user saw, not the blob
                                     // — recalling it must not re-inject thousands of lines.
                                     composer.remember(&text);
+                                    // #718: the transcript shows what the OPERATOR saw — the
+                                    // `[pasted #<id>, <N> lines]` placeholder — while the model
+                                    // gets the expanded blob below. Echoing the blob put an 8 kB
+                                    // paste on ~100 wrapped rows and scrolled the turn's own
+                                    // `operator@jack ❯ ` attribution row off the viewport, which is
+                                    // exactly the "no turn was rendered" the gates were reading.
+                                    // Empty (no paste in the prompt) means the renderer falls back
+                                    // to `text`, so ordinary typing is unchanged.
+                                    let display = text.clone();
                                     // T-15: THIS is where the request is built — expand every
                                     // placeholder back to its stored blob so the model receives the
                                     // real content; a dangling id is left verbatim (never panics).
                                     let text = expand_pastes(&text, &paste_store);
                                     echo(&composer); // clear the composer on submit
-                                    if tx.send(InputEvent::Submit { text }).is_err() {
+                                    if tx.send(InputEvent::Submit { text, display }).is_err() {
                                         break;
                                     }
                                 }
@@ -5559,7 +5648,17 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                             if let KeyCode::Char(c) = key.code {
                                 if !ctrl {
                                     composer.insert(c);
-                                    echo(&composer);
+                                    // #718: DEFER the repaint; never paint mid-burst. `echo`
+                                    // repaints the whole composer, re-runs the completion matcher
+                                    // over the whole buffer (~5.3 ms per character measured), and
+                                    // pushes a full frame per keystroke at the terminal. That
+                                    // output is the actual defect: a 2.3 kB literal brief obliges
+                                    // ~2300 full frames, the tty blocks on the write, and the
+                                    // reader parks with the brief's tail and the operator's Enter
+                                    // still unread — the issue's "Enter does nothing". The loop
+                                    // head repaints ONCE as soon as input goes quiet, so a burst
+                                    // costs one frame instead of one per byte.
+                                    echo_owed = true;
                                 }
                             }
                         }

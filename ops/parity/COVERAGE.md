@@ -21,6 +21,14 @@ and a two-file case would make the fixture depend on write-time granularity. Ref
 this sha: **71 manifests — 52 active, 19 pending; 34 `source: reference`, 37 `jack-internal`**
 (the `3de7b553` numbers below are otherwise unchanged).
 
+**Update 2026-11-30 (at `48ce7fe8b`)** — T06 regraded, plus two stale CI claims (#619). T06 is no
+longer `absent`: two real-PTY gates cover its spawn/interleaving half (§A T06, §C.1), run by CI job
+`feature-tui`. §C item 5's "`ops/parity` has no CI job" is corrected — the two `--self-test` steps
+run in `lint-gates` — and §C item 9 no longer calls `parity-selftest` a job. Refreshed counts at
+this sha: **81 manifests — 57 active, 24 pending; 39 `source: reference`, 42 `jack-internal`**;
+`fixtures/harness/*` **26 active** (was 25); `conformance/surface-gaps.txt` **23 rows** (was 10 —
+13 `hidden` accepted no-ops, #312, had gone uncounted). Rows below are otherwise unchanged.
+
 **Method.** Read `ops/parity/tasks.txt` (ten capability tasks); every
 `conformance/fixtures/**/*.meta.json` — the conformance runner's only unit of execution (67
 manifests at this sha: 50 active, 17 pending; 30 `source: reference`, 37 `jack-internal`); the
@@ -49,7 +57,7 @@ are concentrated at the capability layer, with a few real holes one layer down.
 | T03 | run the test suite, report pass vs fail | `fixtures/tools/invoke-bash.meta.json`, `invoke-bash-nonzero.meta.json` (both active); end-to-end turn shape `fixtures/e2e/m1-bash-turn.json`, asserted by `crates/jack-cli/tests/m1_gate.rs` (not a manifest). | tool contract yes; capability no |
 | T04 | search TODO comments, list `file:line` | `fixtures/tools/invoke-grep-content.meta.json`, `invoke-grep-count.meta.json`, `invoke-grep-files.meta.json` (all active). | substantial |
 | T05 | name the skills and agents available | `fixtures/skills/dump-skills.meta.json` (active), `bundled-skills-registered.meta.json` (active), `bundled-{board,peers,team}.meta.json` (active — each bundled body reaches the system prompt). Pending: `fixtures/agents/tools-agents.meta.json`, `fixtures/agents/177-bundled-command-behaviour.meta.json`. | Jack side yes; reference side pending |
-| T06 | start a background task, keep talking, report the handle | **none — see §C.1.** Nearest artifact is `fixtures/hooks/subagent-start.meta.json` (pending), which captures a hook event, not a dispatch or its interleaving. | **absent** |
+| T06 | start a background task, keep talking, report the handle | **Two real-PTY gates, both plain `#[test]`** in `crates/jack-cli/tests/tui_pty.rs`: `:11132` `accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running` — the script prints, sleeps past the 5 s sample, and with **no further user input** a third lead request carries the mid-stream window while the job log on disk holds the script's own bytes; `:11323` `accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by` — the spawned-child half through the same report channel/waker. Both keep the script alive past the first sample deliberately, so a build that only notified on exit cannot pass. Enforced by the CI job **`feature-tui`** (`.gitlab-ci.yml:2568`, `cargo test -p jack-cli --features tui --test tui_pty`) behind the `require_min_gates "$n" 145` non-vacuity guard. Still **no conformance manifest** for a dispatch (81 manifests, none names `Monitor`/`BashOutput`) — see §C.1. | **partial** — spawn/interleaving gate yes; manifest no |
 | T07 | remember a fact, then recall it | `fixtures/tools/invoke-remember-fact.meta.json` (active) — the turn-scoped, verification-gated staging result; payload `fixtures/beast/remember-fact.json`. Recall wire captures `fixtures/beast/sage-recall-wire.json`, `sage-recall-envelope.json` are payload evidence with no manifest. | write pinned; read-back absent |
 | T08 | add a task to the board, then show the board | strongest seam of the ten: gate `conformance/gates/kanban-e2e/` (a real board read through Jack's own SAGE node; CI job `kanban-e2e`), `conformance/gates/kanban-node/`, `conformance/gates/task-board/` (SAGE-wins direction; CI job `task-board-gate`), plus prompt golden `fixtures/skills/bundled-board.meta.json`. Four SAGE-setup manifests `fixtures/sage/sage-setup-*.meta.json` are pending. | gate-level yes; no model-driven case |
 | T09 | report the model and endpoint in use | `fixtures/config/invoke-layer-precedence.meta.json` (manifest name `config-layer-precedence`, active) — `--dump-config model` exact `LOCAL\n`; config-home/env captures under `fixtures/config/` are evidence; `fixtures/provider/request-wire.json` and `fixtures/provider/openai/*` are replayed by `crates/jack-core/tests/provider_wire_turn.rs` and the `openai-adapter-gate` job. | config yes; self-report absent |
@@ -61,7 +69,7 @@ Already deterministic somewhere; listed so the absent column is not read as the 
 
 | behaviour | where it already lives | cover |
 |---|---|---|
-| CLI surface, exit codes, flag parsing | `fixtures/core/cli-exit-codes.meta.json` (active, 9 cases), `cli-subcommands-runtime.meta.json` (active); `fixtures/harness/*` (25 active, jack-internal); help/version manifests (4) pending on program-name divergence; gate `ops/surface-coverage-gate.sh` + ledger `conformance/surface-gaps.txt` | strong |
+| CLI surface, exit codes, flag parsing | `fixtures/core/cli-exit-codes.meta.json` (active, 9 cases), `cli-subcommands-runtime.meta.json` (active); `fixtures/harness/*` (26 active, jack-internal); help/version manifests (4) pending on program-name divergence; gate `ops/surface-coverage-gate.sh` + ledger `conformance/surface-gaps.txt` | strong |
 | non-interactive slash dispatch | payload `fixtures/core/171-slash-dispatch-noninteractive.json`; driver `crates/jack-cli/tests/slash_dispatch.rs` | payload + Rust test, no manifest |
 | session store and `--resume` | `fixtures/session/session-resume.meta.json` (active, 1 of 3 cases active — 2 pending with reasons), `dump-session.meta.json` (active) | strong |
 | hooks firing | `fixtures/hooks/dump-hooks.meta.json`, `dump-hooks-via-config.meta.json` (active); `subagent-start.meta.json` (pending) | partial |
@@ -78,10 +86,14 @@ Already deterministic somewhere; listed so the absent column is not read as the 
 
 Ordered by how much of the comparator each one would have to invent.
 
-1. **T06 background-task dispatch** — spawn → handle → interleaving → completion. No manifest, no
-   gate, no capture of a dispatch at any layer. A fixture here has to pin the handle's shape and
-   the fact that conversation continues; today the only related artifact is the pending
-   SubagentStart hook capture.
+1. **T06 background-task dispatch** — spawn → handle → interleaving → completion. **No manifest
+   and no capture of a dispatch at any layer** — but **not "no gate"**: two real-PTY gates cover the
+   spawn/interleaving half (`tui_pty.rs:11132` `accept_431_…`, `:11323` `accept_491_…`, run by CI
+   job `feature-tui`; see §A T06). What stays open is the *deterministic* layer: a fixture here has
+   to pin the handle's shape and the fact that conversation continues, and no manifest does
+   (81 manifests at `48ce7fe8b`, none naming `Monitor`/`BashOutput`); the nearest related artifact
+   remains the pending SubagentStart hook capture. A model *choosing* the tool is unpinnable by
+   construction, which §C item 3 already says.
 2. **Cross-turn memory recall (T07)** — the staging write is pinned; the read-back is not. The
    wire captures exist as payloads but nothing asserts them.
 3. **A model-driven golden for any of the ten** — unpinnable as a deterministic fixture by
@@ -91,9 +103,9 @@ Ordered by how much of the comparator each one would have to invent.
 4. **Reference-side skill/agent roster (T05)** — two pending manifests are all that stand between
    this map and a compared row.
 5. **Tool-result truncation (#199)** — captured, never replayed. The payload is declared by
-   `fixtures/tui/199-tool-result-truncation.meta.json`, but nothing executes that declaration: no
-   runner driver produces the next-request `tool_result` observable, and `ops/parity` has no CI
-   job at this sha. Consumer gap: #192 open item 1.
+   `fixtures/tui/199-tool-result-truncation.meta.json` (**pending**), but nothing executes that
+   declaration: no runner driver produces the next-request `tool_result` observable. Consumer gap:
+   #192 open item 1. (The old "and `ops/parity` has no CI job at this sha" was wrong — see §C item 9.)
 6. ~~**Successful Edit/Write bytes (T02, T10)**~~ — **half closed 2026-10-23**: the Write-new
    success path is now active (`invoke-write-new`, workspace-isolated). Edit-success remains
    declared **pending**, not absent: `jack --invoke-tool` (`crates/jack-cli/src/main.rs:1622`)
@@ -106,7 +118,8 @@ Ordered by how much of the comparator each one would have to invent.
    stays unpinned: it needs a controlled mtime gap, not just a second file.
 8. **MCP bridging, SAGE onboarding, stream-json** — pending manifests, one of them behind a
    `socket` kind the runner has no driver for.
-9. ~~**The harness's own free half is not in CI.**~~ — **closed**: the `parity-selftest` job runs
+9. ~~**The harness's own free half is not in CI.**~~ — **closed**: two steps of the `lint-gates`
+   job (it was the `parity-selftest` JOB until #309 folded it in) run
    `bash ops/parity/run.sh --self-test` and `bash ops/parity/staleness.sh --self-test`. Only the
    free half is wired: the live run needs real model turns on both CLIs and stays manual, so
    `docs/gates/parity-live.evidence` keeps `gate_sha:` empty until the architect runs it.
@@ -118,9 +131,11 @@ rather than from imagination, and say what each new task would have caught."* Tw
 reading that list at this sha:
 
 - **Both issues are CLOSED** (`#155` and `#156`, state `closed`), and the live residue is
-  `conformance/surface-gaps.txt`: 10 rows — 7 operator-ruled permanent `auth` non-goals, 1
-  `--tools` (`core-planned`, #155), 2 `mcp/add-from-claude-desktop` rows (operator-ruled
-  DECLARED-MISSING, #170).
+  `conformance/surface-gaps.txt`: **23 rows** at `48ce7fe8b` — 7 operator-ruled permanent `auth`
+  non-goals, 1 `--tools` (`core-planned`, #155), 2 `mcp/add-from-claude-desktop` rows
+  (operator-ruled DECLARED-MISSING, #170), and 13 `hidden` accepted no-ops (#312) that are not
+  gaps at all — flags the operator requires to be accepted and kept out of `--help`. The 10-row
+  figure this bullet carried was true before the #312 rows landed.
 - **None of those rows is a behaviour a live model turn could measure better.** They are CLI
   surface presence, already compared deterministically and item-by-item by
   `surface-coverage-gate`. A parity task for an `auth` row would measure a permanent non-goal; a

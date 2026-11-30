@@ -13054,10 +13054,16 @@ mod tests {
     #[tokio::test]
     async fn queued_input_is_consumed_then_quits() {
         let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.queue_input(InputEvent::Submit { text: "hi".into() });
+        ui.queue_input(InputEvent::Submit {
+            text: "hi".into(),
+            display: String::new(),
+        });
         assert_eq!(
             ui.next_input().await,
-            InputEvent::Submit { text: "hi".into() }
+            InputEvent::Submit {
+                text: "hi".into(),
+                display: String::new(),
+            }
         );
         assert_eq!(ui.next_input().await, InputEvent::Quit);
     }

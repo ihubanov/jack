@@ -795,6 +795,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/tool_desc_cap_680.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/tool_results_660.rs"
         },
         {
@@ -1952,6 +1956,14 @@
         {
           "name": "JACK_TOKEN_LEDGER",
           "path": "crates/jack-core/src/token_ledger.rs"
+        },
+        {
+          "name": "JACK_TOOL_DESC_CAP",
+          "path": "crates/jack-cli/tests/tool_desc_cap_680.rs"
+        },
+        {
+          "name": "JACK_TOOL_DESC_CAP",
+          "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_TRANSCRIPT_DENSE",

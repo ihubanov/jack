@@ -612,8 +612,16 @@ pub enum UiEvent {
 pub enum InputEvent {
     /// The user submitted a prompt.
     Submit {
-        /// The prompt text.
+        /// The prompt text — what the MODEL receives, with any paste placeholder already expanded
+        /// back to its stored blob.
         text: String,
+        /// #718: what the TRANSCRIPT should show. For a large paste this is the compact
+        /// `[pasted #<id>, <N> lines]` placeholder the operator actually saw in the composer, never
+        /// the expanded blob: echoing the blob pushed a 8 kB paste into ~100 wrapped rows and
+        /// scrolled the turn's own `operator@jack ❯ ` attribution row off the viewport. Absent
+        /// (or empty) means "show `text`", which is every non-paste submit.
+        #[serde(default)]
+        display: String,
     },
     /// The user interrupted the current turn (e.g. Ctrl-C).
     Interrupt,
