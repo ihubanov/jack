@@ -891,6 +891,31 @@ flag-gated-gate:
   script:
     - bash conformance/ab/flag-gated/gate.sh
 
+# The #711 / #640 BENCH QUEUE gate. `conformance/ab/bench-queue-711-640/gate.sh` defines the
+# ready-to-run harbor configs for both A/Bs and the activation gate that must pass before either
+# block is spent. Same rule as the job above, same reason: a gate nothing runs is not a gate, and
+# the invariant it holds - an arm that was never armed must never be scored as a zero - is the one
+# that already cost two spent A/Bs on this repository.
+#
+# Validates the QUEUE only: no binary, no model, no node, no harbor. It asserts the arm
+# definitions (each pair differs by its treatment alone, the control absent rather than falsy),
+# that the smoke judge reaches ACTIVE and every INCONCLUSIVE case, the analysis reductions, the
+# fixed task order, that the renderer is deterministic and a control yaml carries no treatment
+# key, a negative control proving the judge can reject, and the publish exclusion. Sub-second,
+# pure python3 + bash, no compilation.
+bench-queue-gate:
+  image: rust:1-bookworm
+  stage: lint
+  cache: { key: "bench-queue-gate", paths: [] }
+  rules:
+    - changes:
+        - "conformance/ab/bench-queue-711-640/**/*"
+        - "bench/tbench2-holdout/tasks.txt"
+        - "ops/publish-exclude.txt"
+        - ".gitlab-ci.yml"
+  script:
+    - bash conformance/ab/bench-queue-711-640/gate.sh
+
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
 # by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
