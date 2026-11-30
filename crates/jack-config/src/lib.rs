@@ -584,6 +584,45 @@ pub fn bash_observe_from_env() -> bool {
     bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
 }
 
+/// The switch for **#680 step 2**: cap how many characters of each tool's description are
+/// advertised — `JACK_TOOL_DESC_CAP`.
+///
+/// #680 measured the fixed prefix at **34.5%** of a median request and the tool block at
+/// **19,508 tokens** of it. Split by field the schemas are small and the *prose* is not: `Agent`
+/// alone is 4,329 tokens of description against a 466-token schema, and 73–77% of the whole block
+/// is description. The model needs to know what a tool does and how to call it; it does not need
+/// the tail of that documentation re-sent on every request of every turn.
+///
+/// The cap keeps the **opening** of each description — where "what this does", the argument
+/// guidance and the load-bearing warnings live — and cuts the remainder at a sentence boundary.
+/// A **character** budget, not a token budget: it is applied before any tokenizer runs, and a
+/// second ruler here would disagree with `estimate_text`'s at exactly the moments both are used
+/// (#547's rule).
+///
+/// **OFF by default**, and off is byte-identical: unset, empty, `0`, negative and **every
+/// malformed value** leave every description exactly as it is. A typo must never silently rewrite
+/// the text a model is told about a tool.
+pub const TOOL_DESC_CAP_KEYS: &[&str] = &["JACK_TOOL_DESC_CAP"];
+
+/// Parse an explicit `JACK_TOOL_DESC_CAP` value into a character budget.
+///
+/// `None` means **off**. Only a positive integer enables the cap; unset, empty, `0`, `-1` and
+/// every non-numeric value return `None`. Pure, so the rule is tested without racing on env.
+#[must_use]
+pub fn tool_desc_cap(value: Option<&str>) -> Option<usize> {
+    let n: usize = value?.trim().parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// Resolve the tool-description cap from the process environment (see [`TOOL_DESC_CAP_KEYS`]).
+///
+/// Read **once** per surface assembly, never re-read mid-session: a description that shrank
+/// halfway through would break the prompt prefix this switch exists to keep stable (#304).
+#[must_use]
+pub fn tool_desc_cap_from_env() -> Option<usize> {
+    tool_desc_cap(env_first_set(TOOL_DESC_CAP_KEYS).as_deref())
+}
+
 /// The switch for **#696 item 1**, overlapping the parts of session setup the first request does
 /// not need: `JACK_SESSION_SETUP_OVERLAP`.
 ///
@@ -1142,6 +1181,34 @@ mod tests {
                 "{on:?} must turn output observation ON"
             );
         }
+    }
+
+    /// #680 step 2: the description cap is OFF unless a POSITIVE integer is given. A typo must
+    /// never silently rewrite the text a model is told about a tool, so every malformed value —
+    /// including `0` and a negative — leaves the surface untouched. Pure, so no test mutates (or
+    /// races on) the process environment.
+    #[test]
+    fn tool_desc_cap_is_off_unless_positive_integer() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-1"),
+            Some("off"),
+            Some("nonsense"),
+            Some("800x"),
+            Some("800.5"),
+        ] {
+            assert_eq!(tool_desc_cap(off), None, "{off:?} must leave the cap OFF");
+        }
+        assert_eq!(tool_desc_cap(Some("800")), Some(800));
+        assert_eq!(
+            tool_desc_cap(Some(" 800 ")),
+            Some(800),
+            "outer space is trimmed"
+        );
+        assert_eq!(tool_desc_cap(Some("1")), Some(1));
     }
 
     /// #699 stage 1: the memory prefetch is OFF unless explicitly truthy, exactly like every other
