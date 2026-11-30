@@ -21,10 +21,49 @@ use jack_provider::{
 
 /// The empty stream exactly as the wire delivers it: a healthy `message_start`, then `message_stop`
 /// — no `message_delta`, so no stop reason ever arrives, and no content block in between.
-const EMPTY_NOREASON: &str =
-    include_str!("../../../conformance/fixtures/provider/sse-empty-noreason.sse");
-/// A normal text answer, used as the retry's recovery.
-const TEXT_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+///
+/// INLINE, not `include_str!` of the fixture under `conformance/`: that tree is pruned from the
+/// publish export (#242), so a product test embedding it cannot compile there (publish-surface
+/// gate). The same recording is the source fixture for this text; the body is short enough to pin
+/// here.
+const EMPTY_NOREASON: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-empty-725\",\"type\":\"message\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\
+     \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":26850,\
+     \"output_tokens\":0}}}\n",
+    "\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n",
+);
+
+/// A normal text answer, used as the retry's recovery. Inline for the same reason as above.
+const TEXT_TURN: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-text-725\",\"type\":\"message\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\
+     \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":24290,\
+     \"output_tokens\":0}}}\n",
+    "\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\
+     \"index\":0}\n",
+    "\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"},\
+     \"index\":0}\n",
+    "\n",
+    "event: content_block_stop\n",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+    "\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\
+     \"usage\":{\"input_tokens\":24290,\"output_tokens\":3,\"cache_creation_input_tokens\":0,\
+     \"cache_read_input_tokens\":2560}}\n",
+    "\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n",
+);
 
 /// A [`Transport`] that replays a queue of SSE bodies, one per `stream()` call, and counts them.
 struct ReplayTransport {

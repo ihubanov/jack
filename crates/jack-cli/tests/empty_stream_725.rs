@@ -13,10 +13,12 @@
 //! The call COUNT is the primary discriminator: "retry once" is a budget, not a loop, so a fourth
 //! or fifth call would mean the rung regressed into an unbounded re-ask.
 //!
-//! The gateway journals the captured body in `conformance/fixtures/provider/sse-empty-noreason.sse`
-//! — the shape the wire really delivers: `message_start` then `message_stop`, no `message_delta`,
-//! so no stop reason ever arrives. `live-transport` is required for a real provider; without it the
-//! whole file compiles out (where `-p` has no transport at all).
+//! The gateway answers with the recorded empty-no-stop-reason shape: `message_start` then
+//! `message_stop`, no `message_delta`, so no stop reason ever arrives. Both bodies are INLINE
+//! rather than `include_str!` of the fixtures under `conformance/`: that tree is pruned from the
+//! publish export (#242), so a product test embedding it cannot compile there (publish-surface
+//! gate). `live-transport` is required for a real provider; without it the whole file compiles out
+//! (where `-p` has no transport at all).
 
 #![cfg(feature = "live-transport")]
 
@@ -29,10 +31,44 @@ use std::sync::Arc;
 
 /// The empty stream exactly as the wire delivers it: healthy `message_start`, then `message_stop`,
 /// with no content block and no stop reason in between.
-const EMPTY_NOREASON: &str =
-    include_str!("../../../conformance/fixtures/provider/sse-empty-noreason.sse");
+const EMPTY_NOREASON: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-empty-725\",\"type\":\"message\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\
+     \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":26850,\
+     \"output_tokens\":0}}}\n",
+    "\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n",
+);
+
 /// A normal text answer: what the retry must recover to in arm `recovered`.
-const TEXT_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+const TEXT_TURN: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-text-725\",\"type\":\"message\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\
+     \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":24290,\
+     \"output_tokens\":0}}}\n",
+    "\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\
+     \"index\":0}\n",
+    "\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"},\
+     \"index\":0}\n",
+    "\n",
+    "event: content_block_stop\n",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+    "\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\
+     \"usage\":{\"input_tokens\":24290,\"output_tokens\":3,\"cache_creation_input_tokens\":0,\
+     \"cache_read_input_tokens\":2560}}\n",
+    "\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n",
+);
 
 /// The prompt every arm sends.
 const PROMPT: &str = "say something";
