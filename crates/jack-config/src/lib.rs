@@ -1382,8 +1382,21 @@ mod tests {
             assert!(notice.contains("stays MANAGED"), "{notice}");
         }
         // The empty string is the one subtle case: it is SET but carries no word, so it is not a
-        // readable arm. `first_set` skips it, which keeps the process-level read on the default.
-        assert_eq!(env_first_set(&["JACK_MEMORY_PROBE_MISSING"]), None);
+        // readable arm. `first_set` skips it and falls through to the next key, which is what
+        // keeps the process-level read on the default when an operator exports an empty switch.
+        // Both cases are pinned through the pure `first_set` with a supplied getter: reading the
+        // REAL environment here would make the test depend on how the runner was invoked.
+        let empty_then_value = |key: &str| match key {
+            "EMPTY_PROBE" => Some(String::new()),
+            "VALUE_PROBE" => Some("off".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_set(empty_then_value, &["EMPTY_PROBE", "VALUE_PROBE"]),
+            Some("off".to_string()),
+            "an exported-but-empty switch is skipped, never read as a value"
+        );
+        assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
     }
 
     /// #726: the arms' own spellings, so a log line or a vitals row cannot drift from the word the
