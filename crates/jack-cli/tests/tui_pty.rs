@@ -1282,9 +1282,42 @@ impl Session {
         }
     }
 
+    /// Write EVERY byte to the pty, retrying short writes and `EINTR`.
+    ///
+    /// #718: this used to call `libc::write` ONCE and discard the return. A pty write is allowed to
+    /// come up short, so a burst past that boundary silently lost its tail — and in the
+    /// literal-send-text repro the tail is the payload's end AND the operator's Enter. A gate
+    /// built on this could not distinguish "jack ate the key" from "the harness never sent it",
+    /// which is exactly the ambiguity that made #718 hard to pin down.
+    ///
+    /// The master stays BLOCKING: the capture thread in [`Session::start`] reads the same fd with
+    /// a plain `libc::read`, and `O_NONBLOCK` there would turn its first `EAGAIN` into the end of
+    /// the capture. So a write on a full line discipline blocks with no way for this loop to bound
+    /// it; the wedge it could hide is bounded by the gate's own deadline instead. `WouldBlock` is
+    /// kept because the fd's mode is a property of this helper's caller, not of the loop.
     fn send(&self, bytes: &[u8]) {
-        unsafe {
-            libc::write(self.master, bytes.as_ptr() as *const c_void, bytes.len());
+        let mut off = 0;
+        while off < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master,
+                    bytes[off..].as_ptr() as *const c_void,
+                    bytes.len() - off,
+                )
+            };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                _ => panic!("#718: pty write failed after {off} bytes: {err}"),
+            }
         }
     }
 
@@ -15597,4 +15630,195 @@ fn gate117_a_live_monitor_is_listed_and_stoppable_from_the_background_surface() 
         sess.grid_text()
     );
     sess.quit();
+}
+
+/// A deterministic single-line payload of about `bytes` bytes: a distinctive head marker, then
+/// base64-alphabet filler (no whitespace, so the whole thing is ONE token exactly as a
+/// `herdr pane send-text` brief is), then a tail marker.
+///
+/// Base64 is the reported shape and it carries `/`, so the payload also exercises the path-token
+/// branch of the completion refresh rather than a prose line that takes the cheap branch.
+fn paste_payload(bytes: usize, tag: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let head = format!("{tag}_");
+    let tail = "_END";
+    let body = bytes.saturating_sub(head.len() + tail.len());
+    let mut s = String::with_capacity(bytes);
+    s.push_str(&head);
+    for i in 0..body {
+        s.push(ALPHABET[i % ALPHABET.len()] as char);
+    }
+    s.push_str(tail);
+    s
+}
+
+/// The composer's landing witness for `payload`: a paste past `PASTE_INLINE_MAX_CHARS` is stored
+/// out of band behind the T-15 placeholder, so the placeholder — not the bytes — is what reaches
+/// the one-row composer.
+fn paste_landed(sess: &Session, payload: &str) -> bool {
+    let row = sess.composer_row();
+    // EITHER landing shape counts. A paste that reaches the binary as one `Event::Paste` past the
+    // T-15 threshold shows the placeholder; one whose wrapper was broken into literal keys shows
+    // the text itself. Keying on the placeholder alone is VACUOUS for the literal case — the
+    // predicate is then never true, so "the composer cleared" reads true from the first frame and
+    // a swallowed Enter passes. Both shapes are checked so the predicate means "the payload is in
+    // the composer" either way.
+    row.contains("[pasted #") || row.contains(payload_head(payload))
+}
+
+/// The distinctive front of a payload — enough to identify it on the composer row without the
+/// comparison touching kilobytes on every frame.
+fn payload_head(payload: &str) -> &str {
+    &payload[..payload.len().min(16)]
+}
+
+/// Write `payload` in bounded chunks. A single `libc::write` of 8 kB can overfill the pty buffer
+/// under a child that is not draining fast, so the paste is fed in the same short rhythm a
+/// terminal uses. The bracketed wrapper is the caller's.
+fn feed_payload(sess: &Session, payload: &str) {
+    for chunk in payload.as_bytes().chunks(512) {
+        sess.send(chunk);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// #718: a LARGE bracketed paste must not leave the composer swallowing Enter for tens of
+/// seconds. The paste state must end at the `ESC[201~` marker, whatever the size.
+///
+/// Shown failing first: before the fix the Enter here is lost inside the composer and the gate
+/// blocks until its deadline.
+fn assert_paste_then_enter_submits(bytes: usize) {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    let payload = paste_payload(bytes, "PASTED718");
+    sess.send(b"\x1b[200~");
+    feed_payload(&sess, &payload);
+    sess.send(b"\x1b[201~");
+    // The payload must have LANDED before the Enter, or a swallowed-Enter pass could be a paste
+    // that never arrived at all.
+    await_or_block!(
+        sess.wait_until(|s| paste_landed(s, &payload)),
+        "the {} B paste never reached the composer; composer row = {:?}",
+        bytes,
+        sess.composer_row()
+    );
+    // The issue's timing: a pause a human's paste leaves behind, well short of the 20-30 s stall.
+    std::thread::sleep(Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    sess.send(b"\r");
+    // The verdict is the TURN with its own attribution row, not a cleared composer: a cleared row
+    // alone can be satisfied by a predicate that was never true (see `paste_landed`), and the
+    // acceptance is "the turn starts", so the row is what is waited on and timed together.
+    let submitted = sess.wait_until(|s| s.grid_text().contains(USER_LABEL));
+    assert!(
+        submitted,
+        "Enter was swallowed after a {} B paste (#718): {:#?} after the Enter, no turn had been \
+         rendered — a second Enter was still needed. composer row = {:?}\n{}",
+        bytes,
+        started.elapsed(),
+        sess.composer_row(),
+        sess.grid_text()
+    );
+}
+
+/// GATE 118 (#718) — a 1 kB single-line bracketed paste submits on the next Enter.
+#[test]
+fn gate118_a_bracketed_1k_paste_then_enter_starts_the_turn() {
+    assert_paste_then_enter_submits(1024);
+}
+
+/// GATE 119 (#718) — a 2.5 kB paste (the measured 2.1-2.4 kB briefs) submits on the next Enter.
+#[test]
+fn gate119_a_bracketed_2500_paste_then_enter_starts_the_turn() {
+    assert_paste_then_enter_submits(2500);
+}
+
+/// GATE 120 (#718) — an 8 kB paste submits on the next Enter.
+#[test]
+fn gate120_a_bracketed_8000_paste_then_enter_starts_the_turn() {
+    assert_paste_then_enter_submits(8000);
+}
+
+/// GATE 121 (#718) — NEGATIVE CONTROL: an Enter that arrives MID-paste, before `ESC[201~`, is paste
+/// content and does not submit. It must not start a turn, and the paste must still land whole.
+#[test]
+fn gate121_an_enter_mid_paste_is_text_not_submit() {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    let payload = paste_payload(2500, "MIDPASTE718");
+    let (head, tail) = payload.split_at(payload.len() / 2);
+    sess.send(b"\x1b[200~");
+    feed_payload(&sess, head);
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !sess.grid_text().contains(USER_LABEL),
+        "an Enter inside the paste started a turn (#718); a bracketed Enter is content:\n{}",
+        sess.grid_text()
+    );
+    feed_payload(&sess, tail);
+    sess.send(b"\x1b[201~");
+    await_or_block!(
+        sess.wait_until(|s| paste_landed(s, &payload)),
+        "the paste did not land after its end marker; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.grid_text().contains(USER_LABEL),
+        "the mid-paste Enter took effect after all:\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 122 (#718) — the OPERATOR'S OWN repro: `herdr pane send-text`, which writes the brief as
+/// LITERAL bytes with no bracketed wrapper, so it arrives as one `Event::Key` per character rather
+/// than as one `Event::Paste`. That is the shape the issue measured at 15:09:16 and 15:25:57, and
+/// the one the bracketed gates above cannot cover.
+///
+/// The issue's own timing: a 7 s pause after the paste (what the harness's caller waits), then
+/// Enter. Pre-fix the queue still holds a thousand-odd keys at that point, every one of them
+/// paying a full repaint, so the Enter lands behind them and the brief stays on the prompt line.
+/// The gate therefore bounds the submit tightly rather than merely waiting it out.
+#[test]
+fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // `head -c 2300 /dev/urandom | base64 -w0` is the issue's payload; base64-alphabet filler is
+    // the same shape without depending on urandom.
+    let payload = paste_payload(2300, "LITERAL718");
+    sess.send(payload.as_bytes());
+    std::thread::sleep(Duration::from_secs(7));
+    let landed = paste_landed(&sess, &payload);
+    assert!(
+        landed,
+        "#718: after the issue's own 7 s pause the brief was still landing — the key queue had \
+         not drained, which is the stall. composer row = {:?}",
+        sess.composer_row()
+    );
+    let started = std::time::Instant::now();
+    sess.send(b"\r");
+    // The verdict is the TURN, not a cleared composer — same reason as the bracketed helper.
+    let submitted = sess.wait_until(|s| s.grid_text().contains(USER_LABEL));
+    assert!(
+        submitted,
+        "the Enter after a literal 2.3 kB send-text was swallowed: {:#?} after it, no turn had \
+         been rendered — the issue's bar is well under 1 s (#718). composer row = {:?}",
+        started.elapsed(),
+        sess.composer_row()
+    );
 }

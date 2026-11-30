@@ -678,13 +678,15 @@ mod tests {
         let ui = HeadlessUi::new(OutputFormat::Text).with_inputs(vec![
             InputEvent::Submit {
                 text: "do this".into(),
+                display: String::new(),
             },
             InputEvent::Interrupt,
         ]);
         assert_eq!(
             ui.next_input().await,
             InputEvent::Submit {
-                text: "do this".into()
+                text: "do this".into(),
+                display: String::new(),
             }
         );
         assert_eq!(ui.next_input().await, InputEvent::Interrupt);
