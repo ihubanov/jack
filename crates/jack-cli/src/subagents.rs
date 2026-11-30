@@ -67,6 +67,30 @@ impl Provider for SharedProvider {
     fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
         self.0.stream_attempt(request, attempt)
     }
+
+    // And the per-call wire knobs (#640), for the same reason and with a worse failure mode.
+    //
+    // `Provider::stream_with`'s default ignores the options and calls `stream`, which is right for
+    // an adapter whose wire has no knobs and WRONG for a pass-through wrapper: the reasoning
+    // agent's side calls state `CallOptions::side("disabled", …)` precisely so their own thinking
+    // mode is not the session's, and every one of them goes through this wrapper. Dropping the
+    // options left `enable_thinking` unset on the wire, so the server's default (thinking ON) ran.
+    //
+    // The failure is silent and reads as a product verdict rather than a wiring bug: the directive
+    // call has a 32-token cap, a thinking reply spends all 32 on `reasoning_content` and returns
+    // EMPTY content with `finish_reason=length`, and `parse_directive` then reads that empty string
+    // as `NotRelevant`. The A/B reports "the reasoning agent is inert here" while the model never
+    // had a chance to answer. Measured on jetson-agx-orin (Qwen3.6-35B-A3B), the identical directive
+    // prompt at max_tokens=32: thinking on -> content '' / reasoning 127 chars / finish=length;
+    // thinking off -> content 'PREFER A: retry the failed call once before changing approach' /
+    // reasoning 0 / finish=stop.
+    fn stream_with(
+        &self,
+        request: Request,
+        options: jack_provider::CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream_with(request, options)
+    }
 }
 
 /// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
@@ -2804,6 +2828,74 @@ mod tests {
             recorder.0.load(Ordering::SeqCst),
             7,
             "the wrapper must carry the attempt tag to the inner provider, never fall back to `stream`"
+        );
+    }
+
+    /// #640: the same wrapper must forward the **per-call wire knobs**.
+    ///
+    /// `Provider::stream_with`'s default drops the options and calls `stream`. That default is
+    /// correct for an adapter whose wire has no knobs, and wrong for a pass-through wrapper: every
+    /// reasoning side call reaches the wire through here, and each one states
+    /// `CallOptions::side("disabled", …)` so its own thinking mode is not the session's.
+    ///
+    /// The dropped-knobs failure is silent and impersonates a product result. The directive call
+    /// caps at 32 tokens; with thinking left on, the reply spends all 32 on `reasoning_content` and
+    /// returns EMPTY content with `finish_reason=length`, which `parse_directive` reads as
+    /// `NotRelevant`. The A/B then reports "the reasoning agent is inert here" while the model was
+    /// never given a chance to answer. Pinned here so the wrapper cannot regress quietly again.
+    #[test]
+    fn shared_provider_forwards_the_per_call_wire_knobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Recorder(AtomicBool);
+
+        impl Provider for Recorder {
+            fn name(&self) -> &str {
+                "recorder"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                Err(ProviderError::Transport(
+                    "reached `stream`, so the per-call knobs were dropped".into(),
+                ))
+            }
+            fn stream_with(
+                &self,
+                _request: Request,
+                options: jack_provider::CallOptions,
+            ) -> Result<EventStream, ProviderError> {
+                // The options must arrive INTACT, not merely arrive: a wrapper that forwarded a
+                // default would still be dropping the thinking mode the reasoning call set.
+                self.0
+                    .store(options.thinking == Some("disabled"), Ordering::SeqCst);
+                Err(ProviderError::Transport(
+                    "reached the knobbed stream".into(),
+                ))
+            }
+        }
+
+        let recorder = Arc::new(Recorder(AtomicBool::new(false)));
+        let shared = shared_provider(recorder.clone());
+        let request = Request {
+            model: "jack-1".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        // The reasoning agent's own directive options, verbatim.
+        let _ = shared.stream_with(request, jack_provider::CallOptions::side("disabled", 3));
+        assert!(
+            recorder.0.load(Ordering::SeqCst),
+            "the wrapper must carry the per-call knobs to the inner provider, never fall back to \
+             `stream` — a dropped `thinking=disabled` makes every directive call answer empty"
         );
     }
 
