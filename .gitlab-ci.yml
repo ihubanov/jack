@@ -380,6 +380,17 @@ lint-gates:
     - bash ops/parity/run.sh --self-test
     - bash ops/parity/staleness.sh --self-test
     #
+    # #631 (part of #367) — the twin-pipeline ASSERTION. `workflow:rules` suppresses a branch
+    # pipeline when its commit already has an MR, but a rule is only as good as its last edit, and
+    # #204 records that a bad `workflow:` block creates ZERO pipelines everywhere — a strictly
+    # worse failure than a red one. This step is the offline half: recorded fixtures prove a real
+    # twin window REDs (the documented p7250/p7251 pair), ZERO pipelines REDs (#204), a real clean
+    # window GREENs, and every not-a-twin arm (main push, tag, schedule, branch-with-no-MR) stays
+    # GREEN. `--self-test` is fully offline, so a network fault cannot redden it; the LIVE read is
+    # the `twin-pipeline-live` job below, which is main-only for the reason given there.
+    - echo "=== twin-pipeline-gate (#631) ==="
+    - python3 ops/twin-pipeline-gate.py --self-test
+    #
     # #295 — A JOB THAT RECORDS AN `artifacts/` DIR BUT DOES NOT UPLOAD IT. `tui-parity` on main
     # `099e3f42` recorded eleven capture dirs and uploaded eight: the `artifacts: paths` list never
     # named `tui-capture-u8-{fence,marked,quote}`, so a GREEN job produced three 160x40 scenario
@@ -1245,6 +1256,70 @@ board-sync:
         exit 1
       fi
     - GITLAB_TOKEN="$BOARD_SYNC_TOKEN" bash ops/board-sync.sh
+
+# The twin-pipeline ASSERTION (#631, part of #367) — the LIVE half; `--self-test` runs in
+# `lint-gates` above.
+#
+# READ-ONLY and DELIBERATELY RARE. It asks one question of a recent window of pipelines: does any
+# commit carry BOTH a branch pipeline and an MR pipeline? `workflow:rules` is supposed to make that
+# impossible — a non-default branch push creates no pipeline when its MR exists — but nothing
+# asserted it, so the next edit to `workflow:` could reintroduce the measured 2x duplicate (22 of
+# 38 commits before #367; the p7250/p7251 pair was 47 job rows for one commit) in total silence.
+#
+# It also catches the worse failure: a window with ZERO pipelines is the #204 signature — a broken
+# `workflow:` block creates no pipelines at all, everywhere, and there is no red to look at. The
+# gate REDs on an empty window rather than calling it clean, because a vacuous pass is exactly what
+# it exists to deny.
+#
+# NOT on every MR, on purpose. A twin is created by a PUSH or an `api` trigger, and neither is
+# something an MR pipeline should pay to re-check: the MR ref runs this branch's own CI file
+# (#257), so an MR run would judge the config the merge is about to replace. The scheduled run
+# is the steady-state detector, and the default-branch run is the one that can act on the answer.
+# A config-mutating MR is covered by `--self-test` (fixtures) plus the main run it lands on.
+twin-pipeline-live:
+  image: rust:1-bookworm
+  stage: lint
+  # A canceled gate is not a gate (#156/#154): this job's product IS the verdict, and a superseded
+  # main push would otherwise cancel it before it can record one.
+  interruptible: false
+  # Nothing `build` produced is consumed: this reads the API and nothing else, so skip the
+  # artifact download that a job without this key would do by default.
+  dependencies: []
+  cache: { key: "twin-pipeline-live", paths: [] }
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+  # The runner has no direct egress: dial the API through the shared proxy anchor (the same text
+  # `board-sync` and `publish` run).
+  before_script: *egress-proxy-env
+  variables:
+    GITLAB_API: "$CI_API_V4_URL"
+  script:
+    - |
+      # This job's INPUT is the GitLab API, so it must NOT bypass the egress proxy for
+      # $CI_SERVER_HOST. `default: before_script` publishes NO_PROXY="gitlab,$CI_SERVER_HOST,...",
+      # which is right for jobs that only fetch code and crates. curl honours NO_PROXY, so an
+      # inherited value would silently route this call around the proxy and fail. Cleared here
+      # because a job-level `variables:` entry is exported BEFORE before_script and would lose.
+      export NO_PROXY="localhost,127.0.0.1"
+      export no_proxy="$NO_PROXY"
+      # Host and route only — never the token, never the proxy credentials — so a red run can
+      # say how it dialled. `proxy_configured` is a boolean, not the credential.
+      api_host=$(printf '%s' "$CI_API_V4_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')
+      echo "twin-pipeline-live: api_host=${api_host} no_proxy=${no_proxy} proxy_configured=${CI_EGRESS_PROXY_HOST:+yes}"
+    # Read-only, one request, no writes. The token comes from the environment (GITLAB_TOKEN, then
+    # CI_JOB_TOKEN, then the operator's credential file) — the ops/ci-baseline.py contract, so a
+    # local run needs no env file and CI needs no bespoke wiring.
+    #
+    # Exit codes are kept DISTINCT on purpose: 0 PASS, 1 RED (a twin or an empty window), 2
+    # FETCH-FAIL. A fetch failure is NOT a pass — a gate that cannot read must say so, because
+    # "could not look" and "looked and found nothing" print the same green otherwise.
+    - |
+      set +e
+      python3 ops/twin-pipeline-gate.py --window 100
+      rc=$?
+      echo "twin-pipeline-live: exit=$rc (0 PASS, 1 RED, 2 FETCH-FAIL)"
+      exit $rc
 
 # M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
 # captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
