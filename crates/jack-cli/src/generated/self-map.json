@@ -303,6 +303,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
         },
         {
@@ -659,6 +663,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
         },
         {
@@ -976,6 +984,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -1415,6 +1427,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
         },
         {
@@ -1683,6 +1699,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
         },
         {
@@ -1748,6 +1768,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2064,6 +2088,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
