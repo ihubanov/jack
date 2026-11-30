@@ -54,13 +54,16 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 13] = [
+const CHECK_IDS: [&str; 14] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
     "transcript-vectors",
     "judge-off-host",
     "managed-judge",
+    // #607: beside the judge rows, because a held backlog is what the gate leaves behind when the
+    // judge cannot answer or scores a write under the accept threshold.
+    "held-backlog",
     "binary-not-replaced",
     "lesson-store-loads",
     "dense-tier-engaged",
@@ -268,6 +271,16 @@ fn wait_provably_dead(url: &str) {
 /// See `jack_embed_url_is_read_as_a_full_endpoint_and_as_a_base` for why one value cannot satisfy
 /// both without a body that carries both keys.
 fn stack(dim: usize) -> Stub {
+    // A drained backlog: every healthy fixture stays quiet, and the WARN case is its own fixture.
+    stack_with_backlog(dim, 0, 0.0)
+}
+
+/// [`stack`] with the node's held backlog set (#607).
+///
+/// The backlog is the one field a healthy stack must state and a stale one must shout about, so it
+/// is a parameter here rather than a second copy of the whole stub — the routes must stay identical
+/// between the two, or a test would be measuring its own fixture.
+fn stack_with_backlog(dim: usize, pending: u64, oldest_age_secs: f64) -> Stub {
     let embed_body = json!({
         // The SAGE wire's `EmbedResponse` (`jack-sage/src/wire.rs`).
         "embedding": vec![0.25f64; dim],
@@ -292,9 +305,23 @@ fn stack(dim: usize) -> Stub {
         "results": { "vitals-canary": { "p_yes": 0.97 } },
     })
     .to_string();
+    // #607: the node's real `voter` block, field for field as `GET /ready` answers it — the shape
+    // was read off a live node, so a renamed field would fail here rather than silently skip.
+    let ready_body = json!({
+        "status": "ready",
+        "voter": {
+            "checked": true,
+            "running": true,
+            "pending_proposed": pending,
+            "oldest_proposed_age_seconds": oldest_age_secs,
+        },
+    })
+    .to_string();
     Stub::serve(move |target, _body| {
         if target.contains("embed") {
             (200, embed_body.clone())
+        } else if target.contains("/ready") {
+            (200, ready_body.clone())
         } else if target.contains("/v1/memory/query") {
             (200, query_body.clone())
         } else if target.contains("/v1/judge") {
@@ -749,7 +776,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Eleven SKIPs of thirteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Twelve SKIPs of fourteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `dense-tier-engaged` skips for
@@ -759,7 +786,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // configures no hook at all: there is no command to resolve, and reporting that as a PASS would
     // claim a guard was checked that never existed (#217). `empty-stream` (#725) skips for the same
     // reason: a fresh `jack vitals` process runs no session, so it has no empty-stream counters.
-    assert_eq!(report["skipped"], json!(11));
+    // `held-backlog` (#607) skips because there is no node to ask — and it must NEVER pass on that,
+    // since a backlog nobody could read is exactly the silence #607 was filed about.
+    assert_eq!(report["skipped"], json!(12));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
@@ -1189,6 +1218,80 @@ fn an_unreachable_judge_fails_naming_the_judge() {
         judge_evidence.contains(&format!("{dead}/v1/judge")),
         "the FAIL must name the probe URL: {judge_evidence}"
     );
+}
+
+// ---- 4b. the held backlog (#607) --------------------------------------------------------------
+
+/// A held backlog past the expectation is a **WARN** that names both numbers — the surface #607
+/// said was missing entirely.
+///
+/// This is the whole point of the row: 609 memories sat in `proposed` for 14 days and no command
+/// said so. A WARN (not a FAIL) because a hold is a design choice, not breakage; but a WARN the
+/// operator reads, carrying the count, the age, and why nothing clears it on its own.
+#[test]
+fn a_stale_held_backlog_warns_naming_the_count_and_the_age() {
+    let scratch = Scratch::new("held-backlog");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    // 609 rows, 14.4 days — #607's own figures, from a real `/ready` voter block.
+    let stub = stack_with_backlog(DIM, 609, 1_242_150.0);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a held backlog is a WARN, not a FAIL — it must not gate CI: {report}"
+    );
+    assert_report_is_self_consistent(&report);
+
+    assert_eq!(level(&report, "held-backlog"), "WARN");
+    let backlog_evidence = evidence(&report, "held-backlog");
+    assert!(
+        backlog_evidence.contains("609 memories"),
+        "the WARN must name the size: {backlog_evidence}"
+    );
+    assert!(
+        backlog_evidence.contains("14d 9h"),
+        "the WARN must name the age in the operator's units: {backlog_evidence}"
+    );
+    assert!(
+        backlog_evidence.contains("never re-judges"),
+        "the WARN must say why it will not clear itself: {backlog_evidence}"
+    );
+    assert!(
+        row(&report, "held-backlog")["fix"].as_str().is_some(),
+        "a WARN must carry a fix line naming the command that drains it: {report}"
+    );
+}
+
+/// The same install with a drained backlog passes quietly — and still states the number, so an
+/// operator reading a PASS can tell "zero held" from "not measured".
+#[test]
+fn a_drained_held_backlog_passes_and_still_states_the_count() {
+    let scratch = Scratch::new("held-backlog-clear");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack_with_backlog(DIM, 0, 0.0);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(0), "a drained backlog must not gate: {report}");
+    assert_eq!(level(&report, "held-backlog"), "PASS");
 }
 
 // ---- 5. the stale binary ---------------------------------------------------------------------

@@ -88,6 +88,16 @@ pub enum Expectation {
     /// fault to warn about here — there is no "move it to the GPU box" advice to give for an engine
     /// Jack itself provisioned. The only observable fact is that it answers.
     ManagedJudgeAnswers,
+    /// The memory gate's held backlog actually drains — #607 (609 memories sat in `proposed` for
+    /// 14 days with 96 votes ever, and no surface put a number on it).
+    ///
+    /// The gate holds a write when its judge cannot answer, or when the judge scores it below the
+    /// accept threshold. Either way the row stays `proposed` until an **operator** decides it: SAGE
+    /// never re-judges a held row on its own, so a hold is permanent unless it is read. That is a
+    /// design choice, not a break — but an undrained backlog is unbounded, because the voter
+    /// re-scans every `proposed` row each tick (#603's idle CPU). This row is the count and the age
+    /// that make the growth visible before a fortnight has passed.
+    HeldBacklog,
     /// The running binary still matches the one on disk — the stale-binary miss.
     BinaryNotReplaced,
     /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
@@ -146,6 +156,7 @@ impl Expectation {
             Self::TranscriptVectors => "transcript-vectors",
             Self::JudgeOffHost => "judge-off-host",
             Self::ManagedJudgeAnswers => "managed-judge",
+            Self::HeldBacklog => "held-backlog",
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
             Self::DenseTierEngaged => "dense-tier-engaged",
@@ -174,6 +185,9 @@ impl Expectation {
             Self::JudgeOffHost => "the judge answers and does not share Jack's host",
             Self::ManagedJudgeAnswers => {
                 "the managed judge Jack's own node runs answers when asked (#708)"
+            }
+            Self::HeldBacklog => {
+                "the memory gate's held backlog is drained, not growing unseen (#607)"
             }
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
             Self::LessonStoreLoads => {
@@ -219,6 +233,12 @@ impl Expectation {
             Self::ManagedJudgeAnswers => Some(
                 "start the managed judge through the node's own start-ollama route (an armed \
                  `jack vitals` does this once)",
+            ),
+            Self::HeldBacklog => Some(
+                "the backlog drains only when a person decides it (SAGE never re-judges a held \
+                 row): settle what can be settled with `/review-queue list`, then `accept <id>` or \
+                 `reject <id>` — or, if the rows should never have been held, fix the gate reason \
+                 each row names",
             ),
             Self::BinaryNotReplaced => {
                 Some("restart Jack so the process matches the binary on disk")
@@ -404,6 +424,7 @@ pub fn run_all() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_judge(),
         check_managed_judge(config_home.as_deref()),
+        check_held_backlog(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_dense_tier_engaged(),
@@ -1264,6 +1285,141 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
             expectation,
             format!("the managed judge {model} at {url} did not answer: {reason}"),
         ),
+    }
+}
+
+/// How old the oldest held row may get before `held-backlog` stops being quiet (#607).
+///
+/// Seven days, not one: a hold is meant to be read by a person, and a person is not always at the
+/// desk the day a write is held. What the row exists to catch is the shape #607 found — rows that
+/// had sat for **14.4 days** while nobody was told a number — so the line is drawn well inside
+/// that, where an operator still has time to act on the cause rather than on a fortnight of drift.
+const HELD_BACKLOG_MAX_AGE_SECS: f64 = 7.0 * 86_400.0;
+
+/// The memory gate's held backlog, as `GET /ready` reports it (#607).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeldBacklog {
+    /// Rows the voter still has in `proposed`.
+    pending: u64,
+    /// The age of the oldest of them, in seconds.
+    oldest_age_secs: f64,
+}
+
+/// Read the `voter` block's backlog fields out of a `/ready` body.
+///
+/// `None` when the body carries no `voter` block or no `pending_proposed`: a node that does not
+/// report its voter says NOTHING about its backlog, and `sage_node::parse_voter_block` records the
+/// same trap for the same reason ("voter=absent" was once printed for a node that was not
+/// answering at all). An absent field must therefore SKIP, never read as an empty queue.
+fn parse_held_backlog(body: &Value) -> Option<HeldBacklog> {
+    let voter = body.get("voter")?.as_object()?;
+    Some(HeldBacklog {
+        pending: voter.get("pending_proposed").and_then(Value::as_u64)?,
+        // A node that reports a backlog but no age is treated as having none, so the count still
+        // speaks and only the age-based WARN is withheld.
+        oldest_age_secs: voter
+            .get("oldest_proposed_age_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    })
+}
+
+/// Seconds as the `3d 4h` shape an operator reads; under a day it is bare hours (`5h`).
+fn humanise_age(secs: f64) -> String {
+    let total = if secs.is_finite() {
+        secs.max(0.0).round() as u64
+    } else {
+        0
+    };
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else {
+        format!("{hours}h")
+    }
+}
+
+/// The pure core of [`check_held_backlog`]: no socket, so every arm is a test.
+///
+/// `Err` is the SKIP evidence — the reason this row could not measure (no node, no answer, no voter
+/// block). A SKIP is not a PASS (#217): a backlog that was never read has not been shown to be
+/// drained, and this is exactly the surface whose absence let #607 run for a fortnight.
+fn held_backlog_row(read: Result<HeldBacklog, String>) -> Check {
+    let expectation = Expectation::HeldBacklog;
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return Check::skip(expectation, why),
+    };
+    if read.pending == 0 {
+        return Check::pass(
+            expectation,
+            "the memory gate holds no rows awaiting review, so the backlog is drained",
+        );
+    }
+    let age = humanise_age(read.oldest_age_secs);
+    if read.oldest_age_secs >= HELD_BACKLOG_MAX_AGE_SECS {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} memories are held awaiting review and the oldest has waited {age} — past \
+                 the {}d expectation; SAGE never re-judges a held row on its own",
+                read.pending,
+                (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{} memories are held awaiting review, oldest {age} — inside the {}d expectation",
+            read.pending,
+            (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
+        ),
+    )
+}
+
+/// Is the memory gate's held backlog draining — and is its size and age visible (#607)?
+///
+/// The gate holds a write when its judge cannot answer or scores it below the accept threshold, and
+/// the row then stays `proposed` until an operator decides it. That is a design choice, so this row
+/// does not report holding as a fault; what it reports is a backlog nobody has been told about. Six
+/// hundred-odd rows sat for a fortnight while every surface stayed silent, and the voter re-scans
+/// every one of them each tick (#603's idle CPU), so the silence is what makes the cost unbounded.
+fn check_held_backlog(config_home: Option<&Path>) -> Check {
+    let target = node_target(config_home);
+    let Some(endpoint) = target.endpoint() else {
+        return held_backlog_row(Err(target.skip_reason()));
+    };
+    let url = format!("{}/ready", endpoint.trim_end_matches('/'));
+    let response = match http_call(&url, "GET", &[], b"") {
+        Ok(response) => response,
+        Err(err) => {
+            return held_backlog_row(Err(format!(
+                "the node's {url} could not be read ({}): {err}",
+                target.describe()
+            )))
+        }
+    };
+    if response.status != 200 {
+        return held_backlog_row(Err(format!(
+            "the node answered {url} with status {}",
+            response.status
+        )));
+    }
+    let body: Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(err) => {
+            return held_backlog_row(Err(format!("the {url} body did not parse: {err}")))
+        }
+    };
+    match parse_held_backlog(&body) {
+        Some(read) => held_backlog_row(Ok(read)),
+        None => held_backlog_row(Err(format!(
+            "the node at {url} ({}) reported no voter block, so it says nothing about its held \
+             backlog",
+            target.describe()
+        ))),
     }
 }
 
@@ -2552,6 +2708,123 @@ mod tests {
         assert!(
             check.fix_line().is_some(),
             "a WARN must carry a fix line for the operator"
+        );
+    }
+
+    // ---- #607: the held backlog ------------------------------------------------------------
+
+    /// The node's `voter` block is the only source, and an ABSENT block must not read as "drained".
+    ///
+    /// This is the exact trap `sage_node::parse_voter_block` records: a node that reports no voter
+    /// says nothing about it, so a zero-read would be a fabricated PASS. #607 is the cost of that
+    /// silence — 609 rows, a fortnight, no surface saying a number.
+    #[test]
+    fn an_absent_voter_block_is_unread_not_drained() {
+        assert_eq!(parse_held_backlog(&serde_json::json!({"status": "ready"})), None);
+        // A block with no `pending_proposed` is equally unread: the count is the measurement.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"voter": {"running": true, "checked": true}})),
+            None
+        );
+        // The full shape parses.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({
+                "voter": {"pending_proposed": 609, "oldest_proposed_age_seconds": 1_242_150.0},
+            })),
+            Some(HeldBacklog {
+                pending: 609,
+                oldest_age_secs: 1_242_150.0,
+            })
+        );
+        // A backlog with no age still reports the COUNT, so the row speaks and only the age-based
+        // WARN is withheld.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"voter": {"pending_proposed": 3}})),
+            Some(HeldBacklog {
+                pending: 3,
+                oldest_age_secs: 0.0,
+            })
+        );
+    }
+
+    /// The ages an operator reads, in the `3d 4h` shape — the 14.4-day figure in #607's own title
+    /// renders as `14d 9h`, so the number in the report is the number in the issue.
+    #[test]
+    fn an_age_is_reported_in_days_and_hours() {
+        assert_eq!(humanise_age(0.0), "0h");
+        assert_eq!(humanise_age(59.0), "0h");
+        assert_eq!(humanise_age(3_600.0), "1h");
+        assert_eq!(humanise_age(45.0 * 3_600.0), "1d 21h");
+        assert_eq!(humanise_age(86_400.0), "1d 0h");
+        assert_eq!(humanise_age(1_242_150.0), "14d 9h");
+        // A non-finite age is not a number to print; it must not poison the line.
+        assert_eq!(humanise_age(f64::NAN), "0h");
+        assert_eq!(humanise_age(-5.0), "0h");
+    }
+
+    /// The four outcomes of the row, asserted on the LEVEL: this is the surface #607 was missing.
+    ///
+    /// A drained queue passes; a young queue passes and still states its size (a number is the point);
+    /// a queue past the expectation WARNs; and anything unreadable SKIPs — never passes, because a
+    /// backlog that could not be read has not been shown to be drained (#217).
+    #[test]
+    fn the_held_backlog_row_reports_size_and_age_and_never_passes_unread() {
+        let drained = held_backlog_row(Ok(HeldBacklog {
+            pending: 0,
+            oldest_age_secs: 0.0,
+        }));
+        assert_eq!(drained.expectation, Expectation::HeldBacklog);
+        assert_eq!(drained.level, Level::Pass, "{}", drained.evidence);
+
+        let young = held_backlog_row(Ok(HeldBacklog {
+            pending: 4,
+            oldest_age_secs: 3_600.0,
+        }));
+        assert_eq!(young.level, Level::Pass, "{}", young.evidence);
+        assert!(
+            young.evidence.contains("4 memories") && young.evidence.contains("1h"),
+            "a PASS must still state the size and age: {}",
+            young.evidence
+        );
+
+        // #607 itself: 609 rows, 14.4 days. It must WARN, name both numbers, and say why it matters.
+        let stale = held_backlog_row(Ok(HeldBacklog {
+            pending: 609,
+            oldest_age_secs: 1_242_150.0,
+        }));
+        assert_eq!(stale.level, Level::Warn, "{}", stale.evidence);
+        assert!(
+            stale.evidence.contains("609 memories") && stale.evidence.contains("14d 9h"),
+            "the WARN must name the size and the age: {}",
+            stale.evidence
+        );
+        assert!(
+            stale.evidence.contains("never re-judges"),
+            "the WARN must say why it will not clear itself: {}",
+            stale.evidence
+        );
+        assert!(
+            stale.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+
+        // Unread is a SKIP with its reason, never a PASS.
+        let unread = held_backlog_row(Err("the node reported no voter block".to_string()));
+        assert_eq!(unread.level, Level::Skip, "{}", unread.evidence);
+        assert!(
+            unread.evidence.contains("no voter block"),
+            "the SKIP must say what could not be read: {}",
+            unread.evidence
+        );
+    }
+
+    /// The expectation's fix line points at the ONLY thing that drains the queue: a person deciding.
+    #[test]
+    fn the_held_backlog_fix_names_the_operator_decision() {
+        let fix = Expectation::HeldBacklog.fix().expect("a fix line");
+        assert!(
+            fix.contains("review-queue") && fix.contains("accept"),
+            "the fix must name the command that drains it: {fix}"
         );
     }
 }
