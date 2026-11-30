@@ -2698,8 +2698,27 @@ feature-herdr:
 # the `crates/` walk + root `Cargo.toml` (inside `crates/**/*` / `Cargo.toml`) and
 # `mcp-servers.lock`, which is why those two extra entries below are load-bearing.
 conformance:
-  image: rust:1-bookworm
-  stage: conformance
+  # #635: amd64 pin, the same line every artifact consumer carries (.artifact-gate, kanban-e2e,
+  # install-smoke). This is what makes the artifact EXECUTABLE here: `build` runs on this fleet's
+  # arm64 hosts but cross-compiles the SHIPPED x86_64 musl binary (job 306132's trace:
+  # `target/x86_64-unknown-linux-musl/release/jack: ELF 64-bit LSB pie executable, x86-64 ...
+  # static-pie linked`). Unpinned, this job gets an arm64 container and that binary would need host
+  # binfmt; pinned amd64 it runs under the image's own emulation, which is the configuration
+  # kanban-e2e and install-smoke already prove on this fleet. The emulation cost is bounded because
+  # the artifact path performs NO compilation — only the fixture replay, which is ~9 s.
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
+  # #635: STAGE MOVED `conformance` -> `build`, and that is load-bearing, not cosmetic.
+  # `stages:` is `[lint, test, conformance, build]`, so `build` is the LAST stage. GitLab accepts a
+  # `needs:` edge only to an EARLIER or the SAME stage — a `conformance`-stage job naming `build`
+  # is rejected at pipeline creation ("'build' is not in any previous stage"), which is the #204
+  # wall: a config mistake that creates ZERO pipelines rather than a red one. Every other consumer
+  # of this artifact (.artifact-gate, kanban-e2e, install-smoke) sits in the `build` stage with
+  # `needs: [build]` for exactly this reason; this job now follows the same convention.
+  # `tui-parity` stays in the `conformance` stage: it consumes no artifact (see its own note).
+  stage: build
   # #281 — fetch by CLONE, not the default ref-fetch. The runner's default `get_sources` names the
   # branch in its refspec (`git fetch origin +refs/heads/<branch>:…`, depth 20 — job 243994's
   # trace: "Fetching changes with git depth set to 20..." then "Checking out <sha> as detached
@@ -2727,10 +2746,27 @@ conformance:
     GIT_STRATEGY: clone
   # #570: start at t=0 instead of behind the `test` stage barrier. Measured on 9946: this job sat
   # `created` until +48.9 min — the entire test stage, whose long pole was `msrv-floor` — then ran
-  # 6.5 min. It consumes nothing from `test`: it runs `cargo build --workspace --all-features`
-  # itself and points JACK_BIN at that fresh binary. No job declares `needs: [conformance]`.
+  # 6.5 min. It consumed nothing from `test`, and no job declares `needs: [conformance]`.
   # The `changes:` list below is untouched, so it runs on exactly the inputs it always did.
-  needs: []
+  #
+  # #635: consume the `build` job's SHIPPED artifact instead of recompiling the whole workspace.
+  # `build` compiles `--release --workspace --all-features` (scripts/release.sh:320) and publishes
+  # `dist/jack-*.tar.gz`, whose root `jack` IS the shipped binary (release.sh:404). This job needs
+  # the same feature set and nothing else, so that binary is exactly what this suite grades — and
+  # grading the SHIPPED binary is strictly better evidence than a debug rebuild of the same tree.
+  #
+  # The #570 measurement above was taken when that 6.5 min was dominated by the local compile. The
+  # compile is what #635 removes on this arm: job 306125's trace shows the whole job at 26.6 s, of
+  # which `cargo build --workspace --all-features` was 17.74 s. So the wall-clock win here is
+  # modest (~18 s/job); the load-bearing gains are that the suite now grades the binary that SHIPS
+  # and that a `crates/**/*` MR no longer compiles the workspace a second time.
+  #
+  # `optional: true`, required by `ci-needs-coherence` once a job's `rules:` are its own (#204):
+  # this job's `changes:` list is WIDER than `*release-inputs` (a `conformance/**/*`-only edit
+  # creates this job and no `build`), so a hard `needs: [build]` would make that pipeline
+  # UNRUNNABLE. Absence of `build`, and an artifact binary that will not EXECUTE on this runner,
+  # are both handled in `script:` by falling back to a local build, so this gate always runs.
+  needs: [{job: build, optional: true}]
   rules:
     - changes:
         - "conformance/**/*"
@@ -2748,22 +2784,79 @@ conformance:
     # `run.sh --self-test` in this file; without this line the runner's self-test is the one
     # negative-controlled check that nothing executes — #194's "gate exists, ran nowhere".
     - python3 conformance/runner.py --self-test
-    # Build the conformance binary WITH all features, so every built-in (incl. Grep + WebFetch,
-    # feature-gated OFF in the local-1.87 default) is present for `jack --invoke-tool`.
-    # `--all-features` (not hardcoded names) enables whatever gated features exist, so a
-    # branch that introduces a new gate isn't blocked by the CI referencing a feature main
-    # doesn't have yet. Feature unification across the workspace gives jack-cli's binary the
-    # gated jack-tools features. CI's 1.98 toolchain handles the heavy deps.
-    - cargo build --workspace --all-features
-    # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
-    # under conformance/ and miss the repo-root binary.
-    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
+    # #635: consume the SHIPPED binary when `build` produced one, else fall back to a local build.
+    #
+    # Both arms compile the SAME feature set: `build` runs `--release --workspace --all-features`
+    # (scripts/release.sh:320) and stages that binary as the tarball's root `jack` (release.sh:404);
+    # the arm below is the identical `--workspace --all-features`. So the suite grades the binary
+    # that SHIPS rather than a debug rebuild of the same tree — better evidence for the same
+    # assertions, and one fewer full workspace compile on an MR.
+    #
+    # The fallback is NOT decorative: `conformance` has a WIDER `changes:` list than
+    # `*release-inputs`, so a `conformance/**/*`-only MR creates this job and no `build`. There the
+    # artifact is absent, and silently skipping the gate would be the #194 "gate exists, ran nowhere"
+    # failure — so an absent artifact BUILDS, and the arm that ran is printed either way.
+    #
+    # The musl target is a static executable, so it runs unchanged inside this glibc rust image.
+    - |
+      set -eu
+      # ONE rule drives every branch below: a binary this runner cannot EXECUTE is not a verdict
+      # about the tree, so it is never allowed to become a red.
+      #
+      # Belt and braces, because `build` cross-compiles: this fleet is arm64-only (runners 6 and 7)
+      # and `build` still emits the x86_64 musl binary for the shipped bundle. The amd64 pin above
+      # is what normally makes it runnable, but a pin is a CONFIGURATION claim and this block is the
+      # BEHAVIOURAL one — so the candidate is EXECUTED, and only a probe that WORKS is used to
+      # grade. If the pin ever stops resolving to amd64 (or the runner's binfmt changes), this
+      # falls back to a binary built to run here instead of turning an arch mismatch into a red
+      # that says nothing about the tree.
+      build_local() {
+        echo "conformance: building locally — $1"
+        cargo build --workspace --all-features
+        export JACK_BIN="$CI_PROJECT_DIR/target/debug/jack"
+      }
+      ART=$(ls dist/jack-*-linux-x64.tar.gz 2>/dev/null | head -1 || true)
+      if [ -z "${ART:-}" ]; then
+        build_local "build was not created for this change set, so there is no dist/ artifact"
+      else
+        mkdir -p artifact
+        # A tarball that does not CARRY the binary is a defect in the artifact, not an arch
+        # mismatch, so this arm fails closed rather than quietly grading a different binary.
+        if ! tar -xzf "$ART" -C artifact ./jack; then
+          echo "conformance: $ART carries no ./jack — refusing to score a different binary" >&2
+          exit 1
+        fi
+        CAND="$CI_PROJECT_DIR/artifact/jack"
+        if [ -x "$CAND" ] && "$CAND" --version >/dev/null 2>&1; then
+          export JACK_BIN="$CAND"
+          echo "conformance: using the SHIPPED binary from $ART (#635): $("$JACK_BIN" --version 2>&1 | head -1)"
+        else
+          build_local "the artifact binary does not execute on this runner (arch mismatch), so it cannot grade here"
+        fi
+      fi
+      echo "conformance: JACK_BIN=$JACK_BIN"
+    # Every `script:` line shares one shell, so the exported JACK_BIN above carries over. The
+    # `:?` guard is deliberate and is the honest half of this change: if the export ever stopped
+    # carrying, `run.sh` would fall back to `target/debug/jack`, find nothing, and quietly run its
+    # own `cargo build` — recompiling exactly what this job exists to stop recompiling, while the
+    # trace still looked green. FAIL CLOSED instead: no binary from the selection step, no run.
+    # Absolute path by construction: the runner `cd`s into conformance/, so a relative JACK_BIN
+    # would resolve under conformance/ and miss the repo-root binary.
+    - |
+      set -eu
+      : "${JACK_BIN:?JACK_BIN did not carry over from the artifact-selection step}"
+      echo "conformance: grading $JACK_BIN"
+      bash conformance/run.sh
     # #314: the committed self-map must equal what THIS feature set emits. The mode is an EXACT
     # match in ops/self-map-regen.sh: an unknown option exits 2 as a usage error and never
     # writes, so do not edit this flag casually. The artifact is committed in the tree, so this
     # is a real gate read: the script regenerates from the tree and `cmp`s against the committed
     # file, and a MISSING artifact REDs rather than passing vacuously.
-    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/self-map-regen.sh --check
+    #
+    # Same JACK_BIN as the suite above (one arm, one binary), and the same command the job always
+    # ran — only the binary's PROVENANCE changed. `self-map-regen.sh` refuses to compile (#412), so
+    # whichever arm ran above must have produced a binary; both do.
+    - bash ops/self-map-regen.sh --check
 
 # TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
 # mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
