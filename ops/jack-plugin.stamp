@@ -2,5 +2,5 @@
 #   python3 ops/jack-plugin-freshness.py --stamp
 # `--check` recomputes this digest and refuses a plugin edit that did not update it.
 version 0.1.0
-files 31
-sha256 11beec41ee78ec7465a2ce0fd0e36f2dc10df35dea6851735fb81bef091bbc9d
+files 32
+sha256 33cbe31f9e746c1cd5f3b8d3e32696e4464f371c8c977b92647618a194215dbb
