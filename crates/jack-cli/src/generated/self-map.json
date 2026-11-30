@@ -203,6 +203,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
@@ -427,6 +431,10 @@
         },
         {
           "name": "JACK_CHILD_PROMOTE_SECS",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
+        },
+        {
+          "name": "JACK_CHILD_PROMOTE_SECS",
           "path": "crates/jack-core/src/promotion.rs"
         },
         {
@@ -540,6 +548,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/graph_resume_610.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -999,6 +1011,10 @@
         },
         {
           "name": "JACK_GRAPH_MAX_WORKERS",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
+        },
+        {
+          "name": "JACK_GRAPH_MAX_WORKERS",
           "path": "crates/jack-graph/src/workers.rs"
         },
         {
@@ -1312,6 +1328,10 @@
         {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_READ_BUDGET",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
         },
         {
           "name": "JACK_READ_BUDGET",
@@ -1900,6 +1920,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/graph_resume_610.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
