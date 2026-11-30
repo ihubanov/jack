@@ -996,6 +996,41 @@ ip-publication:
 #      the `BEAST_SAGE_QEXPAND` mentions in jack-config/jack-dynmem — were reworded, and the four
 #      that #223/#240 had added were scrubbed with them). The ratchet is therefore gone: any hit
 #      now REDS the MR that adds it, which is the whole point of a publish gate.
+#
+# #722 — THE TRIGGER SET MUST COVER EVERY SHIPPED PATH, OR THIS GATE IS DECORATIVE.
+# This job is `changes:`-gated, so a path its list does not name cannot make it run, and a
+# publication defect in that path is then found on `main` AFTER the merge instead of on the MR.
+# That is not hypothetical: MR 1826 added `.github/actions/egress-proxy/action.yml` and
+# `.github/workflows/internal.yml`, its MR pipeline ran 5 jobs with NO `publish-surface`, and the
+# merged tree then went red in this very job on main 11964 (45 vendor/wording hits in that file).
+# `.github/` had simply never been on the list, because nothing had shipped there before — and the
+# drift is SILENT and always in the direction that hurts, since a newly shipped root is by
+# construction absent from a list written before it existed.
+#
+# The list below is derived from the SHIPPED SET by counting, not from memory. `git ls-tree -r HEAD`
+# pruned by `ops/publish-exclude.txt` is 496 files; before this change 32 of them could change
+# without firing the gate: `.github/` (7), `scripts/` (16) and the root files `LICENSE`, `NOTICE`,
+# `bootstrap.sh`, `.gitignore`, `.gitattributes`, `install.ps1`, `bundle.lock`, `mcp-servers.lock`,
+# `sage-version.lock` (9). All 496 are matched now — re-derived on this tree, not recalled.
+#
+# TWO CORRECTIONS to the first draft of this list, each caught by counting rather than assuming:
+#   * `ops/` and `conformance/` ship ZERO files (`ops/publish-exclude.txt` prunes both en bloc), so
+#     those globs are OVER-COVER, not coverage. `ops/**/*` earns its place anyway: that file names
+#     the exclusions, so editing it moves the export surface. `conformance/**/*` is pure over-cover,
+#     kept only under the policy below because a needless run costs ~10 s.
+#   * `docs/` ships FIVE files and every one is at its ROOT: `AGENTIC_HARNESS_SPEC.md`,
+#     `HARNESS_AGENT_PROMPTS.md`, `TUI_ARCHITECTURE_SPEC.md`, `install.md`,
+#     `303-s4-read-side-design.md`. The other 747 are export-excluded (`docs/spec/`,
+#     `docs/provenance/`, ...), so the glob is `docs/*` and NOT `docs/**/*`: under the recursive
+#     form a provenance-only change would fire this job, and #722's acceptance is that a DOCS-ONLY
+#     merge request still skips it. `*` does not cross `/`, which is exactly the distinction needed.
+#
+# Over-covering is deliberate and nearly free: a glob that also matches an export-excluded path
+# costs one job run. Measured over the last 20 pipelines, `publish-surface` totals 3.4 of 1129.1
+# runner-minutes (0.3%) at 9-12 s a run. Missing a shipped path costs a red main.
+#
+# INVARIANT when touching this list: EVERY path that ships must be matched. Re-derive it, do not
+# recall it — `git ls-tree -r HEAD --name-only` minus the globs in `ops/publish-exclude.txt`.
 publish-surface:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
@@ -1006,11 +1041,22 @@ publish-surface:
     - changes:
         - "bench/**/*"
         - "conformance/**/*"
-        - "docs/**/*"
+        - "docs/*"
         - "ops/**/*"
         - "crates/**/*"
+        - "scripts/**/*"
+        - ".github/**/*"
         - "*.md"
         - "install.sh"
+        - "install.ps1"
+        - "bootstrap.sh"
+        - "LICENSE"
+        - "NOTICE"
+        - ".gitignore"
+        - ".gitattributes"
+        - "bundle.lock"
+        - "mcp-servers.lock"
+        - "sage-version.lock"
         - "Cargo.toml"
         - "Cargo.lock"
         - ".gitlab-ci.yml"
@@ -1974,6 +2020,42 @@ msrv-floor:
   #     merged tree, at no additional cost relative to today (a docs-only main push still skips it).
   #   * everything else (MR pipelines, `api`) — the NARROW declaration-only set. A crate's SOURCE
   #     cannot move the floor; its Cargo.toml, the lockfile and the image can.
+  #
+  # #722(a) — WHY THE MR ARM IS STILL NARROW, MEASURED RATHER THAN ASSUMED.
+  # #722 asks for "msrv-floor, or a stable-toolchain jack-cli --tests job, when crates/** or Cargo.*
+  # change" on MR pipelines. That requirement is ALREADY MET, by a different job: `test` above runs
+  # `cargo test --workspace --features jack-tui/tui` on the default (`rust:1-bookworm`) toolchain on
+  # every MR that touches `crates/**/*` or `Cargo.*` — the exact trigger #722 names. Confirmed on the
+  # MR 1830 pipeline 12041: `test` (job 300972) SUCCEEDED in 377 s, and `feature-live-transport`
+  # (job 300975, 408 s) — which runs `cargo test -p jack-cli --features live-transport` — also ran on
+  # that same MR and SUCCEEDED. `feature-live-transport` is gated on `crates/jack-cli/**/*` with an
+  # explicit MR arm (#309/#596). So the stable-toolchain CLI test is NOT missing from MRs.
+  #
+  # The three citations that stood here first were WRONG and are corrected here, because the
+  # difference decides whether this half of #722 is done (measured from the job traces, 2026-11-30):
+  #   * "all TEN `*_628` payload-directory arms" — there are NINE. `grep -oE 'fn [a-z_0-9]*628' on
+  #     crates/jack-cli/tests/cli.rs` returns 9 fns, and job 300972's trace has 9 `... ok` rows.
+  #   * "the arms that main later failed" — misleading. Those two arms (a_bin_/a_docs_
+  #     payload_directory_is_refused_628) PASSED in job 301183 at 22:50:52 and failed in the SAME
+  #     job at 22:55:45, and they passed on the MR in BOTH the `test` and `feature-live-transport`
+  #     jobs. So main 12048 was NOT a coverage hole: the same job, on the same pass, proved it before
+  #     merge. It is order-dependence inside one binary (both panicked at cli.rs:883 on one shared
+  #     `unknown-kind` stderr line), which is a flake to chase on its own issue, not evidence for
+  #     widening this job.
+  #   * the runner-minute figures were recomputed over the last 20 pipelines: 1129.1 total, of which
+  #     `msrv-floor` is 94.3 (8.4%) and `publish-surface` 3.4 (0.3%).
+  #
+  # What an MR arm here would ADD is only the SECOND toolchain (1.86): `msrv-floor` averages ~1050 s
+  # per full run. Widening the MR arm to `crates/**/*` would put that long pole on essentially every
+  # code MR — the trade #309-B narrowed deliberately. A source change cannot move the floor, and the
+  # floor-breaking classes (manifest/lockfile/dependency) are in `.msrv-inputs`, which the MR arm
+  # already matches. So the residual risk is a SOURCE-level 1.86-only regression, which no
+  # `changes:` widening of this job fixes cheaply: it is the `compile` vs `execute` gap, not the
+  # trigger set.
+  #
+  # That gap stays declared with its reason in `conformance/gates/ci-shape-parity/declared-gaps.txt`
+  # (`C msrv-floor`), so it is a reasoned trade-off rather than a silent one. If a 1.86-only source
+  # regression ever reaches an MR, add the wide arm here — but with that ~1050 s number in hand.
   rules:
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
