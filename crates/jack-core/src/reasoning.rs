@@ -1686,6 +1686,16 @@ impl ReasoningWindow {
         Arc::clone(&self.counters)
     }
 
+    /// #721: the model the directive and decision calls are made against.
+    ///
+    /// Exposed for the one summary line, which reports the directive counts **per model**: the
+    /// whole finding behind the issue is that a name-answering model reads as a declining lesson
+    /// set, and a count with no model beside it cannot be attributed to either.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// The lessons the rewrite should be shown as "the set going in" (§9.3), or empty when the
     /// scope is cold or the gate is off.
     ///
@@ -1879,6 +1889,10 @@ impl ReasoningWindow {
         if let Some(consultation) = consultation.as_ref() {
             let (kind, reason) = decision_kind(&consultation.record);
             self.counters.bump(kind);
+            // #721: the same seam that classifies the DECISION also folds in what its directive
+            // calls did, so the summary's four counts come from the loop that made the calls and
+            // not from a reader re-parsing anything.
+            self.counters.bump_directives(consultation.directives);
             jack_provider::debug::log(&decision_line(
                 kind.as_str(),
                 &reason,
@@ -1985,6 +1999,10 @@ impl ReasoningWindow {
         if let Some(consultation) = consultation.as_ref() {
             let (kind, reason) = decision_kind(&consultation.record);
             self.counters.bump(kind);
+            // #721: the same seam that classifies the DECISION also folds in what its directive
+            // calls did, so the summary's four counts come from the loop that made the calls and
+            // not from a reader re-parsing anything.
+            self.counters.bump_directives(consultation.directives);
             jack_provider::debug::log(&decision_line(
                 kind.as_str(),
                 &reason,
@@ -5361,8 +5379,32 @@ pub enum ParsedDirective {
         /// fields above is close but is not the scored wording (§2.2).
         raw: String,
     },
-    /// Anything else — including an empty reply.
+    /// The reply said "nothing relevant" in the directive grammar's own terms: a bare
+    /// `not relevant`, an empty reply, or prose that never starts with a verb.
     NotRelevant,
+    /// #721: the reply **started with `PREFER`/`AVOID`** but the rest was not a usable
+    /// instruction — a label that is not a single ASCII letter (`PREFER read-the-docs: …`), or a
+    /// verb line with no colon at all.
+    ///
+    /// ## A MEASUREMENT BUCKET, and nothing else
+    ///
+    /// The two became indistinguishable the moment a model answered with the option's *name*
+    /// instead of its letter: with thinking off, `PREFER read-the-docs: …` parsed as
+    /// [`Self::NotRelevant`], so a run whose directives were mostly discarded looked exactly like
+    /// one where the model deliberately declined. Counting them apart is this variant's whole
+    /// purpose, and its only purpose.
+    ///
+    /// It is therefore **deliberately indistinguishable from [`Self::NotRelevant`] in behaviour**:
+    /// both issue no proposal and are NOT counted as unanswered, and no consumer may branch on
+    /// this variant to change what the agent does. A name→label mapping is being A/B-tested
+    /// elsewhere; until those numbers exist the parser keeps today's semantics, so a reply that
+    /// lands here still has exactly the effect it had before this variant existed.
+    Malformed {
+        /// The raw first non-empty line, **verbatim** — the same shape [`Self::Instruction`]
+        /// carries, so the debug line can show what the model actually wrote rather than a
+        /// re-render of what the parser wished it had written.
+        raw: String,
+    },
 }
 
 /// The end-of-text token the model leaks when thinking is off (#640 review, item F).
@@ -5408,13 +5450,24 @@ pub fn parse_directive(reply: &str) -> ParsedDirective {
         let Some(rest) = first.strip_prefix(prefix) else {
             continue;
         };
+        // #721: from here on the verb WAS present, so the reply is a directive attempt that
+        // failed rather than a model declining. Both arms below are `Malformed`, not
+        // `NotRelevant`, and that is a deliberate reading of the missing-colon case too: a line
+        // that opens with `PREFER`/`AVOID` and then stops is a truncated instruction, and filing
+        // it under "the lesson had nothing to say" is exactly the conflation #721 exists to end.
+        // The behaviour is unchanged — neither variant issues a proposal, and neither is
+        // unanswered.
         let Some((label, reason)) = rest.split_once(':') else {
-            return ParsedDirective::NotRelevant;
+            return ParsedDirective::Malformed {
+                raw: raw.to_string(),
+            };
         };
         let label = label.trim();
         // A label is a single letter (§9.6, A–F): anything else is not an instruction.
         if label.len() != 1 || !label.chars().all(|c| c.is_ascii_alphabetic()) {
-            return ParsedDirective::NotRelevant;
+            return ParsedDirective::Malformed {
+                raw: raw.to_string(),
+            };
         }
         return ParsedDirective::Instruction {
             verb,
@@ -7685,6 +7738,13 @@ pub struct Consultation {
     /// above, and because §5.5 requires the distinction: an arm that reports no effect is
     /// unreadable unless the journal says whether the rule was **live**, **inert**, or **absent**.
     pub situation: SituationTally,
+    /// #721: what this choice's directive calls did, split by what the parser made of each reply.
+    ///
+    /// Carried on the consultation rather than re-derived by a reader because the answers are
+    /// dropped when `consult` returns: the classification exists for one moment only, and a reader
+    /// that re-parsed the text later would be a second opinion about the same reply. The window
+    /// adds these into the run's counters, so the summary describes the run, not one choice.
+    pub directives: DirectiveCounts,
 }
 
 /// The reading of one finished sub-call.
@@ -8128,6 +8188,36 @@ fn store_problem_line(domain: &str, cause: &str) -> String {
     format!("jack: reasoning: the lesson store for {domain} failed to load: {cause}")
 }
 
+/// The one diagnostic line for a directive reply that **began with a verb and was still unusable**
+/// (#721).
+///
+/// The third of the same family, for the silence #721 was filed about: before the `Malformed` bucket
+/// existed, `PREFER read-the-docs: ...` parsed as `NotRelevant`, so a model naming an option instead
+/// of its letter produced a run that looked exactly like a lesson set deliberately declining - and
+/// the wording that caused it was written down nowhere. The counter says HOW MANY; this line says
+/// WHAT, which is the half an operator needs to tell a truncated instruction from a name where a
+/// letter belonged.
+///
+/// **Why the debug seam and not `eprintln!`.** The two siblings above name faults the operator must
+/// act on - a dead endpoint, a store that will not read - so they print on every run. A malformed
+/// reply is an ordinary outcome of a model call, and printing every one would put model text on
+/// stderr in normal use. This is evidence to inspect under `--debug`, so it goes to
+/// [`jack_provider::debug::log`], which is a no-op when no sink is installed.
+///
+/// The excerpt is `redact_for_log`'d, never raw. The debug file outlives the session and is read by
+/// whoever collects it, so a reply that happened to echo a credential must not carry it there; that
+/// helper also truncates at a token boundary, bounding what one reply can add to the file.
+///
+/// The text is the parser's **verbatim** first line (see `ParsedDirective::Malformed`), so the line
+/// shows what the model wrote rather than a re-render of what the parser wished it had written.
+fn malformed_directive_line(seq: u64, lesson_id: &str, raw: &str) -> String {
+    format!(
+        "jack: reasoning: choice {seq}: the directive reply for lesson {lesson_id} was malformed: \
+         raw={:?}",
+        crate::redact::redact_for_log(raw)
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // #704 gap 1: the per-decision lines, so a container can show which switch reached the process.
 // ---------------------------------------------------------------------------------------------
@@ -8176,6 +8266,25 @@ pub struct DecisionCounters {
     /// the picked label is no longer among the recorded options. A steer tally that counted those
     /// would report the model was told something it never saw.
     steers: AtomicU64,
+    /// #721: directive requests MADE this run, bumped at dispatch exactly as `calls.directive` is.
+    ///
+    /// The difference `asked - (applied + not_relevant + malformed)` is therefore the calls that
+    /// never answered — the same absence [`Consultation::unanswered`] names per lesson, kept as a
+    /// subtraction rather than a fifth slot so the four buckets cannot disagree about the total.
+    directives_asked: AtomicU64,
+    /// Directive replies the parser made a usable [`ParsedDirective::Instruction`] of.
+    ///
+    /// The number #721's activation gate reads: an arm may only claim the model was steered when
+    /// this is **non-zero**.
+    directives_applied: AtomicU64,
+    /// Directive replies that said "nothing relevant" in the directive grammar's own terms.
+    directives_not_relevant: AtomicU64,
+    /// Directive replies that OPENED with `PREFER`/`AVOID` and were still unusable (#721).
+    ///
+    /// The bucket that did not exist. Without it a model answering with an option's NAME instead of
+    /// its letter produced a run indistinguishable from a lesson set deliberately declining, which
+    /// is the exact conflation the issue was filed about.
+    directives_malformed: AtomicU64,
 }
 
 impl DecisionCounters {
@@ -8209,6 +8318,23 @@ impl DecisionCounters {
         self.steers.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    /// #721: add one consultation's directive replies, by what the parser made of each.
+    ///
+    /// Called once per consultation with the counts that consultation reports, so a reply is
+    /// counted by the classification the parser actually made rather than by a second reading of
+    /// the text. A consultation that asked nothing adds four zeroes, which is why "no directive
+    /// call was made" never inflates `asked`.
+    pub(crate) fn bump_directives(&self, counts: DirectiveCounts) {
+        self.directives_asked
+            .fetch_add(counts.asked, AtomicOrdering::Relaxed);
+        self.directives_applied
+            .fetch_add(counts.applied, AtomicOrdering::Relaxed);
+        self.directives_not_relevant
+            .fetch_add(counts.not_relevant, AtomicOrdering::Relaxed);
+        self.directives_malformed
+            .fetch_add(counts.malformed, AtomicOrdering::Relaxed);
+    }
+
     /// The counts as plain data, for a summary line or a trace object.
     #[must_use]
     pub fn tally(&self) -> DecisionTally {
@@ -8219,6 +8345,12 @@ impl DecisionCounters {
             abandoned: self.abandoned.load(AtomicOrdering::Relaxed),
             store_failed: self.store_failed.load(AtomicOrdering::Relaxed),
             steers: self.steers.load(AtomicOrdering::Relaxed),
+            directives: DirectiveCounts {
+                asked: self.directives_asked.load(AtomicOrdering::Relaxed),
+                applied: self.directives_applied.load(AtomicOrdering::Relaxed),
+                not_relevant: self.directives_not_relevant.load(AtomicOrdering::Relaxed),
+                malformed: self.directives_malformed.load(AtomicOrdering::Relaxed),
+            },
         }
     }
 }
@@ -8238,6 +8370,46 @@ pub struct DecisionTally {
     pub store_failed: u64,
     /// Recovery picks rendered into a turn — the count an A/B reads to prove the model was steered.
     pub steers: u64,
+    /// #721: what the directive calls did this run, split by what the parser made of each reply.
+    ///
+    /// A block rather than four more flat fields because these four are ONE fact per run — the
+    /// numbers a per-model table is built from — and grouping them keeps `to_line` honest about
+    /// which counters belong together.
+    pub directives: DirectiveCounts,
+}
+
+/// #721: the directive calls' four outcomes, counted per run so a per-model table can be built.
+///
+/// The four **partition** `asked` except for the calls that never answered — a failed or abandoned
+/// request was MADE and produced neither a usable reply nor a decline. That remainder is deliberate
+/// and is the reason this is not a fifth bucket: [`Consultation::unanswered`] already names those
+/// calls per lesson, and a fifth counter would let the two disagree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectiveCounts {
+    /// Directive requests made, counted at dispatch exactly as `Calls::directive` is.
+    pub asked: u64,
+    /// Replies the parser made a usable instruction of — the count the activation gate reads.
+    pub applied: u64,
+    /// Replies that said `not relevant` in the grammar's own terms.
+    pub not_relevant: u64,
+    /// Replies that OPENED with `PREFER`/`AVOID` and were still unusable (#721).
+    ///
+    /// Behaviourally identical to `not_relevant` on purpose: both issue no proposal and neither is
+    /// unanswered. The split is a MEASUREMENT, never a branch — see
+    /// [`ParsedDirective::Malformed`].
+    pub malformed: u64,
+}
+
+impl DirectiveCounts {
+    /// Render the four counts as `key=value` fields, in the run's one greppable summary line.
+    #[must_use]
+    pub fn to_fields(self) -> String {
+        format!(
+            "directives_asked={} directives_applied={} directives_not_relevant={} \
+             directives_malformed={}",
+            self.asked, self.applied, self.not_relevant, self.malformed
+        )
+    }
 }
 
 impl DecisionTally {
@@ -8407,6 +8579,8 @@ pub fn consult(
             decision_call_error: None,
             // No removal was attempted before this exit, so the rule had nothing to decide on.
             situation: SituationTally::default(),
+            // No directive call was made on this path, so there is nothing to classify.
+            directives: DirectiveCounts::default(),
         });
     }
 
@@ -8439,6 +8613,8 @@ pub fn consult(
             decision_call_error: None,
             // No removal was attempted before this exit, so the rule had nothing to decide on.
             situation: SituationTally::default(),
+            // No directive call was made on this path, so there is nothing to classify.
+            directives: DirectiveCounts::default(),
         });
     }
 
@@ -8465,6 +8641,8 @@ pub fn consult(
                     decision_call_error: None,
                     // Ranking failed before any removal, so the rule decided nothing.
                     situation: SituationTally::default(),
+                    // No directive call was made on this path, so there is nothing to classify.
+                    directives: DirectiveCounts::default(),
                 });
             }
         }
@@ -8489,6 +8667,11 @@ pub fn consult(
     // a deadline inside it could not abandon a call that never answers. The provider is held behind
     // an `Arc`, which is how the core already holds it, so a worker can own its handle.
     let mut answers: Vec<(String, ParsedDirective)> = Vec::new();
+    // #721: what this choice's directive calls did, classified once as each reply arrives. Declared
+    // here, beside `answers`, because THREE exits below carry it (the join failure, the overrun
+    // abstention, and the final return) and the join-failure arm runs before the decision call
+    // site — the same reason `directive_unanswered` is declared at the outer level.
+    let mut directive_counts = DirectiveCounts::default();
     // #640 item 3b, the directive half: a call that FAILED and a call that was ABANDONED at the
     // group ceiling are two different absences from a lesson that answered `not relevant`, and both
     // used to arrive at the join as nothing but an id in `unanswered` — the `Err` left through
@@ -8534,6 +8717,9 @@ pub fn consult(
                     // made and then failed or timed out still cost the provider a request, and a
                     // record that counted only answers would report an overrun as a free choice.
                     calls.directive += 1;
+                    // #721: `asked` is spent here too, so it can never lag `calls.directive` and
+                    // the summary's four buckets stay a partition of the requests actually made.
+                    directive_counts.asked += 1;
                 }
                 // A thread that could not spawn is an unanswered lesson, not a silent zero: it
                 // sends nothing, so `proposals_in_selection_order` reports it among the unanswered
@@ -8605,7 +8791,25 @@ pub fn consult(
                 Ok(answer) => {
                     prompt_tokens += answer.prompt_tokens;
                     output_tokens += answer.output_tokens;
-                    answers.push((lesson_id.clone(), parse_directive(&answer.text)));
+                    let parsed = parse_directive(&answer.text);
+                    // #721: the classification is made HERE, once, from the same value the join
+                    // consumes — so the counts and the proposals cannot disagree about a reply.
+                    match &parsed {
+                        ParsedDirective::Instruction { .. } => directive_counts.applied += 1,
+                        ParsedDirective::NotRelevant => directive_counts.not_relevant += 1,
+                        ParsedDirective::Malformed { .. } => directive_counts.malformed += 1,
+                    }
+                    // #721: a reply that opened with a verb and then failed is COUNTED as malformed
+                    // (the tally's job) and written down here. Without this line the only evidence
+                    // that a model answered with an option's NAME instead of its letter was a
+                    // number going up, with nothing to show what the model actually said.
+                    //
+                    // The neutral arm is unaffected: this logs and does nothing else, so a
+                    // malformed reply still issues no proposal exactly as before.
+                    if let ParsedDirective::Malformed { raw } = &parsed {
+                        jack_provider::debug::log(&malformed_directive_line(seq, &lesson_id, raw));
+                    }
+                    answers.push((lesson_id.clone(), parsed));
                     reported.push(lesson_id);
                 }
                 // #640 item 3b: this `Err` is the fact the record was missing. It is printed with
@@ -8690,6 +8894,10 @@ pub fn consult(
                     inert: !situation.is_live(),
                     ..SituationTally::default()
                 },
+                // The join failed, but the calls were made and answered: the classification stands
+                // as the evidence of what the model said, which is exactly what a failed join
+                // leaves the operator without.
+                directives: directive_counts,
             });
         }
     };
@@ -8858,6 +9066,9 @@ pub fn consult(
                 // did whatever it did before the deadline, and reporting it as unconsulted here
                 // would make an overrunning arm look inert.
                 situation: situation_tally,
+                // The overrun happened after the calls answered, so the counts are the real ones for
+                // the same reason the situation tally is.
+                directives: directive_counts,
             });
         }
     }
@@ -8884,6 +9095,7 @@ pub fn consult(
         unanswered,
         decision_call_error,
         situation: situation_tally,
+        directives: directive_counts,
     })
 }
 
@@ -12766,6 +12978,102 @@ mod tests {
         );
     }
 
+    /// #721: a reply that OPENS with a verb and then fails is `Malformed`, never `NotRelevant`.
+    ///
+    /// The three shapes below are the ones a name-answering model actually produced. The point of
+    /// the test is the BOUNDARY, not the shapes: a reply that never names a verb is still a decline,
+    /// and a reply that names one and then breaks is a directive attempt that failed. Behaviourally
+    /// the two are identical — neither issues a proposal, neither is `unanswered` — so the only
+    /// thing this pins is that the MEASUREMENT can tell them apart.
+    #[test]
+    fn a_directive_attempt_without_a_usable_label_is_malformed() {
+        // The measured failure: the option's NAME where the grammar wants its letter.
+        assert_eq!(
+            parse_directive("PREFER retry-once: retry once before changing approach"),
+            ParsedDirective::Malformed {
+                raw: "PREFER retry-once: retry once before changing approach".into(),
+            },
+            "a multi-character label is an attempt that failed, not a decline"
+        );
+        // A verb line with no colon at all is a truncated instruction.
+        assert_eq!(
+            parse_directive("AVOID A"),
+            ParsedDirective::Malformed {
+                raw: "AVOID A".into(),
+            }
+        );
+        // A non-alphabetic single character is not a label either.
+        assert_eq!(
+            parse_directive("PREFER 1: nonsense"),
+            ParsedDirective::Malformed {
+                raw: "PREFER 1: nonsense".into(),
+            }
+        );
+        // The BOUNDARY: prose that never opens with a verb is still a decline, and the variant must
+        // not swallow it — otherwise "the lesson had nothing to say" would become "the parser
+        // failed", which is the same conflation in the other direction.
+        assert_eq!(
+            parse_directive("I do not think this lesson applies here"),
+            ParsedDirective::NotRelevant,
+            "no verb means no attempt, so it stays a decline"
+        );
+        assert_eq!(parse_directive(""), ParsedDirective::NotRelevant);
+    }
+
+    /// #721: the counters accumulate a consultation's four buckets into the run's tally.
+    ///
+    /// Counters are `AtomicU64` bumped from the loop's threads, so the one thing worth pinning
+    /// here is that a SECOND consultation ADDS rather than replaces: a `store` instead of a
+    /// `fetch_add` would still pass a single-consult test while silently reporting only the last
+    /// choice of a two-turn run.
+    #[test]
+    fn directive_counts_accumulate_across_consultations() {
+        let counters = DecisionCounters::new();
+        counters.bump_directives(DirectiveCounts {
+            asked: 3,
+            applied: 1,
+            not_relevant: 1,
+            malformed: 1,
+        });
+        counters.bump_directives(DirectiveCounts {
+            asked: 2,
+            applied: 0,
+            not_relevant: 1,
+            malformed: 1,
+        });
+        // A consultation that asked nothing must add nothing, not inflate `asked`.
+        counters.bump_directives(DirectiveCounts::default());
+
+        let tally = counters.tally();
+        assert_eq!(
+            tally.directives,
+            DirectiveCounts {
+                asked: 5,
+                applied: 1,
+                not_relevant: 2,
+                malformed: 2,
+            },
+            "the two consultations add up, and a no-call consultation is a no-op"
+        );
+        // The partition invariant the summary's reader relies on, stated as a number: the three
+        // reply buckets can never exceed the requests that were made.
+        let c = tally.directives;
+        assert!(
+            c.applied + c.not_relevant + c.malformed <= c.asked,
+            "the reply buckets are a partition of the requests: {c:?}"
+        );
+        // And the rendered fields carry every count, so a reader cannot miss one.
+        let fields = c.to_fields();
+        for field in [
+            "directives_asked=5",
+            "directives_applied=1",
+            "directives_not_relevant=2",
+            "directives_malformed=2",
+        ] {
+            assert!(fields.contains(field), "missing {field} in {fields:?}");
+        }
+    }
+
     /// The review's carry-over from !1650: the RAW first line is kept **verbatim** — not trimmed and
     /// not re-rendered from the parsed fields, because the maze experiment's agent shows that string
     /// on.
@@ -14657,6 +14965,60 @@ mod tests {
         assert!(
             line.contains("pointer"),
             "the underlying reason must survive into the line, not be summarised away; got {line:?}"
+        );
+    }
+
+    /// #721: a reply that opened with a verb and was still unusable is WRITTEN DOWN, not only
+    /// counted.
+    ///
+    /// The variant is the count; this line is the evidence. The two failure modes it has to tell
+    /// apart are a truncated instruction and an option NAME where a letter belonged, and neither is
+    /// reconstructible from a number that went up. It goes through the debug seam, so this test
+    /// asserts the rendered line rather than a captured sink — the same reason its two siblings do.
+    #[test]
+    fn a_malformed_directive_reply_is_logged_with_what_the_model_wrote() {
+        // The exact shape #721 was filed about: the model answers with the option's name.
+        let raw = "PREFER read-the-docs: it explains the loop";
+        let line = malformed_directive_line(7, "l1", raw);
+        assert!(
+            line.contains("choice 7") && line.contains("l1"),
+            "the line must name the choice and the lesson, or an operator cannot find the call; \
+             got {line:?}"
+        );
+        assert!(
+            line.contains("read-the-docs"),
+            "the raw reply must survive into the line: it is the whole evidence for WHICH malformed \
+             shape the model produced; got {line:?}"
+        );
+        assert!(
+            line.contains("malformed"),
+            "it must say malformed rather than reading as a lesson that declined; got {line:?}"
+        );
+        // The other arm of the same variant: a verb line with no colon at all.
+        let truncated = malformed_directive_line(7, "l1", "AVOID A");
+        assert!(
+            truncated.contains("AVOID A"),
+            "a truncated verb line is logged verbatim too; got {truncated:?}"
+        );
+    }
+
+    /// The debug file is the OPERATOR's surface and outlives the session, so a reply that happened
+    /// to echo a credential must not reach it. The line redacts through `redact_for_log` instead of
+    /// logging the raw text (#721, and the same promise `#680` made for `Bash`).
+    #[test]
+    fn a_malformed_directive_reply_does_not_carry_a_credential_into_the_log() {
+        let line = malformed_directive_line(
+            0,
+            "l1",
+            "PREFER A: my key is AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        assert!(
+            !line.contains("wJalrXUtnFEMI"),
+            "the secret must be masked before it reaches the debug file; got {line:?}"
+        );
+        assert!(
+            line.contains("[REDACTED]"),
+            "the redaction must be visible as a mask rather than the value vanishing; got {line:?}"
         );
     }
 
