@@ -25,7 +25,15 @@ serde_json = "1"
 # to mirror ratatui's word-wrap exactly or it clips the very content it is meant to keep on screen,
 # so we use the same number the widget uses. Same feature set the root reserves; no new dependency.
 ratatui = { version = "0.29", optional = true, features = ["unstable-rendered-line-info"] }
-crossterm = { version = "0.28", optional = true }
+# `use-dev-tty` selects crossterm's LEVEL-triggered Unix event source instead of its default
+# edge-triggered mio one (#718). The default source returns from `try_read` as soon as it has
+# parsed ONE event while mio registers the tty with EPOLLET, so a burst larger than the 1024-byte
+# read buffer strands its tail in the kernel: `poll()` then reports nothing and the remainder —
+# including the operator's Enter — is never delivered. A >2 kB literal paste hit this exactly at
+# 2048 bytes (2 reads), which is the "Enter does nothing" in #718. crossterm 0.29 still returns
+# after one event, and ratatui 0.29 pins crossterm ^0.28.1, so this feature is the available fix;
+# it is confined to the `tui` stack and leaves the default build unchanged.
+crossterm = { version = "0.28", optional = true, features = ["use-dev-tty"] }
 # Transitive MSRV pin (#124): no code names `instability`; it is here so the bound is in the
 # resolved graph when `tui` is on — ratatui 0.29 -> instability 0.3.11+ -> darling 0.24 needs
 # rustc 1.88, while instability 0.3.10 (rustc 1.64) resolves darling 0.20.x (rustc 1.56)
