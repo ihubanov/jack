@@ -768,9 +768,13 @@ mod tests {
             Some(jack_tools::MonitorExit::Exited(Some(0))),
         ));
         let seen = counts.lock().map(|c| c.clone()).unwrap_or_default();
+        // The carried string is the watch's LABEL (`description`), which is what the background
+        // panel lists and what #617 is about — not its command. The `job` helper distinguishes the
+        // two on purpose (`description` = "watch monitor-1", `command` = "sleep 5"), so this
+        // assertion fails if the push ever starts carrying the command instead.
         assert_eq!(
             seen,
-            vec![vec!["sleep 5".to_string()], Vec::new()],
+            vec![vec!["watch monitor-1".to_string()], Vec::new()],
             "one push per transition, carrying the labels: {seen:?}"
         );
     }
