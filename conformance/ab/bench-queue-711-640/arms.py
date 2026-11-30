@@ -16,18 +16,54 @@ Three rules this file encodes, each with the measurement behind it:
    difference; everything else (verify, memory gate) is byte-identical across every arm of a
    set, so a reading is attributable to the switch and not to the base.
 
-`JACK_VERIFY_DONE_CHECK` and `JACK_SAGE_MEMORY_GATE` are carried in every arm because the #592
-control ran with both (`conformance/ab/graph-planner/592-ab611-split-queue.sh`), and a pair that
-drops them differs by more than the flag under test.
+The base env is the **#698 r2 base env**, not the #592 graph-planner control's two keys. #728's
+acceptance is that a rendered OFF yaml differs from the #698 r2 yaml only by job name, jobs dir
+and prefix path; a pair carrying a different base would differ from #698 by more than the
+treatment, and the comparison would be against a different system.
+
+That distinction is not cosmetic. The #592 control set `JACK_SAGE_MEMORY_GATE=1` and provisioned
+no judge; #698 set the gate `off` and provisioned the **library judge**
+(`JACK_JUDGE_MODE=library` plus its child and managed-config paths). Rendering only the two #592
+keys produced a yaml whose container has no library judge at all -- half of what #728 was filed
+about.
 """
 
 from __future__ import annotations
 
 #: Every arm of every set carries these, identically. Anything that is not the treatment lives
 #: here; if it moved per-arm it would be a second variable.
+#:
+#: Copied key-for-key from `ab698b-r2-off.yaml` / `-on.yaml`, the reference yamls for the one
+#: #698 run that produced a valid result. Each entry is there for a reason #698 recorded:
+#:
+#:   * `JACK_VERIFY_STOP_GATE_RELAY=0` -- the #661(B) stop-gate relay pinned OFF, leaving the
+#:     done-check as the only verify gate. Absent, the product default decides; "the default
+#:     happened to match" is a weaker statement than "it was pinned".
+#:   * `JACK_VERIFY_DONE_CHECK=1` -- the done-check on, as in both #698 arms.
+#:   * `JACK_JUDGE_MODE=library`, `JACK_JUDGE_CHILD`, `JACK_JUDGE_MANAGED_CONFIG` -- the
+#:     library judge reading the hunch child and its managed config from the `/opt/jack-judge`
+#:     and `/opt/jack-config` mounts the renderer emits. Without those mounts these paths do
+#:     not exist and the judge silently resolves to the HTTP one -- the "no judge" failure #728
+#:     is about. The managed config is not optional: env-only library configuration degrades to
+#:     a low-accuracy single-token mode without saying so (crates/jack-dynmem/src/judge.rs,
+#:     the #224 trap).
+#:   * `JACK_REASONING_AGENT=off` -- held off across #698. The #640 ON arms override it to "1",
+#:     so that pair still differs by exactly that one key.
+#:   * `JACK_SAGE_MEMORY_GATE=off` -- **off, not "1"**. The #592 control set it to 1, but #698
+#:     did not: the gate is not the memory tier switch (`JACK_SAGE_MEMORY_TIER` is), and
+#:     leaving it on makes the managed local judge download a sidecar before the first turn.
+#:     #698 turned it off for exactly that reason.
+#:
+#: Deliberately NOT here: `JACK_TRANSCRIPT_DENSE` and `JACK_CONFIG_DIR` / the `/opt/jack-store`
+#: mount, which were #698's own memory-tier treatment rather than part of the constant base.
 BASE_ENV: dict[str, str] = {
+    "JACK_VERIFY_STOP_GATE_RELAY": "0",
     "JACK_VERIFY_DONE_CHECK": "1",
-    "JACK_SAGE_MEMORY_GATE": "1",
+    "JACK_JUDGE_MODE": "library",
+    "JACK_JUDGE_CHILD": "/opt/jack-judge/bin/jack-hunch",
+    "JACK_JUDGE_MANAGED_CONFIG": "/opt/jack-config/judge-managed.json",
+    "JACK_REASONING_AGENT": "off",
+    "JACK_SAGE_MEMORY_GATE": "off",
 }
 
 #: #711 S1-S4: the companion switches, as one group. The group is the treatment -- the frozen

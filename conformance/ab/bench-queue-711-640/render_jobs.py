@@ -8,20 +8,39 @@ and the resulting table would attribute that difference to the flag.
 
 So `arms.py` is the only place an arm is defined, and this file only formats it.
 
-Two things are deliberately NOT in source:
+## What is mounted, and why it is a PREFIX (#728)
 
-  * the binary and its sha256 -- the artifact under test does not exist until #698 finishes, and a
-    yaml carrying a plausible-looking hash would be worse than one carrying none;
+This used to bind-mount ONE file at `/usr/local/bin/jack`. That is not the artifact the #698 run
+scored: #698 installed the CI linux-x64 bundle into a prefix inside a linux/amd64 container, so
+`jack` sat beside `sage-gui`, `hunch.pyz` and the judge's own interpreter, and
+`bundle-pin-check`/`bundle-health-check` passed against that tree.
+
+With only the binary, both arms run without the managed memory node and the library judge. That is
+not production and not comparable to #698: the companion's S2 memory duty and the verify gate both
+touch memory, so a binary-only mount would measure a different system and call the difference a
+treatment effect.
+
+The mount target is `/usr/local` because that is the adapter's own `INSTALL_PREFIX`
+(`bench/tbench2-adapter/jack_agent.py:112`): the adapter looks for `jack` under
+`<prefix>/bin`, and the bundle's installer places it there. Mounting the prefix at that path is
+what makes the container see a *installed bundle* rather than one file.
+
+## What is deliberately NOT in source
+
+  * the prefix path -- the artifact under test does not exist until the CI `build` job finishes,
+    and a yaml carrying a plausible-looking path would be worse than one carrying none;
   * the jobs directory -- it is the operator's, and harbor writes results under it.
 
 Both are required arguments. That makes "ready to run" a command the supervisor runs rather than
 a file that looks ready and is stale.
 
     python3 render_jobs.py \
-        --binary ~/Documents/jack698/binaries/jack-<sha256> \
-        --sha256 <sha256> \
-        --jobs-dir ~/Documents/jack698/tb/jobs \
+        --prefix ~/jack592/prefix-<sha256> \
+        --jobs-dir ~/jack592/tb/jobs \
         --out ../jobs
+
+`--bundle-sha256` is optional provenance: it records which bundle produced the prefix, in the
+header comment where a launcher will see it, without being required.
 
 Writes one yaml per arm: `job-711-off.yaml`, `job-711-on.yaml`, `job-640-off.yaml`,
 `job-640-on.yaml`, `job-640-on-map.yaml`.
@@ -30,7 +49,6 @@ Writes one yaml per arm: `job-711-off.yaml`, `job-711-on.yaml`, `job-640-off.yam
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sys
 from pathlib import Path
 
@@ -56,6 +74,41 @@ CONCURRENT_TRIALS = 2
 MODEL_NAME = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
 MODEL_BASE_URL = "http://172.30.40.9:9510"
 
+#: Where the installed bundle is mounted INSIDE the container. This is the adapter's own
+#: `INSTALL_PREFIX` (bench/tbench2-adapter/jack_agent.py:112) -- the path the bundle's installer
+#: targets and the path the adapter resolves `jack` under. It is a constant for that reason, not a
+#: knob: mounting the prefix anywhere else would put the binaries where the adapter does not look.
+MOUNT_TARGET = "/usr/local"
+
+#: The three members of the installed prefix that the #698 r2 yamls bind individually, and where
+#: each lands. #728's acceptance is "the mount shape matches #698 exactly", and #698 did NOT bind
+#: the whole prefix at /usr/local: it bound `bin/jack`, `bin/sage-gui` and `lib/jack` separately.
+#: Binding the parent directory instead would also work for the adapter, but it is a different
+#: yaml, and the point of reproducing this shape is that the reference run is the control.
+PREFIX_MOUNTS: tuple[tuple[str, str], ...] = (
+    ("bin/jack", "/usr/local/bin/jack"),
+    ("bin/sage-gui", "/usr/local/bin/sage-gui"),
+    ("lib/jack", "/usr/local/lib/jack"),
+)
+
+#: The judge and lessons trees #698 mounted read-only under /opt, and the in-container paths the
+#: base env points at (`JACK_JUDGE_CHILD`, `JACK_JUDGE_MANAGED_CONFIG`). They are separate from the
+#: jack prefix because they are provisioned separately (`judge-prefix-661-35A`,
+#: `judge-config-661-35A`, `lessons-640` in the reference). Supplying them is what makes the
+#: library judge real rather than a fallback to HTTP.
+JUDGE_MOUNT_TARGET = "/opt/jack-judge"
+JUDGE_CONFIG_MOUNT_TARGET = "/opt/jack-config"
+LESSONS_MOUNT_TARGET = "/opt/jack-lessons"
+
+#: The base-env keys that only mean anything when their mount is present. Rendering them without
+#: the tree would point the judge at paths that do not exist in the container, and the library
+#: mode is fail-open -- so it would silently judge over HTTP while the yaml claimed "library".
+JUDGE_ENV_KEYS: tuple[str, ...] = (
+    "JACK_JUDGE_MODE",
+    "JACK_JUDGE_CHILD",
+    "JACK_JUDGE_MANAGED_CONFIG",
+)
+
 
 def task_names(path: Path = TASKS_FILE) -> list[str]:
     """The task names, in file order, skipping comments and blanks.
@@ -75,31 +128,78 @@ def task_names(path: Path = TASKS_FILE) -> list[str]:
     return names
 
 
-def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) -> str:
-    """One job yaml. Every byte outside the env block is identical across every arm."""
+def render(
+    set_name: str,
+    arm: str,
+    *,
+    prefix: str,
+    jobs_dir: str,
+    bundle_sha256: str | None = None,
+    judge_prefix: str | None = None,
+    judge_config: str | None = None,
+    lessons: str | None = None,
+) -> str:
+    """One job yaml. Every byte outside the env block is identical across every arm.
+
+    The shape reproduced is the #698 r2 OFF yaml, because that run is the control every number
+    here will be read against. Concretely that means three prefix members bound individually at
+    /usr/local (not the prefix directory bound at /usr/local), and the judge and lessons trees
+    mounted under /opt where the base env's paths point.
+
+    When the judge trees are not supplied, the library-judge env keys are DROPPED rather than
+    rendered against paths that do not exist: `JACK_JUDGE_MODE=library` is fail-open, so a yaml
+    naming a missing child would judge over HTTP while the header claimed "library". The drop is
+    stated in the header and on stderr, so a run without a judge is visible at launch.
+    """
     env = arms.arm_env(set_name, arm)
-    treatment = arms.ARMS[set_name][arm]
     set_note = {
         "711": "the four companion switches (S1-S4), moved whole",
         "640": "the reasoning agent, plus #721's name map on the third arm",
     }[set_name]
+
+    have_judge = bool(judge_prefix and judge_config)
+    dropped: list[str] = []
+    if not have_judge:
+        dropped = [k for k in JUDGE_ENV_KEYS if k in env]
+        for key in dropped:
+            del env[key]
 
     lines = [
         f"# {set_name} / {arm} -- generated by render_jobs.py from arms.py; do not hand-edit.",
         f"# Treatment: {set_note}.",
         f"# Env diff vs the OFF arm of this set: "
         f"{', '.join(sorted(arms.expected_diff(set_name, 'off', arm))) or '(none: this IS the control)'}",
-        f"# Binary sha256: {sha256}",
-        f"job_name: bench-{set_name}-{arm}",
-        f"jobs_dir: {jobs_dir}",
-        "agents:",
-        "  - name: jack",
-        '    import_path: "jack_agent:JackAgent"',
-        f'    model_name: "{MODEL_NAME}"',
-        f'    base_url: "{MODEL_BASE_URL}"',
-        "    model_api_format: openai_chat_completions",
-        "    model_api_key_name: JACK_API_KEY",
+        f"# Shape reproduced: the #698 r2 OFF yaml. The ONE intended deviation is n_attempts "
+        f"({REPEATS} here, 1 in r2), so this queue scores {REPEATS} repeats in a single job "
+        f"instead of two launches.",
+        f"# Prefix: {prefix} -- bin/jack, bin/sage-gui and lib/jack bound individually at "
+        f"{MOUNT_TARGET}, as in r2.",
     ]
+    if bundle_sha256:
+        lines.append(f"# Bundle sha256: {bundle_sha256}")
+    if have_judge:
+        lines.append(f"# Judge: {judge_prefix} -> {JUDGE_MOUNT_TARGET}, "
+                     f"{judge_config} -> {JUDGE_CONFIG_MOUNT_TARGET}")
+    else:
+        lines.append(
+            "# NO JUDGE MOUNTED: " + ", ".join(dropped) + " dropped for this render. The trial "
+            "will judge over HTTP, not with the library judge #698 used. Pass --judge-prefix and "
+            "--judge-config (and --lessons) to reproduce r2."
+        )
+
+    lines.extend(
+        [
+            f"job_name: bench-{set_name}-{arm}",
+            f"jobs_dir: {jobs_dir}",
+            "agents:",
+            "  - name: jack",
+            '    import_path: "jack_agent:JackAgent"',
+            f'    model_name: "{MODEL_NAME}"',
+            f'    base_url: "{MODEL_BASE_URL}"',
+            "    model_api_format: openai_chat_completions",
+            "    model_api_key_name: JACK_API_KEY",
+        ]
+    )
     if env:
         lines.append("    env:")
         lines.extend(arms.env_lines(env))
@@ -108,74 +208,167 @@ def render(set_name: str, arm: str, *, binary: str, sha256: str, jobs_dir: str) 
         # yaml and, worse, invites an editor to "fill it in" with the shipped defaults -- which
         # would make the control something other than the shipped default.
         lines.append(f"    # control arm: no {set_name} treatment keys are set (see arms.py)")
-    if set_name == "640" and treatment:
-        # The one thing this yaml CANNOT carry, said where a launcher will see it.
-        lines.extend(
-            [
-                "    # The reasoning counters exist only on the `jack: reasoning: turn-summary`",
-                "    # line, which jack writes to its DEBUG sink -- and the sink is armed by",
-                "    # `--debug`/`--debug-file` (crates/jack-cli/src/main.rs), not by any env var.",
-                "    # The stock adapter passes neither flag, so a trial launched from this yaml",
-                "    # yields NO directive counts. Use smoke.py for the activation reading; a",
-                "    # scored run needs the adapter to add those two flags (see README.md).",
-            ]
-        )
-    lines.extend(
-        [
-            "datasets:",
-            "  - path: tasks/terminal-bench-2",
-            "environment:",
-            "  type: docker",
-            "  mounts:",
+
+    # The task list is written INTO the yaml, as #698 r2 did, rather than left to a
+    # `--include-task-name` filter on the command line. A config that only names its tasks when
+    # the operator remembers the filter is not the "ready-to-run config" this file promises, and a
+    # forgotten filter would run all 89 tasks and silently change the queue.
+    lines.extend(["datasets:", "  - path: tasks/terminal-bench-2", "    task_names:"])
+    lines.extend(f'      - "{name}"' for name in task_names())
+    lines.extend(["environment:", "  type: docker", "  mounts:",
+                  "    # The installed bundle's three members, bound individually exactly as the",
+                  "    # #698 r2 yaml bound them. jack must sit beside sage-gui (the managed",
+                  "    # memory node) and hunch.pyz (the library judge) or both arms run brainless.",
+                  "    # Read-only: the prefix is installed on the host by install_bench_prefix.sh."])
+    for rel, target in PREFIX_MOUNTS:
+        lines.extend([
             "    - type: bind",
-            f"      source: {binary}",
-            "      target: /usr/local/bin/jack",
+            f"      source: {prefix}/{rel}",
+            f"      target: {target}",
             "      read_only: true",
-            f"n_attempts: {REPEATS}",
-            f"n_concurrent_trials: {CONCURRENT_TRIALS}",
-            "",
-        ]
-    )
+        ])
+    if have_judge:
+        lines.extend([
+            "    # The library judge: the hunch child and its managed config. The config is",
+            "    # writable (it is a state dir, as in r2), the child read-only.",
+            "    - type: bind",
+            f"      source: {judge_prefix}",
+            f"      target: {JUDGE_MOUNT_TARGET}",
+            "      read_only: true",
+            "    - type: bind",
+            f"      source: {judge_config}",
+            f"      target: {JUDGE_CONFIG_MOUNT_TARGET}",
+        ])
+    if lessons:
+        lines.extend([
+            "    # The lessons tree the reasoning agent reads (JACK_LESSONS_DIR's default parent).",
+            "    - type: bind",
+            f"      source: {lessons}",
+            f"      target: {LESSONS_MOUNT_TARGET}",
+            "      read_only: true",
+        ])
+    lines.extend([
+        f"n_attempts: {REPEATS}",
+        f"n_concurrent_trials: {CONCURRENT_TRIALS}",
+        "",
+    ])
     return "\n".join(lines)
 
 
-def render_all(*, binary: str, sha256: str, jobs_dir: str) -> dict[str, str]:
-    """Every arm of every set, keyed by file name."""
+def render_all(
+    *,
+    prefix: str,
+    jobs_dir: str,
+    bundle_sha256: str | None = None,
+    judge_prefix: str | None = None,
+    judge_config: str | None = None,
+    lessons: str | None = None,
+) -> dict[str, str]:
+    """Every arm of every set, keyed by file name.
+
+    The judge and lessons trees are passed down rather than defaulted: each arm must mount the
+    SAME ones, or the pair would differ by its judge as well as by its treatment.
+    """
     out: dict[str, str] = {}
     for set_name, set_arms in arms.ARMS.items():
         for arm in set_arms:
             name = f"job-{set_name}-{arm}.yaml"
             out[name] = render(
-                set_name, arm, binary=binary, sha256=sha256, jobs_dir=jobs_dir
+                set_name,
+                arm,
+                prefix=prefix,
+                jobs_dir=jobs_dir,
+                bundle_sha256=bundle_sha256,
+                judge_prefix=judge_prefix,
+                judge_config=judge_config,
+                lessons=lessons,
             )
     return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--binary", required=True,
-                    help="path to the built jack binary on the launch host")
-    ap.add_argument("--sha256", default=None,
-                    help="its sha256 (default: computed from --binary)")
+    ap.add_argument(
+        "--prefix",
+        required=True,
+        help="an installed bundle prefix (jack + sage-gui + hunch.pyz), mounted at /usr/local",
+    )
+    ap.add_argument(
+        "--bundle-sha256",
+        default=None,
+        help="optional: sha256 of the bundle the prefix was installed from (provenance)",
+    )
+    ap.add_argument(
+        "--judge-prefix",
+        default=None,
+        help="the judge tree bound at /opt/jack-judge (r2 used judge-prefix-661-35A)",
+    )
+    ap.add_argument(
+        "--judge-config",
+        default=None,
+        help="the managed judge config bound at /opt/jack-config (r2 used judge-config-661-35A)",
+    )
+    ap.add_argument(
+        "--lessons",
+        default=None,
+        help="the lessons tree bound at /opt/jack-lessons (r2 used lessons-640)",
+    )
     ap.add_argument("--jobs-dir", required=True, help="where harbor writes the trials")
     ap.add_argument("--out", required=True, help="directory to write the yamls into")
     args = ap.parse_args()
 
-    binary = Path(args.binary).expanduser()
-    if not binary.is_file():
-        raise SystemExit(f"--binary: no file at {binary}")
-    sha = args.sha256
-    if not sha:
-        digest = hashlib.sha256()
-        with binary.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        sha = digest.hexdigest()
+    prefix = Path(args.prefix).expanduser()
+    if not prefix.is_dir():
+        raise SystemExit(f"--prefix: no directory at {prefix}")
+    # Fail here rather than at trial time. A prefix without these is exactly the brainless
+    # configuration #728 exists to prevent, and the mount would succeed while the run was wrong.
+    missing = [name for name in ("bin/jack", "bin/sage-gui") if not (prefix / name).exists()]
+    if missing:
+        raise SystemExit(
+            f"--prefix: {prefix} is not an installed bundle; missing {', '.join(missing)}. "
+            f"Run install_bench_prefix.sh first."
+        )
+
+    # The judge and lessons trees are checked the same way the prefix is: a path that is not a
+    # directory would render as a mount of nothing, and the library judge would fail open to HTTP.
+    judge_prefix = judge_config = lessons = None
+    if bool(args.judge_prefix) != bool(args.judge_config):
+        raise SystemExit(
+            "--judge-prefix and --judge-config go together: the library judge needs both the "
+            "child and its managed config, or it degrades to a single-token mode silently "
+            "(crates/jack-dynmem/src/judge.rs, the #224 trap)."
+        )
+    if args.judge_prefix:
+        judge_prefix = Path(args.judge_prefix).expanduser()
+        judge_config = Path(args.judge_config).expanduser()
+        for label, path, rel in (
+            ("--judge-prefix", judge_prefix, "bin/jack-hunch"),
+            ("--judge-config", judge_config, "judge-managed.json"),
+        ):
+            if not path.is_dir():
+                raise SystemExit(f"{label}: no directory at {path}")
+            if not (path / rel).exists():
+                raise SystemExit(f"{label}: {path} has no {rel}")
+    if args.lessons:
+        lessons = Path(args.lessons).expanduser()
+        if not lessons.is_dir():
+            raise SystemExit(f"--lessons: no directory at {lessons}")
+    if not judge_prefix:
+        print(
+            "note: no --judge-prefix/--judge-config, so the library-judge keys are dropped and "
+            "these arms will judge over HTTP. Pass both (and --lessons) to reproduce #698 r2.",
+            file=sys.stderr,
+        )
 
     out_dir = Path(args.out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, text in render_all(
-        binary=str(binary), sha256=sha, jobs_dir=str(Path(args.jobs_dir).expanduser())
+        prefix=str(prefix),
+        jobs_dir=str(Path(args.jobs_dir).expanduser()),
+        bundle_sha256=args.bundle_sha256,
+        judge_prefix=str(judge_prefix) if judge_prefix else None,
+        judge_config=str(judge_config) if judge_config else None,
+        lessons=str(lessons) if lessons else None,
     ).items():
         (out_dir / name).write_text(text, encoding="utf-8")
         print(f"wrote {out_dir / name}")
@@ -187,8 +380,7 @@ def main() -> int:
         for arm in set_arms:
             print(
                 f"  ./harbor-venv/bin/harbor run --config {out_dir}/job-{set_name}-{arm}.yaml "
-                f"--path tasks/terminal-bench-2 $(sed -n 's/^[^#].*/--include-task-name &/p' "
-                f"{TASKS_FILE}) -y"
+                f"--path tasks/terminal-bench-2 -y"
             )
     return 0
 

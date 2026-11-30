@@ -46,11 +46,33 @@ another.
 | `on` | `JACK_REASONING_AGENT=1` |
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
 
-Every arm of both sets also carries `JACK_VERIFY_DONE_CHECK=1` and `JACK_SAGE_MEMORY_GATE=1`,
-because the `#592` control ran with both (`conformance/ab/graph-planner/592-ab611-split-queue.sh:168`).
-A pair that dropped them would differ by more than the switch under test. `on-map` is judged
-against `on`, not against `off`: `mapped` is a subset of `applied`, so comparing it to the control
-would say nothing about the name map.
+Every arm of both sets also carries the **`#698` r2 base env**, copied key-for-key from the
+reference yamls of the one run that produced a valid result:
+
+```
+JACK_VERIFY_STOP_GATE_RELAY=0   JACK_VERIFY_DONE_CHECK=1
+JACK_JUDGE_MODE=library         JACK_JUDGE_CHILD=/opt/jack-judge/bin/jack-hunch
+JACK_JUDGE_MANAGED_CONFIG=/opt/jack-config/judge-managed.json
+JACK_REASONING_AGENT=off        JACK_SAGE_MEMORY_GATE=off
+```
+
+Two of those are worth stating explicitly, because an earlier revision of this directory got them
+from the `#592` control instead and was wrong on both counts:
+
+- **`JACK_SAGE_MEMORY_GATE` is `off`, not `1`.** `#592` pinned it on; `#698` pinned it off. The
+  gate is not the memory-tier switch (`JACK_SAGE_MEMORY_TIER` is), and leaving it on makes the
+  managed local judge fetch a sidecar before the first turn.
+- **The library judge is provisioned.** `#592` had no judge at all. `#698` ran with
+  `JACK_JUDGE_MODE=library` against a mounted child and managed config, so the renderer emits
+  those three mounts (`/opt/jack-judge`, `/opt/jack-config`, `/opt/jack-lessons`). Render them
+  without the trees and the renderer *drops* the three keys rather than point them at paths that
+  do not exist — library mode is fail-open, so a missing child judges over HTTP while the yaml
+  says `library`.
+
+`JACK_REASONING_AGENT` sits in the base as `off` and is the `#640` treatment; the ON arms raise it
+to `1`, which is the one key that pair is about. `on-map` is judged against `on`, not against
+`off`: `mapped` is a subset of `applied`, so comparing it to the control would say nothing about
+the name map.
 
 The control is **absent, not falsy** — the rule `build_arm_envs` already enforces in the frozen
 instrument. A switch set to `0` is a different environment from one never set, and only the absent
@@ -94,38 +116,65 @@ nothing", the opposite of what happened.
 | file | role |
 | --- | --- |
 | `arms.py` | the arm definitions, the judging pairs, and where each set's evidence lives |
-| `render_jobs.py` | renders one harbor yaml per arm from `arms.py` |
+| `render_jobs.py` | renders one harbor yaml per arm from `arms.py`, mounting an installed prefix |
+| `install_bench_prefix.sh` | installs a CI bundle into a prefix on the bench host, then pins + health-checks it |
 | `smoke.py` | the activation gate; 2-3 trials per arm, fails on an inert or leaking arm |
+| `harbor_smoke.py` | the same gate one layer down: 2 trials per arm THROUGH harbor, from the prefix |
 | `analysis.py` | per-arm per-task counts, repeats aggregated, seeded paired CI |
-| `gate.sh` | CI: proves all of the above still works, with no binary and no model |
+| `gate.sh` | CI: proves all of the above still works, with no binary, prefix or model |
 | `../jobs/` | where `render_jobs.py` writes the yamls (generated, not committed) |
 
 ## Running it
 
-**1. Render the yamls.** Both the binary and its sha256 are required arguments: the artifact under
-test does not exist until `#698` finishes, and a yaml carrying a plausible-looking hash would be
-worse than one carrying none.
+**0. Install the prefix.** The arm must see the same artifact `#698` scored: the CI linux-x64
+bundle installed into a prefix inside a linux/amd64 container, so `jack` sits beside `sage-gui`
+(the managed memory node) and `hunch.pyz` (the library judge). A single bind-mounted binary is
+what `#728` exists to stop — both arms would run brainless, and the companion's S2 memory duty and
+the verify gate both touch memory, so that would measure a different system.
+
+```sh
+# on the bench host
+conformance/ab/bench-queue-711-640/install_bench_prefix.sh \
+    --ci-job 304765 \
+    --prefix ~/jack592/prefix-<sha256>
+```
+
+It refuses a bundle that carries no `install.sh` (a binary-only artifact cannot make a prefix) and
+runs the bundle's own `bundle-pin-check.sh` / `bundle-health-check.sh` against the result, so a
+tree that installed but cannot answer is caught here rather than at trial time.
+
+**1. Render the yamls.** The prefix is a required argument and is checked: a directory without
+`bin/jack` and `bin/sage-gui` is refused, because that is the brainless mount in another spelling.
 
 ```sh
 python3 render_jobs.py \
-    --binary ~/Documents/jack698/binaries/jack-<sha>\<sha256> \
-    --jobs-dir ~/Documents/jack698/tb/jobs \
+    --prefix ~/jack592/prefix-<sha256> \
+    --jobs-dir ~/jack592/tb/jobs \
     --out ../jobs
 ```
 
 It prints the exact `harbor run` line for each arm. **The supervisor launches; this directory
 never does.**
 
-**2. Pass the activation gate before spending a block.** On the Jetson, where a binary and an
-endpoint exist:
+**2. Pass the two activation gates before spending a block.** The first proves the switches reach a
+process; the second proves the arm keys and the prefix reach jack *inside a harbor container* and
+that the counters still arrive on the trial's terminal frame:
 
 ```sh
+# (a) the switches reach a process -- on the Jetson, where a live binary and an endpoint exist
 python3 smoke.py --set 711 --jack ~/Documents/.../target/debug/jack --trials 2
 python3 smoke.py --set 640 --jack ... --trials 3
+
+# (b) the keys and the prefix reach jack inside harbor -- on the bench host
+python3 harbor_smoke.py --set 711 \
+    --prefix ~/jack592/prefix-<sha256> \
+    --jobs-dir ~/jack592/tb/smoke-jobs \
+    --task build-cython-ext
 ```
 
 Exit `0` is ACTIVE. Exit `3` is INCONCLUSIVE and names which arm failed and why — inert (ON never
-fired) or leaking (OFF moved, so the arms differ by more than the switch).
+fired) or leaking (OFF moved, so the arms differ by more than the switch). `harbor_smoke.py` applies
+`smoke._judge`, the same rule, so the two harnesses cannot disagree about the same bytes.
 
 **3. Score the queue.**
 
@@ -133,8 +182,32 @@ fired) or leaking (OFF moved, so the arms differ by more than the switch).
 python3 analysis.py --jobs-dir ~/Documents/jack698/tb/jobs --set 640
 ```
 
-Each of the three steps has a `--self-test` that needs no binary, no model and no harbor. Those
+Each script has a `--self-test` that needs no binary, no prefix, no model and no harbor. Those
 are what `gate.sh` runs in CI.
+
+## How this yaml relates to the `#698` r2 reference
+
+The rendered OFF yaml is the `#698` r2 OFF yaml. It differs in exactly four ways, and each is
+deliberate rather than drift:
+
+| field | r2 | here | why |
+| --- | --- | --- | --- |
+| `job_name`, `jobs_dir` | r2's own | `bench-<set>-<arm>` | one job per arm per set |
+| `import_path` | `jack_agent_699:JackAgent` | `jack_agent:JackAgent` | the `_699` adapter exists only on the bench host, not in this repo; see below |
+| `task_names` | all 89 tbench tasks | the 25 in `bench/tbench2-holdout/tasks.txt` | the frozen hold-out, fixed order |
+| `n_attempts`, `n_concurrent_trials` | `1`, `1` | `2`, `2` | the 2-repeat rule, scored in one job instead of two launches |
+
+Everything else — the agent block, `base_url`, `model_name`, the cache declarations, the seven-key
+base env and all six mounts — is byte-identical, and `gate.sh` re-derives the env comparison from
+`arms.BASE_ENV` so the two cannot drift apart again.
+
+The one entry above that is **not** a free choice is `import_path`. r2 imported
+`jack_agent_699:JackAgent`, a patched copy of the adapter that lived only on the bench host; this
+repository has never contained it (`git log --all -S'jack_agent_699'` is empty). The stock
+`jack_agent:JackAgent` here differs from it in how the environment reaches the in-container
+process, which is precisely what `harbor_smoke.py` exists to prove: it runs arms through real
+harbor and reads the companion counters back out of the trial frames. Run it before spending a
+queue, and if the ON arm comes back inert, the adapter is the first place to look.
 
 ## The scoring rules this encodes
 
