@@ -177,6 +177,13 @@ def render(
         "711": "the four companion switches (S1-S4), moved whole",
         "640": "the reasoning agent, plus #721's name map on the third arm",
         "680": "the tool-description byte budget (#680 step 2), OFF vs a capped surface",
+        # The two #680 lever cells. Both are env-only treatments -- no `--timeout`, no prompt
+        # trick -- and the note says what the pair IS, because a reader of the yaml alone would
+        # not know that neither switch is visible in the frame, the surface or the debug sink.
+        "680-maxout": "the provider output-token cap (#680 lever A), OFF vs 28672 -- the value "
+                      "above b2-control's slowest USEFUL call",
+        "680-think": "the per-round thinking policy (#680 lever B), OFF vs adaptive -- thinking "
+                     "off only on a plain continuation round",
         # #606 is the one set whose treatment is not only the env key: `budget_pressure` needs a
         # DECLARED ceiling, and `--timeout` is the only thing that declares one. Both arms carry it
         # (smoke.py adds it for this set alone), so the pair still differs by the switch alone --
