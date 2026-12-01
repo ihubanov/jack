@@ -851,6 +851,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/sage_remote_691.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_setup.rs"
         },
         {
@@ -1411,6 +1415,10 @@
         },
         {
           "name": "JACK_MEMORY",
+          "path": "crates/jack-cli/tests/sage_remote_691.rs"
+        },
+        {
+          "name": "JACK_MEMORY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -1847,6 +1855,10 @@
         },
         {
           "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/tests/sage_remote_691.rs"
+        },
+        {
+          "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/sage_setup.rs"
         },
         {
@@ -2080,6 +2092,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage_board.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/sage_remote_691.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2684,7 +2700,9 @@
         },
         {
           "description": "Jack's SAGE client seam: recall/record, fitness, and the board curator, wired through the jack-hooks lifecycle (docs/spec/sage/sage-client.md, #93).",
-          "features": [],
+          "features": [
+            "remote-testkit"
+          ],
           "name": "jack-sage",
           "path_deps": [
             "../jack-hooks"
