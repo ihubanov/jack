@@ -2206,6 +2206,26 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // gated on the graph pilot's switch (`JACK_GRAPH`, ON by default since #609), so a held run
         // that opted out writes nothing new.
         seed_planner_goal(prep.graph_path.as_deref(), &text);
+        // #592: arm the deliverable check with THIS turn's task statement, exactly as `-p` does.
+        //
+        // It has to be armed here and not left to `run_turn`: this held driver is the path the
+        // benchmark takes (`--input-format stream-json` → `main.rs` → `run_held`), so an arm that
+        // existed only in `run_turn` was unreachable from every trial that could have measured it.
+        // The smoke read `0` check lines in BOTH arms -- ON and OFF identical -- which is the
+        // "switch did not reach the process" reading, and it was true of the held path alone: a
+        // `-p` run of the same binary on the same prompt writes
+        // `deliverable-check: extracted=1 unmet=1 action=reenter`.
+        //
+        // Per turn, not once per session, because `text` is this turn's task statement and the
+        // extraction reads that statement: a held session answering two prompts is two tasks, and
+        // arming from the session's first one would make the second turn check the wrong files.
+        // `seed_deliverable_check` replaces, so a later turn's arm is the current one.
+        //
+        // Gated on the same switch as `run_turn`, so an ordinary held launch -- which is every
+        // interactive and every unarmed harness run -- leaves this path byte-identical.
+        if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
+            prep.agent.seed_deliverable_check(&text);
+        }
         messages.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.clone() }],
