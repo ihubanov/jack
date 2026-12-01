@@ -346,7 +346,8 @@ def _task_names() -> list[str]:
 
 
 def plan(*, state: Path, prefix: str | None, jobs_dir: str, main_sha: str,
-         sets: tuple[str, ...] = QUEUE) -> tuple[int, list[str]]:
+         sets: tuple[str, ...] = QUEUE,
+         requested: tuple[str, ...] | None = None) -> tuple[int, list[str]]:
     """The dry run: every check, in the order the launcher applies it, and a verdict.
 
     Returns `(rc, lines)` with rc 0 when the whole queue would run and 3 when any set would be
@@ -362,8 +363,22 @@ def plan(*, state: Path, prefix: str | None, jobs_dir: str, main_sha: str,
     lines.append(f"jobs dir     {jobs_dir}")
     lines.append(f"state        {state}")
     lines.append(f"order        {' -> '.join(QUEUE)}")
+    # Compared against what the CALLER asked for, not against the normalised `sets`: `main()`
+    # already maps the request into QUEUE order, so a reordered request arrives here equal to the
+    # queue and the note below would never print -- the one case it exists for.
+    asked = requested if requested is not None else sets
     if sets != QUEUE:
-        lines.append(f"this run     {', '.join(sets)} (a SUBSET of the queue order)")
+        # Printed as the order they WILL run, because `--sets 606,680,640` runs 640 first. The
+        # order is not cosmetic: it is by cost, and #606 leaves the endpoint warm for the sets that
+        # read latency, so a caller-supplied reorder is deliberately not honoured. Saying so here is
+        # the difference between a documented rule and a surprise on the bench host.
+        lines.append(f"this run     {' -> '.join(sets)} (a SUBSET of the queue order)")
+    # Separately from the subset note: a request for EVERY set in a different order normalises to
+    # QUEUE exactly, so the subset branch above cannot catch it -- and that is the one case where
+    # the caller most needs to be told their order was not used.
+    if tuple(asked) != tuple(sets):
+        lines.append(f"asked for    {' -> '.join(asked)}")
+        lines.append("reorder      ignored: --sets SELECTS, it does not reorder (the order is by cost)")
     lines.append("")
 
     order_errs = queue_errors()
@@ -652,14 +667,15 @@ def main() -> int:
 
     if args.cmd == "plan":
         sets = QUEUE
+        requested = None
         if args.sets:
-            sets = tuple(s.strip() for s in args.sets.split(",") if s.strip())
-            bad = [s for s in sets if s not in QUEUE]
+            requested = tuple(s.strip() for s in args.sets.split(",") if s.strip())
+            bad = [s for s in requested if s not in QUEUE]
             if bad:
                 raise SystemExit(f"--sets names {bad}, which the queue does not run")
-            sets = tuple(s for s in QUEUE if s in sets)
+            sets = tuple(s for s in QUEUE if s in requested)
         rc, lines = plan(state=state, prefix=args.prefix, jobs_dir=args.jobs_dir,
-                         main_sha=args.main_sha, sets=sets)
+                         main_sha=args.main_sha, sets=sets, requested=requested)
         for line in lines:
             print(line)
         return rc

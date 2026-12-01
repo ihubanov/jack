@@ -170,7 +170,9 @@ mkdir -p "$stub_judge/bin" "$stub_jcfg" "$stub_lessons"
 : > "$stub_judge/bin/jack-hunch"; : > "$stub_jcfg/judge-managed.json"
 rendered=0
 for d in "$tmp1/out" "$tmp2/out"; do
-  if python3 render_jobs.py --prefix "$stub_prefix" --jobs-dir /tmp/jobs --out "$d" \
+  # The jobs dir is scratch too: it stays inside $tmp1, never /tmp, so nothing this gate writes
+  # outlives it or collides with another run on a shared host.
+  if python3 render_jobs.py --prefix "$stub_prefix" --jobs-dir "$tmp1/jobs" --out "$d" \
        --judge-prefix "$stub_judge" --judge-config "$stub_jcfg" --lessons "$stub_lessons" \
        >/dev/null 2>&1; then
     rendered=$((rendered + 1))
@@ -324,7 +326,22 @@ if ! bash -n "$launcher" 2>/dev/null; then
 else
   launcher_bad=""
   grep -q 'flock -n' "$launcher" || launcher_bad+=" no exclusive lock;"
-  grep -q 'setsid nohup' "$launcher" || launcher_bad+=" no setsid detach;"
+  # The detach must survive a host WITHOUT setsid. macOS has no util-linux, so the literal
+  # `setsid nohup` this gate used to require was itself the bug: on the bench host it exited
+  # `setsid: command not found` and started nothing. Assert the FALLBACK instead -- a nohup branch
+  # that is reachable when setsid is absent -- plus closed stdin, which is what keeps the detached
+  # child off the operator's terminal.
+  grep -q 'command -v setsid' "$launcher" || launcher_bad+=" no setsid availability probe;"
+  grep -q 'command -v nohup' "$launcher" || launcher_bad+=" no nohup fallback for hosts without setsid;"
+  grep -q 'nohup "\${child_argv\[@\]}"' "$launcher" || launcher_bad+=" the nohup fallback does not launch the queue;"
+  grep -q '</dev/null' "$launcher" || launcher_bad+=" detached child keeps the terminal's stdin;"
+  grep -q 'disown' "$launcher" || launcher_bad+=" detached child stays in the shell's job table;"
+  # The flock refusal has to say how to get flock: it is util-linux, and on macOS it arrives by
+  # Homebrew, which is not guessable from "no 'flock' on PATH".
+  grep -q 'brew install flock' "$launcher" || launcher_bad+=" the flock refusal does not say how to install it;"
+  # `--sets` selects, it does not reorder; the run must SAY the order it will use, because the
+  # caller's own argument order is not it.
+  grep -q 'say "running     \$ORDER"' "$launcher" || launcher_bad+=" does not print the resolved set order;"
   grep -q 'queue_manifest.py" verify' "$launcher" || launcher_bad+=" no per-set verify;"
   # freeze must precede the first harbor run IN FILE ORDER, not merely exist.
   freeze_ln="$(grep -n 'queue_manifest.py" freeze' "$launcher" | head -1 | cut -d: -f1)"
