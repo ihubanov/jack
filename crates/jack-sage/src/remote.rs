@@ -246,8 +246,7 @@ pub fn write_pin(config_home: &Path, pin: &RemotePin) -> Result<PathBuf, String>
     let path = record_path(config_home);
     let body = serde_json::to_string_pretty(pin).map_err(|e| format!("encode pin record: {e}"))?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, format!("{body}\n"))
@@ -500,7 +499,10 @@ fn client_config(pin: Option<String>) -> Result<rustls::ClientConfig, String> {
 /// # Errors
 ///
 /// A refusal sentence when no pin is recorded for `origin`, or the record is unusable.
-pub fn tls_config_for(origin: &str, config_home: &Path) -> Result<Arc<rustls::ClientConfig>, String> {
+pub fn tls_config_for(
+    origin: &str,
+    config_home: &Path,
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let pin = match read_pin(config_home) {
         Ok(Some(pin)) => pin,
         Ok(None) => {
@@ -647,9 +649,9 @@ fn peer_answers(origin: &str) -> bool {
     let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
         return false;
     };
-    addrs.into_iter().any(|addr| {
-        std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok()
-    })
+    addrs
+        .into_iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok())
 }
 
 /// The SPKI the node at `origin` presents when nothing is enforced — for NAMING a mismatch only.
@@ -685,10 +687,7 @@ fn tls_peek_certificates(
         .map_err(|e| format!("build TLS client: {e}"))?;
     let mut stream = rustls::StreamOwned::new(conn, sock);
     let _ = stream.conn.complete_io(&mut stream.sock);
-    Ok(stream
-        .conn
-        .peer_certificates()
-        .map(<[_]>::to_vec))
+    Ok(stream.conn.peer_certificates().map(<[_]>::to_vec))
 }
 
 /// The identity a node presents, as a [`RemotePin`].
@@ -755,8 +754,10 @@ pub(crate) fn tls_stream(
     timeout: std::time::Duration,
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, String> {
     let home = config_home().ok_or_else(|| {
-        format!("cannot resolve Jack's config home to look up the pinned identity for {origin}; \
-                 set JACK_CONFIG_DIR or HOME")
+        format!(
+            "cannot resolve Jack's config home to look up the pinned identity for {origin}; \
+                 set JACK_CONFIG_DIR or HOME"
+        )
     })?;
     let config = tls_config_for(origin, &home)?;
     let sock = std::net::TcpStream::connect((host, port))
@@ -842,7 +843,10 @@ mod tests {
         assert_eq!(pin, FIXTURE_PIN, "SPKI pin drifted from the openssl value");
         // And it is NOT the whole-certificate hash — the distinction the design rests on.
         let whole = hex_lower(ring::digest::digest(&ring::digest::SHA256, &der).as_ref());
-        assert_ne!(pin, whole, "the pin must be SPKI, not the whole certificate");
+        assert_ne!(
+            pin, whole,
+            "the pin must be SPKI, not the whole certificate"
+        );
     }
 
     #[test]

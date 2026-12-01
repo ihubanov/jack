@@ -225,7 +225,6 @@ pub(crate) fn request_timeout(
 /// never elapsed, and a turn-end capture could sit here while the session looked wedged — the
 /// operator's "unbounded" write. Checking a wall-clock instant makes the budget aggregate.
 fn read_response<S: std::io::Read>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>, String> {
-
     /// How the body's end is known.
     enum Frame {
         /// The head has not arrived yet.

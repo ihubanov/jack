@@ -24,8 +24,7 @@ pub const CERT_DER_B64: &str = concat!(
 
 /// Base64 of the fixture's PKCS#8 private key. Test-only by construction: it signs nothing but
 /// this repository's tests.
-pub const KEY_DER_B64: &str =
-    "MC4CAQAwBQYDK2VwBCIEIHnTSFN8aYTCZ3JhvEzWMYrfZmgQXyrs7BBYyKNV7LTW";
+pub const KEY_DER_B64: &str = "MC4CAQAwBQYDK2VwBCIEIHnTSFN8aYTCZ3JhvEzWMYrfZmgQXyrs7BBYyKNV7LTW";
 
 /// The pin `openssl x509 -pubkey | openssl pkey -pubin -outform DER | sha256sum` prints for
 /// [`CERT_DER_B64`] — the value the SPKI walk in `remote.rs` must reproduce. Measured, not assumed.
@@ -126,8 +125,8 @@ impl<S: std::io::Write> std::io::Write for Recorder<S> {
 /// A detail string if the fixture config or the bind fails.
 pub fn capture_server_flight() -> Result<Vec<u8>, String> {
     let cfg = server_config()?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("bind loopback: {e}"))?;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?
@@ -135,7 +134,9 @@ pub fn capture_server_flight() -> Result<Vec<u8>, String> {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log_for_thread = std::sync::Arc::clone(&log);
     let handle = std::thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else { return };
+        let Ok((sock, _)) = listener.accept() else {
+            return;
+        };
         let Ok(conn) = rustls::ServerConnection::new(std::sync::Arc::clone(&cfg)) else {
             return;
         };
@@ -168,8 +169,8 @@ fn drive_fixture_client(port: u16) -> Result<(), String> {
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAny))
         .with_no_client_auth();
-    let sock = std::net::TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("connect: {e}"))?;
+    let sock =
+        std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect: {e}"))?;
     let name = rustls::pki_types::ServerName::try_from("localhost".to_string())
         .map_err(|e| format!("server name: {e}"))?;
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(cfg), name)
@@ -228,11 +229,9 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
 /// # Errors
 ///
 /// A detail string if the bind fails.
-pub fn serve_replaying(
-    flight: Vec<u8>,
-) -> Result<(u16, std::thread::JoinHandle<()>), String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("bind loopback: {e}"))?;
+pub fn serve_replaying(flight: Vec<u8>) -> Result<(u16, std::thread::JoinHandle<()>), String> {
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?
@@ -290,8 +289,8 @@ const SERVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// A detail string if the fixture config or the bind fails.
 pub fn serve() -> Result<(u16, std::thread::JoinHandle<()>), String> {
     let cfg = server_config()?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("bind loopback: {e}"))?;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?
@@ -321,8 +320,8 @@ pub fn serve() -> Result<(u16, std::thread::JoinHandle<()>), String> {
 /// A detail string if the fixture config or the bind fails.
 pub fn serve_tls_http(body: &str) -> Result<(u16, std::thread::JoinHandle<()>), String> {
     let cfg = server_config()?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("bind loopback: {e}"))?;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?

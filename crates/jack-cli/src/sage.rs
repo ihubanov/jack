@@ -60,8 +60,8 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use crate::SageRemoteCommand;
+use async_trait::async_trait;
 // The §13 capture seam is reached only from the live agent loop (`turn`/`interactive`, which are
 // themselves `live-transport`-gated), so it carries the same gate: the default build must not
 // carry a write path it cannot reach.
@@ -2708,8 +2708,9 @@ pub(crate) fn remote_cmd(cmd: &SageRemoteCommand) -> Result<Vec<String>, String>
             }
             // The pin is learned from a LIVE handshake, then shown. `probe` deliberately does NOT
             // trust what it learned for data — seeing a key is not the same as pinning it.
-            let probed = jack_sage::remote::probe(&origin)
-                .map_err(|detail| format!("jack: cannot read the identity of {origin}: {detail}"))?;
+            let probed = jack_sage::remote::probe(&origin).map_err(|detail| {
+                format!("jack: cannot read the identity of {origin}: {detail}")
+            })?;
             let known = match jack_sage::remote::read_pin(&config_home) {
                 Ok(pin) => pin,
                 Err(detail) => {

@@ -116,7 +116,11 @@ fn an_unpinned_remote_is_refused() {
     // No pin record at all: the operator never opted in.
     let out = jack(&home, Some(&url), "/bin/false");
 
-    assert_eq!(out.status.code(), Some(2), "a refused node must fail loudly");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a refused node must fail loudly"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("no pinned node identity is recorded"),

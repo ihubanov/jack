@@ -103,10 +103,10 @@ pub mod remote;
 // The throwaway TLS identity the pin tests handshake against. Compiled for this crate's own
 // tests and for `jack-cli`'s `CARGO_BIN_EXE` tests (via the `remote-testkit` feature), and
 // NEVER into a shipped binary -- a test key must not be able to arrive in a release.
-#[cfg(any(test, feature = "remote-testkit"))]
-pub mod testkit;
 mod request;
 mod response;
+#[cfg(any(test, feature = "remote-testkit"))]
+pub mod testkit;
 // The SAGE memory-WRITE result classifier (#210, H-57), wired into the transport: every
 // `/v1/memory/submit` answer is classified before it is acted on, so an indeterminate write is
 // never resubmitted and a generic 503 is never blind-retried. The failure is no longer discarded

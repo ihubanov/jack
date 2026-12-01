@@ -1092,7 +1092,8 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
             // `TransportMode::Refused` every tool carries the refusal by design (#207 CASE B), so
             // reporting "the local task board is broken" would name a fault that does not exist
             // and send the operator to look at the wrong store.
-            if message.contains("refusing remote SAGE node") || message.contains("refusing SAGE node")
+            if message.contains("refusing remote SAGE node")
+                || message.contains("refusing SAGE node")
             {
                 eprintln!("error: {message}");
             } else {
