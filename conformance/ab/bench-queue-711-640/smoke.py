@@ -111,6 +111,18 @@ DEBUG_NAME = "jack-debug.log"
 #: distinction.
 COMPANION_ACTIONS = ("steers", "interrupts")
 
+#: #606's witness string, written by the product at the steer's push site
+#: (crates/jack-core/src/agent.rs, `apply_deliver_steer`). The line continues with `turn=…`
+#: `messages=…`; only the stable prefix is matched, because those numbers are properties of the
+#: trial rather than of the mechanism.
+DELIVER_MARKER = "[deliver] steer applied"
+
+#: The ceiling BOTH #606 arms declare. Shared context, never treatment: the pair must differ by
+#: `JACK_STAGNATION` alone. 30 s puts the 2/3 fire point at 20 s, which two `sleep 10` rounds plus
+#: the model's own latency clear -- and mechanism B requires a DECLARED budget, so without this
+#: both arms would be inert for a reason that has nothing to do with the switch.
+DEADLINE_606_SEC = 30
+
 #: What each set's trial asks the model to do. The two differ because the two gates read different
 #: evidence and need different provocations to move.
 #:
@@ -170,6 +182,43 @@ PROMPTS: dict[str, str] = {
     # never exercises the surface the cap is a property of.
     "680": (
         "Use the Read tool on README.md, then reply DONE with one line saying what it contains."
+    ),
+    # `#606`'s prompt deliberately WASTES the run's clock, and that is the requirement rather than a
+    # shortcut. Mechanism B fires only when all three hold at once: past 2/3 of a declared ceiling,
+    # evidence has NOT risen, and the provider is answering. So a trial of this set must (a) declare
+    # a real `--timeout`, (b) hold the clock long enough to cross 2/3 of it, and (c) repeat one
+    # IDENTICAL action so no new observation is produced -- `deliver_due`'s `!evidence_rose`. A
+    # prompt that did real work would raise evidence and the steer would correctly stay silent, so
+    # the gate would read zero on a perfectly armed arm.
+    #
+    # `sleep 10` is the cheapest way to hold the clock without touching the workspace: the same
+    # command with the same empty output is ONE `(name, args, outcome)` observation however many
+    # times it runs, which is exactly `!evidence_rose`.
+    #
+    # **Three rounds, not two -- and the reason is measured, not stylistic.** The first live run of
+    # this set (Jetson, 2026-12-01, 82.8 s, `status=200` throughout) asked for two sleeps and got
+    # them BATCHED into one round, then the model answered. That is the worst case for this gate,
+    # and it shows why two is not enough:
+    #
+    #   * request 1 -- `turns == 0`, so `apply_deliver_steer` returns early by design (a steer on
+    #     the first request would *become* the request).
+    #   * request 2 -- the first request ever evaluated. `last_evidence` starts at 0 and the round
+    #     just completed took it to 1, so `evidence_rose` is true and the steer is correctly
+    #     suppressed. This is not a bug and no ordering of two sleeps can avoid it.
+    #   * request 3 -- the first request that CAN fire: the repeating `sleep 10` adds no new key, so
+    #     the distinct count is still 1 and `!evidence_rose` finally holds.
+    #
+    # So the prompt must survive the model answering after any single round. Asking for three
+    # explicit rounds, each "wait for it before the next", guarantees a request exists after the
+    # second round's result even when the first two arrive batched. The merged shipped-binary
+    # witness (crates/jack-cli/tests/deadline_steer_606.rs, commit 147ee41e6) enforces the same
+    # shape by scripting the gateway, because a live model's batching cannot be relied on.
+    "606": (
+        "Three checks, all required, none producing output. "
+        "First: use the Bash tool to run `sleep 10`, and wait for it to finish before going on. "
+        "Second: run the SAME command `sleep 10` again, and wait for it to finish before going on. "
+        "Third: run the SAME command `sleep 10` one last time. "
+        "Only after all three have finished, reply DONE with one line saying the checks finished."
     ),
 }
 
@@ -522,6 +571,12 @@ def _run_trial(set_name: str, jack: str, env: dict[str, str], trial_dir: Path) -
         "--debug-file",
         str(debug_path),
     ]
+    if set_name == "606":
+        # The declared ceiling, WITHOUT which mechanism B is unreachable: `budget_pressure` is false
+        # for an undeclared budget by construction, so an ON arm with no `--timeout` is inert for a
+        # reason that has nothing to do with the switch. Identical for both arms -- shared context,
+        # not treatment -- so the pair still differs by `JACK_STAGNATION` alone.
+        argv += ["--timeout", str(DEADLINE_606_SEC)]
     proc = subprocess.run(
         argv,
         cwd=workspace,
@@ -591,11 +646,30 @@ def _directives_from_frame(frame: dict | None) -> dict[str, int] | None:
     return {f"directives_{key}": value for key, value in got.items() if isinstance(value, int)}
 
 
+def _deliver_marker_count(debug: str) -> int:
+    """How many `[deliver] steer applied` lines the debug sink carries.
+
+    The steer is a meta `User` row appended to the transcript, so it is invisible to every frame
+    counter and to the advertised surface: the sink's line at the push site is the only witness.
+    Counted rather than observed as a boolean, because the latch in `PlanGate::take_deliver` makes
+    a second occurrence impossible -- a count above one is a broken latch, and the gate should say
+    so rather than quietly pass.
+    """
+    return sum(1 for line in debug.splitlines() if DELIVER_MARKER in line)
+
+
 def _trial_counters(set_name: str, trial: dict) -> dict[str, int] | None:
     """This trial's counters, or None when the trial produced no readable evidence at all."""
     if set_name == "711":
         counters = _counters_from_frame(trial["frame"])
         return counters or None
+    if set_name == "606":
+        # Judged from the debug sink, not the frame. A trial with neither is unmeasured; a trial
+        # WITH a frame but no marker is a real zero (the run happened and the steer did not fire),
+        # and that distinction is what lets the OFF arm read 0 while a broken run reads None.
+        if trial["frame"] is None and not trial["debug"]:
+            return None
+        return {"deliver_steers": _deliver_marker_count(trial["debug"])}
     if trial["frame"] is None:
         # No result frame at all: the run never reached its terminal emitter (crash, kill,
         # refused turn). That is an ABSENT reading, not a zero, and the gate must say so.
@@ -687,11 +761,10 @@ def _judge(
     """
     if arms.EVIDENCE.get(set_name) == "surface":
         return _judge_surface(set_name, arm_names, surface or {})
-    keys = (
-        COMPANION_ACTIONS
-        if set_name == "711"
-        else ("directives_applied", "directives_mapped", "directives_malformed")
-    )
+    keys = {
+        "711": COMPANION_ACTIONS,
+        "606": ("deliver_steers",),
+    }.get(set_name, ("directives_applied", "directives_mapped", "directives_malformed"))
     print()
     header = f"{'arm':<10} {'trials':>7} {'unmeasured':>11} " + " ".join(f"{k:>22}" for k in keys)
     print(header)
@@ -733,6 +806,22 @@ def _judge(
                 failures.append(
                     f"arm {arm} (ON): neither steers nor interrupts fired across "
                     f"{len(readings[arm])} trial(s) -- the companion is inert here"
+                )
+    elif set_name == "606":
+        for arm in on_arms:
+            steers = totals[arm]["deliver_steers"]
+            if not steers:
+                failures.append(
+                    f"arm {arm} (ON): no `{DELIVER_MARKER}` line in the debug sink across "
+                    f"{len(readings[arm])} trial(s) -- the budget steer never fired, so either "
+                    f"JACK_STAGNATION did not reach the gate, --timeout {DEADLINE_606_SEC}s did "
+                    f"not declare a budget, or the run finished before 2/3 of the ceiling"
+                )
+            elif steers > len(readings[arm]):
+                failures.append(
+                    f"arm {arm} (ON): {steers} deliver steers in {len(readings[arm])} trial(s). "
+                    f"`PlanGate::take_deliver` is a once-per-run latch, so at most one per trial "
+                    f"is possible -- more than that means the latch is broken"
                 )
     else:
         plain = [a for a in on_arms if arms.NAME_MAP_SWITCH not in arms.ARMS[set_name][a]]
@@ -979,6 +1068,61 @@ def _selftest() -> int:
                                "directives_mapped": 1}]},
             ),
         ),
+        3,
+    )
+    # --- #606: the budget steer, in both directions -----------------------------------------------
+    # Built from dicts, like every case above: no binary and no model.
+    #
+    # ACTIVE: the OFF arm is silent and the ON arm fired once per trial. `deliver_steers` is a count
+    # off the debug sink, so the two arms differ by exactly the marker's presence.
+    expect(
+        "606 active",
+        _judge(
+            "606",
+            ["off", "on"],
+            readings(off=[{"deliver_steers": 0}, {"deliver_steers": 0}],
+                     on=[{"deliver_steers": 1}, {"deliver_steers": 1}]),
+        ),
+        0,
+    )
+    # INERT: the switch armed and no marker ever appeared. This is the reading the whole set exists
+    # to catch, and the one a run with a missing `--timeout` produces.
+    expect(
+        "606 inert ON",
+        _judge(
+            "606",
+            ["off", "on"],
+            readings(off=[{"deliver_steers": 0}, {"deliver_steers": 0}],
+                     on=[{"deliver_steers": 0}, {"deliver_steers": 0}]),
+        ),
+        3,
+    )
+    # LEAKING: the control fired, so the arms differ by more than the switch.
+    expect(
+        "606 leaking OFF",
+        _judge(
+            "606",
+            ["off", "on"],
+            readings(off=[{"deliver_steers": 1}, {"deliver_steers": 0}],
+                     on=[{"deliver_steers": 1}, {"deliver_steers": 1}]),
+        ),
+        3,
+    )
+    # LATCH BROKEN: more steers than trials, which `PlanGate::take_deliver` makes impossible. A
+    # gate that only checked "at least one" would pass this, so the upper bound is asserted too.
+    expect(
+        "606 latch broken",
+        _judge(
+            "606",
+            ["off", "on"],
+            readings(off=[{"deliver_steers": 0}], on=[{"deliver_steers": 3}]),
+        ),
+        3,
+    )
+    # UNMEASURED: no frame and no debug text is no reading at all, never a zero.
+    expect(
+        "606 unmeasured",
+        _judge("606", ["off", "on"], readings(off=[None], on=[None])),
         3,
     )
     # --- #680: the surface judge, in both directions ----------------------------------------------

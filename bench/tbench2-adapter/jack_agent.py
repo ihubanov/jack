@@ -557,10 +557,24 @@ def _jack_argv(*, deadline: int | None, jack: str = "jack") -> str:
         "--input-format stream-json --output-format stream-json"
     )
     if deadline is None:
+        # Undeclared stays byte-identical to pre-#606: no wrapper and no
+        # `--timeout`, so Jack's own clock never starts.
         return f"exec {argv}"
+    # #606: declare the budget to Jack itself, not only to the outer wrapper.
+    #
+    # The wrapper alone is a hard SIGTERM with no warning, so the loop cannot
+    # tell the model how much time is left and the run keeps exploring until it
+    # is killed mid-work. With `--timeout` the loop owns the same ceiling
+    # (crates/jack-cli/src/turn.rs, `run_budget: timeout.map(..)`) and can steer
+    # at BUDGET_FIRE_FRACTION -- two-thirds -- leaving the last third to deliver.
+    #
+    # The number is the SAME one the wrapper enforces: declaring a shorter one
+    # would make Jack stop planning for time it actually has, and declaring a
+    # longer one would let it plan past the kill. The wrapper stays as the
+    # backstop for a Jack that ignores its own ceiling.
     return (
         f"exec timeout --preserve-status -s TERM -k {KILL_AFTER_SEC} "
-        f"{int(deadline)} {argv}"
+        f"{int(deadline)} {argv} --timeout {int(deadline)}"
     )
 
 
@@ -892,16 +906,22 @@ def _selftest() -> int:
         "stdbuf -oL tee /logs/agent/jack.txt",
         "jack --trust-workspace",
         "2>&1 | ",
+        # #606: the budget reaches jack itself, as the same number the wrapper
+        # enforces. Without this the loop is never told a clock exists.
+        "--timeout 870",
     ):
         if needle in cmd:
             print(f"ok   contains {needle!r}")
         else:
             failures.append(f"command missing {needle!r}")
 
-    # The deadline number must appear exactly once, right after the flags, and
-    # must not leak into the log path or the payload.
-    if cmd.count(" 870 ") == 1:
-        print("ok   deadline appears once and only as the timeout argument")
+    # The deadline number must appear exactly TWICE -- once as the wrapper's
+    # argument and once as jack's own `--timeout` -- and must not leak into the
+    # log path or the payload. Exactly two is the assertion that says the two
+    # clocks are the same number: a third would be a leak, one would be a
+    # wrapper without a declaration.
+    if cmd.count(" 870 ") == 2:
+        print("ok   deadline appears twice: the wrapper and jack's --timeout")
     else:
         failures.append(f"deadline occurrence count wrong: {cmd.count(' 870 ')}")
 
@@ -912,6 +932,13 @@ def _selftest() -> int:
         print("ok   no-deadline form has no timeout wrapper")
     else:
         failures.append("no-deadline form still contains a timeout wrapper")
+    # #606 negative control: an undeclared budget must not claim a clock at all.
+    # Without this, a stray `--timeout` on the no-deadline path would start
+    # Jack's clock for a run nobody bounded.
+    if "--timeout" not in nodl:
+        print("ok   no-deadline form declares no --timeout")
+    else:
+        failures.append("no-deadline form still declares --timeout")
 
     # 4. task.toml reading, against the real cached task configs when present.
     # The harbor task cache location is host-specific: name it in the environment, never here.
