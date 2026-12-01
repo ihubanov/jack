@@ -42,6 +42,18 @@ for set_name, pairs in arms.PAIRS.items():
 # ("on", "on-map"), so reading position 0 as "the control" wrongly demanded that its ON arm be
 # empty. Derived from arms.ARMS so a set added later is checked without editing this gate.
 for set_name, set_arms in arms.ARMS.items():
+    if set_name in arms.DIAGNOSTIC_SETS:
+        # A diagnostic cell is ONE arm at the shipped defaults: there is no treatment to vary, so
+        # it must NOT have a PAIRS entry. Its shape is asserted here rather than skipped, because
+        # every check above is an A/B check and a set that slips through them by accident is one
+        # whose lone arm reads as somebody's control.
+        if set_name in arms.PAIRS:
+            bad.append(f"{set_name}: diagnostic set must have no PAIRS entry")
+        if len(set_arms) != 1:
+            bad.append(f"{set_name}: diagnostic set must have exactly one arm, has {len(set_arms)}")
+        if any(own for own in set_arms.values()):
+            bad.append(f"{set_name}: diagnostic arm must carry NO treatment keys")
+        continue
     if set_name not in arms.PAIRS:
         bad.append(f"{set_name}: defined in ARMS but judged in no PAIRS entry")
         continue
@@ -73,7 +85,8 @@ if bad:
     sys.exit(1)
 print(f"  {len(arms.ARMS)} sets, "
       f"{sum(len(v) for v in arms.ARMS.values())} arms, "
-      f"{sum(len(v) for v in arms.PAIRS.values())} judged pairs")
+      f"{sum(len(v) for v in arms.PAIRS.values())} judged pairs, "
+      f"{len(arms.DIAGNOSTIC_SETS)} diagnostic cell(s)")
 PYARMS
 then ok "arm definitions and pairs"; else fail "arm definitions (see above)"; fi
 

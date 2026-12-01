@@ -192,7 +192,56 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "off": {},
         "on": {STAGNATION_SWITCH: "1"},
     },
+    # #680's DIAGNOSTIC cell: ONE arm, at the shipped defaults. It is not an A/B and rule 2 does not
+    # apply to it -- there is no treatment to vary. Its question is not "did a switch help" but
+    # "where did the last ten minutes of a timed-out run go", and only a run of the current build
+    # can answer that. The arm is named `main`, not `off`, so nothing reads it as the control of a
+    # pair it does not have.
+    #
+    # `--debug-file` is ON and is deliberately NOT a key here. It is not a switch an arm can set:
+    # the adapter passes `--debug-file /logs/agent/jack-debug.log` unconditionally on EVERY arm of
+    # EVERY set (bench/tbench2-adapter/jack_agent.py, `DEBUG_LOG_PATH`), because harbor copies
+    # /logs/agent back to the jobs dir and a sink written anywhere else is a file the operator never
+    # gets to read. So "debug ON" is already a property of the adapter; inventing a key here would
+    # name an env var the product does not read at all (`--debug-file` is CLI-only,
+    # crates/jack-cli/src/main.rs:385 -- there is no `JACK_DEBUG_FILE`).
+    "diag680": {
+        "main": {},
+    },
 }
+
+#: The sets that are a DIAGNOSTIC CELL rather than an A/B: one arm, shipped defaults, no pair.
+#:
+#: Declared rather than inferred, because every rule in `gate.sh` is an A/B rule and a set that
+#: satisfied them by accident would be one whose lone arm reads as somebody's control. The gate
+#: asserts each name here has exactly one arm, an EMPTY treatment, and no `PAIRS` entry -- so a
+#: second arm or a switch key added later reds the gate instead of quietly becoming an A/B.
+DIAGNOSTIC_SETS: frozenset[str] = frozenset({"diag680"})
+
+#: The number of tasks the `diag680` cell runs, pinned so the list and this count cannot drift:
+#: 29 timed out at reward 0.0 with no b2-control trial + 11 that scored 1.0 AFTER the kill. The
+#: five hopeless trials are excluded at the list itself, and `gate.sh` checks the arithmetic rather
+#: than trusting the comment that states it.
+EXPECTED_DIAG_TASKS = 40
+
+#: The `diag680` task list, beside this module. It is a SEPARATE list from
+#: `bench/tbench2-holdout/tasks.txt` on purpose: the holdout is a stratified SAMPLE of TB2 chosen
+#: for coverage, while this list is DERIVED from one run's failures -- every trial flash-full ran
+#: out of clock on, minus the five that failed at any limit. Sampling the holdout would answer a
+#: different question with fifteen fewer tasks.
+DIAG_TASKS_FILE = "diag680-tasks.txt"
+
+#: A diagnostic cell runs ONE trial per task. Stated rather than defaulted at the renderer: two
+#: repeats is the A/B rule (#699 -- one repeat cannot tell a flake from a break) and this cell makes
+#: no A/B claim; it reads each trial's own timeline. A second repeat would double the wall clock of
+#: a cell whose deliverable is 40 timelines, not a pass rate.
+DIAG_REPEATS = 1
+
+#: The per-set task list and repeat count. A set absent here uses the hold-out list and the A/B
+#: repeat count, which is every set but the diagnostic cell -- so its difference is stated once
+#: rather than threaded through every call site that renders or analyses a queue.
+SET_TASKS: dict[str, str] = {name: DIAG_TASKS_FILE for name in DIAGNOSTIC_SETS}
+SET_REPEATS: dict[str, int] = {name: DIAG_REPEATS for name in DIAGNOSTIC_SETS}
 
 #: The pairs each set must be judged on, in the order the smoke gate reports them.
 #:
@@ -237,11 +286,17 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 #:   `[deliver] steer applied` line, written at the push site (crates/jack-core/src/agent.rs,
 #:   `apply_deliver_steer`). `"marker"` is the value that says "judged from the debug sink, and the
 #:   trial must be run with `--debug`".
+#: * `diag680` -- **neither a frame counter nor a surface nor a marker.** A diagnostic cell has no
+#:   treatment to prove armed, so there is nothing for an activation gate to fire on. Its evidence
+#:   is the debug sink's own TIMELINE: when each model call and tool call happened, from which
+#:   `analysis.py` reconstructs the last ten minutes. `"diagnostic"` is the value that says "this
+#:   set is not gated for activation at all -- it is read after the fact".
 EVIDENCE: dict[str, str] = {
     "711": "frame",
     "640": "frame",
     "680": "surface",
     "606": "marker",
+    "diag680": "diagnostic",
 }
 
 
