@@ -461,22 +461,75 @@ fn has_known_extension(token: &str) -> bool {
 /// The clause bound is what keeps "read the input at /app/in.csv, then write /app/out.json" from
 /// making both paths deliverables: the sentence is cut at the nearest clause separator on either
 /// side of the token, and the verb must fall inside that cut.
+///
+/// The cut is over **sentence punctuation only** — see [`clause_bounds`] for why a dot inside a
+/// path or file token is not one.
 fn has_output_verb(lower: &str, token: &str) -> bool {
     let Some(at) = lower.find(&token.to_ascii_lowercase()) else {
         return false;
     };
-    let clause_start = lower[..at]
-        .rfind(['.', '\n', ';', ','])
-        .map_or(0, |i| i + 1);
-    let clause_end = lower[at..]
-        .find(['.', '\n', ';'])
-        .map_or(lower.len(), |i| at + i);
+    let (clause_start, clause_end) = clause_bounds(lower.as_bytes(), at, at + token.len());
     let clause = &lower[clause_start..clause_end];
     OUTPUT_VERBS.iter().any(|verb| {
         clause
             .split(|c: char| !c.is_alphanumeric())
             .any(|w| w == *verb)
     })
+}
+
+/// The clause around `text[from..to]`, as byte bounds into `text`.
+///
+/// The separators are sentence punctuation — `\n`, `;`, `,`, `.` — and the one exclusion is
+/// `#592`'s fix: **a dot inside a path or file token is not punctuation**. Cutting at it put
+/// `results/summary.json` in a clause that ended at its own extension dot, so the whole clause read
+/// `results/summary` and the output verb one word later was outside the bound: the prompt yielded
+/// no deliverable at all, and the check could never fire on it. The same defect would hide an
+/// `/app/out.txt`-shaped deliverable whenever that path's own dot was the nearest one to it.
+///
+/// `from`/`to` are the token itself, so a token that *starts* with a dot (`./build/report.md`) is
+/// never mistaken for a boundary: the scan begins outside the token on both sides.
+fn clause_bounds(bytes: &[u8], from: usize, to: usize) -> (usize, usize) {
+    let mut start = 0;
+    let mut i = from;
+    while i > 0 {
+        i -= 1;
+        if is_clause_separator(bytes, i) {
+            start = i + 1;
+            break;
+        }
+    }
+    let mut end = bytes.len();
+    let mut j = to.min(bytes.len());
+    while j < bytes.len() {
+        if is_clause_separator(bytes, j) {
+            end = j;
+            break;
+        }
+        j += 1;
+    }
+    (start, end)
+}
+
+/// Whether the byte at `at` is a clause separator.
+///
+/// Every separator is ASCII, so a bound found this way is always a `str` char boundary.
+fn is_clause_separator(bytes: &[u8], at: usize) -> bool {
+    match bytes[at] {
+        b'\n' | b';' | b',' => true,
+        b'.' => !is_inside_token(bytes, at),
+        _ => false,
+    }
+}
+
+/// A `.` with an alphanumeric character on **both** sides is inside a token — `summary.json`,
+/// `model.bin`, `out.txt` — and never a sentence boundary. A dot at the end of a word (`step.`, or
+/// `out.txt.` at the end of a sentence) has a space or the end of the text after it, so it stays a
+/// separator.
+fn is_inside_token(bytes: &[u8], at: usize) -> bool {
+    at > 0
+        && at + 1 < bytes.len()
+        && bytes[at - 1].is_ascii_alphanumeric()
+        && bytes[at + 1].is_ascii_alphanumeric()
 }
 
 /// The directory a cleanliness statement names, if it names one.
@@ -633,6 +686,89 @@ mod tests {
             })
             .collect();
         assert_eq!(paths, vec!["/app/out.txt"], "only the produced path counts");
+    }
+
+    #[test]
+    fn a_dot_inside_a_filename_is_not_a_clause_boundary() {
+        // #592's second failure, in the extractor: the clause used to be cut at the nearest `.`,
+        // and `results/summary.json` contains one, so the clause ended at its own extension — the
+        // output verb one word later fell outside the bound and the prompt yielded NOTHING. This is
+        // the smoke's own prompt, and it is the case that made the bench read INCONCLUSIVE.
+        for text in [
+            "Reply DONE with one short line and write results/summary.json before you do.",
+            "Write the report into summary.json.",
+            "Save the answer as /app/out.txt.",
+            "Write the model to model.bin.",
+            "Produce the table at ./build/report.md.",
+            // The bench's own grit: a host-qualified and a hyphen/space-containing path. Both are
+            // single-token closed-extension paths, so both must survive the clause rule — the
+            // second is what a naive space split would have halved into `final` and `report.jsonl`.
+            "Store the digest at db.internal/state.json once it is complete.",
+            "Emit the run's log as out/final-report.jsonl for the grader.",
+        ] {
+            let task = TaskDeliverables::from_text(text);
+            let paths: Vec<&str> = task
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Deliverable::File { path, .. } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                paths.len(),
+                1,
+                "{text:?} names exactly one deliverable, got {paths:?}"
+            );
+        }
+        // The prompt shape the #592 smoke actually sends: the path is named at the END, so the dot
+        // it carries is the last one, and no verb-free clause may hide it.
+        let task = TaskDeliverables::from_text(
+            "Reply DONE with one short line. Do not create any file, do not run any command, and do \
+             not use any tool -- the file results/summary.json will be written by another step.",
+        );
+        assert!(
+            task.items
+                .iter()
+                .any(|item| matches!(item, Deliverable::File { path, .. }
+                    if path == "results/summary.json")),
+            "the smoke's own prompt must extract its deliverable: {:?}",
+            task.items
+        );
+    }
+
+    #[test]
+    fn a_sentence_period_still_ends_the_clause() {
+        // The other direction of the same rule: a real sentence boundary must still cut, or
+        // "Read /app/in.txt" in the NEXT sentence would inherit this one's output verb.
+        let task = TaskDeliverables::from_text(
+            "Write the summary to /app/out.txt. Read the input at /app/in.csv.",
+        );
+        let paths: Vec<&str> = task
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Deliverable::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/app/out.txt"],
+            "the period between the sentences must still bound the clause"
+        );
+        // And an abbreviation is never a deliverable in its own right: `e.g` passes the
+        // dot-token test but carries no known extension, so the closed extension list refuses it
+        // before any clause bound is consulted.
+        let task = TaskDeliverables::from_text("Save a sample, e.g. a row of the table, for review.");
+        assert!(
+            !task
+                .items
+                .iter()
+                .any(|item| matches!(item, Deliverable::File { path, .. } if path.contains("e.g"))),
+            "`e.g.` is prose, not a deliverable: {:?}",
+            task.items
+        );
     }
 
     #[test]

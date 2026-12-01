@@ -2,10 +2,14 @@
 //! provider: `JACK_DELIVERABLE_CHECK` extracts the task's EXPLICIT deliverables from the prompt and
 //! checks them against the workspace before the final answer.
 //!
-//! Three arms, each asserting the property the issue names:
+//! Four arms, each asserting the property the issue names:
 //!
 //! * **missing** — the prompt names an output path the run never wrote, so the run re-enters ONCE
 //!   with the unmet item.
+//! * **missing, verify gate at its DEFAULT** — the same, with `JACK_VERIFY_GATE` **unset** (the
+//!   shipped default, gate ON). This is #592's second cause: the check used to sit at the pure
+//!   accept site, which the verify gate preempts whenever it is on, so the check never ran in the
+//!   configuration the product and the bench actually ship.
 //! * **all met** — the same prompt with the file written, so no re-entry happens at all.
 //! * **off** — the same missing file with the switch unset, so **nothing** happens: no extraction,
 //!   no check, no re-entry, and the run ends on the model's own answer.
@@ -183,7 +187,17 @@ impl Run {
 /// variable UNSET — which is the default-off arm, and must be set by *absence* rather than by `"0"`
 /// so it is the shipped configuration being tested. `None` also REMOVES any inherited value, so a
 /// developer who exported it cannot accidentally turn the OFF arm on.
-fn run_once(label: &str, switch: Option<&str>, precreate_report: bool) -> (Run, PathBuf) {
+///
+/// `verify_gate` is the same shape for `JACK_VERIFY_GATE`: `None` leaves it UNSET, which is the
+/// **shipped default (the gate is ON)**. `#592`'s second cause lived exactly here — with the gate
+/// at its default the old accept-site placement was unreachable, so the check never ran in the
+/// configuration the product and the bench actually ship.
+fn run_once(
+    label: &str,
+    switch: Option<&str>,
+    verify_gate: Option<&str>,
+    precreate_report: bool,
+) -> (Run, PathBuf) {
     let (base_url, calls, requests) = scripted_provider();
     let judge_url = deaf_judge();
     let home = scratch(label);
@@ -208,8 +222,15 @@ fn run_once(label: &str, switch: Option<&str>, precreate_report: bool) -> (Run, 
         .env("JACK_JUDGE_MODE", "http")
         // Keep every call attributable to the deliverable check alone.
         .env("JACK_GRAPH", "0")
-        .env("JACK_VERIFY_GATE", "0")
         .current_dir(&home);
+    match verify_gate {
+        Some(value) => {
+            command.env("JACK_VERIFY_GATE", value);
+        }
+        None => {
+            command.env_remove("JACK_VERIFY_GATE");
+        }
+    }
     match switch {
         Some(value) => {
             command.env("JACK_DELIVERABLE_CHECK", value);
@@ -232,7 +253,7 @@ fn run_once(label: &str, switch: Option<&str>, precreate_report: bool) -> (Run, 
 /// Acceptance: a named output file that was never written ⇒ exactly ONE re-entry naming it.
 #[test]
 fn a_missing_named_file_triggers_exactly_one_reentry() {
-    let (run, home) = run_once("missing", Some("1"), false);
+    let (run, home) = run_once("missing", Some("1"), Some("0"), false);
 
     assert_eq!(
         run.reentries(),
@@ -265,10 +286,46 @@ fn a_missing_named_file_triggers_exactly_one_reentry() {
     );
 }
 
+/// Acceptance, and **the arm that makes this test worth its keep**: the same missing deliverable
+/// with `JACK_VERIFY_GATE` at its DEFAULT (unset ⇒ ON, which is what a normal install and the bench
+/// run). This is #592's second cause.
+///
+/// Before the fix the check sat at the pure accept site, past `stop_verify`. With the gate at its
+/// default that site is never reached — the gate refuses, defers or continues first — so the check
+/// never fired at all, and it appeared to work only with the gate switched off. The marker was
+/// therefore absent in exactly the configuration the product ships.
+///
+/// The gate is ON here and the judge stub answers nothing, so the gate must not be able to hide the
+/// re-entry: the check is ordered ahead of it. One re-entry is the whole assertion — a second would
+/// mean the latch leaked, and zero would mean the gate preempted it again.
+#[test]
+fn a_missing_named_file_reenters_with_the_verify_gate_at_its_default() {
+    let (run, home) = run_once("missing-default-gate", Some("1"), None, false);
+
+    assert_eq!(
+        run.reentries(),
+        1,
+        "with JACK_VERIFY_GATE UNSET (the shipped default, gate ON) the deliverable check must \
+         still re-enter exactly once — anything else means the verify gate preempted the accept \
+         site again. calls={} stderr={}\nrequests={:#?}",
+        run.calls,
+        run.stderr,
+        run.requests
+    );
+    assert!(
+        run.requests
+            .iter()
+            .any(|request| request.contains("out.txt")),
+        "the re-entry must name the concrete path: {:#?}",
+        run.requests
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Acceptance: every named deliverable is on disk ⇒ no re-entry at all.
 #[test]
 fn an_all_met_task_triggers_no_reentry() {
-    let (run, home) = run_once("met", Some("1"), true);
+    let (run, home) = run_once("met", Some("1"), Some("0"), true);
 
     assert_eq!(
         run.reentries(),
@@ -289,7 +346,7 @@ fn an_all_met_task_triggers_no_reentry() {
 /// Acceptance: the switch UNSET (the shipped default) ⇒ nothing happens, even with the file absent.
 #[test]
 fn the_switch_off_does_nothing() {
-    let (run, home) = run_once("off", None, false);
+    let (run, home) = run_once("off", None, Some("0"), false);
 
     assert_eq!(
         run.reentries(),
