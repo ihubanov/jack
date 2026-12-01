@@ -782,6 +782,9 @@ worktree-gc-live:
     - changes:
         - "crates/jack-graph/**/*"
         - "crates/jack-cli/**/*"
+        # #691: jack-cli dev-depends on the remote-node test fixture, so `cargo build -p jack-cli`
+        # resolves it. Rule D (ci-shape-parity #602) reds without this path.
+        - "crates/jack-sage-testkit/**/*"
         - "conformance/gates/worktree-gc/**/*"
         - "docs/spec/agents/worktree-gc.md"
         - ".gitlab-ci.yml"
@@ -1397,6 +1400,7 @@ peer-gate-two-jack:
         - "crates/jack-cli/src/peer.rs"
         - "crates/jack-cli/src/turn.rs"
         - "crates/jack-peer/**/*"
+        - "crates/jack-sage-testkit/**/*"
         - "crates/jack-core/src/session.rs"
         - "crates/jack-core/src/team.rs"
         - "docs/gates/m6-peer-gate.md"
@@ -1698,6 +1702,12 @@ system-prompt:
   - "Cargo.toml"
   - "Cargo.lock"
   - "crates/*/Cargo.toml"
+  # #691: the MR arm lists manifests only, by design (a manifest moves the floor; source does not).
+  # But `jack-cli` now DEV-depends on `crates/jack-sage-testkit`, so `--all-targets` compiles it and
+  # Rule D reds a testkit-only edit. A shallow `Cargo.toml` glob does not prove a CRATE to that
+  # gate, so the crate's own paths are named. This keeps the arm a cost decision: only edits under
+  # THIS crate widen it, not source edits generally.
+  - "crates/jack-sage-testkit/**/*"
   - "xtask/**/*"
   - ".gitlab-ci.yml"
 
@@ -2343,8 +2353,8 @@ feature-live-transport:
     # with NO feature-live-transport job at all — which is how #596 merged green while
     # breaking the three background-relay tests. A gate that does not run cannot fail.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
-    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
+      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
@@ -2485,7 +2495,7 @@ squire-stub-gate:
     # stdio MCP transport, which lives there: a change to that transport can break every arm here
     # without touching `jack-cli`. Without the path, a dead-child regression in the transport — the
     # #309 hang this row was narrowed to expose — would go ungraded by the only job that watches it.
-    - changes: ["crates/jack-graph/**/*", "crates/jack-cli/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
   script:
     - python3 --version
     # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
@@ -2542,7 +2552,7 @@ first-set-gate:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-graph/**/*", "crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
   script:
     - bash ops/first-set-gate.sh --self-test
     - cargo build -p jack-cli --features live-transport
@@ -2677,7 +2687,7 @@ feature-tui:
   rules:
     # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
     # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
-    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
@@ -3059,6 +3069,7 @@ tui-parity:
         - "crates/jack-graph/**/*"
         - "crates/jack-tui/**/*"
         - "crates/jack-cli/**/*"
+        - "crates/jack-sage-testkit/**/*"
         - "crates/jack-core/**/*"
         - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
@@ -4644,7 +4655,7 @@ tui-parity:
   - &release-inputs-rule-tag
     if: '$CI_COMMIT_TAG'
   - &release-inputs-rule-changes
-    changes: ["install.sh", "bootstrap.sh", "scripts/release.sh", "scripts/sage-vendor.sh", "scripts/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "scripts/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "scripts/bundle-pin-check.sh", "scripts/bundle-health-check.sh", "scripts/bundle-smoke.sh", "scripts/bundle-sandbox-gate.sh", "scripts/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "scripts/bundle-smoke-darwin.sh", "scripts/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "scripts/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "scripts/hunch-zipapp-main.py", "scripts/python-import-trace.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+    changes: ["install.sh", "bootstrap.sh", "scripts/release.sh", "scripts/sage-vendor.sh", "scripts/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "scripts/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/release-testkit-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "scripts/bundle-pin-check.sh", "scripts/bundle-health-check.sh", "scripts/bundle-smoke.sh", "scripts/bundle-sandbox-gate.sh", "scripts/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "scripts/bundle-smoke-darwin.sh", "scripts/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "scripts/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "scripts/hunch-zipapp-main.py", "scripts/python-import-trace.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -4898,6 +4909,7 @@ test-macos-census:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - "crates/jack-peer/**/*"
+        - "crates/jack-sage-testkit/**/*"
         - "crates/jack-cli/src/sage_node.rs"
         - "crates/jack-cli/src/peer.rs"
         - "crates/jack-cli/src/herdr_launch.rs"
@@ -5578,6 +5590,32 @@ workspace-trust-gate:
     - test -x "$D/jack" || { echo "the artifact has no executable ./jack"; exit 1; }
     - bash ops/workspace-trust-gate.sh --self-test
     - bash ops/workspace-trust-gate.sh "$D/jack"
+
+# --- #691: the release path must never carry the remote-node TEST fixture ------------------------
+# MR 1874 review, blocking flaw. `scripts/release.sh` builds `--workspace --all-features`, and
+# `jack-sage` is a workspace member, so its `remote-testkit` feature was ON in EVERY release build:
+# the throwaway ed25519 private key and the one-shot TLS server compiled into the shipped library.
+# The Cargo.toml comment claimed "the release path is checked below" and no such check existed.
+#
+# The fix is structural (the fixture is `crates/jack-sage-testkit`, reachable only as a
+# dev-dependency, and release.sh names `--exclude jack-sage-testkit`), so this gate's job is to
+# prove the STRUCTURE holds on the SHIPPED bytes, not to re-assert a flag. It scans the artifact
+# `build` produced for the fixture's markers, derived from the fixture source itself so the tree
+# keeps exactly one copy of that material.
+#
+# `--self-test` runs FIRST and is not decoration: it forces the fixture key into a copy of the REAL
+# binary and requires the scan to flag it, and drops `--exclude` from a copy of release.sh and
+# requires the wiring check to red. Without those controls, "found nothing" could equally mean the
+# detector is broken -- the vacuity a green-only check cannot see.
+release-testkit-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "release-testkit-gate artifact $ART"'
+    - python3 --version
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - test -x "$D/jack" || { echo "the artifact has no executable ./jack"; exit 1; }
+    - bash ops/release-testkit-gate.sh --self-test --artifact "$D/jack"
 
 skills-advertised-gate:
   extends: .artifact-gate

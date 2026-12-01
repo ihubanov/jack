@@ -2603,10 +2603,61 @@ fn reap_stale_node(home: &Path, stale: StaleNode, reason: &str) {
 /// guard. `owns_url` lets the configured-URL path run the SAME check, so a node we cannot prove
 /// is ours is named and declined rather than read silently.
 pub(crate) fn owns_url(url: &str) -> bool {
-    let Some(home) = sage_home() else {
-        return false;
+    node_verdict(url).is_admitted()
+}
+
+/// The #691 verdict for a configured node URL: local ownership, or a pinned remote identity.
+///
+/// `sage.rs` reports THIS rather than a bare `owns_url`, so a refusal names the actual mismatch
+/// (no pin, different address, wrong key, unreachable) instead of always claiming "no live Jack
+/// node sentinel records this address" — which would be false and unhelpful for a remote node.
+pub(crate) fn node_verdict(url: &str) -> jack_sage::remote::RemoteVerdict {
+    if jack_sage::remote::normalise_origin(url).starts_with("https://") {
+        return remote_verdict(url);
+    }
+    // The LOCAL arm: a live sentinel still records exactly this address and is answering. Anything
+    // else is refused -- including a live, perfectly healthy foreign brain.
+    let owned = sage_home().is_some_and(|home| {
+        url.trim().trim_end_matches('/') == node_url(&home) && node_is_jacks(&home)
+    });
+    if owned {
+        jack_sage::remote::RemoteVerdict::Pinned
+    } else {
+        jack_sage::remote::RemoteVerdict::NoPin
+    }
+}
+
+/// The operator-facing refusal for a configured node URL: `None` when it may be read.
+///
+/// One helper so `sage.rs` reports the REAL reason. For a local address that is the #207 message it
+/// has always printed; for a remote it is the named remote verdict (`NoPin`, `AddrMismatch`,
+/// `WrongKey`, `Unreachable`, `BadRecord`, `NotTls`). Reporting the local sentence for a remote node
+/// would be false — there is no local sentinel for it and never will be — and a false refusal is
+/// the silent-dead-path family this whole gate exists to prevent.
+pub(crate) fn admission_refusal(url: &str) -> Option<String> {
+    let origin = jack_sage::remote::normalise_origin(url);
+    if origin.starts_with("https://") {
+        return remote_verdict(url).refusal(url);
+    }
+    if owns_url(url) {
+        None
+    } else {
+        Some(format!(
+            "refusing SAGE node at {url}: it is not provably Jack's own (no live Jack \
+             node sentinel records this address). Unset JACK_SAGE_URL to let Jack \
+             start and use its own node, or point it at Jack's own node's address."
+        ))
+    }
+}
+
+/// Run the pinned-identity check for an `https://` node URL.
+fn remote_verdict(url: &str) -> jack_sage::remote::RemoteVerdict {
+    let Some(config_home) = config_home() else {
+        return jack_sage::remote::RemoteVerdict::BadRecord {
+            detail: "cannot resolve Jack's config home (set JACK_CONFIG_DIR or HOME)".to_string(),
+        };
     };
-    url.trim().trim_end_matches('/') == node_url(&home) && node_is_jacks(&home)
+    jack_sage::remote::verify(url, &config_home)
 }
 
 /// Locate the `sage-gui` binary: `JACK_SAGE_BIN`, else `<data root>/bin/sage-gui` (where
