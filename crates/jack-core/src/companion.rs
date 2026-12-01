@@ -38,7 +38,8 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::agent::TurnObserver;
 use crate::mutex::MutexExt;
@@ -52,6 +53,16 @@ use serde_json::Value;
 /// measure of whether the companion is keeping up. Drops are a **reported** outcome (§7), never a
 /// hidden one.
 pub const COMPANION_BUS_CAPACITY: usize = 1024;
+
+/// How long [`CompanionBus::lines`] waits for the consumer to drain what was already enqueued.
+///
+/// A **wall-clock** bound, not a tick count (#730): draining is a lock, a push and a format per
+/// event, so a live consumer finishes in microseconds and only an unscheduled one can approach
+/// this. The value is sized against the slowest observed case on a CONTENDED runner, the same rule
+/// `PTY_DEADLINE_SECS` follows (#209) — a fix that trips only under load is indistinguishable from
+/// the flake it replaces. It bounds a broken consumer, so a truly lossy bus still reports a short
+/// log instead of wedging the caller.
+const LINES_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Which agent produced an event.
 ///
@@ -443,6 +454,11 @@ pub struct CompanionBus {
     /// The consumer's event log, already rendered. S1's output *is* this log, so a test asserts on
     /// it directly instead of scraping a debug sink.
     lines: Arc<Mutex<Vec<String>>>,
+    /// Signalled by the consumer after every push, so [`Self::lines`] WAITS for the log to fill
+    /// instead of spinning. Paired with `lines`'s own mutex: the consumer takes that guard, pushes
+    /// and releases it BEFORE notifying, which is the pairing that makes a wake between a waiter's
+    /// check and its wait impossible to lose.
+    lines_cv: Arc<Condvar>,
     /// #711 S2: the warm set the duty owns. It lives on the BUS rather than on an agent because the
     /// freshness rule is "*any* write by *any* agent": the bus already sees every agent's writes,
     /// so the consumer invalidates here and one clear covers the lead and every child.
@@ -479,6 +495,8 @@ impl CompanionBus {
         let enqueued = Arc::new(AtomicU64::new(0));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::clone(&lines);
+        let lines_cv = Arc::new(Condvar::new());
+        let log_cv = Arc::clone(&lines_cv);
         let memory = Arc::new(MemoryDuty::new());
         let duty = Arc::clone(&memory);
         // #711 S3: the desk is created with the bus, not on demand, so the consumer owns one for
@@ -490,12 +508,13 @@ impl CompanionBus {
         // that ends takes its companion thread with it — no shutdown protocol is needed.
         let _ = std::thread::Builder::new()
             .name("jack-companion".to_string())
-            .spawn(move || consume(rx, logs, duty, desk));
+            .spawn(move || consume(rx, logs, log_cv, duty, desk));
         Self {
             tx,
             dropped,
             enqueued,
             lines,
+            lines_cv,
             memory,
             steer,
         }
@@ -544,23 +563,43 @@ impl CompanionBus {
     /// The rendered log, drained first so a caller that has stopped producing sees every event it
     /// successfully enqueued.
     ///
-    /// The wait is bounded and **cannot hang a test**: it polls the length against the enqueued
-    /// count and gives up after a fixed number of yields, returning whatever the consumer has
-    /// written. A lagging consumer therefore shows up as a short log in the assertion, not as a
-    /// stuck test — which is the honest failure for a lossy bus.
+    /// The wait is bounded by **wall time** ([`LINES_WAIT_TIMEOUT`]) and **cannot hang a test**: it
+    /// waits for the log to reach the enqueued count and gives up at the deadline, returning
+    /// whatever the consumer has written. A lagging consumer therefore shows up as a short log in
+    /// the assertion, not as a stuck test — which is the honest failure for a lossy bus.
+    ///
+    /// # Why wall time and not a tick count (#730)
+    ///
+    /// This wait used to spend `10_000` scheduler yields, which measures the MACHINE's scheduling,
+    /// not the bus. On a loaded runner the companion thread can stay un-scheduled for the whole
+    /// spin — yields hand off to whoever is runnable, and under load that is never the consumer —
+    /// so the loop expired with the log still empty and the coverage assertion read a lossy bus
+    /// when nothing had been dropped. That is the flake main's pipeline 12314 reported
+    /// (`records_a_child_failure_and_a_write_with_attribution`, "the child's failed call is not in
+    /// the log: []"). A deadline in seconds is the same budget on an idle laptop and a contended
+    /// runner, so the wait expires for the reason it names.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let expected = self
             .enqueued
             .load(Ordering::Acquire)
             .saturating_sub(self.dropped());
-        for _ in 0..10_000 {
-            if self.lines.lock_ok().len() as u64 >= expected {
+        let mut log = self.lines.lock_ok();
+        let deadline = Instant::now() + LINES_WAIT_TIMEOUT;
+        while (log.len() as u64) < expected {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
             }
-            std::thread::yield_now();
+            // The consumer pushes under this same guard and notifies after releasing it, so a wake
+            // landing between the check above and this wait is delivered rather than lost.
+            let (next, _) = self
+                .lines_cv
+                .wait_timeout(log, left)
+                .unwrap_or_else(|e| e.into_inner());
+            log = next;
         }
-        self.lines.lock_ok().clone()
+        log.clone()
     }
 }
 
@@ -574,6 +613,7 @@ impl Default for CompanionBus {
 fn consume(
     rx: Receiver<CompanionEvent>,
     lines: Arc<Mutex<Vec<String>>>,
+    lines_cv: Arc<Condvar>,
     memory: Arc<MemoryDuty>,
     steer: Arc<crate::companion_steer::SteerDesk>,
 ) {
@@ -593,6 +633,10 @@ fn consume(
         // nothing for it; the in-memory log is what S1's test asserts against.
         jack_provider::debug::log(&line);
         lines.lock_ok().push(line);
+        // #730: the push above released the guard (the `MutexGuard` is a temporary of the
+        // statement), so a waiter woken here cannot see a stale length. This is a no-op when no
+        // caller is waiting, which is every run that does not assert on the log.
+        lines_cv.notify_all();
     }
 }
 
@@ -1167,6 +1211,48 @@ mod tests {
     #[test]
     fn write_seam_is_inert_without_a_bus() {
         record_write(None, AgentId::turn(), "sage.remember", "fact=one");
+    }
+
+    /// **The honest-failure half of #730.** A bus that really did lose events must still report a
+    /// SHORT log rather than a hang, so the fix cannot be "wait longer and call it green".
+    ///
+    /// A one-slot bus is overfilled, so the producer genuinely drops and counts. `lines()` then has
+    /// to return — bounded — with the events the consumer actually received and NOT with the ones
+    /// the channel refused. The elapsed assertion is what separates this from the old tick spin: a
+    /// wall-clock wait over an already-drained consumer returns at once, and if it ever did not, the
+    /// bound is still a bound rather than a hang.
+    #[test]
+    fn a_dropped_event_is_absent_and_still_returns_bounded() {
+        let bus = CompanionBus::with_capacity(1);
+        for i in 0..5_000 {
+            bus.record(CompanionEvent::Settled {
+                agent: AgentId::turn(),
+                ok: i % 2 == 0,
+            });
+        }
+        let dropped = bus.dropped();
+        assert!(
+            dropped > 0,
+            "the fixture must actually drop, or it proves nothing"
+        );
+        let started = Instant::now();
+        let log = bus.lines();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a lossy bus returns bounded instead of hanging: {elapsed:?}"
+        );
+        // The drops are the SHORTFALL: every line is one the consumer received, and the count is
+        // the enqueued total minus the drops, never the enqueued total.
+        assert!(
+            (log.len() as u64) < 5_000,
+            "a bus that dropped {dropped} event(s) must not report all 5,000: {} line(s)",
+            log.len()
+        );
+        assert!(
+            log.iter().all(|l| l.contains("event=")),
+            "the returned log is rendered content, not filler"
+        );
     }
 
     /// Build a recalled item the way the producers do — the fields the re-score reads.
