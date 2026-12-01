@@ -184,6 +184,13 @@ def render(
         # read a shared declaration as a leaked treatment.
         "606": "the budget steer (#606 mechanism B), OFF vs JACK_STAGNATION=1, both under a "
                "declared --timeout",
+        # #592's treatment is the switch and nothing else, but its PROMPT is part of the treatment
+        # in a way no other set's is: the check extracts deliverables from the task statement, so
+        # the trial's text is the input the mechanism reads. Both arms get the same prompt (it comes
+        # from `smoke.PROMPTS`, never from the yaml), which is what keeps the pair one variable
+        # apart -- said here because a reader of the yaml alone would not know the prompt mattered.
+        "592": "the deliverable check (#592), OFF vs JACK_DELIVERABLE_CHECK=1, on one prompt that "
+               "names an output file nothing writes",
         # A diagnostic cell has no treatment: the ONE arm is the shipped build, and what differs
         # between its trials is the TASK, not a switch. The note says what the cell is FOR, because
         # a reader of the yaml would otherwise look for a variable that is not there.

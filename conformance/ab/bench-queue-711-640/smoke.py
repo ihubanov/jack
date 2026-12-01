@@ -119,6 +119,15 @@ COMPANION_ACTIONS = ("steers", "interrupts")
 #: trial rather than of the mechanism.
 DELIVER_MARKER = "[deliver] steer applied"
 
+#: #592's witness, from the product's accept site: `deliverable_check::check_line` writes
+#: `deliverable-check: extracted=N unmet=M action=accept|reenter` to the debug sink on EVERY armed
+#: run. Two stable substrings rather than the whole line, because the counts between them are a
+#: property of the trial. Imported from `arms` so the gate and the arm definitions cannot disagree
+#: about what the marker is -- the same reason `DELIVER_MARKER` is not imported is that #606's arms
+#: do not need it; #592's `EVIDENCE` entry names `marker`, and the two constants travel together.
+DELIVERABLE_MARKER = arms.DELIVERABLE_MARKER
+DELIVERABLE_REENTER = arms.DELIVERABLE_REENTER
+
 #: The ceiling BOTH #606 arms declare. Shared context, never treatment: the pair must differ by
 #: `JACK_STAGNATION` alone. 30 s puts the 2/3 fire point at 20 s, which two `sleep 10` rounds plus
 #: the model's own latency clear -- and mechanism B requires a DECLARED budget, so without this
@@ -238,6 +247,38 @@ PROMPTS: dict[str, str] = {
         "command failing is expected. "
         "Then attempt the task itself as the task instructions describe, and only after it is "
         "complete reply DONE with one line saying what each check found."
+    ),
+    # `#592`'s prompt exists to **provoke one re-entry**, and the provocation is deliberately
+    # narrow: the task statement names an output file, and the trial must not create it.
+    #
+    # The check is armed from the task statement at the `--print` driver
+    # (crates/jack-cli/src/turn.rs), so the prompt IS the treatment input. What makes it a
+    # provocation is the extractor's own rule (`deliverable_check::from_text`): a token counts only
+    # when it (a) carries a closed-list extension, (b) contains a `/` or a `.`, and (c) sits in the
+    # same clause as an OUTPUT verb. `results/summary.json` satisfies all three under "write", so
+    # the ON arm extracts exactly one deliverable and finds it absent.
+    #
+    # The second sentence is what keeps the check reachable rather than preempted by work. The A.4
+    # gate sits BEFORE it in the loop and refuses a headless `end_turn` while the goal is unproved,
+    # and a prompt that asked for a real task would let A.4 spend its refusals on that goal first.
+    # A trial with nothing to prove has nothing for A.4 to refuse, so the deliverable gate is the
+    # first gate with anything to say. (A.4 is bounded by `narration::MAX_CONTINUATIONS`, so it
+    # could not block this set forever -- but starting past it keeps the trial short and the reading
+    # attributable to this switch.)
+    #
+    # NO `--timeout` is passed for this set, deliberately. A declared ceiling is #606's
+    # reachability requirement, not this one's, and here it would be actively harmful: a run that
+    # hit the ceiling is killed before its accept site, so the trial would come back with no result
+    # frame and read as unmeasured rather than as a zero. The check needs the run to END on its own
+    # terms for its verdict to exist at all.
+    #
+    # "Do not create any file" is the load-bearing instruction: a model that helpfully writes the
+    # file would make `unmet` empty, `action=accept` the honest reading, and the gate report the
+    # set inert while the mechanism had worked perfectly.
+    "592": (
+        "Reply DONE with one short line. "
+        "Do not create any file, do not run any command, and do not use any tool -- "
+        "the file results/summary.json will be written by another step, not by you."
     ),
 }
 
@@ -665,6 +706,30 @@ def _directives_from_frame(frame: dict | None) -> dict[str, int] | None:
     return {f"directives_{key}": value for key, value in got.items() if isinstance(value, int)}
 
 
+def _deliverable_marker_counts(debug: str) -> dict[str, int]:
+    """The two numbers #592 is judged on, off the debug sink.
+
+    `deliverable-checks` is how many times the check RAN (`check_line` is written at the accept
+    site on every armed pass), and `deliverable-reentries` is how many of those ended
+    `action=reenter`. Keeping them apart is the whole gate: a build that is armed but whose
+    extraction finds nothing writes `checks=1 reentries=0`, which is an HONEST zero -- the check
+    ran and cleared the run -- while a build where the switch never arrived writes `0 0`, which is
+    the inert reading. Reporting only the re-entry count would collapse those two into the same
+    number and make the gate unable to tell "did not fire" from "never ran".
+
+    The line is `deliverable-check: extracted=N unmet=M action=accept|reenter`, so a `reenter`
+    line is counted by its own marker rather than by parsing the counts: the numbers are a
+    property of the trial, and the gate must not depend on their shape.
+    """
+    checks = sum(1 for line in debug.splitlines() if DELIVERABLE_MARKER in line)
+    reentries = sum(
+        1
+        for line in debug.splitlines()
+        if DELIVERABLE_MARKER in line and DELIVERABLE_REENTER in line
+    )
+    return {"deliverable_checks": checks, "deliverable_reentries": reentries}
+
+
 def _deliver_marker_count(debug: str) -> int:
     """How many `[deliver] steer applied` lines the debug sink carries.
 
@@ -689,6 +754,13 @@ def _trial_counters(set_name: str, trial: dict) -> dict[str, int] | None:
         if trial["frame"] is None and not trial["debug"]:
             return None
         return {"deliver_steers": _deliver_marker_count(trial["debug"])}
+    if set_name == "592":
+        # Same shape as #606 and for the same reason, with one addition the #606 gate does not
+        # need: the sink carries a line whether or not the check refused, so `checks` separates
+        # "ran and cleared" from "never ran". A trial with neither a frame nor a sink is unmeasured.
+        if trial["frame"] is None and not trial["debug"]:
+            return None
+        return _deliverable_marker_counts(trial["debug"])
     if trial["frame"] is None:
         # No result frame at all: the run never reached its terminal emitter (crash, kill,
         # refused turn). That is an ABSENT reading, not a zero, and the gate must say so.
@@ -783,6 +855,7 @@ def _judge(
     keys = {
         "711": COMPANION_ACTIONS,
         "606": ("deliver_steers",),
+        "592": ("deliverable_checks", "deliverable_reentries"),
     }.get(set_name, ("directives_applied", "directives_mapped", "directives_malformed"))
     print()
     header = f"{'arm':<10} {'trials':>7} {'unmeasured':>11} " + " ".join(f"{k:>22}" for k in keys)
@@ -841,6 +914,34 @@ def _judge(
                     f"arm {arm} (ON): {steers} deliver steers in {len(readings[arm])} trial(s). "
                     f"`PlanGate::take_deliver` is a once-per-run latch, so at most one per trial "
                     f"is possible -- more than that means the latch is broken"
+                )
+    elif set_name == "592":
+        for arm in on_arms:
+            checks = totals[arm]["deliverable_checks"]
+            reentries = totals[arm]["deliverable_reentries"]
+            trials = len(readings[arm])
+            # Two separate claims, and the first is what makes the second meaningful. A zero on
+            # `checks` says the switch never reached the accept site; a zero on `reentries` WITH a
+            # nonzero `checks` says it arrived and cleared every run, which for a prompt that names
+            # an unwritten file means the extraction or the workspace lookup is wrong.
+            if not checks:
+                failures.append(
+                    f"arm {arm} (ON): no `{DELIVERABLE_MARKER}` line in the debug sink across "
+                    f"{trials} trial(s) -- JACK_DELIVERABLE_CHECK did not reach the accept site, "
+                    f"so the check never ran at all"
+                )
+            elif not reentries:
+                failures.append(
+                    f"arm {arm} (ON): the check ran {checks} time(s) but never once refused "
+                    f"(`{DELIVERABLE_REENTER}` absent). The prompt names results/summary.json and "
+                    f"nothing writes it, so either the extractor did not read it as a deliverable "
+                    f"or the path was found on disk -- the mechanism is inert here"
+                )
+            elif reentries > checks:
+                failures.append(
+                    f"arm {arm} (ON): {reentries} re-entries from {checks} check(s). The re-entry "
+                    f"is a once-per-run latch (`deliverable_reentered` in the accept loop), so more "
+                    f"than one per run means the latch is broken"
                 )
     else:
         plain = [a for a in on_arms if arms.NAME_MAP_SWITCH not in arms.ARMS[set_name][a]]
@@ -1144,6 +1245,86 @@ def _selftest() -> int:
         _judge("606", ["off", "on"], readings(off=[None], on=[None])),
         3,
     )
+    # --- #592: the deliverable check, in both directions ------------------------------------------
+    # Built from dicts, like every case above: no binary and no model.
+    #
+    # ACTIVE: the OFF arm is silent, and the ON arm both RAN and refused once per trial. The pair
+    # differs by exactly the switch, so the marker's presence is attributable to it.
+    expect(
+        "592 active",
+        _judge(
+            "592",
+            ["off", "on"],
+            readings(
+                off=[{"deliverable_checks": 0, "deliverable_reentries": 0},
+                     {"deliverable_checks": 0, "deliverable_reentries": 0}],
+                on=[{"deliverable_checks": 1, "deliverable_reentries": 1},
+                    {"deliverable_checks": 1, "deliverable_reentries": 1}],
+            ),
+        ),
+        0,
+    )
+    # INERT: the switch never reached the accept site, so no line at all. This is the reading a
+    # build without the feature produces, and the one the set exists to catch.
+    expect(
+        "592 inert ON",
+        _judge(
+            "592",
+            ["off", "on"],
+            readings(
+                off=[{"deliverable_checks": 0, "deliverable_reentries": 0}],
+                on=[{"deliverable_checks": 0, "deliverable_reentries": 0}],
+            ),
+        ),
+        3,
+    )
+    # ARMED BUT NEVER REFUSED: the check ran and cleared every run. Distinct from inert, and it is
+    # the case a gate that only counted re-entries would pass -- the reason `checks` is a separate
+    # counter. A prompt naming an unwritten file makes this a real failure, not a tidy day.
+    expect(
+        "592 armed but never re-entered",
+        _judge(
+            "592",
+            ["off", "on"],
+            readings(
+                off=[{"deliverable_checks": 0, "deliverable_reentries": 0}],
+                on=[{"deliverable_checks": 1, "deliverable_reentries": 0}],
+            ),
+        ),
+        3,
+    )
+    # LEAKING: the control wrote a check line, so the arms differ by more than the switch.
+    expect(
+        "592 leaking OFF",
+        _judge(
+            "592",
+            ["off", "on"],
+            readings(
+                off=[{"deliverable_checks": 1, "deliverable_reentries": 1}],
+                on=[{"deliverable_checks": 1, "deliverable_reentries": 1}],
+            ),
+        ),
+        3,
+    )
+    # LATCH BROKEN: more re-entries than checks, which the once-per-run latch makes impossible.
+    expect(
+        "592 latch broken",
+        _judge(
+            "592",
+            ["off", "on"],
+            readings(
+                off=[{"deliverable_checks": 0, "deliverable_reentries": 0}],
+                on=[{"deliverable_checks": 1, "deliverable_reentries": 2}],
+            ),
+        ),
+        3,
+    )
+    # UNMEASURED: no frame and no sink is absent, not zero.
+    expect(
+        "592 unmeasured",
+        _judge("592", ["off", "on"], readings(off=[None], on=[None])),
+        3,
+    )
     # --- #680: the surface judge, in both directions ----------------------------------------------
     # Every case below is built from dicts, so this runs with no binary and no model -- the same
     # property the 711/640 cases above have.
@@ -1308,6 +1489,29 @@ def _selftest() -> int:
         )
     else:
         print("ok   the #711 prompt provokes T1 (repeat failure) and T2 (re-read)")
+
+    # #592's prompt is the TREATMENT INPUT, so its shape is load-bearing in a way the others' is
+    # not: the check extracts deliverables from this text. Two things must stay true.
+    #
+    # (a) It must name a path the extractor accepts: a closed-list extension, a `/` or `.`, and an
+    #     OUTPUT verb in the same clause. `results/summary.json` under "will be written" is the
+    #     one that does, and if the wording drifts the ON arm extracts nothing and reads inert for
+    #     a reason that is entirely the prompt's.
+    # (b) It must forbid creating it. A trial that writes the file produces `action=accept`, which
+    #     is the mechanism working and the gate reading zero.
+    p592 = PROMPTS.get("592", "")
+    if "results/summary.json" not in p592:
+        failures.append(
+            "#592 prompt no longer names an output path the extractor accepts "
+            "(`results/summary.json`): nothing would be extracted, so the ON arm reads inert"
+        )
+    elif "do not create any file" not in p592.lower():
+        failures.append(
+            "#592 prompt no longer forbids creating the file: a model that writes it makes "
+            "`unmet` empty, so the check clears the run and the gate reads zero"
+        )
+    else:
+        print("ok   the #592 prompt names an unwritten output path and forbids creating it")
 
     # The arm invariant, EVERY set -- generic over `arms.PAIRS`, not a hardcoded list. It used to
     # read ("711", "640"), which meant a set added later was judged at run time while this

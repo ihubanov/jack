@@ -147,6 +147,34 @@ TOOL_DESC_MARKER = "[description truncated at "
 #: than a restatement of `applied`.
 NAME_MAP_SWITCH = "JACK_DIRECTIVE_NAME_MAP"
 
+#: #592: the deliverable check -- before the final answer, compare the task's EXPLICIT deliverables
+#: against the workspace and re-enter the loop ONCE naming what is missing
+#: (crates/jack-core/src/deliverable_check.rs, `DELIVERABLE_CHECK_ENV`; armed in
+#: crates/jack-cli/src/turn.rs at the `--print` driver).
+#:
+#: Its value is a truthiness rule, not a number: `1`/`true`/`yes`/`on` (case-insensitive) enable it
+#: and **unset, empty or any other value leaves it off** (`DeliverableCheckSetting::from_value`).
+#: So the OFF arm is `{}` -- absent, per rule 1 -- and the treatment is this one key assigned the
+#: same truthy literal every other arming switch in this file uses.
+DELIVERABLE_CHECK_SWITCH = "JACK_DELIVERABLE_CHECK"
+
+#: #592's witness, and the one string that makes this set gateable at all.
+#:
+#: The check's only outward effect is (a) a debug-sink line written at the accept site on EVERY
+#: armed run -- `deliverable-check: extracted=N unmet=M action=accept|reenter`
+#: (`deliverable_check::check_line`) -- and (b) a meta `User` row appended to the transcript when it
+#: re-enters. That row never becomes a tool call, so no frame counter and no advertised surface can
+#: see it, exactly as with #606's steer. The sink's line is therefore the witness, and it carries
+#: the distinction the gate needs: `action=accept` means the check RAN and found everything,
+#: `action=reenter` means it ran and refused. Counting only `reenter` is what proves the mechanism
+#: fired rather than merely being armed.
+#:
+#: Matched as two stable substrings rather than one whole line: the numbers between them are a
+#: property of the trial, not of the mechanism. Quoted verbatim so a reworded marker in the product
+#: surfaces here as a gate that stops recognising it instead of one that silently passes.
+DELIVERABLE_MARKER = "deliverable-check:"
+DELIVERABLE_REENTER = "action=reenter"
+
 #: #606: the operator switch that lets a spent budget reach a decision at all
 #: (crates/jack-core/src/planner.rs, `STAGNATION_SWITCH`). Its own contract says what OFF means:
 #: "no forced re-plan, no budget steer". It is the ONE switch for both of #606's behaviours, so
@@ -191,6 +219,13 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
     "606": {
         "off": {},
         "on": {STAGNATION_SWITCH: "1"},
+    },
+    # #592: the deliverable check, OFF vs armed. One pair, one key. The treatment is the switch
+    # alone; everything the check reads (the task statement) comes from the prompt every arm is
+    # given, so there is no second variable to hold fixed.
+    "592": {
+        "off": {},
+        "on": {DELIVERABLE_CHECK_SWITCH: "1"},
     },
     # #680's DIAGNOSTIC cell: ONE arm, at the shipped defaults. It is not an A/B and rule 2 does not
     # apply to it -- there is no treatment to vary. Its question is not "did a switch help" but
@@ -258,6 +293,8 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     # #606 is one pair: the budget steer against the shipped behaviour. Both arms declare the
     # same ceiling, so the pair is the switch and nothing else.
     "606": (("off", "on"),),
+    # #592 is one pair: the deliverable check against the shipped accept site.
+    "592": (("off", "on"),),
 }
 
 #: Which counter blocks each set's smoke gate reads, and from WHERE. This is the fact that
@@ -286,6 +323,11 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 #:   `[deliver] steer applied` line, written at the push site (crates/jack-core/src/agent.rs,
 #:   `apply_deliver_steer`). `"marker"` is the value that says "judged from the debug sink, and the
 #:   trial must be run with `--debug`".
+#: * #592 -- **also a marker, and for the same structural reason.** Its re-entry is a meta `User`
+#:   row, invisible to every frame counter and to the advertised surface. But the witness is a
+#:   better one than #606's: `check_line` writes a line on EVERY armed run, so `action=accept`
+#:   distinguishes "the check ran and cleared the run" from "the check never ran", and the gate
+#:   reads the ratio rather than only the presence.
 #: * `diag680` -- **neither a frame counter nor a surface nor a marker.** A diagnostic cell has no
 #:   treatment to prove armed, so there is nothing for an activation gate to fire on. Its evidence
 #:   is the debug sink's own TIMELINE: when each model call and tool call happened, from which
@@ -296,6 +338,7 @@ EVIDENCE: dict[str, str] = {
     "640": "frame",
     "680": "surface",
     "606": "marker",
+    "592": "marker",
     "diag680": "diagnostic",
 }
 
