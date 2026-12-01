@@ -316,6 +316,74 @@ else
 fi
 
 echo
+echo "== the adapter: harbor must import the repo's jack_agent at the pinned sha"
+# #711 spent seven trials on a STALE ~/jack592/tb/jack_agent.py (2026-11-26) because the rendered
+# yaml names a MODULE (`import_path: "jack_agent:JackAgent"`) and `PYTHONPATH=<harbor root>` puts
+# the harbor root ahead of the repo. Nothing compared the file that would be imported against the
+# file that was merged, so the run scored an agent nobody had. This asserts the three parts that
+# make that refusal real, because each one is silent when absent:
+#   * the manifest has the check at all;
+#   * it resolves through the SAME path order harbor does (harbor root first, then PYTHONPATH);
+#   * the launcher HANDS it the harbor root -- a check that is never given the directory resolves
+#     nothing, and "cannot resolve" must not read as "resolved fine".
+manifest="$here/queue_manifest.py"
+if grep -q 'def check_adapter' "$manifest" && grep -q 'def resolve_adapter' "$manifest"; then
+  ok "queue_manifest defines the adapter resolver and the check"
+else
+  fail "queue_manifest.py has no check_adapter/resolve_adapter (stale adapter cannot be refused)"
+fi
+# The resolution order IS the bug: the harbor root is searched before inherited PYTHONPATH, which
+# is exactly why the stale copy won. Asserted against the function so a later "tidy" that flipped
+# the order fails here rather than on the bench host after seven trials.
+if python3 - "$here" <<'PYADAPTER'
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import queue_manifest as q
+
+with tempfile.TemporaryDirectory(prefix="gate-adapter-") as raw:
+    root = Path(raw) / "harbor"; root.mkdir()
+    (root / "jack_agent.py").write_text("# at the harbor root\n")
+    other = Path(raw) / "inherited"; other.mkdir()
+    (other / "jack_agent.py").write_text("# inherited\n")
+
+    # The harbor root wins -- that is the py.path order the launcher creates with cwd +
+    # PYTHONPATH, and the only order in which the #711 shadowing can happen at all. If this
+    # flipped, a stale copy in the harbor root would be silently ignored here and the check would
+    # pass while the bench host went on importing it.
+    got = q.resolve_adapter(root, [str(other)])
+    assert got == root / "jack_agent.py", f"resolved {got}, want the harbor root's copy"
+
+    # A package-style adapter is resolvable too, so the check does not silently skip such a layout.
+    pkg = Path(raw) / "pkg"; (pkg / "jack_agent").mkdir(parents=True)
+    (pkg / "jack_agent" / "__init__.py").write_text("")
+    assert q.resolve_adapter(pkg, []) == pkg / "jack_agent" / "__init__.py"
+
+    # Nothing anywhere: None, never a fabricated path.
+    assert q.resolve_adapter(Path(raw) / "empty", []) is None
+print("  harbor root beats inherited PYTHONPATH; packages resolve; absence is None")
+PYADAPTER
+then ok "the adapter resolver matches harbor's sys.path order"; else fail "the adapter resolver order is wrong"; fi
+# The FREEZE must DATE the run to the adapter that scored it, so a later reader can tell whether
+# the numbers describe the merged agent. `resolved` and `repo_sha256_at_pin` are the two fields;
+# without them the freeze says which binary ran but not which harness drove it.
+if grep -q '"adapter"' "$manifest" && grep -q 'repo_sha256_at_pin' "$manifest"; then
+  ok "the FREEZE payload records the adapter it would import and its sha at the pin"
+else
+  fail "freeze_payload does not record the adapter (path/sha) -- a run cannot be dated to an agent"
+fi
+# And the launcher must PASS the harbor root to every manifest call, or the new check refuses every
+# real run: a refusal that fires always is indistinguishable from a queue that cannot start.
+if grep -q 'PLAN_ARGS+=(--harbor-root' "$here/queue_run.sh" && \
+   grep -q 'SET_ARGS+=(--harbor-root' "$here/queue_run.sh"; then
+  ok "queue_run.sh passes --harbor-root to the plan and to every per-set verify/freeze"
+else
+  fail "queue_run.sh does not pass --harbor-root; the adapter check would refuse every run"
+fi
+
+echo
 echo "== the launcher: valid, single-queue, freeze-before-start, no set -e trap"
 # The launcher is the only thing that spends trials and cannot be exercised here: it needs a
 # prefix, a model endpoint and harbor. What CAN be asserted without any of those are the properties
