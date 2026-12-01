@@ -11,6 +11,16 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **`JACK_MAX_OUTPUT_TOKENS` declares the output token cap (#680).** Jack's `max_tokens` used to
+  be the fixed `32000` the pinned gateway capture records, which is right for that model and wrong
+  for any model that needs more room to think or less room to spend. A deployment can now declare
+  its own cap. Unset keeps `32000`, so nothing changes for a deployment that says nothing, and an
+  empty, unparsable or zero value also keeps the default rather than quietly becoming zero. The
+  value is the cap Jack sends on every request **and** the reservation its fold's engagement ruler
+  is computed against, so the two can no longer disagree. One related fix: a cap declared above
+  the retry ceiling (`64000`) is no longer *lowered* on the one cap retry — the ceiling bounds the
+  raise, and retrying with less room than the call that just failed was never the intent.
+
 - **`jack --version` now names the build, not just the version (#687).** It prints
   `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from
   the build environment — and the same value rides in the `stream-json` init frame's

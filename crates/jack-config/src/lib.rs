@@ -503,6 +503,20 @@ pub const JUDGE_CAPTURE_KEYS: &[&str] = &["JACK_JUDGE_CAPTURE"];
 /// Jack's own name (#153 class 2): the operator's original opt-out is renamed to Jack's namespace
 /// on the port, exactly as `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
 pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
+/// The env name for the provider **output token cap**: `JACK_MAX_OUTPUT_TOKENS`.
+///
+/// This is the `max_tokens` ceiling Jack puts on every model request, and the number it hands the
+/// dynmem fold's engagement ruler (`jack_core::dynmem::fold_limits_with_threshold`) as the model's
+/// max-output reservation. **Unset (or empty, unparsable or zero) keeps
+/// `jack_core::AgentConfig::DEFAULT_MAX_TOKENS`** — the `32_000` the pinned capture records — so a
+/// deployment whose model needs a different ceiling declares it rather than editing the shipped
+/// default. The default VALUE deliberately lives in `jack-core` beside its provenance (`#313`);
+/// this crate owns the env NAME.
+///
+/// A declared value is a **deployment fact, not a per-call knob**: a reasoning model bills its
+/// hidden thinking against this cap, so raising it buys thinking headroom and lowering it bounds a
+/// spend. Jack's own name (#153 class 2).
+pub const MAX_OUTPUT_TOKENS_KEYS: &[&str] = &["JACK_MAX_OUTPUT_TOKENS"];
 /// The env name for the **missing-tool hint** (#680 fix 2): `JACK_MISSING_TOOL_HINT`.
 ///
 /// **OFF by default.** One switch governs both halves of the fix, because they are one behaviour
@@ -1511,6 +1525,8 @@ mod tests {
             DYN_MEM_REPORTBACK_KEYS,
             DYN_MEM_SUFFICIENCY_GATE_KEYS,
             DYN_MEM_CUELESS_BOUND_KEYS,
+            // #680 Lever A: the output token cap. Jack's own name like every other knob.
+            MAX_OUTPUT_TOKENS_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(

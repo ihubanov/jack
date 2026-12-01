@@ -5493,7 +5493,14 @@ impl Agent {
                 // number is a guaranteed second failure — it repeats the thinking and hits the
                 // same wall. Doubling is bounded by CAP_RETRY_MAX_TOKENS so a model that always
                 // over-thinks cannot turn the one retry into an unbounded spend.
-                let raised = call_max_tokens.saturating_mul(2).min(CAP_RETRY_MAX_TOKENS);
+                // The ceiling must never pull the retry BELOW what was just spent: with the
+                // shipped 32k cap the two are ordered (`64k > 32k`), but #680 Lever A lets a
+                // deployment declare a larger cap, and a bare `.min(64k)` would then LOWER the
+                // budget on the retry — re-asking the model with less room than the call that just
+                // failed. The ceiling bounds the RAISE, so it can never go under the current cap.
+                let raised = call_max_tokens
+                    .saturating_mul(2)
+                    .min(CAP_RETRY_MAX_TOKENS.max(call_max_tokens));
                 jack_provider::debug::log(&format!(
                     "empty-turn round={turns} stop_reason={} thinking_chars={} \
                      reasoning_tokens={} cause={cause} action=retry max_tokens={call_max_tokens} \
@@ -14566,6 +14573,53 @@ mod tests {
             run.verdict("stub-model").subtype(),
             "success",
             "the retry's answer still lands and is a real success"
+        );
+    }
+
+    /// #680 Lever A: a configured cap ABOVE the retry ceiling is never LOWERED on the retry.
+    ///
+    /// The ceiling exists to bound the RAISE, and with the shipped 32k default the two are ordered
+    /// so a bare `min` happens to be harmless. A deployment that declares `JACK_MAX_OUTPUT_TOKENS`
+    /// above `CAP_RETRY_MAX_TOKENS` makes them collide, and then `min` would answer the retry with
+    /// LESS room than the call that just failed — the one thing a cap retry must never do.
+    #[tokio::test]
+    async fn a_configured_cap_above_the_retry_ceiling_is_never_lowered_by_the_retry() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the answer the user was waiting for")),
+        );
+        // Twice the ceiling: a value the ceiling cannot bound without going backwards.
+        let configured = CAP_RETRY_MAX_TOKENS * 2;
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_tokens: configured,
+                ..Default::default()
+            },
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the retry answers");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "the first call and its one retry");
+        assert_eq!(requests[0].max_tokens, configured, "the first call carries the set cap");
+        assert_eq!(
+            requests[1].max_tokens, configured,
+            "the retry must not go BELOW the cap it is retrying: {} vs {}",
+            requests[1].max_tokens, requests[0].max_tokens
         );
     }
 

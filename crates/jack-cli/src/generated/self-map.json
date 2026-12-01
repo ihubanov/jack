@@ -1414,6 +1414,10 @@
           "path": "crates/jack-core/src/malformed.rs"
         },
         {
+          "name": "JACK_MAX_OUTPUT_TOKENS",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_MEMORY",
           "path": "crates/jack-cli/tests/sage_remote_691.rs"
         },
