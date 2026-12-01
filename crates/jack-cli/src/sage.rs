@@ -677,9 +677,9 @@ enum TransportMode {
     ///
     /// #733: behind a lock so a re-attach can **retarget** it in place. A managed node that is
     /// restarted comes back on a new port while this process keeps running; without this the wire
-    /// kept dialing the dead address for the rest of the session. `Arc` also makes every clone of
-    /// the transport share the one wire (the stage buffer and the write fence already expected
-    /// that), so a re-attach moves the whole session rather than one copy of it.
+    /// kept dialing the dead address for the rest of the session. `Arc` also makes every clone
+    /// share the one wire (the stage buffer and the write fence already expected that), so a
+    /// re-attach moves the whole session rather than one copy of it.
     Live(Arc<std::sync::RwLock<Box<HttpSageTransport>>>),
     /// Configuration failed before any call could succeed; every call carries the reason.
     Broken(SageError),
