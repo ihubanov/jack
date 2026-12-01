@@ -39,6 +39,7 @@ die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 DOCKER="${DOCKER:-docker}"
 PLATFORM="${JACK_BUNDLE_PLATFORM:-linux/amd64}"
 BUNDLE=""; URL=""; CI_JOB=""; PREFIX=""; KEEP=0
+STATE=""; MAIN_SHA=""
 
 usage() {
     sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
@@ -55,6 +56,10 @@ while [ $# -gt 0 ]; do
         --ci-job=*) CI_JOB=${1#*=}; shift ;;
         --prefix)   [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift 2 ;;
         --prefix=*) PREFIX=${1#*=}; shift ;;
+        --state)    [ $# -ge 2 ] || die "--state needs a directory"; STATE=$2; shift 2 ;;
+        --state=*)  STATE=${1#*=}; shift ;;
+        --main-sha) [ $# -ge 2 ] || die "--main-sha needs a commit id"; MAIN_SHA=$2; shift 2 ;;
+        --main-sha=*) MAIN_SHA=${1#*=}; shift ;;
         --keep)     KEEP=1; shift ;;
         -h|--help)  usage ;;
         *)          die "unknown argument '$1'" ;;
@@ -158,4 +163,33 @@ for rel in bin/jack bin/sage-gui lib/jack/hunch.pyz; do
 done
 say "host prefix is a full bundle tree: bin/jack, bin/sage-gui, lib/jack/hunch.pyz"
 say "PASS: prefix ready at $prefix_abs"
+
+# --- 6. record the pin + health result, for the queue launcher to compare -------------------
+#
+# The two checks above passed, but a pass that exists only in this terminal scrollback cannot be
+# compared to anything later. `queue_manifest.py:check_prefix` reads THIS file and refuses the
+# queue unless it says the pin and health checks passed AND that the bundle was built from the sha
+# the queue was told (#562). Without a record, the launcher has no way to tell a prefix built from
+# an older main -- health-check green, quietly compared against a newer task list -- from a correct
+# one. So: write it always, and let the launcher be the thing that judges it.
+if [ -n "$STATE" ]; then
+    [ -n "$MAIN_SHA" ] || die "--state given without --main-sha: a record with no pin is not a pin"
+    mkdir -p "$STATE"
+    bundle_sha="$(shasum -a 256 "$tarball" | awk '{print $1}')"
+    cat > "$STATE/prefix.json" <<JSON
+{
+  "prefix": "$prefix_abs",
+  "main_sha": "$MAIN_SHA",
+  "bundle_sha256": "$bundle_sha",
+  "bundle_file": "$(basename "$tarball")",
+  "pin_ok": true,
+  "health_ok": true,
+  "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+JSON
+    say "wrote $STATE/prefix.json (main_sha=$MAIN_SHA)"
+else
+    say "note: no --state, so no prefix record was written; queue_run.sh will refuse without one"
+fi
+
 say "next: python3 conformance/ab/bench-queue-711-640/render_jobs.py --prefix $prefix_abs --jobs-dir <jobs> --out <out>"

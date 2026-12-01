@@ -55,6 +55,8 @@ Both sets read their counters off the terminal `result` frame, and neither needs
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -1314,6 +1316,8 @@ def main() -> int:
     ap.add_argument("--jack", default=None, help="path to a built jack binary")
     ap.add_argument("--trials", type=int, default=2, help="trials per arm (2-3 recommended)")
     ap.add_argument("--out", default=None, help="scratch directory (default: a temp dir)")
+    ap.add_argument("--record", default=None,
+                    help="write the verdict as JSON here, for queue_manifest.py's refusal to read")
     ap.add_argument("--self-test", action="store_true",
                     help="prove the judge fires in both directions; needs no binary")
     args = ap.parse_args()
@@ -1358,7 +1362,45 @@ def main() -> int:
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="jack-smoke-"))
     out_dir = Path(os.path.abspath(out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
-    return run_set(args.set_name, jack, args.trials, out_dir)
+    rc = run_set(args.set_name, jack, args.trials, out_dir)
+
+    # The verdict, recorded as a FILE rather than left in the terminal.
+    #
+    # The queue's launcher refuses to start a set whose activation gate has no recorded ACTIVE
+    # (queue_manifest.py:check_smoke), and that refusal is only worth anything if the record is
+    # written by the run that produced it. An operator's memory of "the smoke said ACTIVE" is not
+    # evidence a later reader -- or a later session -- can check, which is the same failure mode as
+    # a results table nobody can date.
+    #
+    # Written even when INCONCLUSIVE, with active=false: a refusal that says "the last smoke was
+    # INCONCLUSIVE at 14:22" is a different and more useful message than "no record at all".
+    if args.record:
+        record = Path(os.path.abspath(args.record))
+        record.parent.mkdir(parents=True, exist_ok=True)
+        arms_sha = hashlib.sha256(
+            (Path(__file__).resolve().parent / "arms.py").read_bytes()
+        ).hexdigest()
+        record.write_text(
+            json.dumps(
+                {
+                    "set": args.set_name,
+                    "active": rc == 0,
+                    "rc": rc,
+                    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
+                    "binary": jack,
+                    "trials": args.trials,
+                    "arms_sha256": arms_sha,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(f"\nwrote {record} (active={rc == 0})")
+
+    return rc
 
 
 if __name__ == "__main__":
