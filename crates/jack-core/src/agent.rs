@@ -8165,6 +8165,15 @@ impl Agent {
                 }],
                 is_meta: true,
             });
+            // The activation witness. The steer is a meta message that rides the next request body,
+            // so nothing in the terminal frame or the debug sink would otherwise show it fired: an
+            // armed run that never reached the fraction and an unarmed one would read identically,
+            // which is the failure this whole mechanism exists to prevent. One line at the push
+            // site makes "the steer fired" a fact the bench gate reads rather than infers.
+            jack_provider::debug::log(&format!(
+                "[deliver] steer applied turn={turns} messages={}",
+                messages.len()
+            ));
         }
     }
 

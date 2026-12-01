@@ -107,8 +107,11 @@ pub struct Launch<'a> {
     /// unbounded, so R5 ("Ctrl-C is the operator's escape") and every existing invocation keep the
     /// behaviour they have. Set, the bound trips the run's own `CancelToken` (one cancellation
     /// path, shared with SIGINT) and the run exits non-zero naming it: an elapsed deadline is a
-    /// failure, never an answer. Held sessions do not arm it (`run_held` ignores it): a held
-    /// session ends when its stdin closes, not on a wall clock.
+    /// failure, never an answer. A held session does not arm that stop monitor — it ends when its
+    /// stdin closes, not on a wall clock — but it DOES forward this number to the loop as the run's
+    /// declared budget (#606 §4.2), because `budget_pressure` is false for an undeclared budget by
+    /// construction: dropping it here would make `--timeout` permanently inert on the path every
+    /// bench container drives.
     pub timeout: Option<u32>,
     /// `--plugin-dir` roots (#282): session-scoped load inputs. Their `skills/` feed the skills
     /// section of the system prompt, their `hooks/hooks.json` are armed on this session's hook
@@ -1897,6 +1900,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         fallback_model,
         resident_stats,
         max_turns,
+        timeout,
         plugin_dirs,
         herdr,
         herdr_stream,
@@ -1925,10 +1929,15 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         fallback_model,
         resident_stats,
         max_turns,
-        // Held sessions do not arm `--timeout` (the flag's own contract: a held session ends when
-        // its stdin closes, not on a wall clock), so they declare no run budget either — Mechanism
-        // B stays off here exactly as the stop monitor does.
-        None,
+        // #606 §4.2: the run's DECLARED ceiling. A held session does not arm the `-p` stop
+        // monitor's wall clock (its own contract: it ends when stdin closes), but the declared
+        // budget is a different thing and must still reach the loop. Without it, `budget_pressure`
+        // is false for an undeclared budget by construction, so `--timeout` on this path could
+        // never steer — measured on jetson-agx-orin: `JACK_STAGNATION=1 --timeout 30` over four
+        // identical `sleep 10` rounds and six answered requests produced no steer at all. That is
+        // the "armed but unreachable" shape the bench queue exists to catch, and the bench adapter
+        // drives jack through THIS path, so every in-container `--timeout` was inert.
+        timeout,
         plugin_dirs,
     )
     .await

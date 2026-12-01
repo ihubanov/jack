@@ -161,6 +161,13 @@ def render(
         "711": "the four companion switches (S1-S4), moved whole",
         "640": "the reasoning agent, plus #721's name map on the third arm",
         "680": "the tool-description byte budget (#680 step 2), OFF vs a capped surface",
+        # #606 is the one set whose treatment is not only the env key: `budget_pressure` needs a
+        # DECLARED ceiling, and `--timeout` is the only thing that declares one. Both arms carry it
+        # (smoke.py adds it for this set alone), so the pair still differs by the switch alone --
+        # and the note says so, because a reader who saw `--timeout` on both sides would otherwise
+        # read a shared declaration as a leaked treatment.
+        "606": "the budget steer (#606 mechanism B), OFF vs JACK_STAGNATION=1, both under a "
+               "declared --timeout",
     }.get(set_name)
     if set_note is None:
         raise SystemExit(

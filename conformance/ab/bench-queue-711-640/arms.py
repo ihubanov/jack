@@ -147,6 +147,19 @@ TOOL_DESC_MARKER = "[description truncated at "
 #: than a restatement of `applied`.
 NAME_MAP_SWITCH = "JACK_DIRECTIVE_NAME_MAP"
 
+#: #606: the operator switch that lets a spent budget reach a decision at all
+#: (crates/jack-core/src/planner.rs, `STAGNATION_SWITCH`). Its own contract says what OFF means:
+#: "no forced re-plan, no budget steer". It is the ONE switch for both of #606's behaviours, so
+#: `PlanGate::take_deliver` consults it first and a run with it off cannot be steered.
+#:
+#: This set differs from every other in one way that has to be stated rather than assumed: the
+#: treatment is not only this key. `budget_pressure` needs a **declared** ceiling, and the only
+#: caller that declares one is `--timeout` (crates/jack-cli/src/turn.rs, `run_budget`). So BOTH
+#: arms of this set are run with a `--timeout`, and the pair still differs by exactly one key.
+#: Without the ceiling the ON arm is inert for a second, independent reason and the run would
+#: measure nothing -- the "armed but never reachable" failure this directory exists to prevent.
+STAGNATION_SWITCH = "JACK_STAGNATION"
+
 #: The arm sets, as the ordered pairs/triples the queue runs. The ORDER is the order the launcher
 #: runs them in, and it is control-first on purpose: if a run has to be abandoned part-way, the
 #: arm that was spent first is the one every later comparison needs.
@@ -172,6 +185,13 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "off": {},
         "cap": {TOOL_DESC_CAP_SWITCH: TOOL_DESC_CAP_BUDGET},
     },
+    # #606: the budget steer, OFF vs armed. Both arms carry the injected `--timeout` (see
+    # `STAGNATION_SWITCH`), so the pair's ONLY difference is the switch, exactly as rule 2
+    # requires -- the ceiling is shared context, not treatment.
+    "606": {
+        "off": {},
+        "on": {STAGNATION_SWITCH: "1"},
+    },
 }
 
 #: The pairs each set must be judged on, in the order the smoke gate reports them.
@@ -186,6 +206,9 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     # No third arm -- a second budget would answer "which budget", a different question from "did
     # the switch reach the surface", and this queue answers only the second.
     "680": (("off", "cap"),),
+    # #606 is one pair: the budget steer against the shipped behaviour. Both arms declare the
+    # same ceiling, so the pair is the switch and nothing else.
+    "606": (("off", "on"),),
 }
 
 #: Which counter blocks each set's smoke gate reads, and from WHERE. This is the fact that
@@ -208,12 +231,17 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 #:   resolved once at surface assembly (`tool_desc_cap_from_env`), not per turn -- so a live frame
 #:   would cost a model call and add no evidence. `"surface"` is the value that says "judged
 #:   without a turn".
-#:
-#: The two live sets therefore read the frame, and nothing there needs `--debug`.
+#: * #606 -- **neither a frame counter nor a surface.** The steer is a meta `User` row appended to
+#:   the transcript: it never becomes a tool call, so no frame counter can see it, and it is not a
+#:   property of the advertised surface. What proves it fired is the debug sink's own
+#:   `[deliver] steer applied` line, written at the push site (crates/jack-core/src/agent.rs,
+#:   `apply_deliver_steer`). `"marker"` is the value that says "judged from the debug sink, and the
+#:   trial must be run with `--debug`".
 EVIDENCE: dict[str, str] = {
     "711": "frame",
     "640": "frame",
     "680": "surface",
+    "606": "marker",
 }
 
 
