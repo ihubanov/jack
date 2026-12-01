@@ -85,20 +85,38 @@ HARBOR_ROOT="$(cd "$HARBOR_ROOT" && pwd)" || die "--harbor-root: no directory at
 mkdir -p "$STATE/logs" "$STATE/yamls" "$STATE/freeze"
 
 # --- detach ---------------------------------------------------------------------------------
-# Re-exec under setsid so the queue outlives the shell that started it. `nohup` alone is not
-# enough: a terminal SIGINT would still reach the child, and the sets it had already spent would
-# be unattributable. The child takes the lock, so a second --detach cannot start alongside it --
-# if it is still running, the lock refusal below is what the operator sees.
+# Re-exec so the queue outlives the shell that started it. The child takes the lock, so a second
+# --detach cannot start alongside it -- if it is still running, the lock refusal below is what the
+# operator sees.
+#
+# `setsid` is a util-linux binary and macOS has NONE: the first bench-host run died right here with
+# `setsid: command not found`, having started nothing. So the mechanism is chosen from what the host
+# actually has, strongest first, and stdin is closed in every branch -- a detached child that
+# inherits the operator's terminal will block on a read the moment anything prompts, and the queue
+# would sit there looking like a hang.
 if [ "$DETACH" -eq 1 ]; then
     log="$STATE/logs/queue.log"
     say "detaching; queue log: $log"
     cd "$STATE"
-    setsid nohup bash "$HERE/$(basename "$0")" \
+    child_argv=(bash "$HERE/$(basename "$0")" \
         --state "$STATE" --prefix "$PREFIX" --main-sha "$MAIN_SHA" --jobs-dir "$JOBS_DIR" \
-        "${ARGS[@]}" >>"$log" 2>&1 &
+        "${ARGS[@]}")
+    if [ "${QUEUE_FORCE_NO_SETSID:-0}" -eq 0 ] && command -v setsid >/dev/null 2>&1; then
+        setsid "${child_argv[@]}" >>"$log" 2>&1 </dev/null &
+        how=setsid
+    elif command -v nohup >/dev/null 2>&1; then
+        # No setsid (macOS). nohup ignores SIGHUP, closed stdin keeps the child off the terminal,
+        # and `disown` drops it from this shell's job table so a later SIGINT cannot reach it.
+        nohup "${child_argv[@]}" >>"$log" 2>&1 </dev/null &
+        how=nohup
+    else
+        die "neither setsid nor nohup is on PATH; refusing to detach a queue that would die with the shell"
+    fi
     child=$!
     printf '%s\n' "$child" > "$STATE/queue.pid"
-    say "started pid $child; follow with: tail -f $log"
+    disown "$child" 2>/dev/null || true
+    say "detached via $how; started pid $child"
+    say "follow with: tail -f $log"
     exit 0
 fi
 
@@ -106,7 +124,12 @@ fi
 # One queue at a time, enforced by the kernel rather than by convention. Two concurrent queues
 # would share the model endpoint, and every latency an arm reads (the deadline rules in #606, the
 # directive timeouts in #640) would become a function of the other queue instead of the task.
-command -v flock >/dev/null 2>&1 || die "no 'flock' on PATH; refusing to run a queue that cannot exclude a second one"
+#
+# `flock` is util-linux and macOS ships none of it -- on the bench host it came from Homebrew, and
+# the bare "no 'flock' on PATH" told the operator nothing about how to get one.
+if ! command -v flock >/dev/null 2>&1; then
+    die "no 'flock' on PATH, so this launcher cannot exclude a second queue. Install it: 'brew install flock' (macOS) or 'apt install util-linux' (Debian/Ubuntu)"
+fi
 exec 9>"$STATE/queue.lock"
 if ! flock -n 9; then
     holder="$(cat "$STATE/queue.pid" 2>/dev/null || echo unknown)"
@@ -166,7 +189,9 @@ fi
 export PYTHONPATH="$HARBOR_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 # The set order is the manifest's. `--sets` narrows it but never reorders it, so a subset cannot
-# put a set before the one the manifest says it depends on.
+# put a set before the one the manifest says it depends on. That is a real rule and not an
+# accident, so it is PRINTED: `--sets 606,680,640` runs 640 first, and an operator who sees only
+# their own argument order will believe the queue ignored them.
 ORDER="$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -175,6 +200,11 @@ want = [s for s in (sys.argv[2].split(",") if sys.argv[2] else []) if s]
 print(" ".join(s for s in q.QUEUE if not want or s in want))
 ' "$HERE" "$SETS")"
 [ -n "$ORDER" ] || die "the queue resolved to no sets"
+say "asked for   ${SETS:-<the whole queue>}"
+say "running     $ORDER"
+if [ -n "$SETS" ] && [ "${SETS//,/ }" != "$ORDER" ]; then
+    say "note: --sets SELECTS, it does not reorder; the order above is by cost, as committed"
+fi
 
 started=()
 for set_name in $ORDER; do
