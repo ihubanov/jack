@@ -5110,6 +5110,131 @@ build:
     paths: [dist/*.tar.gz, dist/*.sha256]
     expire_in: 1 week
 
+# --- the linux-arm64 bundle (#691) --------------------------------------------------------------
+# WHY THIS IS CHEAP: this fleet's Linux containers are arm64 NATIVELY (fdef-mac-mini, docker
+# executor), but `build` cannot use that — x86_64-musl needs `musl-gcc -m64`, which the native arm64
+# musl-gcc REJECTS, so `build` pins an amd64 image and pays full emulation. Building FOR the host's
+# own architecture removes both the emulation and the cross-compiler: `musl-gcc` targets aarch64
+# natively, and every `go build`/`cargo build` here produces a binary the job can EXECUTE.
+#
+# WHY THAT EXECUTION MATTERS (the whole point, not a nicety): every check in this repo's bundle
+# chain — the sha256sum below, release.sh's re-verify, install.sh's PYTHON_RUNTIME_STAGED_SHA256 —
+# proves BYTES-IDENTITY of a downloaded file. None asks whether that ELF can run on the CPU it ships
+# to. An arm64 bundle holding the x86_64 interpreter would verify green, satisfy install.sh's `-x`
+# test, and die on the Jetson at the first Hunch call with "Exec format error". So the interpreter is
+# pinned PER ARCH in bundle.lock (PYTHON_RUNTIME_ARM64_*), selected by build target, and the
+# `bundle-smoke-arm64` gate below installs the tarball and runs the judge on the bundled interpreter
+# NATIVELY — the one check the emulated `build` structurally cannot make.
+#
+# The image tag is the arch-SPECIFIC one for the reason `build` documents: with a multi-arch tag the
+# runner was observed pulling one platform and running another. `arm64v8/*` cannot do that.
+
+# The SAGE node is a REQUIRED bundle member and is architecture-specific (pure Go, CGO_ENABLED=0),
+# so arm64 needs its own build. This runs NATIVELY in the arm64 golang image, which is what lets
+# `scripts/sage-vendor.sh` take its normal path: the pin check EXECUTES the binary to read its
+# embedded tag+sha, so a native build is verified exactly as strictly as `sage-node`'s. Its `--cross`
+# mode exists for a builder that cannot run the result (#357) and is deliberately NOT used here.
+sage-node-arm64:
+  interruptible: false
+  needs: []
+  cache: { key: "sage-node-arm64", paths: [] }
+  image: arm64v8/golang:1.26.11-bookworm
+  stage: build
+  rules: *release-inputs
+  script:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    - bash scripts/sage-vendor.sh sage-gui
+  artifacts:
+    paths: [sage-gui]
+    expire_in: 1 week
+
+build-arm64:
+  image: arm64v8/rust:1-bookworm
+  extends: .cargo-job
+  stage: build
+  # Same derived-version requirement as `build` (#700): the version comes from `git describe`, which
+  # needs full history AND tags. A missing tag is a build FAILURE, never a guessed version.
+  variables:
+    GIT_DEPTH: "0"
+    JACK_REQUIRE_DERIVED_VERSION: "1"
+  needs: [sage-node-arm64, hunch-zipapp]
+  # NOT interruptible, for the artifact-chain reason `build` documents (#156/#154): a superseded
+  # pipeline must still FINISH its build, or the gates that need it are canceled before they start.
+  interruptible: false
+  rules: *release-inputs
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-arm64-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
+  script:
+    # Native target: `musl-tools` supplies the host-arch `musl-gcc` that ring's C/asm needs, and
+    # python3 is for release.sh's zipapp version check (the rust image does not carry it).
+    - |
+      rustup target add aarch64-unknown-linux-musl
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools python3
+    # The interpreter pin is read from bundle.lock, never duplicated here — same one-pin rule as
+    # `build`. The URL/sha are the ARM64 keys; a missing pair is a FAILURE, because an arm64 bundle
+    # without an arm64 interpreter is the exact defect this job exists to prevent.
+    - |
+      set -eu
+      PY_URL=$(sed -n 's/^PYTHON_RUNTIME_ARM64_URL=//p' bundle.lock | head -1)
+      PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_ARM64_SHA256=//p' bundle.lock | head -1)
+      [ -n "$PY_URL" ] && [ -n "$PY_SHA" ] || {
+        echo "build-arm64: bundle.lock names no PYTHON_RUNTIME_ARM64_URL/SHA256 — refusing to build an arm64 bundle that cannot run its judge (#691)" >&2
+        exit 1
+      }
+      echo "build-arm64: fetching arm64 python runtime $PY_URL"
+      curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
+      echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -
+      echo "build-arm64: python runtime $(wc -c <python-runtime.tar.gz) bytes, sha256 verified"
+    - bash scripts/release.sh --target aarch64-unknown-linux-musl --out dist --sage-gui sage-gui --require-sage-bundle --hunch hunch.pyz --python-runtime python-runtime.tar.gz
+  artifacts:
+    paths: [dist/*.tar.gz, dist/*.sha256]
+    expire_in: 1 week
+
+# The acceptance for the artifact above, and the reason this whole lane is worth having: it installs
+# the tarball on the SAME arm64 architecture the artifact targets and runs the judge through the
+# BUNDLE'S OWN pinned interpreter. `bundle-smoke.sh` runs the tarball's own install.sh under `env -i`
+# with a PATH that carries no python3, then the TARBALL'S OWN ops/bundle-health-check.sh — whose
+# judge step execs python/bin/python3. On a native arm64 host a wrong-arch interpreter goes RED here
+# instead of on a user's Jetson, which is the failure mode the emulated `build` physically cannot see.
+bundle-smoke-arm64:
+  image: arm64v8/rust:1-bookworm
+  stage: build
+  needs: [build-arm64]
+  interruptible: false
+  rules: *release-inputs
+  # `[]` drops the default egress-proxy before_script; `--self-test` and the artifact are local, so
+  # nothing here needs the network, and asserting a dependency beats installing it (see `.artifact-gate`).
+  before_script: []
+  cache: { key: "bundle-smoke-arm64", paths: [] }
+  script:
+    - ART=$(ls dist/jack-*-linux-arm64.tar.gz 2>/dev/null | head -1)
+    - 'echo "bundle-smoke-arm64 artifact ${ART:-<none>}"'
+    - 'test -f "$ART" || { echo "UNMEASURED: no dist/jack-*-linux-arm64.tar.gz — build-arm64 produced no artifact"; exit 1; }'
+    # The negative-controlled self-tests first: a gate that cannot go red proves nothing.
+    - bash scripts/bundle-pin-check.sh --self-test
+    - bash scripts/bundle-health-check.sh --self-test
+    - bash ops/sage-bundle-gate.sh --self-test
+    # The artifact's arm64 shape, asserted rather than assumed: both jack and the bundled
+    # interpreter must be AArch64 ELFs. Read e_machine (bytes 18-19, little-endian = `b7 00`)
+    # directly with `od` instead of `file`: `file` is not guaranteed in this image, and a missing
+    # tool would fail a perfectly good bundle. `od` is coreutils and always present.
+    - |
+      set -eu
+      elf_arch() { od -An -tx1 -j18 -N2 "$1" | tr -d ' \n'; }
+      D=$(mktemp -d); tar -xzf "$ART" -C "$D"
+      got=$(elf_arch "$D/jack")
+      [ "$got" = "b700" ] || { echo "bundle-smoke-arm64 FAIL: jack e_machine=$got, expected b700 (AArch64)" >&2; exit 1; }
+      tar -xzf "$D/python-runtime.tar.gz" -C "$D"
+      got=$(elf_arch "$D/python/bin/python3")
+      [ "$got" = "b700" ] || { echo "bundle-smoke-arm64 FAIL: bundled interpreter e_machine=$got, expected b700 (AArch64) — an x86_64 runtime would verify its sha256 and still not execute here (#691)" >&2; exit 1; }
+      echo "bundle-smoke-arm64: jack and the bundled interpreter are both AArch64 (e_machine=b700)"
+    - bash scripts/bundle-smoke.sh "$ART"
+
 # Judge evidence jobs RETIRED (#436, 2026-11-10). `judge-qualify` and `judge-qualify-release` ran
 # a ~34-core SAGE judge benchmark on the shared KAI production runner (the #431 incident drove it to
 # load ~156) to grade a `sage-memory-judge:v16` model on the old route-(b) Hunch/llama.cpp stack.

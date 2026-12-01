@@ -324,11 +324,29 @@ case "$TRIPLE" in
         # musl targets link statically by default. cc-rs (ring's C/asm) looks for the exact
         # `<triple>-gcc` name; Debian's musl-tools ships it as plain `musl-gcc`, so point
         # cc-rs at that when the triple-named wrapper is absent.
-        if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 \
-           && command -v musl-gcc >/dev/null 2>&1; then
-            export CC_x86_64_unknown_linux_musl=musl-gcc
-            echo "release: C cross-compiler -> musl-gcc"
-        fi
+        #
+        # #691: the CC_* variable name is ARCH-SPECIFIC and must match the TARGET. Setting only
+        # CC_x86_64_... on an aarch64 build leaves cc-rs to look for `aarch64-linux-musl-gcc`,
+        # which musl-tools does not ship, so ring's C/asm fails to compile for no obvious reason.
+        # `musl-gcc` targets the HOST arch — that is what makes the native arm64 job cheap, and
+        # it is exactly why the x86_64 job cannot use it: on an arm64 host `musl-gcc -m64` is
+        # rejected, which is why `build` pins the amd64 image and runs under emulation.
+        case "$TRIPLE" in
+            aarch64-*-linux-musl)
+                if ! command -v aarch64-linux-musl-gcc >/dev/null 2>&1 \
+                   && command -v musl-gcc >/dev/null 2>&1; then
+                    export CC_aarch64_unknown_linux_musl=musl-gcc
+                    echo "release: C compiler -> musl-gcc (aarch64)"
+                fi
+                ;;
+            *)
+                if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 \
+                   && command -v musl-gcc >/dev/null 2>&1; then
+                    export CC_x86_64_unknown_linux_musl=musl-gcc
+                    echo "release: C cross-compiler -> musl-gcc"
+                fi
+                ;;
+        esac
         ;;
     *-apple-darwin)
         # Apple's toolchain does not produce a static Mach-O against libSystem, and macOS REFUSES
@@ -518,9 +536,25 @@ sha256_hex() {  # sha256_hex <file> — hex digest to stdout; 1 when no digest t
         return 1
     fi
 }
-PY_URL="$(sed -n 's/^PYTHON_RUNTIME_URL=//p' "$ROOT/bundle.lock" | head -1)"
-PY_SHA="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$ROOT/bundle.lock" | head -1)"
-PY_VER="$(sed -n 's/^PYTHON_RUNTIME_VERSION=//p' "$ROOT/bundle.lock" | head -1)"
+# Which pin set applies is decided by the BUILD TARGET, never by the builder's architecture
+# (#691). The unsuffixed PYTHON_RUNTIME_* keys are the x86_64 pin of record and keep that exact
+# meaning; the aarch64 bundle reads the ARM64-suffixed set. Doing this by target — not by
+# `uname -m` — is what stops a wrong-arch interpreter from ever being staged: every digest check
+# downstream proves bytes-identity only, so nothing else would catch an x86_64 ELF inside an arm64
+# bundle until it hit "Exec format error" on the consumer's CPU.
+case "$TRIPLE" in
+    aarch64-*-linux-*) PY_KIND=ARM64 ;;
+    *)                 PY_KIND="" ;;
+esac
+if [ -n "$PY_KIND" ]; then
+    PY_URL="$(sed -n "s/^PYTHON_RUNTIME_${PY_KIND}_URL=//p" "$ROOT/bundle.lock" | head -1)"
+    PY_SHA="$(sed -n "s/^PYTHON_RUNTIME_${PY_KIND}_SHA256=//p" "$ROOT/bundle.lock" | head -1)"
+    PY_VER="$(sed -n "s/^PYTHON_RUNTIME_${PY_KIND}_VERSION=//p" "$ROOT/bundle.lock" | head -1)"
+else
+    PY_URL="$(sed -n 's/^PYTHON_RUNTIME_URL=//p' "$ROOT/bundle.lock" | head -1)"
+    PY_SHA="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$ROOT/bundle.lock" | head -1)"
+    PY_VER="$(sed -n 's/^PYTHON_RUNTIME_VERSION=//p' "$ROOT/bundle.lock" | head -1)"
+fi
 PY_LIC_PATH="$(sed -n 's/^PYTHON_RUNTIME_LICENCE_PATH=//p' "$ROOT/bundle.lock" | head -1)"
 PY_PRUNE="$(sed -n 's/^PYTHON_RUNTIME_PRUNE=//p' "$ROOT/bundle.lock" | head -1)"
 # The digest of the bytes actually staged. Equal to the upstream pin unless the tree was pruned;
@@ -771,8 +805,12 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         chmod 0644 "$STAGE/THIRD-PARTY-LICENSES/python.LICENSE"
         echo "release: bundled python runtime $PY_VER ($PY_BYTES bytes download) sha256=$PY_SHA"
     fi
-elif [ "$REQUIRE_BUNDLE" = 1 ] && [ "$ARTIFACT_SLUG" = linux-x64 ] && [ "$NO_HUNCH" != 1 ]; then
-    echo "release: ERROR: --require-bundle: no python runtime bundled, but the linux-x64 bundle" >&2
+elif [ "$REQUIRE_BUNDLE" = 1 ] && { [ "$ARTIFACT_SLUG" = linux-x64 ] || [ "$ARTIFACT_SLUG" = linux-arm64 ]; } && [ "$NO_HUNCH" != 1 ]; then
+    # #691: linux-arm64 carries hunch.pyz too, so it is held to the same rule as linux-x64. Naming
+    # only linux-x64 here would let the arm64 bundle ship a judge with NO interpreter while
+    # `--require-bundle` reported success — the failure would surface as a runtime "no interpreter"
+    # on the Jetson instead of as a red build.
+    echo "release: ERROR: --require-bundle: no python runtime bundled, but the $ARTIFACT_SLUG bundle" >&2
     echo "         carries hunch.pyz and must run it without the host's python3 (#516)." >&2
     echo "         Pass --python-runtime <pinned install_only tarball>." >&2
     exit 1
@@ -789,14 +827,19 @@ BUNDLE_COMPLETE=0
 # without python-runtime.tar.gz would make install.sh refuse to install — the half-built shape
 # this all-or-nothing rule exists to prevent.
 if [ "$BUNDLE_OPS_OK" = 1 ] && [ -f "$STAGE/hunch.pyz" ] && [ -f "$STAGE/sage-gui" ] &&
-   { [ "$ARTIFACT_SLUG" != linux-x64 ] || [ -f "$STAGE/python-runtime.tar.gz" ]; }; then
+   { { [ "$ARTIFACT_SLUG" != linux-x64 ] && [ "$ARTIFACT_SLUG" != linux-arm64 ]; } || [ -f "$STAGE/python-runtime.tar.gz" ]; }; then
     BUNDLE_COMPLETE=1
 fi
 if [ "$BUNDLE_COMPLETE" = 1 ]; then
-    if [ -n "$PY_STAGED_SHA" ] && [ "$PY_STAGED_SHA" != "$PY_SHA" ]; then
+    if [ -n "$PY_STAGED_SHA" ] && { [ "$PY_STAGED_SHA" != "$PY_SHA" ] || [ -n "$PY_KIND" ]; }; then
         # The shipped python-runtime.tar.gz is a DERIVED (pruned) tree, so its digest differs from
         # the upstream asset pin. Record it in the ARTIFACT's lock — the copy install.sh reads —
         # while leaving the upstream PYTHON_RUNTIME_SHA256 untouched as the pin of record (#516).
+        #
+        # #691: an ARCH-SUFFIXED build always stamps this key, even when the digest happens to equal
+        # the pin (PRUNE off). The lock copied below carries the x86_64 PYTHON_RUNTIME_SHA256, and
+        # install.sh falls back to exactly that key — so without this an unpruned arm64 artifact
+        # would fail install with a digest mismatch that looks like drift but is really a wrong key.
         {
             cat "$ROOT/bundle.lock"
             printf '\n# Generated by scripts/release.sh (#516): sha256 of the PRUNED python-runtime.tar.gz\n'
