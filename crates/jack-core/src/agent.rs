@@ -6740,6 +6740,43 @@ impl Agent {
                 });
                 continue;
             }
+            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
+            // run did — and none of them looks at the DISK, which is why #711 produced trials that
+            // ended `verified=true` having written nothing the task named. This is that look.
+            //
+            // It is called HERE — before the verify gate below — and that placement is the second
+            // half of #592's fix. It used to sit at the ACCEPT site, past `stop_verify` and past
+            // A.4, and with `JACK_VERIFY_GATE` at its default (the shipped state, and the bench's)
+            // the gate refuses, defers an ending, or continues on every turn, so the accept site
+            // was never reached and the check never ran at all: the `deliverable-check:` marker
+            // appeared only with the gate off. A check that silently does nothing in the
+            // configuration the product actually ships is worse than no check, because the read-out
+            // says the run was clean. Ordered ahead of the gate, the disk is consulted whatever the
+            // gate decides, and the gate then judges a turn the re-entry has already been offered
+            // for.
+            //
+            // Clauses, each the narrow direction — see [`Self::deliverable_check_reentry`]:
+            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
+            //      unarmed run reaches the accept return byte-identically;
+            //  (ii) headless only — an interactive user is reading the answer and can say "you did
+            //      not write the file", and `#596`'s construction says behaviour there must not
+            //      move;
+            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
+            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
+            //      model that answers by not writing the file must not be re-entered forever;
+            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
+            //      means running the task's graded test.
+            if self.deliverable_check_reentry(
+                &mut messages,
+                &used,
+                &mut deliverable_reentered,
+                observer,
+            ) {
+                // Same reason as the refusal arms below: a streamed retry can drop the very tool
+                // call the re-entry is asking the model to make.
+                force_non_stream = true;
+                continue;
+            }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
             // allowance is the run's (`verify.max_refusals`, default one), and a refusal with the
@@ -7082,61 +7119,6 @@ impl Agent {
                     nudge_error: None,
                     usage,
                 });
-            }
-            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
-            // run did — and none of them looks at the DISK, which is why #711 produced trials that
-            // ended `verified=true` having written nothing the task named. This is that look, and
-            // it is deliberately the LAST gate: a run refused here has already passed the stop gate
-            // and A.4, so the only thing being added is the concrete fact that a named artifact is
-            // not there.
-            //
-            // Clauses, each the narrow direction:
-            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
-            //      unarmed run reaches the accept return byte-identically;
-            //  (ii) headless only — an interactive user is reading the answer and can say "you did
-            //      not write the file", and `#596`'s construction says behaviour there must not
-            //      move;
-            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
-            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
-            //      model that answers by not writing the file must not be re-entered forever;
-            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
-            //      means running the task's graded test.
-            if let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
-                self.config.dispatch.headless
-                    && !deliverable_reentered
-                    && !crate::verify::is_handoff_turn(&used)
-            }) {
-                // The workspace the paths are resolved against. A prompt path is usually absolute
-                // (`/app/out.txt`), so this only decides the relative case.
-                let root =
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let unmet = deliverables.unmet(&root);
-                jack_provider::debug::log(&crate::deliverable_check::check_line(
-                    deliverables.items.len(),
-                    &unmet,
-                ));
-                if !unmet.is_empty() {
-                    deliverable_reentered = true;
-                    if let Some(obs) = observer {
-                        obs.notice(&format!(
-                            "the task names {} deliverable(s) that are not on disk — continuing the \
-                             run once to produce them",
-                            unmet.len()
-                        ));
-                    }
-                    messages.push(Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::Text {
-                            text: crate::deliverable_check::reentry_message(&unmet),
-                        }],
-                        // Harness feedback, not the user's words: never a cue or a pin (#228).
-                        is_meta: true,
-                    });
-                    // Same reason as the refusal arms above: a streamed retry can drop the very
-                    // tool call the re-entry is asking the model to make.
-                    force_non_stream = true;
-                    continue;
-                }
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
@@ -8306,6 +8288,73 @@ impl Agent {
                 is_meta: true,
             });
         }
+    }
+
+    /// #592: run the deliverable check at this turn's end and re-enter ONCE if a deliverable the
+    /// task NAMED is not on disk. Returns whether it re-entered, so the caller can `continue` with
+    /// the same non-streaming retry every other refusal arm uses.
+    ///
+    /// Called from the accept decision **ahead of the verify gate**, not after it. At the pure
+    /// accept site it was unreachable in the shipped configuration: `JACK_VERIFY_GATE` defaults ON
+    /// and the gate refuses, defers or continues on every turn, so the accept site was never
+    /// reached and the check never ran. Ordering it first means the disk is consulted on every
+    /// turn-end whatever the gate decides; the gate then judges a turn the re-entry has already
+    /// been offered for.
+    ///
+    /// Every clause is the narrow direction, because a false re-entry spends a turn and can lose a
+    /// task that had already passed:
+    /// * `self.deliverables` is `None` unless the caller armed the switch — an unarmed run reaches
+    ///   the accept return byte-identically;
+    /// * headless only — an interactive reader can say "you did not write the file", and #596's
+    ///   construction says behaviour there must not move;
+    /// * a hand-off turn made no claim about the task, so it is not a completion claim;
+    /// * ONCE per run (`reentered`) — the check looks at the disk, so a model that answers by not
+    ///   writing the file must not be re-entered forever;
+    /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
+    ///   running the task's graded test.
+    ///
+    /// The `deliverable-check:` line is written on EVERY armed call, accept included, so an A/B can
+    /// tell an arm that never ran from one that ran and found everything.
+    fn deliverable_check_reentry(
+        &self,
+        messages: &mut Vec<Message>,
+        used: &[crate::verify::ToolCall],
+        reentered: &mut bool,
+        observer: Option<&dyn TurnObserver>,
+    ) -> bool {
+        let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
+            self.config.dispatch.headless && !*reentered && !crate::verify::is_handoff_turn(used)
+        }) else {
+            return false;
+        };
+        // The workspace the paths are resolved against. A prompt path is usually absolute
+        // (`/app/out.txt`), so this only decides the relative case.
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let unmet = deliverables.unmet(&root);
+        jack_provider::debug::log(&crate::deliverable_check::check_line(
+            deliverables.items.len(),
+            &unmet,
+        ));
+        if unmet.is_empty() {
+            return false;
+        }
+        *reentered = true;
+        if let Some(obs) = observer {
+            obs.notice(&format!(
+                "the task names {} deliverable(s) that are not on disk — continuing the run once to \
+                 produce them",
+                unmet.len()
+            ));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: crate::deliverable_check::reentry_message(&unmet),
+            }],
+            // Harness feedback, not the user's words: never a cue or a pin (#228).
+            is_meta: true,
+        });
+        true
     }
 
     /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
