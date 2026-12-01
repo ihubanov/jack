@@ -419,15 +419,13 @@ fn run_arm(label: &str, script: Vec<Turn>, nudge: Option<&str>, session: &str) -
 
 /// The note's text as it landed on the wire, for a precise assertion.
 fn note_on_wire(ran: &Ran) -> Option<String> {
-    ran.bodies
-        .iter()
-        .find_map(|body| {
-            let at = body.find(NOTE_MARK)?;
-            let tail = &body[at..];
-            // The note ends at the sentence this module always closes with.
-            let end = tail.find("Reuse it unless something external changed.")?;
-            Some(tail[..end + "Reuse it unless something external changed.".len()].to_string())
-        })
+    ran.bodies.iter().find_map(|body| {
+        let at = body.find(NOTE_MARK)?;
+        let tail = &body[at..];
+        // The note ends at the sentence this module always closes with.
+        let end = tail.find("Reuse it unless something external changed.")?;
+        Some(tail[..end + "Reuse it unless something external changed.".len()].to_string())
+    })
 }
 
 /// Every arm ends on the answer, so "no note" can never be read as "the run died early".
@@ -456,7 +454,11 @@ fn assert_finished(label: &str, ran: &Ran) {
 fn on_a_repeat_without_an_edit_gets_the_note() {
     let ran = run_arm(
         "repeat",
-        vec![Turn::Repeat("toolu-680w1-c0"), Turn::Repeat("toolu-680w1-c1"), Turn::Answer],
+        vec![
+            Turn::Repeat("toolu-680w1-c0"),
+            Turn::Repeat("toolu-680w1-c1"),
+            Turn::Answer,
+        ],
         Some("1"),
         "68000000-0000-4000-8000-000000000001",
     );
@@ -510,7 +512,11 @@ fn on_a_repeat_after_an_edit_gets_no_note() {
 fn off_gets_no_note() {
     let ran = run_arm(
         "off",
-        vec![Turn::Repeat("toolu-680w1-o0"), Turn::Repeat("toolu-680w1-o1"), Turn::Answer],
+        vec![
+            Turn::Repeat("toolu-680w1-o0"),
+            Turn::Repeat("toolu-680w1-o1"),
+            Turn::Answer,
+        ],
         None,
         "68000000-0000-4000-8000-000000000003",
     );

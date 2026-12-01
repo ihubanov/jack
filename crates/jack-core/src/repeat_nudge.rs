@@ -213,10 +213,7 @@ fn note(ordinal: u64, first_line: &str) -> String {
 /// one line this module promises. Truncated on a character boundary so a multi-byte quote cannot be
 /// cut mid-character.
 fn quote(first_line: &str) -> String {
-    let flat: String = first_line
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= QUOTE_LIMIT {
         return flat;
     }
@@ -327,11 +324,7 @@ mod tests {
     fn an_undecidable_call_does_not_count_as_a_change() {
         let mut tracker = armed();
         assert_eq!(tracker.observe("Bash\0python3 -c x", false, "ok"), None);
-        assert!(
-            tracker
-                .observe("Bash\0python3 -c x", false, "ok")
-                .is_some()
-        );
+        assert!(tracker.observe("Bash\0python3 -c x", false, "ok").is_some());
     }
 
     /// An edit between the two runs is the case the note must stay silent on: the world moved.
