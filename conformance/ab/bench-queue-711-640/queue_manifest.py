@@ -58,34 +58,34 @@ ROOT = HERE.parents[2]
 #: a live turn per trial, #680 spends none at all (`--dump-tools --json`), and #606 deliberately
 #: WASTES its clock with `sleep 10` to reach the 2/3 fire point. A queue that ran #606 first would
 #: leave the endpoint warm and busy for the two sets that read latency.
-QUEUE: tuple[str, ...] = ("640", "680", "606", "592")
+QUEUE: tuple[str, ...] = ("640", "680", "680-maxout", "680-think", "606", "592")
 
 #: Sets the queue expects but that are not defined yet. Named rather than merely absent so that
 #: "the architect has not landed it" is a recorded decision and not an oversight, and so
 #: :func:`queue_errors` can tell the two apart.
 #:
-#: The two #680 lever cells are here, not in `ARMS`, because neither is startable today. Each
-#: reason is a fact about the tree or about this harness, not a preference:
+#: EMPTY, and the two #680 lever cells that used to be here are now RUN. Both reasons were
+#: resolved, and each is a fact about the tree rather than a preference:
 #:
-#: * `680-maxout` -- lever A (`JACK_MAX_OUTPUT_TOKENS`, MR !1883). The switch is NOT on main:
-#:   `git grep JACK_MAX_OUTPUT_TOKENS origin/main -- crates/jack-config/src/lib.rs` returns nothing
-#:   while that MR is open. A bench prefix is built from a pinned main sha, so an arm rendered from
-#:   main today would launch a binary that reads no such key -- the "armed but unreachable" cell
-#:   this directory exists to refuse.
-#: * `680-think` -- lever B (`JACK_THINK_POLICY=adaptive`, MR !1884, merged). Armable from main
-#:   today and still not startable, because its only witness is the REQUEST BODY: `max_tokens` on
-#:   every request, and `thinking: {"type": "disabled"}` on a continuation round
-#:   (crates/jack-provider/src/wire.rs, `body.insert("thinking"...)`). No value in `arms.EVIDENCE`
-#:   reads a body -- the terminal frame carries neither field, `--dump-tools` opens no transport,
-#:   and the debug sink prints `max_tokens` only on the output-cap RETRY line and never the round's
-#:   thinking mode. So it needs a scripted-gateway witness kind plus an ACTIVE record from a host
-#:   with a live endpoint (smoke.py `check_smoke`).
-PENDING: dict[str, str] = {
-    "680-maxout": "JACK_MAX_OUTPUT_TOKENS is not on main yet (MR !1883 open), so no main-built "
-                  "prefix can arm it -- queue this the moment that MR lands",
-    "680-think": "armable from main (MR !1884 merged) but unwitnessable by any arms.EVIDENCE kind: "
-                 "the only evidence is the request body, which nothing in this harness reads",
-}
+#: * `680-maxout` -- lever A (`JACK_MAX_OUTPUT_TOKENS`, MR !1883) is MERGED to main, so a pinned
+#:   main prefix arms it. It is in `QUEUE`.
+#: * `680-think` -- lever B (`JACK_THINK_POLICY=adaptive`, MR !1884) is merged, AND the missing
+#:   witness kind now exists: `wire_gateway.py` is a scripted Anthropic-Messages server that
+#:   records the request bodies, `arms.EVIDENCE` names it `"wire"`, and `smoke._judge_wire` reads
+#:   `max_tokens` and the per-round `thinking` mode off those bodies. It is in `QUEUE`.
+#:
+#: The entries are kept as a COMMENT rather than deleted so the next reader can tell "these were
+#: once blocked and are now runnable" from "these were never considered".
+#:
+#: Why the two lever cells are queued before #606 rather than after it: both spend ONE real
+#: `--print` turn per trial against a SCRIPTED gateway, so they cost a process but no model token,
+#: while #606 deliberately wastes 30 s of clock per trial to cross its steer's fire point. A queue
+#: that ran #606 first would leave the endpoint warm and busy for two sets that never touch it.
+#:
+#: (The two bullets that used to sit here said `680-maxout` was unlandable because the
+#: switch was not on main, and `680-think` was unwitnessable. Both are now false; the
+#: evidence for that is the two QUEUE entries above and `arms.EVIDENCE`'s `"wire"`.)
+PENDING: dict[str, str] = {}
 
 #: Sets that exist in `arms.ARMS` and are deliberately NOT in this queue. Same reason as PENDING in
 #: reverse: without this, a set added to `arms.py` would be silently unqueued, and a set already

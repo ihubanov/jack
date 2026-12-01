@@ -140,6 +140,45 @@ TOOL_DESC_CAP_BUDGET = "800"
 #: rather than as one that silently passes.
 TOOL_DESC_MARKER = "[description truncated at "
 
+#: #680 lever A: the provider output-token cap, off by default
+#: (`MAX_OUTPUT_TOKENS_KEYS` in crates/jack-config/src/lib.rs, read into `call_max_tokens` in
+#: crates/jack-core/src/agent.rs).
+#:
+#: Unset, empty, unparsable and `0` all keep `AgentConfig::DEFAULT_MAX_TOKENS` (`32_000`), so the
+#: OFF arm is `{}` -- absent, per rule 1. The witness is the REQUEST BODY and nothing else: the
+#: terminal frame carries no `max_tokens`, `--dump-tools` opens no transport, and the debug sink
+#: prints the cap only on the empty-capped RETRY line, never on an ordinary call. `wire_gateway.py`
+#: is the scripted server that records the bodies; `EVIDENCE["680-maxout"] == "wire"` says so.
+#:
+#: `28672` is not a number chosen here: it is the value the merged MR (!1883) derived from
+#: b2-control's USEFUL calls -- p99.9 24,622, maximum 27,188 tokens -- so every productive call
+#: fits under it and each runaway's first call is clipped. A different number would make this cell
+#: measure a budget nobody measured, and its result would be attributable to the budget rather than
+#: to the switch.
+MAX_OUTPUT_TOKENS_SWITCH = "JACK_MAX_OUTPUT_TOKENS"
+MAX_OUTPUT_TOKENS_CAP = "28672"
+
+#: The shipped default, restated so the OFF arm's reading is ASSERTED rather than assumed.
+#: `AgentConfig::DEFAULT_MAX_TOKENS` (crates/jack-core/src/agent.rs): the `32_000` the pinned
+#: gateway capture records. A default that drifts reds this gate by name instead of quietly
+#: comparing two arms that both moved.
+SHIPPED_MAX_TOKENS = 32_000
+
+#: #680 lever B: the per-round thinking policy, off by default
+#: (crates/jack-core/src/think_policy.rs, `THINK_POLICY_MODES` -- `adaptive` is the only value).
+#:
+#: Unset, empty or unrecognised resolves to `ThinkPolicy::Off`, which states NO per-round mode, so
+#: the OFF arm is `{}` and its requests carry no `thinking` field at all. The witness is again the
+#: request body: `adaptive` switches thinking OFF for a plain continuation round, and the wire
+#: states that as `thinking: {"type": "disabled"}` (crates/jack-provider/src/wire.rs).
+THINK_POLICY_SWITCH = "JACK_THINK_POLICY"
+THINK_POLICY_MODE = "adaptive"
+
+#: The exact object `adaptive` puts on a plain continuation round. Compared as a VALUE, not a
+#: substring: the policy can only ever emit this one disabled shape, and a rewording in the product
+#: must surface as a gate that stops recognising it rather than one that silently passes.
+THINKING_DISABLED = {"type": "disabled"}
+
 #: #721 phase 2: the kind-name fallback, off by default
 #: (crates/jack-core/src/reasoning.rs:234 `ENV_REASONING_DIRECTIVE_NAME_MAP`). It runs only when
 #: the letter parse found no label, so it can only ever move replies out of `malformed` into
@@ -212,6 +251,27 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
     "680": {
         "off": {},
         "cap": {TOOL_DESC_CAP_SWITCH: TOOL_DESC_CAP_BUDGET},
+    },
+    # #680 lever A (MR !1883, merged): the provider output-token cap. Two arms, one key. The
+    # capped arm is named `cap` for the same reason #680's is: this is a BUDGET, not an arming, and
+    # the OFF arm is the shipped `DEFAULT_MAX_TOKENS` because the key is absent.
+    #
+    # This set spends ONE real `-p` turn per arm, against `wire_gateway.py`'s scripted server --
+    # no model tokens, but a real binary, a real transport and a real request body, which is the
+    # only place `max_tokens` is legible at all. See `EVIDENCE`.
+    "680-maxout": {
+        "off": {},
+        "cap": {MAX_OUTPUT_TOKENS_SWITCH: MAX_OUTPUT_TOKENS_CAP},
+    },
+    # #680 lever B (MR !1884, merged): the per-round thinking policy. Two arms, one key.
+    #
+    # `adaptive` is the only accepted value, and its arming signature is a NEGATIVE one -- a
+    # continuation round whose request body says `thinking: {"type": "disabled"}` -- so the scripted
+    # gateway's first turn is a single tool call and its second closes the run, which guarantees the
+    # continuation shape `wants_thinking` switches thinking off for.
+    "680-think": {
+        "off": {},
+        "on": {THINK_POLICY_SWITCH: THINK_POLICY_MODE},
     },
     # #606: the budget steer, OFF vs armed. Both arms carry the injected `--timeout` (see
     # `STAGNATION_SWITCH`), so the pair's ONLY difference is the switch, exactly as rule 2
@@ -290,6 +350,10 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     # No third arm -- a second budget would answer "which budget", a different question from "did
     # the switch reach the surface", and this queue answers only the second.
     "680": (("off", "cap"),),
+    # #680 lever A: one pair, the capped provider budget against the shipped one.
+    "680-maxout": (("off", "cap"),),
+    # #680 lever B: one pair, the adaptive per-round policy against the shipped one.
+    "680-think": (("off", "on"),),
     # #606 is one pair: the budget steer against the shipped behaviour. Both arms declare the
     # same ceiling, so the pair is the switch and nothing else.
     "606": (("off", "on"),),
@@ -337,6 +401,13 @@ EVIDENCE: dict[str, str] = {
     "711": "frame",
     "640": "frame",
     "680": "surface",
+    # The two #680 lever cells are the ONLY sets whose switch is legible nowhere but the request
+    # body: `max_tokens` is a body field, and the per-round thinking mode is one too. The terminal
+    # frame carries neither, `--dump-tools` opens no transport, and the debug sink prints the cap
+    # only on the empty-capped RETRY line and never the round's thinking mode. `"wire"` is the value
+    # that says "judged from the bodies a scripted gateway recorded" (`wire_gateway.py`).
+    "680-maxout": "wire",
+    "680-think": "wire",
     "606": "marker",
     "592": "marker",
     "diag680": "diagnostic",
