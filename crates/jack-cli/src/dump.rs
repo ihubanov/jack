@@ -1088,7 +1088,16 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
         } => value,
         jack_tools::Outcome::Ok { data: None, .. } => Value::Array(Vec::new()),
         jack_tools::Outcome::Error { message } => {
-            eprintln!("error: local task board is broken, not empty: {message}");
+            // #691: a REFUSED configured node is not a broken local board. Under
+            // `TransportMode::Refused` every tool carries the refusal by design (#207 CASE B), so
+            // reporting "the local task board is broken" would name a fault that does not exist
+            // and send the operator to look at the wrong store.
+            if message.contains("refusing remote SAGE node") || message.contains("refusing SAGE node")
+            {
+                eprintln!("error: {message}");
+            } else {
+                eprintln!("error: local task board is broken, not empty: {message}");
+            }
             return ExitCode::from(2);
         }
         jack_tools::Outcome::Denied { reason } => {

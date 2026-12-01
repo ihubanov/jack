@@ -96,6 +96,15 @@ pub mod placement;
 mod client;
 mod hooks;
 mod http;
+// The OPT-IN remote managed SAGE node (#691, second blocker): a node that is not on this machine is
+// admitted only when the operator has pinned its TLS identity, and the pin is enforced on the data
+// channel itself. The default stays local-only -- `owns_url` still requires a live local sentinel.
+pub mod remote;
+// The throwaway TLS identity the pin tests handshake against. Compiled for this crate's own
+// tests and for `jack-cli`'s `CARGO_BIN_EXE` tests (via the `remote-testkit` feature), and
+// NEVER into a shipped binary -- a test key must not be able to arrive in a release.
+#[cfg(any(test, feature = "remote-testkit"))]
+pub mod testkit;
 mod request;
 mod response;
 // The SAGE memory-WRITE result classifier (#210, H-57), wired into the transport: every
