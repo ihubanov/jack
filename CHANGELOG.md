@@ -21,6 +21,15 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   the retry ceiling (`64000`) is no longer *lowered* on the one cap retry — the ceiling bounds the
   raise, and retrying with less room than the call that just failed was never the intent.
 
+  **The measured recommendation is `28672`.** On b2-control (1005 calls, 41 trials) the calls that
+  produced usable output have a p99.9 of 24,622 tokens and a maximum of 27,188, so 28,672 leaves
+  every productive call untouched — 0 of 1002 exceed it — while clipping the first call of each of
+  the three runaways (0.30% of calls, 8.3% of all output tokens, each spending exactly 32,000 on
+  hidden reasoning and returning no text) by 3,328 tokens. That is 9,984 tokens, 0.87% of corpus
+  output: smaller than the runaways' share because each was retried, and every retry finished
+  under the old cap (11,481 / 14,455 / 21,654), so a lower cap bounds the first call and cannot
+  starve the retry.
+
 - **`jack --version` now names the build, not just the version (#687).** It prints
   `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from
   the build environment — and the same value rides in the `stream-json` init frame's

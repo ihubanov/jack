@@ -208,6 +208,20 @@ impl AgentConfig {
     /// old `4096` a child's final turn spent the whole budget on thinking (15.4–15.9k chars) and
     /// returned zero text blocks, so its report never fit and the run could only be recovered by
     /// the report-back nudge.
+    ///
+    /// **#680 Lever A measured what a LOWER cap costs and saves** (b2-control: 1005 calls over 41
+    /// trials), so an operator choosing `JACK_MAX_OUTPUT_TOKENS` starts from data, not a guess. Of
+    /// the calls that produced usable output, p99.9 is 24,622 tokens and the LARGEST is 27,188.
+    /// The three runaway calls (0.30% of calls, 8.3% of all output tokens) each spent exactly
+    /// 32,000 on hidden reasoning and returned **no** text at all. A cap of 28,672 therefore
+    /// leaves every productive call untouched — 0 of 1002 exceed it — and clips each runaway's
+    /// first call by 3,328 tokens: 9,984 tokens, 0.87% of corpus output.
+    ///
+    /// That saving is far smaller than the runaways' headline share, and deliberately so. Each
+    /// runaway was RETRIED, and its retry finished at 11,481 / 14,455 / 21,654 tokens — all
+    /// *under* the old cap. A lower cap bounds the FIRST call only; it can never starve the retry,
+    /// which is what makes the recommendation safe as well as modest. The shipped default stays
+    /// 32,000: this is a number a deployment may declare, not a change to an undeclared one.
     pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
 }
 
