@@ -1494,6 +1494,12 @@ pub async fn run_interactive(
     // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
     // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
     agent_config.context_window = jack_core::dynmem::context_window_from_env();
+    // #680 Lever A: the output token cap, when the deployment declares it
+    // (`JACK_MAX_OUTPUT_TOKENS`); absent, the shipped `DEFAULT_MAX_TOKENS` stands. Resolved once
+    // here for the same reason the window is: it is the `max_tokens` sent on every request AND
+    // the reservation the fold's engagement ruler is computed against.
+    agent_config.max_tokens =
+        jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
     // #680 Lever B: the per-round thinking policy, when the deployment declares it
     // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
     // what it was before the policy existed. Resolved once per run, like the window above.

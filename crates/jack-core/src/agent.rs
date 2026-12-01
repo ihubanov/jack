@@ -215,6 +215,20 @@ impl AgentConfig {
     /// old `4096` a child's final turn spent the whole budget on thinking (15.4–15.9k chars) and
     /// returned zero text blocks, so its report never fit and the run could only be recovered by
     /// the report-back nudge.
+    ///
+    /// **#680 Lever A measured what a LOWER cap costs and saves** (b2-control: 1005 calls over 41
+    /// trials), so an operator choosing `JACK_MAX_OUTPUT_TOKENS` starts from data, not a guess. Of
+    /// the calls that produced usable output, p99.9 is 24,622 tokens and the LARGEST is 27,188.
+    /// The three runaway calls (0.30% of calls, 8.3% of all output tokens) each spent exactly
+    /// 32,000 on hidden reasoning and returned **no** text at all. A cap of 28,672 therefore
+    /// leaves every productive call untouched — 0 of 1002 exceed it — and clips each runaway's
+    /// first call by 3,328 tokens: 9,984 tokens, 0.87% of corpus output.
+    ///
+    /// That saving is far smaller than the runaways' headline share, and deliberately so. Each
+    /// runaway was RETRIED, and its retry finished at 11,481 / 14,455 / 21,654 tokens — all
+    /// *under* the old cap. A lower cap bounds the FIRST call only; it can never starve the retry,
+    /// which is what makes the recommendation safe as well as modest. The shipped default stays
+    /// 32,000: this is a number a deployment may declare, not a change to an undeclared one.
     pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
 }
 
@@ -5501,7 +5515,14 @@ impl Agent {
                 // number is a guaranteed second failure — it repeats the thinking and hits the
                 // same wall. Doubling is bounded by CAP_RETRY_MAX_TOKENS so a model that always
                 // over-thinks cannot turn the one retry into an unbounded spend.
-                let raised = call_max_tokens.saturating_mul(2).min(CAP_RETRY_MAX_TOKENS);
+                // The ceiling must never pull the retry BELOW what was just spent: with the
+                // shipped 32k cap the two are ordered (`64k > 32k`), but #680 Lever A lets a
+                // deployment declare a larger cap, and a bare `.min(64k)` would then LOWER the
+                // budget on the retry — re-asking the model with less room than the call that just
+                // failed. The ceiling bounds the RAISE, so it can never go under the current cap.
+                let raised = call_max_tokens
+                    .saturating_mul(2)
+                    .min(CAP_RETRY_MAX_TOKENS.max(call_max_tokens));
                 jack_provider::debug::log(&format!(
                     "empty-turn round={turns} stop_reason={} thinking_chars={} \
                      reasoning_tokens={} cause={cause} action=retry max_tokens={call_max_tokens} \
@@ -14837,6 +14858,56 @@ mod tests {
             run.verdict("stub-model").subtype(),
             "success",
             "the retry's answer still lands and is a real success"
+        );
+    }
+
+    /// #680 Lever A: a configured cap ABOVE the retry ceiling is never LOWERED on the retry.
+    ///
+    /// The ceiling exists to bound the RAISE, and with the shipped 32k default the two are ordered
+    /// so a bare `min` happens to be harmless. A deployment that declares `JACK_MAX_OUTPUT_TOKENS`
+    /// above `CAP_RETRY_MAX_TOKENS` makes them collide, and then `min` would answer the retry with
+    /// LESS room than the call that just failed — the one thing a cap retry must never do.
+    #[tokio::test]
+    async fn a_configured_cap_above_the_retry_ceiling_is_never_lowered_by_the_retry() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the answer the user was waiting for")),
+        );
+        // Twice the ceiling: a value the ceiling cannot bound without going backwards.
+        let configured = CAP_RETRY_MAX_TOKENS * 2;
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_tokens: configured,
+                ..Default::default()
+            },
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the retry answers");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "the first call and its one retry");
+        assert_eq!(
+            requests[0].max_tokens, configured,
+            "the first call carries the set cap"
+        );
+        assert_eq!(
+            requests[1].max_tokens, configured,
+            "the retry must not go BELOW the cap it is retrying: {} vs {}",
+            requests[1].max_tokens, requests[0].max_tokens
         );
     }
 

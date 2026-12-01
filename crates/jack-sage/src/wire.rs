@@ -1770,6 +1770,29 @@ impl HttpSageTransport {
         &self.config.endpoint
     }
 
+    /// **#733** — point this transport at the SAME node on a new address, in place.
+    ///
+    /// A managed node that is restarted comes back on a new port while this process keeps running,
+    /// so every later call must dial the new address instead of the dead one. The caller
+    /// (`jack-cli`) has already proved the new address is Jack's own by the #207 ownership check, so
+    /// this does no ownership test of its own — it only moves the dial target.
+    ///
+    /// `embed_endpoint` follows **only** when it was derived from the old node URL
+    /// ([`Self::embedder_configured`] false, the fresh-install shape). A dedicated embedder
+    /// (`JACK_EMBED_URL`) is an independent service addressed by its own knob and is deliberately
+    /// left alone: moving it to the node would silently repoint the semantic tier at a different
+    /// server.
+    ///
+    /// Everything else on this transport is carried over untouched — including the staged-write
+    /// buffer, the write fence and the applied-replacement record — because a re-attach must not
+    /// lose a record the turn already staged.
+    pub fn retarget(&mut self, endpoint: impl Into<String>) {
+        let old = std::mem::replace(&mut self.config.endpoint, endpoint.into());
+        if !self.config.embedder_configured && self.config.embed_endpoint == old {
+            self.config.embed_endpoint = self.config.endpoint.clone();
+        }
+    }
+
     /// The content of every record staged this turn, in submit order (#448).
     ///
     /// The harness matches these against the node's held rows at a verified turn end. It must be
