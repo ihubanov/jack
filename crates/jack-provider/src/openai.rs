@@ -1174,9 +1174,8 @@ impl Provider for OpenAiCompat {
         self.start(request, None, options)
     }
 
-    /// #680 Lever B: a round that both retries and states its own thinking mode — see
-    /// [`AnthropicWire::stream_attempt_with`]. Both knobs land in one encoder call so the two
-    /// cannot disagree about which round this is.
+    /// #680 Lever B: a round that both retries and states its own thinking mode. Both knobs land
+    /// in one encoder call so the two cannot disagree about which round this is.
     fn stream_attempt_with(
         &self,
         request: Request,
@@ -2107,7 +2106,7 @@ mod tests {
             .unwrap();
         let via_seam = seen.lock().unwrap().clone().expect("sent").body;
 
-        // The reference: the encoder called the way the pre-policy path called it.
+        // Baseline: the encoder called the way the pre-policy path called it.
         let reference = crate::openai::encode_request("http://127.0.0.1:8789", &request)
             .expect("encodes")
             .body;
