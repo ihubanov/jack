@@ -4,13 +4,17 @@
 WHY THIS EXISTS. On 2026-11-17 `main` broke TWICE in one night while every merge request looked
 green. Two different mechanisms, and only one of them is gateable here:
 
-  1. !1552 / `275e9712`. `msrv-floor` has an MR arm that prints `MSRV_TEST_MODE=compile` and then
-     `exit 0` — it COMPILES the test targets and never RUNS them. Its non-MR arm runs them. So the
-     merge request proved "these targets compile at rustc 1.86" and main proved "... and they pass",
-     and main is where the difference showed: job 250143 failed `144 passed; 1 failed` on
-     `gate12_a_tool_calling_turn_renders_whole_under_the_pane`. In the SAME main pipeline `test`
-     was green for the same tree, because the suite passes on the current toolchain and only fails
-     at the MSRV. The MR pipeline could not have seen it: no MR-side job executes at the MSRV.
+  1. !1552 / `275e9712`. `msrv-floor` HAD an MR arm that printed `MSRV_TEST_MODE=compile` and then
+     `exit 0` — it COMPILED the test targets and never RAN them, while its non-MR arm ran them. So
+     the merge request proved "these targets compile at rustc 1.86" and main proved "... and they
+     pass", and main is where the difference showed: job 250143 failed `144 passed; 1 failed` on
+     `gate12_a_tool_calling_turn_renders_whole_under_the_pane`. The MR pipeline could not have seen
+     it: no MR-side job executes at the MSRV.
+     THIS IS NOW HISTORY, and it is kept because it is the case this gate was built for. #309 made
+     `msrv-floor` compile-only on EVERY shape (so the asymmetry above no longer exists and its
+     `C` declaration is retired), and `c936fb74c` re-diagnosed `gate12` itself as a frame-read race
+     — the same sha passed in `feature-tui` 250148 — rather than a 1.86-only failure. The MECHANISM
+     this gate catches is unchanged and still live; only this instance of it was paid down.
 
   2. !1553 / `36b72db3`. Each MR compiled against its own base; `build` was green on MR pipeline
      10442 and failed on main 10447 with `error[E0063]: missing field reasoning_tokens`. !1552 added

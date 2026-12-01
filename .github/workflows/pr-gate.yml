@@ -276,52 +276,31 @@ jobs:
           rustc --version
           rustc --version | grep -q '1\.86' || { echo "msrv is not 1.86 — fix the toolchain pin"; exit 1; }
 
-      - name: build all seven feature sets PLAINLY at the floor
+      - name: build all seven feature sets PLAINLY at the floor, every target
         run: |
           set -eu
-          cargo build -p jack-cli
-          cargo build -p jack-cli     --features live-transport
-          cargo build -p jack-cli     --features tui
-          cargo build -p jack-sandbox --features linux-sandbox
-          cargo build -p jack-tools   --features webfetch
-          cargo build -p jack-tools   --features grep-tool
-          cargo build -p jack-mcp     --features remote-transport
-
-      - name: compile all seven sets' TEST TARGETS at the floor
-        run: |
-          set -eu
-          cargo test --no-run -p jack-cli
-          cargo test --no-run -p jack-cli     --features live-transport
-          cargo test --no-run -p jack-cli     --features tui
-          cargo test --no-run -p jack-sandbox --features linux-sandbox
-          cargo test --no-run -p jack-tools   --features webfetch
-          cargo test --no-run -p jack-tools   --features grep-tool
-          cargo test --no-run -p jack-mcp     --features remote-transport
+          # #309 (compile-only): `--all-targets` is what holds the TEST CODE to the floor (the #125
+          # guard — a `[dev-dependencies]` edge whose own `rust-version` exceeds 1.86 is resolved
+          # only when the test target is built). For these seven sets it compiles exactly what the
+          # separate `build` + `test --no-run` pair compiled (none of them declares a bench or an
+          # example), so one command per set states the same guard once instead of in two lists
+          # that can drift apart, and would pick up a future bench/example for free.
+          cargo build --all-targets -p jack-cli
+          cargo build --all-targets -p jack-cli     --features live-transport
+          cargo build --all-targets -p jack-cli     --features tui
+          cargo build --all-targets -p jack-sandbox --features linux-sandbox
+          cargo build --all-targets -p jack-tools   --features webfetch
+          cargo build --all-targets -p jack-tools   --features grep-tool
+          cargo build --all-targets -p jack-mcp     --features remote-transport
 
       - name: mode (what this run proved)
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "MSRV_TEST_MODE=compile — pull request."
-            echo "PROVED: all seven sets build at rustc 1.86, and their test targets COMPILE at 1.86"
-            echo "        (so a floor-incompatible TEST-ONLY dep still fails this job)."
-            echo "NOT PROVED HERE: that the seven suites PASS at 1.86 — the main-push arm of this"
-            echo "        job executes them, on the merged tree, moments later."
-          else
-            echo "MSRV_TEST_MODE=execute — ${{ github.event_name }}."
-            echo "PROVED: all seven sets build AND their suites execute at rustc 1.86."
-          fi
-
-      - name: execute the seven suites at the floor (main push / manual only)
-        if: github.event_name != 'pull_request'
-        run: |
-          set -eu
-          cargo test -p jack-cli
-          cargo test -p jack-cli     --features live-transport
-          cargo test -p jack-cli     --features tui
-          cargo test -p jack-sandbox --features linux-sandbox -- --nocapture
-          cargo test -p jack-tools   --features webfetch
-          cargo test -p jack-tools   --features grep-tool
-          cargo test -p jack-mcp     --features remote-transport
+          echo "MSRV_FLOOR_MODE=compile-only — ${{ github.event_name }}."
+          echo "PROVED: every target declared by all seven sets (lib, bins, unit + integration"
+          echo "        tests) COMPILES and LINKS at rustc 1.86."
+          echo "NOT PROVED HERE, by design (#309): that the suites PASS at 1.86. That is behaviour,"
+          echo "        proved by the stable-toolchain jobs on the same tree — no test in this repo"
+          echo "        is toolchain-conditional, so a floor run would re-answer the same question."
 
   # ---------------------------------------------------------------------------------------------
   # The seven feature-gated builds. One named job each, for the same reason GitLab has one row

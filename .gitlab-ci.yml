@@ -2076,11 +2076,13 @@ export-test-compile:
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
 # default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
 # #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
-# the floor and builds+test every feature set the declaration CLAIMS, PLAINLY (no
-# --ignore-rust-version) — so the README's "covers all seven feature sets" is RE-PROVEN on every
-# change, not a one-time hand measurement (#124). The declared NUMBER is operator-reserved; this
-# job enforces it. If a set cannot hold the floor, pin the offending dep or narrow the claim — do
-# not delete the set from the job.
+# the floor and BUILDS every feature set the declaration CLAIMS, PLAINLY (no
+# --ignore-rust-version) and with `--all-targets` so the TEST CODE is held to the floor too — so
+# the README's "covers all seven feature sets" is RE-PROVEN on every change, not a one-time hand
+# measurement (#124). The declared NUMBER is operator-reserved; this job enforces it. If a set
+# cannot hold the floor, pin the offending dep or narrow the claim — do not delete the set from
+# the job. It is COMPILE-ONLY by design (#309); the argument for that, and the stable job that
+# executes each of the seven suites instead, is stated at the `script:` below.
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
@@ -2145,17 +2147,25 @@ msrv-floor:
   #   * the runner-minute figures were recomputed over the last 20 pipelines: 1129.1 total, of which
   #     `msrv-floor` is 94.3 (8.4%) and `publish-surface` 3.4 (0.3%).
   #
-  # What an MR arm here would ADD is only the SECOND toolchain (1.86): `msrv-floor` averages ~1050 s
-  # per full run. Widening the MR arm to `crates/**/*` would put that long pole on essentially every
-  # code MR — the trade #309-B narrowed deliberately. A source change cannot move the floor, and the
-  # floor-breaking classes (manifest/lockfile/dependency) are in `.msrv-inputs`, which the MR arm
-  # already matches. So the residual risk is a SOURCE-level 1.86-only regression, which no
-  # `changes:` widening of this job fixes cheaply: it is the `compile` vs `execute` gap, not the
-  # trigger set.
+  # What an MR arm here would ADD is only the SECOND toolchain (1.86). That cost has just fallen a
+  # long way: the job is COMPILE-ONLY now (#309), so the ~1050 s figure it used to carry was
+  # overwhelmingly the suite EXECUTION this change removed (~21.6 min of a ~20.7 min job was test
+  # execution on job 247045; the seven feature builds were 2.13 min). What remains is a build of
+  # seven feature sets with `--all-targets`. Widening the MR arm to `crates/**/*` would still put
+  # that build on essentially every code MR, against a floor that a SOURCE edit cannot move — the
+  # floor is a property of the manifests and the dependency tree, and those are in `.msrv-inputs`,
+  # which the MR arm already matches.
   #
-  # That gap stays declared with its reason in `conformance/gates/ci-shape-parity/declared-gaps.txt`
-  # (`C msrv-floor`), so it is a reasoned trade-off rather than a silent one. If a 1.86-only source
-  # regression ever reaches an MR, add the wide arm here — but with that ~1050 s number in hand.
+  # So the residual risk is unchanged in kind and narrower in cost: a SOURCE-level 1.86-only
+  # regression (a std API newer than the floor used in a `.rs` file) is not caught pre-merge. It IS
+  # caught on the merged tree by the default-branch arm, at today's width, and it is caught there
+  # at a fraction of what it used to cost because the arm no longer re-executes the suites.
+  #
+  # NOTE the `C msrv-floor` declaration that used to sit in
+  # `conformance/gates/ci-shape-parity/declared-gaps.txt` is GONE, because the asymmetry it
+  # described is gone: there is no longer a `merge_request_event` guard that proves less than main,
+  # so this job is now IDENTICAL on the MR and main shapes and rule C has nothing to declare. That
+  # is the gate's own preference — a declaration is for a real asymmetry, not a permanent fixture.
   rules:
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -2168,126 +2178,87 @@ msrv-floor:
     # without recording what it checked is indistinguishable from one that never ran).
     - rustc --version
     - rustc --version | grep -q '1\.86' || { echo "msrv-floor image is not 1.86 — fix the image tag"; exit 1; }
-    # All SEVEN feature sets the declaration claims, built PLAINLY at the floor (#124):
-    - cargo build -p jack-cli                                          # default
-    - cargo build -p jack-cli     --features live-transport
-    - cargo build -p jack-cli     --features tui
-    - cargo build -p jack-sandbox --features linux-sandbox
-    - cargo build -p jack-tools   --features webfetch
-    - cargo build -p jack-tools   --features grep-tool
-    - cargo build -p jack-mcp     --features remote-transport          # the `mcp-remote` set
-    # ... and ALL SEVEN sets' TEST TARGETS COMPILED at the floor. On an MR pipeline that compile is
-    # the whole proof this job owes; the EXECUTION runs on every non-MR pipeline (default branch,
-    # tags, schedules). See the `MSRV_TEST_MODE` note below for the measurement behind that split.
+    # All SEVEN feature sets the declaration claims, built PLAINLY at the floor (#124), with EVERY
+    # TARGET COMPILED — test targets included. One command per set, not two.
     #
-    # `--no-run` and not a bare `cargo build`: the floor hazard #125 is a TEST-ONLY dependency whose
-    # own `rust-version` exceeds 1.86. That dep is a `[dev-dependencies]` edge, so it is resolved and
-    # linked only when the test target is built — `cargo build` would not see it at all and the guard
-    # would silently decay. Compiling the test target keeps the guard; executing it does not add to it.
-    - cargo test --no-run -p jack-cli                                  # default
-    - cargo test --no-run -p jack-cli     --features live-transport
-    - cargo test --no-run -p jack-cli     --features tui
-    - cargo test --no-run -p jack-sandbox --features linux-sandbox
-    - cargo test --no-run -p jack-tools   --features webfetch
-    - cargo test --no-run -p jack-tools   --features grep-tool
-    - cargo test --no-run -p jack-mcp     --features remote-transport
-    # MSRV_TEST_MODE (#309): EXECUTE the seven suites on every pipeline EXCEPT a merge request.
+    # #309 (compile-only): what this job OWES is "the code COMPILES on rustc 1.86, per feature set".
+    # `--all-targets` is what makes that claim true for the TEST code as well as the product: it
+    # compiles every target the manifest declares, unit and integration tests included, so the
+    # floor hazard #125 — a TEST-ONLY dependency whose own `rust-version` exceeds 1.86, a
+    # `[dev-dependencies]` edge resolved only when the test target is built — still fails here.
     #
-    # Measured on job 234711 / pipeline 10053 (33.11 min, green). The seven `cargo build`s took
-    # 1.41 min total; the seven `cargo test`s took 21.58 min, of which the compile was ~26s and the
-    # rest was EXECUTION. The cause is that `cargo test -p jack-cli` runs all 39 test binaries in
-    # full on each of its three feature invocations — 444, then 616, then 793 tests (1,853 test runs,
-    # 219.7 / 254.6 / 758.0 s), overwhelmingly the same binaries re-run for the same source. The
-    # suite's verdict is a property of the TREE, so an MR that re-executes it at 1.86 is re-answering
-    # a question the merged tree answers again on main moments later — while every MR author waits.
+    # HONEST SCOPE OF THE WIDENING: for the seven sets this job names, `--all-targets` compiles
+    # exactly the targets `cargo build` + `cargo test --no-run` compiled between them (jack-cli:
+    # bin + tests; jack-sandbox, jack-tools: lib + bin + tests; jack-mcp: lib). None of the seven
+    # declares a bench or an example (checked with `cargo metadata`: the only example in the
+    # workspace is jack-dynmem's `open_store`, and jack-dynmem is not one of the seven). So the
+    # change is NOT "wider"; it is the SAME guard stated ONCE instead of in two lists that could
+    # drift apart, in half the commands — and it picks up a future bench/example for free where
+    # `cargo test --no-run` alone would not.
     #
-    # What is NOT dropped: the floor itself. All seven sets build at 1.85-refusing 1.86 on every
-    # pipeline, and their test targets compile at 1.86 on every pipeline. What MR pipelines stop
-    # paying for is re-RUNNING a suite already run at the floor on the merged tree.
+    # Why `build --all-targets` and not `check --all-targets`: `check` stops before codegen and
+    # linking, so it would prove the tree TYPE-CHECKS rather than BUILDS. The declared promise
+    # (README, `rust-version`) is a toolchain a user can BUILD on, so the stronger verb is the
+    # honest one. Execution is a separate question, and it is answered below.
+    #
+    # EXECUTION IS DELIBERATELY NOT PART OF THIS JOB (#309). Running the suites at 1.86 re-proves
+    # behaviour the STABLE jobs already prove on the same tree, unless a test exercises a toolchain
+    # DIFFERENCE — and none does: no test in the tree carries a `cfg(version)`/`rustc_version` gate
+    # (grep is empty; the 1.86/1.87 mentions in `crates/**` are comments), so no test can assert a
+    # 1.86-vs-stable divergence. Which stable job runs each suite is recorded here, because
+    # "someone else runs it" is exactly the claim that decays silently:
+    #   * jack-cli default        — `test` (`cargo test --workspace --features jack-tui/tui`)
+    #   * jack-cli live-transport — `feature-live-transport` (full, sharded, `--verify`-checked)
+    #   * jack-cli tui            — `feature-tui`: `--test tui_pty` (145-gate floor) AND
+    #                               `--test interactive_startup`, added in this change for the reason
+    #                               given there — before it, those two gates had NO stable job
+    #   * jack-sandbox linux-sandbox — `feature-linux-sandbox` (build + `--nocapture` suite)
+    #   * jack-tools webfetch / grep-tool — `feature-webfetch` / `feature-grep-tool`
+    #   * jack-mcp remote-transport      — `feature-mcp-remote`
+    # The incident that motivated the execute arm does not survive re-reading. It was !1552 /
+    # `275e9712`, where `gate12_a_tool_calling_turn_renders_whole_under_the_pane` failed in this
+    # job (250143) while passing in `feature-tui` (250148) on the SAME sha — which was read as
+    # "only the MSRV sees it". Commit `c936fb74c` re-diagnosed it: the `expand` await at :2189
+    # succeeded and the failure was a later read of a footer captured as a bare rule, because the
+    # spinner owns the footer row until the turn ends (#358) — so grading one frame and asserting
+    # on another is a RACE, not a toolchain difference. Every msrv-floor execution failure on
+    # record is of that shape (p6657/100533 a node-start timeout that `test` passed on the same
+    # commit; p8299/155937 an `embed_tier_wiring` port race; 76722 a `fork`-window
+    # `ExecutableFileBusy`), so the execute arm was a flake source at ~21.6 min a run, not a signal
+    # source. Removed here with the `MSRV_TEST_MODE` split and the `lt ⊆ tui` scope guard that
+    # existed only to ration that execution (see `ops/msrv-floor-test-scope.py`, now uncalled).
+    - cargo build --all-targets -p jack-cli                             # default
+    - cargo build --all-targets -p jack-cli     --features live-transport
+    - cargo build --all-targets -p jack-cli     --features tui
+    - cargo build --all-targets -p jack-sandbox --features linux-sandbox
+    - cargo build --all-targets -p jack-tools   --features webfetch
+    - cargo build --all-targets -p jack-tools   --features grep-tool
+    - cargo build --all-targets -p jack-mcp     --features remote-transport   # the `mcp-remote` set
+    # Say what this run PROVED, in the trace. A job whose scope was narrowed must not leave the
+    # reader to infer the narrowing from an absent line (#111's "invisible assertion" class).
     - |
-      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        echo "MSRV_TEST_MODE=compile — merge-request pipeline."
-        echo "PROVED here: all seven sets build at rustc 1.86, and their test targets COMPILE at 1.86"
-        echo "            (so a floor-incompatible TEST-ONLY dep still fails this job)."
-        echo "NOT PROVED here: that the seven suites PASS at 1.86. That is proved on the merged tree by"
-        echo "            the default-branch and tag arms of this same job, which do execute them."
-      else
-        echo "MSRV_TEST_MODE=execute — non-MR pipeline ($CI_PIPELINE_SOURCE)."
-        echo "PROVED here: all seven sets build AND their suites execute at rustc 1.86."
-      fi
-    # #570 — PROVE THE GUARD'S CONTRACT ON EVERY MR PIPELINE, not only on main.
+      echo "MSRV_FLOOR_MODE=compile-only — all seven sets, --all-targets, at rustc 1.86."
+      echo "PROVED here: every target of all seven sets (lib, bins, unit + integration tests,"
+      echo "            benches, examples) COMPILES and LINKS at the declared floor."
+      echo "NOT PROVED here, by design (#309): that the suites PASS at 1.86. That is behaviour,"
+      echo "            proved by the stable-toolchain jobs on the same tree; see the note above."
+    # #309 (compile-only): the execute arm and its `MSRV_TEST_MODE` split are GONE. Running the
+    # suites at 1.86 re-proved behaviour the stable jobs prove on the same tree (no test in this
+    # repo is toolchain-conditional — see the note above), and every execution failure on record
+    # was a race (same sha passing in another job), so the arm was a flake source at ~21.6 min a
+    # run. The floor itself is untouched: all seven sets COMPILE with `--all-targets` above,
+    # plainly, on every pipeline that creates this job.
     #
-    # `--self-test` needs no cargo and costs seconds, so it runs BEFORE the MR early-exit below.
-    # It used to sit after it, which meant the guard never executed on the pipeline that APPROVED
-    # the change: MR pipeline 10371 / job 247350 was green in 401 s having run neither
-    # `--self-test` nor `--verify` (0 occurrences of either in its trace). A gate that cannot fail
-    # in review is not a gate — and that is how !1531 merged a reader that could not read its own
-    # run.
-    - python3 ops/msrv-floor-test-scope.py --self-test
-    - |
-      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-        exit 0
-      fi
-    # #570: a feature-INDEPENDENT test target runs ONCE, not three times.
+    # The guard this arm needed is gone with it: `ops/msrv-floor-test-scope.py` existed ONLY to
+    # ration the three `cargo test` passes (`lt ⊆ tui`, #570) and its committed name baseline
+    # `conformance/fixtures/ci/msrv-floor-test-names.json` existed only to check that rationing.
+    # Both are deleted in this change rather than left behind uncalled — an uncalled guard is the
+    # "gate nobody executes" shape this repo keeps clearing (#188/#330).
     #
-    # Traced on job 247045 / pipeline 10363 (main, green): this job is 20.74 min, of which
-    # **15.44 min is test EXECUTION** and only 2.13 min is compiling all seven feature sets —
-    # the cost is not the build and not the executor. The three `cargo test -p jack-cli` passes
-    # re-run many targets whose test-NAME set is identical in all three, for the same tree.
-    #
-    # Measured by name, not by count (a count comparison is the vacuous-pass shape #578 exists to
-    # stop): default 458 ⊂ live-transport 632 ⊂ tui 812 (target,test) result-lines, and 22 targets
-    # report an IDENTICAL name set in all three passes. Skipping those in the `live-transport`
-    # pass alone saves 426.5 s / 7.11 min of the job with 0 names lost.
-    #
-    # Why this is safe and stays safe:
-    #   * `default` and `tui` run IN FULL. `default` is the only pass that compiles the
-    #     `#[cfg(not(feature = ...))]` arms in src/main.rs, and `tui` is a strict superset.
-    #   * Which targets the `live-transport` pass keeps is derived from SOURCE
-    #     (`--emit-cargo-args`), not from a hardcoded list: a file whose `cfg(...)` names a
-    #     feature is dependent; one that does not is skipped there because `default` already ran
-    #     it. A new test file is therefore NOT silently dropped — if it mentions a feature it is
-    #     dependent and runs, and if it does not, the trace check below still demands its names.
-    #   * `--verify` reads every pass's trace and REFUSES unless each skipped target reported its
-    #     names in a pass that ran, AND every name recorded in the committed baseline is still
-    #     reported. Deleting a test therefore requires updating the baseline in the same commit:
-    #     removal stays a decision, never a side effect of this optimisation.
-    #
-    # PROVE THE GUARD FIRES FIRST (§6.4.1): the self-test seeds a skipped target that reported no
-    # name and REQUIRES a refusal, then requires a correct run to be accepted, then requires the
-    # collapsed `|`-block shape to be read rather than discarded (#570). It runs EARLY, above the
-    # MR early-exit, so this contract is exercised on review pipelines too. A guard only ever seen
-    # to pass is a claim, not a gate.
-    - |
-      set -o pipefail
-      # `default` — FULL. Nothing may be skipped here.
-      # `### pass:` is the parser's pass boundary. It is emitted INSIDE the `|` block so it lands
-      # in the log even though GitLab collapses the block to `# collapsed multi-line command`,
-      # which means splitting no longer depends on GitLab's command echo (#570).
-      echo "### pass: default"
-      cargo test -p jack-cli 2>&1 | tee target/msrv-default.trace
-    - |
-      set -o pipefail
-      # `live-transport` — only the targets whose test set can actually differ under this feature.
-      echo "### pass: live-transport"
-      cargo test -p jack-cli --features live-transport \
-        $(python3 ops/msrv-floor-test-scope.py --emit-cargo-args) \
-        2>&1 | tee target/msrv-lt.trace
-    - |
-      set -o pipefail
-      # `tui` — FULL. Implies live-transport; its set is the superset the two above are checked in.
-      echo "### pass: tui"
-      cargo test -p jack-cli --features tui 2>&1 | tee target/msrv-tui.trace
-    - |
-      python3 ops/msrv-floor-test-scope.py --verify \
-        --trace target/msrv-default.trace \
-        --trace target/msrv-lt.trace \
-        --trace target/msrv-tui.trace \
-        --baseline conformance/fixtures/ci/msrv-floor-test-names.json
-    - cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
-    - cargo test  -p jack-tools   --features webfetch
-    - cargo test  -p jack-tools   --features grep-tool
-    - cargo test  -p jack-mcp     --features remote-transport
+    # Nothing that was EXECUTED only here is lost: the two tui-gated gates that had no stable job
+    # (`tests/interactive_startup.rs`) are added to `feature-tui`, which is where the rest of the
+    # tui surface's stable coverage already lives. Every other set was already executed by a named
+    # stable job, listed in the note above the builds.
 
 # MSRV TIGHTNESS (#117). msrv-floor proves the declared floor (1.86) builds PLAINLY; this proves
 # 1.86 is also the MINIMUM on the SAME notion: a plain build one below (1.85) must NOT satisfy the
@@ -2531,11 +2502,12 @@ squire-stub-gate:
 
 # #661 suspect 1: how much of each request a server-side prefix cache could reuse, turn to turn.
 # Separate from `msrv-floor` on purpose. Two reasons, both about the numbers being USABLE:
-#   1. `msrv-floor` runs `cargo test -p jack-cli` WITHOUT `--nocapture`, so libtest swallows the
-#      table and the measurement never appears in any job log. A measurement nobody can read is
-#      not a measurement, and quoting it from an artifact we cannot see is how a number gets made
-#      up rather than observed.
-#   2. so a red here names the cache question instead of a 30-minute three-pass suite.
+#   1. `msrv-floor` is COMPILE-ONLY since #309 — it never executes this suite at all, so the table
+#      would not appear in its log for the older reason (libtest swallowing a passing test's
+#      stdout without `--nocapture`) but for the plainer one that there is no run to capture.
+#      A measurement nobody can read is not a measurement, and quoting it from an artifact we
+#      cannot see is how a number gets made up rather than observed.
+#   2. so a red here names the cache question instead of a three-pass suite.
 # It drives the SHIPPED binary through `CARGO_BIN_EXE_jack`, so the binary is asserted present: a
 # harness-only green would measure nothing, the same refusal `squire-stub-gate` makes and for the
 # same reason (§6.4.1).
@@ -2694,9 +2666,11 @@ feature-grep-tool:
 # #233 — the REAL-PTY TUI gates live in jack-cli's integration test `tests/tui_pty.rs`, behind the
 # SAME `tui` feature. They drive the shipped binary through forkpty (rendered bytes, arrow-key bytes),
 # which no unit run can see. Run them HERE so an MR touching the TUI gets pre-merge pty coverage.
-# (`msrv-floor` also runs them — `cargo test -p jack-cli --features tui` — so `main` is guaranteed at
-# the floor; this job is the MR-time gate, not a replacement. The rule therefore fires on jack-cli
-# changes too: the pty gate's INPUT is `crates/jack-cli/**/*`, not just `crates/jack-tui/**/*`.)
+# This job is now their ONLY home: `msrv-floor` used to run `cargo test -p jack-cli --features tui`
+# as a backstop, and #309 made that job compile-only, so nothing else executes them. The rule
+# therefore fires on jack-cli changes too: the pty gate's INPUT is `crates/jack-cli/**/*`, not just
+# `crates/jack-tui/**/*`. The same job also runs `tests/interactive_startup.rs`, which the removed
+# MSRV execute arm was the only other runner of (#309).
 feature-tui:
   extends: .cargo-job
   stage: test
@@ -2783,6 +2757,29 @@ feature-tui:
         bash ops/tui-pty-skip-report.sh --self-test
         bash ops/tui-pty-skip-report.sh "$log"
         rm -f "$log"
+        # #309: `tests/interactive_startup.rs` is the OTHER file-level `#![cfg(feature = "tui")]`
+        # target in jack-cli, and until this change NOTHING on the stable toolchain ran it: `test`
+        # passes `--features jack-tui/tui` (jack-tui's feature, not jack-cli's), and this job ran
+        # only `--test tui_pty`. Its two gates therefore executed ONLY in `msrv-floor`'s
+        # non-MR execute arm, which #309 removed — so they are wired HERE rather than dropped
+        # silently. Same shape of proof as the pty gates: `--features tui` is required (without it
+        # the target compiles to ZERO tests and passes vacuously), the run is teed, and a summary
+        # is REQUIRED so a cfg drift cannot read as green.
+        set -o pipefail
+        log2=$(mktemp)
+        cargo test -p jack-cli --features tui --test interactive_startup 2>&1 | tee "$log2"
+        s2=$(grep -E '^test result:' "$log2" | tail -1 || true)
+        if [ -z "$s2" ]; then
+          echo "SELFTEST/RED: no 'test result:' summary — interactive_startup ran NOTHING (#330)"
+          rm -f "$log2"; exit 1
+        fi
+        n2=$(printf '%s\n' "$s2" | sed -nE 's/.* ([0-9]+) passed.*/\1/p'); n2=${n2:-0}
+        if [ "$n2" -lt 2 ]; then
+          echo "interactive_startup: only $n2 gate(s) passed, expected 2 (#128/#309)"
+          rm -f "$log2"; exit 1
+        fi
+        echo "interactive_startup: $n2 gates PASSED (run summary, not --list)"
+        rm -f "$log2"
       else
         echo "tui feature not declared yet — skipping"
       fi

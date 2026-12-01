@@ -1229,61 +1229,26 @@ jobs:
           set -e
           rustc --version
           rustc --version | grep -q '1\.86' || { echo "msrv-floor image is not 1.86 — fix the image tag"; exit 1; }
-          cargo build -p jack-cli
-          cargo build -p jack-cli     --features live-transport
-          cargo build -p jack-cli     --features tui
-          cargo build -p jack-sandbox --features linux-sandbox
-          cargo build -p jack-tools   --features webfetch
-          cargo build -p jack-tools   --features grep-tool
-          cargo build -p jack-mcp     --features remote-transport
-          cargo test --no-run -p jack-cli
-          cargo test --no-run -p jack-cli     --features live-transport
-          cargo test --no-run -p jack-cli     --features tui
-          cargo test --no-run -p jack-sandbox --features linux-sandbox
-          cargo test --no-run -p jack-tools   --features webfetch
-          cargo test --no-run -p jack-tools   --features grep-tool
-          cargo test --no-run -p jack-mcp     --features remote-transport
-          if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-            echo "MSRV_TEST_MODE=compile — merge-request pipeline."
-            echo "PROVED here: all seven sets build at rustc 1.86, and their test targets COMPILE at 1.86"
-            echo "            (so a floor-incompatible TEST-ONLY dep still fails this job)."
-            echo "NOT PROVED here: that the seven suites PASS at 1.86. That is proved on the merged tree by"
-            echo "            the default-branch and tag arms of this same job, which do execute them."
-          else
-            echo "MSRV_TEST_MODE=execute — non-MR pipeline ($CI_PIPELINE_SOURCE)."
-            echo "PROVED here: all seven sets build AND their suites execute at rustc 1.86."
-          fi
-          python3 ops/msrv-floor-test-scope.py --self-test
-          if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
-            exit 0
-          fi
-          set -o pipefail
-          # `default` — FULL. Nothing may be skipped here.
-          # `### pass:` is the parser's pass boundary. It is emitted INSIDE the `|` block so it lands
-          # in the log even though GitLab collapses the block to `# collapsed multi-line command`,
-          # which means splitting no longer depends on GitLab's command echo (#570).
-          echo "### pass: default"
-          cargo test -p jack-cli 2>&1 | tee target/msrv-default.trace
-          set -o pipefail
-          # `live-transport` — only the targets whose test set can actually differ under this feature.
-          echo "### pass: live-transport"
-          read -r -a scope <<< "$(python3 ops/msrv-floor-test-scope.py --emit-cargo-args)"
-          cargo test -p jack-cli --features live-transport \
-            "${scope[@]}" \
-            2>&1 | tee target/msrv-lt.trace
-          set -o pipefail
-          # `tui` — FULL. Implies live-transport; its set is the superset the two above are checked in.
-          echo "### pass: tui"
-          cargo test -p jack-cli --features tui 2>&1 | tee target/msrv-tui.trace
-          python3 ops/msrv-floor-test-scope.py --verify \
-            --trace target/msrv-default.trace \
-            --trace target/msrv-lt.trace \
-            --trace target/msrv-tui.trace \
-            --baseline conformance/fixtures/ci/msrv-floor-test-names.json
-          cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
-          cargo test  -p jack-tools   --features webfetch
-          cargo test  -p jack-tools   --features grep-tool
-          cargo test  -p jack-mcp     --features remote-transport
+          # #309 (compile-only): one `build --all-targets` per set, not `build` + `test --no-run`.
+          # `--all-targets` holds the TEST CODE to the floor (the #125 test-only-dependency guard)
+          # in ONE command instead of two lists that can drift apart. For these seven sets it
+          # compiles exactly what the pair compiled (no bench or example is declared here), and it
+          # would pick up a future bench/example for free. Execution is a behaviour proof the
+          # stable jobs already own; see the GitLab `msrv-floor` note for the argument, the
+          # per-suite stable-job map, and the `gate12` race re-diagnosis (`c936fb74c`) that retired
+          # the execute arm.
+          cargo build --all-targets -p jack-cli
+          cargo build --all-targets -p jack-cli     --features live-transport
+          cargo build --all-targets -p jack-cli     --features tui
+          cargo build --all-targets -p jack-sandbox --features linux-sandbox
+          cargo build --all-targets -p jack-tools   --features webfetch
+          cargo build --all-targets -p jack-tools   --features grep-tool
+          cargo build --all-targets -p jack-mcp     --features remote-transport
+          echo "MSRV_FLOOR_MODE=compile-only — all seven sets, --all-targets, at rustc 1.86."
+          echo "PROVED here: every target declared by all seven sets (lib, bins, unit + integration"
+          echo "            tests) COMPILES and LINKS at the declared floor."
+          echo "NOT PROVED here, by design (#309): that the suites PASS at 1.86. That is behaviour,"
+          echo "            proved by the stable-toolchain jobs on the same tree."
       - name: cache .cargo/registry + target (GitLab default cache)
         uses: actions/cache@v4
         with:
@@ -1685,6 +1650,29 @@ jobs:
             bash ops/tui-pty-skip-report.sh --self-test
             bash ops/tui-pty-skip-report.sh "$log"
             rm -f "$log"
+            # #309: `tests/interactive_startup.rs` is the OTHER file-level `#![cfg(feature = "tui")]`
+            # target in jack-cli, and until this change NOTHING on the stable toolchain ran it:
+            # `test` passes `--features jack-tui/tui` (jack-tui's feature, not jack-cli's), and this
+            # job ran only `--test tui_pty`. Its two gates therefore executed ONLY in `msrv-floor`'s
+            # non-MR execute arm, which #309 removed — so they are wired HERE rather than dropped
+            # silently. Same proof shape as the pty gates: `--features tui` is required (without it
+            # the target compiles to ZERO tests and passes vacuously), the run is teed, and a
+            # summary is REQUIRED so a cfg drift cannot read as green.
+            set -o pipefail
+            log2=$(mktemp)
+            cargo test -p jack-cli --features tui --test interactive_startup 2>&1 | tee "$log2"
+            s2=$(grep -E '^test result:' "$log2" | tail -1 || true)
+            if [ -z "$s2" ]; then
+              echo "SELFTEST/RED: no 'test result:' summary — interactive_startup ran NOTHING (#330)"
+              rm -f "$log2"; exit 1
+            fi
+            n2=$(printf '%s\n' "$s2" | sed -nE 's/.* ([0-9]+) passed.*/\1/p'); n2=${n2:-0}
+            if [ "$n2" -lt 2 ]; then
+              echo "interactive_startup: only $n2 gate(s) passed, expected 2 (#128/#309)"
+              rm -f "$log2"; exit 1
+            fi
+            echo "interactive_startup: $n2 gates PASSED (run summary, not --list)"
+            rm -f "$log2"
           else
             echo "tui feature not declared yet — skipping"
           fi
