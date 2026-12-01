@@ -527,7 +527,7 @@ pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 /// continuations that follow a single successful tool result — and leaves it ON everywhere else
 /// (the first round, after any failure, after a user or meta message, after a round that planned).
 ///
-/// It is a **cost** lever: measured over b2-control's passing trials, that OFF class is 69.0% of
+/// It is a **cost** lever: measured over b2-control's passing trials, that OFF class is 69.1% of
 /// rounds and 70.2% of output tokens. It is a separate switch from `JACK_THINKING` because the two
 /// answer different questions — `JACK_THINKING` is the session-wide mode, this decides one round at
 /// a time — and a deployment must be able to run the A/B without also touching the arm that sets

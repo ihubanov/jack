@@ -4,7 +4,7 @@
 //! least justify it are the plain continuations: a round that follows *one successful* tool result
 //! has nothing new to reason about — the result is already in hand and the next move is mechanical.
 //! Measured over the 37 passing trials of b2-control (1288 rounds, 1,372,709 output tokens),
-//! **69.0% of rounds and 70.2% of output tokens** fall in that class.
+//! **69.1% of rounds and 70.2% of output tokens** fall in that class.
 //!
 //! So the policy keeps thinking ON where it earns its keep and turns it OFF where it does not:
 //!
@@ -31,13 +31,14 @@
 //! for the one shape it was measured on, and that shape is narrow by construction: every block of
 //! the trailing message is a single non-error `ToolResult` and nothing else.
 
+// The env chain for the per-round thinking policy: ONE name, Jack's own, declared in
+// `jack-config` beside every other env key so the `JACK_`-only chain test covers it. A second
+// copy here would let the two drift — and the self-map showed both.
+use jack_config::THINK_POLICY_KEYS;
 use jack_provider::{ContentBlock, Message, Role};
 
 /// The policy names accepted by `JACK_THINK_POLICY`, in resolution order.
 pub const THINK_POLICY_MODES: &[&str] = &["adaptive"];
-
-/// The env chain for the per-round thinking policy. One name, Jack's own.
-pub const THINK_POLICY_KEYS: &[&str] = &["JACK_THINK_POLICY"];
 
 /// How a run decides each round's thinking mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
