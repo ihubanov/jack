@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.25.13
-SAGE_SHA=3167b816444b10d19328063e2925d34699ea3441
+SAGE_TAG=v11.25.14
+SAGE_SHA=be34e4347b499cf71126503136ae756cf7aa2420
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-11-26
-SAGE_PIN_PREVIOUS=v11.25.12 (c0cdc2158a1b12f8c6f22fb9bada5c667b7d274b) — a plain patch on the same packed-vector format, so no repack: a text query with no searchable term now matches nothing instead of failing, and recall stops on a cancelled caller instead of returning a cut-short vector scan as complete (upstream PRs #580, #581)
+SAGE_PINNED_AT=2026-12-01
+SAGE_PIN_PREVIOUS=v11.25.13 (3167b816444b10d19328063e2925d34699ea3441) — recall stops app-v23 admission checks once the page is full, which upstream's release body reports as ~4x faster hybrid recall (upstream PR #586, no flag); it also adds a dormant invocation-scoped content-authority seam (#584, #585) and serializes PostgreSQL taint-mirror schema startup (#587). The release body names no embedding-format migration, so no repack is expected — but that is the release body's silence, not a verified absence, so the #695 pre-upgrade snapshot still fires and is the safeguard: the recorded sentinel (v11.25.13) differs from the incoming tag, which is what `needs_snapshot` keys on.
