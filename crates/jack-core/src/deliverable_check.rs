@@ -760,7 +760,8 @@ mod tests {
         // And an abbreviation is never a deliverable in its own right: `e.g` passes the
         // dot-token test but carries no known extension, so the closed extension list refuses it
         // before any clause bound is consulted.
-        let task = TaskDeliverables::from_text("Save a sample, e.g. a row of the table, for review.");
+        let task =
+            TaskDeliverables::from_text("Save a sample, e.g. a row of the table, for review.");
         assert!(
             !task
                 .items

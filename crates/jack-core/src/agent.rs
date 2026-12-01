@@ -8323,9 +8323,7 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> bool {
         let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
-            self.config.dispatch.headless
-                && !*reentered
-                && !crate::verify::is_handoff_turn(used)
+            self.config.dispatch.headless && !*reentered && !crate::verify::is_handoff_turn(used)
         }) else {
             return false;
         };
