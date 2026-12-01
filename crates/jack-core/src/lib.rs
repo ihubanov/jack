@@ -184,6 +184,11 @@ pub mod lesson_embed;
 pub mod transcript_dense;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
+// #680 W1: the repeat nudge — a call re-issued identically with no edit or write since its last
+// run is annotated with what it answered the first time. Never blocks the call. Default OFF
+// (`JACK_REPEAT_NUDGE`), because the arm measured 46 of 50 such repeats SUCCEEDING, which is
+// exactly why the errors-based stall detector never saw them.
+pub mod repeat_nudge;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.

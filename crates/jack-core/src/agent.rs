@@ -2871,6 +2871,13 @@ pub struct Agent {
     /// outlives a run and a count carried across prompts would end the next run over the
     /// previous one's work. Armed by [`Self::with_stall_terminate`] or by its own switch.
     stall_terminate: crate::stall_terminate::TerminateSettings,
+    /// #680 W1: the repeat nudge's switch. `RepeatNudgeSettings::install_default()` is OFF, so a
+    /// constructed agent behaves exactly as it did before the arm existed. The MEMORY of what was
+    /// run is PER RUN and lives as a local of [`Self::run_with_inner`], for the same reason the
+    /// stall ruler does: this agent outlives a run, and a memory carried across prompts would
+    /// annotate the next prompt's first call with the previous prompt's result. Armed by
+    /// [`Self::with_repeat_nudge`] or by its own switch (`JACK_REPEAT_NUDGE`).
+    repeat_nudge: crate::repeat_nudge::RepeatNudgeSettings,
     /// #611 Stage 2: the persisted graph the split reads its frontier from. `None` keeps every
     /// pre-#611 path byte-identical — a graph is optional because Stage 1's production journal is
     /// still being wired, and a planner over no graph must decide nothing rather than invent a
@@ -3237,6 +3244,9 @@ impl Agent {
             // #680: OFF unless the operator armed it (`JACK_STALL_TERMINATE`). Ending a run that
             // would have finished loses a pass, so the default is the control arm.
             stall_terminate: crate::stall_terminate::TerminateSettings::from_env(),
+            // #680 W1: OFF unless the operator armed it (`JACK_REPEAT_NUDGE`). The arm only
+            // annotates a repeat, so the default is the control arm — the run that says nothing.
+            repeat_nudge: crate::repeat_nudge::RepeatNudgeSettings::from_env(),
             graph_journal: None,
             graph_execute: None,
             graph_claims: None,
@@ -3428,6 +3438,17 @@ impl Agent {
         settings: crate::stall_terminate::TerminateSettings,
     ) -> Self {
         self.stall_terminate = settings;
+        self
+    }
+
+    /// #680 W1: arm (or disarm) the repeat nudge.
+    ///
+    /// The switch is otherwise read from the environment inside [`Agent::new`]; this builder is
+    /// what lets a test arm the arm WITHOUT mutating the process environment — the same reason
+    /// [`Self::with_stall_terminate`] exists, and the reason the armed path is testable at all.
+    #[must_use]
+    pub fn with_repeat_nudge(mut self, settings: crate::repeat_nudge::RepeatNudgeSettings) -> Self {
+        self.repeat_nudge = settings;
         self
     }
 
@@ -4657,6 +4678,11 @@ impl Agent {
         // OUTCOME is gated inside `observe_round`, which returns `Progressing` when disarmed.
         let mut stall_failed_before: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // #680 W1: the repeat nudge's memory, PER RUN for the same reason the stall ruler is — this
+        // agent outlives a run, and a memory carried across prompts would annotate the next
+        // prompt's first call with the previous prompt's result. Disarmed it records nothing and
+        // every `observe` answers `None`, so an install that sets nothing is byte-identical.
+        let mut repeat_tracker = crate::repeat_nudge::RepeatTracker::new(self.repeat_nudge);
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -6228,7 +6254,33 @@ impl Agent {
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
-                    let content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    // #680 W1: the repeat nudge. A call whose identity (name + canonical input)
+                    // already ran this turn, with no real change since, is ANNOTATED — never
+                    // blocked — with what that earlier run answered. `stall_effect` is the loop's
+                    // existing classification, and only `Change` counts: `Unknown` is deliberately
+                    // not evidence of a change, because the motivating call (`python3 -c …`) is an
+                    // interpreter and would otherwise disable the note on exactly the repeats it
+                    // exists for. Placed here, on the one value the model, the observer and the
+                    // transcript all read, so the note cannot exist on one path and not another.
+                    let repeat_note = repeat_tracker.observe(
+                        &format!(
+                            "{name}\0{}",
+                            crate::companion_identity::canonical(&name, &input)
+                        ),
+                        stall_effect == CallEffect::Change,
+                        &crate::repeat_nudge::first_line(&content),
+                    );
+                    if let Some(note) = &repeat_note {
+                        crate::repeat_nudge::append_note(&mut content, note);
+                        // The witness: with the note on the wire, the run is otherwise
+                        // indistinguishable from one that reused the earlier result by itself.
+                        jack_provider::debug::log(&format!(
+                            "repeat-nudge: annotated agent={} tool={name} note_chars={}",
+                            self.config.agent_id.as_deref().unwrap_or("main"),
+                            note.chars().count(),
+                        ));
+                    }
                     if let Some(obs) = observer {
                         obs.tool_result(&id, &content, out.outcome.as_ref(), out.is_error);
                     }
