@@ -109,9 +109,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-# #691: the throwaway TLS identity the remote-node tests handshake against. Dev-only, so it is
-# in no shipped binary.
-jack-sage = { path = "../jack-sage", features = ["remote-testkit"] }
+# #691: the throwaway TLS identity the remote-node tests handshake against. Its own crate, as a
+# DEV-dependency ONLY: `cargo build` never resolves a dev-dep, so no release can carry it. It is
+# not a feature of `jack-sage` because release builds use `--all-features`, which turns such a
+# feature ON in every shipped artifact.
+jack-sage-testkit = { path = "../jack-sage-testkit" }
 # The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe
 # takes a different code path and would prove nothing about what the operator sees. Test-only.
 libc = "0.2"

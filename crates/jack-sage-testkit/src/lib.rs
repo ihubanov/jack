@@ -1,9 +1,17 @@
 //! Test-only support for the #691 remote-node work: a **throwaway** TLS identity and a one-shot
 //! TLS server that presents it.
 //!
-//! Gated on `any(test, feature = "remote-testkit")` (see `lib.rs`), so it is compiled for this
-//! crate's own unit tests and for `jack-cli`'s `CARGO_BIN_EXE` integration tests, and **never** into
-//! a shipped binary.
+//! This is a SEPARATE crate, not a feature of `jack-sage`, and that is the whole point. Release
+//! builds run `cargo build --workspace --all-features` (scripts/release.sh), and `jack-sage` is a
+//! workspace member -- so EVERY feature it declares is ON in a release build regardless of what its
+//! manifest calls "default". A feature-gated `testkit` therefore shipped the fixture private key in
+//! the release library. A crate reachable only as a `[dev-dependencies]` entry cannot be flipped on
+//! by any flag: `cargo build` never resolves a dev-dependency, so no release can pull this in.
+//!
+//! Belt and braces, because "cannot" is a claim and claims get checked: `scripts/release.sh` passes
+//! `--exclude jack-sage-testkit`, so this crate is not even a build target of the release path, and
+//! `ops/release-testkit-gate.sh` asserts the fixture material is absent from the shipped `jack`
+//! binary -- with a mutation proof that the detector REDS when the material is present.
 //!
 //! The key below is a fixture and nothing else: it exists only in this repository, it signs only
 //! tests, and it names no operator's brain. The pin tests prove the SPKI parser and the verifier

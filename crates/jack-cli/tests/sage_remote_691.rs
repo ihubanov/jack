@@ -15,7 +15,7 @@
 //!   `JACK_SAGE_URL` unset the pinned address is never dialled, and the local board still answers.
 //!
 //! Every test runs the REAL `jack` binary against a scratch `HOME`/`JACK_CONFIG_DIR` and a
-//! loopback stub holding a throwaway keypair (`jack_sage::testkit`), so nothing here touches a host
+//! loopback stub holding a throwaway keypair (`jack_sage_testkit`), so nothing here touches a host
 //! node or the operator's brain.
 
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ fn board() -> String {
 #[test]
 fn a_pinned_remote_node_passes() {
     let home = scratch("pinned");
-    let (port, _server) = jack_sage::testkit::serve_tls_http(&board()).expect("bind the TLS stub");
+    let (port, _server) = jack_sage_testkit::serve_tls_http(&board()).expect("bind the TLS stub");
     let url = format!("https://127.0.0.1:{port}");
     // Provisioning is the operator's act, and it reads the key off a LIVE handshake.
     let pinned = pin_live(&home, &url);
@@ -110,7 +110,7 @@ fn a_pinned_remote_node_passes() {
 #[test]
 fn an_unpinned_remote_is_refused() {
     let home = scratch("unpinned");
-    let (port, _server) = jack_sage::testkit::serve_tls_http(&board()).expect("bind the TLS stub");
+    let (port, _server) = jack_sage_testkit::serve_tls_http(&board()).expect("bind the TLS stub");
     let url = format!("https://127.0.0.1:{port}");
 
     // No pin record at all: the operator never opted in.
@@ -135,12 +135,12 @@ fn an_unpinned_remote_is_refused() {
 #[test]
 fn a_wrong_key_is_refused() {
     let home = scratch("wrongkey");
-    let (port, _server) = jack_sage::testkit::serve_tls_http(&board()).expect("bind the TLS stub");
+    let (port, _server) = jack_sage_testkit::serve_tls_http(&board()).expect("bind the TLS stub");
     let url = format!("https://127.0.0.1:{port}");
     // Pin a key the node does NOT hold: a different node at the same address, or a re-key.
     let pinned = pin_live(&home, &url);
-    let wrong = if pinned != jack_sage::testkit::FIXTURE_PIN {
-        jack_sage::testkit::FIXTURE_PIN.to_string()
+    let wrong = if pinned != jack_sage_testkit::FIXTURE_PIN {
+        jack_sage_testkit::FIXTURE_PIN.to_string()
     } else {
         // Never equal to the presented key: flip the last nibble.
         format!("{}0", &pinned[..63])
@@ -167,14 +167,14 @@ fn a_wrong_key_is_refused() {
 fn a_replay_is_refused() {
     let home = scratch("replay");
     // Capture a genuine handshake flight, then serve those exact bytes to a NEW connection.
-    let flight = jack_sage::testkit::capture_server_flight().expect("capture a handshake");
+    let flight = jack_sage_testkit::capture_server_flight().expect("capture a handshake");
     assert!(!flight.is_empty(), "the capture must actually record bytes");
-    let (port, _server) = jack_sage::testkit::serve_replaying(flight).expect("bind the replayer");
+    let (port, _server) = jack_sage_testkit::serve_replaying(flight).expect("bind the replayer");
     let url = format!("https://127.0.0.1:{port}");
     // Pin the key those genuine bytes carry: identity is right, freshness is not.
     let record = jack_sage::remote::RemotePin {
         url: url.clone(),
-        pin_sha256: jack_sage::testkit::FIXTURE_PIN.to_string(),
+        pin_sha256: jack_sage_testkit::FIXTURE_PIN.to_string(),
         spki_der_hex: String::new(),
         added_at: 0,
     };
@@ -218,7 +218,7 @@ fn the_pin_alone_does_not_point_jack_at_the_node() {
     let url = format!("https://127.0.0.1:{port}");
     let record = jack_sage::remote::RemotePin {
         url: url.clone(),
-        pin_sha256: jack_sage::testkit::FIXTURE_PIN.to_string(),
+        pin_sha256: jack_sage_testkit::FIXTURE_PIN.to_string(),
         spki_der_hex: String::new(),
         added_at: 0,
     };

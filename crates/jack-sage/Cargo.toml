@@ -54,11 +54,5 @@ rustls = { version = "0.23", default-features = false, features = [
 # TARGET-SCOPED for the same reason `jack-sandbox` scopes its `libc` (#357): `scripts/release.sh`
 # builds `--all-features` on every host, and an unconditional `libc` here would put a Linux-only
 # mechanism into the darwin dependency graph for no reason.
-[features]
-# Exposes `testkit` (a throwaway TLS identity + one-shot server) to a DEPENDENT crate's
-# integration tests. Off by default: `scripts/release.sh` builds `--all-features` on every host,
-# and a test key must never reach a shipped binary, so the release path is checked below.
-remote-testkit = []
-
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

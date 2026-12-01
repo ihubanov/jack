@@ -317,7 +317,14 @@ NAME="jack-${VERSION}-${ARTIFACT_SLUG}.tar.gz"
 BINARY="target/${TRIPLE}/release/jack"
 
 # --- build (static) -------------------------------------------------------------------
-BUILD_FLAGS=(--release --workspace --all-features --target "$TRIPLE")
+# `--exclude jack-sage-testkit` is LOAD-BEARING, not tidiness (#691). This build is
+# `--all-features`, and every workspace member is in scope, so the throwaway TLS identity the
+# remote-node tests handshake against would be a build target by default. It is a test-support
+# crate and must never reach an artifact: excluding it here means no release build compiles it
+# at all, whatever feature set is requested. `ops/release-testkit-gate.sh` asserts the shipped
+# binary carries none of its material, with a positive control that the detector reds when the
+# material IS present.
+BUILD_FLAGS=(--release --workspace --all-features --exclude jack-sage-testkit --target "$TRIPLE")
 RUSTFLAGS_EXTRA=""
 case "$TRIPLE" in
     *-musl)
