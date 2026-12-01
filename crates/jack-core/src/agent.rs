@@ -6033,18 +6033,21 @@ impl Agent {
                         recovery_pending.observe(tag.as_deref());
                     }
                     if let Some(started) = call_started {
-                        // #680: and WHAT was run, for `Bash` only. #501's constraint (a tool input
-                        // can hold a credential) is kept by `redact_for_log`, which masks every
-                        // `*KEY=`/`*TOKEN=`/`*SECRET=`/`*PASSWORD=` assignment, header value and
-                        // credentialed URL, then cuts at a TOKEN boundary so a truncation can never
-                        // leave half a secret standing. No other tool's input is logged: `Read`,
-                        // `Edit`, `Grep` and MCP inputs carry paths and bodies, and a kind is only
-                        // ever asked about a command. Built inside the sink guard so a normal run
-                        // still pays nothing.
-                        let command = log_command_field(&name, &input);
+                        // #680: and WHAT ran — the `Bash` command head, and for the read-only
+                        // tools the path/pattern plus its window. Both halves are named so a
+                        // re-read or a repeated command is classifiable from the log alone. #501's
+                        // constraint (a tool input can hold a credential) is kept by
+                        // `redact_for_log`, which masks every `*KEY=`/`*TOKEN=`/`*SECRET=`
+                        // assignment, header value and credentialed URL, then cuts at a TOKEN
+                        // boundary so a truncation can never leave half a secret standing.
+                        // `Edit`/`Write`/`NotebookEdit` and every MCP tool still log no input: a
+                        // body is not an identity, and an unknown MCP schema cannot be promised
+                        // safe. Built inside the sink guard so a normal run still pays nothing,
+                        // and it reaches the sink only — never the model request.
+                        let input_fields = log_input_field(&name, &input);
                         jack_provider::debug::log(&format!(
                             "tool-call name={name} call_id={id} outcome={} duration_ms={} \
-                             agent={}{failure}{command}",
+                             agent={}{failure}{input_fields}",
                             if out.is_error { "error" } else { "ok" },
                             started.elapsed().as_millis(),
                             self.config.agent_id.as_deref().unwrap_or("main"),
@@ -12063,30 +12066,91 @@ fn call_effect(name: &str, input: &Value) -> CallEffect {
     shell_effect(command)
 }
 
-/// The ` command=…` field the `tool-call` debug line carries, or `""` for every tool but `Bash`.
+/// The identity fields the `tool-call` debug line carries, or `""` for a tool that has none.
 ///
 /// #501 deliberately kept the ARGUMENTS out of that line, because a tool input can hold a
-/// credential. #680's benchmark analysis made the cost of that visible: 74 trial directories
-/// carried no record of WHAT timed out, so a build, a training run, a download and a long-lived
-/// server were indistinguishable. A `Bash` command is the one input whose KIND is the whole
-/// question, and its literal text is exactly what answers it.
+/// credential. #680's benchmark analysis then measured what that cost, twice:
+///
+/// - 74 trial directories carried no record of WHAT timed out, so a build, a training run, a
+///   download and a long-lived server were indistinguishable — answered by `command=…` for `Bash`.
+/// - 0 of 129 `Read` calls logged any argument, so a **re-read of an unchanged file** — the
+///   dominant waste pattern in the turn counts — could not be classified from the log at all, with
+///   or without a transcript. A step-economy analysis needs the FILE, not the contents.
+///
+/// So the line now carries a compact identity for the read-only tools as well: a `Read` names its
+/// `path=` (plus `offset=`/`limit=` when given), a `Grep` its `pattern=`/`path=` (plus
+/// `offset=`/`head_limit=`), a `Glob` its `pattern=`/`path=`. Two calls name the same file iff
+/// their `path=` fields match, which is exactly the predicate "was this a re-read".
 ///
 /// The two halves of keeping #501's promise:
 ///
-/// - **Scope.** Only `Bash`, and only its `command` string. `Read`/`Edit`/`Write`/`Grep`/`WebFetch`
-///   and every MCP tool keep their inputs out of the file entirely — a path or a body is the thing
-///   #501 was protecting.
-/// - **Redaction.** [`crate::redact::redact_for_log`] scrubs the credential shapes and truncates at
-///   a token boundary (see its docs for why a plain slice is not safe here).
+/// - **Scope.** The `Bash` command and the read-only tools' path/pattern/bounds. Nothing else:
+///   `Edit`/`Write`/`NotebookEdit` keep their inputs out of the file entirely, because those
+///   inputs carry the file BODY — the thing #501 was protecting — and a body is never an identity.
+///   Every MCP tool is likewise absent: its input shape is unknown here, so no field can be
+///   promised safe.
+/// - **Redaction.** Every value goes through [`crate::redact::redact_for_log`], which scrubs the
+///   credential shapes (`glpat-…`, an `Authorization` value, a `scheme://user:pw@` URL, an
+///   `*_KEY=` assignment), folds control characters so one record stays one line, and truncates at
+///   a token boundary (see its docs for why a plain slice is not safe here). A path is not normally
+///   secret, but it CAN be — `/tmp/glpat-…` is a real shape — so it takes the same road.
 ///
-/// A `Bash` call with no readable `command` gets no field at all rather than an empty one: the
-/// absence is honest, and an empty `command=` would read as "ran nothing".
-fn log_command_field(name: &str, input: &Value) -> String {
-    if name != "Bash" {
-        return String::new();
+/// This is a `--debug` SINK write and nothing else: no part of it is added to the model request.
+/// A call whose identity cannot be read gets no field at all rather than an empty one: the absence
+/// is honest, and an empty `path=` would read as "the empty path".
+fn log_input_field(name: &str, input: &Value) -> String {
+    let mut fields = String::new();
+    match name {
+        "Bash" => fields.push_str(&log_text_field("command", input.get("command"))),
+        "Read" => {
+            fields.push_str(&log_text_field("path", input.get("file_path")));
+            fields.push_str(&log_number_field("offset", input, "offset"));
+            fields.push_str(&log_number_field("limit", input, "limit"));
+        }
+        "Grep" => {
+            fields.push_str(&log_text_field("pattern", input.get("pattern")));
+            fields.push_str(&log_text_field("path", input.get("path")));
+            fields.push_str(&log_number_field("offset", input, "offset"));
+            fields.push_str(&log_number_field("head_limit", input, "head_limit"));
+        }
+        "Glob" => {
+            fields.push_str(&log_text_field("pattern", input.get("pattern")));
+            fields.push_str(&log_text_field("path", input.get("path")));
+        }
+        _ => {}
     }
-    match input.get("command").and_then(Value::as_str) {
-        Some(command) => format!(" command={}", crate::redact::redact_for_log(command)),
+    fields
+}
+
+/// One ` key=<value>` field for an input STRING, redacted, or `""` when the input carries none.
+///
+/// An absent key and an empty string both yield no field: neither names anything, and a bare
+/// `path=` would read as a real (empty) path rather than as "the caller sent none".
+fn log_text_field(key: &str, value: Option<&Value>) -> String {
+    match value.and_then(Value::as_str).filter(|text| !text.is_empty()) {
+        Some(text) => format!(" {key}={}", crate::redact::redact_for_log(text)),
+        None => String::new(),
+    }
+}
+
+/// One ` key=<n>` field for an input NUMBER, or `""` when the input carries none.
+///
+/// Both spellings are accepted because the schemas disagree with each other: `Read` declares
+/// `offset`/`limit` as `integer`, while `Grep` declares `offset`/`head_limit` as `number`, so a
+/// model may send `250.0` for the same bound. Anything that is not a whole non-negative number
+/// yields no field rather than a guess — a fabricated `limit=` would be worse than its absence.
+fn log_number_field(key: &str, input: &Value, input_key: &str) -> String {
+    let Some(value) = input.get(input_key) else {
+        return String::new();
+    };
+    if let Some(n) = value.as_u64() {
+        return format!(" {key}={n}");
+    }
+    match value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64)
+    {
+        Some(n) => format!(" {key}={}", n as u64),
         None => String::new(),
     }
 }
@@ -29854,6 +29918,128 @@ mod tests {
             call_changed_state("Bash", &serde_json::json!({ "cmd": "cargo test" })),
             "a `Bash` call whose arguments cannot be read is assumed to write"
         );
+    }
+
+    /// #680: the read-only tools name their FILE, which is what makes a re-read measurable.
+    ///
+    /// The benchmark behind the issue found 0 of 129 `Read` calls logged any argument, so "the same
+    /// unchanged file was read twice" — the dominant waste pattern in the turn counts — could not
+    /// be classified from the log at all. Each arm below asserts the exact field shape, so a change
+    /// that silently drops `path=` reds this rather than quietly making the log unanswerable again.
+    #[test]
+    fn a_read_only_call_names_its_file_and_window() {
+        assert_eq!(
+            log_input_field(
+                "Read",
+                &serde_json::json!({ "file_path": "/src/lib.rs", "offset": 1, "limit": 200 })
+            ),
+            " path=/src/lib.rs offset=1 limit=200"
+        );
+        // A `Read` with neither bound is the whole file — the fields it did not send must not be
+        // invented, or every unbounded read would be indistinguishable from a bounded one.
+        assert_eq!(
+            log_input_field("Read", &serde_json::json!({ "file_path": "/src/lib.rs" })),
+            " path=/src/lib.rs"
+        );
+        assert_eq!(
+            log_input_field(
+                "Grep",
+                &serde_json::json!({
+                    "pattern": "fn main",
+                    "path": "/src",
+                    "offset": 10,
+                    "head_limit": 5,
+                })
+            ),
+            " pattern=fn main path=/src offset=10 head_limit=5"
+        );
+        assert_eq!(
+            log_input_field("Glob", &serde_json::json!({ "pattern": "**/*.rs" })),
+            " pattern=**/*.rs"
+        );
+        // The schemas disagree — `Read` says `integer`, `Grep` says `number` — so a model may send
+        // a bound as `200.0`. It must print as the integer it means, not be dropped.
+        assert_eq!(
+            log_input_field("Grep", &serde_json::json!({ "pattern": "x", "head_limit": 5.0 })),
+            " pattern=x head_limit=5"
+        );
+    }
+
+    /// #680: the carve-out stays SCOPED — a write's body and an unknown tool's schema are not
+    /// identities, so neither contributes a field. The absence is the assertion: an empty string.
+    #[test]
+    fn a_write_or_unknown_call_contributes_no_identity() {
+        for (name, input) in [
+            (
+                "Edit",
+                serde_json::json!({
+                    "file_path": "/src/lib.rs",
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            ("Write", serde_json::json!({ "file_path": "/x", "content": "b" })),
+            ("NotebookEdit", serde_json::json!({ "notebook_path": "/x.ipynb" })),
+            ("mcp__squire__search", serde_json::json!({ "q": "x" })),
+        ] {
+            assert_eq!(
+                log_input_field(name, &input),
+                "",
+                "{name} must log no input at all"
+            );
+        }
+        // A `Read` whose input carries no path has nothing to name, and an EMPTY path is not a
+        // file: neither may print a bare `path=`, which would read as a real empty path.
+        assert_eq!(log_input_field("Read", &serde_json::json!({})), "");
+        assert_eq!(
+            log_input_field("Read", &serde_json::json!({ "file_path": "" })),
+            ""
+        );
+    }
+
+    /// #680: a `Bash` command carrying a TOKEN-shaped credential — the shape an assignment rule
+    /// cannot see, because there is no `*KEY=` noun next to it. This is the arm the brief named, and
+    /// it exercises the `Bash` hand-off through `log_input_field` rather than `redact_secrets`
+    /// alone, so a change that bypassed the redactor on this path reds here.
+    #[test]
+    fn a_bash_command_carrying_a_token_is_masked_in_the_field() {
+        let token = format!("glpat-{}", "A".repeat(24));
+        let field = log_input_field(
+            "Bash",
+            &serde_json::json!({
+                "command": format!("git push https://gitlab.invalid/x.git {token}"),
+            }),
+        );
+        assert!(
+            !field.contains(token.as_str()),
+            "a token-shaped credential reached the log: {field}"
+        );
+        assert!(field.contains("[REDACTED]"), "nothing was masked: {field}");
+        // The legible part survives, so the line still answers "what kind of command was this".
+        assert!(field.starts_with(" command=git push"), "{field}");
+        assert!(field.contains("gitlab.invalid/x.git"), "{field}");
+    }
+
+    /// #680: every value takes the log redactor's road, including a PATH — a path is not normally
+    /// secret, but `/tmp/glpat-…` is a real shape and the file must not carry it.
+    #[test]
+    fn a_credential_shaped_path_is_redacted_before_it_reaches_the_field() {
+        let token = format!("glpat-{}", "A".repeat(24));
+        let field = log_input_field(
+            "Read",
+            &serde_json::json!({ "file_path": format!("/tmp/{token}/dump.txt") }),
+        );
+        assert!(
+            !field.contains(token.as_str()),
+            "a credential-shaped path reached the log: {field}"
+        );
+        assert!(field.starts_with(" path=/tmp/"), "{field}");
+        // A newline in a path would forge a second, un-prefixed record in the operator's file.
+        let folded = log_input_field(
+            "Read",
+            &serde_json::json!({ "file_path": "/tmp/one\ntwo.txt" }),
+        );
+        assert!(!folded.contains('\n'), "a newline survived: {folded:?}");
     }
 
     /// #680, the defect this three-way split exists for: `python3 train.py` and the other

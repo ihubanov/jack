@@ -29,11 +29,31 @@
 //! input at all**. Both halves are asserted below — the command is present and its credential is
 //! gone, AND the `Read`/`Agent` lines carry no `command=` field.
 //!
+//! ## #680: the read-only tools' identity, so a re-read is measurable
+//!
+//! The `Bash` carve-out still left the turn analysis blind in the other direction: **0 of 129
+//! `Read` calls logged any argument**, so "the same unchanged file was read twice" — the dominant
+//! waste pattern in the turn counts — could not be classified from the log at all. The line
+//! therefore also carries a compact identity for the read-only tools: `Read` its `path=` plus
+//! `offset=`/`limit=`, `Grep` its `pattern=`/`path=` plus `offset=`/`head_limit=`, `Glob` its
+//! `pattern=`/`path=`. Two calls name the same file iff their `path=` matches, which is exactly
+//! the re-read predicate.
+//!
+//! The exception stays SCOPED: a write tool's input is a file BODY, not an identity, and an MCP
+//! tool's schema is unknown here — both stay out of the file entirely, asserted below.
+//!
 //! ## What must NOT appear
 //!
-//! Neither line carries a tool's **arguments** or its **result**, beyond the one redacted `Bash`
-//! command. The fixtures below use a distinctive path and a distinctive result body so the
-//! negative is a real grep, not a claim.
+//! Neither line carries a tool's **arguments** or its **result**, beyond the redacted `Bash`
+//! command and the read-only identity fields above. The read fixture still carries a distinctive
+//! BODY, and the write fixture a distinctive WRITE body, so the negatives are real greps.
+//!
+//! Nothing here reaches the model either: the identity is built inside the sink guard and handed
+//! only to `jack_provider::debug::log`, so the test serializes every request the stub received and
+//! asserts the log line's own field syntax (`path=<p> offset=<n> limit=<n>`, `call_id=`,
+//! `duration_ms=`, `outcome=`) appears on none of them. The tool INPUTS are on the wire by design —
+//! the model wrote them and the turn echoes them back as the `tool_use` block — so the wire is
+//! grepped for the LOG's rendering, not for the path.
 //!
 //! ## Why this is its own test binary
 //!
@@ -55,8 +75,16 @@ use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, Tool
 /// the same shape the production line prints.
 const CHILD_ID: &str = "subagent-501";
 
-/// A path that must never reach the debug file — the line names the tool, never its arguments.
-const SECRET_PATH: &str = "/tmp/creds-501/must-not-be-logged.txt";
+/// The path a `Read` names. #680 logs it ON PURPOSE: without it a re-read of an unchanged file is
+/// unmeasurable, so the debug line carries the file's identity, never its contents.
+const READ_PATH: &str = "/tmp/creds-501/notes-501.txt";
+
+/// A path belonging to a WRITE tool. It must never reach the debug file: a write's input carries
+/// the file BODY, and a body is not an identity — so the whole input stays out.
+const WRITE_PATH: &str = "/tmp/creds-501/must-not-be-logged.txt";
+
+/// The write body itself — the thing #501 exists to keep out of the log.
+const WRITE_BODY: &str = "WRITE-BODY-501";
 
 /// A tool result body that must never reach the debug file either.
 const SECRET_RESULT: &str = "SECRET-RESULT-BODY-501";
@@ -181,12 +209,21 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
             .with_script(tool_turn(
                 "call-read-501",
                 "Read",
-                serde_json::json!({ "file_path": SECRET_PATH }),
+                serde_json::json!({ "file_path": READ_PATH, "offset": 1, "limit": 200 }),
             ))
             .with_script(tool_turn(
                 "call-bash-501",
                 "Bash",
                 serde_json::json!({ "command": BASH_COMMAND }),
+            ))
+            .with_script(tool_turn(
+                "call-edit-501",
+                "Edit",
+                serde_json::json!({
+                    "file_path": WRITE_PATH,
+                    "old_string": "before",
+                    "new_string": WRITE_BODY,
+                }),
             ))
             .with_script(tool_turn(
                 "call-agent-501",
@@ -207,7 +244,7 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
             .with_script(tool_turn(
                 "child-read-501",
                 "Read",
-                serde_json::json!({ "file_path": SECRET_PATH }),
+                serde_json::json!({ "file_path": READ_PATH, "offset": 1, "limit": 200 }),
             ))
             .with_script(text_turn("the archive carries a stale lock file"));
         Agent::new(
@@ -242,6 +279,7 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         vec![
             tool_definition("Read"),
             tool_definition("Bash"),
+            tool_definition("Edit"),
             agent_tool_definition(),
         ],
         Box::new(runner),
@@ -343,8 +381,31 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         "subagent-end must carry the terminal state, got: {end}"
     );
 
+    // 1d. #680: the read-only tools DO name what they touched, which is what makes a re-read
+    //     measurable. The PATH and the window, never the contents.
+    assert!(
+        read_line.contains(&format!("path={READ_PATH}")),
+        "the Read line must name the file it read, got: {read_line}"
+    );
+    assert!(
+        read_line.contains("offset=1") && read_line.contains("limit=200"),
+        "the Read line must carry the window it asked for, got: {read_line}"
+    );
+
+    // 1e. And a WRITE tool's input stays out entirely: its `file_path` is not an identity, it is
+    //     the address of a body, and logging it would put the log a step from #501's leak.
+    let edit_line = calls
+        .iter()
+        .find(|line| line.contains("call_id=call-edit-501"))
+        .unwrap_or_else(|| panic!("no tool-call line for the lead's Edit; saw: {calls:#?}"));
+    assert!(
+        !edit_line.contains("path=") && !edit_line.contains("command="),
+        "a write tool's input must not be logged, got: {edit_line}"
+    );
+
     // 5. NEGATIVE — the constraint the issue set. No tool ARGUMENTS and no tool RESULT reach the
-    //    lines #501 adds. A distinctive path and a distinctive result body make this a real grep.
+    //    lines #501 adds. A distinctive write path, a distinctive write BODY and a distinctive
+    //    result body make this a real grep.
     //
     //    Scoped to these two prefixes on purpose: other lines in this same file are older seams
     //    (`model request …` carries the request body by design), and grading them here would fail
@@ -360,16 +421,49 @@ async fn every_tool_call_and_the_child_end_leave_a_debug_line_without_their_payl
         "no #501 lines were emitted, so the leak check below would be vacuous"
     );
     assert!(
-        !mine.contains(SECRET_PATH),
-        "a tool's arguments reached the debug log: {mine}"
+        !mine.contains(WRITE_PATH),
+        "a write tool's arguments reached the debug log: {mine}"
+    );
+    assert!(
+        !mine.contains(WRITE_BODY),
+        "a write tool's body reached the debug log: {mine}"
     );
     assert!(
         !mine.contains(SECRET_RESULT),
         "a tool's result body reached the debug log: {mine}"
     );
 
+    // 6. The identity is a SINK write and nothing else: none of it reaches the model. The tool
+    //    INPUTS are in the request by design (the model wrote them, and the turn echoes them back
+    //    as the `tool_use` block), so the check is on the LOG's own field syntax — a `path=<p>
+    //    offset=<n>` rendering, a `command=`, a `duration_ms=` — which appears nowhere on the wire.
+    let wire = lead
+        .requests()
+        .iter()
+        .map(|request| serde_json::to_string(request).expect("a request serializes"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !wire.is_empty(),
+        "no request was recorded, so the no-leak-to-the-model check would be vacuous"
+    );
+    for log_only in [
+        // The exact rendering the sink produces. If the identity were appended to a message or a
+        // tool result, this substring would be ON the wire.
+        format!("path={READ_PATH} offset=1 limit=200"),
+        "duration_ms=".to_string(),
+        "call_id=".to_string(),
+        "outcome=ok".to_string(),
+    ] {
+        assert!(
+            !wire.contains(&log_only),
+            "the debug line's field syntax reached the model request: {log_only:?}"
+        );
+    }
+
     witness(&format!(
-        "WITNESS #501 tool_call_lines={} subagent_end_lines={} argument_leak=0 result_leak=0",
+        "WITNESS #501 tool_call_lines={} subagent_end_lines={} write_leak=0 result_leak=0 \
+         model_leak=0",
         calls.len(),
         ends.len()
     ));
