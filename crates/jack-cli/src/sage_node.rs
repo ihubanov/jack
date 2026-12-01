@@ -493,6 +493,15 @@ pub(crate) fn hunch_unavailable_notice(reason: &str) {
     );
 }
 
+/// One memory-tier lifecycle line — [`tier_line`] under the memory tier's name (#733).
+///
+/// The two re-attach transitions ("node lost" / "node re-attached") go through the same channel as
+/// every other tier line, so they reach `--debug` always and the pre-screen stderr before the TUI
+/// grab — and never corrupt the frame once it is owned.
+pub(crate) fn memory_node_notice(line: &str) {
+    tier_line("sage", line);
+}
+
 /// #451: set once the first recall's RRF fallback has been announced. Every later fallback is
 /// still reported in its own recall result and in `--debug`; the loud lifecycle line does not
 /// repeat per recall.
@@ -3377,6 +3386,36 @@ pub(crate) fn live_node_url() -> Option<String> {
         .filter(|s| !s.is_empty())
     {
         return owns_url(&url).then_some(url);
+    }
+    let home = sage_home()?;
+    node_is_jacks(&home).then(|| node_url(&home))
+}
+
+/// **#733** — the address of Jack's own node **if it has come back**, re-read from the sentinel
+/// every time this is asked.
+///
+/// A running session loses its node when the node is restarted by another lane (SIGTERM, then a
+/// respawn on a new port). Nothing re-read the sentinel after startup, so the wire kept dialing the
+/// dead address and every later recall stayed on the `keyword_only` fallback for the rest of the
+/// session. This is the re-probe that answers "is there a node to re-attach to?".
+///
+/// It reads the sentinel **first**, and deliberately does not consult the inherited `JACK_SAGE_URL`:
+/// [`SageSurface::from_env`](crate::sage::SageSurface) sets that variable in-process to the address
+/// it attached to at startup, so trusting it here would keep pointing at the dead port — the very
+/// bug this exists to fix. Nothing is written back by this function; the caller owns that.
+///
+/// The ownership test is the existing one, unchanged (#207): a sentinel whose recorded pid is still
+/// that process ([`sentinel_pid_matches`], start time included) **and** whose recorded address
+/// answers ([`addr_answers`]). A FOREIGN node answering on the old port has no such sentinel naming
+/// it, so it yields `None` and is refused exactly as before (`docs/spec/sage/sage-ownership.md`).
+/// The address comes from the sentinel, so a respawn's new port is picked up rather than assumed.
+///
+/// Read-only on purpose: this runs on the recall path and must not take the start lock, mint a key,
+/// or spawn a node — [`ensure`] does those and is called by the startup path only.
+pub(crate) fn reprobe_owned_url() -> Option<String> {
+    // #726: a session with no memory tier has no node to re-attach to, whatever is listening.
+    if jack_config::memory_mode() != jack_config::MemoryMode::Managed {
+        return None;
     }
     let home = sage_home()?;
     node_is_jacks(&home).then(|| node_url(&home))

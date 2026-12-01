@@ -307,6 +307,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -755,6 +759,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -1075,6 +1083,10 @@
         },
         {
           "name": "JACK_EMBED_MODEL",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
+        },
+        {
+          "name": "JACK_EMBED_MODEL",
           "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
@@ -1144,6 +1156,10 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -1412,6 +1428,10 @@
         {
           "name": "JACK_MALFORMED_TOOL_CALL_ROUNDS",
           "path": "crates/jack-core/src/malformed.rs"
+        },
+        {
+          "name": "JACK_MEMORY",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
         },
         {
           "name": "JACK_MEMORY",
@@ -1971,6 +1991,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/outcome_reports_695.rs"
         },
         {
@@ -2068,6 +2092,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2436,6 +2464,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/node_reattach_733.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
