@@ -62,15 +62,19 @@ QUEUE: tuple[str, ...] = ("640", "680", "606")
 #: Sets the queue expects but that are not defined yet. Named rather than merely absent so that
 #: "the architect has not landed it" is a recorded decision and not an oversight, and so
 #: :func:`queue_errors` can tell the two apart.
-PENDING: dict[str, str] = {
-    "diag680": "the architect is adding it (arms.ARMS entry, a render note, and a prompt)",
-}
+PENDING: dict[str, str] = {}
 
 #: Sets that exist in `arms.ARMS` and are deliberately NOT in this queue. Same reason as PENDING in
 #: reverse: without this, a set added to `arms.py` would be silently unqueued, and a set already
 #: measured would be silently re-spent.
 EXCLUDED: dict[str, str] = {
     "711": "measured in the #698 r2 block; this queue does not re-spend it",
+    # Not a member of the SERIAL queue, and deliberately not "pending" either -- it is landed and
+    # runnable. It runs as a standalone diagnostic AFTER the A/B block: one arm, 40 tasks, one
+    # trial each, read by analysis.py's last-window report rather than by a paired difference.
+    # Putting it in QUEUE would make the launcher interleave a 40-task diagnostic into an A/B
+    # block whose whole point is that the arms run back to back on one endpoint.
+    "diag680": "diagnostic cell, run standalone after the A/B block (not a pair)",
 }
 
 TASKS_FILE = ROOT / "bench" / "tbench2-holdout" / "tasks.txt"
@@ -451,10 +455,19 @@ def _selftest() -> int:
     saved_arms = dict(arms.ARMS)
     saved_pending = dict(PENDING)
     try:
-        for name in PENDING:
-            arms.ARMS[name] = {"off": {}}
-            break
+        # FABRICATE the pending entry rather than borrowing a real one. The rule under test is
+        # "a set that is both pending and defined is refused", and it must stay testable when
+        # PENDING is legitimately empty -- otherwise the day the last pending set lands, its own
+        # regression test silently degrades to asserting nothing.
+        PENDING["999-pending"] = "fabricated for this test"
+        arms.ARMS["999-pending"] = {"off": {}}
+        PENDING_NOT_IN_ARMS = "999-still-pending"
+        PENDING[PENDING_NOT_IN_ARMS] = "fabricated for this test"
         refuses("a landed PENDING set is caught", queue_errors(), "remove it from PENDING")
+        # ... and the opposite case, so the rule is not just "any PENDING entry is an error":
+        # a set that is pending and NOT defined is exactly what PENDING is for.
+        eq("a set still pending and undefined is not an error",
+           [e for e in queue_errors() if PENDING_NOT_IN_ARMS in e], [])
     finally:
         arms.ARMS.clear()
         arms.ARMS.update(saved_arms)

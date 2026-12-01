@@ -58,8 +58,10 @@ import glob
 import json
 import os
 import random
+import re
 import statistics
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -176,6 +178,15 @@ def read_trial(path: Path) -> dict:
     # neither is ever defaulted to 0 -- see `_input_tokens`.
     out["elapsed_ms"] = _duration_ms(frame)
     out["input_tokens"] = _input_tokens(frame)
+
+    # The kill, straight off result.json. `AgentTimeoutError` is how harbor ends a trial that ran
+    # out of clock, and it is written whether or not the verifier still passed -- which is exactly
+    # the distinction the #680 diagnostic cell is built on: a reward of 1.0 BESIDE a timeout means
+    # the output existed before the kill and the run kept going anyway.
+    exc = data.get("exception_info") or {}
+    out["exception_type"] = exc.get("exception_type") if isinstance(exc, dict) else None
+    out["timed_out"] = out["exception_type"] == "AgentTimeoutError"
+    out["reward"] = reward if isinstance(reward, (int, float)) else None
 
     for block in ("companion_steer", "memory_duty"):
         got = frame.get(block)
@@ -331,6 +342,213 @@ def bootstrap_ci(values: list[float], n: int, seed: int) -> tuple[float, float]:
     lo = means[int(0.025 * n)]
     hi = means[min(n - 1, int(0.975 * n))]
     return (lo, hi)
+
+
+#: The width of the diagnostic window, in minutes. Ten is the supervisor's number and it is also
+#: the smallest window that can straddle the last few turns of these tasks: the flat parts of a
+#: timed-out run are 5-20 minutes of repeated reads, and a three-minute window would land inside a
+#: single tool call often enough to report "100% tools" for a run that was mostly idle.
+LAST_WINDOW_MIN = 10
+
+#: The debug sink, as the adapter writes it: `/logs/agent/jack-debug.log` in-container, and harbor
+#: copies that tree back to the trial dir (bench/tbench2-adapter/jack_agent.py:107-110). It sits
+#: BESIDE `agent/jack.txt`, which is why the path below is the same directory.
+DEBUG_LOG_REL = Path("agent") / "jack-debug.log"
+
+#: One debug-sink line: `<rfc3339 millis> [DEBUG] [#<n>] <message>` (crates/jack-cli/src/debug.rs,
+#: `line`). The timestamp is a fixed-width millisecond stamp, so it parses with strptime and
+#: nothing here has to guess at a locale or a timezone.
+_DEBUG_LINE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3})Z \[DEBUG\] \[#\d+\] "
+    r"(?P<msg>.*)$"
+)
+
+#: A tool call, as the sink records it at the COMPLETION site (crates/jack-core/src/agent.rs,
+#: `tool-call name=… call_id=… outcome=… duration_ms=… agent=…`). Everything after `agent=` is the
+#: identity tail -- `path=`/`pattern=`/`command=` from `log_input_field` plus an optional
+#: `failure=` -- and it is kept as ONE string rather than split into fields: a truncated `command=`
+#: and a path containing a space are both legal, so splitting would invent boundaries the line
+#: does not have.
+_TOOL_CALL = re.compile(
+    r"tool-call name=(?P<name>\S+) call_id=(?P<call_id>\S+) outcome=(?P<outcome>\S+) "
+    r"duration_ms=(?P<ms>\d+) agent=(?P<agent>\S+)(?P<tail>.*)$"
+)
+
+#: A model call, recorded at the same completion site (`model-call ttfb_ms=… total_ms=…`).
+_MODEL_CALL = re.compile(r"model-call ttfb_ms=(?P<ttfb>\d+|-)? total_ms=(?P<ms>\d+)")
+
+_FAILURE_FIELD = re.compile(r"^\s*failure=(?P<tag>\S+)")
+
+
+def parse_debug_log(path: Path) -> list[dict]:
+    """The sink's lines that matter here, in file order, as timed events.
+
+    Two event kinds are returned: `model` (one API call) and `tool` (one tool execution). Both are
+    stamped at COMPLETION and both carry their own duration, so the interval each occupied is
+    `[ts - duration, ts]` -- reconstructed rather than assumed from neighbouring lines, because the
+    gap between two lines is not a measurement of anything.
+    """
+    events: list[dict] = []
+    if not path.is_file():
+        return events
+    for raw in path.read_text(errors="replace").splitlines():
+        m = _DEBUG_LINE.match(raw.strip())
+        if not m:
+            continue
+        msg = m.group("msg")
+        try:
+            ts = datetime.strptime(m.group("ts"), "%Y-%m-%dT%H:%M:%S.%f").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            continue
+        model = _MODEL_CALL.match(msg)
+        if model:
+            events.append({
+                "kind": "model", "end": ts, "ms": int(model.group("ms")),
+                "ttfb_ms": int(model.group("ttfb")) if (model.group("ttfb") or "").isdigit() else None,
+            })
+            continue
+        tool = _TOOL_CALL.match(msg)
+        if tool:
+            tail = tool.group("tail") or ""
+            fail = _FAILURE_FIELD.match(tail)
+            failure = fail.group("tag") if fail else None
+            identity = tail[fail.end():].strip() if fail else tail.strip()
+            events.append({
+                "kind": "tool", "end": ts, "ms": int(tool.group("ms")),
+                "name": tool.group("name"),
+                "outcome": tool.group("outcome"),
+                "failure": failure,
+                "identity": identity,
+            })
+    return events
+
+
+def _union_ms(intervals: list[tuple[datetime, datetime]]) -> int:
+    """Total milliseconds covered by a set of intervals, overlaps counted ONCE.
+
+    Union rather than sum: a model call and a tool call cannot truly overlap in this loop, but a
+    truncated or interleaved sink can hand back overlapping stamps, and summing them would report
+    more busy time than the window has -- a share above 100%, which reads as a measurement error
+    even when it is only double counting.
+    """
+    if not intervals:
+        return 0
+    ordered = sorted(intervals)
+    total, cur_start, cur_end = 0, ordered[0][0], ordered[0][1]
+    for start, end in ordered[1:]:
+        if start > cur_end:
+            total += int((cur_end - cur_start).total_seconds() * 1000)
+            cur_start, cur_end = start, end
+        elif end > cur_end:
+            cur_end = end
+    total += int((cur_end - cur_start).total_seconds() * 1000)
+    return total
+
+
+def last_window(path: Path, *, minutes: int = LAST_WINDOW_MIN, last_n_tools: int = 5) -> dict | None:
+    """The final `minutes` of a run: what it spent them on, and what it was doing at the end.
+
+    The window ENDS at the last event the sink recorded, not at a wall-clock guess. For a killed
+    trial that is the line just before the kill, so it is the same instant; for a trial whose
+    stream stopped early it is the last thing the run actually did, which is the honest anchor --
+    padding the window to a nominal kill time would report idle time for a process that was not
+    running.
+
+    Returns `None` when there is nothing to report (no log, or no timed event in it): a fabricated
+    "0% model" would be the exact opposite claim from "we never saw a model call".
+    """
+    events = parse_debug_log(path)
+    if not events:
+        return None
+    end = max(e["end"] for e in events)
+    start = end - timedelta(minutes=minutes)
+    in_window = [e for e in events if e["end"] >= start]
+    if not in_window:
+        return None
+
+    def intervals(kind: str) -> list[tuple[datetime, datetime]]:
+        out = []
+        for e in in_window:
+            if e["kind"] != kind:
+                continue
+            # A duration that overruns the window is clipped to it: a 12-minute build in a
+            # 10-minute window occupied all ten of them, not twelve.
+            s = max(e["end"] - timedelta(milliseconds=e["ms"]), start)
+            out.append((s, e["end"]))
+        return out
+
+    window_ms = int((end - start).total_seconds() * 1000)
+    model_ms = _union_ms(intervals("model"))
+    tool_ms = _union_ms(intervals("tool"))
+    busy_ms = _union_ms(intervals("model") + intervals("tool"))
+    tools = [e for e in in_window if e["kind"] == "tool"]
+    models = [e for e in in_window if e["kind"] == "model"]
+
+    def pct(ms: int) -> float:
+        return round(100.0 * ms / window_ms, 1) if window_ms else 0.0
+
+    return {
+        "window_ms": window_ms,
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
+        "model_calls": len(models),
+        "tool_calls": len(tools),
+        "model_ms": model_ms,
+        "tool_ms": tool_ms,
+        "idle_ms": max(window_ms - busy_ms, 0),
+        "model_pct": pct(model_ms),
+        "tool_pct": pct(tool_ms),
+        "idle_pct": pct(max(window_ms - busy_ms, 0)),
+        "last_tools": [
+            {
+                "name": e["name"],
+                "outcome": e["outcome"],
+                "failure": e["failure"],
+                "identity": e["identity"] or None,
+            }
+            for e in tools[-last_n_tools:]
+        ],
+    }
+
+
+def print_last_window(tasks: list[str], arm_names: list[str], jobs_dir: Path, set_name: str,
+                      *, minutes: int = LAST_WINDOW_MIN) -> None:
+    """One line per trial: the share of its last `minutes`, its last few calls, and the outcome.
+
+    The "output already existed" column is read from the VERIFIER's reward, never inferred from the
+    log: a reward of 1.0 beside an `AgentTimeoutError` means the artifact was complete before the
+    kill, and that is the only claim a log reader is entitled to make about it. Where the verifier
+    never scored the trial the column says `unscored` rather than guessing.
+    """
+    print(f"\n== last {minutes} minutes, per trial (from the debug sink)")
+    header = (f"{'task':<34} {'reward':>6} {'killed':>7} {'model%':>7} {'tool%':>6} {'idle%':>6} "
+              f"{'calls':>6}  last tools")
+    print(header)
+    print("-" * len(header))
+    for task in tasks:
+        for arm in arm_names:
+            job_name = f"bench-{set_name}-{arm}"
+            for d in trial_dirs(jobs_dir, job_name, task):
+                trial = read_trial(d)
+                win = last_window(d / DEBUG_LOG_REL, minutes=minutes)
+                reward = trial.get("reward")
+                reward_s = "unscored" if reward is None else f"{reward:g}"
+                killed = "yes" if trial.get("timed_out") else "no"
+                if win is None:
+                    print(f"{task:<34} {reward_s:>6} {killed:>7} {'-':>7} {'-':>6} {'-':>6} "
+                          f"{'-':>6}  no debug sink, nothing measured")
+                    continue
+                last = "; ".join(
+                    f"{t['name']}"
+                    + (f"[{t['failure']}]" if t["failure"] else "")
+                    + (f" {t['identity']}" if t["identity"] else "")
+                    for t in win["last_tools"]
+                ) or "(none)"
+                print(f"{task:<34} {reward_s:>6} {killed:>7} {win['model_pct']:>6.1f}% "
+                      f"{win['tool_pct']:>5.1f}% {win['idle_pct']:>5.1f}% "
+                      f"{win['model_calls'] + win['tool_calls']:>6}  {last}")
 
 
 def fmt_span(ms: float | None) -> str:
@@ -609,6 +827,63 @@ def _selftest() -> int:
                    42.0)
                 eq(f"set {set_name}/{arm_name}: pass rate reads", summary_arm["rate"], 1.0)
 
+    # ---- the diagnostic cell's last-window report --------------------------------
+    # A sink written the way the adapter writes it, so the parser is exercised against the real
+    # line shape rather than a hand-simplified one: strftime stamp, [DEBUG], the #504 sequence
+    # number, then the message.
+    def _debug(dirpath: Path, rows: list[tuple[str, str]]) -> None:
+        (dirpath / "agent").mkdir(parents=True, exist_ok=True)
+        body = "".join(f"{ts} [DEBUG] [#{i}] {msg}\n" for i, (ts, msg) in enumerate(rows, 1))
+        (dirpath / "agent" / "jack-debug.log").write_text(body, encoding="utf-8")
+
+    # 10 minutes of a stuck run: 6 min inside two long tool calls, 2 min in one model call, and
+    # 2 min with nothing recorded. Stamped at COMPLETION, as the sink does.
+    stuck = root / "bench-diag680-main" / "stuck__1"
+    stuck.mkdir(parents=True, exist_ok=True)
+    _debug(stuck, [
+        # NOTE the field order, which is the emitter's, not a convenient one: the line is
+        # `agent=…{failure}{input_fields}` (agent.rs), so `failure=` comes BEFORE `path=`/`command=`.
+        # A fixture that put it last would pass against a parser that reads real lines wrong.
+        ("2026-12-01T10:02:00.000Z", "tool-call name=Bash call_id=c1 outcome=ok duration_ms=360000 agent=main command=sleep 6"),
+        ("2026-12-01T10:04:00.000Z", "tool-call name=Read call_id=c2 outcome=error duration_ms=0 agent=main failure=not-found path=/w/a.rs"),
+        ("2026-12-01T10:08:00.000Z", "model-call ttfb_ms=800 total_ms=120000 input_tokens=10 output_tokens=5 cached_tokens=- cache_creation_tokens=- attempt=1 model=m agent=main"),
+        ("2026-12-01T10:10:00.000Z", "tool-call name=Bash call_id=c3 outcome=ok duration_ms=180000 agent=main command=make"),
+    ])
+    win = last_window(stuck / "agent" / "jack-debug.log")
+    eq("window ends at the last event", win["window_end"], "2026-12-01T10:10:00+00:00")
+    eq("window is clipped to 10 minutes", win["window_ms"], 600_000)
+    # The 6-minute call ENDS at the window's start, so only its last 2 minutes are inside it: a
+    # duration overrunning the window is CLIPPED to it, never counted whole (which would report
+    # more busy time than the window holds).
+    eq("a call overrunning the window is clipped to it", win["tool_ms"], 300_000)
+    eq("model time is the call's own total_ms", win["model_ms"], 120_000)
+    # tool 300s + model 120s - the 60s the two overlap = 360s busy, so 240s of the window is idle.
+    eq("idle is the remainder after the UNION of both", win["idle_ms"], 240_000)
+    eq("shares are against the window", (win["tool_pct"], win["model_pct"]), (50.0, 20.0))
+    eq("the last 5 identities are kept verbatim", [t["identity"] for t in win["last_tools"]],
+       ["command=sleep 6", "path=/w/a.rs", "command=make"])
+    eq("a failure tag is split off the identity", win["last_tools"][1]["failure"], "not-found")
+    eq("... and the call's own name survives", win["last_tools"][1]["name"], "Read")
+
+    # No sink at all is "nothing measured", never 0%.
+    bare = root / "bench-diag680-main" / "bare__1"
+    bare.mkdir(parents=True, exist_ok=True)
+    eq("a trial with no debug sink reports None", last_window(bare / "agent" / "jack-debug.log"),
+       None)
+
+    # A reward of 1.0 beside the kill is the solved-then-killed shape: both fields must read.
+    _write_trial(root, "bench-diag680-main", "killed", 1, valid=True, passed=True)
+    killed_dir = root / "bench-diag680-main" / "killed__1"
+    rj = json.loads((killed_dir / "result.json").read_text())
+    rj["exception_info"] = {"exception_type": "AgentTimeoutError"}
+    (killed_dir / "result.json").write_text(json.dumps(rj), encoding="utf-8")
+    # Read through `read_trial`, which is what both `arm_rows` and the report use for one trial.
+    # `arm_rows` keeps only COUNTS, so a test that indexed `["trials"]` was indexing an int --
+    # the selftest caught exactly that in the report, and this is the corrected reading.
+    ktrial = read_trial(killed_dir)
+    eq("a killed trial is marked timed out", ktrial["timed_out"], True)
+    eq("... and its passing reward is kept, not discarded", ktrial["reward"], 1.0)
+
     # The bootstrap is a function of its seed alone.
     vals = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
     eq("bootstrap is deterministic for a seed", bootstrap_ci(vals, 500, 7),
@@ -633,7 +908,10 @@ def main() -> int:
                     help="prove the reductions and validity rule; needs no harbor")
     ap.add_argument("--set", dest="set_name", default=None, choices=sorted(arms.ARMS))
     ap.add_argument("--tasks", default=None,
-                    help="the fixed task order (default: bench/tbench2-holdout/tasks.txt)")
+                    help="the fixed task order (default: the set's own list, else "
+                         "bench/tbench2-holdout/tasks.txt)")
+    ap.add_argument("--last-minutes", type=int, default=LAST_WINDOW_MIN,
+                    help="the diagnostic window's width in minutes (default: 10)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--bootstrap", type=int, default=BOOTSTRAP_N)
     ap.add_argument("--json", default=None,
@@ -650,10 +928,18 @@ def main() -> int:
     jobs_dir = Path(args.jobs_dir).expanduser()
     if not jobs_dir.is_dir():
         raise SystemExit(f"--jobs-dir: no directory at {jobs_dir}")
+    # A set that declares its own list (the #680 diagnostic cell) must default to THAT list:
+    # falling back to the 25-task hold-out would silently analyse 40 trials against 25 task names
+    # and report the other 15 as missing.
+    own = arms.SET_TASKS.get(args.set_name)
     tasks_path = (
         Path(args.tasks).expanduser()
         if args.tasks
-        else Path(__file__).resolve().parents[3] / "bench" / "tbench2-holdout" / "tasks.txt"
+        else (
+            Path(__file__).resolve().parent / own
+            if own
+            else Path(__file__).resolve().parents[3] / "bench" / "tbench2-holdout" / "tasks.txt"
+        )
     )
     tasks = task_order(tasks_path)
     if not tasks:
@@ -682,8 +968,20 @@ def main() -> int:
     if len(arm_names) > 1:
         print_side_by_side(args.set_name, arm_names, by_arm, tasks)
 
-    # The paired difference, per judging pair, over tasks measured in BOTH arms.
-    for a, b in arms.PAIRS[args.set_name]:
+    # A diagnostic cell's whole product is the timeline of each timed-out trial. Printed only when
+    # the sink exists somewhere in the queue, so an ordinary A/B (whose adapter may not have been
+    # writing one) does not print forty rows of "nothing measured".
+    if arms.EVIDENCE.get(args.set_name) == "diagnostic" or any(
+        (t["dir"] / DEBUG_LOG_REL).is_file()
+        for arm in arm_names
+        for task in tasks
+        for t in by_arm[arm][task]["trials"]
+    ):
+        print_last_window(tasks, arm_names, jobs_dir, args.set_name, minutes=args.last_minutes)
+
+    # The paired difference, per judging pair, over tasks measured in BOTH arms. A diagnostic cell
+    # has no pair by construction (`arms.DIAGNOSTIC_SETS`), so it skips this rather than raising.
+    for a, b in arms.PAIRS.get(args.set_name, ()):
         for strict in (False, True):
             key = "pass_all" if strict else "pass_any"
             label = "pass_all" if strict else "pass_any"

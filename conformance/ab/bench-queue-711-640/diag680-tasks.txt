@@ -1,0 +1,139 @@
+# The #680 diagnostic cell's task list: the 40 flash-full trials that ran out of clock.
+#
+# Membership is DERIVED from the flash-full cell, not chosen:
+#   29 unknown       -- AgentTimeoutError, reward 0.0, and NO b2-control trial, so whether the
+#                       task needed more time or was stuck is undecided. This cell decides it.
+#   11 solved-then-killed -- reward 1.0 DESPITE the AgentTimeoutError: the verifier passed after
+#                       the kill, i.e. Jack had already produced the output and kept going. Those
+#                       are the #606 deliver-steer cases, and the last-window report shows what the
+#                       final ten minutes were spent on.
+#   minus the 5 hopeless -- sam-cell-seg (7200 s), install-windows-3-11, train-fasttext,
+#                       video-processing, winning-avg-corewars (3600 s each). All five failed at
+#                       a generous limit, so no diagnostic run can move them.
+#
+# 29 + 11 = 40. `arms.EXPECTED_DIAG_TASKS` pins that count and gate.sh asserts the file matches.
+#
+# The per-task TIMEOUT is NOT restated here and is not settable here: it comes from the task's own
+# definition under `tasks/terminal-bench-2`, which is why this cell reproduces flash-full's limits
+# (900/1200/1800/2400/3600 s) by running the same tasks with no override. A timeout written into
+# this file would be a second source of truth for a number this queue does not own.
+
+# adaptive-rejection-sampler -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+adaptive-rejection-sampler
+
+# cancel-async-tasks -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+cancel-async-tasks
+
+# chess-best-move -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+chess-best-move
+
+# cobol-modernization -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+cobol-modernization
+
+# crack-7z-hash -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+crack-7z-hash
+
+# extract-elf -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+extract-elf
+
+# gcode-to-text -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+gcode-to-text
+
+# git-multibranch -- limit 900s; reward 1.0 AFTER the kill: solved, then kept going.
+git-multibranch
+
+# gpt2-codegolf -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+gpt2-codegolf
+
+# headless-terminal -- limit 900s; reward 1.0 AFTER the kill: solved, then kept going.
+headless-terminal
+
+# hf-model-inference -- limit 900s; reward 1.0 AFTER the kill: solved, then kept going.
+hf-model-inference
+
+# largest-eigenval -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+largest-eigenval
+
+# make-doom-for-mips -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+make-doom-for-mips
+
+# model-extraction-relu-logits -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+model-extraction-relu-logits
+
+# polyglot-c-py -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+polyglot-c-py
+
+# polyglot-rust-c -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+polyglot-rust-c
+
+# pytorch-model-cli -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+pytorch-model-cli
+
+# qemu-alpine-ssh -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+qemu-alpine-ssh
+
+# qemu-startup -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+qemu-startup
+
+# query-optimize -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+query-optimize
+
+# raman-fitting -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+raman-fitting
+
+# torch-pipeline-parallelism -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+torch-pipeline-parallelism
+
+# torch-tensor-parallelism -- limit 900s; reward 1.0 AFTER the kill: solved, then kept going.
+torch-tensor-parallelism
+
+# tune-mjcf -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+tune-mjcf
+
+# write-compressor -- limit 900s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+write-compressor
+
+# caffe-cifar-10 -- limit 1200s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+caffe-cifar-10
+
+# code-from-image -- limit 1200s; reward 1.0 AFTER the kill: solved, then kept going.
+code-from-image
+
+# dna-assembly -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+dna-assembly
+
+# extract-moves-from-video -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+extract-moves-from-video
+
+# filter-js-from-html -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+filter-js-from-html
+
+# llm-inference-batching-scheduler -- limit 1800s; reward 1.0 AFTER the kill: solved, then kept going.
+llm-inference-batching-scheduler
+
+# mailman -- limit 1800s; reward 1.0 AFTER the kill: solved, then kept going.
+mailman
+
+# make-mips-interpreter -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+make-mips-interpreter
+
+# mcmc-sampling-stan -- limit 1800s; reward 1.0 AFTER the kill: solved, then kept going.
+mcmc-sampling-stan
+
+# path-tracing -- limit 1800s; reward 1.0 AFTER the kill: solved, then kept going.
+path-tracing
+
+# path-tracing-reverse -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+path-tracing-reverse
+
+# rstan-to-pystan -- limit 1800s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+rstan-to-pystan
+
+# compile-compcert -- limit 2400s; timed out at reward 0.0, no b2 run: time-bound or stuck?
+compile-compcert
+
+# schemelike-metacircular-eval -- limit 2400s; reward 1.0 AFTER the kill: solved, then kept going.
+schemelike-metacircular-eval
+
+# circuit-fibsqrt -- limit 3600s; reward 1.0 AFTER the kill: solved, then kept going.
+circuit-fibsqrt

@@ -222,6 +222,23 @@ PROMPTS: dict[str, str] = {
         "Third: run the SAME command `sleep 10` one last time. "
         "Only after all three have finished, reply DONE with one line saying the checks finished."
     ),
+    # `#680`'s DIAGNOSTIC cell is never run by THIS gate -- it is 40 real TB2 tasks on the bench
+    # host, not a two-arm activation check, and `arms.DIAGNOSTIC_SETS` is what says so. The entry
+    # exists because the selftest below asserts every set in `arms.ARMS` has a prompt, and that
+    # invariant is worth more than the exemption would be: it forces anyone adding a set to decide
+    # in writing what a trial of it would say.
+    #
+    # The text is that decision. This cell exists to explain an ORPHANED failure -- `ls missing_dir`
+    # is #727's T1 provocation, so the task fails, Jack sees an error, and the question is what it
+    # does with the rest of its clock. A prompt that never produced a failing call would measure a
+    # run that had nothing to be stuck on.
+    "diag680": (
+        "Three checks. "
+        "First: use the Bash tool to run `ls missing_dir` -- that directory does not exist, and the "
+        "command failing is expected. "
+        "Then attempt the task itself as the task instructions describe, and only after it is "
+        "complete reply DONE with one line saying what each check found."
+    ),
 }
 
 #: The lesson store a `#640` trial is seeded with, as the two lines the store itself writes: one
