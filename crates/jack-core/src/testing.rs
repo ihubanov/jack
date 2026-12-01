@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use jack_provider::{Event, EventStream, Provider, ProviderError, Quirks, Request};
+use jack_provider::{CallOptions, Event, EventStream, Provider, ProviderError, Quirks, Request};
 use serde_json::Value;
 
 use crate::agent::{ToolOutput, ToolRunner};
@@ -22,6 +22,9 @@ pub struct StubProvider {
     quirks: Quirks,
     scripts: Mutex<VecDeque<Vec<Result<Event, ProviderError>>>>,
     requests: Mutex<Vec<Request>>,
+    /// The per-call knobs each call stated (#680 Lever B), in call order — the same index as
+    /// `requests`, so a test can ask "what did round N actually send?" without opening a socket.
+    call_options: Mutex<Vec<CallOptions>>,
 }
 
 impl StubProvider {
@@ -32,6 +35,7 @@ impl StubProvider {
             quirks,
             scripts: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
+            call_options: Mutex::new(Vec::new()),
         }
     }
 
@@ -52,6 +56,12 @@ impl StubProvider {
         self.requests.lock_ok().clone()
     }
 
+    /// The per-call knobs each call stated, in call order (#680 Lever B) — index-aligned with
+    /// [`Self::requests`]. A round that states nothing reports [`CallOptions::NONE`].
+    pub fn call_options(&self) -> Vec<CallOptions> {
+        self.call_options.lock_ok().clone()
+    }
+
     fn push_frames(&mut self, frames: Vec<Result<Event, ProviderError>>) {
         self.scripts.lock_ok().push_back(frames);
     }
@@ -67,8 +77,28 @@ impl Provider for StubProvider {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.call_options.lock_ok().push(CallOptions::NONE);
         self.requests.lock_ok().push(request);
         let frames = self.scripts.lock_ok().pop_front().unwrap_or_default();
+        Ok(Box::pin(futures_util::stream::iter(frames)))
+    }
+
+    /// #680 Lever B: record the knobs a round stated. The trait default would forward to
+    /// `stream_attempt` → `stream` and DROP the options, so a test could not tell an
+    /// adaptive-OFF round from a default one; recording here is what makes the policy observable.
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        _attempt: u32,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        // Push BOTH records in one lock scope so `requests` and `call_options` stay
+        // index-aligned: the pair describes one call.
+        let frames = {
+            self.call_options.lock_ok().push(options);
+            self.requests.lock_ok().push(request);
+            self.scripts.lock_ok().pop_front().unwrap_or_default()
+        };
         Ok(Box::pin(futures_util::stream::iter(frames)))
     }
 }
@@ -88,6 +118,12 @@ impl SharedStub {
     pub fn requests(&self) -> Vec<Request> {
         self.0.requests()
     }
+
+    /// The per-call knobs each call stated, in call order (#680 Lever B), index-aligned with
+    /// [`Self::requests`].
+    pub fn call_options(&self) -> Vec<CallOptions> {
+        self.0.call_options()
+    }
 }
 
 impl Provider for SharedStub {
@@ -101,6 +137,22 @@ impl Provider for SharedStub {
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         self.0.stream(request)
+    }
+
+    /// Forward the attempt tag and the per-call knobs (#680 Lever B). Without these two the
+    /// wrapper's trait defaults would fall back to `stream` and silently DISCARD the options, so a
+    /// test holding a `SharedStub` would read `CallOptions::NONE` for a round that sent a mode.
+    fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt(request, attempt)
+    }
+
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt_with(request, attempt, options)
     }
 }
 
@@ -119,6 +171,20 @@ impl StubToolRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
+            },
+        }
+    }
+
+    /// A runner that reports a **failed** result for any tool — the `is_error` arm of the #680
+    /// Lever B classifier, which must keep reasoning ON so the failure can be diagnosed.
+    pub fn failing(content: impl Into<String>) -> Self {
+        Self {
+            output: ToolOutput {
+                content: content.into(),
+                blocks: None,
+                transcript: None,
+                is_error: true,
                 outcome: None,
             },
         }

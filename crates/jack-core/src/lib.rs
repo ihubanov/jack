@@ -196,6 +196,8 @@ pub mod redact;
 // (`JACK_REPEAT_NUDGE`), because the arm measured 46 of 50 such repeats SUCCEEDING, which is
 // exactly why the errors-based stall detector never saw them.
 pub mod repeat_nudge;
+// #680 Lever B: the per-round thinking policy — reasoning ON everywhere but a plain continuation.
+pub mod think_policy;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.

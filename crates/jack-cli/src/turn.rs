@@ -3643,6 +3643,10 @@ async fn prepare(
     // computed against, so it is resolved once here rather than derived twice.
     agent_config.max_tokens =
         jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
+    // #680 Lever B: the per-round thinking policy, when the deployment declares it
+    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
+    // what it was before the policy existed. Resolved once per run, like the window above.
+    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
     // §11.5 auto-dispatch (#303 S1/#390): the directive switch and the enforcement gate resolve
     // from the trial settings file (`autoDispatchGate`) with explicit settings outranking the
     // environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`), else the library default. The

@@ -364,6 +364,30 @@ pub trait Provider: Send + Sync {
         self.stream(request)
     }
 
+    /// Start one turn carrying **both** the retry attempt tag and per-call wire knobs (#680 B).
+    ///
+    /// The agent loop's own rounds need this pair: they retry, so the debug line must name the
+    /// attempt (#292), *and* they may state a per-round thinking mode, so the knobs must ride
+    /// (#640/#680). Each existing seam carries only one half — [`Self::stream_attempt`] the tag,
+    /// [`Self::stream_with`] the knobs — and they cannot be combined, so a round that states a
+    /// per-call mode would otherwise have to give up its attempt tag.
+    ///
+    /// The default forwards to [`Self::stream_attempt`] and **drops the options**: an adapter not
+    /// taught otherwise keeps its exact behaviour, and `CallOptions::NONE` remains precisely the
+    /// old call. The live adapters override it to pass both through to their encoder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stream`].
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        _options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream_attempt(request, attempt)
+    }
+
     /// Whether THIS wire accepts a per-call reasoning-**effort** hint (#640).
     ///
     /// Both wires accept one, but through **different fields**, and the difference is measured

@@ -1030,6 +1030,18 @@ impl Provider for AnthropicWire {
     ) -> Result<EventStream, ProviderError> {
         self.start(request, None, options)
     }
+
+    /// #680 Lever B: a round that both retries and states its own thinking mode. `start` already
+    /// takes the attempt tag and the options together, so this is the whole of it; the encoder's
+    /// `CallOptions::NONE` branch keeps an unarmed run byte-identical to `stream_attempt`.
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.start(request, Some(attempt), options)
+    }
 }
 
 impl AnthropicWire {

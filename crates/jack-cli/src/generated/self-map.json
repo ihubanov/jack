@@ -2246,6 +2246,10 @@
           "path": "crates/jack-provider/src/wire.rs"
         },
         {
+          "name": "JACK_THINK_POLICY",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_TLS_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },

@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use futures_util::task::AtomicWaker;
 use futures_util::StreamExt;
 use jack_provider::{
-    ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
-    StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
+    CallOptions, ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role,
+    StopReason, StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
 };
 use serde_json::Value;
 
@@ -199,6 +199,13 @@ pub struct AgentConfig {
     /// run may cost is a deployment's decision, and the count is the RUN's, not a constant.
     /// [`crate::malformed::MalformedSettings::default`] keeps the shipped value.
     pub malformed: crate::malformed::MalformedSettings,
+    /// The per-round thinking policy (#680 Lever B), from `JACK_THINK_POLICY`.
+    ///
+    /// Default [`crate::think_policy::ThinkPolicy::Off`]: the loop states no per-round thinking
+    /// mode, so every request is exactly what it was before the policy existed. `Adaptive` turns
+    /// hidden reasoning off on the one round class it was measured on — a plain continuation after
+    /// a single successful tool result — and inherits the session's mode everywhere else.
+    pub think_policy: crate::think_policy::ThinkPolicy,
 }
 
 impl AgentConfig {
@@ -247,6 +254,7 @@ impl Default for AgentConfig {
             language_anchor: None,
             response_language: None,
             malformed: crate::malformed::MalformedSettings::default(),
+            think_policy: crate::think_policy::ThinkPolicy::default(),
         }
     }
 }
@@ -6753,6 +6761,43 @@ impl Agent {
                 });
                 continue;
             }
+            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
+            // run did — and none of them looks at the DISK, which is why #711 produced trials that
+            // ended `verified=true` having written nothing the task named. This is that look.
+            //
+            // It is called HERE — before the verify gate below — and that placement is the second
+            // half of #592's fix. It used to sit at the ACCEPT site, past `stop_verify` and past
+            // A.4, and with `JACK_VERIFY_GATE` at its default (the shipped state, and the bench's)
+            // the gate refuses, defers an ending, or continues on every turn, so the accept site
+            // was never reached and the check never ran at all: the `deliverable-check:` marker
+            // appeared only with the gate off. A check that silently does nothing in the
+            // configuration the product actually ships is worse than no check, because the read-out
+            // says the run was clean. Ordered ahead of the gate, the disk is consulted whatever the
+            // gate decides, and the gate then judges a turn the re-entry has already been offered
+            // for.
+            //
+            // Clauses, each the narrow direction — see [`Self::deliverable_check_reentry`]:
+            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
+            //      unarmed run reaches the accept return byte-identically;
+            //  (ii) headless only — an interactive user is reading the answer and can say "you did
+            //      not write the file", and `#596`'s construction says behaviour there must not
+            //      move;
+            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
+            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
+            //      model that answers by not writing the file must not be re-entered forever;
+            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
+            //      means running the task's graded test.
+            if self.deliverable_check_reentry(
+                &mut messages,
+                &used,
+                &mut deliverable_reentered,
+                observer,
+            ) {
+                // Same reason as the refusal arms below: a streamed retry can drop the very tool
+                // call the re-entry is asking the model to make.
+                force_non_stream = true;
+                continue;
+            }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
             // allowance is the run's (`verify.max_refusals`, default one), and a refusal with the
@@ -7095,61 +7140,6 @@ impl Agent {
                     nudge_error: None,
                     usage,
                 });
-            }
-            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
-            // run did — and none of them looks at the DISK, which is why #711 produced trials that
-            // ended `verified=true` having written nothing the task named. This is that look, and
-            // it is deliberately the LAST gate: a run refused here has already passed the stop gate
-            // and A.4, so the only thing being added is the concrete fact that a named artifact is
-            // not there.
-            //
-            // Clauses, each the narrow direction:
-            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
-            //      unarmed run reaches the accept return byte-identically;
-            //  (ii) headless only — an interactive user is reading the answer and can say "you did
-            //      not write the file", and `#596`'s construction says behaviour there must not
-            //      move;
-            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
-            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
-            //      model that answers by not writing the file must not be re-entered forever;
-            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
-            //      means running the task's graded test.
-            if let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
-                self.config.dispatch.headless
-                    && !deliverable_reentered
-                    && !crate::verify::is_handoff_turn(&used)
-            }) {
-                // The workspace the paths are resolved against. A prompt path is usually absolute
-                // (`/app/out.txt`), so this only decides the relative case.
-                let root =
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let unmet = deliverables.unmet(&root);
-                jack_provider::debug::log(&crate::deliverable_check::check_line(
-                    deliverables.items.len(),
-                    &unmet,
-                ));
-                if !unmet.is_empty() {
-                    deliverable_reentered = true;
-                    if let Some(obs) = observer {
-                        obs.notice(&format!(
-                            "the task names {} deliverable(s) that are not on disk — continuing the \
-                             run once to produce them",
-                            unmet.len()
-                        ));
-                    }
-                    messages.push(Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::Text {
-                            text: crate::deliverable_check::reentry_message(&unmet),
-                        }],
-                        // Harness feedback, not the user's words: never a cue or a pin (#228).
-                        is_meta: true,
-                    });
-                    // Same reason as the refusal arms above: a streamed retry can drop the very
-                    // tool call the re-entry is asking the model to make.
-                    force_non_stream = true;
-                    continue;
-                }
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
@@ -7673,8 +7663,27 @@ impl Agent {
         // call's total. Both are measured here rather than in the transport so an adapter cannot
         // start or stop the clock differently from its peers.
         let api_started = Instant::now();
+        // #680 Lever B: the round's thinking mode, decided from the messages that are about to be
+        // SENT rather than from a counter — so the decision and the request cannot disagree. Under
+        // the default policy this is `None` and the call below is `stream_attempt`, byte-identical
+        // to the pre-policy path; only `adaptive` ever states a mode, and only on a plain
+        // continuation. `disabled` is the mode whose wire shape is measured on both adapters.
+        let think_mode = match self.config.think_policy {
+            crate::think_policy::ThinkPolicy::Off => None,
+            // `request.messages`, not `messages`: the classifier must read what is SENT, so a fold
+            // or a preflight narrowing can never leave the decision describing a different
+            // conversation than the one on the wire. `None` (thinking stays on) states no mode, so
+            // the session's own `JACK_THINKING` stands exactly as before.
+            crate::think_policy::ThinkPolicy::Adaptive => {
+                (!crate::think_policy::wants_thinking(&request.messages)).then_some("disabled")
+            }
+        };
+        let options = CallOptions {
+            thinking: think_mode,
+            ..CallOptions::NONE
+        };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
-            self.provider.stream_attempt(request, attempt)
+            self.provider.stream_attempt_with(request, attempt, options)
         })
         .map_err(|error| ModelCallFailure {
             error,
@@ -8300,6 +8309,73 @@ impl Agent {
                 is_meta: true,
             });
         }
+    }
+
+    /// #592: run the deliverable check at this turn's end and re-enter ONCE if a deliverable the
+    /// task NAMED is not on disk. Returns whether it re-entered, so the caller can `continue` with
+    /// the same non-streaming retry every other refusal arm uses.
+    ///
+    /// Called from the accept decision **ahead of the verify gate**, not after it. At the pure
+    /// accept site it was unreachable in the shipped configuration: `JACK_VERIFY_GATE` defaults ON
+    /// and the gate refuses, defers or continues on every turn, so the accept site was never
+    /// reached and the check never ran. Ordering it first means the disk is consulted on every
+    /// turn-end whatever the gate decides; the gate then judges a turn the re-entry has already
+    /// been offered for.
+    ///
+    /// Every clause is the narrow direction, because a false re-entry spends a turn and can lose a
+    /// task that had already passed:
+    /// * `self.deliverables` is `None` unless the caller armed the switch — an unarmed run reaches
+    ///   the accept return byte-identically;
+    /// * headless only — an interactive reader can say "you did not write the file", and #596's
+    ///   construction says behaviour there must not move;
+    /// * a hand-off turn made no claim about the task, so it is not a completion claim;
+    /// * ONCE per run (`reentered`) — the check looks at the disk, so a model that answers by not
+    ///   writing the file must not be re-entered forever;
+    /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
+    ///   running the task's graded test.
+    ///
+    /// The `deliverable-check:` line is written on EVERY armed call, accept included, so an A/B can
+    /// tell an arm that never ran from one that ran and found everything.
+    fn deliverable_check_reentry(
+        &self,
+        messages: &mut Vec<Message>,
+        used: &[crate::verify::ToolCall],
+        reentered: &mut bool,
+        observer: Option<&dyn TurnObserver>,
+    ) -> bool {
+        let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
+            self.config.dispatch.headless && !*reentered && !crate::verify::is_handoff_turn(used)
+        }) else {
+            return false;
+        };
+        // The workspace the paths are resolved against. A prompt path is usually absolute
+        // (`/app/out.txt`), so this only decides the relative case.
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let unmet = deliverables.unmet(&root);
+        jack_provider::debug::log(&crate::deliverable_check::check_line(
+            deliverables.items.len(),
+            &unmet,
+        ));
+        if unmet.is_empty() {
+            return false;
+        }
+        *reentered = true;
+        if let Some(obs) = observer {
+            obs.notice(&format!(
+                "the task names {} deliverable(s) that are not on disk — continuing the run once to \
+                 produce them",
+                unmet.len()
+            ));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: crate::deliverable_check::reentry_message(&unmet),
+            }],
+            // Harness feedback, not the user's words: never a cue or a pin (#228).
+            is_meta: true,
+        });
+        true
     }
 
     /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
@@ -14436,6 +14512,201 @@ mod tests {
             "the ended transcript must stay wire-valid: the CLI reassigns it to `history` and \
              re-sends it on the next turn, where an empty assistant turn is rejected"
         );
+    }
+
+    /// #680 Lever B: the ONE call site every round goes through, and the knobs each round states.
+    ///
+    /// Three rounds, so the classifier is exercised on both its answers in one run: the opening
+    /// ask (thinking stays ON), a continuation after a single successful result (thinking OFF),
+    /// then a second single-result continuation (OFF again). The assertion is on what the provider
+    /// RECEIVED — not on the classifier's return value — so a decision that never reaches the wire
+    /// fails here, which is the only failure mode that costs an operator anything.
+    #[tokio::test]
+    async fn adaptive_thinking_turns_off_only_on_the_plain_continuation_rounds() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(tool_round())
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                think_policy: crate::think_policy::ThinkPolicy::Adaptive,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let knobs = provider.call_options();
+        assert_eq!(
+            knobs.len(),
+            3,
+            "three model calls: two tool rounds and the answer"
+        );
+        assert_eq!(
+            knobs[0].thinking, None,
+            "the opening ask states no mode, so the session's own JACK_THINKING stands"
+        );
+        assert_eq!(
+            knobs[1].thinking,
+            Some("disabled"),
+            "the round after a single successful result is the one class this policy turns off"
+        );
+        assert_eq!(
+            knobs[2].thinking,
+            Some("disabled"),
+            "a second plain continuation is the same shape and gets the same answer"
+        );
+    }
+
+    /// #680 Lever B, the fail-safe half: a failed tool call keeps reasoning ON.
+    ///
+    /// This is the arm that must never be off. A continuation after an error has to diagnose it,
+    /// so the policy leaves the session's mode alone; asserting `None` (rather than `Some(_)`) is
+    /// what proves the run is silent on this round instead of merely choosing a different string.
+    #[tokio::test]
+    async fn a_round_after_a_failed_tool_call_keeps_the_session_thinking_mode() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(end_turn_script("the file was missing")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                think_policy: crate::think_policy::ThinkPolicy::Adaptive,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::failing("no such file")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let knobs = provider.call_options();
+        assert_eq!(knobs.len(), 2);
+        assert_eq!(
+            knobs[1].thinking, None,
+            "a failed call must keep reasoning on, so the round states NO mode"
+        );
+    }
+
+    /// #680 Lever B, the default: with the policy unset every round is exactly the pre-policy call.
+    ///
+    /// `AgentConfig::default()` carries `ThinkPolicy::Off`, so this is what a deployment that says
+    /// nothing gets. Non-vacuity: the same three-round script under `Adaptive` DOES state
+    /// `disabled` (the test above), so this asserts a real branch rather than the absence of one.
+    #[tokio::test]
+    async fn the_default_policy_states_no_thinking_mode_on_any_round() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        for (index, options) in provider.call_options().iter().enumerate() {
+            assert_eq!(
+                options.thinking, None,
+                "round {index}: an unset policy must send the same body it always did"
+            );
+            assert_eq!(
+                *options,
+                jack_provider::CallOptions::NONE,
+                "round {index}: and no other knob rides along either"
+            );
+        }
     }
 
     /// #599: a turn that already spoke a tool round and THEN ran out of output budget must not

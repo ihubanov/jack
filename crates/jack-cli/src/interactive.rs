@@ -1500,6 +1500,10 @@ pub async fn run_interactive(
     // the reservation the fold's engagement ruler is computed against.
     agent_config.max_tokens =
         jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
+    // #680 Lever B: the per-round thinking policy, when the deployment declares it
+    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
+    // what it was before the policy existed. Resolved once per run, like the window above.
+    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
     // #431 (T2-5): hand the renderer the SAME declared window so the live status row can paint the
     // payload's `context_window.used_percentage`. Undeclared ⇒ `None`: the shipped 200k default is
     // a fold assumption, not a measurement (provenance #385), so the row paints no percentage

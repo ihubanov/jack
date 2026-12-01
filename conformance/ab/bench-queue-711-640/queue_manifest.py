@@ -63,7 +63,29 @@ QUEUE: tuple[str, ...] = ("640", "680", "606", "592")
 #: Sets the queue expects but that are not defined yet. Named rather than merely absent so that
 #: "the architect has not landed it" is a recorded decision and not an oversight, and so
 #: :func:`queue_errors` can tell the two apart.
-PENDING: dict[str, str] = {}
+#:
+#: The two #680 lever cells are here, not in `ARMS`, because neither is startable today. Each
+#: reason is a fact about the tree or about this harness, not a preference:
+#:
+#: * `680-maxout` -- lever A (`JACK_MAX_OUTPUT_TOKENS`, MR !1883). The switch is NOT on main:
+#:   `git grep JACK_MAX_OUTPUT_TOKENS origin/main -- crates/jack-config/src/lib.rs` returns nothing
+#:   while that MR is open. A bench prefix is built from a pinned main sha, so an arm rendered from
+#:   main today would launch a binary that reads no such key -- the "armed but unreachable" cell
+#:   this directory exists to refuse.
+#: * `680-think` -- lever B (`JACK_THINK_POLICY=adaptive`, MR !1884, merged). Armable from main
+#:   today and still not startable, because its only witness is the REQUEST BODY: `max_tokens` on
+#:   every request, and `thinking: {"type": "disabled"}` on a continuation round
+#:   (crates/jack-provider/src/wire.rs, `body.insert("thinking"...)`). No value in `arms.EVIDENCE`
+#:   reads a body -- the terminal frame carries neither field, `--dump-tools` opens no transport,
+#:   and the debug sink prints `max_tokens` only on the output-cap RETRY line and never the round's
+#:   thinking mode. So it needs a scripted-gateway witness kind plus an ACTIVE record from a host
+#:   with a live endpoint (smoke.py `check_smoke`).
+PENDING: dict[str, str] = {
+    "680-maxout": "JACK_MAX_OUTPUT_TOKENS is not on main yet (MR !1883 open), so no main-built "
+                  "prefix can arm it -- queue this the moment that MR lands",
+    "680-think": "armable from main (MR !1884 merged) but unwitnessable by any arms.EVIDENCE kind: "
+                 "the only evidence is the request body, which nothing in this harness reads",
+}
 
 #: Sets that exist in `arms.ARMS` and are deliberately NOT in this queue. Same reason as PENDING in
 #: reverse: without this, a set added to `arms.py` would be silently unqueued, and a set already

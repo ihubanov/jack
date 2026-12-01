@@ -29,6 +29,18 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   output: smaller than the runaways' share because each was retried, and every retry finished
   under the old cap (11,481 / 14,455 / 21,654), so a lower cap bounds the first call and cannot
   starve the retry.
+- **A per-round thinking policy can switch hidden reasoning off on the rounds that cannot justify
+  it (`JACK_THINK_POLICY=adaptive`, #680).** Unset, nothing changes. `adaptive` leaves the session's
+  thinking mode alone on every round *except* a plain continuation — one that follows exactly one
+  successful tool result and nothing else — where it sends `enable_thinking: false`. Reasoning stays
+  on for the first round, after a user or meta message, after any failed tool call, and after a round
+  that issued more than one call (a plan still unfolding). Over the 37 passing trials of
+  `b2-control`, that OFF class is **69.1% of rounds and 70.2% of output tokens** — but that is a
+  bound on exposure, not on savings: on the pinned gateway, thinking-off **relocates** tokens into
+  visible text (a probe spent 0 reasoning and 2,768 completion tokens) rather than deleting them, so
+  the saving is the reasoning share of those rounds, and only the bench can say what survives the
+  pass-rate check. An unrecognised value is ignored with a warning rather than silently switching
+  reasoning off across a run.
 
 - **`jack --version` now names the build, not just the version (#687).** It prints
   `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from
