@@ -519,6 +519,21 @@ pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
 /// depend on the other (`jack-tools` and `jack-core` are siblings; this crate is the shared seam).
 pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 
+/// The env name for the per-round **thinking policy** (#680 Lever B): `JACK_THINK_POLICY`.
+///
+/// **OFF by default.** Unset (or empty) keeps today's behaviour exactly: the run states no
+/// per-round thinking mode, so each wire emits whatever the session's `JACK_THINKING` resolved to.
+/// `adaptive` turns hidden reasoning OFF on the rounds that cannot justify it — the plain
+/// continuations that follow a single successful tool result — and leaves it ON everywhere else
+/// (the first round, after any failure, after a user or meta message, after a round that planned).
+///
+/// It is a **cost** lever: measured over b2-control's passing trials, that OFF class is 69.0% of
+/// rounds and 70.2% of output tokens. It is a separate switch from `JACK_THINKING` because the two
+/// answer different questions — `JACK_THINKING` is the session-wide mode, this decides one round at
+/// a time — and a deployment must be able to run the A/B without also touching the arm that sets
+/// neither. Jack's own name (#153 class 2).
+pub const THINK_POLICY_KEYS: &[&str] = &["JACK_THINK_POLICY"];
+
 /// Whether an explicit `JACK_MISSING_TOOL_HINT` value turns the hint on.
 ///
 /// Only an explicit truthy value enables it: `1`, `true`, `yes` or `on`, case-insensitive and
@@ -1511,6 +1526,8 @@ mod tests {
             DYN_MEM_REPORTBACK_KEYS,
             DYN_MEM_SUFFICIENCY_GATE_KEYS,
             DYN_MEM_CUELESS_BOUND_KEYS,
+            // #680 Lever B: the per-round thinking policy. Jack's own name, like every knob.
+            THINK_POLICY_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(

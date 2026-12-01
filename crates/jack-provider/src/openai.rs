@@ -1173,6 +1173,18 @@ impl Provider for OpenAiCompat {
     ) -> Result<EventStream, ProviderError> {
         self.start(request, None, options)
     }
+
+    /// #680 Lever B: a round that both retries and states its own thinking mode — see
+    /// [`AnthropicWire::stream_attempt_with`]. Both knobs land in one encoder call so the two
+    /// cannot disagree about which round this is.
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.start(request, Some(attempt), options)
+    }
 }
 
 impl OpenAiCompat {
@@ -2011,6 +2023,102 @@ mod tests {
         assert!(
             adaptive_body.get("chat_template_kwargs").is_none(),
             "`adaptive` has no measured shape and must not be invented: {adaptive_body}"
+        );
+    }
+
+    /// #680 Lever B: the seam the agent loop actually calls — attempt tag AND per-call knobs in
+    /// one call — must reach the WIRE, not be dropped by a trait default.
+    ///
+    /// This is the failure mode the override exists to prevent: `Provider::stream_attempt_with`
+    /// defaults to forwarding to `stream_attempt` and discarding the options, so an adapter that
+    /// forgot to override it would compile, pass the classifier tests, and silently send every
+    /// adaptive round with the session's mode. The assertion is on the encoded BODY for that reason.
+    #[test]
+    fn an_adaptive_round_reaches_the_wire_with_the_off_switch_and_its_attempt_tag() {
+        let request = Request {
+            model: "local-model".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "a tool result is all this round carries".into(),
+                }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 4096,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        let options = CallOptions {
+            thinking: Some("disabled"),
+            ..CallOptions::NONE
+        };
+        let _stream = adapter.stream_attempt_with(request, 2, options).unwrap();
+
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": false }),
+            "the adaptive round's OFF must be the measured field, not reasoning_effort: {body}"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "and nothing unmeasured rides along: {body}"
+        );
+    }
+
+    /// #680 Lever B, the default arm: the same seam with `CallOptions::NONE` must produce a body
+    /// byte-identical to the pre-policy one — no `chat_template_kwargs`, no temperature.
+    #[test]
+    fn the_same_seam_with_no_options_sends_the_pre_policy_body() {
+        let request = Request {
+            model: "local-model".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 4096,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        let _stream = adapter
+            .stream_attempt_with(request.clone(), 1, CallOptions::NONE)
+            .unwrap();
+        let via_seam = seen.lock().unwrap().clone().expect("sent").body;
+
+        // The reference: the encoder called the way the pre-policy path called it.
+        let reference = crate::openai::encode_request("http://127.0.0.1:8789", &request)
+            .expect("encodes")
+            .body;
+        assert_eq!(
+            via_seam, reference,
+            "an unarmed round through the new seam must send exactly the old body"
+        );
+        let body: Value = serde_json::from_str(&via_seam).unwrap();
+        assert!(
+            body.get("chat_template_kwargs").is_none(),
+            "no mode is stated when the policy says nothing: {body}"
         );
     }
 

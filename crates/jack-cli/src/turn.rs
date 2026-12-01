@@ -3637,6 +3637,10 @@ async fn prepare(
     // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
     // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
     agent_config.context_window = jack_core::dynmem::context_window_from_env();
+    // #680 Lever B: the per-round thinking policy, when the deployment declares it
+    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
+    // what it was before the policy existed. Resolved once per run, like the window above.
+    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
     // §11.5 auto-dispatch (#303 S1/#390): the directive switch and the enforcement gate resolve
     // from the trial settings file (`autoDispatchGate`) with explicit settings outranking the
     // environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`), else the library default. The

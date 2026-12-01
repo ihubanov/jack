@@ -1494,6 +1494,10 @@ pub async fn run_interactive(
     // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
     // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
     agent_config.context_window = jack_core::dynmem::context_window_from_env();
+    // #680 Lever B: the per-round thinking policy, when the deployment declares it
+    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
+    // what it was before the policy existed. Resolved once per run, like the window above.
+    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
     // #431 (T2-5): hand the renderer the SAME declared window so the live status row can paint the
     // payload's `context_window.used_percentage`. Undeclared ⇒ `None`: the shipped 200k default is
     // a fold assumption, not a measurement (provenance #385), so the row paints no percentage
