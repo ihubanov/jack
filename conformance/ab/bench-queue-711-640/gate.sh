@@ -37,13 +37,16 @@ for set_name, pairs in arms.PAIRS.items():
         if not got:
             bad.append(f"{set_name} {a}->{b}: the pair differs by NOTHING")
 
-# Every OFF arm is the control in at least one pair, and carries no treatment key.
-off_arms = {a for pairs in arms.PAIRS.values() for a, _ in pairs}
-for set_name, off in (("711", "off"), ("640", "off")):
-    if off not in arms.ARMS[set_name]:
-        bad.append(f"{set_name}: no {off} arm")
-    if arms.ARMS[set_name][off]:
-        bad.append(f"{set_name}: the {off} arm sets {sorted(arms.ARMS[set_name][off])}")
+# Every judged set needs a control, and that control is the arm whose treatment dict is EMPTY --
+# decided by the arm itself, not by its position in a PAIRS tuple. #640's second pair is
+# ("on", "on-map"), so reading position 0 as "the control" wrongly demanded that its ON arm be
+# empty. Derived from arms.ARMS so a set added later is checked without editing this gate.
+for set_name, set_arms in arms.ARMS.items():
+    if set_name not in arms.PAIRS:
+        bad.append(f"{set_name}: defined in ARMS but judged in no PAIRS entry")
+        continue
+    if not any(not own for own in set_arms.values()):
+        bad.append(f"{set_name}: no control arm (every treatment is non-empty)")
 
 # #640's third arm must BE the plain ON arm plus the name map -- nothing else -- or the pair
 # measures something other than the map.
@@ -171,8 +174,13 @@ else
       fail "render is not deterministic: $b differs between two runs"
     fi
   done
-  if [ "$n" -lt 5 ]; then
-    fail "expected 5 rendered yamls (2 for #711, 3 for #640), found $n"
+  # The expected count is DERIVED from arms.ARMS, not restated: this check used to say "5, 2 for
+  # #711 and 3 for #640", so a set added to arms.py could render fewer files than it has arms and
+  # the gate would still pass. `-ne` rather than `-lt`, because MORE yamls than arms means a stale
+  # file in the out dir, which is equally a renderer/table disagreement.
+  want_n="$(python3 -c 'import arms; print(sum(len(v) for v in arms.ARMS.values()))')"
+  if [ "$n" -ne "$want_n" ]; then
+    fail "expected $want_n rendered yamls (one per arm in arms.ARMS), found $n"
   else
     ok "$n yamls render and two runs are byte-identical"
   fi
@@ -236,6 +244,24 @@ if "JACK_REASONING_AGENT" not in on or "JACK_DIRECTIVE_NAME_MAP" in on:
 on_map = env_keys(out / "job-640-on-map.yaml")
 if not {"JACK_REASONING_AGENT", "JACK_DIRECTIVE_NAME_MAP"} <= on_map:
     bad.append(f"640-on-map is missing a key: {sorted(on_map)}")
+
+# EVERY arm of EVERY set, read back off the file it will actually be launched from. The checks
+# above are the per-set specifics; this loop is the seam that makes them non-exhaustive without
+# leaving a set unchecked -- #680's `cap` arm would render here and nowhere else assert its key.
+# The expected env for an arm is the base plus that arm's own treatment, so a renderer that
+# dropped a base key (fail-open judge) or leaked a sibling's treatment key fails here.
+for set_name, set_arms in arms.ARMS.items():
+    for arm, own in set_arms.items():
+        path = out / f"job-{set_name}-{arm}.yaml"
+        if not path.is_file():
+            bad.append(f"{set_name}/{arm}: no rendered yaml at {path.name}")
+            continue
+        got = env_keys(path)
+        want = (BASE - set(own)) | set(own)
+        if got - want:
+            bad.append(f"{set_name}/{arm}: rendered unexpected keys: {sorted(got - want)}")
+        if want - got:
+            bad.append(f"{set_name}/{arm}: rendered yaml is missing keys: {sorted(want - got)}")
 
 if bad:
     for b in bad:

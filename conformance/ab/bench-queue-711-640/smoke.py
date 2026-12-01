@@ -1,4 +1,4 @@
-"""Activation gate for the #711 and #640 bench queues.
+"""Activation gate for the #711, #640 and #680 bench queues.
 
 This is the rule that came out of two inert A/Bs: **a block is not spent until the arm proves it
 was armed.** A treatment that never fires and a treatment that fires and does nothing produce the
@@ -11,6 +11,28 @@ So this runs 2-3 trials per arm, on a built binary and a live model, and FAILS u
   * every ON arm reads non-zero on the action it is supposed to cause, and
   * for #640's name-map arm, more specifically: `directives_mapped > 0` AND `directives_malformed`
     strictly lower than the plain-ON arm, because the map can only move a reply OUT of malformed.
+
+#680 is the exception that proves the rule, and it is the reason this file has two judges rather
+than one. `JACK_TOOL_DESC_CAP` has **no counter**: its armed signature is that the advertised tool
+prefix got SMALLER and the cut descriptions carry a truncation marker. A frame-reading gate would
+see nothing move on a perfectly armed arm and call it inert -- the exact false negative this file
+exists to prevent. So #680 is judged from the built surface instead (`arms.EVIDENCE["680"] ==
+"surface"`):
+
+  * `jack --dump-tools --json` under each arm, with a fresh scratch config home so an operator's
+    own tree cannot leak in;
+  * the `cap` arm's tools-prefix token estimate must be **strictly smaller** than `off`'s, by at
+    least `_SURFACE_SHRINK_FLOOR` (a no-op build must not pass on a rounding difference);
+  * the `off` arm must be **unchanged**: every tool present, and **zero** truncation markers, so
+    the off path is the shipped text;
+  * the advertised tool NAME sets must be **identical**, because the cap trims prose and never
+    drops a tool (that would be the #680 stop-gate defect in a new form).
+
+Why no live turn for #680, when #711/#640 need one: the cap is resolved ONCE at surface assembly
+(`jack_config::tool_desc_cap_from_env`, read by `surface::advertised_tool_definitions`), not per
+turn. `--dump-tools` reports the SAME list a live turn advertises -- one builder, #216 -- so a
+per-trial frame would spend model calls and add no evidence. `PROMPTS["680"]` therefore exists only
+to satisfy the "every set has a prompt" invariant; `run_set` never sends it.
 
 It emits no effect size and no verdict about whether the feature helps. It answers one question:
 did the switch reach the process?
@@ -51,6 +73,26 @@ TRIAL_TIMEOUT_SEC = 900
 #: shorter than a trial's: a build that needs longer than this to say which one it is, is a build
 #: this gate refuses to spend trials on anyway.
 PREFLIGHT_TIMEOUT_SEC = 180
+
+#: The per-definition token ruler, mirrored from the product so the two arms are measured on one
+#: scale. `estimate_text` is `crates/jack-context/src/estimate.rs` (ceil of bytes/4) and a tool's
+#: cost is `preflight::tool_tokens` -- name + description at that rate, schema at
+#: `estimate_dense` (ceil of bytes/2) over its compact JSON.
+#:
+#: The schema serialization cannot be byte-identical to Rust's, and it does not need to be: the
+#: SAME function measures BOTH arms, and the cap never touches a schema (surface.rs's
+#: `cap_descriptions` rewrites only `def.description`), so any ruler offset is a constant that
+#: cancels in the difference. What moves the total is description bytes, and those are read
+#: verbatim out of the JSON and never re-serialized.
+_BYTES_PER_TOKEN = 4
+_DENSE_BYTES_PER_TOKEN = 2
+
+#: How much smaller the `cap` arm's tools prefix must be, as a fraction of the `off` arm's. Not a
+#: tolerance: a floor, so a build where the switch is inert (equal bytes) or merely noisy cannot
+#: pass. 10% is deliberately far below the merged measurement (MR 1854, commit `6a26d36a1`: the
+#: token ledger's `tools` bucket 19,729 -> 14,945, -24.2%) so the gate is not measuring how well
+#: the cap works -- only that it did.
+_SURFACE_SHRINK_FLOOR = 0.10
 
 #: The sentence a build without the live provider transport prints INSTEAD of running a turn
 #: (crates/jack-cli/src/main.rs:2085 and :2248). Matched verbatim: it is the build's own words,
@@ -118,6 +160,16 @@ PROMPTS: dict[str, str] = {
         "Second: use the Read tool on README.md. "
         "Third: edit README.md to add a line '- smoke: ok' at the end. "
         "Then reply DONE with one line saying what each check found."
+    ),
+    # `#680`'s prompt is NEVER SENT. `run_set` judges this set from `--dump-tools --json`, which
+    # reads the advertised surface with no model and no turn, so spending trials here would buy
+    # nothing (see the module docstring). The entry exists because the selftest asserts every set in
+    # `arms.ARMS` has a prompt -- an invariant that keeps a set from being added without anybody
+    # deciding what a trial of it would say. The text is that decision, written down: if this set is
+    # ever run live, the turn must at least ask for a tool call, because a turn that calls nothing
+    # never exercises the surface the cap is a property of.
+    "680": (
+        "Use the Read tool on README.md, then reply DONE with one line saying what it contains."
     ),
 }
 
@@ -237,6 +289,86 @@ def _env_for(set_name: str, arm: str) -> dict[str, str]:
     env = _base_env()
     env.update(arms.arm_env(set_name, arm))
     return env
+
+
+def _dump_surface(jack: str, set_name: str, arm: str) -> list[dict] | None:
+    """`jack --dump-tools --json` under one arm's env, parsed. `None` when the probe failed.
+
+    This is the #680 witness. `--dump-tools` reports the list a live turn advertises -- one builder,
+    `surface::advertised_tool_definitions` (#216) -- and the description cap is applied inside that
+    builder, so what this reads is what a model would be handed. Model-free and cheap: no endpoint,
+    no trust prompt, no turn.
+
+    The scratch config home and HOME are set exactly as `crates/jack-cli/tests/tool_desc_cap_680.rs`
+    does, so the surface measured is the build's and not this machine's. `JACK_TOOL_DESC_CAP` and
+    the whole arm env are layered over a scrubbed ambient env, so a stale export cannot ride an
+    arm it was not assigned to.
+
+    `None`, never `[]`: a probe that did not run is an absent reading, and the judge must say so
+    rather than score an empty surface as "the cap removed every tool".
+    """
+    env = _env_for(set_name, arm)
+    with tempfile.TemporaryDirectory(prefix=f"jack-smoke-surface-{set_name}-{arm}-") as raw:
+        scratch = Path(raw)
+        env["JACK_CONFIG_DIR"] = str(scratch)
+        env["HOME"] = str(scratch)
+        try:
+            proc = subprocess.run(
+                [jack, "--dump-tools", "--json"],
+                cwd=scratch,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=PREFLIGHT_TIMEOUT_SEC,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"  --dump-tools failed for {set_name}/{arm}: {exc}", file=sys.stderr)
+            return None
+    if proc.returncode != 0:
+        print(f"  --dump-tools exited {proc.returncode} for {set_name}/{arm}; stderr tail:",
+              file=sys.stderr)
+        print("  " + (proc.stderr or "<empty>")[-1000:], file=sys.stderr)
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        print(f"  --dump-tools emitted unparseable JSON for {set_name}/{arm}: {exc}",
+              file=sys.stderr)
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [entry for entry in parsed if isinstance(entry, dict) and "name" in entry]
+
+
+def _surface_facts(defs: list[dict]) -> dict:
+    """The two pure facts #680 is judged on: a tools-token total, and a marker/name census.
+
+    `tools_tokens` mirrors the product's own ruler (`_BYTES_PER_TOKEN` and `_DENSE_BYTES_PER_TOKEN`
+    above), `marked` counts definitions carrying `arms.TOOL_DESC_MARKER`, and `names` is the
+    advertised set. All three are facts about the bytes just read -- nothing here infers that the
+    cap "worked", which is the judge's job.
+    """
+    total = 0
+    marked = 0
+    names: set[str] = set()
+    for defn in defs:
+        name = defn.get("name")
+        if not isinstance(name, str):
+            continue
+        names.add(name)
+        description = defn.get("description") or ""
+        if not isinstance(description, str):
+            description = ""
+        if arms.TOOL_DESC_MARKER in description:
+            marked += 1
+        schema_bytes = len(json.dumps(defn.get("input_schema"), separators=(",", ":")))
+        total += (
+            -(-len(name.encode()) // _BYTES_PER_TOKEN)
+            + -(-len(description.encode()) // _BYTES_PER_TOKEN)
+            + -(-schema_bytes // _DENSE_BYTES_PER_TOKEN)
+        )
+    return {"tools_tokens": total, "marked": marked, "names": names}
 
 
 def _seed_lessons(trial_dir: Path) -> Path:
@@ -474,7 +606,15 @@ def _trial_counters(set_name: str, trial: dict) -> dict[str, int] | None:
 
 
 def run_set(set_name: str, jack: str, trials: int, out_dir: Path) -> int:
-    """Run every arm `trials` times, print the table, and apply the activation rule."""
+    """Run every arm `trials` times, print the table, and apply the activation rule.
+
+    #680 takes the surface path instead: one `--dump-tools --json` per arm, no trials, no model. It
+    is dispatched HERE rather than in `main` so every caller (`main`, the selftest's own callers,
+    `harbor_smoke`'s imports) goes through one door and `--set 680` cannot silently spend trials it
+    does not read.
+    """
+    if arms.EVIDENCE.get(set_name) == "surface":
+        return _run_surface_set(set_name, jack)
     arms_to_run = list(arms.ARMS[set_name])
     readings: dict[str, list[dict[str, int] | None]] = {a: [] for a in arms_to_run}
 
@@ -501,6 +641,26 @@ def run_set(set_name: str, jack: str, trials: int, out_dir: Path) -> int:
     return _judge(set_name, arms_to_run, readings)
 
 
+def _run_surface_set(set_name: str, jack: str) -> int:
+    """Probe the advertised surface once per arm and judge it. Spends no model call."""
+    arm_names = list(arms.ARMS[set_name])
+    print(f"activation gate -- set {set_name} (surface evidence, no trial is spent)")
+    print(f"binary: {jack}")
+    print(f"arms:   {', '.join(arm_names)}")
+    print()
+    probe: dict[str, dict | None] = {}
+    for arm in arm_names:
+        defs = _dump_surface(jack, set_name, arm)
+        probe[arm] = _surface_facts(defs) if defs is not None else None
+        if probe[arm] is None:
+            print(f"  {arm}: NO SURFACE (--dump-tools produced no tool list)", file=sys.stderr)
+        else:
+            print(f"  {arm}: {len(probe[arm]['names'])} tools, "
+                  f"{probe[arm]['tools_tokens']} tools-tokens, "
+                  f"{probe[arm]['marked']} truncated")
+    return _judge(set_name, arm_names, {}, surface=probe)
+
+
 def _sum(readings: list[dict[str, int] | None], key: str) -> int:
     """The total for one counter across trials. Unmeasured (None) contributes nothing."""
     return sum(r.get(key, 0) for r in readings if r)
@@ -510,8 +670,23 @@ def _unmeasured(readings: list[dict[str, int] | None]) -> int:
     return sum(1 for r in readings if r is None)
 
 
-def _judge(set_name: str, arm_names: list[str], readings: dict[str, list[dict | None]]) -> int:
-    """The activation rule. Returns a process exit code: 0 ACTIVE, 3 INCONCLUSIVE."""
+def _judge(
+    set_name: str,
+    arm_names: list[str],
+    readings: dict[str, list[dict | None]],
+    surface: dict[str, dict | None] | None = None,
+) -> int:
+    """The activation rule. Returns a process exit code: 0 ACTIVE, 3 INCONCLUSIVE.
+
+    `readings` is the frame path's shape and is what #711/#640 pass. `surface` is the #680 path's
+    shape (`_surface_facts` per arm) and is passed ONLY by sets whose `arms.EVIDENCE` is
+    `"surface"`. Keeping the two arguments separate rather than folding a probe result into the
+    integer counters is deliberate: a sentinel int would make "the cap ran" indistinguishable from
+    a count of zero on the sets that really do count, and every 711/640 line below would have to
+    learn about a reading those sets never take.
+    """
+    if arms.EVIDENCE.get(set_name) == "surface":
+        return _judge_surface(set_name, arm_names, surface or {})
     keys = (
         COMPANION_ACTIONS
         if set_name == "711"
@@ -594,6 +769,120 @@ def _judge(set_name: str, arm_names: list[str], readings: dict[str, list[dict | 
         return 3
     print("SMOKE: ACTIVE — every ON arm fired and no OFF arm moved.")
     print("  This is an activation check, NOT a result: it says the switches reached the process.")
+    return 0
+
+
+def _judge_surface(
+    set_name: str, arm_names: list[str], surface: dict[str, dict | None]
+) -> int:
+    """The #680 activation rule: prove the description cap reached the advertised surface.
+
+    Three claims, each a fact about the bytes `--dump-tools --json` printed, none of them an
+    inference about quality:
+
+      1. **The capped arm is smaller.** Its tools-prefix token count must be STRICTLY below the
+         control's by at least `_SURFACE_SHRINK_FLOOR`. A no-op build reads equal and fails; a
+         build where the cap fires only on one tiny tool reads a rounding difference and also
+         fails. With `JACK_TOOL_DESC_CAP=800` the merged measurement put the ledger's `tools`
+         bucket 24.2% lower, so a 10% floor cannot false-pass an inert build and is not a claim
+         about how well 800 works.
+      2. **The control is untouched.** Its descriptions carry ZERO truncation markers. This is
+         the direction that catches a cap applied unconditionally -- the #680 defect the switch is
+         supposed to be gated behind.
+      3. **The cap trimmed prose, not the roster.** The advertised NAME sets are identical. A cap
+         that dropped a whole tool would shrink the prefix too, and it would also be the stop-gate
+         defect in a new form: a model that cannot see a tool cannot call it.
+
+    An arm with no surface reading is INCONCLUSIVE, never empty: `--dump-tools` failing must read
+    as "no measurement", not as "the cap removed everything".
+    """
+    print()
+    failures: list[str] = []
+
+    off_arms = [a for a in arm_names if not arms.ARMS[set_name][a]]
+    on_arms = [a for a in arm_names if arms.ARMS[set_name][a]]
+
+    header = f"{'arm':<10} {'tools':>7} {'tools-tokens':>14} {'truncated':>10}"
+    print(header)
+    print("-" * len(header))
+    for arm in arm_names:
+        facts = surface.get(arm)
+        if facts is None:
+            print(f"{arm:<10} {'-':>7} {'NO SURFACE':>14} {'-':>10}")
+        else:
+            print(f"{arm:<10} {len(facts['names']):>7} {facts['tools_tokens']:>14} "
+                  f"{facts['marked']:>10}")
+
+    # 0. No reading at all is not a zero.
+    for arm in arm_names:
+        if surface.get(arm) is None:
+            failures.append(
+                f"arm {arm}: --dump-tools produced no tool list -- that is no measurement, not an "
+                f"empty surface. Check the binary and the scratch config home."
+            )
+    if failures:
+        print()
+        print("SMOKE: INCONCLUSIVE — do not spend a block on this set.")
+        for f in failures:
+            print(f"  - {f}")
+        return 3
+
+    # 1. The control is the shipped text: present, and nothing truncated.
+    for arm in off_arms:
+        facts = surface[arm]
+        if facts["marked"]:
+            failures.append(
+                f"arm {arm} (OFF): {facts['marked']} description(s) carry the truncation marker "
+                f"with JACK_TOOL_DESC_CAP absent -- the cap is firing unconditionally, so the "
+                f"switch is not the variable this pair measures"
+            )
+        if not facts["names"]:
+            failures.append(f"arm {arm} (OFF): the advertised tool list is empty")
+
+    # 2. The cap trimmed prose and not the roster.
+    for arm in on_arms:
+        for base in off_arms:
+            if surface[arm]["names"] != surface[base]["names"]:
+                only_cap = sorted(surface[arm]["names"] - surface[base]["names"])
+                only_off = sorted(surface[base]["names"] - surface[arm]["names"])
+                failures.append(
+                    f"arm {arm} vs {base}: the advertised tool NAMES differ "
+                    f"(only in {arm}: {only_cap}; only in {base}: {only_off}). The cap may shorten "
+                    f"a description and must never drop or add a tool"
+                )
+
+    # 3. The capped arm is measurably smaller, and the marker proves it cut something.
+    for arm in on_arms:
+        for base in off_arms:
+            got = surface[arm]["tools_tokens"]
+            want = surface[base]["tools_tokens"]
+            floor = want * (1.0 - _SURFACE_SHRINK_FLOOR)
+            if got >= want:
+                failures.append(
+                    f"arm {arm}: tools-tokens {got} is not below {base}'s {want} -- the cap "
+                    f"reached nothing; this arm is the control with an extra env key"
+                )
+            elif got > floor:
+                failures.append(
+                    f"arm {arm}: tools-tokens {got} vs {base}'s {want} is a drop of only "
+                    f"{100 * (want - got) / want:.1f}%, under the {100 * _SURFACE_SHRINK_FLOOR:.0f}% "
+                    f"floor -- too small to be the cap and not a rounding difference"
+                )
+            if not surface[arm]["marked"]:
+                failures.append(
+                    f"arm {arm}: no description carries {arms.TOOL_DESC_MARKER!r}, so either the "
+                    f"budget fit every description (it should not) or the marker was reworded"
+                )
+
+    print()
+    if failures:
+        print("SMOKE: INCONCLUSIVE — do not spend a block on this set.")
+        for f in failures:
+            print(f"  - {f}")
+        return 3
+    print("SMOKE: ACTIVE — the capped surface is smaller, the control is untouched, "
+          "and no tool left the roster.")
+    print("  This is an activation check, NOT a result: it says the switch reached the process.")
     return 0
 
 
@@ -692,6 +981,63 @@ def _selftest() -> int:
         ),
         3,
     )
+    # --- #680: the surface judge, in both directions ----------------------------------------------
+    # Every case below is built from dicts, so this runs with no binary and no model -- the same
+    # property the 711/640 cases above have.
+
+    def facts(tools_tokens: int, marked: int, names: tuple[str, ...] = ("Read", "Bash")) -> dict:
+        return {"tools_tokens": tools_tokens, "marked": marked, "names": set(names)}
+
+    # ACTIVE: the capped arm is smaller, the control is untouched, the roster is identical.
+    expect(
+        "680 active",
+        _judge("680", ["off", "cap"], {}, surface={
+            "off": facts(20_000, 0), "cap": facts(15_000, 3)}),
+        0,
+    )
+    # INERT: the cap changed nothing. Equal totals is the no-op build the floor exists to catch.
+    expect(
+        "680 inert cap (equal totals)",
+        _judge("680", ["off", "cap"], {}, surface={
+            "off": facts(20_000, 0), "cap": facts(20_000, 0)}),
+        3,
+    )
+    # TOO SMALL: strictly smaller, but under the 10% floor -- a rounding difference, not the cap.
+    expect(
+        "680 shrink under the floor",
+        _judge("680", ["off", "cap"], {}, surface={
+            "off": facts(20_000, 0), "cap": facts(19_900, 1)}),
+        3,
+    )
+    # ROSTER MOVED: shrinking by dropping a tool must fail even though the total did go down.
+    expect(
+        "680 cap dropped a tool",
+        _judge("680", ["off", "cap"], {}, surface={
+            "off": facts(20_000, 0, ("Read", "Bash")),
+            "cap": facts(12_000, 2, ("Read",))}),
+        3,
+    )
+    # LEAKING: the cap fired with the switch absent. This is the direction the switch exists for.
+    expect(
+        "680 cap fired in the control",
+        _judge("680", ["off", "cap"], {}, surface={
+            "off": facts(15_000, 2), "cap": facts(15_000, 2)}),
+        3,
+    )
+    # UNMEASURED: --dump-tools produced no list. Not an empty surface, and not a zero.
+    expect(
+        "680 unmeasured surface",
+        _judge("680", ["off", "cap"], {}, surface={"off": facts(20_000, 0), "cap": None}),
+        3,
+    )
+    # The ruler itself, on a hand-computed definition: name 4B->1, description 6B->2,
+    # schema `{"a":1}` 7B at the dense rate -> ceil(7/2)=4. Total 7.
+    hand = _surface_facts([{"name": "Read", "description": "abcdef", "input_schema": {"a": 1}}])
+    if hand == {"tools_tokens": 7, "marked": 0, "names": {"Read"}}:
+        print("ok   the surface ruler prices a hand-computed definition as 7 tokens")
+    else:
+        failures.append(f"surface ruler wrong: {hand!r}, want tools_tokens=7")
+
     # --- The frame reader, and the ON/OFF/UNMEASURED trichotomy it has to keep apart -------------
     # Armed: the block is present and every count is read.
     armed = {"type": "result", "reasoning_directives": {
@@ -800,9 +1146,11 @@ def _selftest() -> int:
     else:
         print("ok   the #711 prompt provokes T1 (repeat failure) and T2 (re-read)")
 
-    # The arm invariant, both sets.
-    for set_name in ("711", "640"):
-        for a, b in arms.PAIRS[set_name]:
+    # The arm invariant, EVERY set -- generic over `arms.PAIRS`, not a hardcoded list. It used to
+    # read ("711", "640"), which meant a set added later was judged at run time while this
+    # invariant quietly never checked it.
+    for set_name, pairs in arms.PAIRS.items():
+        for a, b in pairs:
             if arms.treatment_diff(set_name, a, b) != arms.expected_diff(set_name, a, b):
                 failures.append(f"{set_name} {a}->{b}: base keys differ, not just the treatment")
     print("ok   every judged pair differs by its treatment only")
@@ -836,7 +1184,8 @@ def main() -> int:
             f"--jack: no executable at {jack!r}. This gate never builds; pass the binary built "
             f"elsewhere (the Jetson)."
         )
-    if args.trials < 1:
+    surface_set = arms.EVIDENCE.get(args.set_name) == "surface"
+    if not surface_set and args.trials < 1:
         ap.error("--trials must be at least 1")
 
     # Both paths go ABSOLUTE before anything spawns. Every subprocess runs with its cwd set to a
@@ -850,7 +1199,17 @@ def main() -> int:
         raise SystemExit(f"--jack: {args.jack!r} does not resolve to an executable ({jack!r}).")
 
     # Before a single trial: is this even a build that can run one?
-    _refuse_without_live_transport(jack)
+    #
+    # NOT for a surface set: #680's probe is `--dump-tools --json`, which never opens a transport.
+    # Refusing a default build here would reject the one binary that can answer the question, and
+    # the probe would be run against a live-only build for no reason. The distinction is real and
+    # worth the branch: #680 is a property of the SHIPPED surface, so a firmware build without
+    # `live-transport` is exactly the build its activation check is about.
+    if not surface_set:
+        _refuse_without_live_transport(jack)
+    else:
+        print(f"#680: judging the advertised surface with --dump-tools --json; no trial is spent, "
+              f"so --trials and --out are not used for this set.")
 
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="jack-smoke-"))
     out_dir = Path(os.path.abspath(out_dir))

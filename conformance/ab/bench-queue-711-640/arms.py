@@ -1,4 +1,4 @@
-"""The arm definitions shared by the #711 and #640 bench queues.
+"""The arm definitions shared by the #711, #640 and #680 bench queues.
 
 ONE place knows what each arm sets. The renderer, the smoke gate, the analysis and the
 pre-flight check all import from here, so an arm cannot be rendered one way and judged another
@@ -26,6 +26,16 @@ no judge; #698 set the gate `off` and provisioned the **library judge**
 (`JACK_JUDGE_MODE=library` plus its child and managed-config paths). Rendering only the two #592
 keys produced a yaml whose container has no library judge at all -- half of what #728 was filed
 about.
+
+A fourth case, #680, is in this queue because it breaks the frame rule rather than rule 1: its
+switch has **no counter at all**. `JACK_TOOL_DESC_CAP` caps how many bytes of prose each
+advertised tool description may carry (crates/jack-cli/src/surface.rs, `cap_description`), so
+what proves it reached the process is not a number going up -- it is the tool prefix getting
+SMALLER, with the truncation marker on every text that was cut. A counter-based gate would read
+zero on a perfectly armed arm and call it inert, which is the failure this whole directory
+exists to prevent. #680's evidence is therefore the built surface itself
+(`jack --dump-tools --json`), compared between its two arms, and its gate lives in `smoke.py`'s
+680 branch instead of in the frame reader.
 """
 
 from __future__ import annotations
@@ -103,6 +113,33 @@ COMPANION_SWITCHES: tuple[str, ...] = (
 #: (crates/jack-core/src/reasoning.rs:103 `ENV_REASONING_AGENT`).
 REASONING_AGENT_SWITCH = "JACK_REASONING_AGENT"
 
+#: #680 step 2: the tool-description byte budget, off by default
+#: (crates/jack-config/src/lib.rs:605 `TOOL_DESC_CAP_KEYS`, :612 `tool_desc_cap`).
+#:
+#: The value is a BYTE budget, and only a positive integer arms it: unset, empty, `0`, negative and
+#: every malformed value all parse to "off" (that function, and its test
+#: `tool_desc_cap_is_off_unless_positive_integer`). So the OFF arm is `{}` -- absent, per rule 1 --
+#: and the treatment is this one key.
+#:
+#: `800` is not a number chosen here: it is the budget the merged measurement (MR 1854, commit
+#: `6a26d36a1`, "Relates to #680: cap the tool-description prose behind a default-off switch")
+#: actually ran, and the budget `crates/jack-cli/tests/tool_desc_cap_680.rs` pins as
+#: `CAP: usize = 800`. That measurement went through the real wire on one task (two fresh `-p`
+#: runs, one scripted gateway, three model calls each): tool description bytes 48,412 -> 16,140
+#: (-66.7%), whole request body 96,441 -> 69,784 (-27.6%), and the token ledger's own `tools`
+#: bucket 19,729 -> 14,945 -- 4,784 tokens off EVERY request, with history, recall and the tool
+#: list unchanged. A different number here would make this queue measure a budget nobody has
+#: measured, and its result would be attributable to the budget rather than to the switch.
+TOOL_DESC_CAP_SWITCH = "JACK_TOOL_DESC_CAP"
+TOOL_DESC_CAP_BUDGET = "800"
+
+#: The marker `cap_description` appends to a shortened text. Its PRESENCE is the direct witness
+#: that the cap fired (crates/jack-cli/src/surface.rs:120 `TRUNCATION_MARKER`), and its ABSENCE in
+#: the off arm is the proof the off path is byte-identical. Quoted verbatim, trailing space
+#: included, so a reworded marker in the product shows up here as a gate that stops recognising it
+#: rather than as one that silently passes.
+TOOL_DESC_MARKER = "[description truncated at "
+
 #: #721 phase 2: the kind-name fallback, off by default
 #: (crates/jack-core/src/reasoning.rs:234 `ENV_REASONING_DIRECTIVE_NAME_MAP`). It runs only when
 #: the letter parse found no label, so it can only ever move replies out of `malformed` into
@@ -127,6 +164,14 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "on": {REASONING_AGENT_SWITCH: "1"},
         "on-map": {REASONING_AGENT_SWITCH: "1", NAME_MAP_SWITCH: "1"},
     },
+    # #680 step 2, two arms. The capped arm is named `cap`, not `on`, on purpose: in #711 and #640
+    # `on` means "the companion / reasoning treatment is armed", and this switch is a byte budget
+    # rather than an arming. The smoke's OFF/ON split is "is the treatment dict empty", so any
+    # non-empty name works and `cap` says what it is.
+    "680": {
+        "off": {},
+        "cap": {TOOL_DESC_CAP_SWITCH: TOOL_DESC_CAP_BUDGET},
+    },
 }
 
 #: The pairs each set must be judged on, in the order the smoke gate reports them.
@@ -137,6 +182,10 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
 PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "711": (("off", "on"),),
     "640": (("off", "on"), ("on", "on-map")),
+    # #680 is one pair and that pair is the whole set: the capped surface against the shipped one.
+    # No third arm -- a second budget would answer "which budget", a different question from "did
+    # the switch reach the surface", and this queue answers only the second.
+    "680": (("off", "cap"),),
 }
 
 #: Which counter blocks each set's smoke gate reads, and from WHERE. This is the fact that
@@ -152,11 +201,19 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 #:   zeros-included; when it is OFF the key is ABSENT, because no directive call is ever made and
 #:   five zeros would claim a measurement nobody took. So the OFF arm's reading is "no field",
 #:   and that is zero action rather than an unmeasured trial.
+#: * #680 -- **not a frame, and no counter either.** The cap's armed signature is a SMALLER tool
+#:   prefix plus a truncation marker in the cut descriptions, so the gate reads the advertised
+#:   surface (`jack --dump-tools --json`) and compares the two arms on it. That report is the same
+#:   builder a live turn publishes (`surface::advertised_tool_definitions`, #216), and the cap is
+#:   resolved once at surface assembly (`tool_desc_cap_from_env`), not per turn -- so a live frame
+#:   would cost a model call and add no evidence. `"surface"` is the value that says "judged
+#:   without a turn".
 #:
-#: Both sets therefore read the frame, and nothing here needs `--debug`.
+#: The two live sets therefore read the frame, and nothing there needs `--debug`.
 EVIDENCE: dict[str, str] = {
     "711": "frame",
     "640": "frame",
+    "680": "surface",
 }
 
 
