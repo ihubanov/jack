@@ -103,6 +103,12 @@ MIN_LIMIT_FOR_FIXED_MARGIN_SEC = 60
 #: per-task lookup. Only for deliberate experiments; unset in normal runs.
 DEADLINE_ENV = "JACK_AGENT_DEADLINE_SEC"
 
+#: Where the debug sink is written inside the container (#740). It sits beside the teed stream
+#: under ``/logs/agent`` for one reason: harbor copies THAT tree back to the jobs dir and nothing
+#: else, so a sink written anywhere else is a file the operator never gets to read. The name is a
+#: constant rather than inlined so a reader of the jobs dir has one place to learn it from.
+DEBUG_LOG_PATH = "/logs/agent/jack-debug.log"
+
 #: Where the release bundle's own installer puts the tree (#697): `jack` and `sage-gui` land in
 #: ``<prefix>/bin``, the judge's `hunch.pyz` and its bundled interpreter under
 #: ``<prefix>/lib/jack``. Jack resolves its node as ``JACK_SAGE_BIN``, then
@@ -554,6 +560,18 @@ def _jack_argv(*, deadline: int | None, jack: str = "jack") -> str:
         "--verbose "
         # Hermetic: never inherit a host's user-level settings/MCP config.
         "--setting-sources user,project,local "
+        # The debug sink, armed in EVERY arm and every set (#740).
+        #
+        # A round must be analysable AFTERWARDS, and the terminal frame is not enough: it carries
+        # the counters a set is scored on, but nothing about WHY a counter moved. The #606 steer's
+        # only witness is `[deliver] steer applied`, a debug line with no frame field at all, and a
+        # turn that fails the gate hands back no account of itself without this.
+        #
+        # Written under /logs/agent beside the teed stream, because harbor copies that tree back
+        # and nothing else: a sink anywhere else is a file the operator never sees. `--debug-file`
+        # implies debug mode on its own (crates/jack-cli/src/debug.rs:39), so `--debug` is not
+        # needed alongside it -- and passing both would make the two spellings look independent.
+        f"--debug-file {DEBUG_LOG_PATH} "
         "--input-format stream-json --output-format stream-json"
     )
     if deadline is None:

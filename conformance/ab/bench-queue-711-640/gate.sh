@@ -290,6 +290,90 @@ PYNEG
 then ok "an inert ON arm is rejected"; else fail "the judge ACCEPTED an inert ON arm"; fi
 
 echo
+echo "== queue manifest self-test: the plan refuses every way a set can be wrongly started"
+# The manifest is what the launcher obeys, so a plan that cannot say NO is not a plan. This proves
+# the pin mismatch, the health failure, the missing/INCONCLUSIVE/foreign smoke record and the
+# unqueued set all reach a refusal.
+if python3 queue_manifest.py --self-test >/dev/null; then
+  ok "queue manifest refuses every wrongly-startable set"
+else
+  fail "queue_manifest.py is wrong (run: python3 queue_manifest.py --self-test)"
+fi
+
+echo
+echo "== the launcher: valid, single-queue, freeze-before-start, no set -e trap"
+# The launcher is the only thing that spends trials and cannot be exercised here: it needs a
+# prefix, a model endpoint and harbor. What CAN be asserted without any of those are the properties
+# that make it safe to run unattended -- and each one, if absent, fails silently on the bench host.
+launcher="$here/queue_run.sh"
+if ! bash -n "$launcher" 2>/dev/null; then
+  fail "queue_run.sh does not parse (bash -n)"
+else
+  launcher_bad=""
+  grep -q 'flock -n' "$launcher" || launcher_bad+=" no exclusive lock;"
+  grep -q 'setsid nohup' "$launcher" || launcher_bad+=" no setsid detach;"
+  grep -q 'queue_manifest.py" verify' "$launcher" || launcher_bad+=" no per-set verify;"
+  # freeze must precede the first harbor run IN FILE ORDER, not merely exist.
+  freeze_ln="$(grep -n 'queue_manifest.py" freeze' "$launcher" | head -1 | cut -d: -f1)"
+  start_ln="$(grep -n 'HARBOR" run' "$launcher" | head -1 | cut -d: -f1)"
+  if [ -z "$freeze_ln" ] || [ -z "$start_ln" ] || [ "$freeze_ln" -ge "$start_ln" ]; then
+    launcher_bad+=" freeze does not precede the first harbor run;"
+  fi
+  # `set -euo pipefail` plus a bare `[ -n "$x" ] && cmd` ABORTS the launcher when an optional flag
+  # is absent -- an "armed but inert" failure of the launcher itself.
+  if grep -nE '^[[:space:]]*\[ .* \] && ' "$launcher" >/dev/null; then
+    launcher_bad+=" an AND-list whose test can fail under set -e;"
+  fi
+  if [ -n "$launcher_bad" ]; then
+    fail "queue_run.sh:$launcher_bad"
+  else
+    ok "queue_run.sh parses, locks, detaches, freezes before starting, re-verifies each set"
+  fi
+fi
+
+echo
+echo "== the installer: it must be able to record a prefix the manifest accepts"
+# #562's failure was a prefix built from one sha and quietly spent against a newer task list. The
+# manifest refuses such a prefix; that refusal is only useful if the installer can produce a record
+# the check accepts, or every queue is refused forever and the operator hand-writes one.
+installer="$here/install_bench_prefix.sh"
+if ! bash -n "$installer" 2>/dev/null; then
+  fail "install_bench_prefix.sh does not parse (bash -n)"
+elif ! grep -q -- '--main-sha' "$installer" || ! grep -q -- '--state' "$installer"; then
+  fail "install_bench_prefix.sh has no --state/--main-sha, so it cannot record a pinned prefix"
+elif ! grep -q 'prefix.json' "$installer"; then
+  fail "install_bench_prefix.sh never writes prefix.json (queue_manifest.check_prefix reads it)"
+else
+  ok "install_bench_prefix.sh parses and writes a pinned, health-checked prefix record"
+fi
+
+echo
+echo "== the debug sink: every arm's round is analysable afterwards"
+# Rounds must be analysable AFTERWARDS, and for #606 the only witness of a steer is a debug line
+# carrying no frame field at all. The sink is armed in the ADAPTER's argv, not per-arm env, so it
+# holds for every set -- and this asserts the adapter, which no gate here can execute.
+adapter="$here/../../../bench/tbench2-adapter/jack_agent.py"
+if [ ! -f "$adapter" ]; then
+  fail "no adapter at $adapter"
+else
+  sink_bad=""
+  grep -q '^DEBUG_LOG_PATH = "/logs/agent/' "$adapter" || \
+    sink_bad+=" DEBUG_LOG_PATH is not under /logs/agent (harbor copies only that tree back);"
+  grep -q -- '--debug-file {DEBUG_LOG_PATH}' "$adapter" || \
+    sink_bad+=" the argv carries no --debug-file;"
+  # No per-arm interpolation in the path: a placeholder would let the last arm's log overwrite the
+  # first, which reads as "one arm produced no debug output".
+  if grep -q 'DEBUG_LOG_PATH}*"[^}]*{arm' "$adapter" 2>/dev/null; then
+    sink_bad+=" the sink path interpolates a per-arm value;"
+  fi
+  if [ -n "$sink_bad" ]; then
+    fail "jack_agent.py:$sink_bad"
+  else
+    ok "jack_agent.py arms --debug-file at /logs/agent/jack-debug.log in every arm"
+  fi
+fi
+
+echo
 echo "== publish exclusion: the queue must never reach the public export"
 if grep -qx 'conformance/' ../../../ops/publish-exclude.txt 2>/dev/null; then
   ok "conformance/ is excluded from the public export"
