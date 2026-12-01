@@ -551,6 +551,90 @@ def print_last_window(tasks: list[str], arm_names: list[str], jobs_dir: Path, se
                       f"{win['model_calls'] + win['tool_calls']:>6}  {last}")
 
 
+def deliverable_check_rows(
+    jobs_dir: Path, set_name: str, arm: str, tasks: list[str]
+) -> dict[str, int]:
+    """Per-arm read of #592's marker off the debug sink: did the check run, refuse, and convert?
+
+    The gate in `smoke.py` proves the switch REACHED the accept site. This is the other question,
+    and the only one that decides whether the feature is worth its cost: **did a run that was
+    re-entered go on to pass?**
+
+    Three buckets, and the split is the finding:
+
+      * `reentered` -- the sink carries `action=reenter`. The check refused and the run continued.
+      * `clean` -- the check ran and cleared the run on its first look (`action=accept`, no
+        re-entry). The common case on a task that writes what it was asked for.
+      * `unmeasured` -- no `deliverable-check:` line at all. Either the arm was OFF (expected) or
+        the run never reached its accept site (not a refusal, not an acceptance -- no reading).
+
+    `reentered_passed` is what the re-entry is spent to buy: of the trials whose check refused, how
+    many still passed the verifier. A re-entry whose trials never convert is pure cost, and the
+    table has to be able to say so rather than leave it to the reader's impression of the rate.
+    """
+    out = {
+        "trials": 0, "checks": 0, "reentered": 0, "clean": 0, "unmeasured": 0,
+        "reentered_valid": 0, "reentered_passed": 0, "clean_valid": 0, "clean_passed": 0,
+    }
+    job_name = f"bench-{set_name}-{arm}"
+    for task in tasks:
+        for d in trial_dirs(jobs_dir, job_name, task):
+            trial = read_trial(d)
+            out["trials"] += 1
+            sink = d / DEBUG_LOG_REL
+            lines = [
+                line
+                for line in (sink.read_text(errors="replace") if sink.is_file() else "").splitlines()
+                if arms.DELIVERABLE_MARKER in line
+            ]
+            if not lines:
+                out["unmeasured"] += 1
+                continue
+            out["checks"] += len(lines)
+            refused = any(arms.DELIVERABLE_REENTER in line for line in lines)
+            bucket = "reentered" if refused else "clean"
+            out[bucket] += 1
+            if trial["valid"]:
+                out[f"{bucket}_valid"] += 1
+                out[f"{bucket}_passed"] += 1 if trial["passed"] else 0
+    return out
+
+
+def _fmt_ratio(num: int, den: int) -> str:
+    """`3/7`, or `-` when the denominator is zero. Never a percentage of nothing."""
+    return f"{num}/{den}" if den else "-"
+
+
+def print_deliverable_check(
+    set_name: str, arm_names: list[str], jobs_dir: Path, tasks: list[str]
+) -> None:
+    """#592's own report: the marker per arm, and whether a re-entry converted the run.
+
+    Printed only for this set. No other set's sink carries a `deliverable-check:` line, so running
+    this over them would print `unmeasured` everywhere and read as a failed check rather than as a
+    set that does not use it.
+    """
+    print(f"\n== deliverable check: set {set_name} (marker from the debug sink)")
+    header = (f"{'arm':<14} {'trials':>7} {'checks':>7} {'reentered':>10} {'cleared':>8} "
+              f"{'unmeasured':>11} {'re-entered pass':>16} {'cleared pass':>13}")
+    print(header)
+    print("-" * len(header))
+    for arm in arm_names:
+        r = deliverable_check_rows(jobs_dir, set_name, arm, tasks)
+        print(
+            f"{arm:<14} {r['trials']:>7} {r['checks']:>7} {r['reentered']:>10} "
+            f"{r['clean']:>8} {r['unmeasured']:>11} "
+            f"{_fmt_ratio(r['reentered_passed'], r['reentered_valid']):>16} "
+            f"{_fmt_ratio(r['clean_passed'], r['clean_valid']):>13}"
+        )
+    print("\n  re-entered pass: of the trials whose check REFUSED, how many still passed the"
+          "\n  verifier -- the conversion the re-entry is spent to buy. 'cleared pass' is the same"
+          "\n  for runs the check cleared on its first look. A re-entry that never converts is"
+          "\n  cost without benefit. `unmeasured` is no marker at all: on the OFF arm that is the"
+          "\n  switch being absent, and on the ON arm a run that never reached its accept site."
+          "\n  Neither is a zero.")
+
+
 def fmt_span(ms: float | None) -> str:
     """A duration in seconds, or the word "unreported" -- never "0.0s" for an absent frame."""
     return UNREPORTED if ms is None else f"{ms / 1000.0:.1f}s"
@@ -884,6 +968,40 @@ def _selftest() -> int:
     eq("a killed trial is marked timed out", ktrial["timed_out"], True)
     eq("... and its passing reward is kept, not discarded", ktrial["reward"], 1.0)
 
+    # --- #592: the deliverable-check reduction, in both directions -------------------------------
+    # Three trials of one task, one per bucket, written with a real sink beside the frame so the
+    # reader is exercised on the bytes the product actually writes:
+    #   `refused` -- check ran and re-entered, and the run went on to PASS (the conversion).
+    #   `cleared` -- check ran and accepted immediately, and the run passed.
+    #   `silent`  -- no `deliverable-check:` line at all: unmeasured, never a zero.
+    _write_trial(root, "bench-592-on", "reentry", 1, valid=True, passed=True)
+    _write_trial(root, "bench-592-on", "noddy", 1, valid=True, passed=True)
+    _write_trial(root, "bench-592-on", "quiet", 1, valid=True, passed=True)
+    (root / "bench-592-on" / "reentry__1" / "agent").mkdir(parents=True, exist_ok=True)
+    (root / "bench-592-on" / "reentry__1" / "agent" / "jack-debug.log").write_text(
+        "2026-01-01T00:00:00.000Z [DEBUG] [#1] deliverable-check: extracted=1 unmet=1 "
+        "action=reenter\n",
+        encoding="utf-8",
+    )
+    (root / "bench-592-on" / "noddy__1" / "agent").mkdir(parents=True, exist_ok=True)
+    (root / "bench-592-on" / "noddy__1" / "agent" / "jack-debug.log").write_text(
+        "2026-01-01T00:00:00.000Z [DEBUG] [#1] deliverable-check: extracted=0 unmet=0 "
+        "action=accept\n",
+        encoding="utf-8",
+    )
+    r592 = deliverable_check_rows(root, "592", "on", ["reentry", "noddy", "quiet"])
+    eq("592: the refused trial lands in `reentered`", r592["reentered"], 1)
+    eq("592: the accepted trial lands in `clean`", r592["clean"], 1)
+    eq("592: a trial with no marker is unmeasured, not clean",
+       r592["unmeasured"], 1)
+    eq("592: a refused trial that passed counts as converted", r592["reentered_passed"], 1)
+    eq("592: the check-line total counts every marker, not just refusals", r592["checks"], 2)
+
+    # The same three trials with the switch OFF: no markers anywhere, so the whole arm is
+    # unmeasured and no re-entry is invented from an absent sink.
+    off592 = deliverable_check_rows(root, "592", "off", ["reentry", "noddy", "quiet"])
+    eq("592 OFF: nothing measured at all", off592["trials"], 0)
+
     # The bootstrap is a function of its seed alone.
     vals = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
     eq("bootstrap is deterministic for a seed", bootstrap_ci(vals, 500, 7),
@@ -967,6 +1085,12 @@ def main() -> int:
     # The deliverable: every arm of the set on pass rate, elapsed time and input tokens at once.
     if len(arm_names) > 1:
         print_side_by_side(args.set_name, arm_names, by_arm, tasks)
+
+    # #592's own reduction: the marker per arm and whether a re-entry converted the run. This is
+    # the set's whole point -- the paired difference below says whether the switch changed the pass
+    # rate, but only this says whether the mechanism FIRED and what firing bought.
+    if arms.EVIDENCE.get(args.set_name) == "marker" and args.set_name == "592":
+        print_deliverable_check(args.set_name, arm_names, jobs_dir, tasks)
 
     # A diagnostic cell's whole product is the timeline of each timed-out trial. Printed only when
     # the sink exists somewhere in the queue, so an ordinary A/B (whose adapter may not have been

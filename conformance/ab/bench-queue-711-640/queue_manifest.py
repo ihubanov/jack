@@ -58,7 +58,7 @@ ROOT = HERE.parents[2]
 #: a live turn per trial, #680 spends none at all (`--dump-tools --json`), and #606 deliberately
 #: WASTES its clock with `sleep 10` to reach the 2/3 fire point. A queue that ran #606 first would
 #: leave the endpoint warm and busy for the two sets that read latency.
-QUEUE: tuple[str, ...] = ("640", "680", "606")
+QUEUE: tuple[str, ...] = ("640", "680", "606", "592")
 
 #: Sets the queue expects but that are not defined yet. Named rather than merely absent so that
 #: "the architect has not landed it" is a recorded decision and not an oversight, and so
