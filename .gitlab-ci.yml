@@ -2359,6 +2359,11 @@ msrv-tightness:
 feature-live-transport:
   extends: .cargo-job
   stage: test
+  # #309: this job is 88-97% TEST EXECUTION, not compile. On pipeline 12240 it spent ~6 s
+  # compiling and ran 84 test binaries ONE AFTER ANOTHER (job 306795: the libtest blocks sum to
+  # 365 s of a 410 s job). `cargo test` runs targets serially, so the only way to shorten that
+  # chain is disjoint target sets in parallel nodes.
+  parallel: 2
   rules:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
@@ -2367,34 +2372,112 @@ feature-live-transport:
     # with NO feature-live-transport job at all — which is how #596 merged green while
     # breaking the three background-relay tests. A gate that does not run cannot fail.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
         echo "live-transport feature present — building + testing it"
-        cargo build -p jack-provider --features live-transport
-        cargo test  -p jack-provider --features live-transport
         # The held-session acceptance (#96) drives the real `jack` binary against a local
         # mock gateway — it needs the live transport compiled in, so it EXECUTES here.
-        cargo test  -p jack-cli --features live-transport
-        # #566: the judge's HTTP arm must never wedge a turn. `crates/jack-dynmem/**/*` is in this
-        # job's `changes:` for exactly this reason — before it was added, dynmem's live-transport
-        # tests ran in NO job: the required `test` job builds the workspace without this feature, so
-        # a `#![cfg(feature = "live-transport")]` file compiled to zero tests and every pipeline
-        # reported it green (the vacuous-pass class #330 exists to stop). The loopback judge needs no
-        # model, no network and no `hunch.pyz`.
-        cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
-        # #566 regression: a judge whose request capture blocks must not wedge the caller. The
-        # case sets the process-global `JACK_JUDGE_CAPTURE` to a FIFO, so it runs serially.
-        cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
-        # #593: the sufficiency gate's judge call must return inside its own budget against a judge
-        # that ACCEPTS the connection and then never answers — the shape actually observed (1612 s
-        # of silence with nothing in flight), not the refused-port shape `judge_loopback` already
-        # covers. Its stall case asserts the socket was really accepted, so it cannot report green
-        # having measured a refusal, and it asserts elapsed against the call's own budget rather
-        # than against the watchdog.
-        cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
+        #
+        # #309: `cargo test -p jack-cli` runs its ~83 integration binaries SERIALLY. Measured in
+        # job 306795 that is 365 s of the job's 410 s, with only ~6 s of compiling — the job is
+        # execution, not build. It is therefore split across `parallel: 2` nodes by measured
+        # weight (ops/test-weights.json), each node running a disjoint half.
+        #
+        # `--verify` refuses to proceed unless the two halves are EXACTLY the full suite: a target
+        # no node ran is a green that executed less — the #330/#566 vacuous-pass class — and it is
+        # checked here rather than asserted in this comment. `--self-test` first proves the guard
+        # fires on a dropped, duplicated, over-split or port-split layout, so the check is seen to
+        # reject as well as to pass.
+        # `CI_NODE_INDEX` is 1-BASED (1..N); the sharder's `--node` is 0-based. Convert once, here,
+        # rather than teaching the script GitLab's convention: as a 0-based reader it would reject
+        # node "2" as out of range and fail this job on every pipeline.
+        idx=$(( ${CI_NODE_INDEX:-1} - 1 ))
+        total=${CI_NODE_TOTAL:-1}
+        python3 ops/shard-test-targets.py --verify --total "$total"
+        python3 ops/shard-test-targets.py --self-test
+        tests="$(python3 ops/shard-test-targets.py --node "$idx" --total "$total")"
+        echo "shard $idx/$total: $(printf '%s\n' "$tests" | wc -l) integration targets"
+        set --
+        for t in $tests; do set -- "$@" --test "$t"; done
+        # Captured, not merely streamed: `--verify` proves the UNION is complete, but it cannot
+        # prove this node actually RAN what it asked for. A `--test` filter that silently matched
+        # nothing still exits 0, so "requested" has to be checked against "executed" — libtest
+        # prints one `Running tests/<name>.rs` line per binary it starts, which is that proof.
+        set +e
+        cargo test -p jack-cli --features live-transport "$@" > /tmp/shard.log 2>&1
+        rc=$?
+        set -e
+        cat /tmp/shard.log
+        [ "$rc" -eq 0 ] || exit "$rc"
+        missing=""
+        for t in $tests; do
+          grep -q "Running tests/$t\.rs" /tmp/shard.log || missing="$missing $t"
+        done
+        if [ -n "$missing" ]; then
+          echo "FAIL: this shard asked for targets that never RAN:$missing" >&2
+          exit 1
+        fi
+        echo "shard $idx/$total: all $(printf '%s\n' "$tests" | wc -l) assigned targets executed"
+
+        # NODE 0 ONLY, so these execute exactly once instead of once per shard. The `jack` bin's
+        # own unit tests (581 of them) are not a `--test` TARGET, so a `--test`-filtered run would
+        # silently drop all of them — the exact coverage loss this sharding must not cause. The
+        # provider and dynmem suites are cheap but would otherwise run twice and bind ports twice
+        # on the two nodes.
+        if [ "$idx" = "0" ]; then
+          # jack-provider's own live-transport suite: cheap, and its tests bind ports, so it runs on
+          # ONE node rather than both. The separate build keeps a COMPILE failure distinguishable
+          # from a test failure, exactly as it did before this job was sharded.
+          cargo build -p jack-provider --features live-transport
+          cargo test  -p jack-provider --features live-transport
+          # The bin's own unit tests, restored by an explicit target selection.
+          cargo test -p jack-cli --features live-transport --bins
+          # #566: the judge's HTTP arm must never wedge a turn. `crates/jack-dynmem/**/*` is in this
+          # job's `changes:` for exactly this reason — before it was added, dynmem's live-transport
+          # tests ran in NO job: the required `test` job builds the workspace without this feature, so
+          # a `#![cfg(feature = "live-transport")]` file compiled to zero tests and every pipeline
+          # reported it green (the vacuous-pass class #330 exists to stop). The loopback judge needs no
+          # model, no network and no `hunch.pyz`.
+          cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
+          # #566 regression: a judge whose request capture blocks must not wedge the caller. The
+          # case sets the process-global `JACK_JUDGE_CAPTURE` to a FIFO, so it runs serially.
+          cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
+          # #593: the sufficiency gate's judge call must return inside its own budget against a judge
+          # that ACCEPTS the connection and then never answers — the shape actually observed (1612 s
+          # of silence with nothing in flight), not the refused-port shape `judge_loopback` already
+          # covers. Its stall case asserts the socket was really accepted, so it cannot report green
+          # having measured a refusal, and it asserts elapsed against the call's own budget rather
+          # than against the watchdog.
+          cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
+
+          # #309 negative control: a REAL failing test must still turn this job red. Without this,
+          # "the shard is green" would be indistinguishable from "the shard stopped running things",
+          # which is the failure mode sharding actually risks. The probe is compiled and run through
+          # the same `cargo test --test` path, then removed (trap) — it is never committed. A compile
+          # error also exits nonzero, so the expected failure is only accepted once the probe's own
+          # result line is in the log: the check demands that the test RAN.
+          probe=crates/jack-cli/tests/zz_shard_failure_probe.rs
+          trap 'rm -f "$probe"' EXIT
+          printf '%s\n' \
+            '#[test]' \
+            'fn the_probe_must_fail() {' \
+            '    assert_eq!(1, 2, "canary: a failing test must fail the shard");' \
+            '}' > "$probe"
+          if cargo test -p jack-cli --features live-transport --test zz_shard_failure_probe \
+               > /tmp/probe.log 2>&1; then
+            echo "FAIL: a failing test did NOT fail the job — this shard would vouch for broken code" >&2
+            exit 1
+          fi
+          grep -q the_probe_must_fail /tmp/probe.log || {
+            echo "FAIL: the probe never RAN (compile error?) — that is not the failure being proven" >&2
+            cat /tmp/probe.log >&2
+            exit 1
+          }
+          echo "negative control OK: the failing probe ran and failed the job, as it must"
+        fi
       else
         echo "live-transport feature not declared yet — skipping"
       fi
