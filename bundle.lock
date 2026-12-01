@@ -90,6 +90,34 @@ PYTHON_RUNTIME_LICENCE=PSF-2.0
 PYTHON_RUNTIME_LICENCE_PATH=python/lib/python3.12/LICENSE.txt
 PYTHON_RUNTIME_PRUNE=1
 
+# ARCH-SPECIFIC PIN (#691): the linux-arm64 bundle cannot ship the x86_64 interpreter above. It is
+# the SAME release (20261026) and the SAME CPython (3.12.16), but the `aarch64-unknown-linux-gnu`
+# asset — a per-architecture build, not a re-pack of the x86 tree.
+#
+# WHY THIS MUST BE A SEPARATE PIN, not a re-verify of the key above: every check in the chain
+# (`build`'s `sha256sum -c`, release.sh's re-verify, install.sh's `PYTHON_RUNTIME_STAGED_SHA256`)
+# proves BYTES-IDENTITY of the file it downloaded. None asks whether that ELF can EXEC on the CPU it
+# is destined for. An arm64 bundle shipping the x86_64 bytes would verify green end to end, satisfy
+# `install.sh`'s `-x` test on `python/bin/python3`, and then die at the first Hunch call on a Jetson
+# with "Exec format error". So the architecture is pinned, not inferred from a digest.
+#
+# The unsuffixed `PYTHON_RUNTIME_*` keys above remain the x86_64 pin of record and keep their exact
+# meaning: every existing consumer (`build`, the three .github workflows, install.sh,
+# bundle-pin-check.sh) greps `^PYTHON_RUNTIME_URL=` with no arch awareness, so the suffixed keys
+# below are INVISIBLE to them and `build` is unchanged. `release.sh` selects this set only when the
+# build target is aarch64 (see the PY_KIND selection there). Do not repurpose the unsuffixed keys
+# for arm64: that would silently move the x86_64 pin.
+#
+# Verified by downloading the asset and hashing it here — not copied from the release notes:
+#   bytes=53051192  sha256=a945427411dc6851a1393533b74a4a1ac434321ae397f2ec69897a9b4fde032b
+# The LICENCE_PATH is the same relative member in every `install_only` asset of this release.
+PYTHON_RUNTIME_ARM64_RELEASE=20261026
+PYTHON_RUNTIME_ARM64_VERSION=3.12.16
+PYTHON_RUNTIME_ARM64_TRIPLE=aarch64-unknown-linux-gnu
+PYTHON_RUNTIME_ARM64_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16+20261026-aarch64-unknown-linux-gnu-install_only.tar.gz
+PYTHON_RUNTIME_ARM64_SHA256=a945427411dc6851a1393533b74a4a1ac434321ae397f2ec69897a9b4fde032b
+PYTHON_RUNTIME_ARM64_BYTES=53051192
+
 # Squire — the built-in MCP server (#157). OPTIONAL in the first cut (#269 S2).
 SQUIRE_REPO=https://github.com/ihubanov/appium-mcp
 SQUIRE_LICENCE=Apache-2.0
