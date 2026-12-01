@@ -953,6 +953,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         }],
         is_meta: false,
     });
+    // #592: arm the deliverable check with THIS run's task statement, when the switch is on.
+    //
+    // It has to be armed here rather than in `prepare`: the agent is assembled there, but the task
+    // statement only exists in this driver, and the check must be extracted from the prompt the user
+    // actually wrote — not re-derived later from the transcript. `from_value` keeps the shipped
+    // default OFF, so an ordinary launch leaves the accept site exactly as it was.
+    if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
+        prep.agent.seed_deliverable_check(prompt);
+    }
     let initial_len = messages.len();
 
     // The payload's `permission_mode` is the EFFECTIVE mode when known: `--no-guardrails`
