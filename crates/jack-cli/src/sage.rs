@@ -673,8 +673,14 @@ enum TransportMode {
     /// Offline: record stages locally; recall is broken unless a canned response was supplied.
     Staging(StagingTransport),
     /// The live, signed SAGE wire (`sage-recall-wire.json`). Boxed because the wire config is
-    /// large relative to the other variants; the transport is built once per process.
-    Live(Box<HttpSageTransport>),
+    /// large relative to the other variants.
+    ///
+    /// #733: behind a lock so a re-attach can **retarget** it in place. A managed node that is
+    /// restarted comes back on a new port while this process keeps running; without this the wire
+    /// kept dialing the dead address for the rest of the session. `Arc` also makes every clone of
+    /// the transport share the one wire (the stage buffer and the write fence already expected
+    /// that), so a re-attach moves the whole session rather than one copy of it.
+    Live(Arc<std::sync::RwLock<Box<HttpSageTransport>>>),
     /// Configuration failed before any call could succeed; every call carries the reason.
     Broken(SageError),
     /// The node named by the explicit `JACK_SAGE_URL` opt-in is **not provably Jack's own**, so the
@@ -684,6 +690,13 @@ enum TransportMode {
     /// shown rows from a different store, the silent-dead-path class the #207 gate (CASE B) exists
     /// to catch. Every tool call, including the locally-served task tools, carries the refusal.
     Refused(SageError),
+}
+
+impl TransportMode {
+    /// Build the live arm around a wire, behind the #733 swap lock.
+    fn live(wire: HttpSageTransport) -> Self {
+        Self::Live(Arc::new(std::sync::RwLock::new(Box::new(wire))))
+    }
 }
 
 impl CliTransport {
@@ -700,6 +713,22 @@ impl CliTransport {
         matches!(self.mode, TransportMode::Live(_))
     }
 
+    /// **#733** — point the live wire at Jack's own node on a new address, in place.
+    ///
+    /// Returns `true` only when this transport HAD a live wire to move. A staging, broken or
+    /// refused transport is left alone: those modes carry a reason, not a dial target, and moving
+    /// one would paper over a refusal the operator needs to see (#207 CASE B).
+    fn retarget_live(&self, url: &str) -> bool {
+        let TransportMode::Live(wire) = &self.mode else {
+            return false;
+        };
+        let mut guard = wire
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retarget(url);
+        true
+    }
+
     /// Jack's local task store (the harness's task-tier writes land here, #436).
     #[cfg(feature = "live-transport")]
     fn task_store(&self) -> &jack_tasks::LocalTaskStore {
@@ -707,25 +736,37 @@ impl CliTransport {
     }
 
     /// The node base URL, when this transport is live (#448's review-queue read).
+    ///
+    /// Read through the #733 lock, so a re-attach is visible to this accessor the moment it lands
+    /// rather than describing the address the session started on.
     #[cfg(feature = "live-transport")]
     fn node_endpoint(&self) -> Option<String> {
         match &self.mode {
-            TransportMode::Live(t) => Some(t.endpoint().to_string()),
+            TransportMode::Live(t) => Some(
+                t.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .endpoint()
+                    .to_string(),
+            ),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
                 None
             }
         }
     }
 
-    /// The live wire itself, when this transport has one (#695 part B).
+    /// Run `f` against the live wire, when this transport has one (#695 part B, #733).
     ///
     /// `None` on every non-live mode: an outcome report is a signed write addressed to one specific
-    /// node, so a staging, broken or refused transport has nowhere to send it. The caller reads
-    /// `None` as "no node to tell" and sends nothing, rather than pretending the report landed.
+    /// node, so a staging, broken or refused transport has nowhere to send it. The read guard is
+    /// held for the duration of `f` — every caller is a single short call, and holding it is what
+    /// makes a retarget wait for the call in flight rather than yank the address from under it.
     #[cfg(feature = "live-transport")]
-    fn live(&self) -> Option<&HttpSageTransport> {
+    fn live<T>(&self, f: impl FnOnce(&HttpSageTransport) -> T) -> Option<T> {
         match &self.mode {
-            TransportMode::Live(t) => Some(t.as_ref()),
+            TransportMode::Live(t) => Some(f(t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref())),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
                 None
             }
@@ -736,7 +777,10 @@ impl CliTransport {
     #[cfg(feature = "live-transport")]
     fn staged_contents(&self) -> Vec<String> {
         match &self.mode {
-            TransportMode::Live(t) => t.staged_contents(),
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .staged_contents(),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
                 Vec::new()
             }
@@ -823,7 +867,10 @@ impl SageTransport for CliTransport {
         // §13.8: only the live wire has a commit route. Offline staging has nothing to commit,
         // and the capture seam is armed only over a live surface, so this is unreachable there.
         match &self.mode {
-            TransportMode::Live(t) => t.commit_remember(request),
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_remember(request),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
                 Err(SageError::Transport(
                     "this session has no live SAGE node; the record cannot be committed".into(),
@@ -834,7 +881,10 @@ impl SageTransport for CliTransport {
 
     fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
         match &self.mode {
-            TransportMode::Live(t) => t.commit_staged(),
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_staged(),
             // #364/#494: off the live wire nothing is submitted, so nothing landed — and the
             // caller must not read a zero as "stored". `finish_tool_run` refuses this case.
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
@@ -845,7 +895,10 @@ impl SageTransport for CliTransport {
 
     fn drop_staged(&self) -> usize {
         match &self.mode {
-            TransportMode::Live(t) => t.drop_staged(),
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drop_staged(),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => 0,
         }
     }
@@ -867,7 +920,12 @@ impl SageTransport for CliTransport {
         }
         match &self.mode {
             TransportMode::Staging(t) => t.call(tool, input),
-            TransportMode::Live(t) => t.call(tool, input),
+            // #733: the read guard is held for the call, so a concurrent re-attach waits for it
+            // rather than swapping the address out from under a request already on the wire.
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .call(tool, input),
             TransportMode::Broken(err) => {
                 // Record staging is client-side and node-independent (M0 capture): a missing key
                 // must not turn a stage into an error. Recall, however, must name the failure.
@@ -896,6 +954,95 @@ pub(crate) struct SageSurface {
     /// (default OFF), so the arm is a per-surface fact rather than a per-call env read, and a test
     /// can force either arm without racing the process environment.
     dedupe: bool,
+    /// **#733**: how long to wait before the next managed-node re-probe, and which side of the
+    /// transition was last reported. Shared across `Clone`s for the same reason `recall_cache` is:
+    /// every clone hands calls to the same wire, so they must share one backoff.
+    reattach: Arc<ReattachState>,
+}
+
+/// **#733** — the backoff and reported-transition state for re-attaching a restarted node.
+///
+/// A managed node that is restarted (SIGTERM, then a respawn on a new port) leaves a running
+/// session's wire dialing a dead address. Recall then falls back to the node's keyword-only lane,
+/// and before #733 it stayed there for the rest of the session — 146 recalls over three lanes,
+/// while a lane started after the restart recalled `via hybrid`.
+///
+/// The probe must not run on every recall: a recall happens many times per turn and each probe is
+/// a connect attempt plus a sentinel read. So a failed probe doubles the wait up to
+/// [`REATTACH_MAX`], and a successful re-attach resets it to [`REATTACH_BASE`]. The reported bit
+/// makes the two transitions (`node lost`, `node re-attached`) fire once per transition rather
+/// than once per recall, which is what makes them readable in a session log.
+#[derive(Debug, Default)]
+struct ReattachState {
+    /// The earliest `Instant` at which the next probe may run. `None` means "no wait" — the
+    /// pre-first-failure state, and the state after a successful re-attach.
+    next_probe: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The current backoff step, in milliseconds. Doubles on each failed probe, capped.
+    delay_ms: std::sync::Mutex<u64>,
+    /// Whether the "node lost" line has been reported for the CURRENT outage, so a session with
+    /// 146 degraded recalls says it once instead of 146 times.
+    lost_reported: std::sync::atomic::AtomicBool,
+}
+
+/// The first re-probe wait after the node is found unreachable (#733).
+const REATTACH_BASE: u64 = 1_000;
+/// The longest wait between re-probes (#733): a node that stays down must cost one connect
+/// attempt every half minute, not a storm of them.
+const REATTACH_MAX: u64 = 30_000;
+
+impl ReattachState {
+    /// May a probe run right now? Called on the degrade path only.
+    fn probe_due(&self) -> bool {
+        let next = self
+            .next_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *next {
+            Some(at) => std::time::Instant::now() >= at,
+            // No wait recorded: the first failure after a healthy recall. The node was answering a
+            // moment ago, so a restart is the likeliest cause and probing immediately is cheap and
+            // usually right.
+            None => true,
+        }
+    }
+
+    /// Record that a probe found nothing, and push the next one out by the current backoff step.
+    fn probe_failed(&self) {
+        let mut delay = self
+            .delay_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wait = if *delay == 0 { REATTACH_BASE } else { *delay };
+        *delay = (*delay * 2).clamp(REATTACH_BASE, REATTACH_MAX);
+        let mut next = self
+            .next_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *next = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait));
+    }
+
+    /// Record a successful re-attach: the backoff goes back to [`REATTACH_BASE`] and the next
+    /// failure probes immediately.
+    fn reattached(&self) {
+        *self
+            .delay_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = REATTACH_BASE;
+        *self
+            .next_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.lost_reported
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Report the "node lost" transition **once** for the current outage, returning `true` when
+    /// this call is the one that reported it.
+    fn report_lost(&self) -> bool {
+        !self
+            .lost_reported
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// #690: the turn-scoped memo behind the dedupe arm.
@@ -1043,6 +1190,9 @@ impl SageSurface {
             sage,
             recall_cache: Arc::new(RecallCache::default()),
             dedupe: jack_sage::recall_dedupe_enabled(),
+            // A staging surface has no live wire to move, so this is never used; it is spelled out
+            // rather than defaulted so every initialiser names the #733 state it starts in.
+            reattach: Arc::new(ReattachState::default()),
         }
     }
 
@@ -1130,10 +1280,7 @@ impl SageSurface {
                             let live = Self::with_replaces_decider(live);
                             Self::announce_replaces_arm();
                             Self::enroll(&live, role.as_deref());
-                            CliTransport::with_store(
-                                TransportMode::Live(Box::new(live)),
-                                Arc::clone(&tasks),
-                            )
+                            CliTransport::with_store(TransportMode::live(live), Arc::clone(&tasks))
                         }
                         None => CliTransport::with_store(
                             TransportMode::Staging(StagingTransport::default()),
@@ -1162,7 +1309,7 @@ impl SageSurface {
                                 Self::announce_replaces_arm();
                                 Self::enroll(&live, role.as_deref());
                                 CliTransport::with_store(
-                                    TransportMode::Live(Box::new(live)),
+                                    TransportMode::live(live),
                                     Arc::clone(&tasks),
                                 )
                             }
@@ -1181,11 +1328,14 @@ impl SageSurface {
                 }
             }
         };
-        // #436: one-time import of the legacy SAGE task rows. Best-effort and only when the node
+        // #436: one-time import the legacy SAGE task rows. Best-effort and only when the node
         // is live (the only time the old board can be read); a failure leaves the marker absent
         // so a later live session retries, and never affects the local board's availability.
-        if let TransportMode::Live(live) = &transport.mode {
-            Self::migrate_tasks_once(&tasks, live);
+        if let TransportMode::Live(wire) = &transport.mode {
+            let guard = wire
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::migrate_tasks_once(&tasks, guard.as_ref());
         }
         Ok(Self::wrap(transport))
     }
@@ -1546,14 +1696,13 @@ impl SageSurface {
         memory_id: &str,
         outcome: jack_sage::outcome::MemoryOutcome,
     ) -> Option<Result<String, SageError>> {
-        let live = self.sage.client().transport().live()?;
         // `OutcomeReport` lives in jack-sage's private `wire` module, so the answer is carried out
         // as its own debug text rather than leaked as a type this layer cannot name. The caller
         // logs it; nothing branches on the variant.
-        Some(
+        self.sage.client().transport().live(|live| {
             live.report_memory_outcome(memory_id, outcome)
-                .map(|answer| format!("{answer:?}")),
-        )
+                .map(|answer| format!("{answer:?}"))
+        })
     }
 
     fn wrap(transport: CliTransport) -> Self {
@@ -1561,6 +1710,7 @@ impl SageSurface {
             sage: HookedSage::new(transport),
             recall_cache: Arc::new(RecallCache::default()),
             dedupe: jack_sage::recall_dedupe_enabled(),
+            reattach: Arc::new(ReattachState::default()),
         }
     }
 
@@ -1662,6 +1812,71 @@ impl SageSurface {
         self.recall_cache.clear();
     }
 
+    /// **#733** — did this recall fail to reach the node?
+    ///
+    /// Two shapes mean the same thing here and both must arm the re-probe:
+    ///
+    /// * `Err(SageError::Transport)` — the call itself could not be made (the wire's own "BROKEN
+    ///   signal"). On the #733 path this is the usual one: the node died, so the connect fails.
+    /// * `Ok` carrying `query_failed` — the *only* envelope construction site that means "the query
+    ///   never ran" (`wire.rs`'s #345 degrade arm), which is what produced the observed
+    ///   `empty via keyword_only` line. The lane flag `semantic_degraded` is deliberately NOT used:
+    ///   it is true on a healthy hash-lane node too, and re-probing on that would treat a working
+    ///   node as lost.
+    ///
+    /// A `Config`/`Malformed`/`Rejected` failure is NOT a lost node — the node answered, or Jack is
+    /// misconfigured — so the wire is left pointing where it is.
+    fn node_was_lost(recalled: &Result<RecallOutcome, SageError>) -> bool {
+        match recalled {
+            Err(err) => err.is_transport(),
+            Ok(outcome) => outcome.envelope().query_failed,
+        }
+    }
+
+    /// **#733** — re-probe Jack's own node on the backoff and, if it answers, re-attach the live
+    /// wire to it. Returns `true` when the wire now points at a node this call found.
+    ///
+    /// The probe is [`crate::sage_node::reprobe_owned_url`], so the #207 ownership test is the
+    /// existing one — sentinel + live pid + a port that answers — unchanged, and a FOREIGN node is
+    /// refused exactly as at startup. The address written back to `JACK_SAGE_URL` is the one the
+    /// sentinel named, so later readers of that variable (a sub-agent inheriting the environment)
+    /// see the node that is actually serving.
+    ///
+    /// A failed probe costs one connect attempt and then doubles the wait, so a node that stays
+    /// down is not re-probed on every recall.
+    fn try_reattach(&self) -> bool {
+        if !self.reattach.probe_due() {
+            return false;
+        }
+        // Report the outage once, on the first probe after a healthy recall rather than once per
+        // degraded recall (the measured run had 146 of them).
+        if self.reattach.report_lost() {
+            crate::sage_node::memory_node_notice(
+                "jack: memory node LOST — recall is falling back while Jack's own node is \
+                 unreachable; re-probing on a backoff (#733)",
+            );
+        }
+        let Some(url) = crate::sage_node::reprobe_owned_url() else {
+            self.reattach.probe_failed();
+            return false;
+        };
+        if !self.sage.client().transport().retarget_live(&url) {
+            // Nothing to move: a staging/broken/refused transport carries a reason, not a dial
+            // target, and papering over it is the #207 CASE B failure. Do not report a re-attach
+            // that did not happen.
+            self.reattach.probe_failed();
+            return false;
+        }
+        // Later readers of the variable (a spawned child inheriting this process's env) must see
+        // the node that is actually serving, not the dead port.
+        std::env::set_var("JACK_SAGE_URL", &url);
+        self.reattach.reattached();
+        crate::sage_node::memory_node_notice(&format!(
+            "jack: memory node re-attached at {url} — recall is semantic again (#733)"
+        ));
+        true
+    }
+
     /// Recall through `jack-sage`, preserving the empty-vs-broken discriminator.
     ///
     /// # Errors
@@ -1682,7 +1897,15 @@ impl SageSurface {
         // #436: take the sidecar-log snapshot BEFORE the call, so the witness can only see what
         // this recall made the node do.
         let watch = crate::sage_node::rerank_watch_start();
-        let recalled = self.sage.mid_turn_recall(query);
+        let mut recalled = self.sage.mid_turn_recall(query);
+        // #733: a managed node that is restarted leaves this wire dialing the dead address, and
+        // recall then degrades to the node's `keyword_only` lane — measured as 146 recalls over
+        // three lanes while a lane started after the restart recalled `via hybrid`. Re-probe Jack's
+        // own node on a backoff and, when it is back, re-attach and retry THIS recall, so the
+        // session recovers on the turn it noticed rather than on some later one.
+        if Self::node_was_lost(&recalled) && self.try_reattach() {
+            recalled = self.sage.mid_turn_recall(query);
+        }
         // #708 layer 3: the embedder is a distinct cause from a degraded lane — here recall cannot
         // run at all rather than running without its semantic tier — so it warns under
         // `embedder-dim` and names the endpoint the error carries.
@@ -1760,7 +1983,13 @@ impl SageSurface {
         // #451: the same sidecar-log snapshot the mid-turn recall takes, so a model-facing
         // recall reports an RRF fallback in its own result rather than leaving it to `--debug`.
         let watch = crate::sage_node::rerank_watch_start();
-        match self.sage.recall_request(&request) {
+        // #733: this lane lands on the same dead node as `recall()` and needs the same recovery —
+        // a session whose only recalls are `sage_recall` calls must not stay degraded either.
+        let mut attempted = self.sage.recall_request(&request);
+        if Self::node_was_lost(&attempted) && self.try_reattach() {
+            attempted = self.sage.recall_request(&request);
+        }
+        match attempted {
             Ok(mut outcome) => {
                 // #708 layer 3: the model-facing recall is a SECOND path onto the same node state,
                 // and it never went through `recall()` — so before this line a session whose only
@@ -4029,7 +4258,7 @@ mod tests {
         });
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
         let mut set = ToolSet::new();
         register_with(&mut set, surface);
 
@@ -4074,7 +4303,7 @@ mod tests {
         );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
 
         // Stage then commit through the observed submit route (the harness's verified turn end).
         assert!(
@@ -4151,7 +4380,7 @@ mod tests {
         );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
         let sink = SageMemorySink {
             surface: surface.clone(),
         };
@@ -4229,7 +4458,7 @@ mod tests {
         );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
         let sink = SageMemorySink {
             surface: surface.clone(),
         };
@@ -4273,7 +4502,7 @@ mod tests {
         );
 
         let live = HttpSageTransport::new(observed_wire_config(&base)).unwrap();
-        let surface = SageSurface::wrap(CliTransport::new(TransportMode::Live(Box::new(live))));
+        let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
         let sink = SageMemorySink {
             surface: surface.clone(),
         };
@@ -4843,7 +5072,7 @@ mod tests {
             recall_timeout: std::time::Duration::from_secs(60),
         };
         let live = HttpSageTransport::new(config).unwrap();
-        let transport = CliTransport::new(TransportMode::Live(Box::new(live)));
+        let transport = CliTransport::new(TransportMode::live(live));
         let tier = SageDecisionRecall::new(SageSurface::wrap(transport));
 
         // #434: the request thread never waits on the 1.8 s embed — a cold tier answers empty at
@@ -4880,10 +5109,7 @@ mod tests {
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
             "no-task-writes",
         )));
-        let surface = SageSurface::wrap(CliTransport::with_store(
-            TransportMode::Live(Box::new(live)),
-            store,
-        ));
+        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::live(live), store));
 
         let created = surface.task(&json!({ "content": "do the thing", "domain": "core" }));
         let id = match created {
@@ -4945,10 +5171,7 @@ mod tests {
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
             "lifecycle-filter",
         )));
-        let surface = SageSurface::wrap(CliTransport::with_store(
-            TransportMode::Live(Box::new(live)),
-            store,
-        ));
+        let surface = SageSurface::wrap(CliTransport::with_store(TransportMode::live(live), store));
         let sink = SageMemorySink { surface };
 
         let turn_end = MemoryRecord {
