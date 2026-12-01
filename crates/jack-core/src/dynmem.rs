@@ -116,6 +116,35 @@ pub fn context_window_from_env() -> Option<usize> {
     context_window_from_config(jack_config::env_first_set(&["JACK_CONTEXT_WINDOW"]).as_deref())
 }
 
+/// Parse a declared **output token cap** value. Absent, unparsable or zero → `None`, and the
+/// caller then keeps [`crate::AgentConfig::DEFAULT_MAX_TOKENS`]. Split out from the env read so the
+/// parse path is testable without mutating process env, exactly as
+/// [`context_window_from_config`] is.
+///
+/// A negative value, a float, and anything else that is not a positive integer all land on `None`
+/// rather than being coerced: a cap Jack cannot read is not a cap Jack should guess at, and the
+/// shipped default is the honest answer for an unreadable declaration.
+#[must_use]
+pub fn max_output_tokens_from_config(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|cap| *cap > 0)
+}
+
+/// Resolve the provider **output token cap** from the process environment
+/// (`JACK_MAX_OUTPUT_TOKENS`, #680 Lever A). Unset (or blank, unparsable, zero) → `None`, and the
+/// caller keeps [`crate::AgentConfig::DEFAULT_MAX_TOKENS`].
+///
+/// This is the `max_tokens` Jack sends on every request AND the max-output reservation the fold's
+/// engagement ruler is computed against
+/// ([`fold_limits_with_threshold`]), so it is read once per run rather than derived twice.
+#[must_use]
+pub fn max_output_tokens_from_env() -> Option<u32> {
+    max_output_tokens_from_config(
+        jack_config::env_first_set(jack_config::MAX_OUTPUT_TOKENS_KEYS).as_deref(),
+    )
+}
+
 /// The §5.1 threshold as a **percentage of the effective window** (#573).
 ///
 /// The absolute form (`effective − 13_000`) is unusable for this call site: at the Jetson's pinned
@@ -1367,6 +1396,35 @@ mod tests {
         assert_eq!(context_window_from_config(Some("0")), None);
         assert_eq!(context_window_from_config(Some("not-a-number")), None);
         assert_eq!(context_window_from_config(Some(" 131072 ")), Some(131_072));
+    }
+
+    /// #680 Lever A: the output-cap parse path. Absent/junk/zero keep the shipped default (`None`),
+    /// and only a positive integer is a declaration — the same discipline the window parse uses
+    /// next door, so an unreadable cap can never be silently coerced into a spend.
+    #[test]
+    fn max_output_tokens_parses_a_declared_cap_and_ignores_junk() {
+        assert_eq!(max_output_tokens_from_config(None), None);
+        assert_eq!(max_output_tokens_from_config(Some("")), None);
+        assert_eq!(max_output_tokens_from_config(Some("   ")), None);
+        assert_eq!(max_output_tokens_from_config(Some("0")), None);
+        assert_eq!(max_output_tokens_from_config(Some("not-a-number")), None);
+        // A negative or fractional cap is NOT a cap: `u32` refuses both rather than truncating.
+        assert_eq!(max_output_tokens_from_config(Some("-1")), None);
+        assert_eq!(max_output_tokens_from_config(Some("1.5")), None);
+        assert_eq!(max_output_tokens_from_config(Some(" 64000 ")), Some(64_000));
+    }
+
+    /// The resolver's unset arm is the shipped default, not zero: a caller may write
+    /// `unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS)` and an unset env lands there. Asserted against
+    /// the constant itself so the two cannot drift.
+    #[test]
+    fn an_undeclared_output_cap_keeps_the_shipped_default() {
+        let declared = max_output_tokens_from_config(None);
+        assert_eq!(
+            declared.unwrap_or(crate::AgentConfig::DEFAULT_MAX_TOKENS),
+            crate::AgentConfig::DEFAULT_MAX_TOKENS
+        );
+        assert_eq!(crate::AgentConfig::DEFAULT_MAX_TOKENS, 32_000);
     }
 
     /// #303 S4 write side: the store, not a fixture, carries the relation the read path will

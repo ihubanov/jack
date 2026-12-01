@@ -11,6 +11,24 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **`JACK_MAX_OUTPUT_TOKENS` declares the output token cap (#680).** Jack's `max_tokens` used to
+  be the fixed `32000` the pinned gateway capture records, which is right for that model and wrong
+  for any model that needs more room to think or less room to spend. A deployment can now declare
+  its own cap. Unset keeps `32000`, so nothing changes for a deployment that says nothing, and an
+  empty, unparsable or zero value also keeps the default rather than quietly becoming zero. The
+  value is the cap Jack sends on every request **and** the reservation its fold's engagement ruler
+  is computed against, so the two can no longer disagree. One related fix: a cap declared above
+  the retry ceiling (`64000`) is no longer *lowered* on the one cap retry — the ceiling bounds the
+  raise, and retrying with less room than the call that just failed was never the intent.
+
+  **The measured recommendation is `28672`.** On b2-control (1005 calls, 41 trials) the calls that
+  produced usable output have a p99.9 of 24,622 tokens and a maximum of 27,188, so 28,672 leaves
+  every productive call untouched — 0 of 1002 exceed it — while clipping the first call of each of
+  the three runaways (0.30% of calls, 8.3% of all output tokens, each spending exactly 32,000 on
+  hidden reasoning and returning no text) by 3,328 tokens. That is 9,984 tokens, 0.87% of corpus
+  output: smaller than the runaways' share because each was retried, and every retry finished
+  under the old cap (11,481 / 14,455 / 21,654), so a lower cap bounds the first call and cannot
+  starve the retry.
 - **A per-round thinking policy can switch hidden reasoning off on the rounds that cannot justify
   it (`JACK_THINK_POLICY=adaptive`, #680).** Unset, nothing changes. `adaptive` leaves the session's
   thinking mode alone on every round *except* a plain continuation — one that follows exactly one
