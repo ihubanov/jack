@@ -4861,13 +4861,35 @@ test-macos-census:
   stage: test
   needs: []
   allow_failure: true
+  # #309: THREE arms — main, TAG, and a darwin-path MR. The census is the ONLY evidence for the
+  # darwin reaper (stand-in `sage-gui` survival, #366) and for `/proc`-absence hazards, so the
+  # evidence is KEPT; what changes is who pays for it.
+  #
+  # MEASURED COST (the reason for the change): 253–358 s per run (~4.1–6.0 runner-min) on the Mac
+  # pool. Over 12 sampled MR pipelines it was created 4 times — and EVERY one of the four was
+  # triggered by `.gitlab-ci.yml`, not by a path the census exercises (pipeline 12343/MR 1869,
+  # 12328/MR 1869, 12321/MR 1866, 12304/MR 1866; the 1866 pair were the arm64-lane CI edits). So
+  # the CI-file entry was paying ~4–6 Mac-minutes to census a YAML change, which is the exact
+  # spend this arm is meant to avoid.
+  #
+  # TRADE-OFF, STATED: with `.gitlab-ci.yml` out of the MR arm, a change to THIS job is exercised
+  # by main's `*rust-inputs` arm immediately at merge rather than before it. That is a real
+  # narrowing, not a free one — but the job is `allow_failure: true` advisory evidence, and its
+  # verdict lands on the very same merge pipeline, so a broken census shows within minutes instead
+  # of being carried silently. The alternative (keep the CI file in the MR arm) is what the four
+  # measurements above show costs the most for the least coverage.
   rules:
+    # A release ships the darwin census having actually RUN it. This arm did not exist before: on a
+    # tag `CI_COMMIT_BRANCH` is unset, the main arm's `if:` failed, and the MR arm's `if:` failed
+    # too, so tag pipelines created NO census at all — every release asserted macOS health from
+    # evidence that never ran on the tagged tree. First match wins, so this is stated first.
+    - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes: *rust-inputs
-    # An MR only pays for this when it touches a target this job runs — the `/proc` set
-    # (`git grep -l /proc crates/`) UNION the python3 stand-in scripts
-    # (`git grep -l '#!/usr/bin/env python3' crates/jack-cli/tests`, which is FOUR files, not three) —
-    # or the CI file itself, so the MR that changes THIS job exercises it rather than main after the fact.
+    # An MR pays for this only when it touches a path the census is the SOLE darwin evidence for —
+    # the `/proc` set (`git grep -l /proc crates/`), the python3 stand-in scripts
+    # (`git grep -l '#!/usr/bin/env python3' crates/jack-cli/tests`, which is FOUR files the job
+    # runs, not three), and the sun_path hazard below.
     # `crates/jack-cli/src/herdr_launch.rs` runs in the `clilib` arm and needs a Unix path under
     # `sun_path`'s limit, which macOS (104 bytes, and a ~48-byte per-user TMPDIR) hits far sooner
     # than Linux (108, `/tmp`): its two #350 tests went red on main for exactly that and every
@@ -4889,7 +4911,11 @@ test-macos-census:
         # this entry — the job would compile jack-core against a jack-graph that just changed and
         # never be scheduled for it.
         - "crates/jack-graph/**/*"
-        - ".gitlab-ci.yml"
+        # `.gitlab-ci.yml` was here and is REMOVED (#309). It cost the most and covered the
+        # least: it matched no crate and no target this job runs, yet it was the trigger for
+        # EVERY census run observed on an MR — 4 of 4 in a 12-pipeline sample (12343, 12328,
+        # 12321, 12304), i.e. ~4.1–6.0 Mac-minutes each to census a YAML edit. A change to this
+        # job is now exercised by main's `*rust-inputs` arm on the merge pipeline instead.
   script:
     - sw_vers
     - uname -m
