@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use futures_util::task::AtomicWaker;
 use futures_util::StreamExt;
 use jack_provider::{
-    ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
-    StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
+    CallOptions, ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role,
+    StopReason, StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
 };
 use serde_json::Value;
 
@@ -199,6 +199,13 @@ pub struct AgentConfig {
     /// run may cost is a deployment's decision, and the count is the RUN's, not a constant.
     /// [`crate::malformed::MalformedSettings::default`] keeps the shipped value.
     pub malformed: crate::malformed::MalformedSettings,
+    /// The per-round thinking policy (#680 Lever B), from `JACK_THINK_POLICY`.
+    ///
+    /// Default [`crate::think_policy::ThinkPolicy::Off`]: the loop states no per-round thinking
+    /// mode, so every request is exactly what it was before the policy existed. `Adaptive` turns
+    /// hidden reasoning off on the one round class it was measured on — a plain continuation after
+    /// a single successful tool result — and inherits the session's mode everywhere else.
+    pub think_policy: crate::think_policy::ThinkPolicy,
 }
 
 impl AgentConfig {
@@ -233,6 +240,7 @@ impl Default for AgentConfig {
             language_anchor: None,
             response_language: None,
             malformed: crate::malformed::MalformedSettings::default(),
+            think_policy: crate::think_policy::ThinkPolicy::default(),
         }
     }
 }
@@ -7652,8 +7660,27 @@ impl Agent {
         // call's total. Both are measured here rather than in the transport so an adapter cannot
         // start or stop the clock differently from its peers.
         let api_started = Instant::now();
+        // #680 Lever B: the round's thinking mode, decided from the messages that are about to be
+        // SENT rather than from a counter — so the decision and the request cannot disagree. Under
+        // the default policy this is `None` and the call below is `stream_attempt`, byte-identical
+        // to the pre-policy path; only `adaptive` ever states a mode, and only on a plain
+        // continuation. `disabled` is the mode whose wire shape is measured on both adapters.
+        let think_mode = match self.config.think_policy {
+            crate::think_policy::ThinkPolicy::Off => None,
+            // `request.messages`, not `messages`: the classifier must read what is SENT, so a fold
+            // or a preflight narrowing can never leave the decision describing a different
+            // conversation than the one on the wire. `None` (thinking stays on) states no mode, so
+            // the session's own `JACK_THINKING` stands exactly as before.
+            crate::think_policy::ThinkPolicy::Adaptive => {
+                (!crate::think_policy::wants_thinking(&request.messages)).then_some("disabled")
+            }
+        };
+        let options = CallOptions {
+            thinking: think_mode,
+            ..CallOptions::NONE
+        };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
-            self.provider.stream_attempt(request, attempt)
+            self.provider.stream_attempt_with(request, attempt, options)
         })
         .map_err(|error| ModelCallFailure {
             error,
@@ -14415,6 +14442,201 @@ mod tests {
             "the ended transcript must stay wire-valid: the CLI reassigns it to `history` and \
              re-sends it on the next turn, where an empty assistant turn is rejected"
         );
+    }
+
+    /// #680 Lever B: the ONE call site every round goes through, and the knobs each round states.
+    ///
+    /// Three rounds, so the classifier is exercised on both its answers in one run: the opening
+    /// ask (thinking stays ON), a continuation after a single successful result (thinking OFF),
+    /// then a second single-result continuation (OFF again). The assertion is on what the provider
+    /// RECEIVED — not on the classifier's return value — so a decision that never reaches the wire
+    /// fails here, which is the only failure mode that costs an operator anything.
+    #[tokio::test]
+    async fn adaptive_thinking_turns_off_only_on_the_plain_continuation_rounds() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(tool_round())
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                think_policy: crate::think_policy::ThinkPolicy::Adaptive,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let knobs = provider.call_options();
+        assert_eq!(
+            knobs.len(),
+            3,
+            "three model calls: two tool rounds and the answer"
+        );
+        assert_eq!(
+            knobs[0].thinking, None,
+            "the opening ask states no mode, so the session's own JACK_THINKING stands"
+        );
+        assert_eq!(
+            knobs[1].thinking,
+            Some("disabled"),
+            "the round after a single successful result is the one class this policy turns off"
+        );
+        assert_eq!(
+            knobs[2].thinking,
+            Some("disabled"),
+            "a second plain continuation is the same shape and gets the same answer"
+        );
+    }
+
+    /// #680 Lever B, the fail-safe half: a failed tool call keeps reasoning ON.
+    ///
+    /// This is the arm that must never be off. A continuation after an error has to diagnose it,
+    /// so the policy leaves the session's mode alone; asserting `None` (rather than `Some(_)`) is
+    /// what proves the run is silent on this round instead of merely choosing a different string.
+    #[tokio::test]
+    async fn a_round_after_a_failed_tool_call_keeps_the_session_thinking_mode() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(end_turn_script("the file was missing")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                think_policy: crate::think_policy::ThinkPolicy::Adaptive,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::failing("no such file")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let knobs = provider.call_options();
+        assert_eq!(knobs.len(), 2);
+        assert_eq!(
+            knobs[1].thinking, None,
+            "a failed call must keep reasoning on, so the round states NO mode"
+        );
+    }
+
+    /// #680 Lever B, the default: with the policy unset every round is exactly the pre-policy call.
+    ///
+    /// `AgentConfig::default()` carries `ThinkPolicy::Off`, so this is what a deployment that says
+    /// nothing gets. Non-vacuity: the same three-round script under `Adaptive` DOES state
+    /// `disabled` (the test above), so this asserts a real branch rather than the absence of one.
+    #[tokio::test]
+    async fn the_default_policy_states_no_thinking_mode_on_any_round() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        for (index, options) in provider.call_options().iter().enumerate() {
+            assert_eq!(
+                options.thinking, None,
+                "round {index}: an unset policy must send the same body it always did"
+            );
+            assert_eq!(
+                *options,
+                jack_provider::CallOptions::NONE,
+                "round {index}: and no other knob rides along either"
+            );
+        }
     }
 
     /// #599: a turn that already spoke a tool round and THEN ran out of output budget must not
