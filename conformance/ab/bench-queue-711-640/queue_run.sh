@@ -149,7 +149,13 @@ PLAN_ARGS=(--state "$STATE" --prefix "$PREFIX" --main-sha "$MAIN_SHA" --jobs-dir
 # ABORTS the script. The failure mode is a launcher that silently does nothing when an optional
 # flag is absent -- exactly the "armed but inert" shape this queue exists to catch.
 if [ -n "$SETS" ]; then PLAN_ARGS+=(--sets "$SETS"); fi
+# The ADAPTER check resolves `jack_agent` the way harbor's sys.path does, which takes the harbor
+# root -- so both the plan and every per-set verify/freeze need it. Without this the manifest
+# refuses every run (its check cannot resolve the adapter), which is the right default for a
+# missing fact and the wrong thing to forget to pass.
+PLAN_ARGS+=(--harbor-root "$HARBOR_ROOT")
 SET_ARGS=(--state "$STATE" --prefix "$PREFIX" --main-sha "$MAIN_SHA" --jobs-dir "$JOBS_DIR")
+SET_ARGS+=(--harbor-root "$HARBOR_ROOT")
 
 # --- render (once, from the one prefix) -----------------------------------------------------
 # Every set's yamls come from ONE prefix, so all sets describe the same system. Rendering before

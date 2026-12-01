@@ -41,6 +41,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -102,6 +103,116 @@ def sha256_file(path: Path) -> str:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError:
         return ""
+
+
+#: The adapter harbor imports, relative to the repository root. The rendered yaml names it as
+#: `import_path: "jack_agent:JackAgent"`, which is a MODULE name, not a path -- so the agent that
+#: actually scores a trial is whatever `jack_agent` Python resolves on sys.path, and that need not
+#: be this file. #711 spent seven trials on exactly that: a copy at the harbor root, dated
+#: 2026-11-26, was imported in place of the repo's adapter, and the run was stopped only because
+#: the debug log the current adapter arms never appeared.
+ADAPTER_REL = Path("bench") / "tbench2-adapter" / "jack_agent.py"
+
+
+def _env_pythonpath() -> list[str]:
+    return [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+
+
+def resolve_adapter(harbor_root: Path | None,
+                    search_path: list[str] | None = None) -> Path | None:
+    """The `jack_agent` module Python would import for a harbor run from `harbor_root`.
+
+    Mirrors the launcher instead of guessing at it: `queue_run.sh` runs harbor with cwd = the
+    harbor root and PYTHONPATH extended by that same root, so the harbor root is searched FIRST
+    and the inherited PYTHONPATH entries follow in order. The first match wins, which is the
+    shadowing rule that let a stale copy beat the repo's.
+    """
+    roots: list[Path] = []
+    if harbor_root is not None:
+        roots.append(Path(harbor_root).expanduser())
+    for entry in (search_path if search_path is not None else _env_pythonpath()):
+        if entry:
+            roots.append(Path(entry).expanduser())
+    for root in roots:
+        module = root / "jack_agent.py"
+        if module.is_file():
+            return module
+        package = root / "jack_agent" / "__init__.py"
+        if package.is_file():
+            return package
+    return None
+
+
+def repo_adapter_sha(main_sha: str, *, repo_root: Path | None = None) -> tuple[str, str]:
+    """The repo adapter's digest AS COMMITTED AT `main_sha`, plus an error string if unavailable.
+
+    Read out of git rather than off the working tree on purpose: the freeze describes what was
+    launched from a pinned sha, and a working tree that has drifted would make the comparison
+    agree with itself while describing neither the pin nor the run.
+    """
+    if not main_sha or len(main_sha) < 7:
+        return "", f"no pinned sha to read the adapter at ({main_sha!r})"
+    root = repo_root or ROOT
+    rel = ADAPTER_REL.as_posix()
+    try:
+        out = subprocess.run(["git", "-C", str(root), "show", f"{main_sha}:{rel}"],
+                             capture_output=True, check=False)
+    except OSError as exc:
+        return "", f"cannot run git to read the adapter at {main_sha}: {exc}"
+    if out.returncode != 0:
+        detail = out.stderr.decode("utf-8", "replace").strip().splitlines()
+        return "", (f"`git show {main_sha}:{rel}` failed "
+                    f"({detail[-1] if detail else 'no message'}); the adapter cannot be compared "
+                    f"against the pin, so the run cannot be attributed to it")
+    return hashlib.sha256(out.stdout).hexdigest(), ""
+
+
+def check_adapter(*, harbor_root: str | None, main_sha: str,
+                  search_path: list[str] | None = None) -> list[str]:
+    """Reasons the adapter harbor will import is not the one at the pinned sha. Empty means it is.
+
+    This is a separate claim from `check_prefix`: the prefix is the BINARY under test, the adapter
+    is the harness that drives it. A perfect prefix driven by a stale adapter yields numbers about
+    an agent nobody merged -- the failure this refuses. Identical bytes at a copied path are fine
+    (that is how the repo adapter reaches the harbor root); a different digest never is.
+    """
+    msgs: list[str] = []
+    if not harbor_root:
+        msgs.append(
+            "no --harbor-root given, so the adapter harbor imports cannot be resolved. The yaml "
+            "names it `jack_agent:JackAgent`, a module found on sys.path; without knowing the root "
+            "harbor runs from, the check would be reading a different environment than the run."
+        )
+        return msgs
+    root = Path(harbor_root).expanduser()
+    if not root.is_dir():
+        msgs.append(f"harbor root {root} is not a directory")
+        return msgs
+
+    resolved = resolve_adapter(root, search_path)
+    if resolved is None:
+        searched = ", ".join([str(root), *(search_path if search_path is not None
+                                           else _env_pythonpath())])
+        msgs.append(
+            f"no jack_agent.py anywhere harbor would look (searched: {searched}). "
+            f"`import_path: \"jack_agent:JackAgent\"` would fail to import and every trial would "
+            f"error rather than score."
+        )
+        return msgs
+
+    want, err = repo_adapter_sha(main_sha)
+    if err:
+        return [err]
+
+    got = sha256_file(resolved)
+    if got != want:
+        msgs.append(
+            f"harbor would import {resolved} (sha256 {got[:12]}), but {ADAPTER_REL.as_posix()} at "
+            f"{main_sha} is {want[:12]}. A stale adapter scores a DIFFERENT agent under this "
+            f"run's name -- #711 ran a copy from 2026-11-26 for seven trials this way. Replace "
+            f"{resolved} with the repo adapter, or remove the path entry that shadows it."
+        )
+    return msgs
 
 
 def smoke_record_name(set_name: str) -> str:
@@ -296,11 +407,15 @@ def freeze_payload(
     jobs_dir: Path,
     main_sha: str,
     bundle_sha256: str | None,
+    harbor_root: Path | None = None,
 ) -> dict:
     """The record written immediately BEFORE a set is started.
 
     Every field answers one question a later reader would otherwise have to guess: which system
-    (bundle, prefix), which arms (`arms.py`), which tasks, which rendered yaml, which queue order.
+    (bundle, prefix), which arms (`arms.py`), which tasks, which rendered yaml, which queue order --
+    and which ADAPTER drove it, which is a separate question from which binary it drove. #711's
+    queue ran seven trials under a stale copied adapter before that was noticed, so the adapter is
+    recorded by path and digest here rather than left to be inferred from the run's dates.
     Absent values stay `None` rather than being filled with a plausible default -- a freeze that
     invented its own provenance would be worse than one that admits a gap.
     """
@@ -314,6 +429,9 @@ def freeze_payload(
             }
         )
 
+    resolved = resolve_adapter(harbor_root) if harbor_root is not None else None
+    repo_sha, repo_err = repo_adapter_sha(main_sha)
+
     return {
         "set": set_name,
         "written_at": _now(),
@@ -325,6 +443,16 @@ def freeze_payload(
         "queue_manifest": {"path": str(Path(__file__).resolve()),
                            "sha256": sha256_file(Path(__file__).resolve())},
         "renderer": {"path": str(RENDERER), "sha256": sha256_file(RENDERER)},
+        "adapter": {
+            # The name the rendered yaml imports, then where that name RESOLVED -- the two differ
+            # when a copy shadows the repo's, and only the second one scored the trials.
+            "import_path": "jack_agent:JackAgent",
+            "resolved": str(resolved) if resolved is not None else None,
+            "sha256": sha256_file(resolved) if resolved is not None else None,
+            "repo_path": ADAPTER_REL.as_posix(),
+            "repo_sha256_at_pin": repo_sha or None,
+            "repo_sha_error": repo_err or None,
+        },
         "tasks": {"path": str(TASKS_FILE),
                   "sha256": sha256_file(TASKS_FILE) if TASKS_FILE.is_file() else None,
                   "count": len(_task_names())},
@@ -347,7 +475,8 @@ def _task_names() -> list[str]:
 
 def plan(*, state: Path, prefix: str | None, jobs_dir: str, main_sha: str,
          sets: tuple[str, ...] = QUEUE,
-         requested: tuple[str, ...] | None = None) -> tuple[int, list[str]]:
+         requested: tuple[str, ...] | None = None,
+         harbor_root: str | None = None) -> tuple[int, list[str]]:
     """The dry run: every check, in the order the launcher applies it, and a verdict.
 
     Returns `(rc, lines)` with rc 0 when the whole queue would run and 3 when any set would be
@@ -398,6 +527,20 @@ def plan(*, state: Path, prefix: str | None, jobs_dir: str, main_sha: str,
         lines += [f"  - {e}" for e in prefix_errs]
     else:
         lines.append("PREFIX: ok (installed bundle, pin + health recorded, sha matches the pin)")
+    lines.append("")
+
+    # The ADAPTER is checked separately from the PREFIX because they are different claims: the
+    # prefix is the binary under test, the adapter is the harness driving it. A correct prefix
+    # under a stale adapter scores a different agent under this run's name, which is what #711 hit
+    # for seven trials before the missing debug log gave it away.
+    adapter_errs = check_adapter(harbor_root=harbor_root, main_sha=main_sha)
+    if adapter_errs:
+        rc = 3
+        lines.append("ADAPTER: FAIL")
+        lines += [f"  - {e}" for e in adapter_errs]
+    else:
+        resolved = resolve_adapter(Path(harbor_root).expanduser())  # type: ignore[arg-type]
+        lines.append(f"ADAPTER: ok (harbor imports {resolved}, which is the pinned sha's adapter)")
     lines.append("")
 
     for name in sets:
@@ -575,6 +718,33 @@ def _selftest() -> int:
         refuses("another set's record is refused",
                 check_smoke(state=state, set_name=target), "not ")
 
+        # The ADAPTER fixture, read from git rather than from the working tree: `check_adapter`
+        # compares against the adapter AT THE PIN, so a fixture read off a drifted tree would
+        # agree with itself and test nothing. The dry-run cases below need it because a plan that
+        # cannot resolve the adapter now REFUSES -- that is the new rule, and it means the passing
+        # case has to supply a real adapter rather than omitting one.
+        try:
+            pin_sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                     capture_output=True, check=True).stdout.decode().strip()
+            adapter_blob = subprocess.run(
+                ["git", "-C", str(ROOT), "show", f"{pin_sha}:{ADAPTER_REL.as_posix()}"],
+                capture_output=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            fails.append(f"cannot read the adapter at HEAD, so the adapter cases are untested: {exc}")
+            pin_sha, adapter_blob = "", b""
+
+        hroot = Path(raw) / "harbor"
+        hroot.mkdir(exist_ok=True)
+        if adapter_blob:
+            (hroot / "jack_agent.py").write_bytes(adapter_blob)
+            # Re-pin the prefix to the sha git actually has, since the dry run now checks the
+            # adapter at that same sha. Cases 4-9 above deliberately use a made-up "abc1234" to
+            # exercise the pin mismatch; from here the pin has to be real.
+            (state / PREFIX_RECORD).write_text(json.dumps({
+                "prefix": str(prefix_dir), "main_sha": pin_sha, "pin_ok": True,
+                "health_ok": True, "bundle_sha256": "0" * 64,
+            }), encoding="utf-8")
+
         # 14. A current ACTIVE passes, and the dry run then reaches rc 0 for that subset.
         (state / smoke_record_name(target)).write_text(json.dumps({
             "set": target, "active": True, "rc": 0, "at": _now(), "arms_sha256": current,
@@ -585,9 +755,11 @@ def _selftest() -> int:
             (state / smoke_record_name(name)).write_text(json.dumps({
                 "set": name, "active": True, "rc": 0, "at": _now(), "arms_sha256": current,
             }), encoding="utf-8")
-        rc, lines = plan(state=state, prefix=str(prefix_dir), jobs_dir=str(Path(raw) / "jobs"),
-                         main_sha="abc1234")
-        eq("the dry run passes with every record current", rc, 0)
+        if adapter_blob:
+            rc, lines = plan(state=state, prefix=str(prefix_dir),
+                             jobs_dir=str(Path(raw) / "jobs"), main_sha=pin_sha,
+                             harbor_root=str(hroot))
+            eq("the dry run passes with every record current", rc, 0)
         if not any("DRY RUN OK" in line for line in lines):
             fails.append("the dry run did not print its verdict line")
         else:
@@ -595,8 +767,9 @@ def _selftest() -> int:
 
         # 15. One stale set makes the WHOLE dry run refuse, and names that set.
         (state / smoke_record_name(QUEUE[-1])).unlink()
-        rc, lines = plan(state=state, prefix=str(prefix_dir), jobs_dir=str(Path(raw) / "jobs"),
-                         main_sha="abc1234")
+        rc, lines = plan(state=state, prefix=str(prefix_dir),
+                         jobs_dir=str(Path(raw) / "jobs"), main_sha=pin_sha or "abc1234",
+                         harbor_root=str(hroot))
         eq("one missing record refuses the queue", rc, 3)
         if not any(QUEUE[-1] in line and "REFUSED" in line for line in lines):
             fails.append("the refusal does not name the offending set")
@@ -622,6 +795,77 @@ def _selftest() -> int:
         eq("freeze records the whole arm env",
            set(payload["arm_env"]), set(arms.ARMS[target]))
 
+        # 17-20. The ADAPTER. #711's queue imported a stale jack_agent.py from the harbor root
+        # (dated 2026-11-26) instead of the repo's, and nothing noticed for seven trials -- the
+        # rendered yaml names a MODULE (`import_path: "jack_agent:JackAgent"`), so the file that
+        # scores a trial is whatever sys.path resolves, and a copy at the harbor root wins. These
+        # cases pin the resolver's order and require the refusal that would have caught it before
+        # the first trial was spent.
+        #
+        # The bytes come from git, not the working tree: the check under test compares against the
+        # adapter AT THE PIN, so a fixture read off a drifted tree would agree with itself.
+        try:
+            head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                  capture_output=True, check=True).stdout.decode().strip()
+            blob = subprocess.run(["git", "-C", str(ROOT), "show",
+                                   f"{head}:{ADAPTER_REL.as_posix()}"],
+                                  capture_output=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            fails.append(f"cannot read the adapter at HEAD, so the resolver is untested: {exc}")
+            head, blob = "", b""
+
+        if head and blob:
+            # `hroot` was created above for the dry-run cases; reuse it rather than shadowing the
+            # name with a second mkdir, which collided.
+            hroot = Path(raw) / "harbor"
+            hroot.mkdir(exist_ok=True)
+            (hroot / "jack_agent.py").write_bytes(blob)
+
+            eq("the harbor root resolves its own jack_agent",
+               resolve_adapter(hroot), hroot / "jack_agent.py")
+            # A COPY of the right bytes is legitimate -- that is how the repo adapter reaches the
+            # harbor root on the bench host. Only a different digest is a refusal.
+            eq("an identical adapter at the harbor root passes",
+               check_adapter(harbor_root=str(hroot), main_sha=head, search_path=[]), [])
+
+            (hroot / "jack_agent.py").write_bytes(blob + b"\n# stale\n")
+            refuses("a stale adapter at the harbor root is refused",
+                    check_adapter(harbor_root=str(hroot), main_sha=head, search_path=[]),
+                    "stale adapter")
+
+            # The shadowing ORDER is the bug itself: the harbor root is searched before inherited
+            # PYTHONPATH entries, which is precisely why the copy beat the repo's adapter.
+            shadow = Path(raw) / "shadow"
+            shadow.mkdir()
+            (shadow / "jack_agent.py").write_bytes(blob + b"\n# other\n")
+            eq("the harbor root is searched before inherited PYTHONPATH",
+               resolve_adapter(hroot, [str(shadow)]), hroot / "jack_agent.py")
+
+            empty = Path(raw) / "empty-harbor"
+            empty.mkdir()
+            refuses("a harbor root with no adapter is refused",
+                    check_adapter(harbor_root=str(empty), main_sha=head, search_path=[]),
+                    "no jack_agent.py")
+
+            # A pin git cannot read must FAIL, not pass by omission: "could not compare" reading as
+            # "compared and fine" is the silent-agreement bug this whole check exists to stop.
+            refuses("an adapter that cannot be read at the pin is refused",
+                    check_adapter(harbor_root=str(hroot), main_sha="deadbeef", search_path=[]),
+                    "git show")
+
+            # ... and the FREEZE dates the run to the adapter that actually scored it. `resolved`
+            # and `repo_sha256_at_pin` are both recorded, because when they differ the numbers
+            # describe an agent nobody merged.
+            (hroot / "jack_agent.py").write_bytes(blob)
+            adapted = freeze_payload(
+                set_name=target, state=state, prefix=prefix_dir, jobs_dir=Path(raw) / "jobs",
+                main_sha=head, bundle_sha256="0" * 64, harbor_root=hroot,
+            )
+            eq("freeze records the adapter harbor would import",
+               adapted["adapter"]["resolved"], str(hroot / "jack_agent.py"))
+            eq("freeze records the adapter digest at the pin",
+               adapted["adapter"]["repo_sha256_at_pin"], hashlib.sha256(blob).hexdigest())
+
     print()
     if fails:
         for f in fails:
@@ -640,6 +884,9 @@ def main() -> int:
         p.add_argument("--prefix", default=None, help="the one installed bundle prefix")
         p.add_argument("--jobs-dir", default="", help="where harbor writes the trials")
         p.add_argument("--main-sha", required=True, help="the main commit the prefix was built from")
+        p.add_argument("--harbor-root", default=None,
+                       help="the directory harbor runs from; jack_agent is resolved against its "
+                            "sys.path, so the adapter check needs it")
 
     p_plan = sub.add_parser("plan", help="dry run: print the plan and every check")
     common(p_plan)
@@ -675,7 +922,8 @@ def main() -> int:
                 raise SystemExit(f"--sets names {bad}, which the queue does not run")
             sets = tuple(s for s in QUEUE if s in requested)
         rc, lines = plan(state=state, prefix=args.prefix, jobs_dir=args.jobs_dir,
-                         main_sha=args.main_sha, sets=sets, requested=requested)
+                         main_sha=args.main_sha, sets=sets, requested=requested,
+                         harbor_root=args.harbor_root)
         for line in lines:
             print(line)
         return rc
@@ -685,13 +933,14 @@ def main() -> int:
 
     if args.cmd == "verify":
         errs = check_prefix(state=state, prefix=args.prefix, main_sha=args.main_sha)
+        errs += check_adapter(harbor_root=args.harbor_root, main_sha=args.main_sha)
         errs += check_smoke(state=state, set_name=args.set_name)
         if errs:
             print(f"REFUSED set {args.set_name}:", file=sys.stderr)
             for e in errs:
                 print(f"  - {e}", file=sys.stderr)
             return 3
-        print(f"ok set {args.set_name}: prefix pinned and activation ACTIVE")
+        print(f"ok set {args.set_name}: prefix pinned, adapter at the pin, activation ACTIVE")
         return 0
 
     if args.cmd == "freeze":
@@ -701,6 +950,7 @@ def main() -> int:
             set_name=args.set_name, state=state, prefix=Path(args.prefix).expanduser(),
             jobs_dir=Path(args.jobs_dir).expanduser() if args.jobs_dir else Path("."),
             main_sha=args.main_sha, bundle_sha256=args.bundle_sha256,
+            harbor_root=Path(args.harbor_root).expanduser() if args.harbor_root else None,
         )
         out = freeze_path(state, args.set_name)
         out.parent.mkdir(parents=True, exist_ok=True)
