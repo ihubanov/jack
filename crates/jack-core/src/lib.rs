@@ -71,6 +71,13 @@ pub mod cwd_deliverable;
 // §4.4 (#543): the degenerate-reply detector — the six classes the operator ruling names, with
 // the thresholds this crate pins. The loop owns the discard/retry/stop; this module only classifies.
 pub mod degenerate;
+// #592: the deliverable check — the prompt's EXPLICIT deliverables (named output paths, their
+// stated formats, "leave no leftover files in X") extracted once, then checked against the
+// WORKSPACE before the final answer, with ONE re-entry naming what is missing. The only thing in
+// the tree that looks at the DISK rather than the call log, which is why it can catch the #711
+// shape the stop gate and A.4 both miss: a run that ends verified having written nothing. Behind
+// `JACK_DELIVERABLE_CHECK`, DEFAULT OFF, headless only, and it never runs a graded test.
+pub mod deliverable_check;
 // #725: the empty-stream counter — how often a turn's stream ended with no content and no stop
 // reason, and how many such turns an equally empty retry stranded. The loop already discards and
 // retries (§4.4); this module is only the NUMBER, so a stalled lane leaves evidence behind.

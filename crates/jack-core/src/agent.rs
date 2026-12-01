@@ -3055,6 +3055,14 @@ pub struct Agent {
     /// and, with it armed but `JACK_REASONING_AGENT` off, `ReasoningWindow::consult` still spends
     /// nothing and reads no store.
     reasoning: Option<crate::reasoning::ReasoningWindow>,
+    /// #592: the deliverables extracted from the run's OPENING prompt, armed by
+    /// [`Self::with_deliverable_check`]. `None` on every path that does not opt in, which is what
+    /// keeps the accept site byte-identical without it.
+    ///
+    /// Extracted once, at arming, from the task statement the run was launched with — never
+    /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
+    /// must not be able to redefine what "done" means.
+    deliverables: Option<crate::deliverable_check::TaskDeliverables>,
     /// #640 item 1: what this run counted at the done-or-continue seam. Written by the A.4 refusal
     /// site and read by the terminal frame, so the base rate is a measured number rather than an
     /// estimate — and it is counted with the agent OFF, because the A/B's first question is
@@ -3287,6 +3295,7 @@ impl Agent {
                 crate::reasoning::DoneOrContinueCounts::default(),
             )),
             last_done_or_continue: Arc::new(Mutex::new(None)),
+            deliverables: None,
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -3382,6 +3391,33 @@ impl Agent {
     pub fn with_reasoning(mut self, window: Option<crate::reasoning::ReasoningWindow>) -> Self {
         self.reasoning = window;
         self
+    }
+
+    /// Arm #592 — the **deliverable check** at the accept site.
+    ///
+    /// `task` is the run's ORIGINAL task statement, taken once here rather than re-read from the
+    /// transcript mid-run, for `#600`'s reason: a mid-run instruction must not be able to redefine
+    /// what "done" means. Passing `None` (the default) leaves the accept site exactly as it was.
+    ///
+    /// The switch is resolved by the CALLER (`DeliverableCheckSetting`), so this builder carries no
+    /// env read: an unarmed agent and an armed-but-off one are the same `None` here.
+    #[must_use]
+    pub fn with_deliverable_check(mut self, task: Option<&str>) -> Self {
+        self.deliverables = task
+            .map(crate::deliverable_check::TaskDeliverables::from_text)
+            .filter(|extracted| !extracted.items.is_empty());
+        self
+    }
+
+    /// The same arming as [`Self::with_deliverable_check`], applied **after** the loop is built.
+    ///
+    /// The `-p` driver only learns the task statement when the turn starts, while the agent is
+    /// assembled inside `prepare`, which never sees it. This is the one seam that closes that gap
+    /// without threading the prompt through every `prepare` argument; it writes the SAME field the
+    /// builder writes, so there is one meaning of "armed".
+    pub fn seed_deliverable_check(&mut self, task: &str) {
+        self.deliverables = Some(crate::deliverable_check::TaskDeliverables::from_text(task))
+            .filter(|extracted| !extracted.items.is_empty());
     }
 
     /// #640 item 1: what this run counted at the done-or-continue seam, `0`/`0` included.
@@ -4896,6 +4932,12 @@ impl Agent {
         // run be refused forever, which is the runaway `timeout-detection.md` §10 calls a
         // regression.
         let mut unproved_end_turns: u32 = 0;
+        // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
+        // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
+        // model that answers it by not writing the file would be re-entered forever. Once is
+        // enough to name what is missing; after that the run ends on the model's own answer, which
+        // is the honest report of a task it did not finish.
+        let mut deliverable_reentered = false;
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -7032,6 +7074,61 @@ impl Agent {
                     nudge_error: None,
                     usage,
                 });
+            }
+            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
+            // run did — and none of them looks at the DISK, which is why #711 produced trials that
+            // ended `verified=true` having written nothing the task named. This is that look, and
+            // it is deliberately the LAST gate: a run refused here has already passed the stop gate
+            // and A.4, so the only thing being added is the concrete fact that a named artifact is
+            // not there.
+            //
+            // Clauses, each the narrow direction:
+            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
+            //      unarmed run reaches the accept return byte-identically;
+            //  (ii) headless only — an interactive user is reading the answer and can say "you did
+            //      not write the file", and `#596`'s construction says behaviour there must not
+            //      move;
+            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
+            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
+            //      model that answers by not writing the file must not be re-entered forever;
+            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
+            //      means running the task's graded test.
+            if let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
+                self.config.dispatch.headless
+                    && !deliverable_reentered
+                    && !crate::verify::is_handoff_turn(&used)
+            }) {
+                // The workspace the paths are resolved against. A prompt path is usually absolute
+                // (`/app/out.txt`), so this only decides the relative case.
+                let root =
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let unmet = deliverables.unmet(&root);
+                jack_provider::debug::log(&crate::deliverable_check::check_line(
+                    deliverables.items.len(),
+                    &unmet,
+                ));
+                if !unmet.is_empty() {
+                    deliverable_reentered = true;
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the task names {} deliverable(s) that are not on disk — continuing the \
+                             run once to produce them",
+                            unmet.len()
+                        ));
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::deliverable_check::reentry_message(&unmet),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as the refusal arms above: a streamed retry can drop the very
+                    // tool call the re-entry is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
