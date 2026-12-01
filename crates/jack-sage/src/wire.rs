@@ -3900,24 +3900,68 @@ impl SageTransport for HttpSageTransport {
     /// #494: the counts come from each record's **read-back**, never from the submit's status.
     /// A record the node accepted but its memory gate is holding `proposed` is counted `held`,
     /// not `committed` — the submit 2xx says only that the node took the request.
+    ///
+    /// #607: a failing record must not abandon the ones behind it. The buffer is drained up front
+    /// (so a landed record is never written twice), which means an abandoned record is gone from
+    /// every retry lane: nothing re-submits it and nothing counts it. The loop therefore keeps
+    /// attempting after a **per-record** refusal and returns the FIRST error at the end. Before
+    /// that, a three-record turn that failed on the first record submitted one record, silently
+    /// discarded the other two, and reported the turn as "nothing landed" — three different facts
+    /// behind one number.
+    ///
+    /// The one exception is a node that is **not there**: on a transport or embedder failure every
+    /// remaining record would fail the same way, so the loop stops rather than paying the submit
+    /// deadline (60 s) once per staged record at the end of a turn. There is nothing to abandon in
+    /// that case — no submit was ever in play.
     fn commit_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
-        // Drained up front: a failure must not leave landed records in the buffer to be written
-        // again. The first error is returned; whatever landed stays landed.
         let pending = self.take_staged();
         let mut counts = crate::client::StagedCommit::default();
+        let mut refused = 0usize;
+        let mut first_error: Option<SageError> = None;
         for request in &pending {
-            let readback = self.commit_now(request)?;
-            match readback.confirmation() {
-                crate::write_audit::Confirmation::Held => counts.held += 1,
-                // #487 refuses a write it could not confirm, so these arms are unreachable from a
-                // successful `commit_now`. Counting them as committed is still the honest default
-                // for a store that reported the record present.
-                crate::write_audit::Confirmation::Committed
-                | crate::write_audit::Confirmation::Missing
-                | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
+            match self.commit_now(request) {
+                Ok(readback) => match readback.confirmation() {
+                    crate::write_audit::Confirmation::Held => counts.held += 1,
+                    // #487 refuses a write it could not confirm, so these arms are unreachable from
+                    // a successful `commit_now`. Counting them as committed is still the honest
+                    // default for a store that reported the record present.
+                    crate::write_audit::Confirmation::Committed
+                    | crate::write_audit::Confirmation::Missing
+                    | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
+                },
+                Err(err) => {
+                    refused += 1;
+                    let unreachable = err.is_transport() || err.is_embedding_unavailable();
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    if unreachable {
+                        break;
+                    }
+                }
             }
         }
-        Ok(counts)
+        match first_error {
+            // Nothing refused: the ordinary verified turn.
+            None => Ok(counts),
+            // Some records were refused. The counts still travel in the log, so an operator can
+            // tell "nothing landed" from "two landed and one was refused" instead of reading one
+            // number for both. Logged for any multi-record turn that refused something: an
+            // all-refused turn is just as misleading as a partly-landed one.
+            Some(err) => {
+                if pending.len() > 1 {
+                    jack_provider::debug::log(&format!(
+                        "jack-sage: commit_staged partial committed={} held={} refused={} \
+                         attempted={} (the refused records are NOT stored)",
+                        counts.committed,
+                        counts.held,
+                        refused,
+                        counts.landed() + refused
+                    ));
+                }
+                Err(err)
+            }
+        }
     }
 
     fn drop_staged(&self) -> usize {
@@ -5622,6 +5666,96 @@ mod egress_tests {
     }
 
     // ---- #238: the signing-key fence on the write path -----------------------------------------
+
+    /// [`serve_write_node`] with one content the node **refuses** (a 500, the `Fail` class): every
+    /// other submit commits and reads back. Used to prove a refusal does not abandon the records
+    /// staged behind it (#607).
+    fn serve_write_node_refusing(refuse: &'static str) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let request = read_full_request(&mut sock);
+                let answered = match request_path(&request).as_str() {
+                    SUBMIT_PATH => {
+                        let body = request_body(&request);
+                        if body["content"].as_str() == Some(refuse) {
+                            http_response(
+                                "500 Internal Server Error",
+                                r#"{"error":"refused by the test node"}"#,
+                            )
+                        } else {
+                            http_response("200 OK", r#"{"memory_id":"m1"}"#)
+                        }
+                    }
+                    EMBED_PATH => embed_answer(),
+                    _ => {
+                        let body = request_body(&request);
+                        let asked = body["status_filter"].as_str().unwrap_or_default();
+                        let text = body["query"].as_str().unwrap_or_default();
+                        let holds_it = asked == OBSERVED_STATUS_FILTER;
+                        recall_of(&body, text, asked, holds_it)
+                    }
+                };
+                sink.lock().unwrap().push(request);
+                let _ = sock.write_all(answered.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// #607: a refused record must not take the records behind it down with it.
+    ///
+    /// The buffer is drained up front, so a record the loop skips is gone from every retry lane:
+    /// nothing resubmits it and nothing counts it. Before the fix a three-record turn whose first
+    /// record was refused submitted ONE record, discarded the other two, and reported the turn as
+    /// "nothing landed".
+    #[test]
+    fn a_refused_record_does_not_abandon_the_ones_behind_it() {
+        let (endpoint, seen) = serve_write_node_refusing("refuse-me");
+        let t = transport(&endpoint);
+        for content in ["first", "refuse-me", "third"] {
+            t.call("sage_remember", &json!({ "content": content }))
+                .unwrap();
+        }
+
+        let err = t
+            .commit_staged()
+            .expect_err("a refused record must still surface as the turn's error");
+
+        let submits: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|raw| request_path(raw.as_str()) == SUBMIT_PATH)
+            .map(|raw| {
+                request_body(raw.as_str())["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            submits,
+            ["first", "refuse-me", "third"],
+            "every staged record is attempted, in order — a refusal must not skip the rest"
+        );
+        assert!(
+            t.staged.lock().unwrap().is_empty(),
+            "the buffer is drained: what is left must never be resubmitted"
+        );
+        assert!(
+            !err.to_string().is_empty(),
+            "the refusal is reported, not swallowed: {err}"
+        );
+    }
 
     /// One `HTTP/1.1` response with a JSON body.
     fn http_response(status_line: &str, body: &str) -> String {
