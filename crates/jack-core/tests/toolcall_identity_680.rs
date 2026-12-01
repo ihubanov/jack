@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig, DispatchMode, DispatchSettings};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, StopReason, ToolDefinition};
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
 
 /// The path a `Read` names. #680 logs it ON PURPOSE: without it a re-read of an unchanged file is
 /// unmeasurable, so the line carries the file's identity, never its contents.

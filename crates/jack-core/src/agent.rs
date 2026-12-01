@@ -12127,7 +12127,10 @@ fn log_input_field(name: &str, input: &Value) -> String {
 /// An absent key and an empty string both yield no field: neither names anything, and a bare
 /// `path=` would read as a real (empty) path rather than as "the caller sent none".
 fn log_text_field(key: &str, value: Option<&Value>) -> String {
-    match value.and_then(Value::as_str).filter(|text| !text.is_empty()) {
+    match value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
         Some(text) => format!(" {key}={}", crate::redact::redact_for_log(text)),
         None => String::new(),
     }
@@ -29960,7 +29963,10 @@ mod tests {
         // The schemas disagree — `Read` says `integer`, `Grep` says `number` — so a model may send
         // a bound as `200.0`. It must print as the integer it means, not be dropped.
         assert_eq!(
-            log_input_field("Grep", &serde_json::json!({ "pattern": "x", "head_limit": 5.0 })),
+            log_input_field(
+                "Grep",
+                &serde_json::json!({ "pattern": "x", "head_limit": 5.0 })
+            ),
             " pattern=x head_limit=5"
         );
     }
@@ -29978,8 +29984,14 @@ mod tests {
                     "new_string": "b",
                 }),
             ),
-            ("Write", serde_json::json!({ "file_path": "/x", "content": "b" })),
-            ("NotebookEdit", serde_json::json!({ "notebook_path": "/x.ipynb" })),
+            (
+                "Write",
+                serde_json::json!({ "file_path": "/x", "content": "b" }),
+            ),
+            (
+                "NotebookEdit",
+                serde_json::json!({ "notebook_path": "/x.ipynb" }),
+            ),
             ("mcp__squire__search", serde_json::json!({ "q": "x" })),
         ] {
             assert_eq!(
