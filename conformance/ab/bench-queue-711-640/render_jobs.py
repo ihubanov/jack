@@ -152,10 +152,21 @@ def render(
     stated in the header and on stderr, so a run without a judge is visible at launch.
     """
     env = arms.arm_env(set_name, arm)
+    # One line of prose per set, because the yaml header is what tells a reader which arm a run
+    # was. The lookup is explicit rather than a bare `dict[...]`: adding #680 to `arms.ARMS` with
+    # this table untouched raised a bare `KeyError: '680'` inside CI's `bench-queue-gate`
+    # (pipeline 12270, job 307728) -- a failure with no hint of what was missing. A set that
+    # reaches the renderer without a note now says so by name.
     set_note = {
         "711": "the four companion switches (S1-S4), moved whole",
         "640": "the reasoning agent, plus #721's name map on the third arm",
-    }[set_name]
+        "680": "the tool-description byte budget (#680 step 2), OFF vs a capped surface",
+    }.get(set_name)
+    if set_note is None:
+        raise SystemExit(
+            f"render_jobs: no treatment note for set {set_name!r}. Add one to `set_note` in "
+            f"render() -- arms.ARMS and this table must name the same sets."
+        )
 
     have_judge = bool(judge_prefix and judge_config)
     dropped: list[str] = []
