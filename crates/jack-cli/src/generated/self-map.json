@@ -131,6 +131,10 @@
         },
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
@@ -228,6 +232,10 @@
         {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -539,6 +547,10 @@
         },
         {
           "name": "JACK_COMPANION",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
         },
         {
@@ -560,6 +572,10 @@
         {
           "name": "JACK_COMPANION_INTERRUPT",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION_INTERRUPT",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_COMPANION_INTERRUPT",
@@ -591,6 +607,10 @@
         },
         {
           "name": "JACK_COMPANION_MEMORY",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION_MEMORY",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
         },
         {
@@ -612,6 +632,10 @@
         {
           "name": "JACK_COMPANION_STEER",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_COMPANION_STEER",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_COMPANION_STEER",
@@ -676,6 +700,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -983,6 +1011,10 @@
         },
         {
           "name": "JACK_DELIVERABLE_CHECK",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_DELIVERABLE_CHECK",
           "path": "crates/jack-core/src/deliverable_check.rs"
         },
         {
@@ -1135,6 +1167,10 @@
         },
         {
           "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
         },
         {
@@ -1232,6 +1268,10 @@
         {
           "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_GRAPH",
@@ -1335,6 +1375,10 @@
         },
         {
           "name": "JACK_JUDGE_MODE",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-cli/tests/empty_stream_725.rs"
         },
         {
@@ -1368,6 +1412,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -1487,6 +1535,10 @@
         },
         {
           "name": "JACK_MEMORY_HOTSET",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
         },
         {
@@ -1520,6 +1572,10 @@
         {
           "name": "JACK_MEMORY_PREFETCH",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_MEMORY_PREFETCH",
@@ -1568,6 +1624,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1708,6 +1768,10 @@
         {
           "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_REASONING_AGENT",
@@ -2011,6 +2075,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/node_reattach_733.rs"
         },
         {
@@ -2092,6 +2160,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2252,6 +2324,10 @@
         {
           "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
+        },
+        {
+          "name": "JACK_STALL_TERMINATE",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_STALL_TERMINATE",
@@ -2420,6 +2496,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/deliverable_check_592.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
