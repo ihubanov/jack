@@ -14629,7 +14629,10 @@ mod tests {
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 2, "the first call and its one retry");
-        assert_eq!(requests[0].max_tokens, configured, "the first call carries the set cap");
+        assert_eq!(
+            requests[0].max_tokens, configured,
+            "the first call carries the set cap"
+        );
         assert_eq!(
             requests[1].max_tokens, configured,
             "the retry must not go BELOW the cap it is retrying: {} vs {}",

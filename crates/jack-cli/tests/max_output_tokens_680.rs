@@ -170,10 +170,8 @@ impl Drop for ScratchHome {
 fn scratch_home(label: &str) -> ScratchHome {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "jack-680cap-{}-{label}-{seq}",
-        std::process::id()
-    ));
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("jack-680cap-{}-{label}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))

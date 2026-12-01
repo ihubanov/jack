@@ -3641,8 +3641,8 @@ async fn prepare(
     // (`JACK_MAX_OUTPUT_TOKENS`); absent, the shipped `DEFAULT_MAX_TOKENS` stands. This is BOTH the
     // `max_tokens` sent on every request and the reservation the fold's engagement ruler is
     // computed against, so it is resolved once here rather than derived twice.
-    agent_config.max_tokens = jack_core::dynmem::max_output_tokens_from_env()
-        .unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
+    agent_config.max_tokens =
+        jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
     // §11.5 auto-dispatch (#303 S1/#390): the directive switch and the enforcement gate resolve
     // from the trial settings file (`autoDispatchGate`) with explicit settings outranking the
     // environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`), else the library default. The
