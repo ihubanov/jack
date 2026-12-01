@@ -421,9 +421,33 @@ pub enum JudgeHealth {
     Unavailable(String),
 }
 
+/// The verdict alphabet SAGE's own gate accepts: `isLabel` in `internal/hunch/local.go` trims the
+/// first token and accepts exactly `Y` or `N`; anything else is a label-missing failure the caller
+/// must treat as unavailable.
+///
+/// A one-token answer makes this distinction load-bearing: when the judge's reasoning is not off,
+/// that single token is a reasoning token and the answer carries NO content at all
+/// (`finish_reason: "length"`, empty `message.content`). "A 2xx with a choice" is therefore not the
+/// claim the gate needs — "the judge answered with a verdict" is.
+fn is_verdict_token(text: &str) -> bool {
+    matches!(text.trim(), "Y" | "N")
+}
+
+/// The first choice's message content, if the judge answered with a choice at all.
+fn first_choice_content(value: &Value) -> Option<&str> {
+    value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+}
+
 /// Ask the managed judge to answer one token. This is the same OpenAI-compatible route SAGE's own
 /// `hunch.LocalClient` asks, so a success means the model that will judge writes actually loaded
-/// and produced a choice; a non-2xx, a body with no choice, or a transport error is UNAVAILABLE.
+/// and produced the VERDICT it was asked for; a non-2xx, a body with no choice, an answer that is
+/// not that verdict ([`is_verdict_token`]), or a transport error is UNAVAILABLE.
 ///
 /// The call is bounded by `timeout`; a judge that cannot answer within the caller's budget is
 /// reported unavailable (the safe direction — the gate holds rather than accepts).
@@ -453,7 +477,19 @@ pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealt
                         .and_then(Value::as_array)
                         .is_some_and(|choices| !choices.is_empty()) =>
                 {
-                    JudgeHealth::Ready
+                    // A choice is not yet an answer: the one-token budget can be spent on a
+                    // reasoning token, leaving content empty. Only SAGE's own verdict alphabet
+                    // proves the judge can judge.
+                    match first_choice_content(&value) {
+                        Some(content) if is_verdict_token(content) => JudgeHealth::Ready,
+                        Some(content) => JudgeHealth::Unavailable(format!(
+                            "the judge answered {:?}, not a Y/N verdict",
+                            snippet(content)
+                        )),
+                        None => JudgeHealth::Unavailable(
+                            "the judge answered without message content".to_string(),
+                        ),
+                    }
                 }
                 Ok(_) => {
                     JudgeHealth::Unavailable("the judge answered without a choice".to_string())
@@ -2229,6 +2265,50 @@ mod tests {
             ),
             "a 2xx with no choice is not an answer"
         );
+    }
+
+    /// #607: a one-token call whose budget went to a reasoning token comes back with a choice and
+    /// NO content, so a verdict-less 2xx must not read as a healthy judge. Measured against the
+    /// managed judge: the same body answers `Y`/`N` with `reasoning_effort: "none"` and answers a
+    /// reasoning token (empty `content`, `finish_reason: "length"`) without it — so this is the
+    /// exact shape a missing/ignored off-switch produces, not a hypothetical.
+    #[test]
+    fn a_judge_that_answers_without_a_verdict_is_not_ready() {
+        // The measured no-verdict shapes: content empty (the budget spent reasoning) and content
+        // that is not in SAGE's label alphabet (`Y`/`N`).
+        for body in [
+            r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"message":{"reasoning":"Thinking"},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"message":{"content":"Thinking"}}]}"#,
+        ] {
+            match probe_judge(
+                &serve_once(http_response("200 OK", body)),
+                JUDGE_MODEL,
+                Duration::from_secs(5),
+            ) {
+                JudgeHealth::Unavailable(reason) => assert!(
+                    reason.contains("verdict") || reason.contains("content"),
+                    "the reason must name what was missing: {reason}"
+                ),
+                JudgeHealth::Ready => {
+                    panic!("a 2xx carrying no Y/N verdict must never read as ready: {body}")
+                }
+            }
+        }
+        // The positive control: a real verdict in either label still reads as ready, so the check
+        // rejects the absence of a verdict and not the judge's answer.
+        for verdict in ["Y", "N"] {
+            let body = format!(r#"{{"choices":[{{"message":{{"content":"{verdict}"}}}}]}}"#);
+            assert_eq!(
+                probe_judge(
+                    &serve_once(http_response("200 OK", &body)),
+                    JUDGE_MODEL,
+                    Duration::from_secs(5)
+                ),
+                JudgeHealth::Ready,
+                "a {verdict} verdict is an answer"
+            );
+        }
     }
 
     /// #525: the warm-up sends THE TAG the node was booted with (the derived GPU tag here) and a
