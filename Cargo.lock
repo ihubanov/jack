@@ -927,6 +927,7 @@ dependencies = [
  "jack-perm",
  "jack-provider",
  "jack-sage",
+ "jack-sage-testkit",
  "jack-skills",
  "jack-tasks",
  "jack-tools",
@@ -1072,6 +1073,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "jack-sage-testkit"
+version = "0.2.0"
+dependencies = [
+ "rustls",
 ]
 
 [[package]]

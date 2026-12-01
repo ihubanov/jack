@@ -34,6 +34,20 @@ thiserror.workspace = true
 # lockfile (via rustls), so this adds no new resolved dependency; it gives the recall wire its
 # signature without pulling an async runtime into this synchronous transport.
 ring = "0.17"
+# #691: the remote-node identity check AND its data plane. A pinned node is proven by a TLS
+# handshake, so that same rustls client config must also carry the requests -- a check that gates
+# attach and then hands a plaintext socket to an `https://` node would prove nothing about the
+# traffic that follows.
+#
+# `default-features = false` is deliberate: rustls's default set pulls `aws-lc-rs`, which needs a C
+# toolchain and a newer rustc than this workspace's MSRV pin. The `ring` provider is already the one
+# resolved in the lockfile (via reqwest), so naming it here adds no new compiled dependency.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
 
 # #489 rule 2: the local embedding server is armed with `PR_SET_PDEATHSIG` in `pre_exec`, so it
 # cannot outlive the process that spawned it. `prctl`/`getppid`/`_exit` are the whole use.

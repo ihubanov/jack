@@ -60,6 +60,7 @@
 
 use std::sync::Arc;
 
+use crate::SageRemoteCommand;
 use async_trait::async_trait;
 // The §13 capture seam is reached only from the live agent loop (`turn`/`interactive`, which are
 // themselves `live-transport`-gated), so it carries the same gate: the default build must not
@@ -1108,12 +1109,9 @@ impl SageSurface {
                 // wrong store (#207). `Refused` (not `Broken`) because the local task board must
                 // not answer in place of the named node either: an operator who configured a brain
                 // is told it was declined, on every tool — the #207 gate's CASE B.
-                if !crate::sage_node::owns_url(&url) {
-                    let reason = format!(
-                        "refusing SAGE node at {url}: it is not provably Jack's own (no live Jack \
-                         node sentinel records this address). Unset JACK_SAGE_URL to let Jack \
-                         start and use its own node, or point it at Jack's own node's address."
-                    );
+                // #691: ONE decision point, and the refusal it produces NAMES the real reason --
+                // for a local address the #207 message, for a pinned remote the specific verdict.
+                if let Some(reason) = crate::sage_node::admission_refusal(&url) {
                     CliTransport::with_store(
                         TransportMode::Refused(SageError::Transport(reason)),
                         Arc::clone(&tasks),
@@ -2686,6 +2684,98 @@ fn join_line() -> Option<String> {
 /// warning, and deliberately **not** the key or its path (#322).
 fn agent_id_prefix(id: &str) -> String {
     id.chars().take(16).collect()
+}
+
+/// `jack sage remote add|remove|list` — the #691 opt-in remote managed node.
+///
+/// Provisioning is the ONLY writer of the pin record, and it refuses to write without `--yes`: the
+/// fingerprint is shown first, so an operator confirms a key they have seen rather than accepting a
+/// silently-inherited one. Nothing here touches the local sentinel, the node's own config, or any
+/// project file — the default local-only path is untouched.
+pub(crate) fn remote_cmd(cmd: &SageRemoteCommand) -> Result<Vec<String>, String> {
+    let config_home = jack_sage::remote::config_home().ok_or_else(|| {
+        "jack: cannot resolve Jack's config home to hold the pin (set JACK_CONFIG_DIR or HOME)"
+            .to_string()
+    })?;
+    match cmd {
+        SageRemoteCommand::Add { url, yes } => {
+            let origin = jack_sage::remote::normalise_origin(url);
+            if !origin.starts_with("https://") {
+                return Err(format!(
+                    "jack: refusing to pin {url}: a remote node must be https://, so its identity \
+                     can be proven by a TLS handshake. A plaintext address carries no proof."
+                ));
+            }
+            // The pin is learned from a LIVE handshake, then shown. `probe` deliberately does NOT
+            // trust what it learned for data — seeing a key is not the same as pinning it.
+            let probed = jack_sage::remote::probe(&origin).map_err(|detail| {
+                format!("jack: cannot read the identity of {origin}: {detail}")
+            })?;
+            let known = match jack_sage::remote::read_pin(&config_home) {
+                Ok(pin) => pin,
+                Err(detail) => {
+                    return Err(format!(
+                        "jack: the existing pin record is unusable ({detail}); remove it from {} \
+                         and re-pin",
+                        jack_sage::remote::record_path(&config_home).display()
+                    ))
+                }
+            };
+            let mut lines = vec![format!("remote node: {}", probed.url)];
+            lines.push(format!("key (spki sha256): {}", probed.pin_sha256));
+            if let Some(old) = known.as_ref() {
+                if old.matches_origin(&probed.url) && old.pin_sha256 != probed.pin_sha256 {
+                    // A re-key is a NEW identity. Say it plainly: this is the arm where silently
+                    // following the new key would be TOFU forever.
+                    lines.push(format!(
+                        "warning: this node previously presented {} — a re-key is a NEW identity, \
+                         not the one already pinned. Re-pinning replaces it.",
+                        old.pin_sha256
+                    ));
+                }
+            }
+            if !yes {
+                lines.push(format!(
+                    "not pinned yet: re-run with --yes to pin {} for {}. Until then this node is \
+                     refused, and Jack stays on its own local node.",
+                    probed.pin_sha256, probed.url
+                ));
+                return Ok(lines);
+            }
+            let path = jack_sage::remote::write_pin(&config_home, &probed)?;
+            lines.push(format!("pinned: {} -> {}", probed.url, path.display()));
+            lines.push(format!(
+                "to use it: JACK_SAGE_URL={} (the pin alone does not point Jack at the node)",
+                probed.url
+            ));
+            Ok(lines)
+        }
+        SageRemoteCommand::Remove => {
+            let removed = jack_sage::remote::clear_pin(&config_home)?;
+            Ok(vec![if removed {
+                "forgot the pinned remote node; Jack will refuse it until it is pinned again"
+                    .to_string()
+            } else {
+                "no pinned remote node to forget".to_string()
+            }])
+        }
+        SageRemoteCommand::List => match jack_sage::remote::read_pin(&config_home) {
+            Ok(Some(pin)) => Ok(vec![
+                format!("remote node: {}", pin.url),
+                format!("key (spki sha256): {}", pin.pin_sha256),
+                format!("pinned at: {} (unix)", pin.added_at),
+                format!(
+                    "record: {}",
+                    jack_sage::remote::record_path(&config_home).display()
+                ),
+            ]),
+            Ok(None) => Ok(vec![
+                "no remote node is pinned; Jack uses its own local node (the default)".to_string(),
+                "to opt in: jack sage remote add --url https://<host>:<port>".to_string(),
+            ]),
+            Err(detail) => Err(format!("jack: the pin record is unusable: {detail}")),
+        },
+    }
 }
 
 /// The lane's own SAGE identity (#537): the fleet launcher exports `JACK_SAGE_ROLE=<lane name>`

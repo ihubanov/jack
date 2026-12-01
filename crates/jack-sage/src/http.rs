@@ -6,8 +6,15 @@
 //! within the live turn's async task. A `reqwest` *blocking* client starts its own runtime and
 //! panics inside an existing one, and an async client would force an async transport. So this
 //! module speaks just enough HTTP/1.1 over [`std::net`] for the node: request line + headers +
-//! body in, status + headers + (content-length or chunked) body out. No TLS — the observed
-//! endpoint is `http://`, and `https://` is refused explicitly rather than half-supported.
+//! body in, status + headers + (content-length or chunked) body out.
+//!
+//! TLS is carried, but **only over a pinned identity** (#691). A local node is `http://` on
+//! loopback; a remote managed node is `https://`, and a request to one is allowed only once the
+//! operator has provisioned its certificate key, because the pin is enforced by the TLS verifier on
+//! the *data channel itself* (`crate::remote`). An `https://` host with no matching pin therefore
+//! fails closed — it is never downgraded to plaintext, and never trusted unproven. This is the one
+//! deliberate change from "https is refused rather than half-supported": https is now fully
+//! supported, and the unproven case is the one refused.
 //!
 //! This is transport plumbing, not observed behavior: the node's framing
 //! (`Transfer-Encoding: chunked`, `Content-Length`, `Content-Type: application/problem+json`) is
@@ -33,7 +40,7 @@ impl HttpResponse {
     }
 }
 
-/// A parsed `http://host[:port]/path` URL (no TLS).
+/// A parsed `http[s]://host[:port]/path` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Url {
     host: String,
@@ -41,15 +48,26 @@ struct Url {
     /// The request target (`/path[?query]`), never empty.
     path: String,
     host_header: String,
+    /// Whether this URL is carried over TLS (and therefore requires a pinned identity).
+    tls: bool,
+    /// The origin (`scheme://authority`) the pin record is looked up by.
+    origin: String,
 }
 
 fn parse_url(url: &str) -> Result<Url, String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        format!(
-            "unsupported URL scheme in `{url}`: only http:// is observed for the SAGE node \
-                 (https is held, not half-supported)"
-        )
-    })?;
+    // `https://` is accepted so a REMOTE node can be reached at all; whether it may be dialled is
+    // decided by the pinned-identity check in `connect`, not by the parser. `http://` stays the
+    // local loopback default.
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!(
+            "unsupported URL scheme in `{url}`: the SAGE node is reached at http:// (local) or \
+             https:// (a pinned remote)"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -63,13 +81,16 @@ fn parse_url(url: &str) -> Result<Url, String> {
             p.parse::<u16>()
                 .map_err(|e| format!("bad port in `{url}`: {e}"))?,
         ),
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), if tls { 443 } else { 80 }),
     };
+    let scheme = if tls { "https" } else { "http" };
     Ok(Url {
         host,
         port,
         path: path.to_string(),
         host_header: authority.to_string(),
+        tls,
+        origin: format!("{scheme}://{authority}"),
     })
 }
 
@@ -97,6 +118,68 @@ pub(crate) fn request(
 /// # Errors
 ///
 /// As [`request`], including a read error when the endpoint does not answer within `timeout`.
+/// A connected transport: a local plaintext socket, or a TLS stream whose peer has already proven
+/// the pinned identity during the handshake.
+///
+/// One enum rather than a generic monomorphised twice, so the request framing, the deadline and the
+/// response parser have exactly ONE implementation for both channels.
+enum Stream {
+    /// A local `http://` node on loopback.
+    Plain(TcpStream),
+    /// A pinned `https://` remote: the handshake completed under `crate::remote`'s verifier, so
+    /// this peer proved possession of the pinned key before a single request byte was written.
+    /// Boxed because the rustls connection state dwarfs a bare socket (clippy::large_enum_variant).
+    Pinned(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl std::io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Fully qualified on purpose: `Read` is NOT imported at module scope (the generic bound in
+        // `read_response` needs no import), so a bare `.read()` here would be an ambiguity waiting
+        // to break on a future import.
+        match self {
+            Self::Plain(s) => std::io::Read::read(s, buf),
+            Self::Pinned(s) => std::io::Read::read(s.as_mut(), buf),
+        }
+    }
+}
+
+impl std::io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Pinned(s) => s.as_mut().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Pinned(s) => s.as_mut().flush(),
+        }
+    }
+}
+
+/// Dial `url`: plaintext for a local node, pinned TLS for a remote one.
+///
+/// A remote with no pin is refused HERE, by the verifier config, so there is no code path that
+/// reaches a remote node over an unproven channel.
+fn connect(url: &Url, timeout: Duration) -> Result<Stream, String> {
+    if url.tls {
+        return crate::remote::tls_stream(&url.host, url.port, &url.origin, timeout)
+            .map(|s| Stream::Pinned(Box::new(s)));
+    }
+    let stream = TcpStream::connect((url.host.as_str(), url.port))
+        .map_err(|e| format!("connect {}:{}: {e}", url.host, url.port))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    Ok(Stream::Plain(stream))
+}
+
 pub(crate) fn request_timeout(
     url: &str,
     method: &str,
@@ -105,14 +188,7 @@ pub(crate) fn request_timeout(
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
     let url = parse_url(url)?;
-    let mut stream = TcpStream::connect((url.host.as_str(), url.port))
-        .map_err(|e| format!("connect {}:{}: {e}", url.host, url.port))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("set read timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("set write timeout: {e}"))?;
+    let mut stream = connect(&url, timeout)?;
 
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
@@ -148,9 +224,7 @@ pub(crate) fn request_timeout(
 /// `read` call, so a node that dribbles a byte at a time resets it forever: the nominal 60 s budget
 /// never elapsed, and a turn-end capture could sit here while the session looked wedged — the
 /// operator's "unbounded" write. Checking a wall-clock instant makes the budget aggregate.
-fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
+fn read_response<S: std::io::Read>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>, String> {
     /// How the body's end is known.
     enum Frame {
         /// The head has not arrived yet.
@@ -234,12 +308,13 @@ fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<
     }
 }
 
-/// The browser `Origin` a request to `url` would carry: `http://<authority>`, exactly the tuple
+/// The browser `Origin` a request to `url` would carry: `<scheme>://<authority>`, exactly the tuple
 /// the node compares against its request `Host` (`originMatchesRequest`). `None` for a URL this
-/// client will not speak (https, a malformed authority).
+/// client will not speak (an unsupported scheme, a malformed authority).
 pub(crate) fn origin_of(url: &str) -> Option<String> {
     let url = parse_url(url).ok()?;
-    Some(format!("http://{}", url.host_header))
+    let scheme = if url.tls { "https" } else { "http" };
+    Some(format!("{scheme}://{}", url.host_header))
 }
 
 fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
@@ -372,9 +447,26 @@ mod tests {
         assert!(err.contains("deadline elapsed"), "{err}");
     }
 
+    /// `https://` is a channel this client now speaks, so the scheme refusal must be reserved for
+    /// schemes NEITHER channel carries. (That an `https://` host with no pin fails closed is
+    /// `remote.rs`'s test, where the pin record can be made hermetic.)
     #[test]
-    fn https_is_refused_not_half_supported() {
-        let err = request("https://127.0.0.1:1/x", "GET", &[], b"").unwrap_err();
+    fn an_unsupported_scheme_is_refused() {
+        let err = request("ftp://127.0.0.1:1/x", "GET", &[], b"").unwrap_err();
         assert!(err.contains("unsupported URL scheme"), "{err}");
+    }
+
+    /// The parsed origin is what the pin record is looked up by, so a path must not leak into it.
+    #[test]
+    fn https_urls_parse_to_an_origin_without_their_path() {
+        let url = parse_url("https://jetson:45245/v1/memory/query?x=1").unwrap();
+        assert!(url.tls);
+        assert_eq!(url.port, 45245);
+        assert_eq!(url.origin, "https://jetson:45245");
+        assert_eq!(url.path, "/v1/memory/query?x=1");
+
+        let local = parse_url("http://127.0.0.1:37607/v1/memory/query").unwrap();
+        assert!(!local.tls);
+        assert_eq!(local.origin, "http://127.0.0.1:37607");
     }
 }

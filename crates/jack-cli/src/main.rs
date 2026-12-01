@@ -1093,6 +1093,35 @@ enum SageCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    // #691: the opt-in REMOTE managed node. Provisioning is what makes a remote address readable:
+    // the pin it writes is the only proof `owns_url` will accept for a non-local node, so a bare
+    // JACK_SAGE_URL naming a stranger stays refused exactly as before.
+    /// Pin, list or forget a REMOTE SAGE node's identity (opt-in; default stays local-only)
+    Remote {
+        /// What to do with the pinned identity
+        #[command(subcommand)]
+        cmd: SageRemoteCommand,
+    },
+}
+
+// #691: the three provisioning acts. `add` takes the pin from a LIVE handshake and refuses to write
+// it without `--yes`, so a pin is never silently trusted (an unconfirmed TOFU pin is the inherited
+// authority #207 forbids). `remove` forgets it. `list` reports what is pinned, if anything.
+#[derive(Debug, Subcommand)]
+enum SageRemoteCommand {
+    /// Pin a remote node's TLS identity, after showing its fingerprint
+    Add {
+        /// The node's origin, e.g. `https://jetson:45245`
+        #[arg(long)]
+        url: String,
+        /// Confirm the fingerprint and write the pin
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Forget the pinned remote node, if any
+    Remove,
+    /// Show the pinned remote node, if any
+    List,
 }
 
 // The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
@@ -1448,6 +1477,20 @@ async fn run(cli: Cli) -> ExitCode {
             }
             // #260: mint nothing — run the setup path for THIS process and enroll, so an agent
             // added afterwards is addressable on the node without re-running setup.
+            // #691: provisioning the opt-in REMOTE node. It writes only the pin record; it never
+            // touches the local sentinel or a node's own config, so the local path is unchanged.
+            SageCommand::Remote { cmd } => match sage::remote_cmd(cmd) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    ExitCode::from(1)
+                }
+            },
             SageCommand::Join { name } => match sage::SageSurface::join(name.as_deref()) {
                 Ok(lines) => {
                     for line in lines {

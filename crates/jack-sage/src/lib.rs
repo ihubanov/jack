@@ -96,8 +96,16 @@ pub mod placement;
 mod client;
 mod hooks;
 mod http;
+// The OPT-IN remote managed SAGE node (#691, second blocker): a node that is not on this machine is
+// admitted only when the operator has pinned its TLS identity, and the pin is enforced on the data
+// channel itself. The default stays local-only -- `owns_url` still requires a live local sentinel.
+pub mod remote;
 mod request;
 mod response;
+// The throwaway TLS identity the pin tests handshake against used to live here, behind a
+// `remote-testkit` feature. It is `crates/jack-sage-testkit` now: a release build runs
+// `--all-features`, which turned that feature ON in every shipped artifact, so no feature of
+// THIS crate can safely hold a test key. Reach it as a dev-dependency instead.
 // The SAGE memory-WRITE result classifier (#210, H-57), wired into the transport: every
 // `/v1/memory/submit` answer is classified before it is acted on, so an indeterminate write is
 // never resubmitted and a generic 503 is never blind-retried. The failure is no longer discarded
