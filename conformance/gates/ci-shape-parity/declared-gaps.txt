@@ -12,7 +12,24 @@ B test-macos-census  # main arm is crates/**/* and allow_failure: true; the MR a
                      # the census is a full-workspace macOS build and running it on every MR is not
                      # affordable. The narrowing is a cost decision, not an oversight.
 
-C msrv-floor  # the MR arm compiles the test targets at the MSRV and then exits 0; the non-MR arm runs
-              # them. This is deliberate: the floor is about what BUILDS at 1.86, and a full suite run
-              # on every MR doubles the long pole. Note this is exactly the shape that let !1543 break
-              # main — it is declared, not fixed, and it stays a known gap rather than a silent one.
+# `C msrv-floor` was declared here and is GONE, deliberately — the asymmetry it described no longer
+# exists, and a declaration for a paid-down gap is its own finding (this gate REDs a stale
+# declaration because a list of gaps nobody re-reads becomes a place to hide them).
+#
+# The gap was real when filed: `msrv-floor` had an MR arm that printed `MSRV_TEST_MODE=compile` and
+# `exit 0`ed after compiling the test targets, while its main arm executed them, so an MR proved
+# strictly less. It was noted at filing time — correctly — that this is the exact shape that let
+# !1543 break `main`.
+#
+# #309 then made the job COMPILE-ONLY on EVERY shape: all seven feature sets build with
+# `--all-targets` on MR, main, tag and schedule alike. There is no longer a `merge_request_event`
+# guard that skips work, so rule C has nothing to report, and re-adding a declaration would silence
+# a rule that is no longer firing.
+#
+# Two things had to be true for that, and both were checked rather than assumed:
+#   1. No stable job lost coverage when the execute arm went. The two gates that executed ONLY there
+#      are `crates/jack-cli/tests/interactive_startup.rs`; they are now run by `feature-tui`.
+#   2. Execution at the floor was not buying a toolchain-specific verdict. No test in the tree
+#      carries a `cfg(version)`/`rustc_version` gate, and the incident that motivated the execute
+#      arm (`gate12`, !1552/`275e9712`) was re-diagnosed as a frame-read race by `c936fb74c` —
+#      same sha, passing in `feature-tui` 250148 and failing in `msrv-floor` 250143.

@@ -54,22 +54,28 @@ cargo build -p jack-tools   --features grep-tool
 cargo build -p jack-mcp     --features remote-transport    # the `mcp-remote` set
 ```
 
-Each set is also `cargo test`ed at the floor. The floor is **measured, not aspirational**, and
+Each set also builds at the floor **with every target compiled**: `msrv-floor` runs
+`cargo build --all-targets` per set, so the lib, the bins and the unit and integration tests are
+all held to 1.86 — the test targets matter because a `[dev-dependencies]` edge can carry its own
+higher `rust-version`. The floor is **measured, not aspirational**, and
 pinned from **both sides** on the same notion: a **plain** build, which is what a user on that
-toolchain actually gets. On the `rust:1.86-bookworm` image every set above builds and tests
+toolchain actually gets. On the `rust:1.86-bookworm` image every set above builds
 plainly; on `rust:1.85-bookworm` the default and `live-transport` sets do not (cargo enforces the
 declared `rust-version`, and `live-transport` additionally hits the `icu_*` tree's own 1.86).
 
 Bounded transitive pins hold each heavy tree on its last rustc-1.86-compatible line: the `reqwest`
 `icu_*` tree in root `[workspace.dependencies]`, and the `tui` / `grep-tool` trees — `instability`,
 `encoding_rs`, `globset`, `ignore` — inline in the manifests of `crates/jack-tui` and
-`crates/jack-tools`; see the comments there. `msrv-floor` **builds all seven sets at the floor and
-compiles their test targets at the floor** on every change to the manifests or to those pins, so the
-seven-set coverage is **re-proven in CI** — not a one-time hand measurement. On pipelines other than
-a pull request (`push` to `main`, or a manual dispatch) it also **executes** all seven suites at the
-floor; on a pull request it stops at compiling them, because execution there re-answers a question
-the merged tree answers again moments later on `main`; the suites' measured cost was ~21 minutes for
-it. What a release proves is unchanged: a tag pipeline builds *and* tests all seven sets at 1.86
+`crates/jack-tools`; see the comments there. `msrv-floor` re-proves the seven-set coverage on every
+change to the manifests or to those pins, so it is **proven in CI**, not a one-time hand
+measurement. It is **compile-only on every pipeline shape** (#309): the declaration promises a
+toolchain a user can *build* on, and running the suites on 1.86 would re-answer a question the
+stable-toolchain jobs already answer on the same tree, because no test here is
+toolchain-conditional. Dropping that execution takes ~21 minutes off a run; the coverage it could
+look like it was adding only exists when a stable job is missing, so each of the seven suites is
+executed by a **named** stable job — `test`, `feature-live-transport`, `feature-tui`,
+`feature-linux-sandbox`, `feature-webfetch`, `feature-grep-tool`, `feature-mcp-remote`. What a
+release proves is unchanged: a tag pipeline builds *and* tests all seven sets at 1.86
 before `publish` ships it. (#309)
 
 Recorded **code-level** finding (NOT the declaration): walked with `--ignore-rust-version`, the
