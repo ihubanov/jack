@@ -16128,6 +16128,8 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
         !grid2.contains("(+jack)") && !grid2.contains("[zoe] > "),
         "the irc shapes leaked into the unset run — the theme is not opt-in; grid:\n{grid2}"
     );
+}
+
 // -----------------------------------------------------------------------------------------------
 // #745 / #746 — THE TTY IS OURS. Three gates on the shipped binary, each driving the real risk
 // through a real pty. The reported failure was an operator session found with the pane in
