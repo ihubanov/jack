@@ -131,8 +131,9 @@ use jack_sage::placement::{
     self, Inventory, ModelKind, ModelRequest, Overrides, Plan as PlacementPlan, Target,
 };
 use jack_sage::rerank_server::{
-    post_reranker_settings, HttpRerankProbe, LocalRerankServer, RemoteRerankProbe, RerankLocation,
-    RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL, MANAGED_PORT,
+    post_reranker_settings, HttpRerankProbe, LocalRerankServer, RemoteRerankProbe, RerankKind,
+    RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
+    MANAGED_PORT,
     READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
@@ -670,6 +671,9 @@ struct RerankTarget {
     url: String,
     /// Model label (`SAGE_RERANK_MODEL`).
     model: String,
+    /// Wire dialect (`SAGE_RERANK_KIND`). Jack's OWN local engine always speaks llama.cpp; only
+    /// the operator's remote can select another (#676 follow-up).
+    kind: RerankKind,
 }
 
 impl RerankTarget {
@@ -677,6 +681,7 @@ impl RerankTarget {
         Self {
             url: server.url().to_string(),
             model: server.model().to_string(),
+            kind: RerankKind::LlamaCpp,
         }
     }
 
@@ -686,6 +691,7 @@ impl RerankTarget {
         Self {
             url: warming.url().to_string(),
             model: warming.model().to_string(),
+            kind: RerankKind::LlamaCpp,
         }
     }
 }
@@ -3065,10 +3071,11 @@ pub(crate) fn ensure() -> Result<String, String> {
         jack_rerank = match rerank_mode {
             RerankMode::Gpu => start_planned_rerank(&home, &placement_plan, rerank_location),
             // #676: the operator's remote. Jack spawns nothing; the endpoint rides the env triple.
-            RerankMode::Remote => rerank_remote.as_ref().map(|(url, model)| {
+            RerankMode::Remote => rerank_remote.as_ref().map(|remote| {
                 PlannedRerank::Remote(RerankTarget {
-                    url: url.clone(),
-                    model: model.clone(),
+                    url: remote.url.clone(),
+                    model: remote.model.clone(),
+                    kind: remote.kind,
                 })
             }),
             RerankMode::Off | RerankMode::ManagedCpu => None,
@@ -3397,12 +3404,13 @@ pub(crate) fn ensure() -> Result<String, String> {
                 // The failure arm turns reranking OFF — never a local tier, never the managed CPU
                 // sidecar (#536).
                 RerankMode::Remote => match rerank_remote.as_ref() {
-                    Some((url, model)) => finish_remote_rerank(
+                    Some(remote) => finish_remote_rerank(
                         &home,
                         &addr,
                         &RerankTarget {
-                            url: url.clone(),
-                            model: model.clone(),
+                            url: remote.url.clone(),
+                            model: remote.model.clone(),
+                            kind: remote.kind,
                         },
                     ),
                     None => disable_rerank(&home, &addr, "no remote reranker is configured"),
@@ -5651,7 +5659,14 @@ fn disable_rerank(home: &Path, addr: &str, reason: &str) {
             key.display()
         ));
     } else {
-        match post_reranker_settings(addr, &key, false, None, RERANK_PROBE_TIMEOUT) {
+        match post_reranker_settings(
+            addr,
+            &key,
+            false,
+            None,
+            RerankKind::LlamaCpp,
+            RERANK_PROBE_TIMEOUT,
+        ) {
             Ok((status, _)) if (200..300).contains(&status) => posted = true,
             Ok((status, body)) => {
                 problem = Some(format!(
@@ -6028,7 +6043,7 @@ fn apply_rerank_env(cmd: &mut Command, target: Option<&RerankTarget>) {
     match target {
         Some(target) => {
             cmd.env("SAGE_RERANK_ENABLED", "1")
-                .env("SAGE_RERANK_KIND", jack_sage::rerank_server::KIND_LLAMACPP)
+                .env("SAGE_RERANK_KIND", target.kind.as_str())
                 .env("SAGE_RERANK_URL", &target.url)
                 .env("SAGE_RERANK_MODEL", &target.model);
         }
@@ -6074,8 +6089,8 @@ fn finish_remote_rerank(home: &Path, addr: &str, target: &RerankTarget) {
         jack_provider::debug::log(&format!("jack-rerank: {line}"));
     }
     let probe = match key {
-        Some(key) => RemoteRerankProbe::with_api_key(key),
-        None => RemoteRerankProbe::new(),
+        Some(key) => RemoteRerankProbe::with_api_key_and_kind(key, target.kind),
+        None => RemoteRerankProbe::with_kind(target.kind),
     };
     // Reachability FIRST: the node's stored preference may name the endpoint while nothing answers
     // it, and a stored preference is exactly the state that makes a dead endpoint look configured.
@@ -6131,7 +6146,7 @@ fn record_remote_rerank(home: &Path, target: &RerankTarget, verified: bool) {
         home,
         serde_json::json!({
             "tier": "remote",
-            "engine": jack_sage::rerank_server::KIND_LLAMACPP,
+            "engine": target.kind.as_str(),
             "owner": "operator",
             "url": target.url,
             "model": target.model,
@@ -6316,6 +6331,7 @@ fn reconcile_jack_rerank_owner(
         &key,
         true,
         Some((target.url.as_str(), target.model.as_str())),
+        target.kind,
         RERANK_PROBE_TIMEOUT,
     ) {
         Ok((status, _)) if (200..300).contains(&status) => {}
@@ -9604,6 +9620,7 @@ mod tests {
         let target = RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
             model: JACK_MODEL.to_string(),
+            kind: RerankKind::LlamaCpp,
         };
         let mut cmd = Command::new("/nonexistent/sage-gui");
         apply_rerank_env(&mut cmd, Some(&target));
@@ -11502,6 +11519,7 @@ mod tests {
         RerankTarget {
             url: "http://127.0.0.1:9501".to_string(),
             model: JACK_MODEL.to_string(),
+            kind: RerankKind::LlamaCpp,
         }
     }
 

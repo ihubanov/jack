@@ -143,7 +143,8 @@ pub use submit_class::{
 };
 pub use wire::{
     configured_embed_target, configured_rerank_target, domain_for_memory_type, ensure_agent_key,
-    evidence_enabled, evidence_enabled_from, facts_domain, federation_scope, federation_scope_from,
+    RemoteRerankTarget, evidence_enabled, evidence_enabled_from, facts_domain, federation_scope,
+    federation_scope_from,
     observations_domain, recall_dedupe_enabled, recall_dedupe_enabled_from, replaces_enabled,
     replaces_enabled_from, signed_message, split_base_domain, split_domain, tasks_domain,
     EmbedRequest, EmbedResponse, Enrollment, HttpSageConfig, HttpSageTransport, MemoryQueryRequest,
