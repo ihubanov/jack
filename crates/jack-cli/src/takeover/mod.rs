@@ -1224,24 +1224,38 @@ plugin in a session",
     }
 }
 
-/// Print a config report and choose the exit code (§3.3, §3.5).
+/// Print a config report and choose the exit code (§3.3, §3.5, #743).
+///
+/// The rows come from [`Report::lines`], the same renderer the in-session surface uses, so the CLI
+/// and `/takeover config` cannot drift apart.
+///
+/// A refusal does NOT abort the report (#743). The walked items were already imported or kept; the
+/// defect was that the first differing file returned before a single row was printed and left a
+/// wall of `refusing to overwrite …` lines joined onto one line, so the operator could not tell what
+/// had landed. Now every row prints (`exists, kept` for a kept one), the run still exits `1` —
+/// §3.5's contract — and ONE summary line says how many were kept and that `--force` replaces them.
 fn emit(report: &Report, dry_run: bool, streams: &mut Streams) -> Outcome {
-    if report.any_refused() {
-        for path in report.refused_paths() {
+    for line in report.lines(dry_run) {
+        streams.out(&line);
+    }
+    let refused = report.refused_paths();
+    if !refused.is_empty() {
+        // §3.5 still holds: the kept PATH is named on stderr, one line each, so a script can read
+        // it. What changed (#743) is that the refusal no longer ABORTS — every row above is a real
+        // outcome, and the summary says so instead of leaving the operator unsure whether the run
+        // stopped at the first conflict.
+        for path in &refused {
             streams.err(&format!(
-                "takeover: refusing to overwrite {} (pass --force)",
+                "takeover: kept {} (pass --force to replace it)",
                 path.display()
             ));
         }
+        streams.err(&format!(
+            "takeover: {} existing file(s) kept unchanged; everything else above was written",
+            refused.len()
+        ));
+        // A kept file is still exit 1 — the caller asked for an import and did not fully get one.
         return Outcome::Failed;
-    }
-    // The banner leads the block (#736), so the mode is read before the columns rather than
-    // inferred from them — and every row below it is in the matching tense.
-    if let Some(header) = Report::header(dry_run) {
-        streams.out(header);
-    }
-    for item in &report.items {
-        streams.out(&item.row(dry_run));
     }
     if !report.any_write() {
         // "There was nothing to import" is a finding, not a failure (§3.3).

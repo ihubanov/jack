@@ -11,26 +11,44 @@
 //!   named reason. A structural mismatch is skipped too, never "made to fit" by inventing
 //!   frontmatter — the observation found a `SKILL.md.off` and a `SKILL.md.bak-*` in the wild, so
 //!   both rules are exercised by real data.
-//! * **Prefix-anchored path rewrite** (§6): the source root string becomes Jack's config home, so an
+//! * **Prefix-anchored path rewrite** (§6): the source root string becomes Jack's destination, so an
 //!   imported script points at paths that exist. Everything else is byte-identical.
 //!
-//! ## Destinations (verified constants, spec §5.1's table)
+//! ## Two layers, and TWO source roots (#743)
 //!
-//! | Category | Jack destination |
-//! |---|---|
-//! | skills | `managed_content_dir()/skills` (managed), `<config-home>/skills` (user), `<cwd>/.jack/skills` (project) |
-//! | agents | `<config-home>/agents/` |
-//! | hooks | `<config-home>/hooks/` |
-//! | commands | `<config-home>/commands/` |
+//! The source install has the same two layers Jack does: a **user** home (`~/.claude`) and a
+//! **project** directory (`<repo>/.claude`). Before #743 the importer had one source root and used
+//! it for BOTH passes, so `--project-only` copied the source's USER skills into `<repo>/.jack/skills`
+//! — a wrong-layer import the operator measured 18 skills wide — and it missed
+//! `<repo>/.claude/agents` entirely.
 //!
-//! Jack reads skills from three layers (`skills::layer_paths`), so a skill import lands in the USER
-//! layer (`<config-home>/skills`) — the one Jack discovers without `/etc/jack` and without the user
-//! being in a particular repository. `--project-only` puts it in the project layer instead.
+//! Each pass now reads from its own source root:
+//!
+//! | Pass | Source | Destination |
+//! |---|---|---|
+//! | user | `<source-root>/…` (`--root`, else `~/.claude` / `~/.claude-local`) | `<config-home>/…` |
+//! | project | `<cwd>/.claude` else `<cwd>/.claude-local` | `<cwd>/.jack/…` |
+//!
+//! A layer with no source directory is a finding, not a failure (§3.3).
+//!
+//! Jack reads skills from three layers (`skills::layer_paths`), so a USER skill lands in
+//! `<config-home>/skills` — the layer Jack discovers without `/etc/jack` and without the user being
+//! in a particular repository — and a PROJECT skill lands in `<cwd>/.jack/skills`.
+//!
+//! ## Hooks are copied, and the report says they are NOT active (#743)
+//!
+//! Jack fires hooks from the `hooks` block of a settings layer
+//! (`jack_core::hooks::session_hooks`), not from the `hooks/` directory, so copying a script does
+//! not make it run. §10 excludes `settings.json` from the import — settings merge is a permissions
+//! decision — so this module does **not** write Jack's settings. It reads the source's `hooks` block
+//! (read-only, never copied) and reports the exact block to paste into Jack's settings, with the
+//! paths already rewritten. The report says `copied, NOT active` and carries that snippet, which is
+//! the alternative the issue names to translating the wiring itself.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::takeover::report::{Action, ItemReport, Report, SkipReason};
+use crate::takeover::report::{Action, ItemReport, Layer, Report, SkipReason};
 use crate::takeover::source;
 
 /// Which layers a `config` run touches (§3.1 `--project-only` / `--global-only`).
@@ -99,12 +117,13 @@ impl Category {
 
     /// Whether this category has a repository (`.jack`) layer at all.
     ///
-    /// Jack discovers skills from `<cwd>/.jack/skills` (`skills::layer_paths`), but agents come only
-    /// from a plugin root or the built-in set and hooks only from `hooks/hooks.json`, so a
-    /// `--project-only` run has nowhere to put either.
+    /// Agents do (#743): the operator's tree carries `<repo>/.claude/agents` with 19 project agents,
+    /// and before #743 they were never imported because this returned `false` for agents. Hooks do
+    /// not: Jack reads hook wiring from a SETTINGS layer, not from `<repo>/.jack/hooks`, so a
+    /// project hook copy would land in a directory nothing reads.
     #[must_use]
     pub fn has_project_layer(self) -> bool {
-        matches!(self, Self::Skills | Self::Commands)
+        matches!(self, Self::Skills | Self::Commands | Self::Agents)
     }
 
     /// Whether `path` has the shape this category expects (§5.1 — never "made to fit").
@@ -150,10 +169,13 @@ fn is_live_name(path: &Path) -> bool {
     }
     // `SKILL.md.off`, `agent.md.bak-2026-01-01`, `hook.sh.disabled` — a sidecar appends to the live
     // name, so the live name is the one whose extension is the expected final one.
+    // `.md-backup` is the spelling the operator's tree carried (#743) — a backup of the live file,
+    // not an item, so it is skipped for the same reason an `.off` is.
     !name.contains(".bak")
         && !name.ends_with(".off")
         && !name.ends_with(".disabled")
         && !name.ends_with(".orig")
+        && !name.ends_with(".md-backup")
 }
 
 /// Rewrite every embedded source-root path to Jack's config home (§6).
@@ -174,12 +196,31 @@ pub fn rewrite_paths(content: &[u8], source_root: &Path, jack_home: &Path) -> Ve
         .into_bytes()
 }
 
-/// Run `takeover config` (spec §5.1).
+/// The source install's PROJECT layer under `cwd` — `<cwd>/.claude`, else `<cwd>/.claude-local`
+/// (#743).
+///
+/// The user root and the project root are DIFFERENT directories, and before #743 the importer used
+/// the user root for both passes, which is how `--project-only` wrote 18 user skills into the
+/// project. The official name is probed first, matching [`source::default_under`]'s rule for the
+/// user root, so an install carrying both behaves the same way in each layer.
+///
+/// `None` when neither exists: a repository with no source project directory has no project items
+/// to import, which is a finding rather than an error (§3.3).
+#[must_use]
+pub fn project_source_root(cwd: &Path) -> Option<PathBuf> {
+    crate::takeover::ident::SOURCE_CONFIG_DIR_NAMES
+        .iter()
+        .map(|name| cwd.join(name))
+        .find(|dir| source::is_readable_dir(dir))
+}
+
+/// Run `takeover config` (spec §5.1, #743).
 ///
 /// # Errors
 ///
 /// A message when a directory cannot be created or a file cannot be read or written. A refusal is
-/// not an error: it is reported, and the caller maps it to exit `1` (§3.5).
+/// NOT an error: it is a row (`exists, kept`) and the walk continues, so one already-imported file
+/// does not stop the rest of the tree.
 pub fn run(
     source_root: &Path,
     jack_home: &Path,
@@ -189,77 +230,128 @@ pub fn run(
     force: bool,
 ) -> Result<Report, String> {
     let mut report = Report::default();
-    let project_layer = cwd.join(jack_config::PROJECT_SETTINGS_DIR);
-    let mut ctx = Ctx {
-        source_root,
-        jack_home,
-        dry_run,
-        force,
-    };
+    let ctx = Ctx { dry_run, force };
 
-    for category in Category::ALL {
-        let src_dir = source_root.join(category.dir());
-        // An absent category is a finding, not a failure (§3.3).
-        if !src_dir.is_dir() {
-            continue;
-        }
+    // The USER pass: the source's own config home into Jack's config home (§5.1).
+    if scope.global() {
+        import_tree(source_root, jack_home, Layer::User, &ctx, &mut report)?;
+        // §10 forbids importing `settings.json`, so the wiring is READ and reported, never copied.
+        report_hook_wiring(source_root, jack_home, &mut report);
+    }
 
-        for path in source::entries(&src_dir) {
-            // §5.1: a sidecar or an unexpected shape is reported as a named skip, never imported
-            // and never silently dropped.
-            if !is_live_name(&path) {
-                report
-                    .items
-                    .push(skip(category, &path, SkipReason::NotTheLiveName));
-                continue;
+    // The PROJECT pass: the repository's OWN source directory into `<cwd>/.jack` (#743). Reading the
+    // user root here is the defect the operator measured — it wrote 18 user skills into the project
+    // — because the project pass had no source of its own.
+    if scope.project() {
+        let project_dest = cwd.join(jack_config::PROJECT_SETTINGS_DIR);
+        match project_source_root(cwd) {
+            // When the run happens IN the config home (`cwd` = `$HOME`, `jack_home` = `$HOME/.jack`)
+            // the two destinations are the SAME directory, so the user pass already wrote it and a
+            // second pass would report every row twice.
+            Some(src) if project_dest != jack_home => {
+                import_tree(&src, &project_dest, Layer::Project, &ctx, &mut report)?;
             }
-            if !category.has_expected_shape(&path) {
-                report
-                    .items
-                    .push(skip(category, &path, SkipReason::StructuralMismatch));
-                continue;
-            }
-
-            if scope.global() {
-                let dest_root = jack_home.join(category.dir());
-                import_into(&mut ctx, &path, &dest_root, category, &mut report)?;
-            }
-            // The two layers are the config home and `<cwd>/.jack` (§5.1). When the run happens IN
-            // the home directory those are the SAME directory, so the project pass would write the
-            // same destination a second time and report it twice — seen live from `$HOME`, where
-            // `~/.jack/skills/herdr-dispatch/SKILL.md` appeared as two identical rows.
-            if scope.project() && category.has_project_layer() && project_layer != jack_home {
-                let dest_root = project_layer.join(category.dir());
-                import_into(&mut ctx, &path, &dest_root, category, &mut report)?;
-            }
+            Some(_) => {}
+            // Only an EXPLICIT `--project-only` run reports the absence: on the default `both` run a
+            // repository with no source project directory is ordinary, and a note on every such run
+            // would be noise over the user layer's real rows.
+            None if scope == Scope::ProjectOnly => report.notes.push(format!(
+                "project: no source layer under {} — nothing project-scoped to import",
+                cwd.display()
+            )),
+            None => {}
         }
     }
 
     Ok(report)
 }
 
-fn skip(category: Category, source: &Path, reason: SkipReason) -> ItemReport {
+/// Copy every live item under `src_root` into `dest_home`, one category at a time.
+fn import_tree(
+    src_root: &Path,
+    dest_home: &Path,
+    layer: Layer,
+    ctx: &Ctx,
+    report: &mut Report,
+) -> Result<(), String> {
+    for category in Category::ALL {
+        // A category with no layer at this level is not a finding: hooks have no project layer.
+        if layer == Layer::Project && !category.has_project_layer() {
+            continue;
+        }
+        let src_dir = src_root.join(category.dir());
+        // An absent category is a finding, not a failure (§3.3).
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let dest_root = dest_home.join(category.dir());
+
+        for path in source::entries(&src_dir) {
+            // §5.1: a sidecar or an unexpected shape is reported as a named skip, never imported
+            // and never silently dropped.
+            if !is_live_name(&path) {
+                let name = item_name(category, &path);
+                report
+                    .items
+                    .push(skip(category, &path, SkipReason::NotTheLiveName, name));
+                continue;
+            }
+            if !category.has_expected_shape(&path) {
+                let name = item_name(category, &path);
+                report
+                    .items
+                    .push(skip(category, &path, SkipReason::StructuralMismatch, name));
+                continue;
+            }
+            import_into(
+                src_root, dest_home, &path, &dest_root, category, layer, ctx, report,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn skip(category: Category, source: &Path, reason: SkipReason, name: String) -> ItemReport {
     ItemReport {
         category: category.label(),
         source: source.to_path_buf(),
         destination: PathBuf::new(),
         action: Action::Skip(reason),
+        layer: None,
+        name,
     }
 }
 
+/// The name the operator recognises an item by (#743).
+///
+/// A skill is named by its DIRECTORY: printing `SKILL.md` named the one file every skill shares, so
+/// a tree of eighteen skills rendered eighteen identical rows. An agent, command or hook is named by
+/// its file stem.
+fn item_name(category: Category, path: &Path) -> String {
+    let stem = match category {
+        Category::Skills => path.file_name(),
+        _ => path.file_stem().or_else(|| path.file_name()),
+    };
+    stem.and_then(|n| n.to_str())
+        .unwrap_or(category.label())
+        .to_string()
+}
+
 /// What every item write needs, bundled so the per-item helpers stay readable.
-struct Ctx<'a> {
-    source_root: &'a Path,
-    jack_home: &'a Path,
+struct Ctx {
     dry_run: bool,
     force: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_into(
-    ctx: &mut Ctx<'_>,
+    src_root: &Path,
+    dest_home: &Path,
     src: &Path,
     dest_root: &Path,
     category: Category,
+    layer: Layer,
+    ctx: &Ctx,
     report: &mut Report,
 ) -> Result<(), String> {
     let Some(name) = src.file_name() else {
@@ -268,16 +360,33 @@ fn import_into(
 
     // A skill is a directory: `SKILL.md` plus an optional `references/` tree.
     if category == Category::Skills {
+        let skill = name.to_string_lossy().into_owned();
         let dest = dest_root.join(name).join("SKILL.md");
-        write_one(ctx, &src.join("SKILL.md"), &dest, category, report)?;
+        write_one(
+            src_root,
+            dest_home,
+            &src.join("SKILL.md"),
+            &dest,
+            category,
+            layer,
+            &skill,
+            ctx,
+            report,
+        )?;
         // §5.1: a `SKILL.md.bak-*` sitting beside the live file is SKIPPED and the skip is
-        // reported — the observation found exactly this shape in the wild, so it is a rule the
-        // report has to state out loud rather than a case the walk quietly passes over.
+        // reported — the observation found exactly this shape in the wild.
         for sidecar in source::entries(src) {
             if sidecar.is_file() && !is_live_name(&sidecar) {
-                report
-                    .items
-                    .push(skip(category, &sidecar, SkipReason::NotTheLiveName));
+                let sidecar_name = sidecar
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sidecar");
+                report.items.push(skip(
+                    category,
+                    &sidecar,
+                    SkipReason::NotTheLiveName,
+                    format!("{skill}/{sidecar_name}"),
+                ));
             }
         }
         let refs = src.join("references");
@@ -286,34 +395,46 @@ fn import_into(
                 if !entry.is_file() || !is_live_name(&entry) {
                     continue;
                 }
-                let Some(ref_name) = entry.file_name() else {
+                let Some(ref_name) = entry.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let ref_dest = dest_root.join(name).join("references").join(ref_name);
-                write_one(ctx, &entry, &ref_dest, category, report)?;
+                let label = format!("{skill}/{ref_name}");
+                write_one(
+                    src_root, dest_home, &entry, &ref_dest, category, layer, &label, ctx, report,
+                )?;
             }
         }
         return Ok(());
     }
 
     let dest = dest_root.join(name);
-    write_one(ctx, src, &dest, category, report)
+    let label = item_name(category, src);
+    write_one(
+        src_root, dest_home, src, &dest, category, layer, &label, ctx, report,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_one(
-    ctx: &Ctx<'_>,
+    src_root: &Path,
+    dest_home: &Path,
     src: &Path,
     dest: &Path,
     category: Category,
+    layer: Layer,
+    name: &str,
+    ctx: &Ctx,
     report: &mut Report,
 ) -> Result<(), String> {
     let contents = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
-    let rewritten = rewrite_paths(&contents, ctx.source_root, ctx.jack_home);
+    let rewritten = rewrite_paths(&contents, src_root, dest_home);
 
     // §6 reconciles with §3.5 here, and the order matters: an import that would leave the
     // destination's bytes UNCHANGED is `skip` (already-current) — re-running an import is not an
-    // error — and only an import that would actually CHANGE an existing file is `refused` without
-    // `--force`.
+    // error — and only an import that would actually CHANGE an existing file is `exists, kept`
+    // without `--force`. That is a ROW, not an abort (#743): before, the first differing file
+    // stopped the whole run with a wall of `refusing to overwrite …` lines.
     let action = if dest.exists() {
         let existing = fs::read(dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
         if existing == rewritten {
@@ -343,8 +464,77 @@ fn write_one(
         source: src.to_path_buf(),
         destination: dest.to_path_buf(),
         action,
+        layer: Some(layer),
+        name: name.to_string(),
     });
     Ok(())
+}
+
+/// Report which copied hooks are wired in the source, and the settings block that would enable the
+/// rest (#743).
+///
+/// Jack fires hooks from the `hooks` block of a settings layer
+/// (`jack_core::hooks::session_hooks`), NOT from the `hooks/` directory, so a copied script is inert
+/// until a settings entry names it. §10 forbids importing `settings.json` — it also carries
+/// `permissions`, and importing them would change Jack's security posture — so this reads the
+/// source's `hooks` block (read-only, never copied into Jack) and reports it with the source-root
+/// prefix rewritten, which is the exact text the operator pastes into their own settings.
+///
+/// Emitted only when a hook was actually copied, so a run with no hooks says nothing at all.
+fn report_hook_wiring(src_root: &Path, jack_home: &Path, report: &mut Report) {
+    let copied: Vec<String> = report
+        .items
+        .iter()
+        .filter(|i| {
+            // Every hook that is ON DISK after the walk: created, overwritten, kept, or already
+            // current from an earlier run. The two remaining skips mean nothing landed, and there
+            // is nothing to wire. Keeping `already current` in is deliberate — the note must not
+            // vanish on the second run, when the operator is still the one who has to paste it.
+            i.category == Category::Hooks.label()
+                && matches!(
+                    i.action,
+                    Action::Create
+                        | Action::Overwrite
+                        | Action::Refused
+                        | Action::Skip(SkipReason::AlreadyCurrent)
+                )
+        })
+        .map(|i| i.name.clone())
+        .collect();
+    if copied.is_empty() {
+        return;
+    }
+    let names = copied.join(", ");
+    let settings = jack_home.join("settings.json");
+    let wiring = fs::read(src_root.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("hooks").cloned())
+        .filter(|hooks| !hooks.is_null());
+
+    match wiring {
+        Some(hooks) => {
+            // §6 applies to the snippet too: a command naming the source root must name Jack's home,
+            // or the pasted entry runs a script that is not where it says it is.
+            // Compact, not pretty: the note is ONE report line, and a pretty-printed block would
+            // break the one-row-per-finding shape the report renders in.
+            let text = serde_json::to_string(&hooks).unwrap_or_default();
+            let rewritten = rewrite_paths(text.as_bytes(), src_root, jack_home);
+            report.notes.push(format!(
+                "hooks: copied, NOT active ({names}) — Jack fires hooks from a settings layer, not \
+                 the hooks/ dir. Add this `hooks` block to {} to enable them: {}",
+                settings.display(),
+                String::from_utf8_lossy(&rewritten)
+            ));
+        }
+        None => report.notes.push(format!(
+            "hooks: copied, NOT active ({names}) — the source wired none of them in \
+             {}/settings.json, so there is nothing to translate. To run one, add a `hooks` entry to \
+             {} naming its command and its event (SessionStart, PreToolUse, Stop, …).",
+            src_root.display(),
+            settings.display()
+        )),
+    }
 }
 
 /// Give `dest` the permission bits of `src`, so an imported hook stays executable.
@@ -415,11 +605,40 @@ mod tests {
         assert_eq!(once, twice, "a second import must not double-rewrite (§6)");
     }
 
+    /// #743: agents DO have a project layer — the operator's `<repo>/.claude/agents` was never
+    /// imported because this returned `false`. Hooks stay user-only: Jack reads hook wiring from a
+    /// settings layer, so a project hook copy would land in a directory nothing reads.
     #[test]
-    fn agents_and_hooks_have_no_project_layer() {
-        assert!(!Category::Agents.has_project_layer());
-        assert!(!Category::Hooks.has_project_layer());
+    fn agents_skills_and_commands_have_a_project_layer_but_hooks_do_not() {
+        assert!(Category::Agents.has_project_layer());
         assert!(Category::Skills.has_project_layer());
         assert!(Category::Commands.has_project_layer());
+        assert!(!Category::Hooks.has_project_layer());
+    }
+
+    /// #743: a skill is named by its DIRECTORY, not by the `SKILL.md` every skill shares — the
+    /// defect that made eighteen skills render eighteen identical rows.
+    #[test]
+    fn a_skill_is_named_by_its_directory() {
+        assert_eq!(
+            item_name(Category::Skills, Path::new("/src/skills/herdr-dispatch")),
+            "herdr-dispatch"
+        );
+        assert_ne!(
+            item_name(Category::Skills, Path::new("/src/skills/one")),
+            item_name(Category::Skills, Path::new("/src/skills/two")),
+            "two skills must not share a name"
+        );
+        assert_eq!(
+            item_name(Category::Agents, Path::new("/src/agents/reviewer.md")),
+            "reviewer",
+            "an agent is named by its file stem"
+        );
+    }
+
+    /// #743: `.md-backup` is a backup, not an item.
+    #[test]
+    fn an_md_backup_is_not_a_live_name() {
+        assert!(!is_live_name(Path::new("notes.md-backup")));
     }
 }
