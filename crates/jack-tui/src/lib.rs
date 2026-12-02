@@ -505,6 +505,23 @@ pub enum UiEvent {
         /// The message.
         message: String,
     },
+    /// A multi-line, **verbatim** block for output the operator has to act on (#736).
+    ///
+    /// Deliberately NOT [`Self::Notice`]. A notice is ONE dimmed row, and the renderer runs its
+    /// text through `crate::notice::shorten`, which does two things a report cannot survive: every
+    /// uuid becomes the literal `<id>`, and `\n` is welded into single spaces. Both are right for a
+    /// pass-through progress line and both destroy `/takeover`'s output -- the ids it prints are
+    /// exactly the ones the operator must paste into `--resume`, and its listing is one session per
+    /// row by design. That collision is the reported defect: the listing and the resume line both
+    /// came back as `<id>`, and the whole report as a single line (#736 items b and e).
+    ///
+    /// So this event is rendered as written: each `\n` becomes its own transcript row, no token is
+    /// rewritten, and the text can be copied back out of the pane. Presentation only -- like every
+    /// event, the model-facing side is untouched.
+    Report {
+        /// The block to show, verbatim, one transcript row per line.
+        text: String,
+    },
     /// A fatal-for-this-turn error.
     Error {
         /// The message.

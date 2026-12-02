@@ -7969,6 +7969,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_notice(&message);
                 self.seal_assistant_block();
             }
+            // #736: a report is rendered VERBATIM -- one row per `\n`, no token rewritten. It
+            // reaches `push_line`, not `push_notice`, so `notice::shorten` never sees it: that
+            // function replaces every uuid with `<id>` and welds newlines into spaces, which is
+            // exactly what destroyed `/takeover`'s listing and its resume line.
+            UiEvent::Report { text } => {
+                self.seal_thinking_block();
+                for line in text.split('\n') {
+                    self.push_line(line.to_string());
+                }
+                self.seal_assistant_block();
+            }
             UiEvent::Error { message } => {
                 self.seal_thinking_block();
                 self.push_line(format!("[error] {message}"));

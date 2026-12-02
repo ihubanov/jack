@@ -2914,11 +2914,13 @@ pub async fn run_interactive(
                                                 })
                                                 .await;
                                             } else if !text.is_empty() {
-                                                ui.emit(UiEvent::Notice {
-                                                    level: jack_tui::NoticeLevel::Info,
-                                                    message: text,
-                                                })
-                                                .await;
+                                                // #736: a REPORT, not a notice. A notice is one
+                                                // row and its text goes through
+                                                // `notice::shorten`, which turns every uuid into
+                                                // `<id>` and welds newlines into spaces — which is
+                                                // exactly what made the listing unusable and the
+                                                // resume line un-copyable.
+                                                ui.emit(UiEvent::Report { text }).await;
                                             }
                                         }
                                     }
@@ -3871,6 +3873,7 @@ pub async fn run_interactive(
                                         dry_run: false,
                                         force: false,
                                         limit: None,
+                                        all_projects: false,
                                         root: None,
                                     },
                                 ),
@@ -3887,9 +3890,11 @@ pub async fn run_interactive(
                                 })
                                 .await;
                             } else {
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: format!("{text}\nresume it with: jack --resume {id}"),
+                                // #736: the import rows AND the resume line travel as a report,
+                                // so the id the operator is told to paste survives verbatim. As a
+                                // notice it arrived as `jack --resume <id>`.
+                                ui.emit(UiEvent::Report {
+                                    text: format!("{text}\nresume it with: jack --resume {id}"),
                                 })
                                 .await;
                             }

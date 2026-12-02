@@ -15202,6 +15202,79 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
     );
 }
 
+/// GATE 123 (#736) — the in-session `/takeover` listing renders REAL session ids, one row each.
+///
+/// The reported defect: the listing and the resume line came back carrying the literal `<id>`
+/// placeholder instead of the uuid the operator must paste. The cause was the sink, not the
+/// report — `/takeover`'s output travelled as `UiEvent::Notice`, and a notice renders through
+/// `notice::shorten`, which rewrites every uuid-shaped token to `<id>` and welds `\n` to spaces.
+///
+/// Shown failing first: with the notice sink this grid carried `<id>` and both sessions welded
+/// into a single row. The gate asserts all three halves — the real ids are on screen, no `<id>`
+/// placeholder survives, and the two ids occupy DIFFERENT rows. A unit test can prove the
+/// renderer's own behaviour; only the forked binary proves the emitter chose that renderer.
+///
+/// Trust is pre-recorded by [`Session::start_with`] (the dialog would otherwise block the pane)
+/// and the child keeps the test runner's cwd, which is intentional: `/takeover` then finds no
+/// sessions for THAT project and takes its documented fallback, listing every non-automated
+/// project. That is the path this gate needs, and it does not depend on the runner's cwd name.
+#[test]
+fn gate123_the_in_session_takeover_listing_keeps_real_ids() {
+    let _serial = pty_lock();
+    let home = private_home("736-ids");
+    // The source root is `$HOME/.claude` for the child (HOME is set to `home` below), so the
+    // synthetic transcripts must live there and nowhere else.
+    let proj = home.join(".claude").join("projects").join("-work-demo");
+    std::fs::create_dir_all(&proj).expect("project dir");
+    // 8-4-4-4-12 uuids: exactly the shape `notice::shorten` rewrites, so their survival is the
+    // token-level proof that the sink changed.
+    let ids = [
+        "aaaa1111-2222-3333-4444-555566667777",
+        "bbbb8888-9999-aaaa-bbbb-ccccddddeeee",
+    ];
+    for (n, id) in ids.iter().enumerate() {
+        let title = format!("session number {n} about the staging cluster");
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": "/work/demo",
+            "timestamp": "2026-03-01T00:00:00Z",
+            "customTitle": title,
+            "message": { "role": "user", "content": title },
+        });
+        std::fs::write(proj.join(format!("{id}.jsonl")), format!("{line}\n")).expect("transcript");
+    }
+
+    let base = serve_sse("UNUSED_736");
+    let sess = Session::start_with(&base, &home, &[]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "/takeover session list");
+    await_or_block!(
+        sess.wait_until(|s| ids.iter().all(|id| s.grid_text().contains(id))),
+        "the in-session listing never rendered both real session ids — a scrubbed or welded \
+         report is the #736 defect:\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("<id>"),
+        "the listing must not carry the `<id>` placeholder `notice::shorten` substitutes:\n{grid}"
+    );
+    // One row per line: the two ids are on separately-painted rows. A notice welds the whole
+    // report into one row, so this is what separates "a listing" from "a paragraph".
+    let row_a = grid.lines().position(|l| l.contains(ids[0]));
+    let row_b = grid.lines().position(|l| l.contains(ids[1]));
+    assert_ne!(
+        row_a, row_b,
+        "the two sessions must occupy their own rows, not be welded into one:\n{grid}"
+    );
+}
+
 /// GATE 112 (#178, site 1 of 6) — the `attr_fmt=json1` envelope is unwrapped before the model
 /// sees the turn.
 ///

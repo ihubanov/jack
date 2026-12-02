@@ -105,7 +105,7 @@ jack takeover detect    [--limit N] [--root DIR]
 jack takeover config    [--dry-run] [--force] [--project-only | --global-only] [--root DIR]
 jack takeover session                [--root DIR]
 jack takeover session <uuid|latest>  [--dry-run] [--force] [--root DIR]
-jack takeover session list           [--limit N] [--root DIR]
+jack takeover session list           [--limit N] [--all-projects] [--root DIR]
 jack takeover session info <uuid>    [--root DIR]
 ```
 
@@ -119,6 +119,10 @@ config, `--global-only` to the config home's.
 
 `--limit N` applies to the two verbs that LIST (`detect`, `session list`) and is a usage error
 anywhere else, so it cannot silently no-op. Omitting it lists **every** session (§3.2).
+
+`--all-projects` likewise applies only to the verbs that list, and only changes the **in-session**
+view (§3.8). A CLI run lists every project already, so it accepts the flag and is unaffected by it
+rather than refusing a word that is meaningful one screen away.
 
 ### 3.2 `detect` — recon, and it is always the first command
 
@@ -224,6 +228,46 @@ Importing from the picker runs the same `session <uuid>` path (§5.3), so it pri
 `jack --resume <id>` line and obeys the same read-only guarantee (§4).
 
 ---
+
+### 3.8 Two views of one listing (#736)
+
+`detect` and `session list` render the SAME rows through ONE renderer, in one of two views. The
+view is chosen by where the output is going, not by a flag the operator has to remember:
+
+| | **CLI view** (stdout is a pipe/file) | **In-session view** (`/takeover` in the TUI) |
+| --- | --- | --- |
+| Rows | every session | one page (20) |
+| Projects | every project | the current one (cwd-matched) |
+| Automated projects | listed | collapsed into a count line |
+| Truncation | only via `--limit N` | the page, lifted by `--limit N` |
+| Each row | one line | one line |
+
+Why they differ: the CLI is a surface a script reads, so §3.6's "never hide a row" governs it
+absolutely. The pane is a view a person reads, over a tree that holds thousands of transcripts (the
+reporting operator's held ~3700 automated sessions against a handful of their own), so a pane that
+printed all of it buried the operator's own work. Only the DEFAULT narrows — every narrowing is
+announced with the exact flag that widens it, so nothing becomes unreachable.
+
+- **The in-session default is the current project.** A row belongs to the project whose recorded
+  `cwd` slug matches `project_slug(current dir)`. When nothing is filed there, the pane lists the
+  operator's projects anyway and says so, rather than showing an empty pane.
+- **Automated projects are collapsed, not hidden.** A project whose recorded `cwd` carries a hidden
+  path component is "automated" — a memory plugin's observer transcripts, a dot-directory worktree.
+  They render as one count line naming how many sessions and projects were collapsed.
+  `--all-projects` includes them. Measured against the reporting operator's tree, this rule caught
+  all ~3700 automated sessions and no operator project, so it needs no per-plugin name list.
+- **The classification costs one read per project, not per session.** Transcripts are newest-first,
+  so the first entry seen for a slug is inspected and its cwd decides the project.
+- **`--limit N` caps the listing as a whole**, not each rendered section: the defect was a `--limit
+  10` that printed ~20 rows because the cap applied inside each section.
+- **An unnamed session shows its project's name, never `-`.** `-` in the name column told the
+  operator nothing about which project a row belonged to, and the project is known without reading
+  the transcript.
+- **Ids are printed verbatim, and rows get their own lines.** This is a property of the SINK, not of
+  this module: an in-session report travels as a verbatim block, never as a notice. A notice is one
+  dimmed row rendered through `notice::shorten`, which rewrites every uuid-shaped token to `<id>`
+  and welds `\n` into spaces — together, that turned the listing into a single `<id>`-riddled
+  paragraph and the resume line into `jack --resume <id>`, the two defects reported in #736.
 
 ## 4. The read-only guarantee
 

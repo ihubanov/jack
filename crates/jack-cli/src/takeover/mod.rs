@@ -82,9 +82,14 @@ pub struct DetectArgs {
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
-    /// Show at most N sessions (default: every session — a list never hides rows behind a cap).
+    /// Show at most N sessions (default: every session — a list never hides rows behind a cap);
+    /// in-session it is one page (#736 d).
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+    /// In-session only (#736 d): list every project instead of narrowing to the current one and
+    /// collapsing the automated ones. Accepted and ignored by the CLI, which always lists all.
+    #[arg(long)]
+    pub all_projects: bool,
 }
 
 /// `takeover config` (spec §5.1).
@@ -129,9 +134,14 @@ pub struct SessionArgs {
     /// Replace an existing Jack transcript instead of refusing.
     #[arg(long)]
     pub force: bool,
-    /// Show at most N sessions (default: every session — a list never hides rows behind a cap).
+    /// Show at most N sessions (default: every session — a list never hides rows behind a cap);
+    /// in-session it is one page (#736 d).
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+    /// In-session only (#736 d): list every project instead of narrowing to the current one and
+    /// collapsing the automated ones.
+    #[arg(long)]
+    pub all_projects: bool,
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
@@ -157,10 +167,34 @@ enum Streams {
     /// Gated with [`capture`]: a default-feature build has no in-session surface, so this variant
     /// would be "never constructed" and `-D warnings` refuses that.
     #[cfg(any(test, feature = "tui"))]
-    Buffered { stdout: String, stderr: String },
+    Buffered {
+        stdout: String,
+        stderr: String,
+        /// #736 (d): whether this capture is the interactive pane or a byte-parity check of the
+        /// CLI. Explicit rather than implied by the arm, because `capture` is ALSO how the tests
+        /// assert the CLI's own full-list rules — inferring the mode from the sink would make the
+        /// pane's page-of-20 the behaviour those parity checks observe, and they would have to be
+        /// weakened to accommodate it.
+        in_session: bool,
+    },
 }
 
 impl Streams {
+    /// Whether this run is the in-session surface (#736 d).
+    ///
+    /// The two surfaces differ in what they DEFAULT to, not in what they can do. A terminal keeps
+    /// the importer's full list — a pipe or a script must be able to enumerate everything — while
+    /// the in-session pane is a view a human reads, so it narrows to the current project, holds one
+    /// page, and collapses the projects nobody opens. The arm, not a flag, is what tells them
+    /// apart, so `/takeover` and `jack takeover` can never disagree about which mode is in play.
+    fn in_session(&self) -> bool {
+        match self {
+            Self::Stdio => false,
+            #[cfg(any(test, feature = "tui"))]
+            Self::Buffered { in_session, .. } => *in_session,
+        }
+    }
+
     /// A value a caller acts on (§3.3) — one line, no trailing newline in the argument.
     fn out(&mut self, line: &str) {
         match self {
@@ -224,12 +258,26 @@ pub fn run(args: &TakeoverArgs) -> std::process::ExitCode {
 #[cfg(any(test, feature = "tui"))]
 #[must_use]
 pub fn capture(args: &TakeoverArgs) -> Capture {
+    capture_with(args, true)
+}
+
+/// [`capture`] with the surface chosen explicitly (#736 d).
+///
+/// `in_session` is what separates the two views: the pane narrows to the current project, holds one
+/// page and collapses automated projects, while the CLI lists every row. The parity tests assert the
+/// CLI's own rules (`every_session_is_listed_without_a_limit`), so they drive this with `false`
+/// rather than inheriting the pane's defaults — otherwise a default aimed at a human reader would
+/// quietly become the contract those checks hold the binary to.
+#[cfg(any(test, feature = "tui"))]
+#[must_use]
+fn capture_with(args: &TakeoverArgs, in_session: bool) -> Capture {
     let mut streams = Streams::Buffered {
         stdout: String::new(),
         stderr: String::new(),
+        in_session,
     };
     let outcome = dispatch(args, &mut streams);
-    let Streams::Buffered { stdout, stderr } = streams else {
+    let Streams::Buffered { stdout, stderr, .. } = streams else {
         // `capture` constructed the buffered arm two lines up and nothing can change it.
         unreachable!("capture always installs the buffered sink")
     };
@@ -386,65 +434,238 @@ fn run_detect(args: &DetectArgs, streams: &mut Streams) -> Outcome {
     }
     let entries = session::scan(&root.path);
     streams.out(&format!("sessions: {}", entries.len()));
-    emit_session_rows(&entries, &home, args.limit, "  ", streams);
+    let in_session = streams.in_session();
+    emit_session_rows(
+        &entries,
+        &home,
+        args.limit,
+        "  ",
+        std::env::current_dir().ok().as_deref(),
+        in_session,
+        args.all_projects,
+        streams,
+    );
     Outcome::Ok
 }
 
-/// The session rows both `detect` and `session list` show (§589).
+/// How many rows a default in-session listing shows (#736 d).
+///
+/// A page, because the operator's tree holds thousands of transcripts and a pane is a view, not an
+/// export. `--limit N` asks for a different number; the CLI's own default stays "every row".
+const IN_SESSION_PAGE: usize = 20;
+
+/// Whether a recorded cwd belongs to a tooling-owned ("automated") project (#736 d).
+///
+/// An automated project — a memory plugin's observer transcripts, a worktree under a dot-directory —
+/// files its sessions under a hidden path component the operator never browses. Measured on the
+/// reporting operator's tree: all 3690 automated sessions sat under a hidden component and no
+/// operator project did, so this rule separates them without a per-plugin name list to maintain.
+#[must_use]
+fn is_automated_cwd(cwd: &Path) -> bool {
+    cwd.components().any(|part| match part {
+        std::path::Component::Normal(name) => {
+            name.to_str().is_some_and(|s| s.len() > 1 && s.starts_with('.'))
+        }
+        _ => false,
+    })
+}
+
+/// The label a row falls back to when its transcript carries no title (#736 item 5).
+///
+/// The operator's paste showed `-` in the name column for nearly every row, which says nothing
+/// about which project a session belongs to. The project the transcript was filed under is known
+/// without reading further, so it is what an unnamed row shows.
+fn project_label(entry: &session::SessionEntry) -> String {
+    entry
+        .recorded_cwd
+        .as_ref()
+        .and_then(|cwd| cwd.file_name())
+        .and_then(|name| name.to_str())
+        .map_or_else(|| entry.source_slug.clone(), |name| name.to_string())
+}
+
+/// One session row, on its own line (#736 item c): the columns both surfaces draw.
+fn emit_row(
+    indent: &str,
+    entry: &session::SessionEntry,
+    home: &Path,
+    streams: &mut Streams,
+) {
+    let mut probe = entry.clone();
+    // A summary read, not a full scan: a real tree holds thousands of transcripts (§3.2).
+    let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+    let name = probe
+        .name
+        .as_deref()
+        .map_or_else(|| project_label(&probe), |n| session::elide(n, 30));
+    let cwd = probe
+        .recorded_cwd
+        .as_ref()
+        .map_or_else(|| "(no cwd)".to_string(), |c| c.display().to_string());
+    let held = if session::held_under(home, &probe.id).is_some() {
+        " [held]"
+    } else {
+        ""
+    };
+    streams.out(&format!(
+        "{indent}{:<38} {:<30} {:<16} {:>9}  {cwd}{held}",
+        probe.id,
+        name,
+        session::format_modified(probe.modified),
+        session::human_bytes(probe.size)
+    ));
+}
+
+/// The session rows `detect` and `session list` show (§589), in one of two VIEWS (#736 d).
 ///
 /// One function, not two. The two verbs used to render different tables from the same data — `detect`
 /// printed `id size new|held cwd` and capped at 20 behind `… N more`, `list` printed
 /// `id started bytes cwd` — so an operator comparing them had to work out which column meant what,
 /// and the cap made the 21st session unreachable from the only command that lists it.
 ///
-/// Every row carries the session's human name, the last-modified time and a human size. Rows are
-/// newest-first, and `limit` truncates ONLY when the caller asked for it: with no `--limit` every
-/// session is printed, because a list that silently hides rows is the bug this fixes.
+/// **The CLI view** (`in_session` false) keeps all of that: newest first, every row, truncation only
+/// when the caller asked for a number. The CLI is a pipe a script reads, so a list that silently
+/// hides rows stays the bug §589 fixed.
+///
+/// **The in-session view** is a pane a human reads, so it narrows by default: the CURRENT project
+/// (`current`, cwd-matched), one [`IN_SESSION_PAGE`], one row per line, and the automated projects
+/// collapsed into a count line. `--all-projects` widens it and `--limit N` changes the page. Both
+/// views share [`emit_row`], so a row cannot render differently between them.
+///
+/// The classification costs one inspection per PROJECT rather than per session: the transcripts are
+/// already newest-first, so the first entry seen for a slug is inspected and its recorded cwd decides
+/// the project. On a 4000-transcript tree that is a handful of reads, not thousands — the reason the
+/// operator's earlier listing was slow.
+#[allow(clippy::too_many_arguments)]
 fn emit_session_rows(
     entries: &[session::SessionEntry],
     home: &Path,
     limit: Option<usize>,
     indent: &str,
+    current: Option<&Path>,
+    in_session: bool,
+    all_projects: bool,
     streams: &mut Streams,
 ) {
-    let mut sorted = entries.to_vec();
-    session::sort_newest_first(&mut sorted);
-    streams.out(&format!(
-        "{indent}{:<38} {:<30} {:<16} {:>9}  cwd",
-        "id", "name", "modified", "size"
-    ));
-    let shown = limit.map_or(sorted.len(), |n| n.min(sorted.len()));
-    for entry in sorted.iter().take(shown) {
-        let mut probe = entry.clone();
-        // A summary read, not a full scan: a real tree holds thousands of transcripts (§3.2).
-        let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
-        let name = probe
-            .name
-            .as_deref()
-            .map_or_else(|| "-".to_string(), |n| session::elide(n, 30));
-        let cwd = probe
-            .recorded_cwd
-            .as_ref()
-            .map_or_else(|| "(no cwd)".to_string(), |c| c.display().to_string());
-        let held = if session::held_under(home, &probe.id).is_some() {
-            " [held]"
-        } else {
-            ""
-        };
+    let mut rows = entries.to_vec();
+    session::sort_newest_first(&mut rows);
+
+    if !in_session {
+        let shown = limit.map_or(rows.len(), |n| n.min(rows.len()));
         streams.out(&format!(
-            "{indent}{:<38} {:<30} {:<16} {:>9}  {cwd}{held}",
-            probe.id,
-            name,
-            session::format_modified(probe.modified),
-            session::human_bytes(probe.size)
+            "{indent}{:<38} {:<30} {:<16} {:>9}  cwd",
+            "id", "name", "modified", "size"
+        ));
+        for entry in rows.iter().take(shown) {
+            emit_row(indent, entry, home, streams);
+        }
+        if shown < rows.len() {
+            // Reachable, not a dead end: the default is every row, so this only appears when the
+            // caller asked for a limit and says how to lift it.
+            streams.out(&format!(
+                "{indent}… {} more (omit --limit to list every session)",
+                rows.len() - shown
+            ));
+        }
+        return;
+    }
+
+    // #736 (d): one project row per slug, in newest-first order, classified by its newest session.
+    let mut projects: Vec<(String, Option<PathBuf>)> = Vec::new();
+    for entry in &rows {
+        if projects
+            .iter()
+            .any(|(slug, _)| slug == &entry.source_slug)
+        {
+            continue;
+        }
+        let mut probe = entry.clone();
+        let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+        projects.push((entry.source_slug.clone(), probe.recorded_cwd));
+    }
+    let automated: Vec<String> = projects
+        .iter()
+        .filter(|(_, cwd)| cwd.as_deref().is_some_and(is_automated_cwd))
+        .map(|(slug, _)| slug.clone())
+        .collect();
+    let automated_sessions = rows
+        .iter()
+        .filter(|e| automated.contains(&e.source_slug))
+        .count();
+
+    let current_slug = current.map(jack_core::session::project_slug);
+    let mut kept: Vec<String> = Vec::new();
+    let mut narrowed = false;
+    if all_projects {
+        for (slug, _) in &projects {
+            if !automated.contains(slug) {
+                kept.push(slug.clone());
+            }
+        }
+    } else if let Some(slug) = current_slug.filter(|s| projects.iter().any(|(p, _)| p == s)) {
+        let where_ = projects
+            .iter()
+            .find(|(p, _)| p == &slug)
+            .and_then(|(_, cwd)| cwd.as_deref())
+            .map_or_else(|| slug.clone(), |c| c.display().to_string());
+        streams.out(&format!(
+            "{indent}current project: {where_} (pass --all-projects to widen)"
+        ));
+        kept.push(slug);
+        narrowed = true;
+    } else {
+        // Nothing filed under this cwd: still answer with something reachable rather than a dead
+        // end, and say what was not found.
+        for (slug, _) in &projects {
+            if !automated.contains(slug) {
+                kept.push(slug.clone());
+            }
+        }
+        streams.out(&format!(
+            "{indent}no sessions for this project (pass --all-projects to widen)"
         ));
     }
-    if shown < sorted.len() {
-        // Reachable, not a dead end: the default is every row, so this only appears when the caller
-        // asked for a limit and says how to lift it.
+
+    let visible: Vec<&session::SessionEntry> = rows
+        .iter()
+        .filter(|e| kept.contains(&e.source_slug))
+        .collect();
+    if visible.is_empty() {
+        streams.out(&format!("{indent}no sessions to show"));
+    } else {
+        let page = limit.unwrap_or(IN_SESSION_PAGE);
         streams.out(&format!(
-            "{indent}… {} more (omit --limit to list every session)",
-            sorted.len() - shown
+            "{indent}{:<38} {:<30} {:<16} {:>9}  cwd",
+            "id", "name", "modified", "size"
+        ));
+        let shown = page.min(visible.len());
+        for &entry in visible.iter().take(shown) {
+            emit_row(indent, entry, home, streams);
+        }
+        if shown < visible.len() {
+            streams.out(&format!(
+                "{indent}… {} more (pass --limit N to see more)",
+                visible.len() - shown
+            ));
+        }
+    }
+
+    if narrowed {
+        let others = projects
+            .iter()
+            .filter(|(slug, _)| !kept.contains(slug) && !automated.contains(slug))
+            .count();
+        if others > 0 {
+            streams.out(&format!(
+                "{indent}… {others} other projects (pass --all-projects to list)"
+            ));
+        }
+    }
+    if !automated.is_empty() {
+        streams.out(&format!(
+            "{indent}… {automated_sessions} automated sessions in {} projects collapsed \
+(pass --all-projects to include)",
+            automated.len()
         ));
     }
 }
@@ -491,7 +712,9 @@ fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
         return fail("--limit applies to `session list` only", streams);
     }
     match (args.verb.as_deref(), args.uuid.as_deref()) {
-        (Some("list"), None) => session_list(args.root.as_deref(), args.limit, streams),
+        (Some("list"), None) => {
+            session_list(args.root.as_deref(), args.limit, args.all_projects, streams)
+        }
         (Some("info"), Some(uuid)) => session_info(args.root.as_deref(), uuid, streams),
         // A verb with a missing argument, or a verb with a stray positional.
         (Some("list"), Some(_)) => fail("usage: takeover session list", streams),
@@ -543,7 +766,7 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
         }
     }
     // Not a TTY, or a build without the terminal stack: the plain list, every row, no cap.
-    session_list(root_arg, None, streams)
+    session_list(root_arg, None, false, streams)
 }
 
 /// Build the interactive picker's rows (#589), newest first, from the same bounded summary read
@@ -691,7 +914,12 @@ pub fn resume_target(store: &jack_core::session::SessionStore, word: &str) -> Op
     None
 }
 
-fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Streams) -> Outcome {
+fn session_list(
+    root_arg: Option<&Path>,
+    limit: Option<usize>,
+    all_projects: bool,
+    streams: &mut Streams,
+) -> Outcome {
     let root = match resolved_root(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
@@ -708,7 +936,17 @@ fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Str
     }
     // §589 point 2: the same columns as `detect`, newest first, and every row unless `--limit` says
     // otherwise. One renderer serves both verbs so the two can no longer disagree.
-    emit_session_rows(&entries, &home, limit, "", streams);
+    let in_session = streams.in_session();
+    emit_session_rows(
+        &entries,
+        &home,
+        limit,
+        "",
+        std::env::current_dir().ok().as_deref(),
+        in_session,
+        all_projects,
+        streams,
+    );
     Outcome::Ok
 }
 
@@ -932,6 +1170,7 @@ mod tests {
             command: TakeoverCommand::Detect(DetectArgs {
                 root: Some(root),
                 limit: None,
+                all_projects: false,
             }),
         }
     }
@@ -1026,10 +1265,11 @@ mod tests {
         let mut buffered = Streams::Buffered {
             stdout: String::new(),
             stderr: String::new(),
+            in_session: false,
         };
         buffered.out("a value");
         buffered.err("a diagnostic");
-        let Streams::Buffered { stdout, stderr } = buffered else {
+        let Streams::Buffered { stdout, stderr, .. } = buffered else {
             unreachable!("this test installs the buffered arm")
         };
         // `out`/`err` take the line WITHOUT its newline and supply it, matching `println!`.
@@ -1058,16 +1298,22 @@ mod tests {
             .expect("write a transcript");
         }
 
-        let capture = capture(&TakeoverArgs {
-            command: TakeoverCommand::Session(SessionArgs {
-                verb: Some("list".to_string()),
-                uuid: None,
-                dry_run: false,
-                force: false,
-                limit: None,
-                root: Some(root),
-            }),
-        });
+        // The CLI view explicitly: this test holds the BINARY's rule (every row), and the pane's
+        // page-of-20 is a different contract (#736 d).
+        let capture = capture_with(
+            &TakeoverArgs {
+                command: TakeoverCommand::Session(SessionArgs {
+                    verb: Some("list".to_string()),
+                    uuid: None,
+                    dry_run: false,
+                    force: false,
+                    limit: None,
+                    all_projects: false,
+                    root: Some(root),
+                }),
+            },
+            false,
+        );
 
         assert!(!capture.failed, "a listing succeeds: {capture:?}");
         for id in &ids {
@@ -1081,6 +1327,203 @@ mod tests {
             !capture.stdout.contains("more (omit --limit"),
             "with no --limit there is nothing to hold back: {}",
             capture.stdout.len()
+        );
+    }
+
+    /// #736 (d): the in-session pane narrows to the CURRENT project, holds one page, and says how
+    /// to widen — while the CLI view of the same tree still lists everything.
+    ///
+    /// Driven through [`emit_session_rows`] with the cwd passed IN, because [`session_list`] reads
+    /// the PROCESS's current directory and a test cannot set that for itself (the suite runs in
+    /// parallel, and `set_current_dir` is process-wide). The renderer is the whole of the behaviour
+    /// under test anyway: the two surfaces differ only by the `in_session` flag.
+    #[test]
+    fn the_in_session_pane_narrows_to_the_current_project_and_one_page() {
+        let home = Home::new();
+        let root = home.source_root();
+        let write = |slug: &str, cwd: &str, id: &str| {
+            let dir = root.join("projects").join(slug);
+            std::fs::create_dir_all(&dir).expect("create the slug directory");
+            std::fs::write(
+                dir.join(format!("{id}.jsonl")),
+                format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{}}}}"),
+            )
+            .expect("write a transcript");
+        };
+        // The operator's own project, with more rows than one page.
+        for n in 0..25 {
+            write("-work-mine", "/work/mine", &format!("mine-{n:02}"));
+        }
+        // A different operator project, and an automated one under a hidden component.
+        write("-work-other", "/work/other", "other-1");
+        for n in 0..40 {
+            write(
+                "-home-u--claude-mem-observer-sessions",
+                "/home/u/.claude-mem/observer-sessions",
+                &format!("obs-{n:02}"),
+            );
+        }
+
+        let entries = session::scan(&root);
+        let dest = home.dir.join("dest");
+        let current = std::path::Path::new("/work/mine");
+        let render = |in_session: bool, all_projects: bool, limit: Option<usize>| {
+            let mut streams = Streams::Buffered {
+                stdout: String::new(),
+                stderr: String::new(),
+                in_session: false,
+            };
+            emit_session_rows(
+                &entries,
+                &dest,
+                limit,
+                "",
+                Some(current),
+                in_session,
+                all_projects,
+                &mut streams,
+            );
+            let Streams::Buffered { stdout, .. } = streams else {
+                unreachable!("this test installs the buffered arm")
+            };
+            stdout
+        };
+
+        // Narrowed: this project's rows, one page, nothing from the other project or the
+        // automated one — but the collapsed count still accounts for what was held back.
+        let mine = render(true, false, None);
+        let row_count = mine.lines().filter(|l| l.contains("mine-")).count();
+        assert!(row_count > 0, "the current project's rows must be listed: {mine}");
+        assert!(
+            row_count <= IN_SESSION_PAGE,
+            "the pane holds one page ({IN_SESSION_PAGE}), got {row_count}: {mine}"
+        );
+        assert!(
+            mine.contains("more (pass --limit N"),
+            "a page must say how to see the rest: {mine}"
+        );
+        assert!(
+            !mine.contains("other-1"),
+            "another project's row must not appear while narrowed: {mine}"
+        );
+        assert!(
+            !mine.contains("obs-00"),
+            "an automated project's session must not appear while narrowed: {mine}"
+        );
+        assert!(
+            mine.contains("automated sessions"),
+            "the collapsed automated projects must still be accounted for: {mine}"
+        );
+
+        // --all-projects widens it: the other project appears, the automated one stays collapsed.
+        let wide = render(true, true, None);
+        assert!(
+            wide.contains("other-1"),
+            "--all-projects must reach another project: {wide}"
+        );
+        assert!(
+            !wide.contains("obs-00"),
+            "automated projects stay collapsed even widened: {wide}"
+        );
+
+        // The CLI view of the SAME tree is unchanged: every project, every row, no page.
+        let cli = render(false, false, None);
+        for id in ["other-1", "obs-00"] {
+            assert!(
+                cli.contains(id),
+                "the CLI lists {id}; narrowing is the pane's default, not the binary's: {cli}"
+            );
+        }
+        assert!(
+            !cli.contains("more (pass --limit N"),
+            "the CLI view never pages: {cli}"
+        );
+    }
+
+    /// #736 (d): the pane falls back to every operator project (and says so) when nothing is filed
+    /// under the current cwd, rather than showing an empty pane.
+    #[test]
+    fn the_in_session_pane_with_no_sessions_for_this_project_still_shows_something() {
+        let home = Home::new();
+        let root = home.source_root();
+        let dir = root.join("projects").join("-work-other");
+        std::fs::create_dir_all(&dir).expect("create the slug directory");
+        std::fs::write(
+            dir.join("other-1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/work/other\",\"message\":{}}",
+        )
+        .expect("write a transcript");
+
+        let entries = session::scan(&root);
+        let mut streams = Streams::Buffered {
+            stdout: String::new(),
+            stderr: String::new(),
+            in_session: false,
+        };
+        emit_session_rows(
+            &entries,
+            &home.dir.join("dest"),
+            None,
+            "",
+            Some(std::path::Path::new("/work/nothing-here")),
+            true,
+            false,
+            &mut streams,
+        );
+        let Streams::Buffered { stdout, .. } = streams else {
+            unreachable!("this test installs the buffered arm")
+        };
+        assert!(
+            stdout.contains("no sessions for this project"),
+            "an unmatched cwd must say so: {stdout}"
+        );
+        assert!(
+            stdout.contains("other-1"),
+            "and still show a reachable project rather than a dead end: {stdout}"
+        );
+    }
+
+    /// #736 (d): `--limit` is honoured across the whole listing, not per section.
+    ///
+    /// The operator saw `--limit 10` print ~20 rows because the cap was applied inside each
+    /// rendering section. Here one limit applies to the rows the caller asked for.
+    #[test]
+    fn a_limit_caps_the_rows_a_caller_asked_for() {
+        let home = Home::new();
+        let root = home.source_root();
+        let dir = root.join("projects").join("-work-mine");
+        std::fs::create_dir_all(&dir).expect("create the slug directory");
+        for n in 0..30 {
+            std::fs::write(
+                dir.join(format!("mine-{n:02}.jsonl")),
+                "{\"type\":\"user\",\"cwd\":\"/work/mine\",\"message\":{}}",
+            )
+            .expect("write a transcript");
+        }
+        let capped = capture_with(
+            &TakeoverArgs {
+                command: TakeoverCommand::Session(SessionArgs {
+                    verb: Some("list".to_string()),
+                    uuid: None,
+                    dry_run: false,
+                    force: false,
+                    limit: Some(5),
+                    all_projects: true,
+                    root: Some(root),
+                }),
+            },
+            true,
+        );
+        assert!(!capped.failed, "the listing succeeds: {capped:?}");
+        let rows = capped
+            .stdout
+            .lines()
+            .filter(|l| l.contains("mine-"))
+            .count();
+        assert!(
+            rows <= 5,
+            "--limit 5 must hold the listing to 5 rows, got {rows}: {}",
+            capped.stdout
         );
     }
 
