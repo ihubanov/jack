@@ -58,7 +58,19 @@ build_from_source() {
     src="${SAGE_SRC_DIR:-}"
     if [ -z "$src" ]; then
         command -v git >/dev/null 2>&1 || { echo "FAIL: git is required to fetch SAGE $sha" >&2; exit 1; }
-        src="$(mktemp -d)"
+        # #309: WHERE the clone lands is part of the BINARY. Go embeds source paths in the
+        # runtime symbol table and `-s -w` does not strip them, so a `mktemp -d` clone made two
+        # builds of the SAME pin differ — which makes the Go cache's central claim ("a warm hit
+        # produces the same output as a cold miss") uncheckable. SAGE_BUILD_ROOT gives CI a STABLE
+        # clone path, so a cold build and a warm build are byte-identical. Unset (the local
+        # default) keeps the throwaway temp dir.
+        if [ -n "${SAGE_BUILD_ROOT:-}" ]; then
+            src="$SAGE_BUILD_ROOT/src"
+            rm -rf "$src"
+            mkdir -p "$src"
+        else
+            src="$(mktemp -d)"
+        fi
         # shellcheck disable=SC2064
         trap "rm -rf '$src'" EXIT
         git clone -q "$(read_pin SAGE_UPSTREAM)" "$src" || { echo "FAIL: clone $(read_pin SAGE_UPSTREAM)" >&2; exit 1; }
@@ -73,10 +85,19 @@ build_from_source() {
     # so it builds in a plain golang image. The ldflags embed the PINNED tag + FULL sha into the
     # binary's own `version` output, so scripts/sage-pin-check.sh can confirm what it was built from
     # (upstream's goreleaser embeds only the SHORT commit; we embed the full sha).
-    local tag
+    local tag build_date
     tag="$(read_pin SAGE_TAG)"
+    # #309: the embedded build DATE must be deterministic for the same reason as the clone path.
+    # `$(date -u ...)` made every build differ, so "a warm cache hit yields the identical binary"
+    # could never be shown. The pinned commit's own committer date is stable for a given sha;
+    # SAGE_BUILD_DATE overrides it (and SAGE_SRC_DIR users can pass a value).
+    if [ -n "${SAGE_BUILD_DATE:-}" ]; then
+        build_date="$SAGE_BUILD_DATE"
+    else
+        build_date="$( (cd "$src" && git log -1 --format=%cI) 2>/dev/null || true)"
+    fi
     ( cd "$src" && CGO_ENABLED=0 go build \
-        -ldflags "-s -w -X main.version=$tag -X main.commit=$sha -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        -ldflags "-s -w -X main.version=$tag -X main.commit=$sha -X main.date=$build_date" \
         -o "$dest" ./cmd/sage-gui ) || { echo "FAIL: go build ./cmd/sage-gui" >&2; exit 1; }
 }
 
