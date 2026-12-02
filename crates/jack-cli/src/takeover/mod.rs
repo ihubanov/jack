@@ -463,9 +463,9 @@ const IN_SESSION_PAGE: usize = 20;
 #[must_use]
 fn is_automated_cwd(cwd: &Path) -> bool {
     cwd.components().any(|part| match part {
-        std::path::Component::Normal(name) => {
-            name.to_str().is_some_and(|s| s.len() > 1 && s.starts_with('.'))
-        }
+        std::path::Component::Normal(name) => name
+            .to_str()
+            .is_some_and(|s| s.len() > 1 && s.starts_with('.')),
         _ => false,
     })
 }
@@ -485,12 +485,7 @@ fn project_label(entry: &session::SessionEntry) -> String {
 }
 
 /// One session row, on its own line (#736 item c): the columns both surfaces draw.
-fn emit_row(
-    indent: &str,
-    entry: &session::SessionEntry,
-    home: &Path,
-    streams: &mut Streams,
-) {
+fn emit_row(indent: &str, entry: &session::SessionEntry, home: &Path, streams: &mut Streams) {
     let mut probe = entry.clone();
     // A summary read, not a full scan: a real tree holds thousands of transcripts (§3.2).
     let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
@@ -573,10 +568,7 @@ fn emit_session_rows(
     // #736 (d): one project row per slug, in newest-first order, classified by its newest session.
     let mut projects: Vec<(String, Option<PathBuf>)> = Vec::new();
     for entry in &rows {
-        if projects
-            .iter()
-            .any(|(slug, _)| slug == &entry.source_slug)
-        {
+        if projects.iter().any(|(slug, _)| slug == &entry.source_slug) {
             continue;
         }
         let mut probe = entry.clone();
@@ -1393,7 +1385,10 @@ mod tests {
         // automated one — but the collapsed count still accounts for what was held back.
         let mine = render(true, false, None);
         let row_count = mine.lines().filter(|l| l.contains("mine-")).count();
-        assert!(row_count > 0, "the current project's rows must be listed: {mine}");
+        assert!(
+            row_count > 0,
+            "the current project's rows must be listed: {mine}"
+        );
         assert!(
             row_count <= IN_SESSION_PAGE,
             "the pane holds one page ({IN_SESSION_PAGE}), got {row_count}: {mine}"
