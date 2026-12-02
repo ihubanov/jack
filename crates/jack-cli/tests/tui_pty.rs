@@ -16014,4 +16014,116 @@ fn gate124_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
     );
 
     sess.quit();
+/// GATE 125 (#738) — the `irc` theme is reachable from the SHIPPED binary through its switch.
+///
+/// MR 1904 review: the change added a switch (`JACK_THEME` / `ui.theme=irc`) with no test that
+/// drives the real binary. This forks `CARGO_BIN_EXE_jack` in a pty against a scripted stub model
+/// and asserts the theme's own shapes on the rendered grid — a nick-prefixed prompt, a
+/// nick-prefixed transcript line, and the classic status bar. The control case runs with the
+/// switch UNSET and pins the default theme, so the opt-in cannot become the default unnoticed.
+#[test]
+fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
+    let _serial = pty_lock();
+    const REPLY_738: &str = "T738_IRC_REPLY";
+
+    // --- the switch ON ---------------------------------------------------------------------
+    let base = serve_sse(REPLY_738);
+    let home = temp_home();
+    // `USER` names the nick: `ui.nick` is unset in this fresh home, so the launch falls back to
+    // the OS username, and pinning it keeps the assertion off the runner's own account. The empty
+    // `NO_COLOR` disarms an inherited one (an empty value means "unset"), and an inherited
+    // `JACK_THEME` is overridden rather than trusted.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    // The irc composer lead is `[zoe] > `, not `❯`, so the default boot wait (`composer_row_index`
+    // scans for the chevron) cannot be used here.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the irc prompt `[zoe] > ` never appeared under JACK_THEME=irc; grid:\n{}",
+        sess.grid_text()
+    );
+    // The switch must actually change the theme, not merely add a bar: the default chevron is gone.
+    assert!(
+        !sess.grid_text().contains('\u{276f}'),
+        "the default `❯` composer prompt was still drawn under JACK_THEME=irc; grid:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r"); // submit
+                      // The reply opens with `<jack> ` on its own row and the words hang under the blank indent of
+                      // the same width (the irc shape [`crate::irc::assistant_cont`] defines), so the nick line and
+                      // the body are asserted separately rather than as one row.
+    let turn_ok = sess.wait_until(|s| {
+        let g = s.grid_text();
+        g.contains("<jack>") && g.contains(REPLY_738)
+    });
+    assert!(
+        turn_ok,
+        "the answer never rendered under the irc `<jack> ` nick line; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The operator's own turn carries their nick, the classic client's shape.
+    assert!(
+        grid.contains("<zoe> hi"),
+        "the submitted turn was not drawn as `[hh:mm] <zoe> hi`; grid:\n{grid}"
+    );
+    // The status bar names the member pair — the operator on the channel, Jack as the other end.
+    let status = sess.status_row();
+    assert!(
+        status.contains("(+jack)"),
+        "the irc status bar's member field is missing from the last row: {status:?}\ngrid:\n{grid}"
+    );
+    assert!(
+        status.contains("[zoe(+jack)]"),
+        "the member pair is not bracketed as the bar's fields are: {status:?}"
+    );
+
+    // --- the switch UNSET (the control) ----------------------------------------------------
+    let base2 = serve_sse(REPLY_738);
+    let home2 = temp_home();
+    let sess2 = Session::start_full(
+        &base2,
+        &home2,
+        &[],
+        true,
+        &[("JACK_THEME", ""), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    assert!(
+        sess2.wait_until(|s| s.composer_row_index().is_some()),
+        "the default composer `❯` never appeared with the switch unset; grid:\n{}",
+        sess2.grid_text()
+    );
+    sess2.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess2.send(b"\r");
+    let default_ok = sess2.wait_until(|s| {
+        s.grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}{REPLY_738}"))
+    });
+    assert!(
+        default_ok,
+        "the unset run did not render the default gutter-shaped reply; grid:\n{}",
+        sess2.grid_text()
+    );
+    let grid2 = sess2.grid_text();
+    assert!(
+        grid2.contains(&format!("{USER_LABEL}hi")),
+        "the unset run did not keep the `operator@jack ❯ hi` user line; grid:\n{grid2}"
+    );
+    assert!(
+        !grid2.contains("(+jack)") && !grid2.contains("[zoe] > "),
+        "the irc shapes leaked into the unset run — the theme is not opt-in; grid:\n{grid2}"
+    );
 }
