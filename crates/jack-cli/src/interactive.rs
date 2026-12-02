@@ -1665,12 +1665,9 @@ pub async fn run_interactive(
             configured_nick.as_deref(),
             username.as_deref(),
         ));
-        // #738 / #737: the `irc` status bar's session label — the session's own `/rename` title
-        // when it has one, else the short id. Only the runner holds the plan id.
-        ui.set_session_label(jack_tui::irc::session_field(
-            name,
-            crate::interactive::short_id(&plan.id),
-        ));
+        // #737: the session label is set once the session and its history exist (below) -- at
+        // this point neither is open, so the recorded title and the first-ask fallback are not
+        // readable yet and naming the session here would pin it to the launch flag forever.
         ui.set_header(jack_tui::header_line(
             &model,
             &cwd_disp,
@@ -2223,6 +2220,20 @@ pub async fn run_interactive(
         },
         None => Vec::new(),
     };
+
+    // #737: which session this window is -- `<name> · <short id>`, on the header and (in its own
+    // shape) the `irc` bar. Set HERE because all three sources of a name exist only now: the
+    // transcript's recorded title, the restored history's first ask, and the plan id.
+    {
+        let sid = session
+            .as_ref()
+            .map(|s| s.lock_ok().id().to_string())
+            .unwrap_or_else(|| plan.id.clone());
+        let short = short_id(&sid).to_string();
+        let shown = session_display_name(name, session.as_ref(), &history);
+        ui.set_session_label(jack_tui::irc::session_field(Some(&shown), &short));
+        ui.set_session_display(format!("{shown} \u{b7} {short}"));
+    }
 
     // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
     // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
@@ -3223,6 +3234,27 @@ pub async fn run_interactive(
                                             {
                                                 session = Some(new_session);
                                                 history = new_history;
+                                                // #737: say which session this window is typing
+                                                // into NOW, not the one it left.
+                                                let shown = session_display_name(
+                                                    name,
+                                                    session.as_ref(),
+                                                    &history,
+                                                );
+                                                let short = short_id(
+                                                    &session
+                                                        .as_ref()
+                                                        .map(|s| s.lock_ok().id().to_string())
+                                                        .unwrap_or_default(),
+                                                )
+                                                .to_string();
+                                                ui.set_session_label(jack_tui::irc::session_field(
+                                                    Some(&shown),
+                                                    &short,
+                                                ));
+                                                ui.set_session_display(format!(
+                                                    "{shown} \u{b7} {short}"
+                                                ));
                                             }
                                         }
                                         // Refused, never guessed: a name that matches nothing
@@ -3290,6 +3322,22 @@ pub async fn run_interactive(
                                                 session.lock_ok().record_custom_title(arg);
                                             match renamed {
                                                 Ok(()) => {
+                                                    // #737: the surfaces follow the new name at
+                                                    // once -- seeing which session this is, is the
+                                                    // whole point of the command.
+                                                    let short = short_id(
+                                                        &session.lock_ok().id().to_string(),
+                                                    )
+                                                    .to_string();
+                                                    ui.set_session_label(
+                                                        jack_tui::irc::session_field(
+                                                            Some(arg),
+                                                            &short,
+                                                        ),
+                                                    );
+                                                    ui.set_session_display(format!(
+                                                        "{arg} \u{b7} {short}"
+                                                    ));
                                                     ui.emit(UiEvent::Notice {
                                                         level: jack_tui::NoticeLevel::Info,
                                                         message: format!(
@@ -3310,6 +3358,28 @@ pub async fn run_interactive(
                                         }
                                     }
                                 }
+                                None
+                            }
+                            // #737: `/status` answers "which session is this, exactly?" with the
+                            // two facts the header cannot fit: the FULL id and the transcript
+                            // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
+                            // token to `<id>`, which would defeat the whole point of asking.
+                            "status" => {
+                                let sid = session
+                                    .as_ref()
+                                    .map(|s| s.lock_ok().id().to_string())
+                                    .unwrap_or_else(|| plan.id.clone());
+                                let path = match session.as_ref() {
+                                    Some(s) => s.lock_ok().path().display().to_string(),
+                                    None => store.transcript_path(&plan.id).display().to_string(),
+                                };
+                                let shown = session_display_name(name, session.as_ref(), &history);
+                                ui.emit(UiEvent::Report {
+                                    text: format!(
+                                        "session: {shown}\nid: {sid}\ntranscript: {path}"
+                                    ),
+                                })
+                                .await;
                                 None
                             }
                             _ => {
@@ -3367,6 +3437,23 @@ pub async fn run_interactive(
                         content: vec![ContentBlock::Text { text: text.clone() }],
                         is_meta: false,
                     });
+
+                    // #737: the name may have just become resolvable. A fresh session has no
+                    // title and no history at launch, so the header said `(unnamed)`; the FIRST
+                    // ask is the third precedence rung, and this is the instant it exists. Re-run
+                    // the same resolver and repaint -- it returns the explicit `--name` or the
+                    // recorded title unchanged when either exists, so this can only ever fill a
+                    // blank, never overwrite an operator's name.
+                    {
+                        let label = session_display_name(name, session.as_ref(), &history);
+                        let sid = session
+                            .as_ref()
+                            .map(|s| s.lock_ok().id().to_string())
+                            .unwrap_or_else(|| plan.id.clone());
+                        let short = short_id(&sid).to_string();
+                        ui.set_session_label(jack_tui::irc::session_field(Some(&label), &short));
+                        ui.set_session_display(format!("{label} \u{b7} {short}"));
+                    }
                     // #611 Stage 2: the root goal, seeded from the FIRST prompt this session was
                     // given — RFC #609 §2 makes the goal the task prompt, and on this path the
                     // operator is the one who supplies it, so this is the earliest instant one
@@ -4928,6 +5015,67 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// #737: the display name of the session this terminal is in.
+///
+/// Precedence, highest first, exactly as the issue states it:
+///   1. the explicit `--name` (the fleet identity, #142) — the operator typed it, so it wins;
+///   2. the session's RECORDED title, which is what `/rename` persists (`custom-title`), and what
+///      a resumed or imported session already carries;
+///   3. a short summary of the FIRST REAL user message — short, because this is one row.
+///
+///   4. `(unnamed)` — so the field is never silently blank when nothing names it.
+///
+///
+/// `is_meta` messages are skipped for (3): they are the folded reports, resume notes and recalled
+/// memory attachments the engine injects (`Message::is_meta`), and naming a session after one
+/// would label it with text the operator never said.
+fn session_display_name(
+    launch_name: Option<&str>,
+    session: Option<&Arc<Mutex<Session>>>,
+    history: &[Message],
+) -> String {
+    // 1. the launch identity.
+    if let Some(name) = launch_name.map(str::trim).filter(|n| !n.is_empty()) {
+        return name.to_string();
+    }
+    // 2. the recorded title. Read through the same accessor `/rename` writes, so the two can
+    // never disagree about what this session is called.
+    if let Some(session) = session {
+        // Bind the read before trimming: `custom_title` returns an owned `Option<String>`, so the
+        // guard is released here rather than held over the branch below.
+        let recorded = session.lock_ok().custom_title().ok().flatten();
+        if let Some(recorded) = recorded {
+            let recorded = recorded.trim();
+            if !recorded.is_empty() {
+                return recorded.to_string();
+            }
+        }
+    }
+    // 3. the first thing the operator said. One row: long enough to read, short enough to sit
+    // beside a cwd and a branch on the header line.
+    const MAX: usize = 40;
+    for message in history {
+        if message.role != Role::User || message.is_meta {
+            continue;
+        }
+        for block in &message.content {
+            if let ContentBlock::Text { text } = block {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if line.is_empty() {
+                    continue;
+                }
+                return if line.chars().count() <= MAX {
+                    line
+                } else {
+                    let cut: String = line.chars().take(MAX - 1).collect();
+                    format!("{cut}\u{2026}")
+                };
+            }
+        }
+    }
+    "(unnamed)".to_string()
+}
+
 /// The label the switch notice uses for the session that is being LEFT (#693): its `/rename`
 /// title when it has one, else its short id. Never the bare full uuid — see [`short_id`].
 fn current_session_label(session: Option<&Arc<Mutex<Session>>>, plan_id: &str) -> String {
@@ -6279,6 +6427,75 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #737: which name the header shows for this session, in the issue's precedence order.
+    ///
+    /// The recorded title needs a transcript on disk, so it is witnessed by
+    /// `gate126_rename_names_the_session_in_the_header_and_status_shows_the_full_id`; what this
+    /// pins is the rest of the ladder — the launch flag beating everything, the first REAL user
+    /// message as the fallback, a meta message being skipped rather than becoming a name, and the
+    /// one-row cap.
+    #[test]
+    fn the_session_name_follows_the_documented_precedence() {
+        let ask = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            is_meta: false,
+        };
+
+        // 1. The launch flag wins over anything the history would say -- it is the identity the
+        //    operator typed on the command line.
+        let history = vec![ask("a question about the parser")];
+        assert_eq!(
+            session_display_name(Some("jack-core"), None, &history),
+            "jack-core"
+        );
+        // A blank flag is not a name.
+        assert_eq!(
+            session_display_name(Some("   "), None, &history),
+            "a question about the parser"
+        );
+
+        // 2. No session and no flag: the first user message, whitespace-collapsed so a
+        //    multi-line paste still occupies one row.
+        assert_eq!(
+            session_display_name(None, None, &[ask("  fix the\n\n  flaky   gate  ")]),
+            "fix the flaky gate"
+        );
+
+        // 3. A META message is never the operator's ask (folded report, resume note, recalled
+        //    memory) and must not name the session; the first real ask after it does.
+        let mut folded = ask("<recalled-memory>history</recalled-memory>");
+        folded.is_meta = true;
+        assert_eq!(
+            session_display_name(None, None, &[folded, ask("the real question")]),
+            "the real question"
+        );
+        // An assistant message is not an ask either.
+        let reply = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "a reply".to_string(),
+            }],
+            is_meta: false,
+        };
+        assert_eq!(
+            session_display_name(None, None, &[reply, ask("the ask")]),
+            "the ask"
+        );
+
+        // 4. Nothing names it, so it says so -- #737's own fourth fallback, never a blank field.
+        assert_eq!(session_display_name(None, None, &[]), "(unnamed)");
+
+        // 5. The cap keeps the field to one row; the marker proves it was cut, not truncated
+        //    silently to look like a complete title.
+        let long = "x".repeat(120);
+        let shown = session_display_name(None, None, &[ask(&long)]);
+        assert_eq!(shown.chars().count(), 40, "capped to one row: {shown:?}");
+        assert!(shown.ends_with('\u{2026}'), "the cut is marked: {shown:?}");
+    }
 
     /// #693: the argument of `/resume <id>` and `/rename <name>`.
     ///

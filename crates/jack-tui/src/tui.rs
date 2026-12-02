@@ -1077,6 +1077,11 @@ pub struct TuiUi<B: Backend> {
     /// #738: the session's own label for the `irc` status bar — `<name>·<short id>`, else the
     /// short id alone. Pushed by the runner, which is the only code that knows the plan id.
     session_label: Mutex<String>,
+    /// #737: which session this window is, in the shape the HEADER wants --
+    /// `<name> · <short id>`. Separate from [`Self::session_label`] because the `irc` bar packs
+    /// its field without spaces (`[<name>·<short id>]`), which is #738's observed form. Empty
+    /// until the runner resolves a name, so a renderer with no session draws no segment.
+    session_display: Mutex<String>,
     /// #738: the model id the `irc` status bar names in its `[<model short>]` field. The header
     /// carries it inside a composed string; the bar needs just the id, so it is pushed separately
     /// rather than parsed back out.
@@ -1354,6 +1359,7 @@ impl<B: Backend> TuiUi<B> {
             theme: Mutex::new(Theme::dark()),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             session_label: Mutex::new(String::new()),
+            session_display: Mutex::new(String::new()),
             model: Mutex::new(String::new()),
             last_lag_ms: Mutex::new(None),
             markdown_cache: Mutex::new(MarkdownCache::default()),
@@ -1616,6 +1622,14 @@ impl<B: Backend> TuiUi<B> {
     /// The runner supplies it because only the runner holds the session plan.
     pub fn set_session_label(&self, label: impl Into<String>) {
         *self.session_label.lock().unwrap() = label.into();
+        self.draw();
+    }
+
+    /// #737: set the header's session segment — `<name> · <short id>`. A no-op on `irc`, whose
+    /// status bar already carries the same fact in its own shape, so a caller may set both
+    /// unconditionally and neither theme prints it twice.
+    pub fn set_session_display(&self, display: impl Into<String>) {
+        *self.session_display.lock().unwrap() = display.into();
         self.draw();
     }
 
@@ -5329,10 +5343,39 @@ impl<B: Backend> TuiUi<B> {
                 View::Main => *self.folded_history.lock().unwrap(),
                 View::Agent(_) => 0,
             };
-            let mut header_spans = vec![Span::styled(
-                header,
-                Style::default().fg(theme.resolve(Token::Hint)),
-            )];
+            // #737: which session this window is. The operator could not tell one conversation
+            // from another -- worst right after `/resume` -- because the header named the model,
+            // the cwd and the branch but never the session itself.
+            //
+            // Placed directly after the leading `jack` segment, NOT appended: the row clips at the
+            // right edge, and appending to a long cwd was measured dropping the id's last digit
+            // (`0b66ef3` for `0b66ef30`) -- so the one field the issue says must ALWAYS be visible
+            // would be the first to disappear. The `irc` theme draws this in its own status bar
+            // instead (below), so adding it here too would print it twice; every other theme has
+            // no such field, and this row is the one that is always drawn. The label is empty
+            // until the runner resolves it, so a renderer with no session (the scripted test seam)
+            // paints exactly as it did before.
+            let session_field = if theme.is_irc() {
+                String::new()
+            } else {
+                self.session_display.lock().unwrap().clone()
+            };
+            let hint = Style::default().fg(theme.resolve(Token::Hint));
+            let mut header_spans = if session_field.is_empty() {
+                vec![Span::styled(header, hint)]
+            } else {
+                // `jack · <session> · model · cwd · branch`
+                match header.split_once(" \u{b7} ") {
+                    Some((lead, rest)) => vec![
+                        Span::styled(lead.to_string(), hint),
+                        Span::styled(format!(" \u{b7} {session_field} \u{b7} {rest}"), hint),
+                    ],
+                    None => vec![Span::styled(
+                        format!("{header} \u{b7} {session_field}"),
+                        hint,
+                    )],
+                }
+            };
             if folded > 0 {
                 header_spans.push(Span::styled(
                     folded_history_label(folded),

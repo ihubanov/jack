@@ -74,6 +74,12 @@ pub const COMMANDS: &[Command] = &[
         name: "/rename",
         description: "name this session, for /resume and the window title",
     },
+    // #737: the full identity of the session this terminal is in — the whole id and the
+    // transcript path, which the one-row header cannot carry.
+    Command {
+        name: "/status",
+        description: "show this session's full id and transcript path",
+    },
     Command {
         name: "/quit",
         description: "end the session",
