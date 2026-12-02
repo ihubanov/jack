@@ -2818,6 +2818,26 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #745: erase the whole terminal and repaint the frame from scratch.
+    ///
+    /// This is the `ctrl+l` action's renderer half, and the repair path for a screen a foreign
+    /// writer has painted over. `Terminal::clear` is the same call the constructor makes for its
+    /// first frame: it drops ratatui's previous buffer, so the next `draw` emits every cell
+    /// instead of diffing against a buffer that still believes the old content is on screen. A
+    /// stray write — a tool that opened `/dev/tty`, a child that echoed an escape sequence, a
+    /// notice printed while the TUI owned the display (#746) — therefore cannot survive it.
+    ///
+    /// The paint is NOT skipped when the frame looks unchanged: the whole point is that what is on
+    /// the terminal and what the renderer believes are on the terminal have diverged, and only a
+    /// full repaint reconciles them.
+    pub fn redraw_screen(&self) {
+        {
+            let mut terminal = self.terminal.lock().unwrap();
+            let _ = terminal.clear();
+        }
+        self.draw();
+    }
+
     /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
     ///
     /// Returns the `PermissionDecision` when the key resolves the dialog (confirm/cancel),

@@ -471,6 +471,145 @@ static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// chain the restore hook onto itself and recurse.
 static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// #745 (2): the id of the tool call the turn thread announced most recently, so the key reader's
+/// raw-mode self-heal can NAME the command that knocked the pane out of raw mode.
+///
+/// A file-private static rather than a field threaded through the reader: [`spawn_key_reader`] is
+/// spawned exactly once per process (from `run_interactive`), and `LiveObserver` — the only
+/// writer — lives in this same file, so the static's scope is the session's scope and no new
+/// channel or parameter is invented for one diagnostic string. The id is written on `tool_call`
+/// and never cleared: the damage is usually observed AFTER the command has returned, so keeping the
+/// last id is what makes the log line answer "which command was it?" rather than "nothing ran".
+static LAST_TOOL_CALL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// #745 (2): is the terminal the key reader reads from ACTUALLY in raw mode?
+///
+/// Deliberately not `crossterm::terminal::is_raw_mode_enabled()`. On unix that answers from
+/// crossterm's own static (`TERMINAL_MODE_PRIOR_RAW_MODE`) and never asks the tty, so a child
+/// process that reconfigured the operator's terminal — precisely the #745 defect — leaves it
+/// answering `true`; and `enable_raw_mode()` early-returns while that static is `Some`. A heal
+/// built on that pair therefore does nothing in exactly the case it exists for. The question is
+/// about the TERMIOS, so it is asked there: raw mode is `ECHO` and `ICANON` both cleared, which is
+/// what `cfmakeraw` (and so crossterm's own enable) does.
+///
+/// `None` when there is no tty to ask — a redirected or headless run. The caller must then leave
+/// raw mode alone: there is no line discipline to protect and nothing to restore.
+#[cfg(unix)]
+fn tty_raw_state() -> Option<bool> {
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `tcgetattr` on stdin reads a kernel-owned struct into a local, and touches no other
+    // state. A failure means stdin is not a tty (ENOTTY) or is gone, which is the `None` case.
+    let rc = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut tio) };
+    if rc != 0 {
+        return None;
+    }
+    Some(tio.c_lflag & (libc::ECHO | libc::ICANON) == 0)
+}
+
+/// Windows has no termios to read, so the question is crossterm's to answer — and there `None`
+/// (a failed query) is the "do not touch it" answer, the same as a missing tty on unix.
+#[cfg(windows)]
+fn tty_raw_state() -> Option<bool> {
+    crossterm::terminal::is_raw_mode_enabled().ok()
+}
+
+/// #745 (2): re-assert raw mode before a key read, and log the restore beside the tool call that
+/// preceded it.
+///
+/// ## Why this exists on top of #745's `setsid` fix
+///
+/// The primary fix (`apply_own_session`, `jack-tools/src/bash.rs`) detaches a command from the
+/// TUI's controlling terminal, so `/dev/tty` fails and no child can reconfigure the pane. That
+/// closes the reported path, and it does not close every path: the terminal is a shared resource,
+/// the detach is unix-only, and a single call that still reaches the tty would leave the operator's
+/// pane in canonical mode for the rest of the session — Enter making a newline, `Ctrl-L` echoing
+/// `^L`. This is the cheap, always-on backstop for the residue: the reader owns the terminal while
+/// the session runs, so it can take it back.
+///
+/// ## The guard: only while the terminal is OURS
+///
+/// [`SCREEN_TAKEN`] is the session's own answer to "do we still own the terminal". A restore
+/// (signal, panic hook, `Drop`) swaps it to `false`, and from that moment re-asserting raw mode
+/// would be *undoing the restore* the session is trying to perform — which would break #557's
+/// guarantee, and its pty gate, where the reader keeps running after the panic hook has restored.
+/// So the heal is armed only while the screen is taken: an exit path is never fought.
+///
+/// ## One report per knock-out, not one per tick
+///
+/// The reader polls every [`INPUT_TICK`] (~20 Hz), so a heal that reports on every pass would flood
+/// the debug log whenever the terminal genuinely cannot be taken back (a hung pty, a tty whose
+/// credential was revoked). `reported_failure` is the reader's cell: the first FAILED heal is
+/// reported, the rest are silent until a heal succeeds — which re-arms it, so the next knock-out is
+/// reported too. A SUCCESSFUL heal always reports, because each one is a distinct event.
+fn ensure_raw_mode(reported_failure: &mut bool) {
+    // The ordinary case by a wide margin: the terminal is raw, or there is no terminal to ask.
+    // Both mean "nothing to do", and neither writes anything.
+    if tty_raw_state() != Some(false) {
+        return;
+    }
+    // #557: an exit path has given the terminal back. Restoring it again is the opposite of a heal.
+    if !SCREEN_TAKEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if reassert_raw_mode() {
+        *reported_failure = false;
+        // The blame line. The wording is #745's own ("terminal left raw mode, restored"), so the
+        // issue's phrase is what an operator greps for and what a pty gate can assert on. A
+        // command that reconfigures the tty is a tool call by construction, so the most recent
+        // call is the attribution; it is read AFTER the command returned as often as not, which is
+        // why the id is kept rather than cleared on finish. A poisoned lock means some other
+        // thread panicked mid-write — report `unknown` rather than lose the fact.
+        let call = match LAST_TOOL_CALL.lock() {
+            Ok(id) => id.clone().unwrap_or_else(|| "unknown".to_string()),
+            Err(_) => "unknown".to_string(),
+        };
+        jack_provider::debug::log(&format!(
+            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call})"
+        ));
+    } else if !*reported_failure {
+        *reported_failure = true;
+        jack_provider::debug::log(
+            "jack-tty-heal: the terminal was NOT in raw mode before a key read, and raw mode could \
+             not be re-asserted — keys will be delivered in canonical mode until it is",
+        );
+    }
+}
+
+/// Put the terminal back into raw mode, and report whether it worked.
+///
+/// **Unix does it surgically, not through crossterm's `disable_raw_mode`/`enable_raw_mode` pair.**
+/// That pair looks like the obvious call and is wrong here twice over: the disable writes the
+/// pre-launch mode back first, so a keystroke landing in the window between the two calls is read
+/// by a CANONICAL line discipline — the same "Enter makes a newline" the heal exists to undo — and
+/// the pair drives crossterm's private `TERMINAL_MODE_PRIOR_RAW_MODE` static, whose saved
+/// pre-launch mode every #557 restore path depends on. The surgery touches neither: `cfmakeraw` on
+/// a copy of the CURRENT termios is precisely what crossterm's own `enable_raw_mode` does
+/// (`crossterm/src/terminal/sys/unix.rs`), so the resulting flags cannot drift from what `Screen`
+/// set up at launch, while the saved pre-launch mode stays valid for a later `disable`.
+#[cfg(unix)]
+fn reassert_raw_mode() -> bool {
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: all three calls act on a local `termios` and on stdin's own descriptor, and none of
+    // them allocates or touches process-wide state. `cfmakeraw` is what crossterm itself calls to
+    // define raw mode, so the flag set this writes is the one `Screen::enter` established.
+    unsafe {
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) != 0 {
+            return false;
+        }
+        libc::cfmakeraw(&mut tio);
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio) == 0
+    }
+}
+
+/// Windows has no termios to edit and no controlling-terminal poison to dodge on this path, so the
+/// library pair IS the right call there: crossterm's Windows raw mode is a console-mode write with
+/// no saved state to corrupt.
+#[cfg(windows)]
+fn reassert_raw_mode() -> bool {
+    crossterm::terminal::disable_raw_mode().is_ok()
+        && crossterm::terminal::enable_raw_mode().is_ok()
+}
+
 /// Give the terminal back **before the process dies of a panic** (#557).
 ///
 /// A panic is an exit path like any other, and it is the one where `Drop` cannot be relied on: a
@@ -894,6 +1033,23 @@ pub async fn run_interactive(
     //    (#436 p8082). While this flag is set those lines wait for the transcript status path at
     //    the top of the loop below; the guard restores the ordinary screen on every exit path.
     crate::sage_node::set_screen_owned(true);
+    // #746: the same rule for every OTHER layer that writes mid-turn. `set_screen_owned` made the
+    // reranker hold its line; this hands the built-in MCP layer (and anything else that raises a
+    // session notice while the pane is live) a path to the transcript instead of the tty. The
+    // installed sink answers `false` when the transcript is gone, so a notice raised during
+    // teardown still reaches stderr rather than vanishing.
+    //
+    // Installed FIRST-WINS and process-wide, so it is exactly the window in which the renderer
+    // owns the screen — a headless `-p` run never installs one and keeps its stderr lines.
+    {
+        let sink_ui = Arc::clone(&ui);
+        crate::notice_sink::install(Arc::new(move |message: &str| {
+            // `push_notice` is the synchronous, renderer-owned path: a tool call runs on the
+            // turn's own thread and must not wait on the UI channel to be told its note landed.
+            sink_ui.push_notice(message);
+            true
+        }));
+    }
     struct ScreenOwned;
     impl Drop for ScreenOwned {
         fn drop(&mut self) {
@@ -1919,8 +2075,11 @@ pub async fn run_interactive(
     );
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Same announcement as the `-p` driver, at the same moment, for the same reason.
+    //
+    // #746: the screen is already owned here (the renderer attached above), so stderr would paint
+    // this over the composer row and leave it there.
     if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
-        eprintln!("reasoning agent: {problem}");
+        crate::notice_sink::emit(&format!("reasoning agent: {problem}"));
     }
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
@@ -2141,10 +2300,14 @@ pub async fn run_interactive(
             match &peer_journal {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
-                        eprintln!("error: peer journal: {err}");
+                        // #746: this runs on the inbox thread at an arbitrary moment, including
+                        // mid-turn. It never owns the renderer, so it must not write the tty.
+                        crate::notice_sink::emit(&format!("error: peer journal: {err}"));
                     }
                 }
-                None => eprintln!("error: peer journal: no transcript to write the message to"),
+                None => crate::notice_sink::emit(
+                    "error: peer journal: no transcript to write the message to",
+                ),
             }
             peer_queue
                 .lock_ok()
@@ -2219,6 +2382,9 @@ pub async fn run_interactive(
     let block_ui = Arc::clone(&ui);
     // #178: the key reader says so when a herdr envelope arrives with an unrecoverable body.
     let json_ui = Arc::clone(&ui);
+    // #745: `ctrl+l`'s renderer handle — a full clear-and-repaint, so the key reader can throw away
+    // a frame a foreign writer corrupted.
+    let json_redraw = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
@@ -2466,6 +2632,11 @@ pub async fn run_interactive(
         // #178: say so when a herdr envelope's body is unrecoverable, rather than submitting
         // mangled JSON. `push_notice` is the synchronous path reachable from this thread.
         move |message| json_ui.push_notice(message),
+        // #745: `ctrl+l` — the renderer half. `redraw_screen` drops ratatui's cached buffer and
+        // repaints every cell, so a stray write (a tool that reached `/dev/tty`, a notice printed
+        // while the pane was live) cannot survive it. The reader has already re-asserted raw mode
+        // by the time this runs, so the operator's next keystroke is interpreted again.
+        move || json_redraw.redraw_screen(),
     );
     // #513: the reader thread now owns the tty. Everything from the first paint to here — the
     // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
@@ -3199,7 +3370,9 @@ pub async fn run_interactive(
                     }
                     if let Some(session) = session.as_ref() {
                         if let Err(err) = session.lock_ok().record_prompt(&text) {
-                            eprintln!("error: session: {err}");
+                            // #746: this runs with the pane live, between the operator's prompt and
+                            // the model call. stderr here lands in the composer row and stays.
+                            crate::notice_sink::emit(&format!("error: session: {err}"));
                         }
                     }
                 }
@@ -3602,7 +3775,8 @@ pub async fn run_interactive(
                 if let Some(h) = file_history.as_ref() {
                     let turn = h.current_turn();
                     if let Err(err) = h.end_turn(turn) {
-                        eprintln!("error: file-history: {err}");
+                        // #746: turn boundary, pane still live.
+                        crate::notice_sink::emit(&format!("error: file-history: {err}"));
                     }
                     scan_turn = Some(turn);
                 }
@@ -3685,15 +3859,20 @@ pub async fn run_interactive(
                             let mut session = session.lock_ok();
                             match session.history() {
                                 Ok(disk) => history = disk,
-                                Err(err) => eprintln!("error: session: {err}"),
+                                // #746: the pane is live here too — stderr would land in the
+                                // composer row, so every session-write failure below goes to the
+                                // transcript instead.
+                                Err(err) => {
+                                    crate::notice_sink::emit(&format!("error: session: {err}"))
+                                }
                             }
                             if let Err(err) = session.record_message(&cancelled) {
-                                eprintln!("error: session: {err}");
+                                crate::notice_sink::emit(&format!("error: session: {err}"));
                             }
                             // #306 S1: an autonomous relay has no user prompt to record.
                             if !autonomous {
                                 if let Err(err) = session.record_last_prompt(&text) {
-                                    eprintln!("error: session: {err}");
+                                    crate::notice_sink::emit(&format!("error: session: {err}"));
                                 }
                             }
                         }
@@ -3726,7 +3905,9 @@ pub async fn run_interactive(
                             );
                             for message in &result.messages[from..] {
                                 if let Err(err) = session.record_message(message) {
-                                    eprintln!("error: session: {err}");
+                                    // #746: the turn just finished and the pane is still live —
+                                    // this is exactly the write that used to land on the composer.
+                                    crate::notice_sink::emit(&format!("error: session: {err}"));
                                 }
                             }
                             // #306 S1: an autonomous relay has no user prompt to record.
@@ -3734,7 +3915,7 @@ pub async fn run_interactive(
                                 if let Err(err) =
                                     session.record_last_prompt_with_detail(&text, detail.as_deref())
                                 {
-                                    eprintln!("error: session: {err}");
+                                    crate::notice_sink::emit(&format!("error: session: {err}"));
                                 }
                             }
                         }
@@ -3804,7 +3985,10 @@ pub async fn run_interactive(
                                     .lock_ok()
                                     .record_last_prompt_with_detail(&text, Some(&detail))
                                 {
-                                    eprintln!("error: session: {record_err}");
+                                    // #746: the failed turn's report path — pane live.
+                                    crate::notice_sink::emit(&format!(
+                                        "error: session: {record_err}"
+                                    ));
                                 }
                             }
                         }
@@ -3833,7 +4017,8 @@ pub async fn run_interactive(
                 if let (Some(h), Some(turn)) = (file_history.as_ref(), scan_turn) {
                     let external = crate::git::external_changes(&cwd);
                     if let Err(err) = h.note_external(turn, external) {
-                        eprintln!("error: file-history: {err}");
+                        // #746: same boundary as `end_turn` above, pane still live.
+                        crate::notice_sink::emit(&format!("error: file-history: {err}"));
                     }
                 }
             }
@@ -4512,6 +4697,12 @@ impl jack_core::TurnObserver for LiveObserver {
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
         // #388: record the call identity for the hook payload BEFORE the gate runs.
         jack_core::TurnObserver::tool_call(&self.hooks, call_id, name, input);
+        // #745 (2): publish the id the key reader's raw-mode heal names in its log line. A poisoned
+        // lock is ignored rather than unwrapped: this is a diagnostic breadcrumb, and it must never
+        // be the thing that fails a turn.
+        if let Ok(mut last) = LAST_TOOL_CALL.lock() {
+            *last = Some(call_id.to_string());
+        }
         self.send(UiEvent::ToolCallRequested {
             turn: self.turn,
             call_id: call_id.to_string(),
@@ -4570,7 +4761,9 @@ impl jack_core::TurnObserver for LiveObserver {
         }
         for message in &messages[start..] {
             if let Err(err) = session.record_message(message) {
-                eprintln!("error: session: {err}");
+                // #746: the journal seam runs on the TURN thread between tool rounds — the most
+                // reliably mid-turn moment there is, and the one #746 names.
+                crate::notice_sink::emit(&format!("error: session: {err}"));
             }
         }
         journal.written.store(messages.len(), Ordering::SeqCst);
@@ -5138,10 +5331,13 @@ impl PermissionEngine for UiEngine {
 ///   `Ctrl-C` double-press all resolve to the one `InputEvent::Quit`.
 ///
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
-/// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
-/// restore races process exit.
+/// this thread starts, restored on exit incl. signals); this thread must not *give it back*, or the
+/// restore races process exit. It does RE-ASSERT it, which is the one direction that cannot race a
+/// restore: [`ensure_raw_mode`] is gated on [`SCREEN_TAKEN`], the same at-most-once flag every
+/// restore path swaps, so a heal can never run after an exit path has taken the terminal back
+/// (#745).
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, P, N, J>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, P, N, J, RD>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -5175,6 +5371,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     // never have its stale row addressed by a stop.
     background_selected: N,
     on_notice: J,
+    // #745: the renderer half of `ctrl+l` — erase the terminal and repaint from scratch. A separate
+    // callback from `on_edit`/`on_scroll` because it is not a state change the reader can express as
+    // text or a scroll command: it is a request to throw away ratatui's cached buffer.
+    on_redraw: RD,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -5200,6 +5400,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     P: Fn(isize) + Send + 'static,
     N: Fn() -> Option<jack_tui::BackgroundTaskRow> + Send + 'static,
     J: Fn(&str) + Send + 'static,
+    RD: Fn() + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -5224,6 +5425,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     let panic_thread = std::env::var_os("JACK_TUI_TEST_PANIC_THREAD").is_some();
     std::thread::spawn(move || {
         let mut panic_injected = !panic_thread;
+        // #745 (2): whether a FAILED raw-mode heal has already been reported. See
+        // [`ensure_raw_mode`] — the first failure is logged, the rest stay silent until a heal
+        // succeeds, so a terminal that genuinely cannot be taken back does not flood the log at
+        // the reader's tick rate.
+        let mut raw_heal_reported = false;
         let mut composer = jack_tui::Composer::new();
         // T-15: the session-local paste store. A large paste is kept HERE, out of the editable
         // buffer, which shows only `[pasted #<id>, <N> lines]`; the blob is expanded back on submit.
@@ -5281,6 +5487,13 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
             }
         };
         loop {
+            // #745 (2): re-assert raw mode BEFORE the read, not after a misbehaving one. A pane
+            // left in canonical mode delivers Enter as a newline rather than a submit, so the loop
+            // must not depend on a key ever arriving to notice: whoever knocked the terminal out of
+            // raw mode may have also stopped the keys that would have revealed it. The check is one
+            // `tcgetattr` on the ordinary path and writes nothing; see [`ensure_raw_mode`] for the
+            // guard that keeps it from fighting an exit path's restore.
+            ensure_raw_mode(&mut raw_heal_reported);
             // #718: POLL, then read — never block on `read()` alone. See `INPUT_TICK`: a literal
             // burst can leave the terminal holding unread bytes while the blocking read sleeps, and
             // the operator's Enter is the last of them. Re-testing the descriptor every tick means
@@ -5495,6 +5708,17 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                         // renderer owns the row range, so the reader just asks it to flip; the
                         // reasoning already in the transcript is rewritten in place.
                         Some(ComposerKey::ToggleThinking) => on_thinking(),
+                        // #745: `ctrl+l` — the conventional redraw chord, and the one recovery key
+                        // the screen never had (`tui.rs` cleared the terminal once at startup and
+                        // never again). It does BOTH halves in one press: the reader re-asserts raw
+                        // mode from the thread that can heal without racing a #557 restore (see
+                        // `ensure_raw_mode`), then asks the renderer to erase and repaint. Erasing
+                        // alone would leave a pane knocked out of raw mode still uninterpreted,
+                        // which is why the two are one key and not two.
+                        Some(ComposerKey::Redraw) => {
+                            let _ = reassert_raw_mode();
+                            on_redraw();
+                        }
                         // #319: `ctrl+g` opens the last finished tool card's full output in a
                         // pager; the renderer owns the view, the reader only asks it to flip.
                         Some(ComposerKey::ToggleCardPager) => on_card_pager(),

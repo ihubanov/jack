@@ -116,6 +116,11 @@ mod startup_overlap;
 // live launches share it, so gated with them, not with the terminal.
 #[cfg(feature = "live-transport")]
 mod monitor_relay;
+// #746: where a session notice raised below the launcher goes — the transcript when the TUI owns
+// the screen, stderr otherwise. Gated with the live launches because only they install a sink; an
+// ungated module would be dead code in the default build under `-D warnings`.
+#[cfg(feature = "live-transport")]
+mod notice_sink;
 // The `mcp` subcommand (#170, S8). Gated with `turn` because `mcp list` spawns stdio servers and
 // runs the real handshake through the MCP client, which is a `live-transport` dependency.
 #[cfg(feature = "live-transport")]

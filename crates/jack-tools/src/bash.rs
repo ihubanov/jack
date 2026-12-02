@@ -70,8 +70,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -231,6 +229,41 @@ pub(crate) fn apply_scratch_tmpdir(cmd: &mut Command, dir: Option<&Path>) {
     };
     for var in SCRATCH_TMPDIR_VARS {
         cmd.env(var, dir);
+    }
+}
+
+/// #745: start the child in its **own session**, so it has no controlling terminal.
+///
+/// The reported defect: a command a tool ran (an `ssh`/`sudo` prompt, or anything calling
+/// `tcsetattr`) reconfigured the tty the TUI owns, leaving it in canonical mode. Enter then made a
+/// newline instead of submitting, `Ctrl-L` echoed `^L`, and an injected prompt sat unsubmitted.
+///
+/// `process_group(0)` alone is NOT enough, which is why this exists: it moves the child into a new
+/// process GROUP but the child keeps the tty as its **controlling terminal**, so `open("/dev/tty")`
+/// still succeeds and any program that prompts reconfigures the pane. `setsid(2)` creates a new
+/// session with no controlling terminal, so `/dev/tty` fails and a program that must prompt fails
+/// fast (the `ssh` case is answered by `BatchMode`) instead of knocking the TUI out of raw mode.
+///
+/// It is `setsid` rather than `process_group(0)` followed by `setsid`: `setsid` fails with `EPERM`
+/// when the caller is already a process-group leader, which `process_group(0)` makes it, so the
+/// two cannot be combined. `setsid` also leaves the child as the leader of a new process group
+/// whose id IS its pid — the same invariant [`kill_group`] and [`track_group`] rely on, so killing
+/// a timed-out command's group is unchanged.
+#[cfg(unix)]
+pub(crate) fn apply_own_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe, which is
+    // what the between-fork-and-exec contract requires. It cannot fail for a freshly forked child:
+    // a child inherits its parent's pgid and its own pid differs from it, so it is not already a
+    // group leader. A failure is still reported rather than ignored, so a spawn never silently
+    // proceeds with the tty attached.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -979,8 +1012,14 @@ fn spawn_background(
     // #604: the job's temp dir is the session scratch tree too — a background command writes just
     // as much as a foreground one does.
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
-    // Its own process group, so the job's whole tree is addressable when it ends.
-    spawn.process_group(0);
+    // #745: its own SESSION — which subsumes the own-process-group this used to do (#431/#396):
+    // `setsid` leaves the shell as leader of a fresh group whose id is its pid, so the job is still
+    // addressable by group when it ends, AND the shell no longer holds the TUI's controlling
+    // terminal, so nothing it runs can reconfigure the operator's tty. Replacing `process_group(0)`
+    // rather than adding to it is required: that call makes the child a group leader, after which
+    // `setsid` fails with EPERM.
+    #[cfg(unix)]
+    apply_own_session(&mut spawn);
     let sandbox_note = match spec {
         Some(spec) => match apply_confinement(&mut spawn, spec) {
             Ok(note) => Some(note),
@@ -1189,10 +1228,15 @@ fn run(
     // #604: the temp dir an agent's command writes to is the session's scratch tree, set on the
     // child before the confinement hooks arm below.
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
-    // #396: its own process group, so a timeout or an exit can kill the descendants too — the
-    // direct shell is not the only process a `cmd &` line leaves behind.
+    // #745: its own SESSION, which subsumes the own-process-group this used to be (#396). A
+    // timeout or an exit still kills the descendants, because `setsid` leaves the shell as leader
+    // of a fresh group whose id is its pid — and unlike a bare `process_group(0)` it also detaches
+    // the child from the TUI's controlling terminal, so a command that prompts (or merely calls
+    // `tcsetattr`) can no longer knock the operator's pane out of raw mode. The two calls cannot
+    // be combined: `process_group(0)` makes the child a group leader, and `setsid` then fails
+    // EPERM.
     #[cfg(unix)]
-    spawn.process_group(0);
+    apply_own_session(&mut spawn);
     // #428: confiscate the child HERE — between the process-group call and the exec. `apply` only
     // arms pre-exec hooks on `cmd`; the confinement itself happens in the child after fork, so the
     // layers act on the shell before `-c` runs anything. With confinement off `spec` is `None` and

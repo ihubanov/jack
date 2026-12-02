@@ -475,13 +475,15 @@ impl Tool for MonitorTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Its own process group, so the timeout kill takes the script's descendants too — the
-        // same reason `Bash` does it.
+        // #745: its own SESSION, so the timeout kill still takes the script's descendants — the
+        // same reason `Bash` does it — AND the script holds no controlling terminal. A watch
+        // command is a tool command like any other: without `setsid` it kept the TUI's tty as its
+        // ctty, so a script that prompts or merely calls `tcsetattr` knocked the operator's pane
+        // out of raw mode. `setsid` leaves the child as leader of a new group whose id is its pid,
+        // which is exactly what `track_group` and the group kill below need, so the kill path is
+        // unchanged.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command_builder.process_group(0);
-        }
+        crate::bash::apply_own_session(&mut command_builder);
         // #604: a monitor script is a tool process, so its temp dir is the session's scratch tree.
         // Same helper `Bash` uses, for the same reason `confinement_from_process` above is shared:
         // the two must never be able to disagree about what this session runs under.

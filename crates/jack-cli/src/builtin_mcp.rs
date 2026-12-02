@@ -49,6 +49,14 @@ use jack_provider::ToolDefinition;
 use jack_tools::Tool as _;
 use serde_json::Value;
 
+/// #746: every notice this module raises goes through the session-notice seam rather than straight
+/// to stderr. The defect it fixes: the first Squire call `eprintln!`-ed its install notice while
+/// the TUI owned the terminal, and the renderer parks the cursor in the composer row — so the
+/// sentence was painted into the operator's input box, as if they had typed it. It could not be
+/// cleared either: ratatui repaints only cells whose BUFFER value changed, and the buffer never held
+/// those bytes. See [`crate::notice_sink`] for why the sink is process-wide and synchronous.
+use crate::notice_sink::emit as emit_notice;
+
 /// The built-in server's name; also the `mcpServers` key a user config overrides.
 pub(crate) const SQUIRE: &str = "squire";
 
@@ -85,10 +93,12 @@ pub(crate) fn resolved_pin() -> Option<String> {
         return Some(raw.to_string());
     }
     if !raw.is_empty() {
-        eprintln!(
+        // #746: reachable mid-turn — `spec_and_version` calls this on the first call of a session,
+        // which is after the renderer took the screen.
+        emit_notice(&format!(
             "warning: {VERSION_ENV}=`{raw}` is not an x.y.z release; ignoring it and launching \
              {SQUIRE_PACKAGE}@{SQUIRE_TAG}"
-        );
+        ));
     }
     None
 }
@@ -480,7 +490,12 @@ impl Lazy {
                 if floats {
                     // Every install of a new release looks like a hang for its first minute, so
                     // the notice is owed only to the launch that can actually install.
-                    eprintln!("{}", install_notice(&spec));
+                    //
+                    // #746: this is the exact call that painted over the composer row. It is the
+                    // first Squire call of a session, so it lands with the TUI already drawing —
+                    // `emit_notice` hands the line to the renderer as a transcript note whenever
+                    // one is installed, and keeps the stderr write for headless runs.
+                    emit_notice(&install_notice(&spec));
                 }
                 let mut session = self.connect_with(spec.clone(), &name).await;
                 // #315: which release actually came up. A pin names itself; a floating tag does
@@ -500,10 +515,11 @@ impl Lazy {
                 if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
                         let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
-                        eprintln!(
+                        // #746: mid-turn, like the install notice above — same surface.
+                        emit_notice(&format!(
                             "warning: Squire {SQUIRE_TAG} did not start; retrying the last \
                              version that worked ({fallback})"
-                        );
+                        ));
                         session = self.connect_with(fallback_spec, &name).await;
                         if session.is_ok() {
                             // The last-good file already names `fallback`, so it is left alone.

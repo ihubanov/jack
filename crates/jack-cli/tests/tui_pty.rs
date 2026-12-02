@@ -16129,3 +16129,235 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
         "the irc shapes leaked into the unset run — the theme is not opt-in; grid:\n{grid2}"
     );
 }
+
+// -----------------------------------------------------------------------------------------------
+// #745 / #746 — THE TTY IS OURS. Three gates on the shipped binary, each driving the real risk
+// through a real pty. The reported failure was an operator session found with the pane in
+// `icanon`/`echo`/`isig`: Enter made a newline instead of submitting, `Ctrl-L` echoed `^L`, and an
+// injected prompt sat unsubmitted. The gates below are the three halves of the repair — a tool can
+// no longer take the terminal away, the operator can take it back, and the layer below the launcher
+// no longer paints on it.
+
+/// `ECHO` and `ICANON` both cleared — the whole of what "raw mode" means to the key reader.
+///
+/// Asserted on the pty's own termios rather than on an echo of a typed byte, because the defect is
+/// a LINE-DISCIPLINE change: an echo proves some byte came back, which a canonical tty does too (it
+/// just buffers it until a newline).
+fn is_raw(lflag: libc::tcflag_t) -> bool {
+    lflag & (libc::ECHO | libc::ICANON) == 0
+}
+
+/// GATE 745a — a tool command that runs `stty sane` against its tty cannot break Enter-submits.
+///
+/// The reported chain, in one command: a tool runs something that calls `tcsetattr` on the
+/// terminal the TUI owns (the operator's `ssh`/`sudo` case, and any `stty`), the pane drops out of
+/// raw mode, and from then on `Enter` is a newline — the prompt the operator types is never
+/// submitted, because the key reader never sees it as `Enter` at all.
+///
+/// The command under test is `stty sane < /dev/tty`: it names the tty EXPLICITLY, so it is exactly
+/// the "a child that opens `/dev/tty`" path and not the captured-stdout path. Before the fix the
+/// child held the TUI's tty as its **controlling terminal**, so that open succeeded and `stty sane`
+/// rewrote the operator's line discipline. The fix puts the child in its own session (`setsid`), so
+/// `/dev/tty` has no controlling terminal to resolve to and the open fails — nothing is rewritten.
+///
+/// Three assertions, in the order the operator would experience the failure:
+///   (a) the tool turn completes at all (the call did not wedge on a missing tty);
+///   (b) the pty is STILL raw afterwards — the direct measurement of the defect;
+///   (c) a fresh `Enter` still SUBMITS (a new turn renders), which is the operator-visible symptom.
+/// (b) alone would pass on a machine where `/dev/tty` happened to be unusable for another reason;
+/// (c) is what proves the session is still drivable. On the pre-fix binary (b) and (c) both fail.
+#[test]
+fn gate126_a_tool_command_that_runs_stty_sane_cannot_break_enter_submits() {
+    let _serial = pty_lock();
+    let home = private_home("745-stty");
+    // Connection order: the prompt → the Bash call; the tool result → turn 1's answer; the second
+    // prompt → turn 2's answer. Distinct bodies, so neither assertion can be satisfied by the
+    // other turn's frame.
+    let base = serve_seq(vec![
+        tool_use_turn_body(
+            "call_745_stty",
+            "Bash",
+            &serde_json::json!({ "command": "stty sane < /dev/tty" }).to_string(),
+        ),
+        text_turn_body("STTY_745_TURN1_DONE"),
+        text_turn_body("STTY_745_TURN2_DONE"),
+    ]);
+    let sess = boot_accept(&base, &home, &[], &[]);
+    sess.submit_prompt("run stty against the terminal");
+    // (a) The turn finishes: the command ran and reported, rather than blocking on a tty read.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STTY_745_TURN1_DONE")),
+        "the Bash turn never completed after `stty sane < /dev/tty` (#745):\n{}",
+        sess.grid_text()
+    );
+    // (b) The line discipline is unchanged.
+    let (_, lflag) = sess
+        .line_flags()
+        .expect("the pty's termios is readable after the tool turn");
+    witness(&format!("745-stty: lflag after the tool turn = {lflag:#x}"));
+    assert!(
+        is_raw(lflag),
+        "a tool command knocked the operator's pane out of raw mode (#745): after \
+         `stty sane < /dev/tty` the pty reports lflag={lflag:#x} with ECHO/ICANON set. The child \
+         reached the tty the TUI owns, which is the reported defect."
+    );
+    // (c) The session is still drivable — the symptom the operator saw, measured directly.
+    sess.submit_prompt("second prompt after the tool");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STTY_745_TURN2_DONE")),
+        "Enter no longer submits after a tool command touched the tty (#745) — the typed prompt \
+         sat unsubmitted, which is the reported symptom:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 745b — `Ctrl-L` repaints a stray write away.
+///
+/// The operator's half of the repair. #440 gave the frame a clear on the lines that ALREADY repaint,
+/// but a session whose screen is garbled has no key that forces one — `tui.rs` cleared the terminal
+/// once at startup and never again, so an operator staring at residue had nothing to press.
+///
+/// This drives the chord the way an operator does: park a token on the rule row above the composer
+/// from OUTSIDE the renderer (a `CUP` + text, exactly what a stray writer emits), then press
+/// `Ctrl-L`. The token must be gone. The frame is asserted to have repainted by the token's
+/// disappearance itself; nothing waits on a clock.
+///
+/// The idle case is the one that matters: with no turn running, the ONLY thing that repaints is the
+/// key. If `Ctrl-L` resolved to nothing — the pre-fix state, where `keymap.rs` had no `CTRL_L` row
+/// and the raw fall-through swallowed an unbound ctrl letter — the token stays on screen and the
+/// gate fails.
+#[test]
+fn gate127_ctrl_l_repaints_a_stray_write_away() {
+    let _serial = pty_lock();
+    let home = private_home("745-redraw");
+    let sess = boot_accept(&serve_sse("ok"), &home, &[], &[]);
+    let rule_row = sess
+        .composer_row_index()
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    let stray = stray_cup(rule_row, "GARBLE745TOKEN");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE745TOKEN"),
+        "the simulated stray write did not land on the rule row, so this gate cannot measure the \
+         repaint:\n{}",
+        sess.grid_text()
+    );
+    // The chord, not a typed character: `0x0c` is `Ctrl-L`, the redraw binding.
+    sess.send(&[0x0c]);
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("GARBLE745TOKEN")),
+        "`Ctrl-L` did not repaint the screen (#745) — the stray write survived the redraw chord, so \
+         an operator with a garbled pane has no recovery:\n{}",
+        sess.grid_text()
+    );
+    // Raw mode is re-asserted in the same press, so the session is still drivable afterwards. This
+    // is the "erase alone is not enough" half: a pane knocked out of raw mode must come back
+    // interpreted, not merely blank.
+    let (_, lflag) = sess.line_flags().expect("termios readable after Ctrl-L");
+    assert!(
+        is_raw(lflag),
+        "`Ctrl-L` left the pane out of raw mode (#745): lflag={lflag:#x}"
+    );
+    sess.submit_prompt("still drivable after the redraw");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(USER_LABEL)),
+        "the session was not drivable after `Ctrl-L` (#745):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// Write `body` as an executable script at `path` (the fake `node`/`npx` the Squire gate needs).
+fn write_executable(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, body).expect("write the fake tool");
+    let mut perms = std::fs::metadata(path)
+        .expect("stat the fake tool")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).expect("chmod the fake tool");
+}
+
+/// GATE 746 — the first Squire call leaves the composer row clean.
+///
+/// The reported defect: `builtin_mcp.rs` `eprintln!`-ed its install notice while the TUI owned the
+/// screen. The renderer parks the cursor in the composer row, so the sentence was painted INTO the
+/// operator's input box as if they had typed it — and it could not be cleared, because ratatui
+/// repaints only cells whose buffer value changed and the buffer never held those bytes.
+///
+/// The launch is made to run through `npx` without touching the network: a fake `npx` that exits
+/// immediately sits first on `PATH`, and a fake `node` answers the version floor. So the install
+/// notice is raised (it is emitted BEFORE the connect) and the connect then fails fast — the gate
+/// never installs anything.
+///
+/// Two assertions, and BOTH are needed:
+///   (a) the notice was NOT dropped — it reached the transcript. A sink that silently swallowed it
+///       would pass a composer-only check while losing the operator's explanation of a slow start;
+///   (b) the composer row does NOT carry it. That is the defect, measured where the operator saw
+///       it. On the pre-fix binary the sentence is on the composer row and (b) fails.
+#[test]
+fn gate128_the_first_squire_call_leaves_the_composer_row_clean() {
+    let _serial = pty_lock();
+    let home = private_home("746-squire");
+    // A launch that "floats" (runs through `npx`) but completes at once, so the notice fires and
+    // nothing is downloaded.
+    let bin = home.join("fake-bin");
+    std::fs::create_dir_all(&bin).expect("fake bin dir");
+    write_executable(&bin.join("node"), "#!/bin/sh\necho v22.12.0\n");
+    write_executable(&bin.join("npx"), "#!/bin/sh\nexit 1\n");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // The Squire family is surfaced eagerly (`JACK_EAGER_TOOLS`), so the scripted model can call
+    // `mcp__squire__select_platform` on its FIRST request. That keeps the gate about the notice and
+    // not about the deferred loader: a `find_tools` round trip would add a second model request and
+    // a second chance for the gate to measure the wrong thing.
+    let base = serve_seq(vec![
+        tool_use_turn_body(
+            "call_746_squire",
+            "mcp__squire__select_platform",
+            &serde_json::json!({ "platform": "chrome" }).to_string(),
+        ),
+        text_turn_body("SQUIRE_746_DONE"),
+    ]);
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            ("PATH", path.as_str()),
+            ("JACK_SQUIRE_VERSION", "9.9.9"),
+            ("JACK_EAGER_TOOLS", "mcp__squire__*"),
+        ],
+        &[],
+    );
+    sess.submit_prompt("open a browser with squire");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SQUIRE_746_DONE")),
+        "the turn never finished after the first Squire call (#746):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    let composer = sess.composer_row();
+    witness(&format!(
+        "746-squire: composer_row={composer:?} notice_on_screen={}",
+        grid.contains("installing Squire")
+    ));
+    // (b) THE DEFECT: the notice line painted into the operator's input box.
+    assert!(
+        !composer.contains("installing Squire"),
+        "the Squire install notice was painted into the composer row (#746) — the operator's input \
+         box reads as if they typed it, and ratatui can never clear it (the cell was never in the \
+         buffer). composer row = {composer:?}\ngrid:\n{grid}"
+    );
+    // (a) The notice was ROUTED, not dropped.
+    assert!(
+        grid.contains("installing Squire"),
+        "the Squire install notice never reached the transcript (#746) — a dropped notice is worse \
+         than an ugly one, because the operator loses the explanation for a slow first call:\n{grid}"
+    );
+    sess.quit();
+}
