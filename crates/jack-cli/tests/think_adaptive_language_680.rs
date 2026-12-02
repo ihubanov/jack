@@ -31,8 +31,6 @@ const PROMPT: &str = "read the file and tell me what changed";
 /// of any marker — a steer that suppressed the deliverable would fail every arm here, not pass one.
 const ANSWER: &str = "ANSWER-680-LEVER-B: done, one round of tool work and this answer.";
 
-
-
 /// How long any single held run may take before the test fails loudly. Deliberately far above the
 /// ceiling so a wedged run is reported as a hang rather than read as a missing marker.
 const RUN_DEADLINE: Duration = Duration::from_secs(180);
@@ -297,7 +295,10 @@ fn run_arm(label: &str, think: Option<&str>, language: Option<&str>, session: &s
         std::fs::create_dir_all(&dir).expect("project settings dir");
         std::fs::write(
             dir.join("settings.json"),
-            format!("{{\"language\":{}}}", serde_json::to_string(lang).expect("language JSON")),
+            format!(
+                "{{\"language\":{}}}",
+                serde_json::to_string(lang).expect("language JSON")
+            ),
         )
         .expect("write the language setting");
     }
