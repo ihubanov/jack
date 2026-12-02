@@ -1819,6 +1819,10 @@
           "path": "crates/jack-context/src/budget.rs"
         },
         {
+          "name": "JACK_PEER_SOCKET_DIRS",
+          "path": "crates/jack-peer/src/registry.rs"
+        },
+        {
           "name": "JACK_PERMISSION_MODE",
           "path": "crates/jack-core/src/session.rs"
         },
