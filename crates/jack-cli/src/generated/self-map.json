@@ -1386,6 +1386,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_JUDGE_COLD_TIMEOUT_MS",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_JUDGE_DEADLINE_MS",
           "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
