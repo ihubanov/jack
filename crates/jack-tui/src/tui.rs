@@ -5355,10 +5355,18 @@ impl<B: Backend> TuiUi<B> {
             // no such field, and this row is the one that is always drawn. The label is empty
             // until the runner resolves it, so a renderer with no session (the scripted test seam)
             // paints exactly as it did before.
-            let session_field = if theme.is_irc() {
-                String::new()
-            } else {
-                self.session_display.lock().unwrap().clone()
+            //
+            // Main view only, for the same reason `folded` above is: an agent view draws the
+            // AGENT's header, and splicing the session's name into it is both wrong (that row
+            // describes which child is running, not which conversation is open) and costly — the
+            // insert is ` \u{b7} <name> \u{b7} <short id> \u{b7} `, ~40 columns, which pushed the
+            // agent row's own tail past the right-edge clip: `\u{b7} running` painted as
+            // `\u{b7} runnin`, and the #387 gates that assert a live child says `running` went red.
+            // The agent header is bounded by its own content; the session field belongs to the
+            // session header alone.
+            let session_field = match &view {
+                View::Main if !theme.is_irc() => self.session_display.lock().unwrap().clone(),
+                _ => String::new(),
             };
             let hint = Style::default().fg(theme.resolve(Token::Hint));
             let mut header_spans = if session_field.is_empty() {

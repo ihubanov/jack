@@ -16522,8 +16522,14 @@ fn gate130_the_header_names_the_session_and_status_prints_the_whole_identity() {
             || grid.contains(&format!("session: {NAME_737} ")),
         "`/status` did not name the renamed session; grid:\n{grid}"
     );
+    // The path is longer than the pane, so the renderer wraps it MID-TOKEN: CI showed
+    // `...1a8377039ebd.j` ending one row and `sonl` starting the next. A `contains` on the raw
+    // grid therefore cannot see `<id>.jsonl` even though the product printed it correctly, so the
+    // assertion runs on the grid with all whitespace removed — which rejoins a token the wrapper
+    // split, and is the only shape in which a wrapped path is contiguous again.
+    let flat: String = grid.split_whitespace().collect();
     assert!(
-        grid.contains(&format!("{id}.jsonl")),
+        flat.contains(&format!("{id}.jsonl")),
         "`/status` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
     );
 }
