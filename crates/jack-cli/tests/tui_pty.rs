@@ -16014,6 +16014,8 @@ fn gate124_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
     );
 
     sess.quit();
+}
+
 /// GATE 125 (#738) — the `irc` theme is reachable from the SHIPPED binary through its switch.
 ///
 /// MR 1904 review: the change added a switch (`JACK_THEME` / `ui.theme=irc`) with no test that
