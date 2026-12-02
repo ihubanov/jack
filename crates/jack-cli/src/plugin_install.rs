@@ -39,19 +39,24 @@ fn installed_path(home: &Path) -> PathBuf {
     plugins_dir(home).join("installed.json")
 }
 
-/// The plugin roots the lockfile resolves to (#160 §2), for a session to load.
+/// The plugin roots the lockfile resolves to (#160 §2, #741), for a session to load.
 ///
 /// `--plugin-dir` is the session-scoped, record-free input (`plugin-load-path.md` §2.4); this is the
 /// other half: an install is only useful if a session can load it, so the pins are appended as
 /// roots. A pin whose directory is gone is skipped rather than failing the launch — the load path
 /// treats an unreadable root as contributing nothing (§3.3), and a stale pin must not break every
 /// later session.
+///
+/// **Only an ENABLED pin is a root** (#741). Install is inert by contract (spec §7): the payload is
+/// bytes on disk until `plugin enable` says so. Handing an un-enabled pin to a session would spawn
+/// its `.mcp.json` commands and fire its hooks, which is exactly the consent §7 withholds.
 pub fn installed_roots(store: &Store) -> Vec<PathBuf> {
     let Ok(installed) = store.installed() else {
         return Vec::new();
     };
     installed
         .values()
+        .filter(|entry| entry.enabled)
         .map(|entry| plugins_dir(&store.home).join(&entry.install_path))
         .filter(|root| root.is_dir())
         .collect()
@@ -95,6 +100,63 @@ pub struct InstalledPlugin {
     pub install_path: String,
     /// When it was pinned, rendered by [`plugin_interop::iso_utc`].
     pub installed_at: String,
+    /// Whether the operator has ENABLED the plugin (#741; spec §7/§8 — install is inert).
+    ///
+    /// An install records `false`: the bytes are copied and pinned and nothing from the payload
+    /// runs. `plugin enable` is the explicit consent that flips this, and it is the only thing that
+    /// puts the plugin's root in front of a session. A pin written **before** this field existed
+    /// reads as `true` — those pins came from a build whose only load rule was "every pin is a
+    /// root", so reading them as disabled would silently un-load a plugin that already worked.
+    pub enabled: bool,
+}
+
+/// Resolve an argument to exactly one lockfile key (#160 §2), or refuse naming the candidates.
+///
+/// Shared by every verb that addresses an existing pin (`uninstall`, `update`, `enable`, `disable`):
+/// one resolver means a name that resolves for one verb cannot resolve differently for another, and
+/// an ambiguous name refuses the same way in all four.
+fn resolve_key(
+    installed: &BTreeMap<String, InstalledPlugin>,
+    request: &Request,
+) -> Result<String, String> {
+    if let Some(source) = &request.source {
+        return Ok(format!("{}@{source}", request.name));
+    }
+    let matches: Vec<&String> = installed
+        .keys()
+        .filter(|key| key.starts_with(&format!("{}@", request.name)))
+        .collect();
+    match matches.len() {
+        0 => {
+            let present: Vec<&String> = installed.keys().collect();
+            Err(format!(
+                "`{}` is not installed{}",
+                request.name,
+                if present.is_empty() {
+                    " — `jack plugin list` shows everything that is".to_string()
+                } else {
+                    format!(
+                        " (installed: {})",
+                        present
+                            .iter()
+                            .map(|k| k.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            ))
+        }
+        1 => Ok(matches[0].clone()),
+        _ => Err(format!(
+            "`{}` is installed from more than one source; name one: {}",
+            request.name,
+            matches
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// The lockfile key: `<name>@<source-id>` (#160 §2).
@@ -217,6 +279,12 @@ impl Store {
                     digest,
                     install_path,
                     installed_at: field("installed_at").unwrap_or_default(),
+                    // Absent means a pin from before #741, when every pin was a root: keep it
+                    // loading rather than silently disabling a plugin the operator was using.
+                    enabled: entry
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
                 },
             );
         }
@@ -263,6 +331,7 @@ impl Store {
                     "digest": entry.digest,
                     "install_path": entry.install_path,
                     "installed_at": entry.installed_at,
+                    "enabled": entry.enabled,
                 }),
             );
         }
@@ -587,12 +656,127 @@ fn now_stamp() -> String {
     plugin_interop::iso_utc(std::time::SystemTime::now())
 }
 
+/// `plugin install <dir>` — install one plugin from a local directory (#741).
+///
+/// The operator's own complaint was that the only working path was the repeatable `--plugin-dir`
+/// launch flag, so nothing persisted across sessions. A directory install records the same pin the
+/// marketplace path does, and [`installed_roots`] turns that pin into a session root — so the plugin
+/// loads on every later session with no flag at all.
+///
+/// The `source` half of the lockfile key is the literal `local`, which is not a subscribed
+/// marketplace id and cannot collide with one unless an operator names a source `local`; a collision
+/// would surface as "already installed", never as a silent overwrite.
+fn install_from_dir(store: &Store, dir: &Path) -> Result<String, String> {
+    let manifest = plugin_interop::read_manifest(dir)
+        .map_err(|err| format!("{} is not a plugin root: {err}", dir.display()))?;
+    let name = manifest.name;
+    // A local directory has no catalog to carry a version and no commit to pin to, so the manifest
+    // is the only rung left. `local` is the honest last resort: it names where the payload came
+    // from rather than inventing a semver the source never declared.
+    let version =
+        match plugin_interop::resolve_version(&name, None, manifest.version.as_deref(), None) {
+            Ok(version) => version,
+            Err(_) => "local".to_string(),
+        };
+    let source = "local".to_string();
+    let digest = payload_digest(dir)?;
+
+    let key = lockfile_key(&name, &source);
+    let mut installed = store.installed()?;
+    if installed.contains_key(&key) {
+        return Err(format!(
+            "`{key}` is already installed; use `jack plugin update {key}` to move its pin"
+        ));
+    }
+
+    let relative = cache_relative(&source, &name, &version);
+    let target = plugins_dir(&store.home).join(&relative);
+    if target.exists() {
+        std::fs::remove_dir_all(&target)
+            .map_err(|err| format!("cannot clear {}: {err}", target.display()))?;
+    }
+    copy_payload(dir, &target)?;
+
+    installed.insert(
+        key.clone(),
+        InstalledPlugin {
+            name: name.clone(),
+            source: source.clone(),
+            version: version.clone(),
+            digest: digest.clone(),
+            install_path: relative,
+            installed_at: now_stamp(),
+            // #741 / spec §7: install is inert. Nothing from the payload runs until `plugin enable`.
+            enabled: false,
+        },
+    );
+    store.write_installed(&installed)?;
+    Ok(format!(
+        "installed {key} {version} ({} files, {digest}) from {}",
+        payload_files(&target).map(|files| files.len()).unwrap_or(0),
+        dir.display()
+    ))
+}
+
+/// `plugin install <dir|name>[@<source-id>]` plus the compatibility report (#741, requirement 3).
+///
+/// The report is built from the payload the install just **landed in the cache**, not from the
+/// source: those are the bytes a session will actually read, so a report built anywhere else could
+/// describe a tree that no longer exists. It is appended to the install message, which keeps the
+/// install a single atomic-looking output: one verb, one thing the operator has to read.
+///
+/// A report failure is never allowed to fail the install — the bytes and the pin are already
+/// committed by the time it runs, and reporting is advisory (§7's "parsed, not fired"). Losing a
+/// warning is strictly better than telling the operator their successful install failed.
+pub fn install_with_report(store: &Store, raw: &str) -> Result<String, String> {
+    let message = install(store, raw)?;
+    // Resolve the root this install just wrote, preferring the directory form (where the argument
+    // IS the root) and falling back to the manifest name for a marketplace install.
+    let root = {
+        let as_path = Path::new(raw);
+        if as_path.is_dir() {
+            Some(as_path.to_path_buf())
+        } else {
+            parse_request(raw).ok().and_then(|request| {
+                store.installed().ok().and_then(|installed| {
+                    resolve_key(&installed, &request)
+                        .ok()
+                        .and_then(|key| installed.get(&key).cloned())
+                        .map(|entry| plugins_dir(&store.home).join(&entry.install_path))
+                })
+            })
+        }
+    };
+    let Some(root) = root.filter(|root| root.is_dir()) else {
+        return Ok(message);
+    };
+    let report = crate::plugin_report::report(&root);
+    let mut out = message;
+    out.push('\n');
+    out.push_str(&format!("{} compatibility:\n", report.plugin));
+    out.push_str(&report.render());
+    // Spec §7/§8: an install is inert, so the one thing the operator must know is how to change that.
+    out.push_str(&format!(
+        "\ninstalled but NOT enabled — run `jack plugin enable {}` to load it in a session",
+        report.plugin
+    ));
+    Ok(out)
+}
+
 /// `plugin install <name>[@<source-id>]` (#160 §3).
 ///
 /// Writes the payload, then the pin. That order is the contract: a crash between the two leaves an
 /// unreferenced cache directory, which is inert; the reverse would leave a pin pointing at bytes that
 /// do not exist.
+///
+/// #741: an argument that names an existing directory is a LOCAL install ([`install_from_dir`]),
+/// which is what makes `jack plugin install ./some-plugin` work and what `takeover plugins` drives.
+/// The check is on the filesystem rather than on a flag so the two spellings cannot disagree.
 pub fn install(store: &Store, raw: &str) -> Result<String, String> {
+    let as_path = Path::new(raw);
+    if as_path.is_dir() {
+        return install_from_dir(store, as_path);
+    }
     let request = parse_request(raw)?;
     let sources = store.sources()?;
     let prepared = prepare(&request, &sources)?;
@@ -626,6 +810,8 @@ pub fn install(store: &Store, raw: &str) -> Result<String, String> {
             digest: prepared.digest.clone(),
             install_path: relative,
             installed_at: now_stamp(),
+            // #741 / spec §7: install is inert. Nothing from the payload runs until `plugin enable`.
+            enabled: false,
         },
     );
     store.write_installed(&installed)?;
@@ -646,52 +832,22 @@ pub fn install(store: &Store, raw: &str) -> Result<String, String> {
 pub fn uninstall(store: &Store, raw: &str) -> Result<String, String> {
     let request = parse_request(raw)?;
     let mut installed = store.installed()?;
-    let key = match &request.source {
-        Some(source) => format!("{}@{source}", request.name),
-        None => {
-            let matches: Vec<&String> = installed
-                .keys()
-                .filter(|key| key.starts_with(&format!("{}@", request.name)))
-                .collect();
-            match matches.len() {
-                0 => {
-                    let present: Vec<&String> = installed.keys().collect();
-                    return Err(format!(
-                        "`{}` is not installed{}",
-                        request.name,
-                        if present.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                " (installed: {})",
-                                present
-                                    .iter()
-                                    .map(|k| k.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        }
-                    ));
-                }
-                1 => matches[0].clone(),
-                _ => {
-                    return Err(format!(
-                        "`{}` is installed from more than one source; name one: {}",
-                        request.name,
-                        matches
-                            .iter()
-                            .map(|k| k.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                }
-            }
-        }
-    };
+    let key = resolve_key(&installed, &request)?;
     let entry = installed
         .get(&key)
         .ok_or_else(|| format!("`{key}` is not installed"))?
         .clone();
+
+    // lockfile spec §5: deleting the files of a plugin whose hooks are still enabled would leave an
+    // enabled entry pointing at vanished bytes. Refusing converts that latent failure into a clear
+    // instruction. Before #741 there was no enable state to gate on; now there is.
+    if entry.enabled {
+        return Err(format!(
+            "`{key}` is enabled; run `jack plugin disable {}` first — deleting the files of a \
+             plugin whose hooks still fire would leave an enabled entry pointing at nothing",
+            entry.name
+        ));
+    }
 
     // #160 §5: all versions of that plugin, not only the pinned one.
     let plugin_dir = cache_root(&store.home)
@@ -726,30 +882,7 @@ pub fn update(store: &Store, raw: &str) -> Result<String, String> {
     let request = parse_request(raw)?;
     let sources = store.sources()?;
     let mut installed = store.installed()?;
-    let key = match &request.source {
-        Some(source) => format!("{}@{source}", request.name),
-        None => {
-            let matches: Vec<&String> = installed
-                .keys()
-                .filter(|key| key.starts_with(&format!("{}@", request.name)))
-                .collect();
-            match matches.len() {
-                0 => return Err(format!("`{}` is not installed", request.name)),
-                1 => matches[0].clone(),
-                _ => {
-                    return Err(format!(
-                        "`{}` is installed from more than one source; name one: {}",
-                        request.name,
-                        matches
-                            .iter()
-                            .map(|k| k.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                }
-            }
-        }
-    };
+    let key = resolve_key(&installed, &request)?;
     let current = installed
         .get(&key)
         .ok_or_else(|| format!("`{key}` is not installed"))?
@@ -788,6 +921,9 @@ pub fn update(store: &Store, raw: &str) -> Result<String, String> {
         digest: prepared.digest.clone(),
         install_path: relative,
         installed_at: now_stamp(),
+        // Moving a pin is not a consent decision: an update must never silently enable a plugin
+        // the operator disabled, nor silently disable one they enabled.
+        enabled: current.enabled,
     };
     installed.insert(key.clone(), updated);
     store.write_installed(&installed)?;
@@ -1038,6 +1174,62 @@ pub fn marketplace_remove(store: &Store, id: &str, force: bool) -> Result<String
     ))
 }
 
+/// `plugin enable <name>[@<source-id>]` (#741).
+///
+/// This is the explicit consent spec §7/§8 requires: until it runs, the pin is bytes on disk. After
+/// it runs the plugin's root is in every session, which is what makes its hooks fire and its
+/// `.mcp.json` servers spawn. Enabling an already-enabled plugin is a no-op that says so, not an
+/// error — the operator asking twice is not a mistake.
+pub fn enable(store: &Store, raw: &str) -> Result<String, String> {
+    set_enabled(store, raw, true)
+}
+
+/// `plugin disable <name>[@<source-id>]` (#741).
+///
+/// The inverse, and the reason the payload can stay installed: it leaves the cache and the pin in
+/// place and only stops the root from reaching a session. Note that `enable`-only gating means this
+/// is the consent that also gates `uninstall` (lockfile spec §5).
+pub fn disable(store: &Store, raw: &str) -> Result<String, String> {
+    set_enabled(store, raw, false)
+}
+
+fn set_enabled(store: &Store, raw: &str, want: bool) -> Result<String, String> {
+    let request = parse_request(raw)?;
+    let mut installed = store.installed()?;
+    let key = resolve_key(&installed, &request)?;
+    let entry = installed
+        .get(&key)
+        .ok_or_else(|| format!("`{key}` is not installed"))?
+        .clone();
+    if entry.enabled == want {
+        return Ok(format!(
+            "{key} is already {}",
+            if want { "enabled" } else { "disabled" }
+        ));
+    }
+    // `enabled` is the only field this verb moves: an enable is not an install, so nothing is
+    // re-copied and no digest changes.
+    installed.insert(
+        key.clone(),
+        InstalledPlugin {
+            enabled: want,
+            ..entry.clone()
+        },
+    );
+    store.write_installed(&installed)?;
+    Ok(if want {
+        format!(
+            "enabled {key} ({}) — it loads in every later session",
+            entry.version
+        )
+    } else {
+        format!(
+            "disabled {key} ({}) — it stays installed but no session loads it",
+            entry.version
+        )
+    })
+}
+
 /// `plugin list` (#172's leaf, now that there is a registry to list).
 pub fn list(store: &Store) -> Result<String, String> {
     let installed = store.installed()?;
@@ -1046,9 +1238,19 @@ pub fn list(store: &Store) -> Result<String, String> {
     }
     let mut lines = Vec::with_capacity(installed.len());
     for (key, entry) in &installed {
+        // The enabled flag is shown on every row (#741): "installed" and "loads in a session" are
+        // different states, and a list that hid the difference would let an operator believe a
+        // plugin was live when §7 has deliberately left it inert.
         lines.push(format!(
-            "{key}  {}  {}  {}",
-            entry.version, entry.install_path, entry.digest
+            "{key}  version {}  {}  from {}  {}",
+            entry.version,
+            entry.install_path,
+            if entry.source == "local" {
+                "a local directory".to_string()
+            } else {
+                format!("marketplace `{}`", entry.source)
+            },
+            if entry.enabled { "enabled" } else { "disabled" }
         ));
     }
     Ok(lines.join("\n"))
@@ -1337,5 +1539,148 @@ mod tests {
             payload_digest(a.path()).expect("a"),
             payload_digest(b.path()).expect("b")
         );
+    }
+
+    /// A minimal local plugin root: a manifest and one skill (#741's `install <dir>` input).
+    fn local_plugin(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join(crate::plugin_ident::MANIFEST_DIR)).expect("manifest dir");
+        std::fs::write(
+            dir.join(crate::plugin_ident::MANIFEST_DIR)
+                .join(crate::plugin_ident::PLUGIN_FILE),
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+        )
+        .expect("manifest");
+        std::fs::create_dir_all(dir.join("skills").join("demo")).expect("skills");
+        std::fs::write(dir.join("skills").join("demo").join("SKILL.md"), "# demo\n")
+            .expect("skill");
+        dir
+    }
+
+    #[test]
+    fn installing_a_directory_pins_it_locally_and_copies_the_payload() {
+        let plugin = Scratch::new("dir-src");
+        let home = Scratch::new("dir-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        let store = Store::at(home.path());
+
+        let message = install(&store, &dir.to_string_lossy()).expect("install");
+        assert!(message.contains("widget@local"), "{message}");
+
+        let installed = store.installed().expect("lockfile");
+        let entry = installed.get("widget@local").expect("widget@local pin");
+        assert_eq!(entry.version, "1.0.0");
+        assert_eq!(entry.source, "local");
+        // §7: install is inert, so a fresh pin is NOT enabled.
+        assert!(!entry.enabled, "an install must not enable");
+        // The bytes were COPIED into the cache — the source may be deleted afterwards.
+        std::fs::remove_dir_all(&dir).expect("remove source");
+        assert!(plugins_dir(home.path()).join(&entry.install_path).is_dir());
+    }
+
+    #[test]
+    fn a_disabled_pin_is_not_a_session_root_and_enable_makes_it_one() {
+        let plugin = Scratch::new("roots-src");
+        let home = Scratch::new("roots-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+
+        // Spec §7: the payload is bytes until consent, so nothing reaches a session yet.
+        assert!(
+            installed_roots(&store).is_empty(),
+            "an inert install must not be a session root"
+        );
+
+        enable(&store, "widget").expect("enable");
+        let roots = installed_roots(&store);
+        assert_eq!(
+            roots.len(),
+            1,
+            "an enabled pin is a session root: {roots:?}"
+        );
+        // The root is `plugins/ + install_path` — `cache/local/widget/1.0.0` — whose last component
+        // is the VERSION, so assert the path the code actually promises.
+        assert_eq!(
+            roots[0],
+            plugins_dir(home.path()).join("cache/local/widget/1.0.0"),
+            "the enabled pin's own install_path is the session root"
+        );
+
+        // Enabling twice is a no-op that says so, not an error.
+        let again = enable(&store, "widget").expect("enable twice");
+        assert!(again.contains("already enabled"), "{again}");
+
+        disable(&store, "widget").expect("disable");
+        assert!(
+            installed_roots(&store).is_empty(),
+            "disable must take the root back out"
+        );
+        // The payload survives a disable: only the consent changed.
+        let entry = store
+            .installed()
+            .expect("lockfile")
+            .remove("widget@local")
+            .expect("pin");
+        assert!(plugins_dir(home.path()).join(&entry.install_path).is_dir());
+    }
+
+    /// lockfile spec §5: an ENABLED plugin refuses to uninstall until it is disabled.
+    #[test]
+    fn an_enabled_plugin_refuses_to_uninstall_until_disabled() {
+        let plugin = Scratch::new("gate-src");
+        let home = Scratch::new("gate-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+        enable(&store, "widget").expect("enable");
+
+        let err = uninstall(&store, "widget").expect_err("must refuse while enabled");
+        assert!(err.contains("enabled"), "{err}");
+        assert!(err.contains("plugin disable"), "must name the fix: {err}");
+
+        disable(&store, "widget").expect("disable");
+        uninstall(&store, "widget").expect("uninstall once disabled");
+        assert!(store.installed().expect("lockfile").is_empty());
+    }
+
+    /// A pin written before #741 carries no `enabled` key. It came from a build whose only load
+    /// rule was "every pin is a root", so it must keep loading rather than silently switch off.
+    #[test]
+    fn a_pre_741_pin_without_the_enabled_key_still_counts_as_enabled() {
+        let home = Scratch::new("legacy-home");
+        std::fs::create_dir_all(plugins_dir(home.path()).join("cache/local/widget/1.0.0"))
+            .expect("cache");
+        std::fs::write(
+            installed_path(home.path()),
+            r#"{"plugins":{"widget@local":{"name":"widget","source":"local",
+                "version":"1.0.0","digest":"abc","install_path":"cache/local/widget/1.0.0",
+                "installed_at":"2026-01-01T00:00:00Z"}}}"#,
+        )
+        .expect("lockfile");
+        let store = Store::at(home.path());
+        let entry = store
+            .installed()
+            .expect("lockfile")
+            .remove("widget@local")
+            .expect("pin");
+        assert!(entry.enabled, "a pre-#741 pin must keep loading");
+        assert_eq!(installed_roots(&store).len(), 1);
+    }
+
+    /// The lockfile round-trips the new flag rather than defaulting it away on the next read.
+    #[test]
+    fn the_enabled_flag_round_trips_through_the_lockfile() {
+        let plugin = Scratch::new("rt-src");
+        let home = Scratch::new("rt-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+        enable(&store, "widget").expect("enable");
+
+        let body = std::fs::read_to_string(installed_path(home.path())).expect("lockfile");
+        assert!(body.contains("\"enabled\": true"), "{body}");
+        // And re-reading it preserves the flag (not a default-to-true artifact of a missing key).
+        assert!(store.installed().expect("reread")["widget@local"].enabled);
     }
 }

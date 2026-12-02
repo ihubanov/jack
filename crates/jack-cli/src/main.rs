@@ -145,6 +145,10 @@ mod plugin_ident;
 // a marketplace are recognised, and nothing of how another product behaves.
 mod plugin_install;
 mod plugin_interop;
+// The per-plugin compatibility report (#741): what a payload carries, and which of its hooks
+// reference an environment Jack does not set. UNCONDITIONAL and READ-ONLY — std + serde_json only,
+// it never writes, spawns, or enables anything.
+mod plugin_report;
 // The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
 // UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
 // the default rustc-1.87 build stays green.

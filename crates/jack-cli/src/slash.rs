@@ -199,6 +199,7 @@ pub(crate) const TAKEOVER_HELP: &str = "\
   /takeover config [--dry-run]     copy agents, skills, commands and hooks into Jack
   /takeover session                pick a recorded session to copy (then Enter imports it)
   /takeover session <id|latest>    copy that session
+  /takeover plugins [--dry-run]    list and install the source install's plugins (#741)
 Every verb takes --root DIR for an install that is not in the default place.";
 
 /// The interactive built-in names (no leading `/`) — DERIVED from the one command registry in

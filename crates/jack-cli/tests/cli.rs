@@ -356,16 +356,15 @@ fn the_plugin_surface_refuses_by_name() {
     // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present).
     // #159/#160 made the STORE verbs act — `install`, `uninstall`, `update`, `list` and the four
     // `marketplace` children now read and write the config home — so what is left to refuse by name
-    // is the runtime state Jack does not have: `disable`, `enable`, and a manifest-format
-    // `validate`. Those must say so, and say what Jack does instead; never accept-and-ignore.
+    // is a manifest-format `validate`, which must say so and what Jack does instead; never
+    // accept-and-ignore. #741 made `enable`/`disable` ACT — they are the persisted consent that
+    // gates whether a pin is a session root, covered by `the_plugin_enable_and_disable_verbs_act`.
     //
     // `--plugin-dir` still refuses on a top-level COMMAND with no consuming arm; `agents` consumes
     // it (#158) and a session turn consumes the roots' other payload kinds (#282).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
-        vec!["plugin", "disable"],
-        vec!["plugin", "enable"],
         vec!["plugin", "validate", "path"],
         vec!["--plugin-dir", "/tmp/nowhere", "plugin", "list"],
     ] {
@@ -381,6 +380,40 @@ fn the_plugin_surface_refuses_by_name() {
             err.contains("not supported") && err.contains("Jack"),
             "`{}` must name the non-coverage and what Jack does instead: {err:?}",
             args.join(" ")
+        );
+    }
+}
+
+/// #741: `enable` and `disable` are ACTS now, not non-coverage refusals.
+///
+/// They are the explicit consent `plugin-format-interop.md` §7 requires — an install is inert, and
+/// enabling is what puts a pin's root in front of a session. On an empty store they fail for the
+/// honest reason (nothing is installed), which is a store error naming the fix, never "not
+/// supported".
+#[test]
+fn the_plugin_enable_and_disable_verbs_act() {
+    for verb in ["enable", "disable"] {
+        let (code, stdout, err) = run_isolated(&["plugin", verb, "widget"]);
+        assert_ne!(
+            code,
+            Some(0),
+            "`plugin {verb}` with no such pin must fail: {err:?}"
+        );
+        assert_eq!(
+            stdout, "",
+            "a failed `plugin {verb}` prints nothing to stdout"
+        );
+        assert!(
+            !err.contains("not supported"),
+            "`plugin {verb}` acts now; the refusal must be about the missing pin: {err:?}"
+        );
+        assert!(
+            err.contains("widget"),
+            "`plugin {verb}` must name the plugin it could not find: {err:?}"
+        );
+        assert!(
+            err.contains("plugin list"),
+            "`plugin {verb}` must point at the verb that shows what exists: {err:?}"
         );
     }
 }
@@ -792,17 +825,26 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
 
     let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
     assert_eq!(code, Some(0), "{err:?}");
-    // #628: the census is no longer only in the dump — the same entry is REFUSED on stderr, so a
-    // caller who never asked for `--dump-skills` still learns it was carried and unread. stderr, not
-    // stdout: the JSON above is a byte contract.
+    // #628: the census is no longer only in the dump — the same entry is WARNED about on stderr, so
+    // a caller who never asked for `--dump-skills` still learns it was carried and unread. stderr,
+    // not stdout: the JSON above is a byte contract.
+    //
+    // #741: the verdict is `ignored` — the plugin still loads — not `refused`, which read as "Jack
+    // rejected this plugin". The warning stays, because silent acceptance is the worse failure.
     assert_eq!(
         err.lines().count(),
         1,
-        "one refusal per extra entry: {err:?}"
+        "one warning per extra entry: {err:?}"
     );
     assert!(
-        err.contains("oddplug") && err.contains("vendor-notes") && err.contains("refused"),
-        "the refusal must name the plugin and the entry: {err:?}"
+        err.contains("oddplug")
+            && err.contains("vendor-notes")
+            && err.contains("ignored, the plugin still loads"),
+        "#741: the warning must name the plugin, the entry and the `ignored` verdict: {err:?}"
+    );
+    assert!(
+        !err.contains("refused"),
+        "#741: the verdict must not claim the plugin was refused: {err:?}"
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
     assert_eq!(
@@ -854,12 +896,15 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
 }
 
 #[test]
-fn an_unsupported_kind_is_refused_on_a_launch_and_on_the_roster_628() {
-    // #628: the census above needs `--dump-skills` to be asked for. A LAUNCH says so unprompted —
-    // the entry is present, trusted and never read, which is exactly the silent acceptance the
-    // plugin surface exists to prevent. `agents` is the other call site (it returns before `roots`
-    // is built) and must refuse from `--plugin-dir` just the same.
-    let root = scratch("payload-refused");
+fn an_unknown_kind_is_ignored_with_a_warning_on_a_launch_and_roster_741() {
+    // #628/#741: the census above needs `--dump-skills` to be asked for. A LAUNCH says so
+    // unprompted — the entry is present, trusted and never read, which is exactly the silent
+    // acceptance the plugin surface exists to prevent. `agents` is the other call site (it returns
+    // before `roots` is built) and must warn from `--plugin-dir` just the same. #741: the verdict is
+    // `ignored` — the plugin loads — not `refused`, which read as "Jack rejected this plugin".
+    // The scratch tag must not contain the word this test forbids: the directory name lands in the
+    // warning, so a tag like `payload-refused` would satisfy its own negative assertion.
+    let root = scratch("payload-unknown-kind-judged");
     plugin_payload_root(&root, "oddplug", &[]);
     std::fs::create_dir_all(root.join("lsp")).unwrap();
     let r = root.to_str().unwrap();
@@ -868,11 +913,17 @@ fn an_unsupported_kind_is_refused_on_a_launch_and_on_the_roster_628() {
     // home, so the turn then fails fast — only the refusal line is asserted, not the exit code.
     let (_, _, err) = run_isolated(&["--plugin-dir", r, "-p", "hi"]);
     assert!(
-        err.contains("oddplug") && err.contains("lsp") && err.contains("refused, not skipped"),
-        "a launch must refuse the entry by plugin, by path and by verdict: {err:?}"
+        err.contains("oddplug")
+            && err.contains("lsp")
+            && err.contains("ignored, the plugin still loads"),
+        "a launch must warn about the entry by plugin, by path and by verdict: {err:?}"
     );
     assert!(
-        err.contains("supported: ") && err.contains("agents/"),
+        !err.contains("refused"),
+        "#741: the warning must not claim the plugin was refused: {err:?}"
+    );
+    assert!(
+        err.contains("reads: ") && err.contains("agents/"),
         "and must say which kinds ARE read: {err:?}"
     );
 
@@ -883,12 +934,12 @@ fn an_unsupported_kind_is_refused_on_a_launch_and_on_the_roster_628() {
         "the roster still renders: {stdout}"
     );
     assert!(
-        err.contains("oddplug") && err.contains("refused, not skipped"),
-        "the roster refuses too, and only the roster gain is on stderr: {err:?}"
+        err.contains("oddplug") && err.contains("ignored, the plugin still loads"),
+        "the roster warns too, and only the roster gain is on stderr: {err:?}"
     );
 }
 
-// #628, the issue's last clause — "one test per unknown kind". The test above proves the refusal
+// #628, the issue's last clause — "one test per unknown kind". The test above proves the warning
 // SHAPE on a single entry; these eight prove it holds per kind, so a kind that starts slipping
 // through the filter is attributable to that kind rather than to a shared helper.
 //
@@ -897,14 +948,14 @@ fn an_unsupported_kind_is_refused_on_a_launch_and_on_the_roster_628() {
 // `modes/` in thedotmack), and `.lsp.json` is the root-level LSP declaration that sits beside an
 // `lsp/` directory. `themes/`, `monitors/` and `vendor/` are the remaining top-level names a root is
 // known to carry. None of them is read by a payload kind here, which is the point: each must be
-// named with its path and refused, and none may cost the supported agent load.
+// named with its path and ignored with a warning (#741), and none may cost the supported agent load.
 
 /// Build a root carrying ONE unknown top-level entry and return the entry's path and the streams.
 ///
 /// A directory entry gets a file inside it (`probe.json`) — the shape a shipped root actually has —
 /// rather than an empty directory. The roster is the call used rather than a `-p` turn: it is one of
 /// the two documented refusal call sites and needs no provider, so eight of these stay cheap.
-fn refusal_for_unknown_kind(entry: &str) -> (std::path::PathBuf, String, String) {
+fn warning_for_unknown_kind(entry: &str) -> (std::path::PathBuf, String, String) {
     let root = scratch("payload-unknown-kind");
     plugin_root(&root, "kindplug", &[("helper", "opus")]);
     let path = root.join(entry.trim_end_matches('/'));
@@ -920,18 +971,18 @@ fn refusal_for_unknown_kind(entry: &str) -> (std::path::PathBuf, String, String)
     (path, stdout, err)
 }
 
-/// One refused entry, asserted on all three axes the issue names — plugin, path, verdict — plus the
+/// One ignored entry, asserted on all three axes the issue names — plugin, path, verdict — plus the
 /// two controls: exactly ONE line, and the supported agent still loading.
-fn assert_unknown_kind_refused(entry: &str) {
-    let (path, stdout, err) = refusal_for_unknown_kind(entry);
+fn assert_unknown_kind_ignored(entry: &str) {
+    let (path, stdout, err) = warning_for_unknown_kind(entry);
     assert!(
         err.contains("kindplug") && err.contains(&path.display().to_string()),
         "must name the plugin and the path it came from: {err:?}"
     );
-    assert!(err.contains("refused, not skipped"), "{err:?}");
+    assert!(err.contains("ignored, the plugin still loads"), "{err:?}");
     assert_eq!(
         err.lines()
-            .filter(|l| l.contains("refused, not skipped"))
+            .filter(|l| l.contains("ignored, the plugin still loads"))
             .count(),
         1,
         "one entry, one sentence: {err:?}"
@@ -944,42 +995,42 @@ fn assert_unknown_kind_refused(entry: &str) {
 
 #[test]
 fn an_lsp_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("lsp/");
+    assert_unknown_kind_ignored("lsp/");
 }
 
 #[test]
 fn a_root_level_lsp_declaration_is_refused_628() {
-    assert_unknown_kind_refused(".lsp.json");
+    assert_unknown_kind_ignored(".lsp.json");
 }
 
 #[test]
 fn a_bin_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("bin/");
+    assert_unknown_kind_ignored("bin/");
 }
 
 #[test]
 fn a_docs_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("docs/");
+    assert_unknown_kind_ignored("docs/");
 }
 
 #[test]
 fn a_modes_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("modes/");
+    assert_unknown_kind_ignored("modes/");
 }
 
 #[test]
 fn a_themes_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("themes/");
+    assert_unknown_kind_ignored("themes/");
 }
 
 #[test]
 fn a_monitors_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("monitors/");
+    assert_unknown_kind_ignored("monitors/");
 }
 
 #[test]
 fn a_vendor_payload_directory_is_refused_628() {
-    assert_unknown_kind_refused("vendor/");
+    assert_unknown_kind_ignored("vendor/");
 }
 
 #[test]
