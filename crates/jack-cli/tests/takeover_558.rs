@@ -789,8 +789,9 @@ fn project_only_and_global_only_narrow_their_half() {
     );
 
     // Project only, into a fresh home: the project layer gets the REPOSITORY's own items, and the
-    // home stays empty. #743: the project pass reads `<cwd>/.claude`, never the user root — reading
-    // the user root is the defect the operator measured, where 18 USER skills landed in the project.
+    // home stays empty. #743: the project pass reads the source config dir under `<cwd>`, never the
+    // user root — reading it is the defect the operator measured, where 18 USER skills landed in
+    // the project.
     project_source_tree(&cwd);
     let home2 = scratch.path.join("home2");
     let p = jack(

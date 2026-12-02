@@ -16,18 +16,20 @@
 //!
 //! ## Two layers, and TWO source roots (#743)
 //!
-//! The source install has the same two layers Jack does: a **user** home (`~/.claude`) and a
-//! **project** directory (`<repo>/.claude`). Before #743 the importer had one source root and used
-//! it for BOTH passes, so `--project-only` copied the source's USER skills into `<repo>/.jack/skills`
-//! — a wrong-layer import the operator measured 18 skills wide — and it missed
-//! `<repo>/.claude/agents` entirely.
+//! The source install has the same two layers Jack does: a **user** home (the source config
+//! directory under `$HOME`) and a **project** directory (the same directory name under the
+//! repository root). The name is a captured literal and lives only in
+//! `ident::SOURCE_CONFIG_DIR_NAMES`, so this prose does not spell it (§8, ruling 2). Before #743 the
+//! importer had one source root and used it for BOTH passes, so `--project-only` copied the
+//! source's USER skills into `<repo>/.jack/skills` — a wrong-layer import the operator measured 18
+//! skills wide — and it missed the repository's `agents` directory entirely.
 //!
 //! Each pass now reads from its own source root:
 //!
 //! | Pass | Source | Destination |
 //! |---|---|---|
-//! | user | `<source-root>/…` (`--root`, else `~/.claude` / `~/.claude-local`) | `<config-home>/…` |
-//! | project | `<cwd>/.claude` else `<cwd>/.claude-local` | `<cwd>/.jack/…` |
+//! | user | `<source-root>/…` (`--root`, else the probe order in `ident`) | `<config-home>/…` |
+//! | project | the source config directory under `<cwd>`, probed in order | `<cwd>/.jack/…` |
 //!
 //! A layer with no source directory is a finding, not a failure (§3.3).
 //!
@@ -117,10 +119,10 @@ impl Category {
 
     /// Whether this category has a repository (`.jack`) layer at all.
     ///
-    /// Agents do (#743): the operator's tree carries `<repo>/.claude/agents` with 19 project agents,
-    /// and before #743 they were never imported because this returned `false` for agents. Hooks do
-    /// not: Jack reads hook wiring from a SETTINGS layer, not from `<repo>/.jack/hooks`, so a
-    /// project hook copy would land in a directory nothing reads.
+    /// Agents do (#743): the operator's tree carries a repository `agents` directory with 19
+    /// project agents, and before #743 they were never imported because this returned `false` for
+    /// agents. Hooks do not: Jack reads hook wiring from a SETTINGS layer, not from
+    /// `<repo>/.jack/hooks`, so a project hook copy would land in a directory nothing reads.
     #[must_use]
     pub fn has_project_layer(self) -> bool {
         matches!(self, Self::Skills | Self::Commands | Self::Agents)
@@ -196,8 +198,8 @@ pub fn rewrite_paths(content: &[u8], source_root: &Path, jack_home: &Path) -> Ve
         .into_bytes()
 }
 
-/// The source install's PROJECT layer under `cwd` — `<cwd>/.claude`, else `<cwd>/.claude-local`
-/// (#743).
+/// The source install's PROJECT layer under `cwd` — the source config directory name under `cwd`,
+/// probed in `ident`'s order (#743).
 ///
 /// The user root and the project root are DIFFERENT directories, and before #743 the importer used
 /// the user root for both passes, which is how `--project-only` wrote 18 user skills into the
@@ -605,7 +607,7 @@ mod tests {
         assert_eq!(once, twice, "a second import must not double-rewrite (§6)");
     }
 
-    /// #743: agents DO have a project layer — the operator's `<repo>/.claude/agents` was never
+    /// #743: agents DO have a project layer — the operator's repository `agents` directory was never
     /// imported because this returned `false`. Hooks stay user-only: Jack reads hook wiring from a
     /// settings layer, so a project hook copy would land in a directory nothing reads.
     #[test]
