@@ -133,8 +133,7 @@ use jack_sage::placement::{
 use jack_sage::rerank_server::{
     post_reranker_settings, HttpRerankProbe, LocalRerankServer, RemoteRerankProbe, RerankKind,
     RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
-    MANAGED_PORT,
-    READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
+    MANAGED_PORT, READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};

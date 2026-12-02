@@ -548,15 +548,15 @@ fn decode_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
 fn decode_tei_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
     let parsed: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("malformed /rerank response: {e}"))?;
-    let results = parsed
-        .as_array()
-        .ok_or_else(|| "response was not a `[{index, score}]` array (wrong rerank dialect?)".to_string())?;
+    let results = parsed.as_array().ok_or_else(|| {
+        "response was not a `[{index, score}]` array (wrong rerank dialect?)".to_string()
+    })?;
     let mut scores = vec![f32::NAN; expected];
     for item in results {
-        let index = item
-            .get("index")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| "a result had no integer `index`".to_string())? as usize;
+        let index =
+            item.get("index")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "a result had no integer `index`".to_string())? as usize;
         let score = item
             .get("score")
             .and_then(serde_json::Value::as_f64)
@@ -2064,11 +2064,8 @@ mod tests {
             missing.contains("no score was returned for document 1"),
             "{missing}"
         );
-        let twice = decode_tei_scores(
-            br#"[{"index":0,"score":0.4},{"index":0,"score":0.6}]"#,
-            2,
-        )
-        .unwrap_err();
+        let twice = decode_tei_scores(br#"[{"index":0,"score":0.4},{"index":0,"score":0.6}]"#, 2)
+            .unwrap_err();
         assert!(twice.contains("scored twice"), "{twice}");
     }
 

@@ -53,10 +53,10 @@ use serde_json::{json, Value};
 use crate::client::{SageError, SageTransport};
 use crate::judge_server;
 use crate::outcome::MemoryOutcome;
-use crate::rerank_server::RerankKind;
 use crate::request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
 };
+use crate::rerank_server::RerankKind;
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
