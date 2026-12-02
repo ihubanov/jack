@@ -245,6 +245,16 @@ impl Key {
     /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
     /// binding it here takes the chord from nothing.
     pub const CTRL_X: Self = Self::ctrl_char('x');
+    /// Ctrl+L — the full redraw (#745).
+    ///
+    /// Free: no other composer action binds a `Ctrl-L`, it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
+    /// binding it here takes the chord from nothing. It is the one chord every terminal operator
+    /// already reaches for when the screen is garbled, and Jack had no redraw key at all: the
+    /// frame was cleared once at startup and never again. Its action therefore does both halves
+    /// of what the convention means — erase the terminal, then re-assert raw mode — because a
+    /// garbled screen is often the SYMPTOM of a mode change, not just of stray bytes (#745).
+    pub const CTRL_L: Self = Self::ctrl_char('l');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -434,6 +444,19 @@ pub enum ComposerKey {
     ToggleTranscript,
     /// `Ctrl-R` — collapse/expand the rendered thinking block (**T-24**).
     ToggleThinking,
+    /// `Ctrl-L` — a full redraw of the frame, plus a re-assert of raw mode (#745).
+    ///
+    /// The key every terminal operator reaches for when the screen is garbled. Jack had none:
+    /// `tui.rs` cleared the terminal once at startup and never again, so a stray write (a child
+    /// process that opened `/dev/tty`, a tool that echoed an escape sequence) survived until the
+    /// next frame happened to overwrite those exact cells — and a notice painted over the
+    /// composer row could never be cleared at all.
+    ///
+    /// The action does BOTH halves because a garbled screen is usually the symptom and not the
+    /// disease: if the pane was knocked out of raw mode (#745), erasing it alone leaves the next
+    /// keystroke still uninterpreted. So the reader erases the terminal and re-asserts raw mode
+    /// in the same press.
+    Redraw,
     /// `Ctrl-G` — expand the last finished tool card's output in the pager (#319).
     ToggleCardPager,
     /// `Ctrl-K` — stop the sub-agents deliberately left running in the background (#371).
@@ -548,6 +571,9 @@ impl ComposerKey {
             "cycle-mode" | "cycle_mode" => Some(Self::CycleMode),
             "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
+            // #745: the redraw action. Named here like every other one, so the T-49 override
+            // surface covers it — an operator whose terminal already owns `ctrl+l` can rebind it.
+            "redraw" => Some(Self::Redraw),
             "toggle-card-pager" | "toggle_card_pager" => Some(Self::ToggleCardPager),
             "stop-agents" | "stop_agents" => Some(Self::StopAgents),
             "toggle-agent-detail" | "toggle_agent_detail" => Some(Self::ToggleAgentDetail),
@@ -744,6 +770,10 @@ impl Keymap {
                 (Key::CTRL_C, ComposerKey::InterruptExit),
                 (Key::CTRL_D, ComposerKey::ExitIfEmpty),
                 (Key::CTRL_Q, ComposerKey::Exit),
+                // #745: the conventional redraw chord. Free in this table (no other action claims
+                // `ctrl+l`) and off the `Ctrl-C`/`Ctrl-D` policy paths, so it takes the chord from
+                // nothing — and it gives the operator the one recovery key the screen was missing.
+                (Key::CTRL_L, ComposerKey::Redraw),
                 // #178 site 2: the chord a herdr-web client presses to reach the start of the
                 // entry. It takes the chord from nothing — no composer action claims `ctrl+a` —
                 // and it is not on the `Ctrl-C`/`Ctrl-D` policy paths.
