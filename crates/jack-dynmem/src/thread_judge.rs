@@ -921,8 +921,20 @@ impl SessionJudge {
     /// shapes the call sites need. This is the only place a [`LibraryTransport`] is constructed for
     /// a session.
     ///
-    /// `session_model` (#272) rides into the managed config FILE; `debug_sink` (#443) is where each
-    /// verdict and each failure is reported.
+    /// `session_model` (#272) rides into the managed config FILE, but **only** when
+    /// `JACK_JUDGE_MODEL` names no model; `debug_sink` (#443) is where each verdict and each failure
+    /// is reported.
+    ///
+    /// **#731 (B) was tried here and REVERTED.** The proposal was to stop passing `session_model`
+    /// so the driver's `--model` could never reach the judge. That is wrong, and `bundle-session-smoke`
+    /// arm 6 is what proves it: #272 measured that a managed file with **no** model makes the child
+    /// yield no constrained call at all (0 `JUDGED` lines), so passing `None` does not "leave the
+    /// judge on its own model" — it leaves the shipped default judge with no model, and every
+    /// install that has not set `JACK_JUDGE_MODEL` loses its judge. The UAT symptom this was meant
+    /// to fix (`judge UNAVAILABLE — got no calibrated verdict`) has the same shape as a model-less
+    /// child, so the two were confusable; the actual remedy is the documented one, an explicit
+    /// `JACK_JUDGE_MODEL` naming a non-reasoning model. Keep the #272 behaviour: the operator's
+    /// override wins, and only an unset override falls back to the session's model.
     #[must_use]
     pub fn resolve(
         cfg: JudgeConfig,
@@ -1828,6 +1840,79 @@ mod tests {
             crate::judge::JudgeMode::Http,
             "no installed child leaves the fail-safe HTTP default"
         );
+    }
+
+    /// #731 (B), **as reverted**: the session model fills an unset judge override, and an explicit
+    /// `JACK_JUDGE_MODEL` always wins.
+    ///
+    /// This pins the #272 behaviour at the [`SessionJudge::resolve`] seam — the shape the session
+    /// actually uses — because #731 (B) proposed stopping that fallback (`with_session_model(None)`)
+    /// and blocking CI arm 6 caught it: a managed file with **no** model leaves the child yielding
+    /// no constrained call at all, so the shipped default judge silently stops judging. The
+    /// `bundle-session-smoke` arm asserts this on the installed artifact; this row is the same fact
+    /// one layer in, so the next proposal to blank the file fails here first.
+    ///
+    /// It goes through `resolve` rather than `LibraryTransport` directly for that reason: an earlier
+    /// #731 row exercised the transport and stayed green while the shipped path was broken.
+    #[cfg(all(unix, feature = "live-transport"))]
+    #[test]
+    fn an_unset_judge_override_takes_the_session_model_and_the_override_still_wins() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jack-judge-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("jack-hunch");
+        let managed = dir.join("judge-managed.json");
+        // Answers every line with non-JSON, so the startup smoke finishes at once and fails open.
+        // What this test reads is the file the SPAWN writes, not a verdict.
+        std::fs::write(
+            &child,
+            "#!/bin/sh\nwhile IFS= read -r line; do /bin/echo 'not-json'; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let provision = || crate::judge_child::JudgeProvision {
+            child: Some(child.clone()),
+            managed_config: Some(managed.clone()),
+            manifest: None,
+        };
+        let resolved_model = |judge_model: Option<&str>| {
+            std::fs::write(&managed, "{}\n").unwrap();
+            let _judge = SessionJudge::resolve(
+                JudgeConfig {
+                    url: String::new(),
+                    model: judge_model.map(str::to_string),
+                    api_key: None,
+                    mode: crate::judge::JudgeMode::Library,
+                    mode_explicit: true,
+                    configured: true,
+                },
+                provision(),
+                // The session's own model — the value #731 (B) proposed dropping.
+                Some("session-main"),
+                None,
+            );
+            let text = std::fs::read_to_string(&managed).unwrap();
+            let body: Value = serde_json::from_str(&text).unwrap();
+            body.get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+
+        assert_eq!(
+            resolved_model(None).as_deref(),
+            Some("session-main"),
+            "#272: with no JACK_JUDGE_MODEL the managed config names the session's model. A file \
+             with no model makes the child yield no constrained call at all, which is why #731 (B) \
+             was reverted"
+        );
+        assert_eq!(
+            resolved_model(Some("judge-own-model")).as_deref(),
+            Some("judge-own-model"),
+            "an explicit JACK_JUDGE_MODEL is never replaced by the session's model"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #681: an unwritable managed config is named at STARTUP, not left to a lazy spawn failure.

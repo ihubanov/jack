@@ -255,6 +255,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/graph_resume_610.rs"
         },
         {
@@ -752,6 +756,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/gate_attempts_646.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1319,6 +1327,10 @@
         },
         {
           "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/judge_deadline_696.rs"
         },
         {
@@ -1391,6 +1403,10 @@
         },
         {
           "name": "JACK_JUDGE_CHILD",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_JUDGE_CHILD",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -1404,6 +1420,10 @@
         {
           "name": "JACK_JUDGE_DEADLINE_MS",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MANAGED_CONFIG",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_JUDGE_MANAGED_CONFIG",
@@ -1447,6 +1467,10 @@
         },
         {
           "name": "JACK_JUDGE_MODEL",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_JUDGE_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -1468,6 +1492,10 @@
         {
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/empty_stream_725.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -2547,6 +2575,10 @@
         },
         {
           "name": "JACK_VERIFY_DONE_CHECK",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_VERIFY_DONE_CHECK",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
@@ -2612,6 +2644,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/gate_attempts_646.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
@@ -2800,6 +2836,14 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-tools/src/gate_scope.rs"
+        },
+        {
+          "name": "JACK_VERIFY_MAINTENANCE_PATHS",
+          "path": "crates/jack-cli/tests/gate_intent_731.rs"
+        },
+        {
+          "name": "JACK_VERIFY_MAINTENANCE_PATHS",
+          "path": "crates/jack-core/src/verify.rs"
         },
         {
           "name": "JACK_VERIFY_MAX_REFUSALS",

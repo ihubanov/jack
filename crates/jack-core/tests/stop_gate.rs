@@ -179,6 +179,9 @@ fn gate(confirm: bool) -> VerificationSettings {
         refusal_evidence: false,
         // #680 lever 2 (2): off, so this row measures the shipped path.
         skip_verified: false,
+        // #731 (A): nothing declared, so the maintenance intent never fires and these rows measure
+        // the shipped #600 evidence bar.
+        maintenance_paths: Vec::new(),
     }
 }
 
