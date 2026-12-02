@@ -14,6 +14,11 @@ stages: [lint, test, conformance, build]
 #     `rules:variables:` below). No MR pipeline ever writes the cache.
 #   * The key `prefix` rolls the old 2.4 GB blob out of service, so no job extracts it once more while
 #     the smaller archive is being rebuilt by that one job.
+# SCOPE of the one-writer rule — it governs the CARGO archive (.cargo/registry/ + target/), the 2.4 GB
+# body whose re-zip was the incident. It is NOT a "no job may ever write a cache" rule (#309). The
+# three `sage-node*` jobs each own a SEPARATE, small Go cache (keyed on `sage-version.lock` + the Go
+# version, one key per architecture) that only that job writes and only that job reads, so the
+# cross-job write fan-out the rule exists to prevent cannot arise. See the note at `sage-node`.
 # `cache:policy` accepts a CI/CD variable, so the single writer is a rules-variable on the existing job
 # rather than a duplicated job definition. The top-level value is the fallback: if the job-level
 # variable ever fails to resolve, every job is `pull` — the safe direction, no writes.
@@ -4671,9 +4676,36 @@ sage-node:
   # jobs canceled and this job never created, so `interruptible: false` protected nothing. With
   # `needs: []` the protected chain begins the moment the pipeline exists.
   needs: []
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "sage-node", paths: [] }
+  # #309: a PERSISTENT Go build cache. This job rebuilt SAGE from scratch every pipeline — module
+  # downloads plus a full `go build ./cmd/sage-gui` (120-1000 s), and it is the pipeline's TAIL, so
+  # that cost was paid on every release-inputs pipeline. The pin changes RARELY, so a cache keyed on
+  # `sage-version.lock` (GitLab hashes the file into the key) plus the Go version hits almost always.
+  #
+  # The key is the anti-false-green property, not a convenience: a pin BUMP changes the lock, which
+  # changes the key, which forces a COLD build. The old objects are never reused across pins.
+  #
+  # `pull-push` instead of the file-wide `pull`: the cache is worthless if the cold run cannot write
+  # it. It is small (module + object store, not the 2.4 GB cargo archive) and this job is its only
+  # writer and only reader, so the write fan-out the one-writer policy guards against cannot occur.
+  #
+  # It does NOT restore the Rust `target/` + registry (the old comment's point, still true): those
+  # paths are not in this list, and no cargo runs here.
+  cache:
+    key:
+      files: [sage-version.lock]
+      # The GO VERSION is part of a build cache's identity — objects built by another toolchain are
+      # not reusable, and mixing them would make a "hit" meaningless. Keep it in step with the image.
+      prefix: go-node-amd64-go1.26.11
+    paths: [.gocache/, .gomodcache/]
+    policy: pull-push
+  variables:
+    # Inside the project dir, which is what the runner archives. The image's defaults ($GOPATH=/go)
+    # live OUTSIDE the cached paths, so a build there could never be restored.
+    GOCACHE: "$CI_PROJECT_DIR/.gocache"
+    GOMODCACHE: "$CI_PROJECT_DIR/.gomodcache"
+    # Stable clone path (#309): `-s -w` does not strip the source paths Go embeds, so a warm hit
+    # must build from the same path a cold run did or the two binaries would differ.
+    SAGE_BUILD_ROOT: "$CI_PROJECT_DIR/.sage-build"
   # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
   image:
     name: amd64/golang:1.26.11-bookworm
@@ -4683,7 +4715,21 @@ sage-node:
   rules: *release-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    # The trace must say which cache this run resolved and whether it was WARM. The runner's own
+    # "Checking cache for ..." line names the key; these lines name the DIRECTORIES and their
+    # occupancy, so an empty/corrupt restore cannot pass for a hit.
+    - |
+      echo "sage-node go cache (#309): key prefix go-node-amd64-go1.26.11, keyed on sage-version.lock"
+      echo "GOCACHE=$GOCACHE GOMODCACHE=$GOMODCACHE"
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  before build %s: %s files\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)"
+      done
     - bash scripts/sage-vendor.sh sage-gui
+    - |
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  after build  %s: %s files, %s\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)" "$(du -sh "$d" 2>/dev/null | cut -f1)"
+      done
+      sha256sum sage-gui
   artifacts:
     paths: [sage-gui]
     expire_in: 1 week
@@ -4792,13 +4838,36 @@ sage-node-darwin:
   # never created or is canceled takes the whole darwin chain with it (ci-needs-coherence).
   interruptible: false
   needs: []
-  cache: { key: "sage-node-darwin", paths: [] }
+  # #309: its OWN Go cache. A GOOS=cross build compiles different objects than the native amd64
+  # job, so sharing a key would make every restore useless (and every save thrash). Same pin+toolchain
+  # key files, one prefix per architecture.
+  cache:
+    key:
+      files: [sage-version.lock]
+      prefix: go-node-darwin-go1.26.11
+    paths: [.gocache/, .gomodcache/]
+    policy: pull-push
+  variables:
+    GOCACHE: "$CI_PROJECT_DIR/.gocache"
+    GOMODCACHE: "$CI_PROJECT_DIR/.gomodcache"
+    SAGE_BUILD_ROOT: "$CI_PROJECT_DIR/.sage-build"
   image: golang:1.26.11-bookworm
   stage: build
   rules: *release-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    - |
+      echo "sage-node-darwin go cache (#309): key prefix go-node-darwin-go1.26.11, keyed on sage-version.lock"
+      echo "GOCACHE=$GOCACHE GOMODCACHE=$GOMODCACHE"
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  before build %s: %s files\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)"
+      done
     - GOOS=darwin GOARCH=arm64 bash scripts/sage-vendor.sh sage-gui-darwin --cross
+    - |
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  after build  %s: %s files, %s\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)" "$(du -sh "$d" 2>/dev/null | cut -f1)"
+      done
+      sha256sum sage-gui-darwin
   artifacts:
     paths: [sage-gui-darwin]
     expire_in: 1 week
@@ -5172,13 +5241,35 @@ build:
 sage-node-arm64:
   interruptible: false
   needs: []
-  cache: { key: "sage-node-arm64", paths: [] }
+  # #309: its OWN Go cache, for the same reason the darwin job has one — a different GOARCH
+  # compiles different objects, so a shared key would restore nothing useful.
+  cache:
+    key:
+      files: [sage-version.lock]
+      prefix: go-node-arm64-go1.26.11
+    paths: [.gocache/, .gomodcache/]
+    policy: pull-push
+  variables:
+    GOCACHE: "$CI_PROJECT_DIR/.gocache"
+    GOMODCACHE: "$CI_PROJECT_DIR/.gomodcache"
+    SAGE_BUILD_ROOT: "$CI_PROJECT_DIR/.sage-build"
   image: arm64v8/golang:1.26.11-bookworm
   stage: build
   rules: *release-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    - |
+      echo "sage-node-arm64 go cache (#309): key prefix go-node-arm64-go1.26.11, keyed on sage-version.lock"
+      echo "GOCACHE=$GOCACHE GOMODCACHE=$GOMODCACHE"
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  before build %s: %s files\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)"
+      done
     - bash scripts/sage-vendor.sh sage-gui
+    - |
+      for d in "$GOCACHE" "$GOMODCACHE"; do
+        printf '  after build  %s: %s files, %s\n' "$d" "$(find "$d" -type f 2>/dev/null | wc -l)" "$(du -sh "$d" 2>/dev/null | cut -f1)"
+      done
+      sha256sum sage-gui
   artifacts:
     paths: [sage-gui]
     expire_in: 1 week
