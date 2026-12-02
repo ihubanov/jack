@@ -702,6 +702,12 @@ fn is_json_object_key(bytes: &[u8], kstart: usize, after_key: usize) -> bool {
 const ASSIGNMENT_KEYS: &[&str] = &[
     "private_token",
     "access_token",
+    // The bare noun these are built from. `access_token=`/`private_token=` were listed and
+    // `token=` was not, so a free-text field carrying `token=supersecretvalue` reached the model
+    // unmasked (the `self_map_tool` live overlay found it, and its test refused to pass). The
+    // word-boundary rule keeps this narrower than the noun rule in `redact_for_log`: a prefixed
+    // `GH_TOKEN=` is preceded by `_`, so it is left to that stricter pass and is NOT widened here.
+    "token",
     "client_secret",
     "api_key",
     "api-key",
@@ -895,6 +901,27 @@ mod tests {
         assert!(!out.contains("def456"), "{out:?}");
         assert!(!out.contains("gee789"), "{out:?}");
         assert!(!out.contains("hunter2"), "{out:?}");
+    }
+
+    /// The bare noun `token` followed by `=` is masked, while a PREFIXED key is deliberately NOT
+    /// (#314). `access_token`/`private_token` were listed and the bare `token` was not, so a
+    /// free-text field carrying one reached the model unmasked — the `self_map_tool` live overlay
+    /// found it and refused to pass. The fix is the one list, not a new rule: this pass stays a
+    /// fixed-key scrubber, and the word-boundary test keeps it narrower than the noun rule that
+    /// `redact_for_log` applies.
+    #[test]
+    fn a_bare_token_assignment_is_masked() {
+        let secret = "supersecretvalue";
+        let out = redact_secrets(&format!("summary: token={secret}"));
+        assert!(!out.contains(secret), "{out:?}");
+        assert!(out.contains(MASK), "{out:?}");
+
+        // The negative control. A prefixed key is preceded by `_`, so `at_word_boundary` refuses it
+        // here and it stays the arbitrary-prefix noun rule's job in `redact_for_log`, which does
+        // mask it (`a_prefixed_env_assignment_never_logs_its_value`). If this ever starts to mask
+        // it, the pass has grown into the noun rule and the two surfaces are no longer distinct.
+        let prefixed = "GH_TOKEN=gh-token-value-here git push";
+        assert_eq!(redact_secrets(prefixed), prefixed);
     }
 
     #[test]
