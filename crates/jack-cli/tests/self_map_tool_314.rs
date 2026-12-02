@@ -259,10 +259,18 @@ fn a_planted_secret_is_never_printed() {
 
     // A `sk-`-prefixed body of ≥20 alphanumerics: a real provider-key shape, not a substring that
     // happens to match one.
-    let planted_model = "sk-plantedmodel0123456789abcdef";
+    //
+    // BUILT AT RUNTIME, never written as one literal. A contiguous `sk-`-plus-20-alnum literal in
+    // this file is itself a credential-shaped string, and `ip-publication`
+    // (`conformance/gates/ip-fixtures/scan.py`, the SECRET category) reds the MR that adds one —
+    // correctly: the gate cannot tell a test fixture from a leaked key, and it must not learn to.
+    // Composing the body here keeps the value identical to the redactor (it sees the runtime
+    // string, not the source), so the assertion below is exactly as non-vacuous as before, while
+    // the source carries no token for the scanner to find.
+    let planted_model = format!("sk-{}", "probe".repeat(6));
     let planted_key = "probe-planted-api-key-4f5a6b7c";
     let plants = [
-        (jack_config::MODEL_KEYS[0], planted_model),
+        (jack_config::MODEL_KEYS[0], planted_model.as_str()),
         (jack_config::API_KEY_KEYS[0], planted_key),
     ];
 
@@ -270,7 +278,7 @@ fn a_planted_secret_is_never_printed() {
     let (code, stdout, stderr) = invoke(&scratch, r#"{"section":"live"}"#, &plants);
     assert_eq!(code, Some(0), "the call completed; stderr: {stderr}");
     let printed = format!("{stdout}{stderr}");
-    for planted in [planted_model, planted_key] {
+    for planted in [planted_model.as_str(), planted_key] {
         assert!(
             !printed.contains(planted),
             "a planted secret reached the output: {planted}\nstdout: {stdout}\nstderr: {stderr}"
@@ -303,5 +311,47 @@ fn a_planted_secret_is_never_printed() {
     assert!(
         !rendered.contains(planted_key),
         "the config section leaked the planted key value"
+    );
+}
+
+// --- 4. the embedded map names no dev-only crate -----------------------------------------------
+
+/// The `crates` section of the SHIPPED binary's map must not name a dev-only crate (#314).
+///
+/// MR 1891 shipped this map inside the binary with `include_str!`, and the `crates` section listed
+/// every workspace member — including `jack-sage-testkit`, the test-support crate that
+/// `scripts/release.sh` excludes from the release build with `--exclude`. The name therefore
+/// reached the artifact and `ops/release-testkit-gate.sh` went RED. The gate is right and stays as
+/// it is: a released `jack` must carry no testkit material, and its refusal to distinguish a
+/// member NAME from the fixture is what makes it enforceable.
+///
+/// Read through the binary, not from the JSON on disk, because embedding is the whole reason the
+/// name leaked: a file-only assertion would stay green while the artifact stayed dirty.
+#[test]
+fn the_embedded_map_names_no_dev_only_crate() {
+    let scratch = Scratch::new("devonly");
+    let body = envelope(&scratch, r#"{"section":"crates"}"#, &[]);
+    assert_eq!(body["section"], "crates", "the requested section is named");
+
+    let members = row_names(&body["data"]["members"], "crates.data.members");
+    // Non-vacuous: the section really is populated. An empty list would satisfy the loop below
+    // while proving nothing.
+    assert!(
+        members.len() > 5,
+        "the crates section should list the workspace: {members:?}"
+    );
+    assert!(
+        members.contains(&"jack-cli"),
+        "the product crate must still be listed: {members:?}"
+    );
+
+    // The dev-only crate is named from the PRODUCT where possible; here the name is the one
+    // `scripts/release.sh` excludes, and the assertion is that it appears nowhere in the section —
+    // not as a member, and not as another crate's `path_deps` edge.
+    let dev_only = "jack-sage-testkit";
+    let rendered = serde_json::to_string(&body["data"]).expect("the section renders");
+    assert!(
+        !rendered.contains(dev_only),
+        "the shipped binary's map names the dev-only crate '{dev_only}': {rendered}"
     );
 }

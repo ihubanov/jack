@@ -2757,7 +2757,6 @@
             "../jack-herdr",
             "../jack-hooks",
             "../jack-sage",
-            "../jack-sage-testkit",
             "../jack-tasks"
           ]
         },
@@ -2850,12 +2849,6 @@
           "path_deps": [
             "../jack-hooks"
           ]
-        },
-        {
-          "description": "Test-only support for Jack's #691 remote SAGE node: a throwaway TLS identity and loopback stubs. Never a release dependency.",
-          "features": [],
-          "name": "jack-sage-testkit",
-          "path_deps": []
         },
         {
           "description": "Jack's sandbox seam: the process-confinement contract (Sandbox trait, SandboxSpec, Availability) that the native Linux backend implements at M2 (plan §5/§6.3).",

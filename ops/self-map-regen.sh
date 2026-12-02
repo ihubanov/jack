@@ -67,6 +67,32 @@ trap 'rm -f "$tmp"' EXIT
 run_generator > "$tmp"
 test -s "$tmp" || { echo "self-map: the generator wrote nothing" >&2; exit 1; }
 
+# --- dev-only crates must not appear in the map (#314) ---------------------------------------
+# `SelfMapTool` embeds this artifact with `include_str!`, so every crate NAME the map carries is
+# in the shipped binary — and `ops/release-testkit-gate.sh` reds the artifact that carries one.
+# MR 1891 learned this the hard way: `crates` listed `jack-sage-testkit` and the shipped `jack`
+# was rejected for testkit material.
+#
+# The ONE list is the release build's own `--exclude` flag in `scripts/release.sh`: a crate it
+# excludes is by definition not shipped, so its name must not be in the map either. Reading that
+# flag rather than keeping a list here is what makes this check and the gate ask the SAME question
+# about the same bytes — a second hand-kept list would drift, which is the defect being fixed.
+#
+# Runs in BOTH modes, and runs BEFORE the drift comparison, so `--check` cannot report "up to
+# date" on an artifact the gate would reject.
+excluded_crates() {
+  grep -vE '^[[:space:]]*#' scripts/release.sh 2>/dev/null \
+    | sed -n 's/.*--exclude[[:space:]]\{1,\}\([A-Za-z0-9_-]\{1,\}\).*/\1/p' \
+    | sort -u
+}
+for crate in $(excluded_crates); do
+  if grep -q -e "$crate" "$tmp"; then
+    echo "self-map: the map names '$crate', which scripts/release.sh excludes from the release build (#314)." >&2
+    echo "self-map: the tool embeds this map, so that name would ship — keep dev-only crates out of 'crates_section'." >&2
+    exit 1
+  fi
+done
+
 if [ "$MODE" = check ]; then
   if [ ! -f "$ART" ]; then
     echo "self-map: $ART is MISSING — run 'ops/self-map-regen.sh' and commit the artifact" >&2
