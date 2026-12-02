@@ -1,0 +1,302 @@
+//! The opt-in `irc` theme's **shapes** (#738): the strings a classic terminal IRC client draws,
+//! kept pure so they can be asserted without a terminal.
+//!
+//! The renderer branches on [`Theme::is_irc`](crate::theme::Theme::is_irc) and asks this module for
+//! the line it should build. Nothing here decides *whether* the theme is on — that is the theme's
+//! job — so a default session never reaches this code and every existing pinned frame stays
+//! byte-identical.
+//!
+//! Clean-room: these are Jack's own strings and layout conventions (the mockup the operator picked
+//! in #738). No other client's art, strings or source is reproduced, and no client is named in any
+//! identifier — the theme id is simply `irc`.
+
+/// The nick used when neither `ui.nick` nor the OS supplies one. The spec forbids hard-coding a
+/// personal name, so this is a neutral word, not anybody's handle.
+pub const FALLBACK_NICK: &str = "operator";
+
+/// Jack's own nick on an `irc` transcript line.
+pub const JACK_NICK: &str = "jack";
+
+/// Resolve the operator's nick: the configured `ui.nick` when set and non-blank, else the OS
+/// username, else [`FALLBACK_NICK`].
+///
+/// The caller passes the username so this stays pure and testable — the environment is read at the
+/// launch seam, never here, matching the renderer's "never read the environment" rule.
+#[must_use]
+pub fn nick(configured: Option<&str>, username: Option<&str>) -> String {
+    if let Some(n) = configured.map(str::trim).filter(|n| !n.is_empty()) {
+        return n.to_string();
+    }
+    if let Some(n) = username.map(str::trim).filter(|n| !n.is_empty()) {
+        return n.to_string();
+    }
+    FALLBACK_NICK.to_string()
+}
+
+/// The composer prompt: `[<nick>] > `. Short enough that the input row keeps its room, which was
+/// the operator's complaint about `operator@jack ❯ `.
+#[must_use]
+pub fn prompt_label(nick: &str) -> String {
+    format!("[{nick}] > ")
+}
+
+/// The continuation indent for a **multiline** composer buffer — the exact display width of
+/// [`prompt_label`], so a wrapped prompt aligns under its own text. `2` matches [`prompt_label`]'s
+/// two trailing cells plus the empty nickname case; callers pass the real label's width.
+#[must_use]
+pub fn prompt_cont(nick: &str) -> String {
+    " ".repeat(prompt_label(nick).chars().count())
+}
+
+/// `hh:mm` out of the session clock.
+///
+/// The clock the renderer already builds is `HH:MM:SSZ` ([`crate::tui`]'s `header_clock`), and a
+/// capture harness can pin it. A clock of any other shape is returned **unchanged** rather than
+/// truncated: printing a mangled stamp would be worse than printing the caller's own value, and the
+/// pinned frames depend on the exact bytes.
+#[must_use]
+pub fn hhmm(clock: &str) -> String {
+    let bytes = clock.as_bytes();
+    if bytes.len() >= 5 && bytes[2] == b':' {
+        clock[..5].to_string()
+    } else {
+        clock.to_string()
+    }
+}
+
+/// `[hh:mm] ` — the stamp that opens every transcript line.
+#[must_use]
+pub fn stamp(clock: &str) -> String {
+    format!("[{}] ", hhmm(clock))
+}
+
+/// The operator's own turn: `[hh:mm] <nick> text`.
+#[must_use]
+pub fn user_line(clock: &str, nick: &str, text: &str) -> String {
+    format!("{}<{nick}> {text}", stamp(clock))
+}
+
+/// Jack's turn: `[hh:mm] <jack> text`.
+#[must_use]
+pub fn assistant_line(clock: &str, text: &str) -> String {
+    format!("{}<{JACK_NICK}> {text}", stamp(clock))
+}
+
+/// The prefix a reply's **continuation** row carries: the same display width as
+/// [`assistant_line`] with empty text, so a wrapped answer hangs under its own lead-in instead of
+/// restarting at column 0.
+#[must_use]
+pub fn assistant_cont(clock: &str) -> String {
+    " ".repeat(assistant_line(clock, "").chars().count())
+}
+
+/// The tool-call verb a call is introduced with: `runs` for a shell command, and the plain-English
+/// verb for the file kinds. Unknown tools fall back to `runs`, which is honest — the call did run.
+#[must_use]
+pub fn tool_verb(tool: Option<&str>) -> &'static str {
+    match tool {
+        Some("Bash") => "runs",
+        Some("Read") => "reads",
+        Some("Write") => "writes",
+        Some("Edit") => "edits",
+        Some("Grep") => "greps",
+        Some("Glob") => "globs",
+        Some("WebFetch") => "fetches",
+        Some("WebSearch") => "searches",
+        Some("Task") => "dispatches",
+        _ => "runs",
+    }
+}
+
+/// A tool call as one line: `[hh:mm] -:- jack runs: git status   [ok 0.4s]`.
+///
+/// `verdict` is the caller's already-rendered tag (`[ok 0.4s]`, `[err exit 7]`), or `None` while the
+/// call is still running — a running call draws no tag rather than a placeholder verdict it cannot
+/// yet know.
+#[must_use]
+pub fn tool_line(clock: &str, verb: &str, arg: &str, verdict: Option<&str>) -> String {
+    let head = format!("{}-:- {JACK_NICK} {verb}: {arg}", stamp(clock));
+    match verdict {
+        Some(v) => format!("{head}   [{v}]"),
+        None => head,
+    }
+}
+
+/// A system notice: `-!- text`. The classic client's server-message shape, distinct from both a
+/// nick line and a tool line so a background report cannot be misread as either.
+#[must_use]
+pub fn notice_line(text: &str) -> String {
+    format!("-!- {text}")
+}
+
+/// The ARGUMENT a tool line shows: the call's own summary with the shape prefix stripped, so the
+/// line reads `-:- jack runs: git status` rather than `-:- jack runs: $ git status`.
+///
+/// The summaries are the renderer's existing ones ([`crate::tool_render::card_summary`]): `$ cmd`
+/// for a shell call and `» verb path` for a file kind. The shell's `$ ` goes, and so does the
+/// bullet plus the kind verb that the `-:- jack runs:` half already says out loud.
+#[must_use]
+pub fn tool_arg(summary: &str) -> String {
+    let text = summary.trim();
+    if let Some(rest) = text.strip_prefix("$ ") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = text.strip_prefix('\u{00bb}') {
+        let rest = rest.trim_start();
+        // Drop the leading kind verb when a path follows it: `read src/main.rs` → `src/main.rs`.
+        if let Some((_, tail)) = rest.split_once(' ') {
+            if !tail.trim().is_empty() {
+                return tail.trim().to_string();
+            }
+        }
+        return rest.to_string();
+    }
+    text.to_string()
+}
+
+/// One `irc` status-bar field, bracketed. The brackets are their own token so a theme can hue them
+/// apart from the field's text.
+#[must_use]
+pub fn field(text: &str) -> (String, String, String) {
+    ("[".to_string(), text.to_string(), "]".to_string())
+}
+
+/// The `[<nick>(+jack)]` field: the operator's nick, and the fact that Jack shares the session.
+#[must_use]
+pub fn members_field(nick: &str) -> String {
+    format!("{nick}(+{JACK_NICK})")
+}
+
+/// The `[<session>·<short id>]` field. This is what delivers #737's "show the session name and id"
+/// on the `irc` row. A session with no name shows the id alone rather than an empty placeholder.
+#[must_use]
+pub fn session_field(name: Option<&str>, short_id: &str) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n}\u{b7}{short_id}"),
+        None => short_id.to_string(),
+    }
+}
+
+/// The `[<model short>]` field: the model id with any provider prefix dropped, because the row has
+/// one cell budget and the routing half is not what the operator is reading for.
+#[must_use]
+pub fn model_field(model: &str) -> String {
+    let tail = model.rsplit('/').next().unwrap_or(model);
+    if tail.is_empty() {
+        model.to_string()
+    } else {
+        tail.to_string()
+    }
+}
+
+/// The `[Lag 0.4]` field — the last model latency, in seconds to one decimal. `None` before a
+/// latency has been observed draws **no field at all**: a fabricated `0.0` would claim a measurement
+/// that never happened.
+#[must_use]
+pub fn lag_field(ms: Option<u64>) -> Option<String> {
+    ms.map(|ms| format!("Lag {:.1}", ms as f64 / 1000.0))
+}
+
+/// The `[Act: N]` field — how many tools/agents are running right now. `0` draws nothing, so a
+/// quiet session's row stays short.
+#[must_use]
+pub fn act_field(running: usize) -> Option<String> {
+    (running > 0).then(|| format!("Act: {running}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nick_prefers_the_setting_then_the_username_then_the_fallback() {
+        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");
+        assert_eq!(nick(None, Some("sniffski")), "sniffski");
+        assert_eq!(nick(Some("   "), Some("sniffski")), "sniffski");
+        assert_eq!(nick(None, None), FALLBACK_NICK);
+        // A personal name is never hard-coded: with nothing configured and no username, the
+        // neutral fallback is used.
+        assert_ne!(nick(None, None), "ivo");
+    }
+
+    #[test]
+    fn the_prompt_is_the_short_bracketed_form_the_operator_asked_for() {
+        assert_eq!(prompt_label("ivo"), "[ivo] > ");
+        // The continuation indent is exactly the label's width, so a wrapped buffer aligns.
+        assert_eq!(
+            prompt_cont("ivo").chars().count(),
+            prompt_label("ivo").chars().count()
+        );
+    }
+
+    #[test]
+    fn the_stamp_keeps_hours_and_minutes_and_never_mangles_another_shape() {
+        assert_eq!(hhmm("07:52:31Z"), "07:52");
+        assert_eq!(stamp("07:52:31Z"), "[07:52] ");
+        // A pinned clock that is not `HH:MM:SSZ` is passed through rather than truncated.
+        assert_eq!(hhmm("pinned"), "pinned");
+    }
+
+    #[test]
+    fn transcript_lines_match_the_mockup() {
+        assert_eq!(user_line("07:52:00Z", "ivo", "hey"), "[07:52] <ivo> hey");
+        assert_eq!(
+            assistant_line("07:52:00Z", "Hey! What are we working on?"),
+            "[07:52] <jack> Hey! What are we working on?"
+        );
+        // A reply's continuation row is blank at the same width, so it hangs under its lead-in.
+        assert_eq!(
+            assistant_cont("07:52:00Z").chars().count(),
+            assistant_line("07:52:00Z", "").chars().count()
+        );
+    }
+
+    #[test]
+    fn tool_lines_name_the_verb_and_carry_the_verdict_tag() {
+        assert_eq!(
+            tool_line("07:53:00Z", "runs", "git status", Some("ok 0.4s")),
+            "[07:53] -:- jack runs: git status   [ok 0.4s]"
+        );
+        assert_eq!(
+            tool_line("07:53:00Z", "reads", "src/main.rs", None),
+            "[07:53] -:- jack reads: src/main.rs"
+        );
+        assert_eq!(tool_verb(Some("Bash")), "runs");
+        assert_eq!(tool_verb(Some("Read")), "reads");
+        assert_eq!(tool_verb(Some("Edit")), "edits");
+        assert_eq!(tool_verb(Some("Nonesuch")), "runs");
+    }
+
+    #[test]
+    fn notices_use_the_server_message_shape() {
+        assert_eq!(
+            notice_line("monitor poll CI done"),
+            "-!- monitor poll CI done"
+        );
+    }
+
+    #[test]
+    fn status_bar_fields_carry_the_session_name_and_id() {
+        assert_eq!(members_field("ivo"), "ivo(+jack)");
+        assert_eq!(
+            session_field(Some("lane-738"), "5611b955"),
+            "lane-738\u{b7}5611b955"
+        );
+        // No name: the id alone, never an empty placeholder.
+        assert_eq!(session_field(None, "5611b955"), "5611b955");
+        assert_eq!(session_field(Some("  "), "5611b955"), "5611b955");
+        assert_eq!(
+            model_field("nvidia/DeepSeek-V4.1-Flash"),
+            "DeepSeek-V4.1-Flash"
+        );
+        assert_eq!(model_field("gpt-4"), "gpt-4");
+    }
+
+    #[test]
+    fn lag_and_act_fields_are_absent_rather_than_fabricated() {
+        assert_eq!(lag_field(Some(400)).as_deref(), Some("Lag 0.4"));
+        assert_eq!(lag_field(None), None);
+        assert_eq!(act_field(2).as_deref(), Some("Act: 2"));
+        assert_eq!(act_field(0), None);
+    }
+}

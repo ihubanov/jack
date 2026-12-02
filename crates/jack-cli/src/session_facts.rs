@@ -67,15 +67,37 @@ pub(crate) struct SessionConfig {
 /// (`<cwd>/.jack/settings.json`), then **user** (`<config-home>/settings.json`). The managed layer's
 /// position is not established and is deliberately not consulted (same rule the `--dump-config`
 /// surface applies).
-fn resolved_setting(layers: &SettingsLayers, key: &str) -> Option<Value> {
+pub(crate) fn resolved_setting(layers: &SettingsLayers, key: &str) -> Option<Value> {
     for path in [&layers.local, &layers.project, &layers.user] {
         if let Ok(Some(value)) = read_layer(path) {
-            if let Some(found) = value.get(key) {
+            if let Some(found) = lookup(&value, key) {
                 return Some(found.clone());
             }
         }
     }
     None
+}
+
+/// Resolve `key` inside one layer's JSON.
+///
+/// A key with no `.` is a **top-level** name, exactly as before. A key that carries dots
+/// (`ui.theme`, #738) is a group path: settings files hold nested objects — `{"keybindings":{…}}`,
+/// `{"ui":{"theme":"irc"}}` — so a literal `value.get("ui.theme")` would only ever match a dotted
+/// *string* key that no settings file has. The walk is segment-by-segment and a missing segment
+/// yields `None`, so an absent group is simply "not set here" and the next layer is consulted.
+///
+/// The whole-group object is returned when a path's parent exists but names no leaf — a caller that
+/// asks for `ui` gets the object. That fallback is not reachable from the current call sites, all of
+/// which name a leaf, but it keeps the lookup honest rather than silently truncating a path.
+fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    if !key.contains('.') {
+        return value.get(key);
+    }
+    let mut cursor = value;
+    for segment in key.split('.') {
+        cursor = cursor.get(segment)?;
+    }
+    Some(cursor)
 }
 
 /// #507: every model id the settings layers configure, in the established precedence order
@@ -365,6 +387,62 @@ mod tests {
             project: PathBuf::from("/nonexistent/project.json"),
             local: PathBuf::from("/nonexistent/local.json"),
         }
+    }
+
+    /// #738: a settings file holds **nested** objects, so a `ui.theme` / `ui.nick` entry must be
+    /// reachable. Before the fix `resolved_setting` did a literal `value.get("ui.theme")`, which no
+    /// settings file can match — so the `irc` theme could be selected by `--theme` and by
+    /// `JACK_THEME`, but never by `ui.theme` in settings, and the issue's requirement that the
+    /// setting work would have been silently unmet.
+    #[test]
+    fn a_dotted_setting_key_walks_into_its_nested_object() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"model":"top","ui":{"theme":"irc","nick":"ivo"},"keybindings":{"composer":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(lookup(&v, "model").and_then(|x| x.as_str()), Some("top"));
+        assert_eq!(lookup(&v, "ui.theme").and_then(|x| x.as_str()), Some("irc"));
+        assert_eq!(lookup(&v, "ui.nick").and_then(|x| x.as_str()), Some("ivo"));
+        // A missing group, a missing leaf and an over-long path are all simply "not set here".
+        assert!(lookup(&v, "ui.absent").is_none());
+        assert!(lookup(&v, "absent.theme").is_none());
+        assert!(lookup(&v, "ui.theme.deeper").is_none());
+        // A dotted leaf is never mistaken for a top-level name of the same spelling.
+        assert!(
+            lookup(&v, "ui").is_some(),
+            "the group itself is addressable"
+        );
+    }
+
+    /// #738: the resolution order is unchanged for a nested key — local beats project beats user.
+    #[test]
+    fn a_nested_setting_respects_the_layer_precedence() {
+        let dir = std::env::temp_dir().join(format!("jack-738-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let layers = SettingsLayers {
+            managed: dir.join("managed.json"),
+            user: dir.join("user.json"),
+            project: dir.join("project.json"),
+            local: dir.join("local.json"),
+        };
+        std::fs::write(&layers.user, r#"{"ui":{"theme":"light"}}"#).unwrap();
+        assert_eq!(
+            resolved_setting(&layers, "ui.theme").and_then(|v| v.as_str().map(str::to_string)),
+            Some("light".to_string())
+        );
+        std::fs::write(&layers.project, r#"{"ui":{"theme":"irc"}}"#).unwrap();
+        assert_eq!(
+            resolved_setting(&layers, "ui.theme").and_then(|v| v.as_str().map(str::to_string)),
+            Some("irc".to_string())
+        );
+        std::fs::write(&layers.local, r#"{"ui":{"theme":"mono"}}"#).unwrap();
+        assert_eq!(
+            resolved_setting(&layers, "ui.theme").and_then(|v| v.as_str().map(str::to_string)),
+            Some("mono".to_string())
+        );
+        // An unset key is None, not a fabricated default.
+        assert!(resolved_setting(&layers, "ui.nick").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #507: the picker's fallback list is every model the settings layers configure, in the

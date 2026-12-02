@@ -563,6 +563,14 @@ struct Cli {
     #[arg(long = "name", value_name = "name")]
     name: Option<String>,
 
+    // #738: pick the TUI colour theme for this launch, overriding `ui.theme` in settings and
+    // `JACK_THEME` in the environment. The renderer draws the shell with the operator's chosen
+    // theme. An unknown name is a loud error, not a silent fall back to dark: the operator asked
+    // for a theme and got a different one would be the same defect class as a dead key.
+    /// TUI colour theme: dark, light, mono or irc.
+    #[arg(long = "theme", value_name = "theme")]
+    theme: Option<String>,
+
     // Additional directories to allow **tool read access** to (#142), beyond the workspace root.
     // Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
     // permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
@@ -2163,6 +2171,7 @@ async fn run(cli: Cli) -> ExitCode {
                 cli.resident_stats,
                 &roots,
                 cli.worktree.as_deref(),
+                cli.theme.as_deref(),
                 _herdr_state,
                 // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
                 // malformed id; `session_plan` above has already treated it as a fresh session.

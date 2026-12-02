@@ -1070,6 +1070,22 @@ pub struct TuiUi<B: Backend> {
     /// through it ([`TuiUi::set_theme`]) instead of naming a literal colour at the call site.
     /// Defaults to [`Theme::dark`] — the operator's one opinionated default (#190).
     theme: Mutex<Theme>,
+    /// #738: the operator's nick on an `irc` transcript line. Resolved once at launch from
+    /// `ui.nick`, else the OS username ([`crate::irc::nick`]); the renderer never reads the
+    /// environment itself, so a pinned frame stays deterministic. Unused by every other theme.
+    nick: Mutex<String>,
+    /// #738: the session's own label for the `irc` status bar — `<name>·<short id>`, else the
+    /// short id alone. Pushed by the runner, which is the only code that knows the plan id.
+    session_label: Mutex<String>,
+    /// #738: the model id the `irc` status bar names in its `[<model short>]` field. The header
+    /// carries it inside a composed string; the bar needs just the id, so it is pushed separately
+    /// rather than parsed back out.
+    model: Mutex<String>,
+    /// #738: the last model **latency** the bar's `[Lag N]` field reports. Held across turns, so an
+    /// idle bar still names the last real measurement instead of blanking it the moment a turn
+    /// ends; `None` until a turn reports one, because a fabricated `0.0` would claim a measurement
+    /// that never happened.
+    last_lag_ms: Mutex<Option<u64>>,
     /// Parsed-Markdown blocks keyed by source string (**T-29**), kept across the re-renders of
     /// an in-flight message so a delta re-lexes only the block that changed. Emptied by
     /// [`TuiUi::set_theme`] because fenced-code lines carry resolved theme colours.
@@ -1336,6 +1352,10 @@ impl<B: Backend> TuiUi<B> {
             input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
+            nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
+            session_label: Mutex::new(String::new()),
+            model: Mutex::new(String::new()),
+            last_lag_ms: Mutex::new(None),
             markdown_cache: Mutex::new(MarkdownCache::default()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
@@ -1585,6 +1605,20 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #738: set the operator's nick for the opt-in `irc` theme. A no-op on every other theme —
+    /// nothing else draws a nick — so a caller can set it unconditionally at launch.
+    pub fn set_nick(&self, nick: impl Into<String>) {
+        *self.nick.lock().unwrap() = nick.into();
+        self.draw();
+    }
+
+    /// #738: set the `irc` status bar's session label (`<name>·<short id>`, or the id alone).
+    /// The runner supplies it because only the runner holds the session plan.
+    pub fn set_session_label(&self, label: impl Into<String>) {
+        *self.session_label.lock().unwrap() = label.into();
+        self.draw();
+    }
+
     /// Install the session's resolved key table — the pinned defaults with the user's
     /// `keybindings` merged over them (**T-49**) — and redraw so the idle hint row follows.
     pub fn set_keymap(&self, keymap: crate::keymap::Keymap) {
@@ -1601,6 +1635,13 @@ impl<B: Backend> TuiUi<B> {
     /// `elapsed_ms` on every redraw, so both the elapsed cell and the derived `tok/s` are computed
     /// from one clock and cannot disagree. A caller may leave `elapsed_ms` at 0.
     pub fn set_working(&self, working: Option<(u64, TurnMetrics)>) {
+        // #738: remember the model's own latency for the `irc` bar. Recorded only when the turn
+        // reports one, so the field never invents a number the provider did not give.
+        if let Some((_, metrics)) = working {
+            if let Some(ms) = metrics.time_to_first_token_ms {
+                *self.last_lag_ms.lock().unwrap() = Some(ms);
+            }
+        }
         *self.working.lock().unwrap() = working;
         self.draw();
     }
@@ -2733,6 +2774,9 @@ impl<B: Backend> TuiUi<B> {
     /// the cwd/branch the runner captured at launch are left byte-identical, so the status line
     /// stays the session's own and cannot drift.
     pub fn set_model(&self, model: &str) {
+        // #738: the `irc` status bar names the model in its own `[<model>]` field. Recorded here
+        // so the one place that knows a model was set is the one place that updates both.
+        *self.model.lock().unwrap() = model.to_string();
         let mut header = self.header.lock().unwrap();
         let mut parts: Vec<String> = header.split(" \u{b7} ").map(str::to_string).collect();
         if parts.len() >= 2 {
@@ -2840,7 +2884,11 @@ impl<B: Backend> TuiUi<B> {
     /// Synchronous on purpose: the key reader is a plain thread with no async context, so it
     /// reaches the pane through here rather than through `Ui::emit` (#178).
     pub fn push_notice(&self, message: &str) {
-        let color = self.theme.lock().unwrap().resolve(Token::DimDetail);
+        let theme = self.theme.lock().unwrap().clone();
+        let color = theme.resolve(Token::DimDetail);
+        // #738: the `irc` theme draws a notice as `-!- text`, the classic client's server-message
+        // shape, so a background report is not mistaken for either a nick line or a tool call.
+        let irc = theme.is_irc();
         let short = crate::notice::shorten(message);
         let key = crate::notice::source_key(message);
         // A model-call retry is a progress indicator, not a fact: attempt k REPLACES attempt k-1
@@ -2880,7 +2928,7 @@ impl<B: Backend> TuiUi<B> {
         if joins {
             let g = group.as_mut().unwrap();
             let shown = if retry {
-                format!("[note] {short}")
+                note_text(irc, &short)
             } else {
                 g.count += 1;
                 crate::notice::grouped_line(g.key.as_deref().unwrap_or_default(), g.count)
@@ -2899,7 +2947,7 @@ impl<B: Backend> TuiUi<B> {
             return;
         }
         let row = t.len();
-        let shown = format!("[note] {short}");
+        let shown = note_text(irc, &short);
         t.push(Line::from(Span::styled(
             shown.clone(),
             Style::default().fg(color),
@@ -2952,6 +3000,79 @@ impl<B: Backend> TuiUi<B> {
     fn bump_transcript(&self) {
         *self.transcript_version.lock().unwrap() += 1;
         self.heights_valid.lock().unwrap().1 = 0;
+    }
+
+    /// #738: the `irc` status bar, as spans.
+    ///
+    /// `[hh:mm] [<nick>(+jack)] [<session>·<short id>] [<model>] [Lag N] [Act: N]` — the field set
+    /// the operator's mockup pins. Every field is optional except the clock and the member pair, and
+    /// an absent one is **omitted** rather than drawn empty: a `[]` would read as a broken bar, and
+    /// the `Lag`/`Act` fields specifically must not claim a measurement or an activity that does not
+    /// exist. A set `status` (a stop label, an error) is appended after the fields so the theme can
+    /// never swallow it.
+    ///
+    /// Called only when the active theme is `irc`; the default row is untouched.
+    fn irc_status_spans(
+        &self,
+        theme: &Theme,
+        status: &str,
+        working: Option<(u64, TurnMetrics)>,
+    ) -> Vec<Span<'static>> {
+        let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+        let text_style = Style::default().fg(theme.resolve(Token::StatusBarBracket));
+        let field_style = Style::default().fg(theme.resolve(Token::StatusText));
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let push_field = |spans: &mut Vec<Span<'static>>, text: &str| {
+            spans.push(Span::styled("[", text_style));
+            spans.push(Span::styled(text.to_string(), field_style));
+            spans.push(Span::styled("]", text_style));
+            spans.push(Span::raw(" "));
+        };
+        // The clock is the first field, bracketed like the rest and in the grey stamp hue.
+        spans.push(Span::styled("[", text_style));
+        spans.push(Span::styled(
+            crate::irc::hhmm(&clock),
+            Style::default().fg(theme.resolve(Token::Timestamp)),
+        ));
+        spans.push(Span::styled("]", text_style));
+        spans.push(Span::raw(" "));
+        push_field(
+            &mut spans,
+            &crate::irc::members_field(&self.nick.lock().unwrap()),
+        );
+        let label = self.session_label.lock().unwrap().clone();
+        if !label.is_empty() {
+            push_field(&mut spans, &label);
+        }
+        let model = self.model.lock().unwrap().clone();
+        if !model.is_empty() {
+            push_field(&mut spans, &crate::irc::model_field(&model));
+        }
+        // Lag: the live turn's own latency when it has one, else the last one observed.
+        let live_lag = working.and_then(|(_, m)| m.time_to_first_token_ms);
+        let lag = live_lag.or(*self.last_lag_ms.lock().unwrap());
+        if let Some(text) = crate::irc::lag_field(lag) {
+            push_field(&mut spans, &text);
+        }
+        // Act: everything running right now — tool calls in flight plus live sub-agents.
+        let running = *self.tools_in_flight.lock().unwrap()
+            + self
+                .agent_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.finished.is_none() && !a.settled)
+                .count();
+        if let Some(text) = crate::irc::act_field(running) {
+            push_field(&mut spans, &text);
+        }
+        if !status.is_empty() {
+            spans.push(Span::styled(
+                status.to_string(),
+                Style::default().fg(theme.resolve(Token::StatusText)),
+            ));
+        }
+        spans
     }
 
     /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
@@ -3038,18 +3159,37 @@ impl<B: Backend> TuiUi<B> {
         // the header while the reply streams).
         let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-        out.push(Line::from(vec![
-            Span::styled(
-                JACK_LABEL,
-                Style::default()
-                    .fg(theme.resolve(Token::SpeakerJack))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {clock}"),
-                Style::default().fg(theme.resolve(Token::DimDetail)),
-            ),
-        ]));
+        // #738: the `irc` theme opens a reply with `[hh:mm] <jack>` and hangs the body under a
+        // blank indent of the same width. Every other theme keeps the `[jack] <clock>` header and
+        // its accent gutter, byte-for-byte.
+        let irc = theme.is_irc();
+        if irc {
+            out.push(Line::from(vec![
+                Span::styled(
+                    crate::irc::stamp(&clock),
+                    Style::default().fg(theme.resolve(Token::Timestamp)),
+                ),
+                Span::styled(
+                    format!("<{}> ", crate::irc::JACK_NICK),
+                    Style::default()
+                        .fg(theme.resolve(Token::NickJack))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else {
+            out.push(Line::from(vec![
+                Span::styled(
+                    JACK_LABEL,
+                    Style::default()
+                        .fg(theme.resolve(Token::SpeakerJack))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {clock}"),
+                    Style::default().fg(theme.resolve(Token::DimDetail)),
+                ),
+            ]));
+        }
         let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
         // #295/U8: the rows a fold splits out of ONE reply row are still that one logical line, so
         // record which rows are fold continuations in lockstep with `out`. The header row is not a
@@ -3067,7 +3207,17 @@ impl<B: Backend> TuiUi<B> {
             // wrapped reply hangs under its own lead-in instead of restarting at column 0
             // (#295/U8). The fold breaks at a word boundary where there is one (#584).
             for (row, kind) in fold_answer_spans(&line.spans, budget) {
-                let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
+                // #738: `irc` hangs a reply under a blank indent so the words align with the
+                // first row's text; the default theme keeps its accent gutter.
+                let lead = if irc {
+                    Span::styled(
+                        crate::irc::assistant_cont(&clock),
+                        Style::default().fg(theme.resolve(Token::Timestamp)),
+                    )
+                } else {
+                    Span::styled(JACK_GUTTER, gutter)
+                };
+                let mut spans: Vec<Span<'static>> = vec![lead];
                 spans.extend(row);
                 out.push(Line::from(spans));
                 folds.push(kind);
@@ -3638,7 +3788,50 @@ impl<B: Backend> TuiUi<B> {
             total_lines,
             result.as_deref(),
         );
-        let header = Line::from(Span::styled(header_text, style(tone)));
+        // #738: the `irc` theme draws one classic-client line per call —
+        // `[hh:mm] -:- jack runs: git status   [ok 0.4s]` — with the verdict as a bracketed tag.
+        // Every other theme keeps the #319/#358 header row byte-for-byte.
+        let header = if theme.is_irc() {
+            let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+            let verb = crate::irc::tool_verb(tool.as_deref());
+            let arg = crate::irc::tool_arg(&card.summary);
+            let verdict = match outcome {
+                crate::ToolOutcome::Ok { .. } => Some(format!(
+                    "ok {}",
+                    crate::status::fmt_span(elapsed.as_secs_f64(), 1)
+                )),
+                crate::ToolOutcome::Error { message } => {
+                    let exit = message
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("Exit code "))
+                        .and_then(|rest| rest.trim().parse::<i32>().ok());
+                    Some(match exit {
+                        Some(code) => format!("err exit {code}"),
+                        None => "err".to_string(),
+                    })
+                }
+                crate::ToolOutcome::Denied { .. } => Some("denied".to_string()),
+            };
+            let tag = verdict
+                .as_deref()
+                .map(|v| format!("   [{v}]"))
+                .unwrap_or_default();
+            Line::from(vec![
+                Span::styled(
+                    crate::irc::stamp(&clock),
+                    Style::default().fg(theme.resolve(Token::Timestamp)),
+                ),
+                Span::styled(
+                    format!("-:- {} {verb}: ", crate::irc::JACK_NICK),
+                    Style::default().fg(theme.resolve(Token::RoleLabel)),
+                ),
+                Span::styled(arg, Style::default().fg(theme.resolve(Token::ToolLine))),
+                Span::styled(tag, style(tone)),
+            ])
+        } else {
+            Line::from(Span::styled(header_text, style(tone)))
+        };
         // A failure keeps its first error lines visible while collapsed (#336).
         let (error_preview, error_hidden) = match outcome {
             crate::ToolOutcome::Error { message } => (
@@ -4551,7 +4744,7 @@ impl<B: Backend> TuiUi<B> {
                 note.start,
                 note.start + note.len,
                 vec![Line::from(Span::styled(
-                    format!("[note] {}", note.full.replace(['\n', '\r'], " ")),
+                    note_text(theme.is_irc(), &note.full.replace(['\n', '\r'], " ")),
                     style,
                 ))],
             ));
@@ -5367,8 +5560,19 @@ impl<B: Backend> TuiUi<B> {
             };
             let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
             for (i, l) in c_lines.iter().enumerate() {
+                // #738: the `irc` theme draws the short bracketed label instead of the chevron;
+                // every other theme keeps `❯ ` byte-for-byte, so the pinned frames are untouched.
                 let lead = if i == 0 {
-                    Span::styled("\u{276f} ", Style::default().fg(prompt_color))
+                    if theme.is_irc() {
+                        Span::styled(
+                            crate::irc::prompt_label(&self.nick.lock().unwrap()),
+                            Style::default().fg(prompt_color),
+                        )
+                    } else {
+                        Span::styled("\u{276f} ", Style::default().fg(prompt_color))
+                    }
+                } else if theme.is_irc() {
+                    Span::raw(crate::irc::prompt_cont(&self.nick.lock().unwrap()))
                 } else {
                     Span::raw("  ")
                 };
@@ -5479,7 +5683,12 @@ impl<B: Backend> TuiUi<B> {
                 }
                 fresh
             };
-            let spans: Vec<Span> = if !status.is_empty() {
+            let spans: Vec<Span> = if theme.is_irc() {
+                // #738: the classic-client bar — `[time] [nick(+jack)] [session·id] [model]
+                // [Lag N] [Act: N]` on the blue band. A set `status` still rides the end of the
+                // row, so a stop label or an error is never swallowed by the theme.
+                self.irc_status_spans(&theme, &status, working)
+            } else if !status.is_empty() {
                 vec![Span::styled(
                     status.clone(),
                     Style::default().fg(theme.resolve(Token::StatusText)),
@@ -5620,7 +5829,16 @@ impl<B: Backend> TuiUi<B> {
                     merged
                 }
             };
-            f.render_widget(Paragraph::new(Line::from(spans)), chunks[7]);
+            // #738: the `irc` bar is a colour block, so the band is painted as the paragraph's
+            // own background rather than per span — an unfilled tail stays blue instead of
+            // showing the terminal's default behind a half-width row.
+            let bar = Paragraph::new(Line::from(spans));
+            let bar = if theme.is_irc() {
+                bar.style(Style::default().bg(theme.resolve(Token::StatusBarBg)))
+            } else {
+                bar
+            };
+            f.render_widget(bar, chunks[7]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -6511,6 +6729,26 @@ fn row_elapsed(secs: u64) -> String {
 /// not the renderer's: the operator's live screen keeps a real time, and the recorded one is a
 /// constant. UTC rather than local time keeps the renderer free of a timezone dependency; the
 /// `Z` suffix makes the zone explicit instead of silently implying the reader's.
+/// #738: one notice row's text — `-!- text` under the `irc` theme, the long-standing `[note] text`
+/// everywhere else, so every pinned frame built on that prefix stays valid unchanged.
+fn note_text(irc: bool, text: &str) -> String {
+    if irc {
+        crate::irc::notice_line(text)
+    } else {
+        format!("[note] {text}")
+    }
+}
+
+/// #738: the OS username, the `irc` theme's nick when `ui.nick` is unset. Resolved at launch by
+/// the renderer's constructor; the renderer itself never reads the environment per frame, so a
+/// pinned capture stays deterministic.
+fn os_username() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|n| !n.trim().is_empty())
+}
+
 #[must_use]
 fn header_clock(pinned: Option<&str>) -> String {
     if let Some(p) = pinned {
@@ -7662,17 +7900,44 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // row per physical line (the prompt on the first, `USER_CONT` on the rest);
                 // pushing the raw text as one `Line` would weld the lines (the #186 defect).
                 self.push_exchange_rule();
-                let style =
-                    Style::default().fg(self.theme.lock().unwrap().resolve(Token::SpeakerUser));
-                let mut lines = text.split('\n');
-                if let Some(first) = lines.next() {
-                    self.push_styled(vec![Span::styled(
-                        format!("{USER_PROMPT}{first}"),
-                        style.add_modifier(Modifier::BOLD),
-                    )]);
-                }
-                for cont in lines {
-                    self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
+                let theme = self.theme.lock().unwrap().clone();
+                // #738: the `irc` theme speaks in the classic client's shape — one
+                // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
+                // `operator@jack ❯ ` command shape it has always drawn.
+                if theme.is_irc() {
+                    let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+                    let nick = self.nick.lock().unwrap().clone();
+                    let stamp_style = Style::default().fg(theme.resolve(Token::Timestamp));
+                    let nick_style = Style::default()
+                        .fg(theme.resolve(Token::NickUser))
+                        .add_modifier(Modifier::BOLD);
+                    let body_style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+                    for (i, line) in text.split('\n').enumerate() {
+                        let lead = if i == 0 {
+                            vec![
+                                Span::styled(crate::irc::stamp(&clock), stamp_style),
+                                Span::styled(format!("<{nick}> "), nick_style),
+                            ]
+                        } else {
+                            vec![Span::styled(crate::irc::prompt_cont(&nick), stamp_style)]
+                        };
+                        let mut spans = lead;
+                        spans.push(Span::styled(line.to_string(), body_style));
+                        self.push_styled(spans);
+                    }
+                    self.seal_assistant_block();
+                } else {
+                    let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+                    let mut lines = text.split('\n');
+                    if let Some(first) = lines.next() {
+                        self.push_styled(vec![Span::styled(
+                            format!("{USER_PROMPT}{first}"),
+                            style.add_modifier(Modifier::BOLD),
+                        )]);
+                    }
+                    for cont in lines {
+                        self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
+                    }
                 }
                 self.seal_assistant_block();
             }

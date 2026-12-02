@@ -743,6 +743,10 @@ pub async fn run_interactive(
     resident_stats: Option<usize>,
     plugin_dirs: &[PathBuf],
     worktree: Option<&str>,
+    // #738: `--theme <name>`. `None` means the operator named none, so the settings key and then
+    // the environment decide — passed through rather than resolved in `main`, because only this
+    // function has the resolved settings layers.
+    theme_choice: Option<&str>,
     herdr: Option<&jack_herdr::state::StateHandle>,
     // #693: `jack --resume` with no id. The picker cannot be raised before the terminal exists,
     // so the flag is carried in and answered once the renderer owns the screen.
@@ -1470,7 +1474,47 @@ pub async fn run_interactive(
         // #319: the palette follows the terminal. `NO_COLOR` disables hue entirely, `JACK_THEME`
         // overrides, and a light `COLORFGBG` background picks the light table — the renderer itself
         // never reads the environment, so tests stay deterministic.
-        ui.set_theme(jack_tui::Theme::from_env());
+        //
+        // #738: an explicit `--theme <name>` wins over everything, then the `ui.theme` settings
+        // key, then the environment. A name nobody knows is refused loudly — silently drawing the
+        // dark theme because the operator typed `--theme rik` would hide their own typo.
+        // #738: `NO_COLOR` outranks every theme choice, `--theme irc` included — the spec says the
+        // theme must respect it, and a terminal that asked for no colour must not get a blue bar.
+        let chosen_theme = if std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty()) {
+            jack_tui::Theme::mono()
+        } else {
+            match theme_choice {
+                Some(name) => jack_tui::Theme::from_name(name).unwrap_or_else(|| {
+                    eprintln!("error: unknown theme {name:?} (want dark, light, mono or irc)");
+                    std::process::exit(1);
+                }),
+                None => match crate::session_facts::resolved_setting(&settings_layers, "ui.theme")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .and_then(|name| jack_tui::Theme::from_name(&name))
+                {
+                    Some(theme) => theme,
+                    None => jack_tui::Theme::from_env(),
+                },
+            }
+        };
+        ui.set_theme(chosen_theme);
+        // #738: the `irc` theme's nick — `ui.nick`, else the OS username. Set unconditionally: it
+        // is inert on every other theme, and resolving it here keeps the renderer environment-free.
+        let configured_nick = crate::session_facts::resolved_setting(&settings_layers, "ui.nick")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let username = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok();
+        ui.set_nick(jack_tui::irc::nick(
+            configured_nick.as_deref(),
+            username.as_deref(),
+        ));
+        // #738 / #737: the `irc` status bar's session label — the session's own `/rename` title
+        // when it has one, else the short id. Only the runner holds the plan id.
+        ui.set_session_label(jack_tui::irc::session_field(
+            name,
+            crate::interactive::short_id(&plan.id),
+        ));
         ui.set_header(jack_tui::header_line(
             &model,
             &cwd_disp,
