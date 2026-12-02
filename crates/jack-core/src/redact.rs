@@ -77,6 +77,12 @@ pub fn redact_secrets(input: &str) -> String {
     s = scrub_url_userinfo(&s);
     s = scrub_headers(&s);
     s = scrub_assignments(&s);
+    // #750: mask `NAME=value` where NAME is an ALL-CAPS environment-variable name carrying a
+    // secret marker (`DEEPSEEK_API_KEY=`, `GITLAB_TOKEN=`, `PGPASSWORD=`). The fixed key list above
+    // refuses a match preceded by `_`, so it misses every prefixed env name — exactly the shape a
+    // process-environment dump has. The #680 noun rule is NOT used here: it masks any `...key=`
+    // word, and tool output carries SOURCE CODE, where `sort_key=` must stay readable.
+    s = scrub_env_assignments(&s);
     scrub_netrc_password(&s)
 }
 
@@ -716,6 +722,87 @@ const ASSIGNMENT_KEYS: &[&str] = &[
     "secret",
 ];
 
+/// The markers that make an ALL-CAPS identifier a secret-bearing environment variable (#750):
+/// `FOO_SECRET`, `DEEPSEEK_API_KEY`, `PGPASSWORD`, `GITLAB_TOKEN`, `SAGE_HMAC_KEY`.
+const ENV_SECRET_MARKERS: &[&str] = &["SECRET", "TOKEN", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+
+/// Mask `NAME=value` where `NAME` is an environment-variable-shaped secret (#750).
+///
+/// [`scrub_assignments`] masks a fixed list of lowercase keys and, by design, refuses a match whose
+/// first character is preceded by `_` (see `at_word_boundary`) — so it masks `token=` but NOT
+/// `GITLAB_TOKEN=` or `DEEPSEEK_API_KEY=`, which is exactly the shape a process-environment dump or
+/// an `env` listing has. This pass closes that hole with an env-NAME rule instead of a key list:
+/// the identifier must be ALL CAPS, digits and underscore, and must contain one of
+/// [`ENV_SECRET_MARKERS`].
+///
+/// The ALL-CAPS requirement is what makes this safe on TOOL OUTPUT, which carries source code: it
+/// masks `SORT_KEY=` (harmless to mask) while leaving `sort_key=` readable. The broader noun rule
+/// (`scrub_credential_assignments`) is kept for the `--debug` log line, where over-masking costs
+/// only legibility.
+///
+/// The value scan stops at NUL as well as at the ordinary terminators: the incident this issue was
+/// filed for was a NUL-SEPARATED blob, where a value that only stopped at whitespace would run on
+/// and leave the following variables unmasked.
+fn scrub_env_assignments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'=' {
+            i += 1;
+            continue;
+        }
+        // The identifier is the maximal run of [A-Za-z0-9_] before the `=`.
+        let mut start = i;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        let name = &s[start..i];
+        let shaped = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && ENV_SECRET_MARKERS.iter().any(|m| name.contains(m));
+        if !shaped {
+            i += 1;
+            continue;
+        }
+        let mut p = skip_spaces(bytes, i + 1);
+        // A quoted value is scanned to its closing quote: `"` is an ordinary terminator, so
+        // stopping there would mask nothing but the opening quote.
+        let quote = match bytes.get(p) {
+            Some(&b @ (b'"' | b'\'')) => Some(b),
+            _ => None,
+        };
+        if quote.is_some() {
+            p += 1;
+        }
+        let value_start = p;
+        match quote {
+            Some(q) => {
+                while p < bytes.len() && bytes[p] != q && bytes[p] != b'\n' {
+                    p += 1;
+                }
+            }
+            None => {
+                while p < bytes.len() && bytes[p] != 0 && !is_value_terminator(bytes[p]) {
+                    p += 1;
+                }
+            }
+        }
+        let value_end = p;
+        if value_end > value_start && &s[value_start..value_end] != MASK {
+            out.push_str(&s[cursor..value_start]);
+            out.push_str(MASK);
+            cursor = value_end;
+        }
+        i = value_end.max(i + 1);
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
 fn scrub_assignments(s: &str) -> String {
     let mut out = s.to_string();
     for key in ASSIGNMENT_KEYS {
@@ -916,12 +1003,75 @@ mod tests {
         assert!(!out.contains(secret), "{out:?}");
         assert!(out.contains(MASK), "{out:?}");
 
-        // The negative control. A prefixed key is preceded by `_`, so `at_word_boundary` refuses it
-        // here and it stays the arbitrary-prefix noun rule's job in `redact_for_log`, which does
-        // mask it (`a_prefixed_env_assignment_never_logs_its_value`). If this ever starts to mask
-        // it, the pass has grown into the noun rule and the two surfaces are no longer distinct.
+        // #750 deliberately changed this case: an ALL-CAPS env name in TOOL OUTPUT is now masked
+        // too, by `scrub_env_assignments`, because that is the shape a process-environment dump
+        // has. The two surfaces stay distinct all the same: the #680 noun rule still owns the
+        // `--debug` line and still over-masks any `...key=` word, while this rule demands an
+        // ALL-CAPS name, so source code (`sort_key=`) stays readable.
         let prefixed = "GH_TOKEN=gh-token-value-here git push";
-        assert_eq!(redact_secrets(prefixed), prefixed);
+        assert_eq!(
+            redact_secrets(prefixed),
+            format!("GH_TOKEN={MASK} git push")
+        );
+    }
+
+    // ---- #750: secret-looking environment assignments ----
+
+    #[test]
+    fn env_secret_assignments_are_masked() {
+        for name in [
+            "GITLAB_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "PGPASSWORD",
+            "AWS_SECRET_ACCESS_KEY",
+            "SAGE_HMAC_KEY",
+            "SERVICE_ACCOUNT_CREDENTIAL",
+        ] {
+            let secret = "a-real-secret-value";
+            let out = redact_secrets(&format!("{name}={secret}"));
+            assert!(!out.contains(secret), "{name} leaked: {out:?}");
+            assert_eq!(out, format!("{name}={MASK}"), "{name}: {out:?}");
+        }
+    }
+
+    /// A process-environment dump is NUL-separated, so the value scan must stop at NUL as well as
+    /// at whitespace — otherwise one value swallows every variable after it.
+    #[test]
+    fn nul_separated_env_dump_masks_every_secret() {
+        let raw =
+            "PATH=/usr/bin\0DEEPSEEK_API_KEY=sk-live-1\0PGPASSWORD=hunter2psql\0HOME=/home/u\0";
+        let out = redact_secrets(raw);
+        assert!(!out.contains("sk-live-1"), "{out:?}");
+        assert!(!out.contains("hunter2psql"), "{out:?}");
+        // The non-secret neighbours survive, so the dump stays diagnosable.
+        assert!(out.contains("PATH=/usr/bin"), "{out:?}");
+        assert!(out.contains("HOME=/home/u"), "{out:?}");
+    }
+
+    /// Tool output carries SOURCE CODE. The env rule must demand an ALL-CAPS name, so a lowercase
+    /// SQL or Rust identifier is left readable — the reason the broader #680 noun rule stays on the
+    /// `--debug` surface only.
+    #[test]
+    fn lowercase_source_identifiers_are_not_masked() {
+        for text in [
+            "let sort_key = compute();",
+            "monkey=banana",
+            "rest_key=x",
+            "SELECT token FROM t;",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "source must stay readable: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_assignment_masking_is_idempotent() {
+        let once = redact_secrets("GITLAB_TOKEN=abc123 next=keep");
+        let twice = redact_secrets(&once);
+        assert_eq!(once, twice, "a second pass must not change the text");
     }
 
     #[test]

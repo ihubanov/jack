@@ -54,6 +54,17 @@ pub const CREDENTIAL_STORE_DENIAL_REASON: &str =
      transcript and in every later request. Use the provided GitLab helper (or the fleet's 0600 \
      curl -K config, passing only its PATH) instead. No file contents were read.";
 
+/// The refusal text for a read of a PROCESS ENVIRONMENT (`/proc/<pid>/environ`, `ps e`) — the
+/// #750 deny set. Kept separate from the credential-store text because the cause and the safe
+/// route differ: there is no file to open, and the supported answer is a presence CHECK that
+/// prints no value.
+pub const PROCESS_ENV_DENIAL_REASON: &str =
+    "credential-store-guard: this is a read of a process environment, denied by policy (#750). \
+     /proc/<pid>/environ (and `ps e`, `ps auxe`) is a NUL-separated dump of EVERY variable the \
+     target process inherited, so reading it puts the whole environment into the transcript and \
+     into every later request. To test ONE variable without printing it, use a presence check \
+     such as `test -n \"$VAR\"`, which reports only the exit status. No environment was read.";
+
 /// A [`PermissionEngine`] decorator that refuses a **read of a credential store** and defers
 /// every other decision to the inner engine (issue #438).
 ///
@@ -74,16 +85,51 @@ impl CredentialStoreEngine {
 #[async_trait]
 impl PermissionEngine for CredentialStoreEngine {
     async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
-        if reads_credential_store(request) {
-            return Decision::Deny {
-                reason: CREDENTIAL_STORE_DENIAL_REASON.to_string(),
-            };
+        if let Some(reason) = read_denial(request) {
+            return Decision::Deny { reason };
         }
         self.inner.evaluate(request, ctx).await
     }
 
     fn dangerous_patterns(&self) -> &[DangerousPattern] {
         self.inner.dangerous_patterns()
+    }
+}
+
+/// The refusal reason when this request reads a credential store or a process environment,
+/// `None` when it reads neither (the decorator then defers to the inner engine).
+fn read_denial(request: &PermissionRequest) -> Option<String> {
+    if reads_credential_store(request) {
+        return Some(CREDENTIAL_STORE_DENIAL_REASON.to_string());
+    }
+    if reads_process_env(request) {
+        return Some(PROCESS_ENV_DENIAL_REASON.to_string());
+    }
+    None
+}
+
+/// True when this request reads a process environment blob (#750): a `Read` of
+/// `/proc/<pid>/environ`, a `Grep`/`Glob` over it, or a `Bash` command that names the path or runs
+/// a `ps` form that prints the environment.
+fn reads_process_env(request: &PermissionRequest) -> bool {
+    match request.tool.as_str() {
+        "Read" | "NotebookRead" => request
+            .input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .is_some_and(is_process_env_path),
+        "Grep" | "Glob" => request
+            .input
+            .get("path")
+            .or_else(|| request.input.get("file_path"))
+            .and_then(Value::as_str)
+            .is_some_and(is_process_env_path),
+        "Bash" => request
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(bash_reads_process_env),
+        _ => false,
     }
 }
 
@@ -95,14 +141,12 @@ fn reads_credential_store(request: &PermissionRequest) -> bool {
             .get("file_path")
             .and_then(Value::as_str)
             .is_some_and(is_credential_store_path),
-        "Grep" | "Glob" => {
-            let path = request
-                .input
-                .get("path")
-                .or_else(|| request.input.get("file_path"))
-                .and_then(Value::as_str);
-            path.is_some_and(is_credential_store_path)
-        }
+        "Grep" | "Glob" => request
+            .input
+            .get("path")
+            .or_else(|| request.input.get("file_path"))
+            .and_then(Value::as_str)
+            .is_some_and(is_credential_store_path),
         "Bash" => request
             .input
             .get("command")
@@ -171,6 +215,93 @@ fn bash_reads_credential_store(command: &str) -> bool {
     command
         .split([';', '&', '|', '\n'])
         .any(segment_reads_credential_store)
+}
+
+/// True when `raw` names a **process environment (or argv) blob** under `/proc`.
+///
+/// #750. The #734 guard closed the "read the file the token lives in" door for the credential
+/// stores. `/proc/<pid>/environ` is a different door onto the SAME secrets: one NUL-separated dump
+/// of every variable the target process inherited, which on this fleet has included exchange API
+/// keys, a database password and an inference key. `/proc/self` and `/proc/thread-self` are the
+/// same read aimed at Jack's own process, so they are covered too. `cmdline` is included because a
+/// process started as `TOKEN=... tool` exposes the same secret through its argv.
+///
+/// The match is a SUBSTRING search, not a prefix one, because the path reaches the shell in many
+/// wrappings — a redirect (`< /proc/1/environ`), an `xargs -0` argument, or a python/perl one-liner
+/// (`open("/proc/self/environ").read()`). The leaf is compared by prefix so the trailing `"` or
+/// `).read()` of an embedded literal does not hide it.
+fn is_process_env_path(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let q = raw.replace('\\', "/").to_lowercase();
+    // `/proc` must begin the path or follow a `/`, so a project directory *named* `proc` inside
+    // the tree does not match. The tail is `<pid|self|thread-self>/<leaf>`.
+    let tail = if let Some(t) = q.strip_prefix("/proc/") {
+        t
+    } else if let Some(i) = q.find("/proc/") {
+        &q[i + "/proc/".len()..]
+    } else {
+        return false;
+    };
+    let Some((pid, leaf)) = tail.split_once('/') else {
+        return false;
+    };
+    let pid_ok = pid == "self"
+        || pid == "thread-self"
+        || (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    pid_ok && (leaf.starts_with("environ") || leaf.starts_with("cmdline"))
+}
+
+/// True when a `ps` invocation asks the kernel to print each process's ENVIRONMENT.
+///
+/// Two generations of `ps` spell this differently, and they must not be confused:
+///
+/// * **BSD style** (dashless selectors): a bare `e` means "show the environment" — `ps e`,
+///   `ps eww`, `ps auxe`.
+/// * **POSIX style** (dash-prefixed): lowercase `-e` means "select every process" and prints NO
+///   environment, while uppercase `-E` is the one that shows it (`ps -E`, `ps -Ee`).
+///
+/// The two are separated by whether the invocation is POSIX style at all. Mixing them per-argument
+/// is what produces bad answers in both directions: a naive "any `e`" denies `ps -ef` (the most
+/// common invocation there is) and also denies `ps -eo user`, where `user` is merely a format
+/// list item passed to `-o`. So: if any argument is dash-prefixed this is POSIX style and only an
+/// uppercase `E` counts; otherwise it is BSD style and a bare lowercase `e` counts.
+fn ps_prints_environment(args: &[&str]) -> bool {
+    let dash_prefixed = args.iter().any(|raw| strip_quotes(raw).starts_with('-'));
+    if dash_prefixed {
+        return args.iter().any(|raw| {
+            let a = strip_quotes(raw);
+            // `-E` and clusters like `-Ee`; lowercase `-e` never counts.
+            a.starts_with('-') && a.chars().skip(1).any(|c| c == 'E')
+        });
+    }
+    args.iter().any(|raw| {
+        let a = strip_quotes(raw);
+        !a.is_empty() && !a.starts_with('-') && (a == "E" || a.contains('e'))
+    })
+}
+
+/// True when a `Bash` command reads a process environment: it names a `/proc/.../environ` (or
+/// `cmdline`) path anywhere — through a redirect, an `xargs` argument, or a language one-liner — or
+/// its command position is a `ps` form that prints the environment.
+fn bash_reads_process_env(command: &str) -> bool {
+    command.split([';', '&', '|', '\n']).any(|segment| {
+        // A redirect or quote prefix sits on the same token as the path (`</proc/1/environ`),
+        // so the token is trimmed of those before the substring test.
+        let names_path = segment.split_whitespace().any(|tok| {
+            let t = strip_quotes(tok).trim_start_matches(['<', '>', '&', '2']);
+            is_process_env_path(t) || is_process_env_path(tok)
+        });
+        if names_path {
+            return true;
+        }
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        match command_position(&tokens) {
+            Some(i) if strip_quotes(tokens[i]) == "ps" => ps_prints_environment(&tokens[i + 1..]),
+            _ => false,
+        }
+    })
 }
 
 /// Commands that reveal a file's contents. A leading wrapper (`sudo`/`env`/`timeout`/…) is
@@ -472,6 +603,120 @@ mod tests {
                 .await,
             Decision::Allow
         );
+    }
+
+    // ---- #750: process environment reads ----
+
+    fn assert_env_denied(decision: Decision) {
+        match decision {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains(CREDENTIAL_STORE_DENIAL_PREFIX),
+                    "reason names the rule: {reason:?}"
+                );
+                assert!(
+                    reason.contains("process environment"),
+                    "reason names the cause: {reason:?}"
+                );
+                // The refusal must not claim the #438 credential-store cause.
+                assert!(
+                    !reason.contains("read of a credential store"),
+                    "must not borrow the credential-store wording: {reason:?}"
+                );
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_of_process_environ_is_denied() {
+        assert_env_denied(verdict("Read", read("/proc/self/environ")).await);
+        assert_env_denied(verdict("Read", read("/proc/1/environ")).await);
+        assert_env_denied(verdict("Read", read("/proc/thread-self/environ")).await);
+        assert_env_denied(verdict("NotebookRead", read("/proc/self/environ")).await);
+        // argv exposes the same secret when a process was started `TOKEN=... tool`.
+        assert_env_denied(verdict("Read", read("/proc/self/cmdline")).await);
+    }
+
+    #[tokio::test]
+    async fn grep_over_process_environ_is_denied() {
+        assert_env_denied(verdict("Grep", grep("/proc/self/environ")).await);
+        assert_env_denied(verdict("Glob", grep("/proc/1234/environ")).await);
+    }
+
+    #[tokio::test]
+    async fn bash_reading_process_environ_is_denied() {
+        assert_env_denied(verdict("Bash", bash("cat /proc/self/environ")).await);
+        assert_env_denied(verdict("Bash", bash("strings /proc/1/environ")).await);
+        // The reported incident's shape: the blob passed through `tr`.
+        assert_env_denied(verdict("Bash", bash("tr '\\0' '\\n' < /proc/1/environ")).await);
+        // A redirect names the file in no reader argument.
+        assert_env_denied(verdict("Bash", bash("xargs -0 -n1 < /proc/2/environ")).await);
+        // A language one-liner.
+        assert_env_denied(
+            verdict(
+                "Bash",
+                bash("python3 -c 'print(open(\"/proc/self/environ\").read())'"),
+            )
+            .await,
+        );
+        // A nested shell string is rescanned.
+        assert_env_denied(verdict("Bash", bash("bash -lc 'cat /proc/self/environ'")).await);
+    }
+
+    #[tokio::test]
+    async fn ps_forms_that_print_the_environment_are_denied() {
+        // Dashless `e` is the BSD "show environment" selector.
+        assert_env_denied(verdict("Bash", bash("ps e")).await);
+        assert_env_denied(verdict("Bash", bash("ps eww")).await);
+        assert_env_denied(verdict("Bash", bash("ps auxe")).await);
+        // The POSIX `-E` spelling, and a wrapper prefix.
+        assert_env_denied(verdict("Bash", bash("ps -E")).await);
+        assert_env_denied(verdict("Bash", bash("sudo ps e")).await);
+    }
+
+    #[tokio::test]
+    async fn ordinary_ps_and_proc_are_allowed() {
+        // `-e` is POSIX "select every process" and prints NO environment — denying it would
+        // refuse the most common `ps` invocation there is.
+        assert_eq!(verdict("Bash", bash("ps -ef")).await, Decision::Allow);
+        assert_eq!(
+            verdict("Bash", bash("ps -eo pid,cmd")).await,
+            Decision::Allow
+        );
+        // `-o user` names a FORMAT, not a selector: `user` merely contains an `e`, so a naive
+        // "any argument with an e" rule would deny the most ordinary stat call there is.
+        assert_eq!(verdict("Bash", bash("ps -eo user")).await, Decision::Allow);
+        assert_eq!(verdict("Bash", bash("ps aux")).await, Decision::Allow);
+        assert_eq!(verdict("Bash", bash("ps")).await, Decision::Allow);
+        // Other `/proc` files carry no environment.
+        assert_eq!(
+            verdict("Read", read("/proc/self/status")).await,
+            Decision::Allow
+        );
+        assert_eq!(
+            verdict("Read", read("/proc/cpuinfo")).await,
+            Decision::Allow
+        );
+        // A project directory merely NAMED `proc` is not `/proc`.
+        assert_eq!(
+            verdict("Read", read("/tmp/u/project/proc/environ.md")).await,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn process_env_path_recognition() {
+        assert!(is_process_env_path("/proc/self/environ"));
+        assert!(is_process_env_path("/proc/1234/environ"));
+        assert!(is_process_env_path("/proc/thread-self/cmdline"));
+        // Trailing punctuation from an embedded literal does not hide the leaf.
+        assert!(is_process_env_path("/proc/self/environ\")"));
+        assert!(!is_process_env_path("/proc/self/status"));
+        assert!(!is_process_env_path("/proc/self"));
+        assert!(!is_process_env_path("/tmp/u/project/proc/environ"));
+        assert!(!is_process_env_path("proc/self/environ"));
+        assert!(!is_process_env_path(""));
     }
 
     #[test]

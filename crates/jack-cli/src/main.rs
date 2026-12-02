@@ -614,6 +614,21 @@ struct Cli {
     #[arg(long = "invoke-tool-commit", hide = true)]
     invoke_tool_commit: bool,
 
+    // #750 test surface: judge one tool request through the session's permission FLOOR and print
+    // the decision, without running the tool. A `--invoke-tool` denial test would execute the read
+    // (`invoke_tool` has no engine), which is the very secret leak the guard exists to stop, so the
+    // decision has to be reachable on its own. Hidden.
+    /// Judge one tool request through the permission floor and print the decision.
+    #[arg(long = "check-permission", value_name = "tool", hide = true)]
+    check_permission: Option<String>,
+
+    // #750 test surface: print stdin through the shipped redaction pass. The tool-output
+    // redaction runs only inside the agent loop, so this is the one way a binary test can grade
+    // the mask on the real shipped function rather than a copy.
+    /// Print stdin through the shipped redaction pass.
+    #[arg(long = "redact-stdin", hide = true)]
+    redact_stdin: bool,
+
     // Jack's own test surface (#277): sample the resident tool-result payload on both sides of the
     // per-run release, one `RESIDENT-STATS` line per run (per user prompt in the REPL), and use
     // `<budget_kib>` as the release budget instead of the shipped 64 MiB. Hidden, opt-in, and
@@ -2046,6 +2061,14 @@ async fn run(cli: Cli) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if let Some(tool) = cli.check_permission.clone() {
+        return check_permission(&tool, cli.input.as_deref()).await;
+    }
+
+    if cli.redact_stdin {
+        return redact_stdin();
+    }
+
     if let Some(name) = cli.invoke_tool.clone() {
         return invoke_tool(
             &name,
@@ -2569,6 +2592,60 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
 /// `turn_end: {status, committed | detail}`, and exit is 1 when the tool completed but that commit
 /// did not. A caller that asked for a node write must not read a staged-and-dropped record as
 /// success — that silent drop is the defect the store witness exists to catch.
+/// Judge one tool request through the shipped permission floor and print the decision as JSON.
+///
+/// #750. The inner engine is deliberately `allow_all`: the question a test asks is *does the
+/// credential floor refuse this*, not *what does the session's policy say*, and a permissive inner
+/// engine makes any `deny` attributable to the floor alone. Nothing is executed — the tool is never
+/// constructed and never called.
+async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
+    use jack_perm::{
+        CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, PermissionRequest,
+        RulesEngine, WorkspaceTrust,
+    };
+
+    let input: Value = match input_json {
+        None => json!({}),
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("error: --input is not valid JSON: {err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let engine = CredentialStoreEngine::new(Arc::new(RulesEngine::allow_all()));
+    let request = PermissionRequest {
+        call_id: "check-permission".into(),
+        tool: tool.to_string(),
+        input,
+    };
+    let ctx = PermissionContext {
+        workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        trust: WorkspaceTrust::Trusted,
+    };
+    let decision = engine.evaluate(&request, &ctx).await;
+    let payload = match decision {
+        Decision::Allow => json!({ "tool": tool, "decision": "allow" }),
+        Decision::Deny { reason } => json!({ "tool": tool, "decision": "deny", "reason": reason }),
+        Decision::Ask { reason } => json!({ "tool": tool, "decision": "ask", "reason": reason }),
+    };
+    println!("{payload}");
+    ExitCode::SUCCESS
+}
+
+/// Print stdin through the shipped redaction pass (`jack_core::redact_secrets`).
+fn redact_stdin() -> ExitCode {
+    use std::io::Read as _;
+    let mut raw = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut raw) {
+        eprintln!("error: could not read stdin: {err}");
+        return ExitCode::from(2);
+    }
+    print!("{}", jack_core::redact_secrets(&raw));
+    ExitCode::SUCCESS
+}
+
 async fn invoke_tool(
     name: &str,
     input_json: Option<&str>,
