@@ -55,8 +55,10 @@ Both sets read their counters off the terminal `result` frame, and neither needs
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -947,6 +949,42 @@ def _run_wire_trial(set_name: str, jack: str, env: dict[str, str], trial_dir: Pa
         server.server_close()
 
 
+def _is_turn_request(body: dict) -> bool:
+    """True when this request is a TURN of the conversation, not one of the agent's SIDE CALLS.
+
+    The seam is the tool roster, and it is a fact about the bytes rather than a guess:
+
+      * a **turn** advertises the roster (`crates/jack-core/src/agent.rs`, `tools:
+        advertised.to_vec()`), so `tools` is a non-empty array;
+      * every **side call** states `tools: Vec::new()` on purpose: the reasoning agent's directive
+        and decision calls (`crates/jack-core/src/reasoning.rs`, `one_call`), the verifier's derive
+        call (`verify.rs`), the `prompt` hook (`hooks_prompt.rs`, "NO tools"), the planner
+        (`planner_spend.rs`, "a planner decides; it does not act") and a sampling request
+        (`sampling_host.rs`, the MCP contract grants no tools).
+
+    Why the judge must make this distinction, rather than merely tolerate an extra body in the
+    list: both side-call kinds actively LIE about the two switches this file measures.
+
+      * `CallOptions::side("disabled", ...)` means every reasoning side call carries `thinking:
+        {"type": "disabled"}` (`crates/jack-provider/src/wire.rs`) REGARDLESS of
+        `JACK_THINK_POLICY`. Read as a turn it reds the control ("disabled with the switch
+        absent") and, on the armed arm, reds it again as a blanket kill -- so a pair that is armed
+        and FIRING reads INCONCLUSIVE. It would equally satisfy "a disabled round exists" for an
+        armed but inert build, which is a false ACTIVE. Both directions are wrong, silently.
+      * A side call states its own budget -- 32 and 4 tokens for the directive and decision calls
+        (`JACK_DIRECTIVE_MAX_TOKENS`, `JACK_DECISION_MAX_TOKENS`), 512 for a sampling request --
+        which is neither `SHIPPED_MAX_TOKENS` nor `MAX_OUTPUT_TOKENS_CAP`. Read as a turn it is an
+        "unnameable number" on BOTH arms of the token lever, redding a perfectly armed pair.
+
+    Neither switch is a statement about side calls: `JACK_MAX_OUTPUT_TOKENS` governs
+    `call_max_tokens` in the agent loop, and `JACK_THINK_POLICY` governs a round of the
+    conversation. So the judge reads turns, and a run that produced no turn produced no reading of
+    either switch -- `_judge_wire` says so BY NAME rather than scoring side calls as a zero.
+    """
+    tools = body.get("tools")
+    return isinstance(tools, list) and bool(tools)
+
+
 def _is_continuation(body: dict) -> bool:
     """True when this request is a round AFTER a tool result.
 
@@ -997,25 +1035,43 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
         CONTINUATION while the FIRST round stays enabled. The second half is the whole mechanism:
         a build that disabled thinking unconditionally would satisfy "a disabled round exists" and
         is exactly the behaviour the policy exists to avoid.
+
+    Only TURN requests are judged (`_is_turn_request`). Every side call -- the reasoning agent's
+    directive and decision calls, the verifier, the planner, a hook prompt -- states `tools: []`
+    and its own budget, and the reasoning ones state `thinking: disabled` from the CALLER. Judged
+    as rounds they answer both levers wrongly in both directions, silently: a side call is a
+    disabled request with the policy absent, and it carries a `max_tokens` nobody configured.
+    Neither switch was ever a statement about a side call.
     """
     failures: list[str] = []
 
+    # The bodies this judge is entitled to read: the conversation's turns, not the agent's side
+    # calls. Kept as a separate map so the table can still SHOW the side calls it set aside --
+    # silently dropping them would hide a change in how many a run makes.
+    turns: dict[str, list[dict]] = {arm: [b for b in bodies[arm] if _is_turn_request(b)]
+                                    for arm in arm_names}
+    side_calls = {arm: len(bodies[arm]) - len(turns[arm]) for arm in arm_names}
+
     print()
     if set_name == "680-maxout":
-        header = f"{'arm':<8} {'requests':>9} {'distinct max_tokens':>22}"
+        header = (f"{'arm':<8} {'turns':>7} {'side':>6} {'distinct max_tokens':>22}")
     else:
-        header = f"{'arm':<8} {'requests':>9} {'continuations':>14} {'disabled rounds':>16}"
+        header = (f"{'arm':<8} {'turns':>7} {'side':>6} {'continuations':>14} "
+                  f"{'disabled rounds':>16}")
     print(header)
     print("-" * len(header))
     for arm in arm_names:
-        got = bodies[arm]
+        got = turns[arm]
         if set_name == "680-maxout":
             caps = sorted({b.get("max_tokens") for b in got})
-            print(f"{arm:<8} {len(got):>9} {str(caps):>22}")
+            print(f"{arm:<8} {len(got):>7} {side_calls[arm]:>6} {str(caps):>22}")
         else:
             conts = sum(1 for b in got if _is_continuation(b))
             dis = sum(1 for b in got if b.get("thinking") == arms.THINKING_DISABLED)
-            print(f"{arm:<8} {len(got):>9} {conts:>14} {dis:>16}")
+            print(f"{arm:<8} {len(got):>7} {side_calls[arm]:>6} {conts:>14} {dis:>16}")
+    if any(side_calls.values()):
+        print(f"  (`side` is the agent's own sub-calls -- tools: [], their own budget and thinking."
+              f" They are NOT this switch's to measure; see `_is_turn_request`.)")
 
     # 1. A run that sent nothing is unmeasured, never a zero reading.
     for arm in arm_names:
@@ -1023,6 +1079,16 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
             failures.append(
                 f"arm {arm}: no request reached the scripted gateway -- this is not a zero, it is "
                 f"no measurement (the run never opened a transport)"
+            )
+        elif not turns[arm]:
+            # A transport opened and only side calls came out. That is still not a reading of
+            # either switch: no round of the conversation was ever SENT, so nothing here can say
+            # whether `JACK_MAX_OUTPUT_TOKENS` or `JACK_THINK_POLICY` reached the provider.
+            failures.append(
+                f"arm {arm}: {side_calls[arm]} request(s) reached the scripted gateway and not one "
+                f"was a TURN (every body had `tools: []`, i.e. only sub-calls were sent). The "
+                f"switch is measured on a round of the conversation, so this is no reading, not a "
+                f"zero -- the scripted turn must call a tool before it answers"
             )
 
     off_arms = [a for a in arm_names if not arms.ARMS[set_name][a]]
@@ -1035,7 +1101,7 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
         for arm in off_arms:
             want = arms.SHIPPED_MAX_TOKENS
             allowed = {want, _retry_cap(want)}
-            caps = {b.get("max_tokens") for b in bodies[arm]}
+            caps = {b.get("max_tokens") for b in turns[arm]}
             if caps and want not in caps:
                 failures.append(
                     f"arm {arm} (OFF): no request carries the shipped {want}; saw {sorted(caps)} "
@@ -1052,7 +1118,7 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
         for arm in on_arms:
             want = int(arms.MAX_OUTPUT_TOKENS_CAP)
             allowed = {want, _retry_cap(want)}
-            caps = {b.get("max_tokens") for b in bodies[arm]}
+            caps = {b.get("max_tokens") for b in turns[arm]}
             if not caps:
                 continue
             if want not in caps:
@@ -1070,16 +1136,19 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
     else:
         # 2. The control must carry no disabled round at all.
         for arm in off_arms:
-            dis = [b for b in bodies[arm] if b.get("thinking") == arms.THINKING_DISABLED]
+            dis = [b for b in turns[arm] if b.get("thinking") == arms.THINKING_DISABLED]
             if dis:
                 failures.append(
                     f"arm {arm} (OFF): {len(dis)} request(s) carry "
                     f"{arms.THINKING_DISABLED} with the switch absent -- the off path must be the "
                     f"shipped behaviour, byte for byte"
                 )
-        # 3. The armed arm must disable thinking on a CONTINUATION, and only there.
+        # 3. The armed arm must disable thinking on a CONTINUATION, and only there. Read from
+        #    `turns`, never `bodies`: a reasoning side call carries `thinking: disabled` from the
+        #    caller and has no tool result, so counting it here would read as a FIRST round that
+        #    disabled thinking -- the blanket kill -- on an arm that did exactly the right thing.
         for arm in on_arms:
-            conts = [b for b in bodies[arm] if _is_continuation(b)]
+            conts = [b for b in turns[arm] if _is_continuation(b)]
             if not conts:
                 failures.append(
                     f"arm {arm} (ON): no continuation request was sent, so the policy had no round "
@@ -1092,7 +1161,7 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
                     f"{arms.THINKING_DISABLED} -- {arms.THINK_POLICY_SWITCH}="
                     f"{arms.THINK_POLICY_MODE} did not reach the wire"
                 )
-            firsts = [b for b in bodies[arm] if not _is_continuation(b)]
+            firsts = [b for b in turns[arm] if not _is_continuation(b)]
             for body in firsts:
                 if body.get("thinking") == arms.THINKING_DISABLED:
                     failures.append(
@@ -1809,8 +1878,15 @@ def _selftest() -> int:
     # The two #680 lever cells: their judge must fire in BOTH directions, because a checker that can
     # only say ACTIVE is not a checker. Each lever gets "armed and fired", "armed and silent", and
     # the WRONG direction -- the control moving, or the policy degrading into a blanket kill.
+    #
+    # `roster` is not decoration: a TURN advertises the tool list (`agent.rs`, `tools:
+    # advertised.to_vec()`), and `_is_turn_request` uses exactly that to tell a round of the
+    # conversation from the agent's own `tools: []` sub-calls. A fixture without it is not a turn,
+    # so every case below would silently become "no turn request".
+    roster = [{"name": "Bash", "description": "run a command", "input_schema": {}}]
+
     def wire_body(max_tokens=32000, thinking=None, tool_result=False):
-        """One recorded request body, in the shape the wire actually sends."""
+        """One recorded TURN body, in the shape the wire actually sends."""
         messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         if tool_result:
             messages.append(
@@ -1821,10 +1897,25 @@ def _selftest() -> int:
                 {"role": "user",
                  "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
             )
-        body = {"max_tokens": max_tokens, "messages": messages}
+        body = {"max_tokens": max_tokens, "messages": messages, "tools": roster}
         if thinking is not None:
             body["thinking"] = thinking
         return body
+
+    def side_body(max_tokens=32, thinking=arms.THINKING_DISABLED):
+        """One of the agent's own SUB-CALLS, in the shape the wire actually sends.
+
+        The reasoning agent's directive call (`reasoning.rs`, `one_call`): `tools: Vec::new()`,
+        its own `JACK_DIRECTIVE_MAX_TOKENS` budget, and `thinking` stated by the CALLER
+        (`CallOptions::side("disabled", ...)`) rather than by `JACK_THINK_POLICY`. Every field
+        here is read from the product, not invented -- that is what makes it a fair witness.
+        """
+        return {
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "directive?"}]}],
+            "tools": [],
+            "thinking": thinking,
+        }
 
     shipped = wire_body()
     smoke_retry_cap = _retry_cap
@@ -1862,6 +1953,114 @@ def _selftest() -> int:
            _judge_wire("680-think", ["off", "on"], {"off": [first, cont_off], "on": [first, cont_off]}), 3)
     expect("680-think unmeasured (no continuation sent)",
            _judge_wire("680-think", ["off", "on"], {"off": [first], "on": [first]}), 3)
+
+    # The SIDE-CALL seam. Every real run of these cells sends the agent's own sub-calls on the
+    # same connection as its turns: the reasoning directive call is `tools: []`, carries
+    # `thinking: disabled` from the CALLER, and asks for 32 tokens. Judged as rounds, those bodies
+    # red both levers in both directions -- so each case below is a pair that IS armed and firing
+    # and must reach 0 DESPITE the side calls, and a pair whose only bodies are side calls and
+    # must be unmeasured BY NAME.
+    side = side_body()
+
+    def verdict_text(*calls) -> tuple[int, str]:
+        """Run one judge call and hand back its rc plus everything it printed.
+
+        The judge reports its reasoning on stdout; without capturing it a test can only compare
+        exit codes, and an exit code cannot tell "INCONCLUSIVE for the right reason" from
+        "INCONCLUSIVE by accident". Several cases below turn on exactly that difference.
+        """
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _judge_wire(*calls)
+        return rc, buf.getvalue()
+
+    expect("680-think active WITH a reasoning side call on both arms",
+           _judge_wire("680-think", ["off", "on"],
+                       {"off": [first, cont, side], "on": [first, cont_off, side]}), 0)
+    expect("680-maxout active WITH a reasoning side call on both arms",
+           _judge_wire("680-maxout", ["off", "cap"],
+                       {"off": [shipped, side], "cap": [capped, side]}), 0)
+    # ...and the seam is not laxity: a side call may not STAND IN for a turn. The ON arm here is
+    # inert (its continuation stays enabled) and only the sub-call is disabled; that is the false
+    # ACTIVE the discriminator exists to prevent. The exit code is 3 either way, so the REASON is
+    # what separates them: the fixed judge must refuse on the CONTINUATION rule and must NOT claim
+    # the blanket kill. An unfixed judge trips the blanket-kill rule on the side call, which is a
+    # refusal for a fault the arm never committed.
+    rc, text = verdict_text("680-think", ["off", "on"],
+                            {"off": [first, cont], "on": [first, cont, side]})
+    if rc != 3:
+        failures.append(f"680-think side call cannot fake the policy: got exit {rc}, want 3")
+    elif "the FIRST round carries" in text:
+        failures.append(
+            "680-think side call cannot fake the policy: the verdict blames the FIRST round, which "
+            "only happens when the side call is read as a turn -- the seam did not fire"
+        )
+    elif "continuation round(s) carries" not in text:
+        failures.append(
+            "680-think side call cannot fake the policy: exit 3 without naming the continuation, "
+            "so the refusal is not the inert-policy reading this case exists to prove"
+        )
+    else:
+        print("ok   680-think side call cannot fake the policy firing: exit 3, on the "
+              "continuation only")
+
+    # The token lever's version: the side call's own 32-token budget must never appear as a cap.
+    # Both judges return 3, so again the REASON carries the proof -- the fixed judge must report
+    # the arm's real caps and never mention 32.
+    rc, text = verdict_text("680-maxout", ["off", "cap"],
+                            {"off": [shipped, side], "cap": [shipped, side]})
+    if rc != 3:
+        failures.append(f"680-maxout inert WITH a side call: got exit {rc}, want 3")
+    elif "[32," in text or "[32]" in text:
+        failures.append(
+            "680-maxout inert WITH a side call: the side call's 32-token budget is reported as a "
+            "request cap -- it is being read as a turn, so the seam did not fire"
+        )
+    elif "32000" not in text:
+        failures.append(
+            "680-maxout inert WITH a side call: exit 3 without reporting the arm's shipped 32000, "
+            "so the refusal is not the 'switch never reached' reading this case exists to prove"
+        )
+    else:
+        print("ok   680-maxout cap arm inert WITH a side call (32 never reads as the cap): exit 3")
+    # No TURN at all: the transport opened and only sub-calls came out, so neither switch was
+    # ever measured. This must be INCONCLUSIVE for that reason and not read as a zero. `rc` alone
+    # cannot prove it -- an unfixed judge also returns 3 here, for the wrong reason (the side
+    # call's 32-token budget looks like an unnameable cap). So the REASON is asserted too.
+    def verdict_text(*calls) -> tuple[int, str]:
+        """Run one judge call and hand back its rc plus everything it printed.
+
+        The judge reports its reasoning on stdout; without capturing it a test can only compare
+        exit codes, and exit codes cannot tell "unmeasured by name" from "unmeasured by accident".
+        """
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _judge_wire(*calls)
+        return rc, buf.getvalue()
+
+    for setname, arms_ in (("680-think", ["off", "on"]), ("680-maxout", ["off", "cap"])):
+        rc, text = verdict_text(setname, arms_, {"off": [side], "on": [side]}
+                                if setname == "680-think" else {"off": [side], "cap": [side]})
+        if rc != 3:
+            failures.append(f"{setname} unmeasured (only side calls): got exit {rc}, want 3")
+        elif "not one was a TURN" not in text:
+            failures.append(
+                f"{setname} unmeasured (only side calls): exit 3 for the WRONG reason -- the verdict "
+                f"never says 'not one was a TURN', so a side call is still being read as a round"
+            )
+        else:
+            print(f"ok   {setname} unmeasured (only side calls reached the gateway): "
+                  f"exit 3, by name")
+
+    # The discriminator itself, asserted rather than inferred from a verdict: one body of each
+    # kind, and the exact field that separates them.
+    if not _is_turn_request(wire_body()):
+        failures.append("_is_turn_request rejects a TURN (a body advertising the tool roster)")
+    if _is_turn_request(side_body()):
+        failures.append("_is_turn_request accepts a side call (`tools: []`) as a turn")
+    if _is_turn_request({"max_tokens": 32, "messages": []}):
+        failures.append("_is_turn_request accepts a body with NO `tools` key as a turn")
+    print("ok   a turn advertises the roster; a side call (tools: []) is not a turn")
 
     # The arm invariant, EVERY set -- generic over `arms.PAIRS`, not a hardcoded list. It used to
     # read ("711", "640"), which meant a set added later was judged at run time while this
