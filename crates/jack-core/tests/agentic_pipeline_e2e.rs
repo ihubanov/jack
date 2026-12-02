@@ -371,6 +371,9 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 refusal_evidence: false,
                 // #680 lever 2 (2): off, so this row measures the shipped path.
                 skip_verified: false,
+                // #731 (A): nothing declared, so the maintenance intent never fires and this row
+                // measures the shipped #600 evidence bar.
+                maintenance_paths: Vec::new(),
             },
             ..Default::default()
         },
@@ -563,6 +566,9 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 refusal_evidence: false,
                 // #680 lever 2 (2): off, so this row measures the shipped path.
                 skip_verified: false,
+                // #731 (A): nothing declared, so the maintenance intent never fires and this row
+                // measures the shipped #600 evidence bar.
+                maintenance_paths: Vec::new(),
             },
             ..Default::default()
         },

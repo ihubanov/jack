@@ -215,6 +215,10 @@ pub struct VerificationSettings {
     ///
     /// **Off (the default) is byte-identical**: every `Agent` call is spawned exactly as before.
     pub skip_verified: bool,
+    /// #731 (A): the paths an operator declares as **maintenance/bookkeeping**. Empty (the
+    /// default) disables the whole maintenance intent, so an install that declares nothing keeps
+    /// the #600 behaviour byte-for-byte.
+    pub maintenance_paths: Vec<String>,
 }
 
 impl Default for VerificationSettings {
@@ -231,6 +235,7 @@ impl Default for VerificationSettings {
             stop_gate_relay: false,
             refusal_evidence: false,
             skip_verified: false,
+            maintenance_paths: Vec::new(),
         }
     }
 }
@@ -307,6 +312,18 @@ impl VerificationSettings {
         // one variable and be sure the other path was the shipped one.
         if let Some(skip) = get("JACK_VERIFY_SKIP_VERIFIED") {
             settings.skip_verified = truthy(&skip);
+        }
+        // #731 (A): the operator's declared maintenance paths. Unset is EMPTY, which disables the
+        // maintenance intent entirely — so the #600 bar is unchanged unless someone has said which
+        // paths their driver writes for bookkeeping. This is the declaration the issue asks for; the
+        // model cannot make it, because a model that could would be opting itself out of the gate.
+        if let Some(paths) = get("JACK_VERIFY_MAINTENANCE_PATHS") {
+            settings.maintenance_paths = paths
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect();
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -2418,6 +2435,93 @@ pub fn real_action_count(calls: &[ToolCall]) -> usize {
         .count()
 }
 
+/// #731 (A): what a turn is **for**, decided by code from the turn's own evidence.
+///
+/// The #600 execution-evidence checks are written against a *completion claim*: they answer "is
+/// this claim backed by more than a single action?". A **maintenance** turn — a lane resume-refresh,
+/// a bookkeeping write — makes no completion claim at all, so the `>1 real action` bar is the wrong
+/// question for it and refusing it is a false block. Observed on UAT: every fleet lane is non-Bash,
+/// so a `--permission-mode`-style read-only worker doing one `Write` was refused on every turn.
+///
+/// **Never set by the model.** A model that could declare its own turn to be maintenance would be
+/// able to opt out of the gate by asserting it, which is exactly the self-declaration #600 exists to
+/// stop. The intent is therefore derived here, from what the turn actually *did*:
+/// [`turn_intent`] reads the call log and the operator's declared maintenance paths, and nothing
+/// else. A `Task` turn behaves exactly as it does today.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnIntent {
+    /// The turn may claim a task is complete, so the full evidence bar applies. The default.
+    #[default]
+    Task,
+    /// A bookkeeping/resume turn: it may not claim a task done, and the `>1 real action` check does
+    /// not apply. The judge and the remaining checks still do — this exempts one check, not the gate.
+    Maintenance,
+}
+
+/// The path a `Write`/`Edit`-shaped call targets, read from its own argument JSON.
+///
+/// `None` for anything without a `file_path` — a `Bash` command, a non-JSON input, a call whose
+/// input was capped before the path. A `None` here means the call cannot be shown to write into a
+/// declared maintenance path, so it counts as task work ([`turn_intent`] falls back to `Task`).
+fn written_path(call: &ToolCall) -> Option<String> {
+    let input: Value = serde_json::from_str(&call.input).ok()?;
+    input
+        .get("file_path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Does `path` fall inside a declared maintenance path `declared`? An exact match, or a path
+/// beneath it when the declaration names a directory.
+fn under_declared_path(path: &str, declared: &str) -> bool {
+    let declared = declared.trim_end_matches('/');
+    path == declared || path.starts_with(&format!("{declared}/"))
+}
+
+/// #731 (A): decide the turn's [`TurnIntent`] **from evidence**.
+///
+/// A turn is `Maintenance` only when **all** of these hold, because each one is what separates a
+/// bookkeeping write from a task that happens to touch one file:
+///
+/// 1. the operator declared at least one maintenance path ([`VerificationSettings::maintenance_paths`]);
+/// 2. the turn made **exactly one** state-changing call — two effects are work, not housekeeping;
+/// 3. that call is **not** a command ([`COMMAND_TOOLS`]) — a `Bash` ran something, and running
+///    something is the work this gate is about;
+/// 4. the call writes into a declared path.
+///
+/// Anything else — including every turn on a run that declared no paths — is [`TurnIntent::Task`],
+/// so the #600 protection is unchanged unless an operator has explicitly named the paths their
+/// driver uses for bookkeeping. Failing closed in that direction is deliberate: a wrongly-exempted
+/// task turn loses the check entirely, while a wrongly-refused maintenance turn costs one retry.
+#[must_use]
+pub fn turn_intent(settings: &VerificationSettings, calls: &[ToolCall]) -> TurnIntent {
+    if settings.maintenance_paths.is_empty() {
+        return TurnIntent::Task;
+    }
+    let mut wrote = calls.iter().filter(|call| call.wrote);
+    let Some(only) = wrote.next() else {
+        return TurnIntent::Task;
+    };
+    if wrote.next().is_some() {
+        return TurnIntent::Task;
+    }
+    if COMMAND_TOOLS.iter().any(|tool| tool == &only.name) {
+        return TurnIntent::Task;
+    }
+    let Some(path) = written_path(only) else {
+        return TurnIntent::Task;
+    };
+    if settings
+        .maintenance_paths
+        .iter()
+        .any(|declared| under_declared_path(&path, declared))
+    {
+        TurnIntent::Maintenance
+    } else {
+        TurnIntent::Task
+    }
+}
+
 /// **The four code-counted execution-evidence checks**, in the note's order.
 ///
 /// `calls` must be the **whole run's** call log. The loop accumulates `used` for the life of
@@ -2428,12 +2532,31 @@ pub fn real_action_count(calls: &[ToolCall]) -> usize {
 /// Returns the FIRST failing check as a [`StopVerdict`] on axis (A), reusing the existing one
 /// correction-turn machinery and its score-0.0 "a fact, not a probability" end. `None` means every
 /// check passed and the caller may go on to derive the request's own criteria.
+///
+/// #731 (A): `intent` exempts exactly **one** check, (4) `too_few_commands`. A maintenance turn's
+/// single write is its whole job, so "more than one real action" is the wrong bar — that is the
+/// whole defect. Checks (1)–(3) still apply, and deliberately so: they are what catches a
+/// bookkeeping write that **failed** or whose reply was **discarded and never ran**. A resume
+/// refresh that silently did not land is the one lie a lane cannot recover from, so exempting those
+/// would trade a false block for a false pass. The issue's sketch returned `None` for the whole
+/// function; this keeps the three checks that protect the write itself.
 #[must_use]
-pub fn execution_evidence(calls: &[ToolCall], previous: PreviousTurn) -> Option<StopVerdict> {
+pub fn execution_evidence(
+    calls: &[ToolCall],
+    previous: PreviousTurn,
+    intent: TurnIntent,
+) -> Option<StopVerdict> {
     let refusal = terminal_error(calls)
         .or_else(|| parse_error_no_command(previous))
         .or_else(|| discarded_commands(previous))
-        .or_else(|| too_few_commands(calls))?;
+        .or_else(|| {
+            // (4) is a completion-claim bar; a maintenance turn makes no completion claim.
+            if intent == TurnIntent::Maintenance {
+                None
+            } else {
+                too_few_commands(calls)
+            }
+        })?;
     Some(StopVerdict {
         axis: AXIS_VERIFICATION,
         reason: refusal.reason(),
@@ -2515,11 +2638,16 @@ impl EvidenceBudget {
     /// The counter moves only when a check actually fires, so the budget is spent by real refusals
     /// rather than by completed claims. At the cap this returns `None` without consulting the
     /// checks at all — the claim is let through, which is the intentional escape hatch.
-    pub fn check(&mut self, calls: &[ToolCall], previous: PreviousTurn) -> Option<StopVerdict> {
+    pub fn check(
+        &mut self,
+        calls: &[ToolCall],
+        previous: PreviousTurn,
+        intent: TurnIntent,
+    ) -> Option<StopVerdict> {
         if self.rejections >= EXECUTION_EVIDENCE_MAX_REJECTIONS {
             return None;
         }
-        let verdict = execution_evidence(calls, previous)?;
+        let verdict = execution_evidence(calls, previous, intent)?;
         self.rejections += 1;
         Some(verdict)
     }
@@ -3124,8 +3252,9 @@ pub fn code_evidence(
     calls: &[ToolCall],
     previous: PreviousTurn,
     budget: &mut EvidenceBudget,
+    intent: TurnIntent,
 ) -> CodeFallback {
-    match budget.check(calls, previous) {
+    match budget.check(calls, previous, intent) {
         Some(verdict) => CodeFallback::Refused(verdict),
         None => CodeFallback::Unreachable,
     }
@@ -4958,7 +5087,7 @@ mod tests {
     fn a_failing_last_call_refuses_the_claim() {
         // Check (1). The run's own output ends on an error, so it cannot also be done.
         let calls = vec![ToolCall::new("Bash", true, "exit status 1")];
-        let refusal = execution_evidence(&calls, PreviousTurn::default())
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task)
             .expect("a visible terminal error must refuse the claim");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
         assert_eq!(
@@ -4981,7 +5110,10 @@ mod tests {
             ToolCall::new("Bash", true, "boom").with_effect(0, true),
             ToolCall::new("Bash", false, "ok").with_effect(1, true),
         ];
-        assert_eq!(execution_evidence(&calls, PreviousTurn::default()), None);
+        assert_eq!(
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task),
+            None
+        );
     }
 
     #[test]
@@ -4993,7 +5125,7 @@ mod tests {
             ran_command: false,
         };
         assert!(
-            execution_evidence(&[], faulted).is_some(),
+            execution_evidence(&[], faulted, TurnIntent::Task).is_some(),
             "a parse fault with nothing run must refuse"
         );
         let cleared = PreviousTurn {
@@ -5002,7 +5134,7 @@ mod tests {
             ran_command: true,
         };
         assert_eq!(
-            execution_evidence(&[], cleared),
+            execution_evidence(&[], cleared, TurnIntent::Task),
             None,
             "a command that actually ran makes the parse fault moot"
         );
@@ -5016,13 +5148,13 @@ mod tests {
             discarded: true,
             ran_command: false,
         };
-        assert!(execution_evidence(&[], discarded).is_some());
+        assert!(execution_evidence(&[], discarded, TurnIntent::Task).is_some());
         let ran = PreviousTurn {
             parse_fault: false,
             discarded: true,
             ran_command: true,
         };
-        assert_eq!(execution_evidence(&[], ran), None);
+        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task), None);
     }
 
     #[test]
@@ -5032,13 +5164,13 @@ mod tests {
         let single = vec![acted("Edit")];
         assert_eq!(real_action_count(&single), 1);
         assert!(
-            execution_evidence(&single, PreviousTurn::default()).is_some(),
+            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task).is_some(),
             "a one-action run must refuse the claim"
         );
         let two = vec![acted("Edit"), acted("Bash")];
         assert_eq!(real_action_count(&two), 2);
         assert_eq!(
-            execution_evidence(&two, PreviousTurn::default()),
+            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task),
             None,
             "two real actions clear check (4)"
         );
@@ -5054,7 +5186,10 @@ mod tests {
             ToolCall::new("Grep", false, "3 matches"),
         ];
         assert_eq!(real_action_count(&research), 0);
-        assert_eq!(execution_evidence(&research, PreviousTurn::default()), None);
+        assert_eq!(
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task),
+            None
+        );
     }
 
     #[test]
@@ -5065,14 +5200,16 @@ mod tests {
         let mut budget = EvidenceBudget::new();
         for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
             assert!(
-                budget.check(&failing, PreviousTurn::default()).is_some(),
+                budget
+                    .check(&failing, PreviousTurn::default(), TurnIntent::Task)
+                    .is_some(),
                 "rejection {} is still within the budget",
                 i + 1
             );
         }
         assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
         assert_eq!(
-            budget.check(&failing, PreviousTurn::default()),
+            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task),
             None,
             "at the cap the claim is let through, whatever the checks say"
         );
@@ -5088,8 +5225,151 @@ mod tests {
         // The common case: the counter moves on real refusals only, never on a completed claim.
         let mut budget = EvidenceBudget::new();
         let clean = vec![acted("Bash"), acted("Bash")];
-        assert_eq!(budget.check(&clean, PreviousTurn::default()), None);
+        assert_eq!(
+            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task),
+            None
+        );
         assert_eq!(budget.rejections(), 0);
+    }
+
+    // --- #731 (A): a maintenance turn is decided by CODE, from the log ----------------------
+
+    /// A one-write turn into `path`, the shape a lane resume-refresh makes.
+    fn wrote_one(path: &str) -> Vec<ToolCall> {
+        vec![ToolCall::new("Write", false, "ok")
+            .with_effect(0, true)
+            .with_input(&format!(r#"{{"file_path":"{path}"}}"#))]
+    }
+
+    fn with_maintenance_paths(paths: &[&str]) -> VerificationSettings {
+        VerificationSettings {
+            maintenance_paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            ..VerificationSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_maintenance_turn_is_not_refused_for_one_write() {
+        // The defect, exactly: a single Write into a declared bookkeeping path. (#600 check (4)
+        // refused this on every turn, so every non-Bash fleet lane was blocked.)
+        let calls = wrote_one("/runs/lane-3/RESUME.md");
+        let settings = with_maintenance_paths(&["/runs/lane-3"]);
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Maintenance);
+        assert_eq!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                turn_intent(&settings, &calls)
+            ),
+            None,
+            "a resume write is not a completion claim, so the >1-action bar does not apply"
+        );
+    }
+
+    #[test]
+    fn a_task_turn_still_refuses_one_write() {
+        // The #600 protection holds: the SAME single write, into a path nobody declared as
+        // bookkeeping, is still a completion claim resting on one action.
+        let calls = wrote_one("src/parser.rs");
+        let settings = with_maintenance_paths(&["/runs/lane-3"]);
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
+        assert!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                turn_intent(&settings, &calls)
+            )
+            .is_some(),
+            "a one-action task claim must still be refused"
+        );
+    }
+
+    #[test]
+    fn no_declared_paths_means_the_intent_never_escapes_the_bar() {
+        // The install that declares nothing keeps #600 byte-for-byte, whatever the turn writes.
+        let calls = wrote_one("RESUME.md");
+        let settings = VerificationSettings::default();
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
+        assert!(
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task).is_some(),
+            "with no declaration there is no maintenance intent"
+        );
+    }
+
+    #[test]
+    fn a_command_turn_is_never_maintenance_however_it_is_declared() {
+        // A `Bash` that ran something is work, not housekeeping: declaration does not reach it.
+        // This is the case that would otherwise let a driver opt out of the gate by declaring the
+        // directory it runs its commands in.
+        let calls = vec![ToolCall::new("Bash", false, "ok")
+            .with_effect(0, true)
+            .with_input(r#"{"command":"make -C /runs/lane-3"}"#)];
+        let settings = with_maintenance_paths(&["/runs/lane-3"]);
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
+        assert!(
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task).is_some(),
+            "one command is still one action"
+        );
+    }
+
+    #[test]
+    fn two_writes_into_a_declared_path_are_still_work() {
+        // Two effects is work, not housekeeping — the intent is about a single bookkeeping write.
+        let mut calls = wrote_one("/runs/lane-3/RESUME.md");
+        calls.push(
+            ToolCall::new("Write", false, "ok")
+                .with_effect(1, true)
+                .with_input(r#"{"file_path":"/runs/lane-3/NOTES.md"}"#),
+        );
+        let settings = with_maintenance_paths(&["/runs/lane-3"]);
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
+    }
+
+    #[test]
+    fn a_maintenance_turn_that_failed_is_still_refused() {
+        // #731 (A) exempts check (4) ONLY. A resume write that errored is the one lie a lane cannot
+        // recover from, so check (1) must still fire: exempting it would trade a false block for a
+        // false pass.
+        let calls = vec![ToolCall::new("Write", true, "EACCES: permission denied")
+            .with_effect(0, true)
+            .with_input(r#"{"file_path":"/runs/lane-3/RESUME.md"}"#)];
+        let settings = with_maintenance_paths(&["/runs/lane-3"]);
+        assert_eq!(turn_intent(&settings, &calls), TurnIntent::Maintenance);
+        assert!(
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Maintenance).is_some(),
+            "a failed bookkeeping write still refuses"
+        );
+    }
+
+    #[test]
+    fn a_declared_path_matches_itself_and_the_paths_beneath_it_only() {
+        assert!(under_declared_path("/runs/lane-3", "/runs/lane-3"));
+        assert!(under_declared_path(
+            "/runs/lane-3/RESUME.md",
+            "/runs/lane-3"
+        ));
+        assert!(under_declared_path(
+            "/runs/lane-3/RESUME.md",
+            "/runs/lane-3/"
+        ));
+        assert!(
+            !under_declared_path("/runs/lane-33/RESUME.md", "/runs/lane-3"),
+            "a sibling with a shared prefix is NOT beneath the declaration"
+        );
+        assert!(!under_declared_path("src/parser.rs", "/runs/lane-3"));
+    }
+
+    #[test]
+    fn the_declaration_is_read_from_the_environment_and_unset_means_empty() {
+        let unset = VerificationSettings::from_get(|_| None);
+        assert!(
+            unset.maintenance_paths.is_empty(),
+            "an install that declares nothing keeps the #600 bar"
+        );
+        let set = VerificationSettings::from_get(|key| {
+            (key == "JACK_VERIFY_MAINTENANCE_PATHS").then(|| "/runs/lane-3, /runs/lane-4 ,,".into())
+        });
+        assert_eq!(set.maintenance_paths, ["/runs/lane-3", "/runs/lane-4"]);
     }
     // --- #661 (B): the stop-gate relay, OFF by default ---------------------------------------
 

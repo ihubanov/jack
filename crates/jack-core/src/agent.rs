@@ -2120,11 +2120,15 @@ fn rung_two(
     used: &[crate::verify::ToolCall],
     previous: crate::verify::PreviousTurn,
     evidence: &mut crate::verify::EvidenceBudget,
+    settings: &crate::verify::VerificationSettings,
 ) -> crate::verify::CodeFallback {
     if used.is_empty() {
         return crate::verify::CodeFallback::Unreachable;
     }
-    crate::verify::code_evidence(used, previous, evidence)
+    // #731 (A): the intent is derived HERE, from the log plus the operator's declared maintenance
+    // paths — never handed in by the model, which could otherwise opt its own turn out of the gate.
+    let intent = crate::verify::turn_intent(settings, used);
+    crate::verify::code_evidence(used, previous, evidence, intent)
 }
 
 // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
@@ -11118,7 +11122,14 @@ impl Agent {
                     None,
                     "execution-evidence: rejection cap reached, letting the claim through",
                 );
-            } else if let Some(refusal) = evidence.check(used, previous) {
+            }
+            // #731 (A): the intent is derived from the run's own log plus the operator's declared
+            // maintenance paths — never from anything the model said, which could otherwise opt its
+            // own turn out of the gate. It is computed here rather than taken from `rung_two` so the
+            // pre-check and the fallback rung cannot disagree about the same turn.
+            else if let Some(refusal) =
+                evidence.check(used, previous, crate::verify::turn_intent(settings, used))
+            {
                 emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
                 return Some(StopDecision {
                     axis: refusal.axis,
@@ -11291,7 +11302,7 @@ impl Agent {
             //
             // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
             // run whose judge answers perfectly well must not burn that cap for nothing.
-            let code_evidence = rung_two(used, previous, evidence);
+            let code_evidence = rung_two(used, previous, evidence, settings);
             return rung_four(
                 observer,
                 Some(&self.stop_gate),
@@ -11348,7 +11359,7 @@ impl Agent {
                 // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
                 // so an unreachable judge degrades the verdict's resolution rather than its
                 // existence.
-                let code_evidence = rung_two(used, previous, evidence);
+                let code_evidence = rung_two(used, previous, evidence, settings);
                 return rung_four(
                     observer,
                     Some(&self.stop_gate),
@@ -23133,6 +23144,9 @@ mod tests {
                     refusal_evidence: false,
                     // #680 lever 2 (2): off, so this row measures the shipped path.
                     skip_verified: false,
+                    // #731 (A): nothing declared, so the maintenance intent never fires and this
+                    // row measures the shipped #600 evidence bar.
+                    maintenance_paths: Vec::new(),
                 },
                 ..Default::default()
             },
