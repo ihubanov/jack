@@ -90,8 +90,8 @@ pub const SETTINGS_PATH: &str = "/v1/dashboard/settings/reranker";
 /// The rerank dialect SAGE selects with `SAGE_RERANK_KIND` (llama.cpp's `POST /v1/rerank`).
 pub const KIND_LLAMACPP: &str = "llamacpp";
 /// The TEI dialect SAGE selects with `SAGE_RERANK_KIND=tei` (`POST /rerank` with
-/// `{query,texts}`, answering a bare `[{index,score}]` array). The shared KAI endpoint at
-/// `172.30.40.9:9501` speaks this shape, whatever request body it is handed.
+/// `{query,texts}`, answering a bare `[{index,score}]` array). A TEI-style shared reranker
+/// speaks this shape, whatever request body it is handed.
 pub const KIND_TEI: &str = "tei";
 
 /// The remote reranker's wire dialect (#676 follow-up).
