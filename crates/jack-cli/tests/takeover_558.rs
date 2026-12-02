@@ -320,7 +320,9 @@ fn dry_run_writes_nothing_and_reports_the_same_items() {
     // its rows are in the conditional tense. Both are asserted here because either alone leaves the
     // original complaint half-fixed: a header over rows that read `create` still looks like a run
     // that happened, and a `would create` row with no banner reads as one item's wording.
-    let (header, dry_items) = dry_rows.split_first().expect("a dry run reports at least a header");
+    let (header, dry_items) = dry_rows
+        .split_first()
+        .expect("a dry run reports at least a header");
     assert!(
         header.contains("DRY RUN"),
         "the dry run leads with a DRY RUN banner (#736):\n{dry_text}"

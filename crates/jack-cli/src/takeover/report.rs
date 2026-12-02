@@ -205,14 +205,20 @@ mod tests {
         };
 
         let dry = item.row(true);
-        assert!(dry.contains("would create"), "a dry run is prospective: {dry}");
+        assert!(
+            dry.contains("would create"),
+            "a dry run is prospective: {dry}"
+        );
         assert!(
             dry.contains("/home/u/.jack/agents/x.md"),
             "a dry run names where the item would land: {dry}"
         );
 
         let real = item.row(false);
-        assert!(real.contains("created"), "a real run states what happened: {real}");
+        assert!(
+            real.contains("created"),
+            "a real run states what happened: {real}"
+        );
         assert!(
             !real.contains("would"),
             "a real run must not be in the conditional: {real}"
@@ -224,7 +230,11 @@ mod tests {
 
         // The path starts in the SAME column in both, so two reports of one item line up.
         let col = |row: &str| row.find("/home/u/.jack").expect("the path is present");
-        assert_eq!(col(&dry), col(&real), "the path column must not shift:\n{dry}\n{real}");
+        assert_eq!(
+            col(&dry),
+            col(&real),
+            "the path column must not shift:\n{dry}\n{real}"
+        );
     }
 
     /// #736: an overwrite has a tense too, and `skip`/`refused` do not — neither writes in any mode.
@@ -232,10 +242,7 @@ mod tests {
     fn only_the_writing_actions_change_tense() {
         assert_eq!(Action::Overwrite.label(true), "would overwrite");
         assert_eq!(Action::Overwrite.label(false), "overwritten");
-        for action in [
-            Action::Skip(SkipReason::AlreadyCurrent),
-            Action::Refused,
-        ] {
+        for action in [Action::Skip(SkipReason::AlreadyCurrent), Action::Refused] {
             assert_eq!(
                 action.label(true),
                 action.label(false),
