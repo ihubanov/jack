@@ -542,18 +542,22 @@ const CONSUMED_ENTRIES: [&str; 7] = [
     crate::plugin_ident::MCP_FILE,
 ];
 
-/// The payload kinds the loader DOES implement, as one readable list for the refusal text (#628).
+/// The payload kinds the loader DOES implement, as one readable list for the warning text (#741).
 /// It sits beside [`CONSUMED_ENTRIES`] because both answer "what does Jack read?", and a kind added
-/// to one without the other would make the refusal lie.
+/// to one without the other would make the warning lie.
 const SUPPORTED_KINDS: &str =
     "agents/, skills/<name>/SKILL.md, commands/, output-styles/, hooks/hooks.json, .mcp.json";
 
-/// One refusal sentence per unconsumed entry, for [`report_unconsumed`] (#628).
+/// One warning per unconsumed entry, for [`report_unconsumed`] (#741).
 ///
 /// Split from the printing so the sentences are assertable: a session start prints them, a test
 /// compares them.
+///
+/// #741: an unknown file or directory in a third-party plugin is NORMAL — a `bin/`, a `docs/`, an
+/// `lsp/`. The entry contributes nothing and the plugin still loads, so the verdict is `ignored`,
+/// not `refused`; only the warning stays, because silent acceptance is the opposite failure.
 #[must_use]
-pub fn unconsumed_refusals(roots: &[std::path::PathBuf]) -> Vec<String> {
+pub fn unconsumed_warnings(roots: &[std::path::PathBuf]) -> Vec<String> {
     let mut out = Vec::new();
     for root in roots {
         let Some(plugin) = plugin_name(root) else {
@@ -561,9 +565,8 @@ pub fn unconsumed_refusals(roots: &[std::path::PathBuf]) -> Vec<String> {
         };
         for entry in unconsumed_entries(root) {
             out.push(format!(
-                "jack: plugin `{plugin}` at {} carries {}, which no payload kind consumes \
-                 (supported: {SUPPORTED_KINDS}) — refused, not skipped",
-                root.display(),
+                "jack: plugin `{plugin}` carries {}, which Jack does not read (reads: \
+                 {SUPPORTED_KINDS}) — ignored, the plugin still loads",
                 root.join(&entry).display()
             ));
         }
@@ -571,20 +574,21 @@ pub fn unconsumed_refusals(roots: &[std::path::PathBuf]) -> Vec<String> {
     out
 }
 
-/// Refuse, by plugin name and by path, every top-level entry a root carries that no payload kind
-/// consumes (#628) — written to stderr at session start.
+/// Warn, by plugin name and by path, about every top-level entry a root carries that no payload
+/// kind consumes (#741) — written to stderr at session start.
 ///
 /// An unsupported payload kind used to be present, trusted and never read — the opposite failure
 /// from discovery, and one only `--dump-skills`' `unconsumed` list could show, to a caller who asked
 /// for it. A session now says so unprompted: one line per entry, naming the plugin, the path it came
 /// from, and the kinds that ARE read.
 ///
-/// The exit status is unchanged. The root's **supported** payloads still load, the same fail-open
-/// posture a malformed payload gets: "refused" means the entry contributes nothing and Jack says
-/// which one, not that the launch dies. A root with no manifest is not a plugin at all (E4) and
-/// stays silent, exactly as it does for every other kind.
+/// The exit status is unchanged, and refusing was never the behaviour: the root's supported
+/// payloads load and the entry contributes nothing. #741 is about the WORD — a plugin carrying one
+/// extra directory read as a plugin Jack had rejected, which is what the operator reported. A root
+/// with no manifest is not a plugin at all (E4) and stays silent, exactly as it does for every
+/// other kind.
 pub fn report_unconsumed(roots: &[std::path::PathBuf]) {
-    for line in unconsumed_refusals(roots) {
+    for line in unconsumed_warnings(roots) {
         eprintln!("{line}");
     }
 }
@@ -594,7 +598,7 @@ pub fn report_unconsumed(roots: &[std::path::PathBuf]) {
 /// This exists because a root's extra entries were previously dropped without a trace, which made
 /// "this root carried nothing else" indistinguishable from "this root carried things Jack ignored"
 /// — the silent-acceptance failure the `plugin` surface exists to prevent. [`report_unconsumed`] is
-/// the loud half of that answer (#628); the `--dump-skills` `unconsumed` list is the inspectable
+/// the loud half of that answer (#741); the `--dump-skills` `unconsumed` list is the inspectable
 /// one. Only TOP-LEVEL entries are reported: a file inside a consumed directory that the kind's own
 /// reader skipped (say `commands/README.txt`) is not listed, so this does not restate each reader's
 /// filter.
@@ -1167,10 +1171,11 @@ mod tests {
         );
     }
 
-    /// #628: an unsupported payload kind is REFUSED by name and by path at session start, naming
-    /// the kinds that ARE read — so "present but unread" stops looking like "read".
+    /// #741: an unknown payload kind is IGNORED with a warning by name and by path at session
+    /// start, naming the kinds that ARE read — so "present but unread" stops looking like "read",
+    /// while the verdict no longer implies the plugin was rejected (#628's word was the pain).
     #[test]
-    fn an_unsupported_kind_is_refused_by_name_and_path() {
+    fn an_unsupported_kind_is_ignored_with_a_warning() {
         let root = ScratchRoot::new("refuse");
         let manifest = format!(
             "{}/{}",
@@ -1182,8 +1187,8 @@ mod tests {
         root.write("lsp/servers.json", "{}");
         root.write("vendor.md", "notes\n");
 
-        let lines = unconsumed_refusals(std::slice::from_ref(&root.0));
-        assert_eq!(lines.len(), 2, "one line per refused entry: {lines:?}");
+        let lines = unconsumed_warnings(std::slice::from_ref(&root.0));
+        assert_eq!(lines.len(), 2, "one line per ignored entry: {lines:?}");
         // Sorted, so `lsp/` precedes `vendor.md`: the message order is the list's order.
         let lsp = &lines[0];
         assert!(lsp.contains("oddplug"), "must name the plugin: {lsp}");
@@ -1192,10 +1197,14 @@ mod tests {
             "must name the path it came from: {lsp}"
         );
         assert!(
-            lsp.contains("supported: ") && lsp.contains("agents/"),
+            lsp.contains("reads: ") && lsp.contains("agents/"),
             "must say which kinds ARE read: {lsp}"
         );
-        assert!(lsp.contains("refused, not skipped"), "{lsp}");
+        assert!(lsp.contains("ignored, the plugin still loads"), "{lsp}");
+        assert!(
+            !lsp.contains("refused"),
+            "#741: the verdict must not claim the plugin was refused: {lsp}"
+        );
         assert!(lines[1].contains("vendor.md"), "{:?}", lines[1]);
 
         // Add-only, exactly like the #572 list: the supported payload still loads either way.
@@ -1208,10 +1217,10 @@ mod tests {
         assert_eq!(agents[0].0, "oddplug:helper");
     }
 
-    /// #628 negative control: a fully consumed root refuses nothing, so a line above is attributable
-    /// to the extra entry and not to the reporter always speaking.
+    /// #628 negative control: a fully consumed root warns about nothing, so a line above is
+    /// attributable to the extra entry and not to the reporter always speaking.
     #[test]
-    fn a_fully_consumed_root_refuses_nothing() {
+    fn a_fully_consumed_root_warns_about_nothing() {
         let root = ScratchRoot::new("quiet");
         let manifest = format!(
             "{}/{}",
@@ -1225,18 +1234,18 @@ mod tests {
         root.write("hooks/hooks.json", r#"{"hooks":{}}"#);
 
         assert!(
-            unconsumed_refusals(std::slice::from_ref(&root.0)).is_empty(),
+            unconsumed_warnings(std::slice::from_ref(&root.0)).is_empty(),
             "a fully consumed root must stay quiet"
         );
     }
 
-    /// #628: a directory with no manifest is not a plugin (E4) and refuses nothing, even though it
-    /// carries entries of its own — the reporter must not claim a plugin that does not exist.
+    /// #628: a directory with no manifest is not a plugin (E4) and warns about nothing, even though
+    /// it carries entries of its own — the reporter must not claim a plugin that does not exist.
     #[test]
-    fn a_manifestless_root_refuses_nothing() {
+    fn a_manifestless_root_warns_about_nothing() {
         let root = ScratchRoot::new("nomanifest");
         root.write("lsp/servers.json", "{}");
-        assert!(unconsumed_refusals(std::slice::from_ref(&root.0)).is_empty());
+        assert!(unconsumed_warnings(std::slice::from_ref(&root.0)).is_empty());
     }
 
     /// #572 negative control: a root carrying ONLY consumed entries reports nothing unconsumed, so
