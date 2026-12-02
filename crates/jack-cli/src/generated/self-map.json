@@ -102,6 +102,7 @@
         "takeover",
         "resume",
         "rename",
+        "status",
         "quit",
         "exit",
         "agents",

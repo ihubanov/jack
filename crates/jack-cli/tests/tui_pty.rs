@@ -16431,3 +16431,105 @@ fn gate129_in_session_skills_lists_each_row_with_its_source_and_path() {
     sess.quit();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// GATE 130 (#737) — the window says WHICH session it is, and `/status` states the identity whole.
+///
+/// The defect: the header named the model, the cwd and the branch but never the session, so an
+/// operator with two conversations open — or one who had just `/resume`d — could not tell which
+/// history the next prompt would land in. This drives the real binary in a pty and asserts the
+/// three observable facts the issue asks for: the short id is drawn before any name exists, a
+/// `/rename` is reflected in the header IMMEDIATELY (not only after a restart), and `/status`
+/// prints the full id and the transcript path — the two things the one-row header cannot hold.
+#[test]
+fn gate130_the_header_names_the_session_and_status_prints_the_whole_identity() {
+    let _serial = pty_lock();
+    const REPLY_737: &str = "T737_STATUS_REPLY";
+    let base = serve_sse(REPLY_737);
+    let home = private_home("737-status");
+    let sess = Session::start_full(&base, &home, &[], true, &[("NO_COLOR", "")], true, None);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    // One real turn, so the session is persisted and has an id on disk to compare against.
+    type_and_submit(&sess, "T737MARK");
+    assert!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}{REPLY_737}"))),
+        "the turn never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    let id = sole_session_id(&home);
+    let short: String = id.chars().take(8).collect();
+
+    // (1) With no name yet, the header names the session by its SHORT ID — not blank, and not
+    //     the full uuid (which would push the cwd and branch off the row).
+    let header_row = |s: &Session| -> Option<String> {
+        s.grid_rows()
+            .into_iter()
+            .find(|r| r.trim_start().starts_with("jack \u{b7} "))
+            .map(|r| r.trim_end().to_string())
+    };
+    assert!(
+        sess.wait_until(|s| header_row(s).is_some_and(|r| r.contains(&short))),
+        "the header does not name the session's short id {short:?}; header row = {:?}\ngrid:\n{}",
+        header_row(&sess),
+        sess.grid_text()
+    );
+    let before = header_row(&sess).expect("header row");
+    assert!(
+        !before.contains(&id),
+        "the header drew the FULL uuid, which does not fit one row: {before:?}"
+    );
+    assert!(
+        before.contains("jack \u{b7} "),
+        "the header lost its own identity prefix: {before:?}"
+    );
+
+    // (2) `/rename` is visible AT ONCE, in the same process — the header is the surface the
+    //     operator reads to answer "which session is this?".
+    const NAME_737: &str = "gate737-name";
+    type_and_submit(&sess, &format!("/rename {NAME_737}"));
+    assert!(
+        sess.wait_until(|s| header_row(s).is_some_and(|r| r.contains(NAME_737))),
+        "`/rename {NAME_737}` did not reach the header; header row = {:?}\ngrid:\n{}",
+        header_row(&sess),
+        sess.grid_text()
+    );
+    let after = header_row(&sess).expect("header row");
+    assert!(
+        after.contains(&format!("{NAME_737} \u{b7} {short}")),
+        "the header does not carry `<name> \u{b7} <short id>`: {after:?}"
+    );
+
+    // (3) `/status` states the FULL id and the transcript path. Asserted on the report block in
+    //     the transcript, because the row is too narrow for either.
+    type_and_submit(&sess, "/status");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("transcript:")),
+        "`/status` printed no transcript line; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains(&format!("id: {id}")),
+        "`/status` did not print the full session id {id:?}; grid:\n{grid}"
+    );
+    assert!(
+        grid.contains(&format!("session: {NAME_737}"))
+            || grid.contains(&format!("session: {NAME_737} ")),
+        "`/status` did not name the renamed session; grid:\n{grid}"
+    );
+    // The path is longer than the pane, so the renderer wraps it MID-TOKEN: CI showed
+    // `...1a8377039ebd.j` ending one row and `sonl` starting the next. A `contains` on the raw
+    // grid therefore cannot see `<id>.jsonl` even though the product printed it correctly, so the
+    // assertion runs on the grid with all whitespace removed — which rejoins a token the wrapper
+    // split, and is the only shape in which a wrapped path is contiguous again.
+    let flat: String = grid.split_whitespace().collect();
+    assert!(
+        flat.contains(&format!("{id}.jsonl")),
+        "`/status` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
+    );
+}
