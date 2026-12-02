@@ -75,8 +75,8 @@ impl CompatibilityReport {
 ///
 /// Deliberately small and explicit: anything NOT on this list is reported, because a hook written
 /// for another tool commonly interpolates that tool's own root or config variable, and Jack sets
-/// neither. Reporting the reference (rather than guessing at its meaning) keeps the module free of
-/// any claim about how another product behaves — the clean-room rule the interop reader documents.
+/// neither. Reporting the unknown name (rather than guessing at its meaning) keeps the module free
+/// of any claim about how another product behaves — the clean-room rule the interop documents.
 const JACK_ENV: &[&str] = &["HOME", "PATH", "PWD", "JACK_CONFIG_DIR"];
 
 /// Build the report for the plugin root at `root` (#741).
