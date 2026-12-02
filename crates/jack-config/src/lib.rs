@@ -496,6 +496,27 @@ pub const JUDGE_PROVIDER_AUTO_KEYS: &[&str] = &["JACK_JUDGE_PROVIDER_AUTO"];
 /// file is opened and no I/O is done. The file holds session content and is **local only** — it is
 /// never shipped in an artifact and its default path is gitignored.
 pub const JUDGE_CAPTURE_KEYS: &[&str] = &["JACK_JUDGE_CAPTURE"];
+
+/// The env name for the **cold judge window** (#735): `JACK_JUDGE_COLD_TIMEOUT_MS`.
+///
+/// The value is the bound in **milliseconds** for a *cold* judge's first answer — the window that
+/// covers a child's startup plus its model's (possibly cold-loaded) first reply. The default is
+/// `JUDGE_COLD_WINDOW_MS` (60 s, owned by `jack-dynmem::judge_child`), sized above the measured
+/// cold tails (18.6 s in-tree; 26-118 s in #735).
+///
+/// # Raise-or-tighten, unlike `JACK_JUDGE_DEADLINE_MS`
+///
+/// `JACK_JUDGE_DEADLINE_MS` is a **cap**: it can only make a site's budget smaller. This knob is
+/// not a cap — a deployment that measures a longer cold load uses it to **widen** the window so a
+/// legitimate cold start is not cut, while one that owes a shorter bound narrows it. Both are
+/// honoured; the value simply replaces the default. A bare truthy word keeps the default (`on` is
+/// not one millisecond), and every falsy spelling, every malformed value, and every explicit `0`
+/// leave the default in place, so a typo can never silently disarm the cold bound. Jack's own name
+/// (#153 class 2).
+///
+/// Read **once** at session resolution (`SessionJudge::resolve`), so a session's cold window cannot
+/// change halfway through it.
+pub const JUDGE_COLD_TIMEOUT_MS_KEYS: &[&str] = &["JACK_JUDGE_COLD_TIMEOUT_MS"];
 /// The env name for the dynmem **recall scope** opt-out (#220 slice 4): `JACK_DYNMEM_SCOPE`.
 ///
 /// The default (absent/empty) is **session-scoped** recall — only this session's chunks may be
@@ -1535,6 +1556,8 @@ mod tests {
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,
             JUDGE_PROVIDER_AUTO_KEYS,
+            // #735: the cold judge window. Jack's own name like every other knob.
+            JUDGE_COLD_TIMEOUT_MS_KEYS,
             DYNMEM_SCOPE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,

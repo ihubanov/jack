@@ -569,6 +569,35 @@ pub(crate) fn inherited_backend_env(
     mapped
 }
 
+/// The **one** cold-window constant (#735): the single source of truth both cold timers derive
+/// from, so they can never drift apart again.
+///
+/// # Why one constant
+///
+/// The effective cold window is the `min(caller budget, cold budget)` that
+/// [`LibraryTransport::judge`] evaluates. Before #735 the caller side was
+/// [`crate::thread_judge::STARTUP_SMOKE_TIMEOUT_MS`] and the child side was
+/// [`DEFAULT_SPAWN_TIMEOUT_MS`] — two **independent** 20 s literals. A cold start's real budget was
+/// therefore the *smaller* of two numbers that had to be raised together, so raising one alone
+/// changed nothing: `min(20_000, 20_000) == 20_000`. Both names now resolve to this constant, which
+/// is what closes the defect structurally rather than by remembering to edit two places.
+///
+/// # Why 60 s
+///
+/// The in-tree measured cold tail is **18.6 s** (`COLD_TAIL_MEASURED_MS` below;
+/// `docs/spec/sage/sage-memory-gate.md` §2.2, one judge call on a fresh create+load), with a
+/// further **5.5-7.4 s** observed for a cold child over an unloaded model on the Jetson
+/// (2026-11-14, the real `hunch.pyz`). #735 then measured cold starts of **26-118 s** on a
+/// laptop-class CPU and on tonight's Jetson node — far past the 20 s the two timers used to grant.
+/// A legitimate 25 s cold judge was therefore cut at 20 s and reported as `JudgeUnreachable`.
+///
+/// 60 s clears every measured cold number with headroom, including the upper end of the #735 range
+/// for a machine that is merely slow rather than one that is 118 s cold (which the env knob,
+/// [`cold_window_ms_from`], can still widen per session). It is **not** an unbounded wait: a judge
+/// that never answers is still cut at this window, so the dead-judge guarantee is preserved — the
+/// bound moved, it was not removed.
+pub const JUDGE_COLD_WINDOW_MS: u64 = 60_000;
+
 /// The **separate** budget for bringing a cold child to its first answer (#514).
 ///
 /// The first exchange with a freshly spawned child includes the zipapp's own startup — measured at
@@ -579,7 +608,7 @@ pub(crate) fn inherited_backend_env(
 /// budget. Exceeding it is reported as a cold-start failure, not as a slow judgement (see
 /// [`LibraryTransport::judge`]).
 ///
-/// # Sized against the measured cold tail, not the idle startup (#569)
+/// # Sized against the measured cold tail, not the idle startup (#569, #735)
 ///
 /// This bound must cover the **whole** first answer of a cold child, not just the zipapp's own
 /// startup: the child process starting *and* the model's first (possibly cold-loaded) reply. The
@@ -590,12 +619,54 @@ pub(crate) fn inherited_backend_env(
 /// The former 10 s was below every one of those cold numbers but the 3.4 s idle startup, so it cut
 /// the first judgement of a session while the caller had already granted more: the session's first
 /// judge call is the startup smoke, whose budget is
-/// [`crate::thread_judge::STARTUP_SMOKE_TIMEOUT_MS`] (20 s), and `min(20 s, 10 s) = 10 s` made this
-/// constant — not the caller — the binding bound. Raising it to the caller's own 20 s ceiling
-/// removes this constant as the binding constraint (the caller's budget is then the true bound) and
-/// still leaves the 18.6 s measured tail inside it. It does not weaken the dead-judge case: a child
-/// that never answers is still cut at the caller's budget, which for the smoke is unchanged at 20 s.
-pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 20_000;
+/// [`crate::thread_judge::STARTUP_SMOKE_TIMEOUT_MS`], and `min(smoke, 10 s) = 10 s` made this
+/// constant — not the caller — the binding bound. It is now [`JUDGE_COLD_WINDOW_MS`], the same
+/// constant the smoke raises, so the two sides can no longer disagree (#735).
+///
+/// It does not weaken the dead-judge case: a child that never answers is still cut at the window
+/// (60 s by default, or the caller's tighter budget when it grants less).
+pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = JUDGE_COLD_WINDOW_MS;
+
+/// Read the cold window from **one** written value (#735), defaulting to [`JUDGE_COLD_WINDOW_MS`].
+///
+/// The truthiness rule is the one every Jack switch uses (trimmed, case-insensitive,
+/// `1`/`true`/`yes`/`on`). Unlike the tightening-only `JACK_JUDGE_DEADLINE_MS` cap, this value
+/// **replaces** the default in either direction: a deployment that measures a longer cold load
+/// widens the window so a legitimate cold start still answers, and one that owes a shorter bound
+/// narrows it. Everything that is not a positive number therefore keeps the default rather than
+/// disarming the bound — a bare truthy word means "on" (not one millisecond), and every falsy
+/// spelling, every malformed value, and every explicit `0` leave [`JUDGE_COLD_WINDOW_MS`] in place.
+///
+/// Pure, so the rule is tested without racing on process env — the shape
+/// [`crate::judge_deadline::cap_ms_from`] established.
+#[must_use]
+pub fn cold_window_ms_from(value: Option<&str>) -> u64 {
+    let Some(raw) = value else {
+        return JUDGE_COLD_WINDOW_MS;
+    };
+    let value = raw.trim().to_ascii_lowercase();
+    // Only a **positive integer** replaces the default. Everything else keeps [`JUDGE_COLD_WINDOW_MS`]
+    // rather than disarming the bound: blank, a falsy spelling, malformed text, and an explicit `0`
+    // all fail to yield a positive number, while a bare truthy word ("on") also fails to parse —
+    // which is the safe answer, since "on" is not one millisecond.
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms > 0)
+        .unwrap_or(JUDGE_COLD_WINDOW_MS)
+}
+
+/// Resolve the cold window from the process environment (#735), or [`JUDGE_COLD_WINDOW_MS`].
+///
+/// Read once at session resolution ([`crate::thread_judge::SessionJudge::resolve`]) and carried
+/// into both timers, so the raised value reaches the startup smoke and the child's own spawn bound
+/// together — the whole point of the one-constant fix. A canonical single-key env read through
+/// [`jack_config::env_first_set`], so an exported-but-empty value is skipped rather than parsed.
+#[must_use]
+pub fn cold_window_ms_from_env() -> u64 {
+    let raw = jack_config::env_first_set(jack_config::JUDGE_COLD_TIMEOUT_MS_KEYS);
+    cold_window_ms_from(raw.as_deref())
+}
 
 /// How many **consecutive** timed-out exchanges a kept child may accumulate before it is treated as
 /// wedged and dropped (#514). A timeout is not a desync: a slow model leaves the child usable, so
@@ -775,12 +846,28 @@ impl LibraryTransport {
 
     /// Set the **cold-start** budget (#514). It is the cold child's own bound, capped by the
     /// caller's judgement budget (see [`LibraryTransport::judge`]), so a cold child's zipapp
-    /// startup cannot consume the judgement timeout nor overrun the caller's ceiling. Production
-    /// uses [`DEFAULT_SPAWN_TIMEOUT_MS`]; this is a seam for a measured deployment and for tests.
+    /// startup cannot consume the judgement timeout nor overrun the caller's ceiling.
+    ///
+    /// #735: production resolves this from `JACK_JUDGE_COLD_TIMEOUT_MS`
+    /// ([`cold_window_ms_from_env`]) in [`crate::thread_judge::SessionJudge::resolve`], defaulting
+    /// to [`JUDGE_COLD_WINDOW_MS`]; the same resolved value becomes the startup smoke's budget, so
+    /// the two timers move together. This setter remains the seam for a measured deployment and for
+    /// tests.
     #[must_use]
     pub fn with_spawn_timeout_ms(mut self, spawn_timeout_ms: u64) -> Self {
         self.spawn_timeout_ms = spawn_timeout_ms;
         self
+    }
+
+    /// The **resolved** cold-start bound this transport will apply (#735).
+    ///
+    /// Read the value the builder actually set rather than a wall clock: the effective cold window
+    /// is `min(caller budget, this)`, so a test that asserts this number is asserting the
+    /// configuration that produced the window, and it cannot flake on a loaded runner. Exposed so
+    /// the `JACK_JUDGE_COLD_TIMEOUT_MS` path can be checked end-to-end at the seam it lands on.
+    #[must_use]
+    pub fn spawn_timeout_ms(&self) -> u64 {
+        self.spawn_timeout_ms
     }
 
     /// Carry the session's configured model (#272). The record's decision is *"model from the
@@ -1458,6 +1545,25 @@ mod tests {
         let pid = std::process::id();
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("jack-judge-child-{pid}-{tag}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Scratch under the **worktree**, never `/tmp` (#735 operational constraint).
+    ///
+    /// `env!("CARGO_TARGET_TMPDIR")` is only defined for `tests/` integration binaries, not for a
+    /// unit test compiled into `src/`, so this anchors on the crate directory instead and uses a
+    /// `target/`-named subdirectory — which the repo's `target/` ignore rule already covers
+    /// (`git check-ignore crates/jack-dynmem/target/x` matches). Cargo's own target dir is the
+    /// workspace-root `target/`, not this crate-level one, so nothing collides.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("jack-judge-scratch")
+            .join(format!("{pid}-{tag}-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2602,6 +2708,187 @@ done"#
              so the session's FIRST judgement is cut by the cold bound rather than by the caller \
              (#569)"
         );
+    }
+
+    /// #735: both cold timers derive from the **one** shared constant, so neither can be raised
+    /// alone and leave the effective `min(...)` window behind.
+    ///
+    /// This is the structural half of the #735 fix. The bug was that
+    /// [`crate::STARTUP_SMOKE_TIMEOUT_MS`] and [`DEFAULT_SPAWN_TIMEOUT_MS`] were two independent
+    /// 20 s literals: raising one changed nothing because the window is their `min`. Asserting that
+    /// each equals [`JUDGE_COLD_WINDOW_MS`] pins the *derivation*, not a number, so a future edit
+    /// that reintroduces a literal on either side goes red here.
+    ///
+    /// Read through `black_box` for the same reason as the tests above: both sides are
+    /// compile-time constants, so without it the comparisons fold and clippy rejects them.
+    #[test]
+    fn both_cold_timers_derive_from_the_one_shared_window() {
+        let window = std::hint::black_box(JUDGE_COLD_WINDOW_MS);
+        let smoke = std::hint::black_box(crate::STARTUP_SMOKE_TIMEOUT_MS);
+        let spawn = std::hint::black_box(DEFAULT_SPAWN_TIMEOUT_MS);
+        assert_eq!(
+            smoke, window,
+            "the startup smoke's budget ({smoke} ms) is not the shared cold window ({window} ms): \
+             it has drifted back into a literal, and the effective min(...) window would be the \
+             smaller of two numbers again (#735)"
+        );
+        assert_eq!(
+            spawn, window,
+            "the child's spawn bound ({spawn} ms) is not the shared cold window ({window} ms): \
+             it has drifted back into a literal, and the effective min(...) window would be the \
+             smaller of two numbers again (#735)"
+        );
+    }
+
+    /// #735 regression: a stub judge that answers after **25 s** must pass a COLD start.
+    ///
+    /// Before the fix both timers were 20 s, so the effective cold window was 20 s and a legitimate
+    /// 25 s cold first answer was cut and reported `JudgeUnreachable` — the exact defect #735 filed.
+    /// With the shared 60 s window this child's first answer lands inside it and a verdict arrives.
+    ///
+    /// The 25 s sleep here is the ONE real sleep in these tests, and it is deliberately shorter
+    /// than the window under test (25 s < 60 s) and longer than the old bound (25 s > 20 s). The
+    /// happy-path budget passed to `judge` is a 120 s CEILING in the module's existing sense (see
+    /// [`ANSWER_CEILING_MS`]): a loaded runner DELAYS the answer past 25 s rather than failing it,
+    /// because the cold window is 60 s, and the assertion is "a verdict arrived", not an elapsed
+    /// bound. That is what keeps it from being a fixed-budget wall-clock race.
+    #[test]
+    fn a_cold_start_answering_at_twenty_five_seconds_passes() {
+        let dir = scratch_dir("cold-25s");
+        let spawn_log = dir.join("spawns");
+        // The child sleeps 25 s before its first reply, then answers every request normally.
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
+first=1
+while IFS= read -r line; do
+  if [ "$first" = 1 ]; then
+    first=0
+    sleep 25
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
+        let child = child_script(&dir, &body);
+        // The default transport carries the shared 60 s window; the caller's 120 s ceiling is above
+        // it, so the cold window is `min(120_000, 60_000) == 60_000` — past the stub's 25 s.
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let verdict = transport.judge(
+            &json!({"turn": "cold-25s"}),
+            &checks(),
+            None,
+            ANSWER_CEILING_MS,
+        );
+        assert!(
+            verdict.is_some(),
+            "#735: a cold first answer at 25 s must land inside the cold window; on the pre-fix \
+             tree the window was min(20_000, 20_000) == 20_000 and this was None (JudgeUnreachable)"
+        );
+        // A cold-start timeout would have recorded a cause; a pass must not.
+        assert!(
+            transport.spawn_failure().is_none(),
+            "a cold start that answered inside the window is not a cold-start failure: {:?}",
+            transport.spawn_failure()
+        );
+        assert_eq!(spawn_count(&spawn_log), 1);
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #735: the environment knob **RAISES** the window — the property
+    /// `JACK_JUDGE_DEADLINE_MS` deliberately does not have.
+    ///
+    /// Asserted from the **resolved configuration**, not a wall clock: the parser is pure, and the
+    /// builder seam records exactly what it was handed, so the assertion is about the value that
+    /// would become the cold window and cannot flake on a loaded runner. The default is the 60 s
+    /// shared constant; a knob above it must produce a *larger* number (a raise), and a knob below
+    /// it must still be honoured (a tighten) — this is raise-or-tighten, not cap-only.
+    #[test]
+    fn the_cold_timeout_knob_raises_the_window() {
+        let default = std::hint::black_box(JUDGE_COLD_WINDOW_MS);
+
+        // A raise: 120 s is ABOVE every measured cold tail (18.6 s in-tree, 26-118 s in #735) and
+        // well above the 60 s default, so a deployment with a slower cold load can widen it.
+        let raised = cold_window_ms_from(Some("120000"));
+        assert_eq!(raised, 120_000, "a numeric knob must be taken verbatim");
+        assert!(
+            raised > default,
+            "the knob must be able to RAISE the window ({raised} ms is not above the {default} ms \
+             default); a cap-only knob could never cover #735's 118 s cold load"
+        );
+
+        // A tighten is still honoured — this knob narrows as well as widens.
+        let tightened = cold_window_ms_from(Some("5000"));
+        assert_eq!(
+            tightened, 5_000,
+            "a numeric knob below the default tightens"
+        );
+        assert!(tightened < default);
+
+        // And the resolved value really reaches the seam the transport uses: a transport built with
+        // the raised value reports the raised value, which is the number `judge` treats as the cold
+        // bound (`min(judgement, spawn)`).
+        let dir = scratch_dir("knob-raise");
+        let child = child_script(&dir, r#"while IFS= read -r line; do :; done"#);
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_spawn_timeout_ms(raised);
+        assert_eq!(
+            transport.spawn_timeout_ms(),
+            raised,
+            "the raised window must reach the transport's cold bound, or the knob is inert"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #735 negative twin: raising the window did **not** remove the bound — a judge that never
+    /// answers still FAILS inside it.
+    ///
+    /// The knob is raise-or-tighten, not "off", so the dead-judge guarantee must survive the raise.
+    /// Driven through the parser at a small explicit value and through a real child that never
+    /// answers: the call returns `None` (fail-open) and records the cold-start failure, and the
+    /// recorded cause names the cold budget the call actually took. A raised default that had
+    /// silently become unbounded would hang here rather than fail.
+    #[test]
+    fn a_judge_that_never_answers_still_fails_inside_the_window() {
+        // Parser: an explicit small window is honoured, so the bound is a real number, never "off".
+        let tiny = cold_window_ms_from(Some("30"));
+        assert_eq!(
+            tiny, 30,
+            "a small explicit window is the bound, not disabled"
+        );
+
+        // Behaviour: a child that reads its request and never replies must fail, not hang. 100 ms is
+        // the cold bound and the judgement budget is 5 s, so the cold bound is the binding one
+        // (`min(5_000, 100) == 100`). 100 ms rather than 30 ms follows the proven
+        // `a_slow_judgement_times_out_without_evicting_the_child` shape: the child never answers, so
+        // the timeout is certain, and the wider window keeps a throttled runner from turning the
+        // assertion into a spawn-error race.
+        let window = 100;
+        let dir = scratch_dir("never-answers");
+        let spawn_log = dir.join("spawns");
+        let body = format!(
+            "/bin/echo spawn >> '{}'\nwhile IFS= read -r line; do sleep 60; done",
+            spawn_log.display()
+        );
+        let child = child_script(&dir, &body);
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_spawn_timeout_ms(window);
+        let verdict = transport.judge(&json!({"turn": "never"}), &checks(), None, 5_000);
+        assert!(
+            verdict.is_none(),
+            "a judge that never answers must fail open, not answer — the raise must not have \
+             removed the bound (#735)"
+        );
+        let cause = transport
+            .spawn_failure()
+            .expect("a cold-start failure must be recorded, not inferred");
+        assert!(
+            cause.contains("cold start") && cause.contains("no first answer within 100 ms"),
+            "the failure names the cold window the call actually took (#735): {cause}"
+        );
+        assert_eq!(spawn_count(&spawn_log), 1);
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #514 second defect: the spawn line names the transport **actually in effect**, not

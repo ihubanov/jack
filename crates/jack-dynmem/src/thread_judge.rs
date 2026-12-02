@@ -394,10 +394,21 @@ impl JudgeOutcome {
     }
 }
 
-/// Budget for the **one startup round-trip** (#454). Sized like the deferred gate's judge call:
-/// a cold child spawn plus the model's first answer fits, while a dead judge is not a session-long
-/// stall.
-pub const STARTUP_SMOKE_TIMEOUT_MS: u64 = 20_000;
+/// Budget for the **one startup round-trip** (#454): a cold child spawn plus the model's first
+/// answer fits, while a dead judge is not a session-long stall.
+///
+/// # One window with the child's own bound (#735)
+///
+/// The effective cold window is `min(this, the child's spawn_timeout_ms)`, evaluated by
+/// [`crate::judge_child::LibraryTransport::judge`]. Before #735 this was an independent 20 s
+/// literal and the child side another, so the window was the *smaller* of two numbers that had to
+/// be raised together — raising either alone changed nothing. Both now derive from the one
+/// constant [`crate::judge_child::JUDGE_COLD_WINDOW_MS`] (60 s), so they cannot drift apart again.
+///
+/// It is raise-or-tighten per session through `JACK_JUDGE_COLD_TIMEOUT_MS`
+/// ([`crate::judge_child::cold_window_ms_from`]): a deployment that measures a longer cold load
+/// widens both sides at once, and one that owes a shorter bound narrows both.
+pub const STARTUP_SMOKE_TIMEOUT_MS: u64 = crate::judge_child::JUDGE_COLD_WINDOW_MS;
 
 /// The startup health of the session's judge (#454).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -938,9 +949,16 @@ impl SessionJudge {
                     &format!("[hunch] STARTUP: judge UNAVAILABLE — {reason}\n"),
                 );
             }
+            // #735: one resolved cold window drives BOTH timers. The effective cold window is
+            // `min(caller budget, child spawn bound)`, so raising only one side does nothing —
+            // the resolved value has to reach the startup smoke's budget AND the child's own
+            // spawn bound for a raise (or a tighten) to actually take effect. Resolved once here,
+            // so the two can never disagree for the life of the session.
+            let cold_window_ms = crate::judge_child::cold_window_ms_from_env();
             let library = crate::judge_child::LibraryTransport::new(cfg, provision)
                 .with_session_model(session_model)
-                .with_debug_sink(debug_sink.clone());
+                .with_debug_sink(debug_sink.clone())
+                .with_spawn_timeout_ms(cold_window_ms);
             let shared: Arc<dyn JudgeTransport> = Arc::new(library);
             // #454: the library child's stderr is nulled, so a broken child used to be
             // indistinguishable from a healthy one. One real round-trip at startup names the
@@ -949,11 +967,7 @@ impl SessionJudge {
             // a round-trip to reach the same conclusion with a less specific reason.
             let health = match write_failure {
                 Some(reason) => JudgeHealth::Unavailable(reason),
-                None => startup_smoke(
-                    shared.as_ref(),
-                    debug_sink.as_deref(),
-                    STARTUP_SMOKE_TIMEOUT_MS,
-                ),
+                None => startup_smoke(shared.as_ref(), debug_sink.as_deref(), cold_window_ms),
             };
             // #454: count the session's real judge calls AFTER the smoke, so the reachability
             // probe never inflates the #455 baseline.
