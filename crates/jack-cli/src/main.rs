@@ -35,6 +35,11 @@ mod dump;
 // maintainer surface, and every row it reads is ungated (the crate list, the tool registry at its
 // captured environment, the manifest, and the static vocabulary).
 mod selfmap;
+// #314: the TOOL half of the self-map. `selfmap` above generates the artifact; this serves it to
+// the model, embedded at compile time, with the live overlay a static map cannot carry. It
+// registers at the CLI layer for the same reason `Config` and `Schedule` do — it is capture-less,
+// so it cannot live in `jack_tools::default_set`, whose names are pinned to the tool capture.
+mod self_map_tool;
 mod surface;
 // #315: the built-in MCP servers — shipped, pinned, started on first use. Gated with `turn`: both
 // consumers (the one-shot turn and the interactive launch, which implies `live-transport`) reach a
@@ -2512,6 +2517,10 @@ async fn invoke_tool(
     // #626: the shipped `Schedule` register (a live launch and the dump both do it), so
     // `--invoke-tool Schedule` drives the real tool and its durable store rather than a copy.
     set.register(Arc::new(jack_tools::ScheduleTool::new()));
+    // #314: the self-map tool, the same register every live launch and both dumps perform, so
+    // `--invoke-tool self_map` drives the real tool (its embedded artifact and its redacted live
+    // overlay) rather than a harness copy.
+    set.register(Arc::new(self_map_tool::SelfMapTool::new()));
     let Some(tool) = set.get(name) else {
         println!(
             "{}",

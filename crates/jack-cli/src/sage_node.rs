@@ -2844,6 +2844,68 @@ fn recorded_node_version(home: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What Jack's OWN sentinel says about the node — the read-only half of the self-map's live
+/// overlay (#314).
+///
+/// Every field is what the ownership RECORD answers, not a measurement: nothing here opens a
+/// socket, takes the start lock, mints a key or spawns anything, so the report is cheap enough to
+/// build while merely describing a session (the same reason [`live_node_url`] exists) and cannot
+/// block on an unresponsive listener. A field is `None` when the sentinel does not record it — a
+/// home older than that field, or no sentinel at all — never a guess.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct NodeStatus {
+    /// The address the node was started on (`addr`), exactly as recorded. Deliberately NOT the
+    /// fallback constant, which is not the source of truth for a running node (#195).
+    pub addr: Option<String>,
+    /// The node version that last opened the data directory (`node_version`, #695).
+    pub version: Option<String>,
+    /// The embedding tier the node serves (`embed.tier`, #227). The literal `none` is a real
+    /// answer — the owner MEASURED that no tier answered — not an absent one.
+    pub embed_tier: Option<String>,
+    /// Did THIS process join an already-running node instead of starting one (#260 §3)? Passed in
+    /// by the caller rather than read here, because it is process state and not a sentinel field.
+    pub attached: bool,
+}
+
+/// [`NodeStatus`] from the sentinel DOCUMENT. Pure, so every absent-field arm is a unit test
+/// rather than a function of a live node, and the three keys are read exactly once.
+#[cfg_attr(not(test), allow(dead_code))]
+fn node_status(v: Option<&serde_json::Value>, attached: bool) -> NodeStatus {
+    let field = |key: &str| {
+        v.and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    NodeStatus {
+        addr: field("addr"),
+        version: field(crate::sage_db_snapshot::NODE_VERSION_KEY),
+        embed_tier: v
+            .and_then(|v| v.get(EMBED_KEY))
+            .and_then(|embed| embed.get("tier"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        attached,
+    }
+}
+
+/// Jack's node as its own ownership record describes it (#314). Sentinel-only: see [`NodeStatus`]
+/// for what is deliberately absent, and [`node_status`] for the key rule.
+///
+/// `None` when no config home resolves (no `$HOME`, no `JACK_CONFIG_DIR`). A home with no sentinel
+/// yields a report whose fields are all absent, because "Jack has no node here" is a fact worth
+/// stating rather than a failure — the same shape [`setup_progress`] uses for "unobservable".
+///
+/// `dead_code` on purpose: the consumer is the self-map tool (#314), which lands separately, and
+/// this is the read-only half it calls. The pure key rule below is what the unit test pins, so the
+/// allow covers only the wrapper that resolves the config home.
+#[allow(dead_code)]
+pub(crate) fn status_report() -> Option<NodeStatus> {
+    let home = sage_home()?;
+    let sentinel = read_sentinel_json(&home);
+    Some(node_status(sentinel.as_ref(), attached_existing()))
+}
+
 /// Ensure Jack's SAGE node is up and return its base URL.
 ///
 /// Attach if **Jack's own** node is listening; refuse a foreign node on Jack's address; otherwise
@@ -11113,6 +11175,53 @@ mod tests {
             "temp files left beside the sentinel: {leftovers:?}"
         );
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #314: the sentinel-only status report answers from the RECORD alone — no socket, no lock,
+    /// no spawn — so it is safe to build while merely describing a session. Absent fields stay
+    /// absent rather than being filled from the fallback constant, and a measured `none` embed
+    /// tier is reported as the answer it is.
+    #[test]
+    fn the_status_report_reads_only_the_sentinel_record() {
+        // No sentinel at all: every field absent, and `attached` still carried through.
+        let empty = node_status(None, false);
+        assert_eq!(empty, NodeStatus::default());
+        assert!(!empty.attached);
+
+        // A complete record: each field comes from its own key.
+        let record = serde_json::json!({
+            "addr": "127.0.0.1:8123",
+            "node_version": "v11.25.14",
+            "embed": { "tier": "gpu", "url": "http://127.0.0.1:8081/v1/embeddings" },
+            "attachers": [],
+        });
+        let status = node_status(Some(&record), true);
+        assert_eq!(status.addr.as_deref(), Some("127.0.0.1:8123"));
+        assert_eq!(
+            status.version.as_deref(),
+            Some("v11.25.14"),
+            "the version key is the snapshot crate's, not a local spelling"
+        );
+        assert_eq!(status.embed_tier.as_deref(), Some("gpu"));
+        assert!(status.attached);
+
+        // A measured no-tier is a fact, not an absence.
+        let no_tier = serde_json::json!({
+            "embed": { "tier": jack_sage::embed_tier::NO_TIER, "reason": "nothing answered" },
+        });
+        let measured = node_status(Some(&no_tier), false);
+        assert_eq!(
+            measured.embed_tier.as_deref(),
+            Some(jack_sage::embed_tier::NO_TIER)
+        );
+
+        // An older sentinel (no version, no embed) reports those as unknown, never as the
+        // fallback address or an invented tier.
+        let old = serde_json::json!({ "addr": "127.0.0.1:9001" });
+        let old_status = node_status(Some(&old), false);
+        assert_eq!(old_status.version, None);
+        assert_eq!(old_status.embed_tier, None);
+        assert_eq!(old_status.addr.as_deref(), Some("127.0.0.1:9001"));
     }
 
     /// Pure form of [`sage_home`] for a given config home (the env-free part).

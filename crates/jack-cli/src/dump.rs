@@ -842,6 +842,10 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // `jack_tools::default_set`, and before the removal below so `--disallowed-tools Schedule`
     // still drops it.
     set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
+    // #314: the self-map tool, on the same capture-less cli-level route (see above), and before
+    // the removal below so `--disallowed-tools self_map` still drops it from the report. Without
+    // this the command that reports the model's surface would omit a tool the live turn gives it.
+    set.register(std::sync::Arc::new(crate::self_map_tool::SelfMapTool::new()));
     // ONE removal set for the whole surface (#348): the `ToolSet` drop, the two cli-level
     // launchers, and the deferred pool the loader re-registers from.
     let removed = crate::toolsel::denied_names(disallowed);

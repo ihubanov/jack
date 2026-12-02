@@ -245,6 +245,10 @@ fn tools_section() -> Value {
     // #626: `Schedule` is capture-less on the same route, and registered after both snapshots for
     // the reason above: the classifier labels it `cli`, so the tool capture stays untouched.
     set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
+    // #314: the self-map tool itself, registered after both snapshots like the two above, so the
+    // classifier labels it `cli` and the tool capture stays untouched. The map therefore lists the
+    // tool that serves it — a self-map that omitted itself would be the first row it got wrong.
+    set.register(std::sync::Arc::new(crate::self_map_tool::SelfMapTool::new()));
 
     let mut rows: Vec<(String, Value)> = Vec::new();
     for name in &builtins {

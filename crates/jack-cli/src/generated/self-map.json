@@ -3141,6 +3141,12 @@
           "kind": "sage",
           "name": "sage_turn",
           "summary": "Run the SAGE mid-turn cycle for a topic: recall what is known about it and, when an `observation` is given, store that observation alongside the recall; the result names the topic it recorded. Use it at the start of a turn when you need bot"
+        },
+        {
+          "eager": false,
+          "kind": "cli",
+          "name": "self_map",
+          "summary": "Show Jack's own generated map: an index of sections, one section's rows copied verbatim from the embedded artifact, and the live overlay collected at call time. Static and live stay in separate fields."
         }
       ]
     }

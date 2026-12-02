@@ -3331,6 +3331,10 @@ async fn prepare(
     // `-p` turn has no idle tick to fire it, but the store is shared, so a schedule added here is
     // picked up by the next interactive session on this config home rather than lost.
     set.register(Arc::new(jack_tools::ScheduleTool::new()));
+    // #314: the self-map tool. Also capture-less, so it takes the same route as `Config` and
+    // `Schedule` above. Registered here rather than in `default_set` because the capture has no
+    // `self_map` row, and BEFORE the removal below so `--disallowed-tools self_map` still wins.
+    set.register(Arc::new(crate::self_map_tool::SelfMapTool::new()));
     // #255/#348: the launch's effective mode is decided ONCE — it governs the permission engine
     // below AND whether `JACK_PERM_DENY` contributes anything to the deny gate.
     let mode = resolve_mode(permission_mode, skip_permissions);
