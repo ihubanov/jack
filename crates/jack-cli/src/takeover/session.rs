@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use jack_core::session::project_slug;
 
-use crate::takeover::report::{Action, ItemReport, Report, SkipReason};
+use crate::takeover::report::{Action, ItemReport, Layer, Report, SkipReason};
 use crate::takeover::source;
 
 /// One importable transcript.
@@ -496,11 +496,15 @@ pub fn import_one(
         }
         fs::copy(&entry.path, &dest).map_err(|e| format!("copy to {}: {e}", dest.display()))?;
     }
+    // A session lands in the config home, so its layer is `user` and its name is the id the
+    // operator resumes it by (#743 — every row carries the item's name and layer).
     report.items.push(ItemReport {
         category: "session",
         source: entry.path.clone(),
         destination: dest,
         action,
+        layer: Some(Layer::User),
+        name: entry.id.clone(),
     });
     Ok(action)
 }

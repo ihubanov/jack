@@ -89,7 +89,23 @@ fn source_tree(root: &Path) {
     let sessions = root.join("sessions");
     fs::create_dir_all(&sessions).expect("sessions");
     fs::write(sessions.join("4242.json"), "{\"pid\":4242}\n").expect("pid registry");
-    fs::write(root.join("settings.json"), "{}\n").expect("settings");
+    // The source's SETTINGS file (§10 — never imported), carrying a `hooks` block that WIRES
+    // `guard.sh`. #743: the importer must translate this into a report line naming Jack's settings,
+    // or the copied hook is silently inert.
+    fs::write(
+        root.join("settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [{
+                    "matcher": "",
+                    "hooks": [{ "type": "command", "command": format!("bash {}/hooks/guard.sh", root.display()) }]
+                }]
+            },
+            "permissions": { "allow": [] }
+        })
+        .to_string(),
+    )
+    .expect("settings");
 
     // Two transcripts; the older one is what `latest` must NOT pick.
     let proj = root.join("projects").join("-work-demo");
@@ -127,6 +143,51 @@ fn source_tree(root: &Path) {
         .concat(),
     )
     .expect("newer transcript");
+}
+
+/// Write a PROJECT-layer source tree under `repo` — the repository's own source config (#743).
+///
+/// This is the tree #743 was filed about: a repository carrying its OWN agents, which the importer
+/// never read because it used the user root for the project pass too. It is deliberately a
+/// DIFFERENT item from the user tree's `demo-agent`, so a test can tell which layer an item came
+/// from by its name alone.
+fn project_source_tree(repo: &Path) {
+    // The literal is the source layout name, pinned once in `ops/publish-voice-allow.txt` for this
+    // line: jack-cli has no lib target, so `tests/` cannot import `SOURCE_CONFIG_DIR_NAMES` (#242
+    // ruling 2), exactly as the #587 and #736 fixtures above already do.
+    let dir = repo.join(".claude");
+    let agents = dir.join("agents");
+    fs::create_dir_all(&agents).expect("project agents");
+    fs::write(
+        agents.join("project-agent.md"),
+        "---\nname: project-agent\ndescription: a project agent\n---\n\nProject-scoped.\n",
+    )
+    .expect("project agent");
+
+    // A project skill: skills DO have a project layer, and this one is not in `source_tree`.
+    let skill = dir.join("skills").join("project-skill");
+    fs::create_dir_all(&skill).expect("project skill");
+    fs::write(skill.join("SKILL.md"), "# project skill\n").expect("project skill md");
+
+    // A hook is written here on purpose: hooks have NO project layer, so nothing may copy it.
+    let hooks = dir.join("hooks");
+    fs::create_dir_all(&hooks).expect("project hooks");
+    fs::write(hooks.join("project-guard.sh"), "#!/bin/sh\nexit 0\n").expect("project hook");
+
+    // A SETTINGS entry wiring the USER hook, which is what must be translated into the note.
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{ "type": "command", "command": "bash {}/hooks/guard.sh" }]
+                }]
+            }
+        })
+        .to_string()
+        .replace("{R}", &dir.display().to_string()),
+    )
+    .expect("project settings");
 }
 
 /// Run the binary with `JACK_CONFIG_DIR` and an optional working directory.
@@ -727,7 +788,11 @@ fn project_only_and_global_only_narrow_their_half() {
         "--global-only must not touch the project layer"
     );
 
-    // Project only, into a fresh home: the project layer gets the skills, the home stays empty.
+    // Project only, into a fresh home: the project layer gets the REPOSITORY's own items, and the
+    // home stays empty. #743: the project pass reads the source config dir under `<cwd>`, never the
+    // user root — reading it is the defect the operator measured, where 18 USER skills landed in
+    // the project.
+    project_source_tree(&cwd);
     let home2 = scratch.path.join("home2");
     let p = jack(
         &home2,
@@ -738,10 +803,14 @@ fn project_only_and_global_only_narrow_their_half() {
     assert!(
         cwd.join(".jack")
             .join("skills")
-            .join("demo-skill")
+            .join("project-skill")
             .join("SKILL.md")
             .is_file(),
-        "--project-only must populate the project layer"
+        "--project-only must populate the project layer from the repository's own source"
+    );
+    assert!(
+        !cwd.join(".jack").join("skills").join("demo-skill").exists(),
+        "a USER skill must never land in the project layer (#743)"
     );
     assert!(
         !home2.join("skills").exists(),
