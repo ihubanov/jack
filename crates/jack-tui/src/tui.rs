@@ -13908,7 +13908,11 @@ mod tests {
 
         // A click INSIDE the label clamps to the start instead of going past the text's head.
         ui.click_composer(lead - 1);
-        assert_eq!(ui.composer_cursor_col(), 0, "a click in the label is index 0");
+        assert_eq!(
+            ui.composer_cursor_col(),
+            0,
+            "a click in the label is index 0"
+        );
 
         // The caret the frame parks agrees with the click model: it sits after the label.
         ui.click_composer(lead + 3);
