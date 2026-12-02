@@ -1350,8 +1350,8 @@ mod tests {
         write("-work-other", "/work/other", "other-1");
         for n in 0..40 {
             write(
-                "-home-u--claude-mem-observer-sessions",
-                "/home/u/.claude-mem/observer-sessions",
+                "-home-u--observer-sessions",
+                "/home/u/.observer/observer-sessions",
                 &format!("obs-{n:02}"),
             );
         }

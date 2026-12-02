@@ -15222,8 +15222,8 @@ fn gate111_the_session_picker_lists_navigates_and_wraps_a_long_name() {
 fn gate123_the_in_session_takeover_listing_keeps_real_ids() {
     let _serial = pty_lock();
     let home = private_home("736-ids");
-    // The source root is `$HOME/.claude` for the child (HOME is set to `home` below), so the
-    // synthetic transcripts must live there and nowhere else.
+    // The child gets this home (HOME is overridden below), so the synthetic transcripts must live
+    // in the source layout it probes there and nowhere else.
     let proj = home.join(".claude").join("projects").join("-work-demo");
     std::fs::create_dir_all(&proj).expect("project dir");
     // 8-4-4-4-12 uuids: exactly the shape `notice::shorten` rewrites, so their survival is the
