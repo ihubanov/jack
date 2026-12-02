@@ -89,6 +89,49 @@ pub const SETTINGS_PATH: &str = "/v1/dashboard/settings/reranker";
 
 /// The rerank dialect SAGE selects with `SAGE_RERANK_KIND` (llama.cpp's `POST /v1/rerank`).
 pub const KIND_LLAMACPP: &str = "llamacpp";
+/// The TEI dialect SAGE selects with `SAGE_RERANK_KIND=tei` (`POST /rerank` with
+/// `{query,texts}`, answering a bare `[{index,score}]` array). A TEI-style shared reranker
+/// speaks this shape, whatever request body it is handed.
+pub const KIND_TEI: &str = "tei";
+
+/// The remote reranker's wire dialect (#676 follow-up).
+///
+/// The dialect is not cosmetic: the same healthy endpoint answers one shape or the other, and a
+/// decoder for the wrong one rejects every answer as "wrong rerank dialect?". Default
+/// [`Self::LlamaCpp`] so an install that only sets `JACK_RERANK_URL` behaves exactly as #676
+/// shipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RerankKind {
+    /// llama.cpp: `POST /v1/rerank`, `{model,query,documents}`,
+    /// `{results:[{index,relevance_score}]}`.
+    #[default]
+    LlamaCpp,
+    /// TEI: `POST /rerank`, `{query,texts}`, `[{index,score}]`.
+    Tei,
+}
+
+impl RerankKind {
+    /// Parse the operator's spelling. Only `tei` selects TEI; anything else (including the
+    /// historical `managed`) keeps the llama.cpp default, so a typo cannot silently change an
+    /// existing install's dialect.
+    #[must_use]
+    pub fn from_value(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case(KIND_TEI) {
+            Self::Tei
+        } else {
+            Self::LlamaCpp
+        }
+    }
+
+    /// The value written to `SAGE_RERANK_KIND` and recorded in the sentinel.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaCpp => KIND_LLAMACPP,
+            Self::Tei => KIND_TEI,
+        }
+    }
+}
 
 /// Ollama's CPU runner name (`OLLAMA_LLM_LIBRARY=cpu`). The same operator override the judge
 /// already honours selects the reranker's CPU engine here.
@@ -306,20 +349,40 @@ impl RerankProbe for HttpRerankProbe {
 #[derive(Debug, Clone, Default)]
 pub struct RemoteRerankProbe {
     api_key: Option<jack_config::Secret>,
+    kind: RerankKind,
 }
 
 impl RemoteRerankProbe {
-    /// Probe a remote with no credential (the common case for a loopback-shared endpoint).
+    /// Probe a remote with no credential in the default (llama.cpp) dialect.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Probe a remote that requires a bearer credential.
+    /// Probe a remote in the operator's configured dialect (#676 follow-up).
+    #[must_use]
+    pub fn with_kind(kind: RerankKind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// Probe a remote that requires a bearer credential, in the default (llama.cpp) dialect.
     #[must_use]
     pub fn with_api_key(api_key: jack_config::Secret) -> Self {
         Self {
             api_key: Some(api_key),
+            ..Self::default()
+        }
+    }
+
+    /// Probe a keyed remote in the operator's configured dialect.
+    #[must_use]
+    pub fn with_api_key_and_kind(api_key: jack_config::Secret, kind: RerankKind) -> Self {
+        Self {
+            api_key: Some(api_key),
+            kind,
         }
     }
 
@@ -335,7 +398,8 @@ impl RemoteRerankProbe {
         headers
     }
 
-    /// One blocking `POST /v1/rerank`, with [`HttpRerankProbe`]'s shape check on the answer.
+    /// One blocking rerank call in the configured dialect, with the matching shape check on the
+    /// answer. A TEI endpoint is probed at `/rerank`; llama.cpp at `/v1/rerank`.
     fn score(
         &self,
         base_url: &str,
@@ -343,21 +407,34 @@ impl RemoteRerankProbe {
         documents: &[&str],
         timeout: Duration,
     ) -> Result<Vec<f32>, String> {
-        let url = format!("{}/v1/rerank", base_url.trim_end_matches('/'));
-        let body = serde_json::to_vec(&json!({
-            "model": model,
-            "query": PROBE_QUERY,
-            "documents": documents,
-        }))
-        .map_err(|e| format!("encode rerank probe: {e}"))?;
+        let (path, body) = match self.kind {
+            RerankKind::Tei => (
+                "/rerank",
+                json!({ "query": PROBE_QUERY, "texts": documents }),
+            ),
+            RerankKind::LlamaCpp => (
+                "/v1/rerank",
+                json!({
+                    "model": model,
+                    "query": PROBE_QUERY,
+                    "documents": documents,
+                }),
+            ),
+        };
+        let url = format!("{}{path}", base_url.trim_end_matches('/'));
+        let body = serde_json::to_vec(&body).map_err(|e| format!("encode rerank probe: {e}"))?;
         let response = http::request_timeout(&url, "POST", &self.headers(), &body, timeout)?;
         if response.status != 200 {
             return Err(format!(
-                "HTTP {} (a TEI /rerank or an embedding server does not answer this shape)",
-                response.status
+                "HTTP {} (the endpoint does not answer the {} dialect)",
+                response.status,
+                self.kind.as_str()
             ));
         }
-        decode_scores(&response.body, documents.len())
+        match self.kind {
+            RerankKind::Tei => decode_tei_scores(&response.body, documents.len()),
+            RerankKind::LlamaCpp => decode_scores(&response.body, documents.len()),
+        }
     }
 }
 
@@ -450,6 +527,48 @@ fn decode_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
         }
         if !score.is_finite() {
             return Err(format!("relevance_score {score} is not finite"));
+        }
+        if !scores[index].is_nan() {
+            return Err(format!("document {index} was scored twice"));
+        }
+        scores[index] = score as f32;
+    }
+    if let Some(missing) = scores.iter().position(|s| s.is_nan()) {
+        return Err(format!("no score was returned for document {missing}"));
+    }
+    Ok(scores)
+}
+
+/// Read TEI's bare `[{index, score}]` array and require one **finite** score per document.
+///
+/// TEI answers probabilities (`0..1`) where llama.cpp answers logits; SAGE only sorts by them and
+/// never thresholds them, so no range check belongs here (the same rule the managed sidecar
+/// follows). A llama.cpp reply (`{results:[...]}`) that reaches this decoder is rejected as a
+/// wrong-dialect answer instead of being read as a zero-scored pass.
+fn decode_tei_scores(body: &[u8], expected: usize) -> Result<Vec<f32>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("malformed /rerank response: {e}"))?;
+    let results = parsed.as_array().ok_or_else(|| {
+        "response was not a `[{index, score}]` array (wrong rerank dialect?)".to_string()
+    })?;
+    let mut scores = vec![f32::NAN; expected];
+    for item in results {
+        let index =
+            item.get("index")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "a result had no integer `index`".to_string())? as usize;
+        let score = item
+            .get("score")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| "a result had no numeric `score`".to_string())?;
+        if index >= scores.len() {
+            return Err(format!(
+                "a result pointed at document {index}, but {} were sent",
+                scores.len()
+            ));
+        }
+        if !score.is_finite() {
+            return Err(format!("score {score} is not finite"));
         }
         if !scores[index].is_nan() {
             return Err(format!("document {index} was scored twice"));
@@ -1754,7 +1873,9 @@ fn wait_ready_until<P: RerankProbe>(
 /// key lives at `<SAGE_HOME>/agent.key`) with a valid SAGE signature. Jack's **companion** key
 /// (`agents/jack/agent.key`) is an ordinary agent, not the operator, and is refused 403. The body
 /// is what the dashboard form saves:
-/// `{"enabled":true,"url":…,"model":…,"kind":"llamacpp"}` (or `{"enabled":false}` to turn it off).
+/// `{"enabled":true,"url":…,"model":…,"kind":…}` (or `{"enabled":false}` to turn it off). The
+/// `kind` is the caller's dialect, so a TEI remote is stored as `tei` and the saved preference
+/// agrees with the env triple on the next boot.
 /// A successful save probes the URL, stops SAGE's managed sidecar, and writes `reranker_managed=0`,
 /// which is what makes the stored preference agree with the env triple on the next boot.
 ///
@@ -1770,6 +1891,7 @@ pub fn post_reranker_settings(
     key_path: &Path,
     enabled: bool,
     endpoint: Option<(&str, &str)>,
+    kind: RerankKind,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
     let body = match endpoint {
@@ -1777,7 +1899,7 @@ pub fn post_reranker_settings(
             "enabled": true,
             "url": url,
             "model": model,
-            "kind": KIND_LLAMACPP,
+            "kind": kind.as_str(),
         }),
         _ => json!({ "enabled": false }),
     };
@@ -1914,6 +2036,49 @@ mod tests {
             not_numeric.contains("no numeric `relevance_score`"),
             "{not_numeric}"
         );
+    }
+
+    #[test]
+    fn a_tei_remote_is_probed_and_decoded_in_the_tei_dialect() {
+        // The shared endpoint answers a bare `[{index, score}]` array even to a llama.cpp-shaped
+        // request. A llama.cpp decoder calls that "no results array"; the TEI decoder reads it.
+        let url = serve_once(r#"[{"index":0,"score":0.9999},{"index":1,"score":0.0953}]"#);
+        let scores = RemoteRerankProbe::with_kind(RerankKind::Tei)
+            .rerank(&url, "BAAI/bge-reranker-v2-m3")
+            .expect("a TEI pair is a sane answer");
+        assert!(scores[0] > scores[1], "{scores:?}");
+
+        // The reverse direction: a llama.cpp body is rejected by the TEI dialect, so a
+        // mis-selected kind is loud rather than banked as a zero-scored pass.
+        let wrong = serve_once(
+            r#"{"results":[{"index":0,"relevance_score":0.9},
+                            {"index":1,"relevance_score":0.1}]}"#,
+        );
+        let err = RemoteRerankProbe::with_kind(RerankKind::Tei)
+            .rerank(&wrong, "BAAI/bge-reranker-v2-m3")
+            .expect_err("a llama.cpp body is the wrong dialect");
+        assert!(err.contains("wrong rerank dialect"), "{err}");
+
+        let missing = decode_tei_scores(br#"[{"index":0,"score":0.5}]"#, 2).unwrap_err();
+        assert!(
+            missing.contains("no score was returned for document 1"),
+            "{missing}"
+        );
+        let twice = decode_tei_scores(br#"[{"index":0,"score":0.4},{"index":0,"score":0.6}]"#, 2)
+            .unwrap_err();
+        assert!(twice.contains("scored twice"), "{twice}");
+    }
+
+    #[test]
+    fn rerank_kind_defaults_to_llamacpp_and_selects_tei_only_by_name() {
+        assert_eq!(RerankKind::default(), RerankKind::LlamaCpp);
+        assert_eq!(RerankKind::from_value("tei"), RerankKind::Tei);
+        assert_eq!(RerankKind::from_value("  TEI "), RerankKind::Tei);
+        assert_eq!(RerankKind::from_value("llamacpp"), RerankKind::LlamaCpp);
+        // A typo (or the historical `managed`) must not silently change an existing install.
+        assert_eq!(RerankKind::from_value("managed"), RerankKind::LlamaCpp);
+        assert_eq!(RerankKind::Tei.as_str(), KIND_TEI);
+        assert_eq!(RerankKind::LlamaCpp.as_str(), KIND_LLAMACPP);
     }
 
     #[test]
@@ -2904,6 +3069,7 @@ while True:
             &key,
             true,
             Some(("http://127.0.0.1:9501", MANAGED_MODEL)),
+            RerankKind::LlamaCpp,
             Duration::from_secs(3),
         )
         .expect("the manual save posts");
@@ -2947,7 +3113,14 @@ while True:
         let (addr, captured) = capture_one();
         let key = unique_scratch("key-off").join("agent.key");
         std::fs::write(&key, [9u8; 32]).unwrap();
-        let _ = post_reranker_settings(&addr, &key, false, None, Duration::from_secs(3));
+        let _ = post_reranker_settings(
+            &addr,
+            &key,
+            false,
+            None,
+            RerankKind::LlamaCpp,
+            Duration::from_secs(3),
+        );
         let request = captured.recv().expect("captured request");
         assert!(request.contains("\"enabled\":false"), "{request}");
         assert!(!request.contains("\"url\""), "{request}");
@@ -3007,6 +3180,7 @@ while True:
             &key,
             true,
             Some(("http://127.0.0.1:9501", JACK_MODEL)),
+            RerankKind::LlamaCpp,
             Duration::from_secs(3),
         )
         .expect("the refusal is a response, not a transport error");

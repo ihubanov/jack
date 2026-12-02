@@ -56,6 +56,7 @@ use crate::outcome::MemoryOutcome;
 use crate::request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
 };
+use crate::rerank_server::RerankKind;
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 use crate::submit_class::{classify_submit, SubmitClass};
 
@@ -1197,9 +1198,10 @@ fn normalise_embed_endpoint(raw: &str) -> String {
 /// reranker is a process Jack launches, not an endpoint the installer discovered.
 ///
 /// The model defaults to [`crate::rerank_server::JACK_MODEL`] so a shared remote needs only the
-/// URL; an operator whose remote serves a different label sets `JACK_RERANK_MODEL`.
+/// URL; an operator whose remote serves a different label sets `JACK_RERANK_MODEL`. The dialect
+/// defaults to llama.cpp and is selected with `JACK_RERANK_KIND=tei` (#676 follow-up).
 #[must_use]
-pub fn configured_rerank_target() -> Option<(String, String)> {
+pub fn configured_rerank_target() -> Option<RemoteRerankTarget> {
     let url = jack_config::env_first_set(jack_config::RERANK_URL_KEYS)
         .map(|raw| normalise_rerank_endpoint(&raw))
         .filter(|url| !url.is_empty())?;
@@ -1207,7 +1209,23 @@ pub fn configured_rerank_target() -> Option<(String, String)> {
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| crate::rerank_server::JACK_MODEL.to_string());
-    Some((url, model))
+    let kind = jack_config::env_first_set(jack_config::RERANK_KIND_KEYS)
+        .map(|k| RerankKind::from_value(&k))
+        .unwrap_or_default();
+    Some(RemoteRerankTarget { url, model, kind })
+}
+
+/// The operator-configured remote reranker: the endpoint, its label, and the wire dialect all
+/// three consumers ([`RerankTarget`] env delivery, Jack's probe, and the node-operator save) must
+/// agree on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRerankTarget {
+    /// Base URL with no rerank path (`SAGE_RERANK_URL`).
+    pub url: String,
+    /// Model label sent to a llama.cpp endpoint and recorded for the read-back.
+    pub model: String,
+    /// Wire dialect (`SAGE_RERANK_KIND`) — decides both the request and the answer shape.
+    pub kind: RerankKind,
 }
 
 /// Normalise a configured reranker URL to the **BASE** the node expects (`SAGE_RERANK_URL` takes a

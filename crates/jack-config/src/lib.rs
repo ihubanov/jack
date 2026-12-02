@@ -289,6 +289,14 @@ pub const RERANK_URL_KEYS: &[&str] = &["JACK_RERANK_URL"];
 /// name (#153 class 2). Sent to the remote as `model` and recorded so the node's read-back can be
 /// compared against it. Optional: when unset the endpoint's own label is used.
 pub const RERANK_MODEL_KEYS: &[&str] = &["JACK_RERANK_MODEL"];
+/// The env name for the **remote reranker's dialect** (#676): `JACK_RERANK_KIND`. Jack's own name
+/// (#153 class 2). Accepts `tei` (a TEI-shaped `POST /rerank` answering a bare
+/// `[{index,score}]` array) or `llamacpp` (llama.cpp's `POST /v1/rerank` answering
+/// `{results:[{index,relevance_score}]}`). **Default `llamacpp`**, so every install that set only
+/// `JACK_RERANK_URL` keeps the dialect #676 shipped with. The dialect is threaded to the node as
+/// `SAGE_RERANK_KIND`, used by Jack's own reachability probe, and persisted by the node-operator
+/// save — all three must agree or the node would parse a healthy answer as a broken one.
+pub const RERANK_KIND_KEYS: &[&str] = &["JACK_RERANK_KIND"];
 /// The env name for the **remote reranker's API key** (#676): `JACK_RERANK_API_KEY`. Jack's own
 /// name (#153 class 2), the sibling of [`EMBED_API_KEY_KEYS`] and [`JUDGE_API_KEY_KEYS`] — a key
 /// for ONE service, never a shared vendor name.
@@ -1551,6 +1559,7 @@ mod tests {
             // Jack's reranker.
             RERANK_URL_KEYS,
             RERANK_MODEL_KEYS,
+            RERANK_KIND_KEYS,
             RERANK_API_KEY_KEYS,
             JUDGE_CHILD_KEYS,
             JUDGE_MANAGED_CONFIG_KEYS,

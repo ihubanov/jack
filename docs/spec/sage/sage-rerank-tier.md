@@ -246,25 +246,41 @@ managed sidecar behind a running node.
 ## 2d. The operator's remote reranker (#676)
 
 **Why.** In the KAI-online shape many per-user Jack instances each run a managed SAGE node, and the
-fleet shares ONE remote embedder, reranker and judge. The embedder (`JACK_EMBED_URL`) and the judge
-(`JACK_JUDGE_URL`) already accept a remote endpoint; the reranker did not. Every per-user node would
-otherwise have to pay a local model load (and ~392 MiB of VRAM) to serve a reranker the fleet already
-runs once.
+fleet shares ONE remote embedder and reranker. The embedder (`JACK_EMBED_URL`) already accepts a
+remote endpoint; the reranker did not. Every per-user node would otherwise have to pay a local model
+load (and ~392 MiB of VRAM) to serve a reranker the fleet already runs once.
 
-**Opt-in, never default.** The tier is configured by exactly three environment variables, all of
+**The judge is deliberately NOT shared.** SAGE's memory judge is the built-in per-node engine the
+gate depends on (`JACK_SAGE_MEMORY_GATE`, on by default; `sage-memory-judge:v17b` under SAGE's managed
+Ollama). There is no fleet judge endpoint for it, and `JACK_JUDGE_URL` is Jack's own code-verification
+judge — naming it does not point the memory gate anywhere. Worse, setting `JACK_JUDGE_URL`,
+`JACK_JUDGE_MODEL`, `JACK_JUDGE_API_KEY` or a judge mode makes `judge_config().configured` true, and
+`managed_judge_provisionable` then refuses to provision SAGE's managed judge at all. A fleet rollout
+therefore sets the two shared tiers and leaves the judge per node: `JACK_SAGE_MEMORY_GATE=on`
+(explicit, so a keyword-only install still provisions it, #448) and no `JACK_JUDGE_*` URL/model/key/mode
+in the launch env.
+
+**Opt-in, never default.** The tier is configured by exactly four environment variables, all of
 them Jack's own names (#153 class 2) and none of them a vendor-shared name:
 
 | variable | meaning |
 |---|---|
 | `JACK_RERANK_URL` | the remote's BASE URL (`http://host:8082`). **The opt-in**: absent or empty means today's behaviour is untouched — the local GPU tier, the managed CPU opt-in, or off, exactly as §2 reviews them. |
 | `JACK_RERANK_MODEL` | the model label sent as `model` (`BAAI/bge-reranker-v2-m3` when unset) |
+| `JACK_RERANK_KIND` | the wire dialect, `llamacpp` (default) or `tei`. Threaded to the node as `SAGE_RERANK_KIND`, used by Jack's probe, and persisted by the node-operator save. **All three must agree**: a TEI endpoint answers a bare `[{index,score}]` array, which a llama.cpp decoder rejects as "no `results` array". |
 | `JACK_RERANK_API_KEY` | an optional bearer credential for Jack's own probe, held as a `Secret` |
 
+`llamacpp` is the default because that is the dialect #676 shipped with: `POST /v1/rerank` with
+`{model,query,documents}`, answering `{results:[{index,relevance_score}]}`. `tei` probes
+`POST /rerank` with `{query,texts}` and decodes the bare array (scores are probabilities, not
+logits; SAGE only sorts by them). An unrecognised spelling (including the historical `managed`)
+keeps the llama.cpp default rather than silently changing an install's dialect.
+
 `JACK_RERANK_URL` may be written with or without a path: a trailing `/v1/rerank` or `/v1` is
-stripped, because `SAGE_RERANK_URL` is a **base** and the node appends `/v1/rerank`. Accepting both
-is the same lesson as `normalise_embed_endpoint`: appending the path to a URL that already carries
-one produces `.../v1/rerank/v1/rerank` (404), and the reranker then degrades to RRF with no
-visible cause.
+stripped, because `SAGE_RERANK_URL` is a **base** and the node appends the dialect's path.
+Accepting both is the same lesson as `normalise_embed_endpoint`: appending the path to a URL that
+already carries one produces `.../v1/rerank/v1/rerank` (404), and the reranker then degrades to
+RRF with no visible cause.
 
 **What happens when it is set.**
 
@@ -302,6 +318,31 @@ so plainly (`jack: JACK_RERANK_API_KEY is set — it authenticates Jack's own pr
 of implying the node can use it. The other direction is a hard rule: the key is a `Secret` (#475),
 it never enters a log line, an error string or `jack-node.json`, and the tests assert its absence
 from both surfaces rather than trusting the type.
+
+**Fleet rollout (KAI Online shape).** Per-user Jack processes — and the fleet agents' Jack processes —
+get the shared tiers and keep the built-in judge:
+
+```
+# shared tiers (host :9501 serves /v1/embeddings and /rerank)
+JACK_EMBED_URL=http://172.30.40.9:9501/v1/embeddings   # whatever the fleet embed URL already is
+JACK_RERANK_URL=http://172.30.40.9:9501                 # BASE only; the node appends /rerank
+JACK_RERANK_KIND=tei
+JACK_RERANK_MODEL=BAAI/bge-reranker-v2-m3
+
+# built-in memory judge stays per node (no fleet judge endpoint exists)
+JACK_SAGE_MEMORY_GATE=on
+```
+
+Two env values break this and must NOT be in a launch environment:
+
+* `SAGE_RERANK_ENABLED=0` — an explicit off outranks a configured remote (§2 precedence), so the node
+  is left with no reranker even though `JACK_RERANK_URL` is set. Leave it unset; Jack writes the node's
+  value itself from the resolved mode.
+* `JACK_JUDGE_URL` / `JACK_JUDGE_MODEL` / `JACK_JUDGE_API_KEY` / `JACK_JUDGE_MODE` — these configure
+  Jack's code-verification judge, not SAGE's memory judge, and their presence makes
+  `judge_config().configured` true, which makes `managed_judge_provisionable` refuse to provision the
+  managed memory judge. Provisioning checks this, so verify on the node itself
+  (`GET /v1/dashboard/health` → `memory_gate.enabled`) rather than trusting the launch env.
 
 **Graded by.** `crates/jack-cli/tests/rerank_gpu_wiring.rs`
 (`a_configured_remote_reranker_starts_no_engine_and_reaches_the_node`,
