@@ -8426,6 +8426,7 @@ fn malformed_directive_line(seq: u64, lesson_id: &str, raw: &str) -> String {
 ///
 /// Nothing here reaches the wire: this is a debug-sink line, a no-op without an installed sink, so the
 /// shipped run is unchanged and 640's A/B reads the split without the agent's behaviour moving.
+#[allow(clippy::too_many_arguments)]
 fn directive_situation_line(
     seq: u64,
     verb: DirectiveVerb,
@@ -15540,8 +15541,17 @@ mod tests {
              {line:?}"
         );
         // Every field the A/B reads, by name: a prefix-only grep would accept a useless line.
-        for field in ["choice 7", "verb=prefer", "lesson=l1", "lesson_when=", "current="] {
-            assert!(line.contains(field), "the line must carry `{field}`; got {line:?}");
+        for field in [
+            "choice 7",
+            "verb=prefer",
+            "lesson=l1",
+            "lesson_when=",
+            "current=",
+        ] {
+            assert!(
+                line.contains(field),
+                "the line must carry `{field}`; got {line:?}"
+            );
         }
         assert!(
             line.contains("invalid tool call") && line.contains("repetition loop"),
