@@ -282,21 +282,94 @@ fn fail(message: &str, streams: &mut Streams) -> Outcome {
     Outcome::Failed
 }
 
+/// Resolve a source root AND check it is readable, naming the path that was RESOLVED (#736 note h).
+///
+/// The in-session command has no shell, so an operator's `--root ~/…` used to reach the importer
+/// unexpanded and fail as `source root ~/… is missing or unreadable` — an error that echoed the
+/// caller's own shorthand back instead of saying where the importer actually looked.
+/// Resolution (which expands `~`/`$HOME`) therefore happens in one place, and the failure names
+/// the resolved path plus the rule that produced it.
+///
+/// # Errors
+///
+/// The resolution message itself, or a message naming the resolved path when it is unreadable.
+fn resolved_root(override_dir: Option<&Path>) -> Result<source::SourceRoot, String> {
+    let root = source::resolve(override_dir)?;
+    if !source::is_readable_dir(&root.path) {
+        return Err(format!(
+            "source root {} is missing or unreadable (from {})",
+            root.path.display(),
+            root.origin.label()
+        ));
+    }
+    Ok(root)
+}
+
+/// Find a session by id under `root`, then under the other default layout under `$HOME` (#736 g).
+///
+/// The operator runs the renamed layout while a hand-passed id can sit under either, so a search
+/// that stops at the resolved root reports "not found" about a session that does exist one
+/// directory over. The primary root's entries are passed IN so it is never scanned twice; only a
+/// miss costs a second walk, and each other root is walked once. The companion root is returned
+/// with the entry so the caller can say where the id was found.
+///
+/// `others` is a parameter rather than a call to [`source::other_default_roots`] inside: a test
+/// must be able to hand it two synthetic roots, because the env-derived list would make every
+/// test of this function walk the operator's REAL home directory.
+///
+/// # Errors
+///
+/// A message listing EVERY root searched and naming `--root`, so the operator can act on it.
+fn find_session(
+    root: &source::SourceRoot,
+    entries: Vec<session::SessionEntry>,
+    id: &str,
+    others: &[source::SourceRoot],
+) -> Result<(session::SessionEntry, source::SourceRoot), String> {
+    let mut searched = vec![root.path.clone()];
+    if let Some(found) = entries.into_iter().find(|e| e.id == id) {
+        return Ok((found, root.clone()));
+    }
+    for other in others {
+        if let Some(found) = session::scan(&other.path).into_iter().find(|e| e.id == id) {
+            return Ok((found, other.clone()));
+        }
+        searched.push(other.path.clone());
+    }
+    let mut message = format!("no session with id {id}; searched:");
+    for path in &searched {
+        message.push_str(&format!("\n  {}", path.display()));
+    }
+    message.push_str("\npass --root DIR to search another install");
+    Err(message)
+}
+
+/// Say WHERE an id was found when it was not the root the run resolved (#736 g).
+///
+/// Silent when the id came from the expected root: a note on every import would be noise. It goes
+/// to the diagnostics stream (§3.3) because it describes the search, not the values a caller acts
+/// on — the resume line on stdout is still the only thing a script parses.
+fn note_other_root(
+    found_under: &source::SourceRoot,
+    resolved: &source::SourceRoot,
+    id: &str,
+    streams: &mut Streams,
+) {
+    if found_under.path != resolved.path {
+        streams.err(&format!(
+            "takeover: {id} is under {}, not {} (found by searching the other default layout)",
+            found_under.path.display(),
+            resolved.path.display()
+        ));
+    }
+}
+
 /// `detect` — everything a caller needs to choose its next command (§3.2).
 fn run_detect(args: &DetectArgs, streams: &mut Streams) -> Outcome {
-    let root = match source::resolve(args.root.as_deref()) {
+    let root = match resolved_root(args.root.as_deref()) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
-    if !source::is_readable_dir(&root.path) {
-        return fail(
-            &format!(
-                "source root {} is missing or unreadable",
-                root.path.display()
-            ),
-            streams,
-        );
-    }
     let home = match source::destination_home() {
         Ok(home) => home,
         Err(e) => return fail(&e, streams),
@@ -385,19 +458,10 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
     } else {
         Scope::Both
     };
-    let root = match source::resolve(args.root.as_deref()) {
+    let root = match resolved_root(args.root.as_deref()) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
-    if !source::is_readable_dir(&root.path) {
-        return fail(
-            &format!(
-                "source root {} is missing or unreadable",
-                root.path.display()
-            ),
-            streams,
-        );
-    }
     let home = match source::destination_home() {
         Ok(home) => home,
         Err(e) => return fail(&e, streams),
@@ -490,13 +554,7 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
 /// default build would otherwise carry a dead public function (`-D warnings` refuses it).
 #[cfg(feature = "tui")]
 pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>, String> {
-    let root = source::resolve(root_arg)?;
-    if !source::is_readable_dir(&root.path) {
-        return Err(format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
-    }
+    let root = resolved_root(root_arg)?;
     let home = source::destination_home()?;
     let mut entries = session::scan(&root.path);
     session::sort_newest_first(&mut entries);
@@ -634,19 +692,10 @@ pub fn resume_target(store: &jack_core::session::SessionStore, word: &str) -> Op
 }
 
 fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Streams) -> Outcome {
-    let root = match source::resolve(root_arg) {
+    let root = match resolved_root(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
-    if !source::is_readable_dir(&root.path) {
-        return fail(
-            &format!(
-                "source root {} is missing or unreadable",
-                root.path.display()
-            ),
-            streams,
-        );
-    }
     let home = match source::destination_home() {
         Ok(home) => home,
         Err(e) => return fail(&e, streams),
@@ -664,26 +713,17 @@ fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Str
 }
 
 fn session_info(root_arg: Option<&Path>, uuid: &str, streams: &mut Streams) -> Outcome {
-    let root = match source::resolve(root_arg) {
+    let root = match resolved_root(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
-    if !source::is_readable_dir(&root.path) {
-        return fail(
-            &format!(
-                "source root {} is missing or unreadable",
-                root.path.display()
-            ),
-            streams,
-        );
-    }
-    let entries = session::scan(&root.path);
-    let Some(mut entry) = entries.into_iter().find(|e| e.id == uuid) else {
-        return fail(
-            &format!("no session with id {uuid} in the source install"),
-            streams,
-        );
-    };
+    let others = source::other_default_roots(&root.path);
+    let (mut entry, found_under) =
+        match find_session(&root, session::scan(&root.path), uuid, &others) {
+            Ok(found) => found,
+            Err(e) => return fail(&e, streams),
+        };
+    note_other_root(&found_under, &root, &entry.id, streams);
     if let Err(e) = session::inspect(&mut entry) {
         return fail(&format!("read {}: {e}", entry.path.display()), streams);
     }
@@ -742,19 +782,10 @@ fn session_import(
     force: bool,
     streams: &mut Streams,
 ) -> Outcome {
-    let root = match source::resolve(root_arg) {
+    let root = match resolved_root(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
-    if !source::is_readable_dir(&root.path) {
-        return fail(
-            &format!(
-                "source root {} is missing or unreadable",
-                root.path.display()
-            ),
-            streams,
-        );
-    }
     let home = match source::destination_home() {
         Ok(home) => home,
         Err(e) => return fail(&e, streams),
@@ -786,20 +817,16 @@ fn session_import(
             None => return fail("the source install holds no sessions", streams),
         }
     } else {
-        match entries.into_iter().find(|e| e.id == target) {
-            Some(mut e) => {
-                if let Err(err) = session::inspect(&mut e) {
-                    return fail(&format!("read {}: {err}", e.path.display()), streams);
-                }
-                e
-            }
-            None => {
-                return fail(
-                    &format!("no session with id {target} in the source install"),
-                    streams,
-                )
-            }
+        let others = source::other_default_roots(&root.path);
+        let (mut found, found_under) = match find_session(&root, entries, target, &others) {
+            Ok(found) => found,
+            Err(e) => return fail(&e, streams),
+        };
+        note_other_root(&found_under, &root, &found.id, streams);
+        if let Err(err) = session::inspect(&mut found) {
+            return fail(&format!("read {}: {err}", found.path.display()), streams);
         }
+        found
     };
 
     let mut report = Report::default();
@@ -1043,6 +1070,126 @@ mod tests {
             !capture.stdout.contains("more (omit --limit"),
             "with no --limit there is nothing to hold back: {}",
             capture.stdout.len()
+        );
+    }
+
+    /// A synthetic root pair and one transcript under `home`, for the cross-root search tests.
+    ///
+    /// The transcripts live under a scratch home, never the operator's install: `find_session` is
+    /// handed these roots explicitly (see its `others` parameter), so no test walks a real tree.
+    fn root_with_session(home: &Home, layout: usize, id: &str) -> source::SourceRoot {
+        let path = home.dir.join(ident::SOURCE_CONFIG_DIR_NAMES[layout]);
+        let slug = path.join("projects").join("-home-u-proj");
+        std::fs::create_dir_all(&slug).expect("create the slug directory");
+        std::fs::write(
+            slug.join(format!("{id}.jsonl")),
+            "{\"type\":\"user\",\"cwd\":\"/home/u/proj\",\"message\":{}}",
+        )
+        .expect("write a transcript");
+        // The index names the layout the same way `source::default_under` does, so the origin a
+        // test reports is the one that layout would really carry.
+        let origin = if layout == 0 {
+            source::DefaultLayout::Official
+        } else {
+            source::DefaultLayout::Renamed
+        };
+        source::SourceRoot {
+            path,
+            origin: source::RootOrigin::Default(origin),
+        }
+    }
+
+    /// #736 (g): an id that is not under the resolved root IS found under the other default
+    /// layout, and the result names which root held it — so the caller can say where it came from.
+    #[test]
+    fn an_id_missing_from_the_resolved_root_is_found_in_the_other() {
+        let home = Home::new();
+        let resolved = root_with_session(&home, 0, "in-the-first");
+        let other = root_with_session(&home, 1, "only-in-the-second");
+
+        let (found, found_under) = find_session(
+            &resolved,
+            session::scan(&resolved.path),
+            "only-in-the-second",
+            std::slice::from_ref(&other),
+        )
+        .expect("the second root holds the id");
+
+        assert_eq!(found.id, "only-in-the-second");
+        assert_eq!(
+            found_under.path, other.path,
+            "the result must name the root that actually held the transcript, not the one searched first"
+        );
+    }
+
+    /// The primary root wins when both hold the id: the search short-circuits, so an operator who
+    /// got the id from THIS install is never silently switched to the other layout's copy.
+    #[test]
+    fn the_resolved_root_wins_when_both_hold_the_id() {
+        let home = Home::new();
+        let resolved = root_with_session(&home, 0, "shared-id");
+        let other = root_with_session(&home, 1, "shared-id");
+
+        let (found, found_under) = find_session(
+            &resolved,
+            session::scan(&resolved.path),
+            "shared-id",
+            std::slice::from_ref(&other),
+        )
+        .expect("the first root holds the id");
+
+        assert_eq!(found.id, "shared-id");
+        assert_eq!(found_under.path, resolved.path);
+    }
+
+    /// Not found anywhere: the error names EVERY root that was searched and points at `--root`.
+    ///
+    /// This is the load-bearing half of (g). The old message said "in the source install" without
+    /// saying which install, which is what left the operator unable to act on it.
+    #[test]
+    fn a_missing_id_names_every_root_it_searched() {
+        let home = Home::new();
+        let resolved = root_with_session(&home, 0, "present");
+        let other = root_with_session(&home, 1, "also-present");
+
+        let err = find_session(
+            &resolved,
+            session::scan(&resolved.path),
+            "absent",
+            std::slice::from_ref(&other),
+        )
+        .expect_err("neither root holds this id");
+
+        assert!(
+            err.contains(&resolved.path.display().to_string()),
+            "the error must name the resolved root: {err}"
+        );
+        assert!(
+            err.contains(&other.path.display().to_string()),
+            "the error must name the second root it searched: {err}"
+        );
+        assert!(
+            err.contains("--root"),
+            "the error must tell the operator how to search elsewhere: {err}"
+        );
+    }
+
+    /// #736 (h): an unreadable root fails with the path that was RESOLVED and the rule that chose
+    /// it — not with the caller's unexpanded shorthand echoed back.
+    #[test]
+    fn an_unreadable_root_error_names_the_resolved_path_and_its_origin() {
+        let home = Home::new();
+        let missing = home.dir.join("does-not-exist");
+
+        let err = resolved_root(Some(&missing)).expect_err("this directory does not exist");
+
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "the error names the resolved path: {err}"
+        );
+        assert!(
+            err.contains("--root"),
+            "and the rule that produced it, so the operator knows the flag took effect: {err}"
         );
     }
 }
