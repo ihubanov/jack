@@ -3078,6 +3078,22 @@ pub async fn run_interactive(
                             // Unlike `/help`, this arm does its own rendering: a real run can emit
                             // many lines and can fail, so it emits the text itself and returns
                             // `None` rather than handing a `Some(String)` back to the reply path.
+                            // #739: the four listings, running the SAME discovery the CLI runs
+                            // (`crate::assets::rows_for`), so the session and `jack skills` can
+                            // never disagree about what a row's source layer is. `agents` is
+                            // included here even though it has a CLI arm: in-session it must list
+                            // the plugin and built-in sets this session actually resolved.
+                            "agents" | "skills" | "commands" | "hooks" => {
+                                let kind = match word {
+                                    "agents" => crate::assets::Kind::Agents,
+                                    "skills" => crate::assets::Kind::Skills,
+                                    "commands" => crate::assets::Kind::Commands,
+                                    _ => crate::assets::Kind::Hooks,
+                                };
+                                let rows =
+                                    crate::assets::rows_for(kind, &config_home, &cwd, plugin_dirs);
+                                Some(crate::assets::render(kind, &rows))
+                            }
                             "takeover" => {
                                 let rest = cmd.trim_start();
                                 let args = rest[word.len()..].trim();

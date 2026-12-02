@@ -693,7 +693,32 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
         Ok(report) => report,
         Err(e) => return fail(&e, streams),
     };
-    emit(&report, args.dry_run, streams)
+    let outcome = emit(&report, args.dry_run, streams);
+    // #739: the report says what was COPIED; the operator still cannot see what that becomes once
+    // the loaders read it — a skill imported as `user` is only user-wide if the user layer is the
+    // one that wins it. So a successful real import in the SESSION ends with the same per-source
+    // counts the `/skills` listing prints, from the same `assets::rows_for` — one rule, two
+    // surfaces. A dry run printed nothing to disk, so counting what is loaded now would describe a
+    // tree the run never touched; it is left off rather than shown out of date.
+    //
+    // The CLI arm does NOT print these, and that is load-bearing rather than an omission. Spec
+    // §11.1(3) says the dry run and the real run "enumerate the same items", which
+    // `takeover_558` asserts by comparing their row COUNTS; four trailing counts on the real run
+    // alone made the two reports differ in length by exactly those lines. The counts are also
+    // derivable from the rows already printed — every row names its destination path, which
+    // carries the layer — so the CLI loses no information by keeping stdout to the item list.
+    if outcome == Outcome::Ok && !args.dry_run && streams.in_session() {
+        for kind in [
+            crate::assets::Kind::Agents,
+            crate::assets::Kind::Skills,
+            crate::assets::Kind::Commands,
+            crate::assets::Kind::Hooks,
+        ] {
+            let rows = crate::assets::rows_for(kind, &home, &cwd, &[]);
+            streams.out(&crate::assets::summary_line(kind, &rows));
+        }
+    }
+    outcome
 }
 
 /// `session <uuid|latest|list|info>` (§5.2, §5.3).

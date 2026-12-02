@@ -2146,3 +2146,154 @@ fn an_unknown_tool_name_is_silently_ignored() {
         "an unknown name must be ignored, not an error"
     );
 }
+
+/// #739: `jack skills` is the public form of the hidden `--dump-skills` flag — every skill the
+/// session loads, with the layer it came from and its file path, and a shadowed duplicate marked
+/// with the layer that WINS.
+///
+/// The fixture is the issue's own: a scratch HOME with one user skill, one project skill, and a
+/// SAME-NAME skill in both layers. The discriminators are that BOTH copies of the duplicate appear
+/// (not collapsed into one) and that exactly one is marked as beaten, naming the winner: a listing
+/// that showed only the winner would leave the operator unable to see the copy that is being
+/// ignored, which is the confusion the issue exists to end.
+#[test]
+fn skills_lists_each_layer_and_marks_the_winning_copy_739() {
+    let home = scratch("s739-home");
+    let cwd = scratch("s739-cwd");
+    let project_dir = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("skills");
+    let write = |root: &std::path::Path, dir: &str, name: &str| {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join(jack_skills::SKILL_FILE),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\nbody of {name}\n"),
+        )
+        .unwrap();
+    };
+    write(&home.join("skills"), "user-only", "user-only");
+    write(&project_dir, "project-only", "project-only");
+    write(&home.join("skills"), "shared", "shared");
+    write(&project_dir, "shared", "shared");
+
+    let run_here = |args: &[&str]| {
+        let out = jack()
+            .current_dir(&cwd)
+            .env("JACK_CONFIG_DIR", &home)
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .expect("run jack");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, text, stderr) = run_here(&["skills"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stderr, "", "{text:?}");
+    // The compiled-in layer is reported too, so the counts describe the whole load, not just disk.
+    assert!(text.contains("skills:"), "the summary line: {text:?}");
+    assert!(text.contains("built-in"), "the bundled layer: {text:?}");
+    assert!(text.contains("user-only"), "the user skill: {text:?}");
+    assert!(text.contains("project-only"), "the project skill: {text:?}");
+    // The real file paths, which is what tells the operator WHERE a row lives.
+    assert!(
+        text.contains(&home.join("skills").join("user-only").display().to_string()),
+        "the user skill's path: {text:?}"
+    );
+    assert!(
+        text.contains(&project_dir.join("project-only").display().to_string()),
+        "the project skill's path: {text:?}"
+    );
+    // Both copies of `shared` are listed, and the loser names the winner.
+    assert!(
+        text.matches("shared").count() >= 2,
+        "both copies of the duplicated name must appear: {text:?}"
+    );
+    assert!(
+        text.contains("shadowed by"),
+        "the beaten copy must be marked with its winner: {text:?}"
+    );
+
+    // `--json` is the machine-readable form of the same document.
+    let (code, json_text, stderr) = run_here(&["skills", "--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON");
+    assert_eq!(doc["kind"], "skills");
+    let items = doc["items"].as_array().expect("items is an array");
+    assert!(
+        items
+            .iter()
+            .any(|i| i["name"] == "user-only" && i["source"] == "user"),
+        "the JSON row carries its source: {json_text}"
+    );
+    assert!(
+        items.iter().filter(|i| i["name"] == "shared").count() == 2,
+        "the JSON form keeps both copies of the duplicate: {json_text}"
+    );
+    assert!(
+        items
+            .iter()
+            .filter(|i| i["name"] == "shared" && i["shadowed_by"].is_string())
+            .count()
+            == 1,
+        "exactly one JSON copy names the layer that beat it: {json_text}"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+/// #739: `jack commands` and `jack hooks` are the listings that did not exist at all.
+///
+/// Their bar is lower than `skills`' — the built-in command registry always has rows — but they
+/// must (a) exit 0, (b) name the built-in layer, and (c) serve the same `--json` envelope, so a
+/// script can read all four kinds the same way.
+#[test]
+fn commands_and_hooks_list_the_builtin_layer_and_serve_json_739() {
+    let home = scratch("s739-kinds");
+    let cwd = scratch("s739-kinds-cwd");
+    let run_here = |args: &[&str]| {
+        let out = jack()
+            .current_dir(&cwd)
+            .env("JACK_CONFIG_DIR", &home)
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .expect("run jack");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    let (code, text) = run_here(&["commands"]);
+    assert_eq!(code, Some(0), "{text:?}");
+    assert!(text.contains("commands:"), "the summary line: {text:?}");
+    assert!(
+        text.contains("built-in"),
+        "the built-in registry is the floor of this listing: {text:?}"
+    );
+    let (code, json_text) = run_here(&["commands", "--json"]);
+    assert_eq!(code, Some(0));
+    let doc: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON");
+    assert_eq!(doc["kind"], "commands");
+
+    // A clean scratch home declares no hooks, so `hooks` reports an EMPTY set rather than failing.
+    let (code, text) = run_here(&["hooks"]);
+    assert_eq!(code, Some(0), "{text:?}");
+    assert!(
+        text.contains("hooks: 0 total") && text.contains("no hooks loaded"),
+        "an empty kind says so: {text:?}"
+    );
+    let (code, json_text) = run_here(&["hooks", "--json"]);
+    assert_eq!(code, Some(0));
+    let doc: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON");
+    assert_eq!(doc["kind"], "hooks");
+    assert_eq!(doc["total"], 0);
+
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&cwd).ok();
+}

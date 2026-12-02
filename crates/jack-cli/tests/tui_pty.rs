@@ -16361,3 +16361,73 @@ fn gate128_the_first_squire_call_leaves_the_composer_row_clean() {
     );
     sess.quit();
 }
+
+/// GATE 129 (#739) — the in-session listings are real and served, not advertised-and-dead.
+///
+/// The issue's operator complaint was that there was NO way to see, from inside a session, which
+/// agents and skills are loaded or whether each is project-scoped or user-wide. `/skills` and
+/// friends are now in the slash registry, so this gate drives the SHIPPED binary: it seeds one USER
+/// skill in a private home, types `/skills`, and asserts the rendered listing names the kind, the
+/// row's source layer and its file path.
+///
+/// The discriminator is the NEGATIVE: `/skills` must not be refused as an unknown command. That
+/// refusal is the exact pre-#739 behaviour (the registry had no such word), so seeing the listing
+/// at all is what distinguishes "served" from "advertised in the menu but dead on submit" — the
+/// fabrication T-51 exists to prevent.
+#[test]
+fn gate129_in_session_skills_lists_each_row_with_its_source_and_path() {
+    let _serial = pty_lock();
+    let home = private_home("listing-739");
+    // One USER skill in this session's config home, so a row with a layer and a real path must
+    // appear. Written before the child forks, so the loader sees it at session start.
+    let skill_dir = home.join("skills").join("probe-skill");
+    std::fs::create_dir_all(&skill_dir).expect("create the skill dir");
+    std::fs::write(
+        skill_dir.join(jack_skills::SKILL_FILE),
+        "---\nname: probe-skill\ndescription: d\n---\nbody\n",
+    )
+    .expect("write the skill");
+
+    let sess = boot_home(&home);
+    submit(&sess, "/skills");
+
+    // The pane wraps prose, so match on flattened words (gate23/gate124's rule).
+    fn flat(s: &Session) -> String {
+        s.grid_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    await_or_block!(
+        sess.wait_until(|s| flat(s).contains("skills:")),
+        "`/skills` never rendered its summary line (#739):\n{}",
+        sess.grid_text()
+    );
+    let flat = flat(&sess);
+    // The row itself: the name the loader assigned, its layer, and the file it came from.
+    assert!(
+        flat.contains("probe-skill"),
+        "the user skill must be listed by name:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        flat.contains("user"),
+        "the row must carry its source layer (`user`):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        flat.contains("SKILL.md"),
+        "the row must carry the file path, not just a name:\n{}",
+        sess.grid_text()
+    );
+    // THE discriminator: the command was SERVED, not refused as unknown.
+    assert!(
+        !flat.contains("Unknown skill: skills"),
+        "`/skills` was refused as an unknown command — the registry entry is advertised but dead \
+         (#739):\n{}",
+        sess.grid_text()
+    );
+
+    sess.quit();
+    let _ = std::fs::remove_dir_all(&home);
+}

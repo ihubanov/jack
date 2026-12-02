@@ -64,6 +64,11 @@ mod sage_node;
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
 mod vitals;
+// The listing of loaded agents, skills, commands and hooks (#739), behind `jack skills`,
+// `jack commands` and `jack hooks` and the in-session `/agents` `/skills` `/commands` `/hooks`:
+// one row per asset with the layer it came from and the file it was read out of. It REPORTS what
+// the loaders already resolved and adds no precedence rule of its own — see the module docs.
+mod assets;
 // Jack's opt-in self-repair (#708, layer 4): behind `JACK_SELF_HEAL`, default OFF. When a vitals
 // check FAILs it may run ONE fixed, reversible repair tied to that check — today, respawning a dead
 // managed SAGE node — and then re-runs the check to confirm. Everything it may touch is inside
@@ -996,6 +1001,36 @@ enum TopSubcommand {
         #[arg(long = "json", action = ArgAction::SetTrue)]
         json: bool,
     },
+    // (#739). Jack's OWN command: it ACTS rather than refuses, and like `agents` above it
+    // CONSUMES `--plugin-dir` — the listing exists precisely to say which layer a row came from,
+    // and a plugin root is one of those layers, so refusing the flag here would hide the answer.
+    // VISIBLE in `--help`: an operator asking "what did my player put where" is the core surface.
+    /// List the skills a session loads and where each came from
+    Skills {
+        /// Emit the machine-readable listing (one JSON object) instead of the grouped text form.
+        #[arg(long = "json", action = ArgAction::SetTrue)]
+        json: bool,
+    },
+    // (#739). Jack's OWN command: it ACTS rather than refuses, and like `agents` above it
+    // CONSUMES `--plugin-dir` — the listing exists precisely to say which layer a row came from,
+    // and a plugin root is one of those layers, so refusing the flag here would hide the answer.
+    // VISIBLE in `--help`: an operator asking "what did my player put where" is the core surface.
+    /// List the slash commands a session serves and where each came from
+    Commands {
+        /// Emit the machine-readable listing (one JSON object) instead of the grouped text form.
+        #[arg(long = "json", action = ArgAction::SetTrue)]
+        json: bool,
+    },
+    // (#739). Jack's OWN command: it ACTS rather than refuses, and like `agents` above it
+    // CONSUMES `--plugin-dir` — the listing exists precisely to say which layer a row came from,
+    // and a plugin root is one of those layers, so refusing the flag here would hide the answer.
+    // VISIBLE in `--help`: an operator asking "what did my player put where" is the core surface.
+    /// List the hook entries a session runs and where each came from
+    Hooks {
+        /// Emit the machine-readable listing (one JSON object) instead of the grouped text form.
+        #[arg(long = "json", action = ArgAction::SetTrue)]
+        json: bool,
+    },
     // (#170, surface parity S8). Jack's OWN command: it ACTS (`mcp list` reports server health)
     // rather than refuses. VISIBLE in `--help` — `mcp` is advertised as a top-level command with its
     // own subtree, a core surface item, not a #155 refusal; see the dispatch in `run`.
@@ -1178,6 +1213,21 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`vitals` acts; refused_reason is never called with TopSubcommand::Vitals")
+        }
+        TopSubcommand::Skills { .. } => {
+            // #739: `skills` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here means the dispatch order regressed.
+            unreachable!("`skills` acts; refused_reason is never called with TopSubcommand::Skills")
+        }
+        TopSubcommand::Commands { .. } => {
+            // #739: `commands` ACTS; same reasoning as `skills` above.
+            unreachable!(
+                "`commands` acts; refused_reason is never called with TopSubcommand::Commands"
+            )
+        }
+        TopSubcommand::Hooks { .. } => {
+            // #739: `hooks` ACTS; same reasoning as `skills` above.
+            unreachable!("`hooks` acts; refused_reason is never called with TopSubcommand::Hooks")
         }
         #[cfg(feature = "live-transport")]
         TopSubcommand::Mcp { .. } => {
@@ -1379,6 +1429,28 @@ async fn run(cli: Cli) -> ExitCode {
         // #628: the roster is a dump OF the roots, so its unsupported kinds are refused too.
         plugin_cmd::report_unconsumed(&cli.plugin_dir);
         return dump::agent_roster(&cli.plugin_dir);
+    }
+    // #739: the same posture as `agents` above — these listings ACT, they CONSUME `--plugin-dir`
+    // (a plugin root is one of the layers they report, so refusing the flag would hide the answer),
+    // and they therefore sit ABOVE the #280 guard. `agents` already covers the fourth kind.
+    let listing = match &cli.command {
+        Some(TopSubcommand::Skills { json }) => Some((assets::Kind::Skills, *json)),
+        Some(TopSubcommand::Commands { json }) => Some((assets::Kind::Commands, *json)),
+        Some(TopSubcommand::Hooks { json }) => Some((assets::Kind::Hooks, *json)),
+        _ => None,
+    };
+    if let Some((kind, json)) = listing {
+        // #628: these listings dump the roots too, so an unsupported kind is reported rather than
+        // silently absent — the same sentence `agents` emits, for the same reason.
+        plugin_cmd::report_unconsumed(&cli.plugin_dir);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let rows = assets::rows_for(kind, &config_home(), &cwd, &cli.plugin_dir);
+        if json {
+            println!("{}", assets::json_document(kind, &rows));
+        } else {
+            print!("{}", assets::render(kind, &rows));
+        }
+        return ExitCode::SUCCESS;
     }
     // #172/#158/#280: a top-level COMMAND with `--plugin-dir` REFUSES — and this guard must sit
     // ABOVE EVERY acting arm. `sage`, `mcp` and `plugin` each `return`, so a guard below any of

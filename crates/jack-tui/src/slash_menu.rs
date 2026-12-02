@@ -82,6 +82,25 @@ pub const COMMANDS: &[Command] = &[
         name: "/exit",
         description: "end the session (same as /quit)",
     },
+    // #739: the four listings of what the session actually loads, each row with its source layer
+    // and file path. They belong in the registry for the same reason `/vitals` does — they are
+    // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
+    Command {
+        name: "/agents",
+        description: "list the agents this session can spawn and where each came from",
+    },
+    Command {
+        name: "/skills",
+        description: "list the skills this session loads and where each came from",
+    },
+    Command {
+        name: "/commands",
+        description: "list the slash commands this session serves and where each came from",
+    },
+    Command {
+        name: "/hooks",
+        description: "list the hook entries this session runs and where each came from",
+    },
 ];
 
 /// The command names in registry order, leading `/` included.
@@ -233,6 +252,11 @@ mod tests {
                 // #693 added both: `/rename` (r-e-n-a-m-e) and `/resume` (r-e-s-u-m-e) carry an
                 // `e`, so the matcher owes them a match here for the same reason `/takeover`
                 // does. Ranking places each by length, beside the other six-letter `/model`.
+                //
+                // #739 added `/agents` (a-g-`e`-n-t-s), which the same #512 rule obliges the
+                // matcher to offer. It is seven characters like `/rename` and `/resume`, so it
+                // sorts into that group alphabetically, ahead of both.
+                "/agents",
                 "/rename",
                 "/resume",
                 "/rewind",
@@ -279,7 +303,13 @@ mod tests {
         // `/m` no longer narrows to `/model` alone: #693's `/rename` (r-e-n-a-**m**-e) and
         // `/resume` (r-e-s-u-**m**-e) both fuzzy-match `m`, and `/model` still ranks FIRST
         // because it is the only true prefix — which is the guarantee this test is about.
-        assert_eq!(matches("/m"), vec!["/model", "/rename", "/resume"]);
+        //
+        // #739's `/commands` (c-o-**m**-mands) fuzzy-matches `m` too, and ranks last of the
+        // four: it is not a prefix and, at nine characters, is longer than every other match.
+        assert_eq!(
+            matches("/m"),
+            vec!["/model", "/rename", "/resume", "/commands"]
+        );
         // The prefix rule is what keeps Enter-after-`/model` reaching the real dispatch.
         assert_eq!(matches("/m").first().copied(), Some("/model"));
         assert_eq!(complete("/mo").as_deref(), Some("/model"));
