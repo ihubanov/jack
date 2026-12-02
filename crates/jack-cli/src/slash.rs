@@ -760,7 +760,10 @@ Example: /orchestrate find all API endpoints and document their authentication m
         }
         // The next step is explicit: the first thing to run is recon.
         assert!(
-            TAKEOVER_HELP.lines().nth(1).is_some_and(|l| l.contains("detect")),
+            TAKEOVER_HELP
+                .lines()
+                .nth(1)
+                .is_some_and(|l| l.contains("detect")),
             "the line after the header must be the next step: {TAKEOVER_HELP}"
         );
     }
