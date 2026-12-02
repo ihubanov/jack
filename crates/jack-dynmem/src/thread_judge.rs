@@ -917,26 +917,29 @@ pub struct SessionJudge {
 
 #[cfg(feature = "live-transport")]
 impl SessionJudge {
-    /// #731 (B): **the judge does not inherit the driver's model.**
+    /// Resolve the session's judge **once**: pick the mode, build the transport, and wrap it in the
+    /// shapes the call sites need. This is the only place a [`LibraryTransport`] is constructed for
+    /// a session.
     ///
-    /// `session_model` (#272) used to ride into the managed config FILE whenever
-    /// `JACK_JUDGE_MODEL` was unset. That is the bug this signature now documents rather than
-    /// performs: the driver's `--model` is chosen for the TASK (often a reasoning model), and a
-    /// reasoning model serves no logprobs, so the judge child could not produce a calibrated
-    /// verdict at all — observed on UAT as `[hunch] STARTUP SMOKE FAILED: judge UNAVAILABLE —
-    /// got no calibrated verdict within 20000 ms`, with `stop-gate: axis=U judge_unreachable`.
-    /// Setting `JACK_JUDGE_MODEL` to a non-reasoning model fixed it, which is what proves the
-    /// judge must answer to its OWN selector (the operator's, or the deployment's) and never to
-    /// the model the driver happens to be running.
+    /// `session_model` (#272) rides into the managed config FILE, but **only** when
+    /// `JACK_JUDGE_MODEL` names no model; `debug_sink` (#443) is where each verdict and each failure
+    /// is reported.
     ///
-    /// The parameter is kept so the call sites keep naming the value they used to pass, and so the
-    /// difference is visible in one place: what the driver runs is **not** what judges its work.
-    /// `debug_sink` (#443) is where each verdict and each failure is reported.
+    /// **#731 (B) was tried here and REVERTED.** The proposal was to stop passing `session_model`
+    /// so the driver's `--model` could never reach the judge. That is wrong, and `bundle-session-smoke`
+    /// arm 6 is what proves it: #272 measured that a managed file with **no** model makes the child
+    /// yield no constrained call at all (0 `JUDGED` lines), so passing `None` does not "leave the
+    /// judge on its own model" — it leaves the shipped default judge with no model, and every
+    /// install that has not set `JACK_JUDGE_MODEL` loses its judge. The UAT symptom this was meant
+    /// to fix (`judge UNAVAILABLE — got no calibrated verdict`) has the same shape as a model-less
+    /// child, so the two were confusable; the actual remedy is the documented one, an explicit
+    /// `JACK_JUDGE_MODEL` naming a non-reasoning model. Keep the #272 behaviour: the operator's
+    /// override wins, and only an unset override falls back to the session's model.
     #[must_use]
     pub fn resolve(
         cfg: JudgeConfig,
         provision: crate::judge_child::JudgeProvision,
-        _session_model: Option<&str>,
+        session_model: Option<&str>,
         debug_sink: Option<std::path::PathBuf>,
     ) -> Self {
         let mode = effective_mode(&cfg, &provision);
@@ -964,11 +967,8 @@ impl SessionJudge {
             // spawn bound for a raise (or a tighten) to actually take effect. Resolved once here,
             // so the two can never disagree for the life of the session.
             let cold_window_ms = crate::judge_child::cold_window_ms_from_env();
-            // #731 (B): `None`, never the driver's model. `cfg.model` is `JACK_JUDGE_MODEL`; when
-            // the operator has not named one the child keeps its own deployment default, which is
-            // the only model that is guaranteed to answer in the judge's calibrated shape.
             let library = crate::judge_child::LibraryTransport::new(cfg, provision)
-                .with_session_model(None)
+                .with_session_model(session_model)
                 .with_debug_sink(debug_sink.clone())
                 .with_spawn_timeout_ms(cold_window_ms);
             let shared: Arc<dyn JudgeTransport> = Arc::new(library);
@@ -1842,21 +1842,21 @@ mod tests {
         );
     }
 
-    /// #731 (B): **the driver's model never reaches the judge's managed config.**
+    /// #731 (B), **as reverted**: the session model fills an unset judge override, and an explicit
+    /// `JACK_JUDGE_MODEL` always wins.
     ///
-    /// The defect: `SessionJudge::resolve` handed the session's own model to the library child
-    /// whenever `JACK_JUDGE_MODEL` was unset. The driver's `--model` is chosen for the *task* and
-    /// is often a reasoning model, which serves no logprobs — so the child could not produce a
-    /// calibrated verdict at all, and the gate failed with `judge_unreachable`. The judge must
-    /// answer to its own selector or the child's deployment default, never to what the driver ran.
+    /// This pins the #272 behaviour at the [`SessionJudge::resolve`] seam — the shape the session
+    /// actually uses — because #731 (B) proposed stopping that fallback (`with_session_model(None)`)
+    /// and blocking CI arm 6 caught it: a managed file with **no** model leaves the child yielding
+    /// no constrained call at all, so the shipped default judge silently stops judging. The
+    /// `bundle-session-smoke` arm asserts this on the installed artifact; this row is the same fact
+    /// one layer in, so the next proposal to blank the file fails here first.
     ///
-    /// This is the assertion the unit tests were missing: it goes through the real
-    /// [`SessionJudge::resolve`] (the shape the session actually uses) and reads back the file the
-    /// child is handed. The two cases are the A/B — a driver model is ABSENT, while an explicit
-    /// `JACK_JUDGE_MODEL` is still PRESENT, so the test cannot pass by writing nothing at all.
+    /// It goes through `resolve` rather than `LibraryTransport` directly for that reason: an earlier
+    /// #731 row exercised the transport and stayed green while the shipped path was broken.
     #[cfg(all(unix, feature = "live-transport"))]
     #[test]
-    fn the_judges_own_model_is_used_and_the_drivers_model_never_is() {
+    fn an_unset_judge_override_takes_the_session_model_and_the_override_still_wins() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("jack-judge-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1889,8 +1889,8 @@ mod tests {
                     configured: true,
                 },
                 provision(),
-                // The driver's `--model`: a reasoning model, the one from the UAT failure.
-                Some("driver-reasoning-model"),
+                // The session's own model — the value #731 (B) proposed dropping.
+                Some("session-main"),
                 None,
             );
             let text = std::fs::read_to_string(&managed).unwrap();
@@ -1901,15 +1901,16 @@ mod tests {
         };
 
         assert_eq!(
-            resolved_model(None),
-            None,
-            "with no JACK_JUDGE_MODEL the child keeps its own deployment default; the driver's \
-             model must not be written"
+            resolved_model(None).as_deref(),
+            Some("session-main"),
+            "#272: with no JACK_JUDGE_MODEL the managed config names the session's model. A file \
+             with no model makes the child yield no constrained call at all, which is why #731 (B) \
+             was reverted"
         );
         assert_eq!(
             resolved_model(Some("judge-own-model")).as_deref(),
             Some("judge-own-model"),
-            "an explicit judge model still reaches the child — the fix must not blank the file"
+            "an explicit JACK_JUDGE_MODEL is never replaced by the session's model"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

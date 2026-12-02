@@ -287,19 +287,18 @@ fn a_single_write_maintenance_turn_is_accepted_and_a_task_turn_is_refused() {
 }
 
 #[test]
-fn the_drivers_model_never_reaches_the_judge() {
+fn the_judge_override_wins_and_an_unset_override_takes_the_session_model() {
     let home = scratch_home("judge-model");
     let (base_url, _bodies) = serve(Vec::new());
     let managed = home.path.join("judge-managed.json");
-    let driver_model = "driver-reasoning-model-731";
+    let driver_model = "driver-model-731";
 
     // The library judge only resolves — and only writes its managed config — when a child is
     // installed. `JudgeProvision::is_available` requires BOTH files to exist on disk, so the
     // managed config is seeded here (the unit test does the same). Without this the transport
-    // falls back to the HTTP default and NO file is ever written, so a "the model is absent"
-    // assertion would hold for the emptiest of reasons. The child answers every line with
-    // non-JSON, so the startup smoke finishes immediately and fails open; what this row reads is
-    // the file the spawn rewrites.
+    // falls back to the HTTP default and NO file is ever written, so the assertions below would
+    // hold for the emptiest of reasons. The child answers every line with non-JSON, so the startup
+    // smoke finishes immediately and fails open; what this row reads is the file the spawn rewrites.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -351,7 +350,16 @@ fn the_drivers_model_never_reaches_the_judge() {
         );
     };
 
-    // With no judge of its own, the driver's model must NOT be written for the child.
+    // #731 (B) REVERTED. The proposed fix was "the judge never inherits the driver's model", on the
+    // theory that a reasoning driver model was causing `judge UNAVAILABLE`. Blocking CI
+    // (`bundle-session-smoke` arm 6) disproved it: #272 measured that a managed file with NO model
+    // makes the child yield no constrained call at all, so blanking the file does not free the
+    // judge to pick its own model — it silently disables the shipped default judge. The two
+    // symptoms look identical, which is why this was confusable. What must hold instead:
+    //   * no `JACK_JUDGE_MODEL` -> the managed config names the SESSION's model (#272);
+    //   * an explicit `JACK_JUDGE_MODEL` -> that model, never the session's.
+    // Both are unconditional: an unwritten file would make either row pass vacuously and is the
+    // failure mode that let this regression reach CI.
     run(None);
     let body = std::fs::read_to_string(&managed).unwrap_or_default();
     assert!(
@@ -361,11 +369,12 @@ fn the_drivers_model_never_reaches_the_judge() {
          the assertion below would hold vacuously."
     );
     assert!(
-        !body.contains(driver_model),
-        "#731 (B): the driver's --model reached the judge's managed config:\n{body}"
+        body.contains(driver_model),
+        "#731 (B): with no JACK_JUDGE_MODEL the managed config must name the session's model \
+         ({driver_model}); a file with no model makes the child yield no constrained call at all \
+         (#272, and the reason the (B) proposal was reverted):\n{body}"
     );
 
-    // An explicit judge model still reaches it — the fix must not blank the file.
     run(Some("judge-own-731"));
     let body = std::fs::read_to_string(&managed).unwrap_or_default();
     assert!(
@@ -373,5 +382,10 @@ fn the_drivers_model_never_reaches_the_judge() {
         "#731 (B): an explicit JACK_JUDGE_MODEL must still be the judge's model. An EMPTY file \
          here means the run never resolved a library judge at all, so the row above proved \
          nothing either — that is why this assertion is unconditional rather than guarded:\n{body}"
+    );
+    assert!(
+        !body.contains(driver_model),
+        "#731 (B): an explicit JACK_JUDGE_MODEL must REPLACE the session's model, not sit beside \
+         it:\n{body}"
     );
 }
