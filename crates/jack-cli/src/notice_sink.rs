@@ -53,8 +53,8 @@ pub(crate) fn install(sink: Sink) -> bool {
 
 /// Deliver one session notice to the installed sink, or to stderr when there is none.
 ///
-/// This is the drop-in replacement for a bare `eprintln!` at any site reachable while a session may
-/// be drawing. It stays synchronous on purpose — see the module note.
+/// This replaces a bare `eprintln!` at any site reachable while a session may be drawing. It stays
+/// synchronous on purpose — see the module note.
 pub(crate) fn emit(message: &str) {
     dispatch(SINK.get(), message);
 }
