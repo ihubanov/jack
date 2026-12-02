@@ -74,8 +74,10 @@ fn read_of_proc_environ_is_denied_by_the_binary() {
 #[test]
 fn bash_commands_reading_the_environment_are_denied_by_the_binary() {
     assert_denied("Bash", r#"{"command":"cat /proc/self/environ"}"#);
-    // The reported incident's shape: the blob passed through `tr`.
-    assert_denied("Bash", r#"{"command":"tr '\0' '\n' < /proc/1/environ"}"#);
+    // The reported incident's shape: the blob passed through `tr`. The JSON must carry `\\0`
+    // and `\\n`: a raw string leaves these literal, and `\0` is not a legal JSON escape, so
+    // `\"\\0\"` would be rejected by the `--input` parser before the guard ever saw it.
+    assert_denied("Bash", r#"{"command":"tr '\\0' '\\n' < /proc/1/environ"}"#);
     // No path named at all — the `ps e` route.
     assert_denied("Bash", r#"{"command":"ps e"}"#);
     assert_denied("Bash", r#"{"command":"ps auxe"}"#);

@@ -140,15 +140,13 @@ fn reads_credential_store(request: &PermissionRequest) -> bool {
             .input
             .get("file_path")
             .and_then(Value::as_str)
-            .is_some_and(|p| is_credential_store_path(p) || is_process_env_path(p)),
-        "Grep" | "Glob" => {
-            let path = request
-                .input
-                .get("path")
-                .or_else(|| request.input.get("file_path"))
-                .and_then(Value::as_str);
-            path.is_some_and(|p| is_credential_store_path(p) || is_process_env_path(p))
-        }
+            .is_some_and(is_credential_store_path),
+        "Grep" | "Glob" => request
+            .input
+            .get("path")
+            .or_else(|| request.input.get("file_path"))
+            .and_then(Value::as_str)
+            .is_some_and(is_credential_store_path),
         "Bash" => request
             .input
             .get("command")
