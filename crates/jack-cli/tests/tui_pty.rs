@@ -15951,3 +15951,67 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
         sess.composer_row()
     );
 }
+
+/// #736 — a bare `/takeover` ORIENTS, it does not dump.
+///
+/// The operator typed `/takeover` with no arguments and waited: it meant `detect`, which lists
+/// every session in the upstream install, so on a real machine the least-informed keystroke was
+/// also the slowest and least readable one — thousands of rows, overwhelmingly an observer plugin's
+/// transcripts. In-session the empty word list now prints short help instead.
+///
+/// Two claims, both on the rendered grid: the three verbs and their flags are named, and no
+/// `detect` ran. The second is the discriminator, and it is deliberately the ERROR path: `detect`
+/// against an empty home reports "source root … missing or unreadable", so that sentence on screen
+/// proves the dump path was taken. The help words alone would not — a `detect` failure could be
+/// followed by a rendering that happened to echo one of them.
+#[test]
+fn gate124_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
+    let _serial = pty_lock();
+    // A private home with no source install in it: `detect` here has nothing to list, so its
+    // failure line is the ONLY thing the old behaviour could have put on screen.
+    let home = private_home("takeover-736");
+    let sess = boot_home(&home);
+
+    submit(&sess, "/takeover");
+
+    // The help is prose and the pane wraps it, so match on flattened words (gate23's rule).
+    fn flat(s: &Session) -> String {
+        s.grid_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    await_or_block!(
+        sess.wait_until(|s| flat(s).contains("/takeover config")),
+        "a bare `/takeover` did not print its short help (#736):\n{}",
+        sess.grid_text()
+    );
+    // NOT asserted: a wall-clock bound. The issue's bar is "under a second", but a pty gate
+    // measures the RENDER plus whatever else the runner has scheduled — this file's own history
+    // (gate23, gate70) is a list of reds caused by exactly that. The claim that carries the
+    // property is the negative below, which cannot be satisfied by a fast machine.
+
+    let flat = flat(&sess);
+    // Every verb the grammar accepts is advertised, so the help cannot drift from the parser.
+    for verb in ["/takeover detect", "/takeover config", "/takeover session"] {
+        assert!(
+            flat.contains(verb),
+            "the short help must name {verb}:\n{}",
+            sess.grid_text()
+        );
+    }
+    // The next step, spelled out — recon first, which is the spec's always-first command (§3.2).
+    assert!(
+        flat.contains("what the source install holds"),
+        "the help must say what `detect` answers:\n{}",
+        sess.grid_text()
+    );
+    // THE discriminator: `detect` ran and failed. Under the old bare-command behaviour it did.
+    assert!(
+        !flat.contains("missing or unreadable"),
+        "a bare `/takeover` still ran `detect` (#736):\n{}",
+        sess.grid_text()
+    );
+
+    sess.quit();
+}

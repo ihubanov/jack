@@ -113,6 +113,13 @@ A bare `session` is the interactive picker when stdout is a TTY, and otherwise t
 `session list` prints (§3.7). It is not a usage error: the operator's least-informed invocation must
 not be the one that fails.
 
+**In-session only (#736):** `/takeover` with no words prints short help — what the command does, the
+three verbs, and `detect` as the next step. It does NOT run `detect`. Recon stays the always-first
+*command* (§3.2) and `jack takeover` still requires an explicit verb; the in-session spelling differs
+because the operator is already inside a session, so the least-informed keystroke must orient rather
+than perform the one operation that lists every session in the source install. The help is a static
+string, so it cannot drift back into a dump.
+
 `--project-only` and `--global-only` are **mutually exclusive**; supplying both is a usage error and
 does nothing. They are meaningful only for `config`: `--project-only` narrows to the repository's own
 config, `--global-only` to the config home's.
