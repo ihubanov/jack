@@ -44,6 +44,7 @@ pub mod headless;
 #[cfg(feature = "herdr")]
 pub mod herdr;
 pub mod highlight;
+pub mod irc;
 pub mod keymap;
 pub mod model_picker;
 pub mod notice;

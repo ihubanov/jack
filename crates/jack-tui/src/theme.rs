@@ -98,6 +98,16 @@ pub enum Token {
     /// The tint behind a live tool card (#319), darker than chat so tool output reads as its own
     /// layer. Used as a *background*, never as text; the mono theme never paints it.
     CardBg,
+    /// The `[hh:mm]` stamp that opens a transcript line in the `irc` theme (#738).
+    Timestamp,
+    /// The operator's own nick on an `irc` transcript line (#738).
+    NickUser,
+    /// Jack's nick (`jack`) on an `irc` transcript line (#738).
+    NickJack,
+    /// The colour block behind the `irc` status bar (#738). A *background*, never text.
+    StatusBarBg,
+    /// The `[` `]` brackets fencing each `irc` status-bar field (#738).
+    StatusBarBracket,
 }
 
 impl Token {
@@ -125,12 +135,17 @@ impl Token {
             Token::Success => 16,
             Token::Warning => 17,
             Token::CardBg => 18,
+            Token::Timestamp => 19,
+            Token::NickUser => 20,
+            Token::NickJack => 21,
+            Token::StatusBarBg => 22,
+            Token::StatusBarBracket => 23,
         }
     }
 
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 19] = [
+    pub const ALL: [Token; 24] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -150,6 +165,11 @@ impl Token {
         Token::Success,
         Token::Warning,
         Token::CardBg,
+        Token::Timestamp,
+        Token::NickUser,
+        Token::NickJack,
+        Token::StatusBarBg,
+        Token::StatusBarBracket,
     ];
 }
 
@@ -228,6 +248,14 @@ impl Theme {
         Self::from_table("light", &LIGHT_TABLE, &[])
     }
 
+    /// The opt-in `irc` theme (#738): the classic terminal IRC-client look — grey timestamps,
+    /// bright distinct nicks, a deep-blue status bar. Opt-in only (`ui.theme = "irc"` or
+    /// `--theme irc`); the dark default is untouched, so every existing PTY gate stays valid.
+    #[must_use]
+    pub fn irc() -> Self {
+        Self::from_table("irc", &IRC_TABLE, &[])
+    }
+
     /// No-colour mode (#319, `NO_COLOR`): every token is the terminal's own foreground.
     ///
     /// The structure — a full-height gutter, a prompt glyph, reverse video on the user band —
@@ -242,6 +270,28 @@ impl Theme {
     #[must_use]
     pub fn is_mono(&self) -> bool {
         self.name == "mono"
+    }
+
+    /// True for the opt-in `irc` theme (#738). The transcript and status bar branch on this: the
+    /// classic-client shapes are that theme's whole point, and the default look must stay
+    /// byte-identical, so every `irc` shape is gated here rather than painted unconditionally.
+    #[must_use]
+    pub fn is_irc(&self) -> bool {
+        self.name == "irc"
+    }
+
+    /// #738: a theme by name — `dark`, `light`, `mono` or `irc`. `None` for anything else, so a
+    /// caller can tell "the operator named a theme" from "fall back to the environment" without
+    /// this function inventing a default of its own.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::dark()),
+            "light" => Some(Self::light()),
+            "mono" => Some(Self::mono()),
+            "irc" => Some(Self::irc()),
+            _ => None,
+        }
     }
 
     /// Pick the theme from the process environment. See [`Theme::from_vars`].
@@ -270,6 +320,7 @@ impl Theme {
         match jack_theme.map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("light") => return Self::light(),
             Some("dark") => return Self::dark(),
+            Some("irc") => return Self::irc(),
             _ => {}
         }
         if colorfgbg.as_deref().is_some_and(background_is_light) {
@@ -320,6 +371,11 @@ const DARK_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x4F, 0xD3, 0x7A), // Success     — `ok`, a done badge
     Rgb::new(0xFF, 0xB0, 0x00), // Warning     — `warn`, a slow badge
     Rgb::new(0x0B, 0x10, 0x0D), // CardBg      — a notch darker than chat: tool output's own layer
+    Rgb::new(0x6E, 0x6E, 0x6E), // Timestamp   — grey, so the clock never competes with the words
+    Rgb::new(0x7F, 0xD7, 0xFF), // NickUser    — bright cyan: the operator speaks
+    Rgb::new(0x39, 0xFF, 0x88), // NickJack    — bright green: Jack answers
+    Rgb::new(0x12, 0x1C, 0x2E), // StatusBarBg — deep blue, background only
+    Rgb::new(0x9F, 0xD3, 0xEA), // StatusBarBracket — pale cyan brackets on the blue bar
 ];
 
 /// The light-terminal values (#319), in [`Token::index`] order.
@@ -346,6 +402,44 @@ const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x0F, 0x7A, 0x3F), // Success
     Rgb::new(0x9A, 0x61, 0x00), // Warning
     Rgb::new(0xE9, 0xEF, 0xEB), // CardBg
+    Rgb::new(0x76, 0x76, 0x76), // Timestamp
+    Rgb::new(0x00, 0x5F, 0x87), // NickUser
+    Rgb::new(0x0F, 0x7A, 0x3F), // NickJack
+    Rgb::new(0xD6, 0xE4, 0xF2), // StatusBarBg — a pale blue wash on white
+    Rgb::new(0x1F, 0x5F, 0xA8), // StatusBarBracket
+];
+
+/// The opt-in `irc` values (#738), in [`Token::index`] order.
+///
+/// The classic terminal-client palette: a grey clock that never competes with the words, two
+/// bright and clearly different nicks, green `ok` and red `err` tags, and a deep-blue status bar
+/// with pale-cyan brackets. Clean-room: these are Jack's own hues chosen to the mockup's
+/// described layout — no other client's art, strings or source.
+const IRC_TABLE: [Rgb; Token::ALL.len()] = [
+    Rgb::new(0xC0, 0xC0, 0xC0), // RoleLabel
+    Rgb::new(0x8A, 0xB0, 0xD8), // ToolLine
+    Rgb::new(0x80, 0x80, 0x80), // DimDetail
+    Rgb::new(0xFF, 0x5F, 0x5F), // Error       — the red `err` tag
+    Rgb::new(0xE0, 0xC0, 0x70), // Spinner
+    Rgb::new(0x70, 0x70, 0x70), // Hint
+    Rgb::new(0xB0, 0xB0, 0xB0), // StatusText
+    Rgb::new(0x6A, 0x99, 0x55), // CodeComment
+    Rgb::new(0xCE, 0x91, 0x78), // CodeString
+    Rgb::new(0x56, 0x9C, 0xD6), // CodeKeyword
+    Rgb::new(0xD1, 0x9A, 0x66), // CodeNumber
+    Rgb::new(0x7F, 0xD7, 0xFF), // SpeakerUser
+    Rgb::new(0x39, 0xFF, 0x88), // SpeakerJack
+    Rgb::new(0x1F, 0x8A, 0x4C), // SpeakerJackDim
+    Rgb::new(0x12, 0x24, 0x1A), // UserBand
+    Rgb::new(0x3A, 0x3A, 0x3A), // Rule
+    Rgb::new(0x4F, 0xD3, 0x7A), // Success     — the green `ok` tag
+    Rgb::new(0xFF, 0xB0, 0x00), // Warning
+    Rgb::new(0x0B, 0x10, 0x0D), // CardBg
+    Rgb::new(0x6E, 0x6E, 0x6E), // Timestamp   — grey, recedes behind the words
+    Rgb::new(0x7F, 0xD7, 0xFF), // NickUser    — bright cyan: the operator speaks
+    Rgb::new(0x39, 0xFF, 0x88), // NickJack    — bright green: Jack answers
+    Rgb::new(0x12, 0x1C, 0x2E), // StatusBarBg — deep blue, background only
+    Rgb::new(0x9F, 0xD3, 0xEA), // StatusBarBracket — pale cyan brackets on the blue bar
 ];
 
 /// No-colour values: every token is the terminal's own foreground. Separation comes from shapes
