@@ -367,6 +367,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
         },
         {
@@ -860,6 +864,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1479,6 +1487,10 @@
         },
         {
           "name": "JACK_JUDGE_URL",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
+        },
+        {
+          "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
@@ -1847,6 +1859,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
         },
         {
@@ -1924,6 +1940,10 @@
         {
           "name": "JACK_REASONING_REWRITE_EFFORT",
           "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_REASONING_SITUATION_MATCH",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
         },
         {
           "name": "JACK_REASONING_SITUATION_MATCH",
@@ -2156,6 +2176,10 @@
         {
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
         },
         {
           "name": "JACK_SAGE_ROLE",
@@ -2692,6 +2716,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

@@ -1090,9 +1090,6 @@ impl SituationRule<'_> {
     /// Classify one candidate by its cue. `None` only when the rule is not armed or cannot engage.
     #[must_use]
     fn scope(self, cue: &str) -> Option<CueScope> {
-        if !self.is_live() {
-            return None;
-        }
         let Self::On {
             situations,
             current,
@@ -1100,19 +1097,59 @@ impl SituationRule<'_> {
         else {
             return None;
         };
-        let cue = cue.to_lowercase();
-        let name = |situation: &str| cue.contains(&situation.to_lowercase());
-        if !situations.iter().any(|situation| name(situation)) {
-            return Some(CueScope::Unscoped);
+        if !self.is_live() {
+            return None;
         }
-        // A cue that names BOTH the current situation and another one is treated as naming the
-        // current: the removal is what a lesson asked for, and refusing it on an ambiguous cue would
-        // delete the very case the lesson was learned in. The strict reading is kept for the
-        // unambiguous case, which is the one the rule is aimed at.
-        if name(current) {
-            return Some(CueScope::Current);
-        }
-        Some(CueScope::Other)
+        classify_cue(situations, current, cue)
+    }
+}
+
+/// Classify one lesson's `when` cue against a domain's closed situation list and the situation this
+/// decision is happening in, **without** asking whether [`SituationRule`] is armed (#640).
+///
+/// This is the one place the comparison is written. [`SituationRule::scope`] delegates to it, so the
+/// guarded AVOID path and the #640 debug line cannot disagree about what "the same situation" means —
+/// a line that reported a different verdict from the guard it explains would be worse than no line.
+///
+/// `None` means the comparison is **impossible**, not that it failed: the domain has no closed list,
+/// code could not place this decision in one (`current` empty), or the cue names no situation at all.
+/// A null is not a mismatch, and collapsing the two would read an unscoped lesson as an
+/// other-situation one.
+fn classify_cue(situations: &[&str], current: &str, cue: &str) -> Option<CueScope> {
+    if situations.is_empty() || current.trim().is_empty() {
+        return None;
+    }
+    let cue = cue.to_lowercase();
+    let name = |situation: &str| cue.contains(&situation.to_lowercase());
+    if !situations.iter().any(|situation| name(situation)) {
+        return Some(CueScope::Unscoped);
+    }
+    // A cue that names BOTH the current situation and another one is treated as naming the current:
+    // the removal is what a lesson asked for, and refusing it on an ambiguous cue would delete the
+    // very case the lesson was learned in. The strict reading is kept for the unambiguous case,
+    // which is the one the rule is aimed at.
+    if name(current) {
+        return Some(CueScope::Current);
+    }
+    Some(CueScope::Other)
+}
+
+/// The **raw** situation comparison the #640 debug line reports: whether a lesson's `when` names the
+/// situation this decision is happening in.
+///
+/// Deliberately independent of [`SituationRule`]. The switch that decides whether the guard may
+/// *remove* an option ships OFF, and the #640 A/B runs the default — so a line that only reported the
+/// guard's verdict would print nothing on exactly the runs being measured. This answers the question
+/// the A/B asks ("did this directive come from a lesson whose trigger names the same situation?")
+/// whether or not the guard is armed to act on it.
+///
+/// `None` is "unknown", never "no": see [`classify_cue`] for the three ways it can be impossible.
+fn situation_match(situations: &[&str], current: &str, cue: &str) -> Option<bool> {
+    match classify_cue(situations, current, cue)? {
+        CueScope::Current => Some(true),
+        CueScope::Other => Some(false),
+        // The lesson names no situation in the closed list, so there is nothing to compare.
+        CueScope::Unscoped => None,
     }
 }
 
@@ -2037,6 +2074,35 @@ impl ReasoningWindow {
                 Some(&consultation.record),
                 &self.scope,
             ));
+            // #640: one line per EMITTED directive — the ones that survived the checks and reached
+            // the decision call, which is the set the A/B weighs (`verdict.directives`; the refused
+            // ones are in `dropped` and steered nothing).
+            //
+            // The comparison is RAW and unconditional: `situation_match` never reads
+            // `self.settings.situation_match`, so a default run — where the guard is off, as it is
+            // in the whole of the #640 A/B — still splits directives by whether the lesson's `when`
+            // names the situation this decision is in. `rule=` reports the guard's own arming
+            // separately.
+            let rule_armed = situation.is_live();
+            for directive in &consultation.verdict.directives {
+                // The cue lives on the lesson, not on the directive, so the live set is the
+                // authority. A directive whose lesson is not in the live set has no cue to compare
+                // and reports `unknown` rather than a guess.
+                let cue = live
+                    .lessons()
+                    .iter()
+                    .find(|lesson| lesson.id == directive.lesson_id)
+                    .map_or("", |lesson| lesson.cue.as_str());
+                jack_provider::debug::log(&directive_situation_line(
+                    seq,
+                    directive.verb,
+                    &directive.lesson_id,
+                    cue,
+                    state.current_situation,
+                    situation_match(&situations, state.current_situation, cue),
+                    rule_armed,
+                ));
+            }
         }
         consultation
     }
@@ -8328,6 +8394,62 @@ fn malformed_directive_line(seq: u64, lesson_id: &str, raw: &str) -> String {
         "jack: reasoning: choice {seq}: the directive reply for lesson {lesson_id} was malformed: \
          raw={:?}",
         crate::redact::redact_for_log(raw)
+    )
+}
+
+/// The `match=` field the #640 A/B splits directives on: did this lesson's `when` name the situation
+/// this decision is actually in?
+///
+/// ## Why this is a RAW comparison and not the guard's verdict
+///
+/// The measured failure behind #640: every WRONG applied PREFER came from a lesson whose trigger
+/// names a **different** situation (176 other-situation vs 99 same-situation). Splitting an arm's
+/// directives by that fact needs it reported for **every** emitted directive — including PREFERs,
+/// which the guard does not even examine (the situation check sits inside the AVOID-only removal
+/// loop), and including runs where the guard is not armed at all, which is every default run and
+/// therefore the whole of the #640 A/B.
+///
+/// So `match=` never consults [`SituationRule`]'s arming. It compares the lesson's cue with the
+/// current situation directly, and reports the guard's own state in a **separate** field so the two
+/// facts stay independent:
+///
+/// * `rule=armed` — the guard would act on this directive. `rule=off` — it would not.
+///
+/// A line that folded them together would print nothing on precisely the runs being measured.
+///
+/// ## The three values of `match=`, and why `unknown` is not `no`
+///
+/// `yes` and `no` are the comparison. `unknown` is the **absence of a comparison**: the domain has no
+/// closed list, code could not place this decision in one, or the cue names no situation at all. A
+/// null is not a mismatch, and reporting it as `no` would fill the other-situation bucket — the very
+/// count the harness weighs — with lessons that named nothing.
+///
+/// Nothing here reaches the wire: this is a debug-sink line, a no-op without an installed sink, so the
+/// shipped run is unchanged and 640's A/B reads the split without the agent's behaviour moving.
+#[allow(clippy::too_many_arguments)]
+fn directive_situation_line(
+    seq: u64,
+    verb: DirectiveVerb,
+    lesson_id: &str,
+    lesson_situation: &str,
+    current_situation: &str,
+    matched: Option<bool>,
+    rule_armed: bool,
+) -> String {
+    let matched = match matched {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let rule = if rule_armed { "armed" } else { "off" };
+    // Both situations are the model's or code's own bounded phrasing, and both go through the same
+    // token-boundary redaction the rest of this debug family uses: the file outlives the session.
+    format!(
+        "jack: reasoning: choice {seq}: directive verb={} lesson={lesson_id} match={matched} \
+         rule={rule} lesson_when={:?} current={:?}",
+        verb.as_str(),
+        crate::redact::redact_for_log(lesson_situation),
+        crate::redact::redact_for_log(current_situation),
     )
 }
 
@@ -15328,6 +15450,159 @@ mod tests {
         assert!(
             line.contains("[REDACTED]"),
             "the redaction must be visible as a mask rather than the value vanishing; got {line:?}"
+        );
+    }
+
+    /// #640: the `match=` field is a RAW comparison of the lesson's trigger with the situation this
+    /// decision is in — the fact the A/B splits directives on.
+    ///
+    /// The measured failure: every wrong applied PREFER came from a lesson whose `when` names a
+    /// DIFFERENT situation. Nothing in the tree reported that, so an arm could not tell a
+    /// right-situation directive from an other-situation one.
+    #[test]
+    fn an_other_situation_lesson_is_a_mismatch() {
+        let situations = recovery_situations();
+        // The decision is in `invalid tool call`; the lesson's trigger names a repetition loop.
+        let matched = situation_match(
+            &situations,
+            SITUATION_INVALID_TOOL_CALL,
+            "a repetition loop, first time asked, budget high",
+        );
+        assert_eq!(
+            matched,
+            Some(false),
+            "a cue naming a different closed situation must be a MISMATCH, which is the bucket the \
+             wrong-application count lives in"
+        );
+        let same = situation_match(
+            &situations,
+            SITUATION_INVALID_TOOL_CALL,
+            "an invalid tool call, first time asked, budget high",
+        );
+        assert_eq!(
+            same,
+            Some(true),
+            "and the same situation must read as a match, or the field cannot discriminate"
+        );
+    }
+
+    /// The three ways the comparison is IMPOSSIBLE answer `unknown` — never `no`.
+    ///
+    /// This is the distinction the whole line depends on: filling the other-situation bucket with
+    /// lessons that named nothing would corrupt the very count the harness weighs.
+    #[test]
+    fn an_uncomparable_situation_is_unknown_and_never_a_mismatch() {
+        let situations = recovery_situations();
+        // 1. Code could not place this decision in the closed list (a `file-not-found`, say).
+        assert_eq!(
+            situation_match(&situations, "", "a repetition loop"),
+            None,
+            "no current situation means no comparison, not a mismatch"
+        );
+        // 2. The cue names no situation in the closed list at all.
+        assert_eq!(
+            situation_match(&situations, SITUATION_INVALID_TOOL_CALL, "a call failed"),
+            None,
+            "an unscoped cue named nothing to compare, which is not the same as naming another"
+        );
+        // 3. The domain has no closed list.
+        assert_eq!(
+            situation_match(&[], SITUATION_INVALID_TOOL_CALL, "an invalid tool call"),
+            None,
+            "a domain with no closed list cannot classify anything"
+        );
+    }
+
+    /// THE DEFAULT RUN. The `match=` comparison is independent of whether [`SituationRule`] is
+    /// armed, which is the whole point: `JACK_REASONING_SITUATION_MATCH` ships **off**, so the #640
+    /// A/B runs with the guard unarmed — and a line that only reported the guard's verdict would
+    /// print nothing at all on exactly the runs being measured.
+    #[test]
+    fn a_default_run_still_reports_the_mismatch_and_says_the_rule_is_off() {
+        let situations = recovery_situations();
+        let cue = "a repetition loop, first time asked, budget high";
+        let line = directive_situation_line(
+            7,
+            DirectiveVerb::Prefer,
+            "l1",
+            cue,
+            SITUATION_INVALID_TOOL_CALL,
+            situation_match(&situations, SITUATION_INVALID_TOOL_CALL, cue),
+            // Off is the shipped state: the guard would not act on this directive.
+            false,
+        );
+        assert!(
+            line.contains("match=no"),
+            "the raw comparison must be reported with the rule unarmed; got {line:?}"
+        );
+        assert!(
+            line.contains("rule=off"),
+            "the guard's own arming is a SEPARATE field, so it cannot gate the comparison; got \
+             {line:?}"
+        );
+        // Every field the A/B reads, by name: a prefix-only grep would accept a useless line.
+        for field in [
+            "choice 7",
+            "verb=prefer",
+            "lesson=l1",
+            "lesson_when=",
+            "current=",
+        ] {
+            assert!(
+                line.contains(field),
+                "the line must carry `{field}`; got {line:?}"
+            );
+        }
+        assert!(
+            line.contains("invalid tool call") && line.contains("repetition loop"),
+            "both situations must be legible, or an operator cannot see WHICH pair mismatched; got \
+             {line:?}"
+        );
+    }
+
+    /// The other arm: an armed rule on the same directive, and an AVOID, so neither the verb nor the
+    /// `rule=` value is hard-coded in the line.
+    #[test]
+    fn an_armed_rule_and_an_avoid_render_their_own_words() {
+        let situations = recovery_situations();
+        let cue = "an invalid tool call, asked before, budget low";
+        let line = directive_situation_line(
+            2,
+            DirectiveVerb::Avoid,
+            "l9",
+            cue,
+            SITUATION_INVALID_TOOL_CALL,
+            situation_match(&situations, SITUATION_INVALID_TOOL_CALL, cue),
+            true,
+        );
+        assert!(
+            line.contains("match=yes") && line.contains("rule=armed"),
+            "a same-situation lesson under an armed rule must read match=yes rule=armed; got \
+             {line:?}"
+        );
+        assert!(
+            line.contains("verb=avoid"),
+            "the verb must be the directive's own; got {line:?}"
+        );
+    }
+
+    /// `unknown` is rendered as its own word, so a reader can never mistake "no comparison was
+    /// possible" for "the situations differed".
+    #[test]
+    fn an_impossible_comparison_renders_as_unknown() {
+        let line = directive_situation_line(
+            0,
+            DirectiveVerb::Prefer,
+            "l1",
+            "a call failed",
+            // A `file-not-found` cannot be placed in the closed list, so the current side is empty.
+            "",
+            situation_match(&recovery_situations(), "", "a call failed"),
+            false,
+        );
+        assert!(
+            line.contains("match=unknown"),
+            "an absent comparison must not render as a mismatch; got {line:?}"
         );
     }
 
