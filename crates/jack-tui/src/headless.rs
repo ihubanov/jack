@@ -227,6 +227,9 @@ impl HeadlessUi {
             // `AgentFinished`.
             | UiEvent::AgentSettled { .. }
             | UiEvent::Notice { .. }
+            // #736: a report is a takeover pane's own output; the stream-json vocabulary has no
+            // frame for it, so a `-p` run invents none.
+            | UiEvent::Report { .. }
             // #515 gap 1: a discard is a retraction of rows already painted, and stream-json has
             // no un-send; the replacement reply arrives as ordinary text deltas, which IS the
             // frame a consumer acts on.
@@ -279,6 +282,14 @@ impl HeadlessUi {
             }
             UiEvent::Notice { message, .. } => {
                 writeln!(out, "[note] {message}")?;
+            }
+            // #736: the plain-text sink writes a report as-is, one line each -- the same posture
+            // the interactive pane takes, so a piped `/takeover` and an on-screen one agree.
+            UiEvent::Report { text } => {
+                write!(out, "{text}")?;
+                if !text.ends_with('\n') {
+                    writeln!(out)?;
+                }
             }
             UiEvent::Error { message } => {
                 writeln!(out, "[error] {message}")?;
