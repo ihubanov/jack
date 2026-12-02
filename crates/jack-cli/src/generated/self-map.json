@@ -1130,6 +1130,10 @@
           "path": "crates/jack-cli/src/deferred.rs"
         },
         {
+          "name": "JACK_EAGER_TOOLS",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
           "name": "JACK_EGRESS_OVERRIDE",
           "path": "crates/jack-sandbox/src/egress.rs"
         },
@@ -2400,6 +2404,10 @@
         {
           "name": "JACK_SQUIRE_VERSION",
           "path": "crates/jack-cli/src/builtin_mcp.rs"
+        },
+        {
+          "name": "JACK_SQUIRE_VERSION",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_SQUIRE_VERSION",
