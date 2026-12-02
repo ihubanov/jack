@@ -151,9 +151,18 @@ parse error and exits as every other Jack subcommand does; that is inherited, no
 ### 3.4 `--dry-run`
 
 `--dry-run` performs **no writes anywhere** — not the destination tree, not a temporary file, not a
-backup. It reports, per item, the action it *would* take (`create` / `overwrite` / `skip`), the
-destination path, and the reason for a `skip`. A `--dry-run` that has to create a staging directory to
-report accurately is a bug, not an implementation detail.
+backup. It reports, per item, the action it *would* take (`would create` / `would overwrite` /
+`skip`), the destination path, and the reason for a `skip`. A `--dry-run` that has to create a
+staging directory to report accurately is a bug, not an implementation detail.
+
+**A dry run must be distinguishable from an import that happened (#736).** The verb is therefore
+tense-dependent and the two runs do not share one: a `--dry-run` row reads `would create <path>`,
+while the run that really imported the same item reads `created <path>`. The tense is the claim —
+`created` says a write occurred and must never appear in a dry run's output. The report also leads
+with a whole-block `DRY RUN — nothing will be written` banner, so the mode is read before the
+columns rather than inferred by comparing verbs. `skip` and `refused` carry no tense: neither is a
+write in any mode. The destination path is printed in BOTH tenses, because where an item lands is
+the thing the operator acts on.
 
 ### 3.5 `--force`
 

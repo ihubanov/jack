@@ -843,8 +843,14 @@ fn session_import(
         }
         return Outcome::Failed;
     }
+    // The rows carry the run's tense (#736): `would create` under `--dry-run`, `created` when the
+    // transcript was really copied. They stay on the diagnostics stream because §7's resume line
+    // is the only value a caller parses from stdout.
+    if let Some(header) = Report::header(dry_run) {
+        streams.err(header);
+    }
     for item in &report.items {
-        streams.err(&item.row());
+        streams.err(&item.row(dry_run));
     }
     // §7: the line goes to stdout, and only on success — a resume line printed beside an exit 1
     // would hand the caller a command that cannot work.
@@ -870,8 +876,13 @@ fn emit(report: &Report, dry_run: bool, streams: &mut Streams) -> Outcome {
         }
         return Outcome::Failed;
     }
+    // The banner leads the block (#736), so the mode is read before the columns rather than
+    // inferred from them — and every row below it is in the matching tense.
+    if let Some(header) = Report::header(dry_run) {
+        streams.out(header);
+    }
     for item in &report.items {
-        streams.out(&item.row());
+        streams.out(&item.row(dry_run));
     }
     if !report.any_write() {
         // "There was nothing to import" is a finding, not a failure (§3.3).

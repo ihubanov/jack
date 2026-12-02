@@ -312,8 +312,27 @@ fn dry_run_writes_nothing_and_reports_the_same_items() {
         "--dry-run created the destination home: {}",
         home.display()
     );
-    let dry_rows: Vec<String> = stdout_of(&dry).lines().map(str::to_string).collect();
+    let dry_text = stdout_of(&dry);
+    let dry_rows: Vec<String> = dry_text.lines().map(str::to_string).collect();
     assert!(!dry_rows.is_empty(), "a dry run still reports items");
+
+    // #736: a dry run says so BEFORE the columns, so the mode is read rather than inferred, and
+    // its rows are in the conditional tense. Both are asserted here because either alone leaves the
+    // original complaint half-fixed: a header over rows that read `create` still looks like a run
+    // that happened, and a `would create` row with no banner reads as one item's wording.
+    let (header, dry_items) = dry_rows.split_first().expect("a dry run reports at least a header");
+    assert!(
+        header.contains("DRY RUN"),
+        "the dry run leads with a DRY RUN banner (#736):\n{dry_text}"
+    );
+    assert!(
+        dry_items.iter().any(|row| row.contains("would create")),
+        "a dry run's rows are prospective (`would create`), not a report of a write:\n{dry_text}"
+    );
+    assert!(
+        !dry_text.lines().any(|row| row.contains(" created ")),
+        "no row may claim a write the dry run did not make:\n{dry_text}"
+    );
 
     // §11.1(3): the dry run enumerates the same items the real run then imports.
     let real = jack(&home, None, &["config", "--root", root]);
@@ -322,11 +341,34 @@ fn dry_run_writes_nothing_and_reports_the_same_items() {
         "real run exits 0: {}",
         stderr_of(&real)
     );
-    let real_rows: Vec<String> = stdout_of(&real).lines().map(str::to_string).collect();
+    let real_text = stdout_of(&real);
+    let real_rows: Vec<String> = real_text.lines().map(str::to_string).collect();
     assert_eq!(
-        dry_rows.len(),
+        dry_items.len(),
         real_rows.len(),
-        "the dry run and the real run must enumerate the same items\ndry: {dry_rows:?}\nreal: {real_rows:?}"
+        "the dry run and the real run must enumerate the same items\n\
+         dry: {dry_rows:?}\nreal: {real_rows:?}"
+    );
+
+    // The SAME items, told apart by tense and nothing else: the action column differs, the rest of
+    // the row (category, path, reason) does not — so the two reports stay comparable line for line.
+    let without_action = |rows: &[String], word: &str| -> Vec<String> {
+        rows.iter()
+            .map(|row| row.replace(word, ""))
+            .map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(
+        without_action(dry_items, "would create"),
+        without_action(&real_rows, "created"),
+        "a dry row and its real counterpart must differ only in the verb's tense\n\
+         dry: {dry_items:?}\nreal: {real_rows:?}"
+    );
+
+    // And the real run is NOT announced with a banner — `created <path>` is its own claim.
+    assert!(
+        !real_text.contains("DRY RUN"),
+        "a real run carries no dry-run banner:\n{real_text}"
     );
 }
 
