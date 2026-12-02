@@ -383,6 +383,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
         },
         {
@@ -884,6 +888,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1903,6 +1911,10 @@
         },
         {
           "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
         },
         {
@@ -1944,6 +1956,10 @@
         {
           "name": "JACK_REASONING_ARM",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_REASONING_ARM",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
         },
         {
           "name": "JACK_REASONING_ARM",
@@ -2223,6 +2239,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
         },
         {
@@ -2475,6 +2495,10 @@
         },
         {
           "name": "JACK_THINKING",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
+        },
+        {
+          "name": "JACK_THINKING",
           "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
         },
         {
@@ -2484,6 +2508,10 @@
         {
           "name": "JACK_THINKING",
           "path": "crates/jack-provider/src/wire.rs"
+        },
+        {
+          "name": "JACK_THINK_POLICY",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
         },
         {
           "name": "JACK_THINK_POLICY",
@@ -2776,6 +2804,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
