@@ -369,6 +369,20 @@ def main() -> int:
         if not getattr(args, name):
             ap.error(f"--{name.replace('_', '-')} is required unless --self-test")
 
+    # A wire set's witness is the REQUEST BODY, recorded by a loopback server this process starts.
+    # Inside harbor that server is not reachable from the container and the bodies are never
+    # written, so `read_arm` would hand `_judge_wire` frame counters and the judge would read "no
+    # request reached the gateway" on a perfectly armed arm. Refuse by name rather than produce
+    # that reading: this harness's claim is "the ARM KEYS reach jack inside the container", and for
+    # these two sets the keys are not what needs checking.
+    if arms.EVIDENCE.get(args.set_name) == "wire":
+        raise SystemExit(
+            f"--set {args.set_name}: this set is judged from the request bodies "
+            f"(`arms.EVIDENCE == 'wire'`), which needs a loopback scripted gateway that a harbor "
+            f"container cannot reach. Run `smoke.py --set {args.set_name} --jack <binary>` on the "
+            f"host instead; this harness has nothing to say about it."
+        )
+
     prefix = Path(args.prefix).expanduser()
     missing = [r for r in ("bin/jack", "bin/sage-gui") if not (prefix / r).exists()]
     if not prefix.is_dir() or missing:

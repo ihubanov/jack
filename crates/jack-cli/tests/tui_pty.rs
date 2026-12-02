@@ -3455,6 +3455,17 @@ fn gate74_a_plain_click_copies_nothing() {
 /// **Path:** the key reader intercepts `Esc` before the composer/table paths and asks the renderer
 /// to cancel (`cancel_selection` → `selection.take()` + redraw). The physical release then finds
 /// no selection, so `selection_finish` has nothing to copy.
+///
+/// **The tint witness WAITS for its event (#732).** The drag's highlight is painted by the renderer
+/// in response to the held-button motion, and `press_and_drag` only writes the bytes to the pty. A
+/// single read right after those writes samples whenever the reader happened to be scheduled, so
+/// under a contended runner it can land before that frame was written — which is exactly how this
+/// gate failed main 12421 once and passed on retry, the signature MR 1861 fixed the same way. The
+/// wait is on the EVENT (`reversed_rows` containing the dragged row), through the shared #209
+/// deadline, and it is `await_or_block!` rather than a plain `assert!`: a highlight that NEVER
+/// appears is a red that names the broken witness, not a silent pass. No deadline was widened and
+/// no assertion relaxed — the same deadline now covers a frame that legitimately needs a moment,
+/// where before a single sample decided it.
 #[test]
 fn gate75_esc_mid_drag_cancels_the_selection() {
     let _serial = pty_lock();
@@ -3462,8 +3473,8 @@ fn gate75_esc_mid_drag_cancels_the_selection() {
     submit_sel_turn(&sess);
     let (_, row) = any_selrow(&sess);
     press_and_drag(&sess, row);
-    assert!(
-        sess.reversed_rows().contains(&row),
+    await_or_block!(
+        sess.wait_until(|s| s.reversed_rows().contains(&row)),
         "the held drag drew no highlight on its row — the tint witness is broken:\n{}",
         sess.grid_text()
     );
