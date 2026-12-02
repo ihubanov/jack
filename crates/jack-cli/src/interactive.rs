@@ -1087,6 +1087,12 @@ pub async fn run_interactive(
     set.register(Arc::new(jack_tools::ScheduleTool::with_config_home(
         config_home.clone(),
     )));
+    // #314: the self-map tool, on the same capture-less route as `Config` and `Schedule` above.
+    // It resolves its live facts per call (provider, model, trust, the skill set), and the
+    // session-owned fields — the permission mode above all — report null rather than a value
+    // re-derived behind the session's back. `--disallowed-tools self_map` still removes it: the
+    // removal below runs after this registration.
+    set.register(Arc::new(crate::self_map_tool::SelfMapTool::new()));
     // 3b. (#442) The per-tier startup notices, moved here from before the screen grab. Two of
     //     them read state that only exists once the node is up, and the first call
     //     (`startup_notice` → `from_env` → `sage_node::ensure`) is what STARTS the node — attach,

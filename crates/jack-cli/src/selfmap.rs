@@ -93,7 +93,11 @@ fn crates_section(root: &Path) -> Result<Value, String> {
     let crates_dir = root.join("crates");
     let entries = fs::read_dir(&crates_dir)
         .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?;
-    let mut rows: Vec<(String, Value)> = Vec::new();
+    // Read every manifest first, then decide which crates are dev-only BEFORE emitting a row: a
+    // row or a `path_deps` edge naming a dev-only crate is exactly what puts `jack-sage-testkit`
+    // into the shipped binary (#314 / `release-testkit-gate`), since the tool embeds this map with
+    // `include_str!`.
+    let mut manifests: Vec<(String, String)> = Vec::new();
     for item in entries {
         let dir = item
             .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?
@@ -109,9 +113,20 @@ fn crates_section(root: &Path) -> Result<Value, String> {
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
         let name = manifest_str(&text, "name")
             .ok_or_else(|| format!("{} declares no package name", manifest.display()))?;
-        let description = manifest_str(&text, "description").unwrap_or_default();
-        let features = manifest_features(&text);
-        let path_deps = manifest_path_deps(&text);
+        manifests.push((name, text));
+    }
+    let dev_only = dev_only_crate_names(root)?;
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for (name, text) in &manifests {
+        if dev_only.contains(name) {
+            continue;
+        }
+        let description = manifest_str(text, "description").unwrap_or_default();
+        let features = manifest_features(text);
+        let path_deps: Vec<String> = manifest_path_deps(text)
+            .into_iter()
+            .filter(|dep| !names_dev_only_crate(dep, &dev_only))
+            .collect();
         rows.push((
             name.clone(),
             json!({
@@ -131,6 +146,93 @@ fn crates_section(root: &Path) -> Result<Value, String> {
         "workspace_version": version,
         "members": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
     }))
+}
+
+/// Crates that are referenced ONLY from a `[dev-dependencies]` section, so `cargo build` never
+/// resolves them and no release binary can carry them.
+///
+/// Derived from the manifests, never a hand-written list — the spec's tautology rule (§2), and the
+/// same question `ops/release-testkit-gate.sh` asks in its static check 2. The two therefore agree
+/// by construction instead of by a second list drifting from the first.
+///
+/// A crate referenced **nowhere** (the root binary `jack-cli`) is NOT dev-only: it is the product,
+/// and it is in the map precisely because it is what ships.
+pub(crate) fn dev_only_crate_names(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let crates_dir = root.join("crates");
+    for item in fs::read_dir(&crates_dir)
+        .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?
+    {
+        let manifest = item
+            .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?
+            .path()
+            .join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        if let Some(name) = manifest_str(&text, "name") {
+            names.insert(name);
+        }
+        manifests.push(manifest);
+    }
+    manifests.push(root.join("Cargo.toml"));
+
+    let mut referenced_any: BTreeSet<String> = BTreeSet::new();
+    let mut referenced_non_dev: BTreeSet<String> = BTreeSet::new();
+    for manifest in &manifests {
+        let Ok(text) = fs::read_to_string(manifest) else {
+            continue;
+        };
+        for (name, section) in manifest_refs(&text, &names) {
+            referenced_any.insert(name.clone());
+            if !section.contains("dev-dependencies") {
+                referenced_non_dev.insert(name);
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .filter(|n| referenced_any.contains(n) && !referenced_non_dev.contains(n))
+        .collect())
+}
+
+/// Is this `path = "../<crate>"` edge pointing at a dev-only crate? The edge names the crate by
+/// directory, which the workspace keeps equal to the package name.
+fn names_dev_only_crate(edge: &str, dev_only: &BTreeSet<String>) -> bool {
+    edge.strip_prefix("../")
+        .is_some_and(|name| dev_only.contains(name))
+}
+
+/// Every `<crate-name> = …` reference in a manifest, with the section it sits in.
+///
+/// The `[package]` self-declaration (`name = "jack-foo"`) is not a reference, so that section is
+/// skipped; `[target.'cfg(…)'.dev-dependencies]` counts as a dev section by substring, which is
+/// what makes it match the shape `release-testkit-gate.sh` treats as dev-only.
+fn manifest_refs(text: &str, names: &BTreeSet<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+            continue;
+        }
+        let Some((key, _)) = line.split_once('=') else {
+            continue;
+        };
+        if section == "[package]" {
+            continue;
+        }
+        // `jack-cli.workspace = true` names the crate with a field suffix.
+        let key = key.split('.').next().unwrap_or("").trim();
+        if names.contains(key) {
+            out.push((key.to_string(), section.clone()));
+        }
+    }
+    out
 }
 
 /// The first `key = "value"` in a manifest. `[package]` precedes `[[bin]]`, so `name` is the
@@ -245,6 +347,10 @@ fn tools_section() -> Value {
     // #626: `Schedule` is capture-less on the same route, and registered after both snapshots for
     // the reason above: the classifier labels it `cli`, so the tool capture stays untouched.
     set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
+    // #314: the self-map tool itself, registered after both snapshots like the two above, so the
+    // classifier labels it `cli` and the tool capture stays untouched. The map therefore lists the
+    // tool that serves it — a self-map that omitted itself would be the first row it got wrong.
+    set.register(std::sync::Arc::new(crate::self_map_tool::SelfMapTool::new()));
 
     let mut rows: Vec<(String, Value)> = Vec::new();
     for name in &builtins {
@@ -809,7 +915,7 @@ fn hooks_section() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{hooks_section, test_module_start};
+    use super::{crates_section, dev_only_crate_names, hooks_section, test_module_start};
 
     /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
     /// change `test_module_start` to `text.find(MARKER)` and this reds on the first assert —
@@ -890,6 +996,49 @@ mod tests {}
             unsupported,
             vec![hooks::PRE_COMPACT],
             "PreCompact must be listed as unsupported so the omission is stated, not silent"
+        );
+    }
+
+    /// The `crates` section must not name a dev-only crate (#314). The map is embedded in the
+    /// shipped binary with `include_str!`, so a member row or a `path_deps` edge naming
+    /// `jack-sage-testkit` puts that name in the artifact and `ops/release-testkit-gate.sh` REDS —
+    /// the exact failure MR 1891 hit. Revert arm: drop the `dev_only` filter from
+    /// `crates_section` and the assert below reds.
+    ///
+    /// Anchored on the root, so it reads the real manifests rather than a fixture: the question is
+    /// what THIS tree's crates are, and a synthetic tree could agree while the real one drifts.
+    #[test]
+    fn the_crates_section_names_no_dev_only_crate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/jack-cli has two ancestors");
+        let section = crates_section(root).expect("the crates section generates");
+        let dev_only = dev_only_crate_names(root).expect("dev-only names derive");
+        assert!(
+            !dev_only.is_empty(),
+            "the derivation found no dev-only crate; that makes the filter below vacuous"
+        );
+
+        let rendered = serde_json::to_string(&section).expect("the section renders");
+        for name in &dev_only {
+            assert!(
+                !rendered.contains(name.as_str()),
+                "the crates section names the dev-only crate '{name}', which the release build \
+                 excludes and the shipped binary must not carry: {rendered}"
+            );
+        }
+        // The product crate must SURVIVE the filter: it is referenced nowhere, and a rule that
+        // treated "unreferenced" as dev-only would strip the binary itself from the map.
+        let members: Vec<&str> = section["members"]
+            .as_array()
+            .expect("members is an array")
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(
+            members.contains(&"jack-cli"),
+            "the filter must not remove the product crate: {members:?}"
         );
     }
 }
