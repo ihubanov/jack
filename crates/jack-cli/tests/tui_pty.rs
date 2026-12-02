@@ -16430,3 +16430,4 @@ fn gate129_in_session_skills_lists_each_row_with_its_source_and_path() {
 
     sess.quit();
     let _ = std::fs::remove_dir_all(&home);
+}
