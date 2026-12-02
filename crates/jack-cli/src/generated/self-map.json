@@ -103,7 +103,11 @@
         "resume",
         "rename",
         "quit",
-        "exit"
+        "exit",
+        "agents",
+        "skills",
+        "commands",
+        "hooks"
       ],
       "non_interactive": {
         "builtins": [],

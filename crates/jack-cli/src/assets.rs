@@ -1,0 +1,581 @@
+//! One listing of the agents, skills, commands and hooks a session loads, each with the layer it
+//! came from and the file it was read out of (#739).
+//!
+//! ## Why this exists
+//!
+//! Before #739 there was no in-session way to see WHICH assets were loaded or whether each was
+//! project-level or user-wide. `jack agents` listed agents (CLI only); skills were visible only
+//! through the hidden `--dump-skills`; commands and hooks had no listing at all (hooks only via
+//! the hidden `--dump-hooks`). An operator who had just run `/takeover config` had no way to tell
+//! what that run had actually put where.
+//!
+//! ## It reports resolution, it does not decide it
+//!
+//! This module adds **no precedence rule**. Every row is read from a loader that already runs:
+//! [`crate::skills::discovered`] (which is `jack_skills::discover_layers` over the managed / user /
+//! project layers plus each plugin root), [`jack_core::SUBAGENT_TYPES`],
+//! [`crate::plugin_cmd::plugin_payloads`], and the settings layers' `hooks` blocks. The "which one
+//! wins" column is the exchange's OWN rule: `SkillSet::get` is a `find` over discovery order, and
+//! discovery order is bundled → managed → user → project → plugin, so the FIRST row of a name is
+//! the one a turn would load. One helper ([`mark_duplicates`]) applies that same first-wins rule to
+//! the other kinds, so the marker cannot disagree with the loader it describes.
+//!
+//! ## What is deliberately NOT listed as loaded
+//!
+//! A directory the importer writes but no consumer reads is **not** reported as loaded — that
+//! distinction is the point of this surface:
+//!   * agents come only from the built-in table and a plugin root. File-based agents under
+//!     `<cwd>/.jack/agents` are #743's work, so listing them as loaded would be a lie;
+//!   * commands are dispatched from the built-in registry and a plugin root only;
+//!   * hooks come from the settings layers and a plugin root's `hooks/hooks.json`.
+//!
+//! When a later issue makes one of those directories load, its discovery plugs in here and the row
+//! appears with its real source label.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+/// The four things this surface lists (#739). Each maps to a subcommand and to a slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Sub-agents the model may spawn: the built-in set plus each plugin root's `agents/*.md`.
+    ///
+    /// Its only constructor is the TUI's `/agents` arm (`interactive.rs`), which the
+    /// default-feature build does not compile — the CLI spelling of this kind is `jack agents`,
+    /// whose roster format predates #739 and is pinned by its own tests.
+    #[allow(dead_code)]
+    Agents,
+    /// Markdown skills across the bundled / managed / user / project / plugin layers.
+    Skills,
+    /// Slash commands: the built-in registry plus each plugin root's `commands/*.md`.
+    Commands,
+    /// Hook entries: the settings layers' `hooks` plus each plugin root's `hooks/hooks.json`.
+    Hooks,
+}
+
+impl Kind {
+    /// The plural heading the text listing prints and the JSON envelope names.
+    #[must_use]
+    pub(crate) fn heading(self) -> &'static str {
+        match self {
+            Kind::Agents => "agents",
+            Kind::Skills => "skills",
+            Kind::Commands => "commands",
+            Kind::Hooks => "hooks",
+        }
+    }
+}
+
+/// One listed asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Row {
+    /// The name the operator would type, spawn, or see in the prompt.
+    pub name: String,
+    /// The source label: `built-in`, `managed`, `user`, `project`, `local`, or `plugin:<name>`.
+    pub source: String,
+    /// The file it was read from; a synthetic `<built-in>/…` path for a compiled-in entry.
+    pub path: PathBuf,
+    /// When a same-name asset exists in another layer, the source that WINS. `None` when this row
+    /// is the winner (or the only one of its name).
+    pub shadowed_by: Option<String>,
+}
+
+impl Row {
+    /// Whether this row lost to another layer's copy — the marker the text form prints.
+    #[must_use]
+    fn is_shadowed(&self) -> bool {
+        self.shadowed_by.is_some()
+    }
+}
+
+/// The operator-facing label for a skill layer. A plugin skill is namespaced `<plugin>:<skill>`,
+/// so the plugin's own name is read back off the prefix the loader put there.
+#[must_use]
+fn skill_source_label(source: jack_skills::SkillSource, name: &str) -> String {
+    match source {
+        // "built-in" is the spelling the issue asks for; the loader calls this layer `bundled`
+        // because it is compiled in, and that internal name stays in `--dump-skills`.
+        jack_skills::SkillSource::Bundled => "built-in".to_string(),
+        other => match other.as_str() {
+            "plugin" => match name.split_once(':') {
+                Some((plugin, _)) => format!("plugin:{plugin}"),
+                None => "plugin".to_string(),
+            },
+            label => label.to_string(),
+        },
+    }
+}
+
+/// Fill in [`Row::shadowed_by`] for rows whose names can repeat across layers.
+///
+/// The winner is the FIRST row of that name in discovery order, because `SkillSet::get` is a
+/// `find` over that order. Keeping the rule here means every kind is marked the same way rather
+/// than each re-deriving it.
+fn mark_duplicates(rows: &mut [Row]) {
+    let mut winner_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        winner_of.entry(row.name.clone()).or_insert(idx);
+    }
+    // Read the winners' sources BEFORE mutating, so there is no aliasing borrow.
+    let winners: std::collections::HashMap<String, String> = winner_of
+        .into_iter()
+        .map(|(name, idx)| (name, rows[idx].source.clone()))
+        .collect();
+    for (idx, row) in rows.iter_mut().enumerate() {
+        if let Some(winner) = winners.get(&row.name) {
+            // The row that is itself the winner keeps `None`; every later copy names it.
+            row.shadowed_by = (winner != &row.source).then(|| winner.clone());
+        }
+        let _ = idx;
+    }
+}
+
+/// Every skill the session loads, with its layer, its path and — for a duplicated name — the layer
+/// that wins.
+#[must_use]
+pub(crate) fn skills_rows(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]) -> Vec<Row> {
+    let set = crate::skills::discovered(config_home, cwd, plugin_dirs);
+    let mut rows: Vec<Row> = set
+        .skills()
+        .iter()
+        .map(|skill| Row {
+            name: skill.name.clone(),
+            source: skill_source_label(skill.source, &skill.name),
+            path: skill.path.clone(),
+            shadowed_by: None,
+        })
+        .collect();
+    mark_duplicates(&mut rows);
+    rows
+}
+
+/// Every agent the session can spawn: the built-in sub-agent table plus each plugin root's
+/// `agents/*.md`.
+///
+/// File-based agents under `<cwd>/.jack/agents` are **not** listed: nothing loads them yet (#743),
+/// and a listing that claimed them would be the "it is on disk, so it must be active" confusion
+/// this issue exists to end.
+#[must_use]
+pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
+    let mut rows: Vec<Row> = jack_core::SUBAGENT_TYPES
+        .iter()
+        .map(|name| Row {
+            name: (*name).to_string(),
+            source: "built-in".to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+        })
+        .collect();
+    for (name, _model) in crate::plugin_cmd::plugin_agents(plugin_dirs) {
+        let (plugin, bare) = split_plugin_name(&name);
+        rows.push(Row {
+            name,
+            source: plugin_label(plugin.as_deref()),
+            path: plugin_path(plugin_dirs, plugin.as_deref(), "agents", &bare, ".md"),
+            shadowed_by: None,
+        });
+    }
+    mark_duplicates(&mut rows);
+    rows
+}
+
+/// Every slash command the session serves: the built-in registry (the ONE registry the menu,
+/// `/help` and the stream-json init all derive from) plus each plugin root's `commands/*.md`.
+#[must_use]
+pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
+    let mut rows: Vec<Row> = jack_tui::slash_menu::COMMANDS
+        .iter()
+        .map(|command| Row {
+            name: command.name.to_string(),
+            source: "built-in".to_string(),
+            path: PathBuf::from("<built-in>").join(command.name.trim_start_matches('/')),
+            shadowed_by: None,
+        })
+        .collect();
+    for def in crate::plugin_cmd::plugin_commands(plugin_dirs) {
+        let (plugin, bare) = split_plugin_name(&def.name);
+        rows.push(Row {
+            name: format!("/{}", def.name),
+            source: plugin_label(plugin.as_deref()),
+            path: plugin_path(plugin_dirs, plugin.as_deref(), "commands", &bare, ".md"),
+            shadowed_by: None,
+        });
+    }
+    mark_duplicates(&mut rows);
+    rows
+}
+
+/// Every hook entry the session's settings layers declare, plus each plugin root's
+/// `hooks/hooks.json`.
+///
+/// The row name is the event plus its matcher and command, because an event alone does not
+/// identify an entry and the command is what the operator is auditing.
+#[must_use]
+pub(crate) fn hooks_rows(
+    layers: &jack_config::SettingsLayers,
+    plugin_dirs: &[PathBuf],
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (label, path) in [
+        ("managed", &layers.managed),
+        ("user", &layers.user),
+        ("project", &layers.project),
+        ("local", &layers.local),
+    ] {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue; // an absent layer declares no hooks — not an error
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&text) else {
+            continue; // a malformed layer is the settings loader's finding, not this listing's
+        };
+        if let Some(events) = root.get("hooks").and_then(Value::as_object) {
+            push_hook_events(&mut rows, events, label, path);
+        }
+    }
+    for (plugin, hooks) in crate::plugin_cmd::plugin_payloads(plugin_dirs).hooks {
+        if let Some(events) = hooks.get("hooks").and_then(Value::as_object) {
+            let path = plugin_root(plugin_dirs, Some(&plugin))
+                .map(|root| root.join("hooks").join("hooks.json"))
+                .unwrap_or_else(|| PathBuf::from("<plugin>").join("hooks").join("hooks.json"));
+            push_hook_events(&mut rows, events, &format!("plugin:{plugin}"), &path);
+        }
+    }
+    rows
+}
+
+/// Flatten one `hooks` object into `event [matcher] command` rows.
+fn push_hook_events(
+    rows: &mut Vec<Row>,
+    events: &serde_json::Map<String, Value>,
+    source: &str,
+    path: &Path,
+) {
+    for (event, containers) in events {
+        let Some(containers) = containers.as_array() else {
+            continue;
+        };
+        for container in containers {
+            let matcher = container
+                .get("matcher")
+                .and_then(Value::as_str)
+                .unwrap_or("*");
+            let Some(inner) = container.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for hook in inner {
+                let Some(command) = hook.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                rows.push(Row {
+                    name: format!("{event} [{matcher}] {command}"),
+                    source: source.to_string(),
+                    path: path.to_path_buf(),
+                    shadowed_by: None,
+                });
+            }
+        }
+    }
+}
+
+/// `plugin:bare` → (`Some(plugin)`, `bare`).
+#[must_use]
+fn split_plugin_name(name: &str) -> (Option<String>, String) {
+    match name.split_once(':') {
+        Some((plugin, bare)) => (Some(plugin.to_string()), bare.to_string()),
+        None => (None, name.to_string()),
+    }
+}
+
+/// The source label for a plugin-owned row.
+#[must_use]
+fn plugin_label(plugin: Option<&str>) -> String {
+    plugin.map_or_else(|| "plugin".to_string(), |p| format!("plugin:{p}"))
+}
+
+/// The `--plugin-dir` root whose manifest names `plugin`. `None` when no root matches (an
+/// installed plugin whose root was not passed in this call).
+#[must_use]
+fn plugin_root(plugin_dirs: &[PathBuf], plugin: Option<&str>) -> Option<PathBuf> {
+    let plugin = plugin?;
+    plugin_dirs
+        .iter()
+        .find(|root| crate::plugin_cmd::plugin_name(root).as_deref() == Some(plugin))
+        .cloned()
+}
+
+/// The on-disk path of one plugin-owned entry, by the layout the loader reads.
+#[must_use]
+fn plugin_path(
+    plugin_dirs: &[PathBuf],
+    plugin: Option<&str>,
+    kind_dir: &str,
+    bare: &str,
+    suffix: &str,
+) -> PathBuf {
+    plugin_root(plugin_dirs, plugin)
+        .map(|root| root.join(kind_dir).join(format!("{bare}{suffix}")))
+        .unwrap_or_else(|| {
+            PathBuf::from("<plugin>")
+                .join(kind_dir)
+                .join(format!("{bare}{suffix}"))
+        })
+}
+
+/// The rows for `kind`, discovered from the session's own inputs.
+#[must_use]
+pub(crate) fn rows_for(
+    kind: Kind,
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+) -> Vec<Row> {
+    match kind {
+        Kind::Agents => agents_rows(plugin_dirs),
+        Kind::Skills => skills_rows(config_home, cwd, plugin_dirs),
+        Kind::Commands => commands_rows(plugin_dirs),
+        Kind::Hooks => {
+            let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
+            hooks_rows(&layers, plugin_dirs)
+        }
+    }
+}
+
+/// How many rows came from each source, in the order each source first appears (so `built-in`
+/// leads wherever a kind has one).
+#[must_use]
+pub(crate) fn counts_by_source(rows: &[Row]) -> Vec<(String, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows {
+        if !counts.contains_key(&row.source) {
+            order.push(row.source.clone());
+        }
+        *counts.entry(row.source.clone()).or_insert(0) += 1;
+    }
+    order
+        .into_iter()
+        .map(|source| {
+            let n = counts.get(&source).copied().unwrap_or(0);
+            (source, n)
+        })
+        .collect()
+}
+
+/// The one-line per-source count summary, e.g. `skills: 5 total (built-in 4, user 1)`.
+///
+/// This is the tail `/takeover config` prints so the operator sees what landed where.
+#[must_use]
+pub(crate) fn summary_line(kind: Kind, rows: &[Row]) -> String {
+    let counts = counts_by_source(rows);
+    let detail = if counts.is_empty() {
+        "none".to_string()
+    } else {
+        counts
+            .iter()
+            .map(|(source, n)| format!("{source} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{}: {} total ({detail})", kind.heading(), rows.len())
+}
+
+/// The text listing: a per-source count line, then each source's rows with their real paths and a
+/// marker on any row that another layer shadows.
+#[must_use]
+pub(crate) fn render(kind: Kind, rows: &[Row]) -> String {
+    let mut out = summary_line(kind, rows);
+    out.push('\n');
+    if rows.is_empty() {
+        out.push_str(&format!("\nno {} loaded\n", kind.heading()));
+        return out;
+    }
+    for (source, count) in counts_by_source(rows) {
+        out.push_str(&format!("\n{source} ({count}):\n"));
+        for row in rows.iter().filter(|row| row.source == source) {
+            out.push_str(&format!("  {}\n    {}\n", row.name, row.path.display()));
+            if row.is_shadowed() {
+                let winner = row.shadowed_by.as_deref().unwrap_or("another layer");
+                out.push_str(&format!("    shadowed by {winner}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// The `--json` document: one object per row plus the per-source counts.
+#[must_use]
+pub(crate) fn json_document(kind: Kind, rows: &[Row]) -> Value {
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "name": row.name,
+                "source": row.source,
+                "path": row.path.to_string_lossy(),
+                "shadowed_by": row.shadowed_by,
+            })
+        })
+        .collect();
+    let counts: serde_json::Map<String, Value> = counts_by_source(rows)
+        .into_iter()
+        .map(|(source, n)| (source, Value::from(n)))
+        .collect();
+    json!({
+        "kind": kind.heading(),
+        "total": rows.len(),
+        "counts": Value::Object(counts),
+        "items": items,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique scratch dir (no `tempfile` dep).
+    fn scratch(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jack-739-assets-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_skill(root: &Path, dir_name: &str, name: &str) {
+        let dir = root.join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(jack_skills::SKILL_FILE),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\nbody of {name}\n"),
+        )
+        .unwrap();
+    }
+
+    /// #739's own witness: a scratch HOME with one USER skill, one PROJECT skill, and a
+    /// SAME-NAME shadow. The listing must show both sources and mark which one wins.
+    ///
+    /// Fails if the listing collapses the duplicate into one row (hiding the shadowed copy) or
+    /// marks no winner (leaving the operator unable to tell which copy a turn would load).
+    #[test]
+    fn a_user_skill_a_project_skill_and_a_shadow_both_list_with_the_winner_marked() {
+        let home = scratch("home");
+        let cwd = scratch("cwd");
+        write_skill(&home.join("skills"), "user-only", "user-only");
+        write_skill(
+            &cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("skills"),
+            "project-only",
+            "project-only",
+        );
+        write_skill(&home.join("skills"), "shared", "shared");
+        write_skill(
+            &cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("skills"),
+            "shared",
+            "shared",
+        );
+
+        let rows = skills_rows(&home, &cwd, &[]);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert!(names.contains(&"user-only"), "user skill listed: {names:?}");
+        assert!(
+            names.contains(&"project-only"),
+            "project skill listed: {names:?}"
+        );
+
+        // BOTH copies of `shared` are listed — the shadowed one is not silently dropped.
+        let shared: Vec<&Row> = rows.iter().filter(|row| row.name == "shared").collect();
+        assert_eq!(
+            shared.len(),
+            2,
+            "both layers of the same name must appear: {shared:?}"
+        );
+        let sources: Vec<&str> = shared.iter().map(|row| row.source.as_str()).collect();
+        assert!(
+            sources.contains(&"user") && sources.contains(&"project"),
+            "both sources must be shown: {sources:?}"
+        );
+
+        // Exactly one copy wins, and the loser names it.
+        let winners: Vec<&&Row> = shared.iter().filter(|row| !row.is_shadowed()).collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one copy of a duplicated name wins: {shared:?}"
+        );
+        let loser = shared
+            .iter()
+            .find(|row| row.is_shadowed())
+            .expect("one copy is shadowed");
+        assert_eq!(
+            loser.shadowed_by.as_deref(),
+            Some(winners[0].source.as_str()),
+            "the shadowed row must name the winning source"
+        );
+
+        // The marker must be the loader's own answer (`find` over discovery order).
+        let resolved = crate::skills::discovered(&home, &cwd, &[]);
+        let winner = resolved.get("shared").expect("`shared` resolves");
+        assert_eq!(
+            skill_source_label(winner.source, &winner.name),
+            winners[0].source,
+            "the marked winner must be the layer the loader's own lookup returns"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// The text form carries the per-source counts and every row's real path.
+    #[test]
+    fn the_text_form_counts_per_source_and_names_each_path() {
+        let home = scratch("text-home");
+        let cwd = scratch("text-cwd");
+        write_skill(&home.join("skills"), "solo", "solo");
+        let rows = skills_rows(&home, &cwd, &[]);
+        let text = render(Kind::Skills, &rows);
+        assert!(text.contains("user 1"), "per-source count: {text}");
+        assert!(text.contains("solo"), "the skill must be named: {text}");
+        assert!(
+            text.contains(&home.join("skills").join("solo").display().to_string()),
+            "the file path must be printed: {text}"
+        );
+        assert!(
+            text.contains("built-in"),
+            "the compiled-in bundled layer is still reported: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// The JSON form is what `jack skills --json` emits: rows plus counts, machine-readable.
+    #[test]
+    fn the_json_form_carries_every_row_its_source_and_the_counts() {
+        let home = scratch("json-home");
+        let cwd = scratch("json-cwd");
+        write_skill(&home.join("skills"), "solo", "solo");
+        let rows = skills_rows(&home, &cwd, &[]);
+        let doc = json_document(Kind::Skills, &rows);
+        assert_eq!(doc["kind"], "skills");
+        assert_eq!(doc["total"], rows.len());
+        assert_eq!(doc["counts"]["user"], 1);
+        let items = doc["items"].as_array().expect("items is an array");
+        assert!(items
+            .iter()
+            .any(|item| item["name"] == "solo" && item["source"] == "user"));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// An empty set is reported as empty, never as a bare zero with no heading.
+    #[test]
+    fn an_empty_kind_says_so_rather_than_printing_a_bare_zero() {
+        let text = render(Kind::Hooks, &[]);
+        assert!(text.contains("hooks: 0 total"), "{text}");
+        assert!(text.contains("no hooks loaded"), "{text}");
+    }
+}

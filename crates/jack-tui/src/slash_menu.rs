@@ -82,6 +82,25 @@ pub const COMMANDS: &[Command] = &[
         name: "/exit",
         description: "end the session (same as /quit)",
     },
+    // #739: the four listings of what the session actually loads, each row with its source layer
+    // and file path. They belong in the registry for the same reason `/vitals` does — they are
+    // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
+    Command {
+        name: "/agents",
+        description: "list the agents this session can spawn and where each came from",
+    },
+    Command {
+        name: "/skills",
+        description: "list the skills this session loads and where each came from",
+    },
+    Command {
+        name: "/commands",
+        description: "list the slash commands this session serves and where each came from",
+    },
+    Command {
+        name: "/hooks",
+        description: "list the hook entries this session runs and where each came from",
+    },
 ];
 
 /// The command names in registry order, leading `/` included.

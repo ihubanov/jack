@@ -693,7 +693,25 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
         Ok(report) => report,
         Err(e) => return fail(&e, streams),
     };
-    emit(&report, args.dry_run, streams)
+    let outcome = emit(&report, args.dry_run, streams);
+    // #739: the report says what was COPIED; the operator still cannot see what that becomes once
+    // the loaders read it — a skill imported as `user` is only user-wide if the user layer is the
+    // one that wins it. So a successful real import ends with the same per-source counts the
+    // `jack skills` listing prints, from the same `assets::rows_for` — one rule, two surfaces.
+    // A dry run printed nothing to disk, so counting what is loaded now would describe a tree the
+    // run never touched; it is left off rather than shown out of date.
+    if outcome == Outcome::Ok && !args.dry_run {
+        for kind in [
+            crate::assets::Kind::Agents,
+            crate::assets::Kind::Skills,
+            crate::assets::Kind::Commands,
+            crate::assets::Kind::Hooks,
+        ] {
+            let rows = crate::assets::rows_for(kind, &home, &cwd, &[]);
+            streams.out(&crate::assets::summary_line(kind, &rows));
+        }
+    }
+    outcome
 }
 
 /// `session <uuid|latest|list|info>` (§5.2, §5.3).
