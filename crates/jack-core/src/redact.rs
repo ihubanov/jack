@@ -1011,7 +1011,7 @@ mod tests {
         let prefixed = "GH_TOKEN=gh-token-value-here git push";
         assert_eq!(
             redact_secrets(prefixed),
-            format!("GH_TOKEN=[REDACTED] git push")
+            format!("GH_TOKEN={MASK} git push")
         );
     }
 
@@ -1074,7 +1074,6 @@ mod tests {
         assert_eq!(once, twice, "a second pass must not change the text");
     }
 
-    #[test]
     #[test]
     fn netrc_password_is_masked() {
         let out = redact_secrets("machine gl login me password s3cretpass");

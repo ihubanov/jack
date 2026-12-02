@@ -722,7 +722,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn path_recognition_handles_absolute_and_home_forms() {
         assert!(is_credential_store_path("/tmp/u/.git-credentials"));
         assert!(is_credential_store_path("~/.git-credentials"));
