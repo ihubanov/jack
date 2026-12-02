@@ -2358,11 +2358,18 @@ impl<B: Backend> TuiUi<B> {
         *self.transcript_screen.lock().unwrap()
     }
 
-    /// Place the composer caret at terminal column `col` (#200). The composer text starts at column
-    /// 2 (past `❯ `); the caret index is the column past that, clamped to the composer's length.
+    /// Place the composer caret at terminal column `col` (#200). The composer text starts just past
+    /// the prompt lead, so the hit test subtracts the **real** lead width (#738): `2` for the
+    /// `❯ ` every other theme draws, the `[<nick>] > ` label's width under the opt-in `irc`
+    /// theme. The caret index is the column past that lead, clamped to the composer's length.
     pub fn click_composer(&self, col: u16) {
         let len = self.composer.lock().unwrap().chars().count() as u16;
-        let idx = col.saturating_sub(2).min(len);
+        let lead = {
+            let theme = self.theme.lock().unwrap().clone();
+            let nick = self.nick.lock().unwrap().clone();
+            composer_lead_width(&theme, &nick)
+        };
+        let idx = col.saturating_sub(lead).min(len);
         *self.composer_cursor.lock().unwrap() = idx;
         self.draw();
     }
@@ -5558,6 +5565,14 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 theme.resolve(Token::Hint)
             };
+            // #738: the prompt lead's width, read once — the span loop draws it, the T-40 badge
+            // measures room against it, and the parked cursor steps over it. `2` cells for `❯ `,
+            // the whole `[<nick>] > ` label under `irc`; deriving it here is what keeps the caret
+            // and the hit test from disagreeing with the glyphs actually painted.
+            let lead_w = {
+                let nick = self.nick.lock().unwrap();
+                composer_lead_width(&theme, &nick)
+            };
             let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
             for (i, l) in c_lines.iter().enumerate() {
                 // #738: the `irc` theme draws the short bracketed label instead of the chevron;
@@ -5592,7 +5607,9 @@ impl<B: Backend> TuiUi<B> {
             // disappeared exactly while the operator was typing, the one moment it matters. The
             // footer carries it instead (U4: "footer shows mode in words"), so exactly one of the
             // two rows always names the mode; the flag below keeps it from being drawn twice.
-            let badge_here = chunks[5].width > badge_w + first_line + 4;
+            // #738: the `4` here was the two-cell `❯ ` lead plus a two-cell gap; the lead is
+            // now measured (`lead_w`) so the badge claims exactly the space the text does.
+            let badge_here = chunks[5].width > badge_w + first_line + lead_w + 2;
             if badge_here {
                 let badge_area = Rect {
                     x: chunks[5].x + chunks[5].width - badge_w,
@@ -5644,14 +5661,14 @@ impl<B: Backend> TuiUi<B> {
             // Park the real terminal cursor at the end of the composer (#145). ratatui emits
             // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
-            // shown 0×: no blinking caret, nothing showing where typing goes. The cell is 2 in
-            // (past `❯ `) plus the composer's width, clamped to the row.
+            // shown 0×: no blinking caret, nothing showing where typing goes.
             // The caret sits at `composer_cursor` (a click moves it, #200). T-11: map the char
             // index to its (line, column) so a multiline composer parks the cursor on the right
-            // row, two cells in (past the `❯ `/continuation lead).
+            // row. #738: it steps over `lead_w`, so under `irc` the caret lands after the whole
+            // `[<nick>] > ` label rather than two cells into it.
             let caret = *self.composer_cursor.lock().unwrap() as usize;
             let (caret_line, caret_col) = caret_line_col(&composer, caret);
-            let cursor_x = (chunks[5].x + 2 + caret_col as u16)
+            let cursor_x = (chunks[5].x + lead_w + caret_col as u16)
                 .min(chunks[5].x + chunks[5].width.saturating_sub(1));
             let cursor_y = (chunks[5].y + caret_line as u16)
                 .min(chunks[5].y + chunks[5].height.saturating_sub(1));
@@ -6246,6 +6263,18 @@ fn caret_line_col(text: &str, caret: usize) -> (usize, usize) {
         }
     }
     (line, col)
+}
+
+/// #738: the display width of the composer's prompt lead on `theme` — `2` for the `❯ `
+/// (chevron + space) every other theme draws, the full `[<nick>] > ` label under the opt-in `irc`
+/// theme. The click hit test ([`TuiUi::click_composer`]) and the terminal cursor parked at draw
+/// time both ask here, so neither can disagree with what the renderer actually painted.
+fn composer_lead_width(theme: &Theme, nick: &str) -> u16 {
+    if theme.is_irc() {
+        crate::irc::prompt_label(nick).chars().count() as u16
+    } else {
+        2
+    }
 }
 
 /// The wrapped height (in terminal rows) of one transcript line at `width` (T-20/T-22). Uses the
@@ -8437,6 +8466,14 @@ mod tests {
         ui.draw();
         let term = ui.terminal.lock().unwrap();
         buffer_text(term.backend().buffer())
+    }
+
+    /// The terminal cursor the last frame parked (#738): `TestBackend` records the position
+    /// `set_cursor_position` wrote, so this is exactly where the operator's caret would blink.
+    fn cursor_pos(ui: &TuiUi<TestBackend>) -> (u16, u16) {
+        let mut term = ui.terminal.lock().unwrap();
+        let pos = term.get_cursor_position().expect("cursor position");
+        (pos.x, pos.y)
     }
 
     /// What the renderer **last painted**, without painting again (#437). `frame` draws first, so
@@ -13834,6 +13871,53 @@ mod tests {
         );
         ui.set_composer("");
         assert_eq!(ui.composer_cursor_col(), 0);
+    }
+
+    /// #738: a click must step over the prompt lead the ACTIVE theme actually paints. The default
+    /// `❯ ` is two cells, so column 5 of `hello` is index 3 — the behaviour #200 shipped.
+    #[test]
+    fn click_composer_offsets_the_default_chevron_lead() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.set_composer("hello");
+        ui.click_composer(5);
+        assert_eq!(ui.composer_cursor_col(), 3, "`❯ ` is two cells");
+        // And the parked cursor agrees: two cells in, plus the caret.
+        let _ = frame(&ui);
+        assert_eq!(cursor_pos(&ui).0, 2 + 3);
+    }
+
+    /// #738 regression: under the opt-in `irc` theme the lead is `[<nick>] > `, not `❯ `. The
+    /// click hit test and the parked cursor both hard-coded 2 cells, so a click on the first
+    /// character landed well past it and the caret blinked two cells into the label's own glyphs.
+    #[test]
+    fn irc_lead_width_offsets_both_the_click_and_the_parked_cursor() {
+        let ui = TuiUi::new(TestBackend::new(60, 10));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("ivo");
+        ui.set_composer("hello");
+        let lead = crate::irc::prompt_label("ivo").chars().count() as u16;
+        assert_eq!(lead, 8, "`[ivo] > ` is eight cells");
+
+        // A click on the third character lands on index 3, not on whatever 2-cells would give.
+        ui.click_composer(lead + 3);
+        assert_eq!(
+            ui.composer_cursor_col(),
+            3,
+            "the click must step over the whole `[ivo] > ` label"
+        );
+
+        // A click INSIDE the label clamps to the start instead of going past the text's head.
+        ui.click_composer(lead - 1);
+        assert_eq!(ui.composer_cursor_col(), 0, "a click in the label is index 0");
+
+        // The caret the frame parks agrees with the click model: it sits after the label.
+        ui.click_composer(lead + 3);
+        let _ = frame(&ui);
+        assert_eq!(
+            cursor_pos(&ui).0,
+            lead + 3,
+            "the caret must sit after the label, not two cells into it"
+        );
     }
 
     /// T-42 (§9.2): a leading `!` is **shell mode**, and the prompt's colour is the signal. The
