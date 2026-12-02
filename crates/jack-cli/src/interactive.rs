@@ -3325,10 +3325,14 @@ pub async fn run_interactive(
                                                     // #737: the surfaces follow the new name at
                                                     // once -- seeing which session this is, is the
                                                     // whole point of the command.
-                                                    let short = short_id(
-                                                        &session.lock_ok().id().to_string(),
-                                                    )
-                                                    .to_string();
+                                                    // `id()` already yields `&str`, so the borrow goes
+                                                    // straight to `short_id`; an intermediate `to_string`
+                                                    // is `clippy::unnecessary_to_owned`, which is what
+                                                    // turned !1909's fmt-clippy job red. The guard
+                                                    // temporary lives to the end of this statement, so the
+                                                    // copy happens before the lock drops.
+                                                    let short = short_id(session.lock_ok().id())
+                                                        .to_string();
                                                     ui.set_session_label(
                                                         jack_tui::irc::session_field(
                                                             Some(arg),
