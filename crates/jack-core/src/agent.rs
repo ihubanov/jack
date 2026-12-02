@@ -14589,6 +14589,93 @@ mod tests {
         );
     }
 
+    /// #680 Lever B: the shape that made the lever INERT.
+    ///
+    /// #615 appends its `<response-language>` directive to the tail of the last user message, and
+    /// after a tool round that message IS the tool-result message. So every continuation carried
+    /// TWO blocks, fell through the classifier's one-block shape test, and answered ON: `adaptive`
+    /// disabled NOTHING in a language-configured session, which is the ordinary case.
+    ///
+    /// Same script as the test above; the only delta is the language config.
+    #[tokio::test]
+    async fn a_language_directive_on_the_tool_result_still_turns_thinking_off() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                think_policy: crate::think_policy::ThinkPolicy::Adaptive,
+                // The two fields that make #615 append its directive: the anchor gates it, the
+                // name is what gets stated. Both are what a `language` setting produces.
+                language_anchor: Some("Language: English".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let requests = provider.requests();
+        let knobs = provider.call_options();
+        assert_eq!(knobs.len(), 2, "a tool round and the answer");
+
+        // The fixture reached the mechanism: the directive really rode the continuation's tail.
+        // Without this the test would pass even if #615 never ran, proving nothing about the fix.
+        let tail = requests[1]
+            .messages
+            .last()
+            .expect("the request has a trailing message");
+        let directive_on_tail = tail.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text } if text.contains("<response-language>"))
+        });
+        assert!(
+            directive_on_tail,
+            "the #615 directive must be on the continuation's tail for this test to mean anything"
+        );
+
+        assert_eq!(
+            knobs[0].thinking, None,
+            "the opening ask states no mode, so the session's own JACK_THINKING stands"
+        );
+        assert_eq!(
+            knobs[1].thinking,
+            Some("disabled"),
+            "the directive is the harness's own frame: a single successful result plus it is still \
+             the plain continuation the policy exists to turn off"
+        );
+    }
+
     /// #680 Lever B, the fail-safe half: a failed tool call keeps reasoning ON.
     ///
     /// This is the arm that must never be off. A continuation after an error has to diagnose it,

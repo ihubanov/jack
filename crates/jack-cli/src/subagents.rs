@@ -91,6 +91,25 @@ impl Provider for SharedProvider {
     ) -> Result<EventStream, ProviderError> {
         self.0.stream_with(request, options)
     }
+
+    // #680 Lever B: the seam that carries BOTH. A round that retries and states its own thinking
+    // mode rides `stream_attempt_with`, because the two seams above each carry only half.
+    //
+    // Missing this forward is the same silent failure the block above documents, one seam further
+    // on: the trait's default calls `stream_attempt` and DROPS the options, so Lever B's decision
+    // was made correctly and then discarded here. Measured on jetson-agx-orin — the probe printed
+    // `policy=Adaptive wants=false` for the continuation while that same request's body carried no
+    // `thinking` key at all, with the classifier's unit and loop tests green throughout. Every
+    // shipped `-p` and TUI turn goes through this wrapper, so without this line
+    // `JACK_THINK_POLICY=adaptive` is inert in production while passing in-process.
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        options: jack_provider::CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt_with(request, attempt, options)
+    }
 }
 
 /// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.

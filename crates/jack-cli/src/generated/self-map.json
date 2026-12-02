@@ -151,6 +151,10 @@
         },
         {
           "name": "JACK_API_KEY",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
@@ -427,6 +431,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/tool_results_660.rs"
         },
         {
@@ -555,6 +563,10 @@
         },
         {
           "name": "JACK_COMPANION",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_COMPANION",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -580,6 +592,10 @@
         {
           "name": "JACK_COMPANION_INTERRUPT",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
+        },
+        {
+          "name": "JACK_COMPANION_INTERRUPT",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_COMPANION_INTERRUPT",
@@ -615,6 +631,10 @@
         },
         {
           "name": "JACK_COMPANION_MEMORY",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_COMPANION_MEMORY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -640,6 +660,10 @@
         {
           "name": "JACK_COMPANION_STEER",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
+        },
+        {
+          "name": "JACK_COMPANION_STEER",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_COMPANION_STEER",
@@ -947,6 +971,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/tool_desc_cap_680.rs"
         },
         {
@@ -1231,6 +1259,10 @@
         },
         {
           "name": "JACK_EMBED_URL",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
@@ -1296,6 +1328,10 @@
         {
           "name": "JACK_GRAPH",
           "path": "crates/jack-cli/tests/skip_verified_696.rs"
+        },
+        {
+          "name": "JACK_GRAPH",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_GRAPH",
@@ -1551,6 +1587,10 @@
         },
         {
           "name": "JACK_MEMORY_HOTSET",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -1592,6 +1632,10 @@
         {
           "name": "JACK_MEMORY_PREFETCH",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
+        },
+        {
+          "name": "JACK_MEMORY_PREFETCH",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_MEMORY_PREFETCH",
@@ -1676,6 +1720,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1812,6 +1860,10 @@
         {
           "name": "JACK_REASONING_AGENT",
           "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
+        },
+        {
+          "name": "JACK_REASONING_AGENT",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_REASONING_AGENT",
@@ -2127,6 +2179,10 @@
         },
         {
           "name": "JACK_SAGE_ROLE",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/tests/vitals_watch_708.rs"
         },
         {
@@ -2220,6 +2276,10 @@
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage_remote_691.rs"
+        },
+        {
+          "name": "JACK_SAGE_URL",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2335,6 +2395,10 @@
         },
         {
           "name": "JACK_STALL_TERMINATE",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-core/src/stall_terminate.rs"
         },
         {
@@ -2347,7 +2411,15 @@
         },
         {
           "name": "JACK_THINKING",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
+        },
+        {
+          "name": "JACK_THINKING",
           "path": "crates/jack-provider/src/wire.rs"
+        },
+        {
+          "name": "JACK_THINK_POLICY",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_THINK_POLICY",
@@ -2672,6 +2744,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/subtask_kind_641.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
