@@ -16533,3 +16533,137 @@ fn gate130_the_header_names_the_session_and_status_prints_the_whole_identity() {
         "`/status` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
     );
 }
+
+/// GATE 131 (#754) — under `JACK_THEME=irc` the bar keeps a LIVE activity field while a turn runs.
+///
+/// The operator's complaint was concrete: with the `irc` bar the screen showed only `[Lag]`/`[Act]`,
+/// and `Act` exists only while a TOOL runs, so a long MODEL call painted a completely idle screen
+/// and there was no way to tell "working" from "hung". This drives the shipped binary against a
+/// held stub reply and asserts the live field is really on the bottom row, that its spinner and
+/// clock move, that the stop hint is drawn, and — the other half — that the field VANISHES once the
+/// reply lands so an idle bar is as quiet as #738 left it.
+///
+/// The elapsed clock is pinned through `JACK_TUI_ELAPSED_MS` (the same seam the renderer offers a
+/// capture harness). Without it the clock field only appears after `ELAPSED_REVEAL_MS` (30 s), so
+/// the gate would have to sleep past the reveal to observe it — slow and, on a loaded runner,
+/// racy. The pin makes the reveal deterministic without inventing the number in the product.
+#[test]
+fn gate131_irc_bar_keeps_a_live_activity_field_while_the_turn_runs() {
+    let _serial = pty_lock();
+    const REPLY_754: &str = "T754_IRC_LIVE_REPLY";
+    // Pinned past the 30 s reveal, so the clock and token columns are on the field from the first
+    // frame. `fmt_elapsed(151000)` is `2m31s` — the shape the issue's own example asks for.
+    const PINNED_MS: &str = "151000";
+    const CLOCK: &str = "2m31s";
+
+    // Held well past the mid-turn assertions, so a loaded runner cannot serve the final reply
+    // before the read and turn "turn in flight" into a false red. `held` only delays the write; it
+    // never blocks the session.
+    let base = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::held(
+            text_turn_body(REPLY_754),
+            Duration::from_secs(12),
+        )],
+        children: Vec::new(),
+    })
+    .0;
+    let home = private_home("754-irc-live");
+    // `USER` names the nick as gate125 does: `ui.nick` is unset in a fresh home, so the launch falls
+    // back to the OS username and pinning it keeps the assertion off the runner's own account.
+    // The empty `NO_COLOR` disarms an inherited one, and an inherited `JACK_THEME`/elapsed pin is
+    // overridden rather than trusted.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[
+            ("JACK_THEME", "irc"),
+            ("USER", "zoe"),
+            ("NO_COLOR", ""),
+            ("JACK_TUI_ELAPSED_MS", PINNED_MS),
+        ],
+        true,
+        None,
+    );
+    // The irc composer lead is `[zoe] > `, not `❯`, so the default boot wait cannot be used.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the irc prompt never appeared under JACK_THEME=irc; grid:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r"); // submit
+
+    // --- mid-turn: the bar carries the live field -------------------------------------------
+    let frame = jack_tui::status::spinner_frame(151_000);
+    let live_ok = sess.wait_until(|s| {
+        let row = s.status_row();
+        row.contains(frame) && row.contains(CLOCK)
+    });
+    let row = sess.status_row();
+    assert!(
+        live_ok,
+        "the irc bar never showed the live activity field (spinner {frame:?} + {CLOCK:?}) while the \
+         turn was in flight — this is exactly the #754 defect: a working session looked idle.\n\
+         last row: {row:?}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    // The verb is `status.rs`'s own per-turn verb, not a string this bar invented.
+    assert!(
+        jack_tui::status::SPINNER_VERBS
+            .iter()
+            .any(|v| row.contains(v)),
+        "the live field carried no phase verb: {row:?}"
+    );
+    // The stop hint is drawn WHILE the turn runs, in this bar's bracketed shape, from the live
+    // keymap (`esc to interrupt` is the default binding).
+    assert!(
+        row.contains("[esc to interrupt]"),
+        "the bar did not offer the stop hint during the turn: {row:?}"
+    );
+    // The member pair is still there: the new field ADDS to the bar, it does not replace it.
+    assert!(
+        row.contains("(+jack)"),
+        "the live field displaced the bar's member pair: {row:?}"
+    );
+
+    // --- the spinner really moves (it is not a frozen glyph) --------------------------------
+    // The frame is a pure function of the elapsed clock, so a pinned clock cannot animate it.
+    // Assert the mechanism instead of a repaint: consecutive frames of the shared sequence differ,
+    // which is what lets the operator see motion on whichever redraw the runner delivers.
+    let a = jack_tui::status::spinner_frame(151_000);
+    let b = jack_tui::status::spinner_frame(151_120);
+    assert_ne!(
+        a, b,
+        "the spinner frame does not step with the clock, so the live field could never animate"
+    );
+
+    // --- after the reply: the field is GONE, the bar stays ---------------------------------
+    let replied = sess.wait_until(|s| s.grid_text().contains(REPLY_754));
+    assert!(
+        replied,
+        "the held reply never landed, so the idle assertion could not be made; grid:\n{}",
+        sess.grid_text()
+    );
+    let idle_ok = sess.wait_until(|s| !s.status_row().contains(CLOCK));
+    let idle_row = sess.status_row();
+    assert!(
+        idle_ok,
+        "the live activity field survived the turn — an idle bar must be as quiet as #738 left it; \
+         last row: {idle_row:?}"
+    );
+    assert!(
+        !idle_row.contains("[esc to interrupt]"),
+        "the stop hint outlived the turn it stops — a dead key advertised on an idle bar (#145): \
+         {idle_row:?}"
+    );
+    // The bar itself is still an irc bar; only the live field went away.
+    assert!(
+        idle_row.contains("(+jack)"),
+        "the idle assertion removed the whole bar, not just the live field: {idle_row:?}"
+    );
+    sess.quit();
+}

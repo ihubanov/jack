@@ -204,6 +204,63 @@ pub fn act_field(running: usize) -> Option<String> {
     (running > 0).then(|| format!("Act: {running}"))
 }
 
+/// The `[<spinner> <Verb> <elapsed> ↑in ↓out]` field (#754) — the live turn state as ONE bar field.
+///
+/// The defect this fixes: under `irc` the bar showed only `[Lag]`/`[Act]`, and `Act` exists only
+/// while a tool is in flight, so a long model call painted a completely idle screen — the operator
+/// "didn't know if something was happening or not".
+///
+/// Every number here is **observed**, never invented, and the reveal rules are `status.rs`'s own
+/// (`ELAPSED_REVEAL_MS`, `fmt_elapsed`, `fmt_tokens`, `spinner_frame`): this module formats the
+/// field but does not re-decide when a figure becomes truthful. A verb alone is correct before the
+/// clock is revealed, exactly as on the default row.
+///
+/// `None` when no turn is in flight, so an idle session's bar is byte-identical to #738's.
+#[must_use]
+pub fn activity_field(
+    verb: &str,
+    elapsed_ms: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    stalled: bool,
+) -> Option<String> {
+    let spinner = crate::status::spinner_frame(elapsed_ms);
+    let mut text = format!("{spinner} {verb}");
+    // The clock and the token pair arrive only after `ELAPSED_REVEAL_MS`, on the same rule the
+    // default row follows — a short turn would otherwise flicker a `0s` at the operator.
+    if elapsed_ms >= crate::status::ELAPSED_REVEAL_MS {
+        text.push(' ');
+        text.push_str(&crate::status::fmt_elapsed(elapsed_ms));
+        // Each side is drawn only once the provider has reported it: `↑0` before the first usage
+        // frame would be a fabricated measurement.
+        match (input_tokens > 0, output_tokens > 0) {
+            (true, true) => text.push_str(&format!(
+                " \u{2191}{} \u{2193}{}",
+                crate::status::fmt_tokens(input_tokens),
+                crate::status::fmt_tokens(output_tokens)
+            )),
+            (true, false) => {
+                text.push_str(&format!(
+                    " \u{2191}{}",
+                    crate::status::fmt_tokens(input_tokens)
+                ));
+            }
+            (false, true) => {
+                text.push_str(&format!(
+                    " \u{2193}{}",
+                    crate::status::fmt_tokens(output_tokens)
+                ));
+            }
+            (false, false) => {}
+        }
+    }
+    // A stalled turn is the one case the bar must shout: a frozen spinner reads as a healthy turn.
+    if stalled {
+        text.push_str(" !");
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +355,62 @@ mod tests {
         assert_eq!(lag_field(None), None);
         assert_eq!(act_field(2).as_deref(), Some("Act: 2"));
         assert_eq!(act_field(0), None);
+    }
+
+    /// #754: the bar must carry the live turn state, and it must carry **exactly** what the default
+    /// row would show — same reveal threshold, same number formatting. A second, friendlier copy of
+    /// these rules would drift from `status.rs` and the two surfaces would disagree about one turn.
+    #[test]
+    fn activity_field_mirrors_the_default_row_reveal_rules() {
+        // Under the reveal threshold the field is the spinner and the verb ALONE: a `0.0s` at the
+        // start of every turn is the flicker the reveal rule exists to prevent.
+        let early = activity_field("Thinking", 2_100, 12_100, 40, false).expect("live field");
+        assert_eq!(
+            early,
+            format!("{} Thinking", crate::status::spinner_frame(2_100)),
+            "a short turn must be the spinner and the verb alone: {early:?}"
+        );
+        // The spinner frame comes from the elapsed clock, so the field MOVES as the turn runs —
+        // this is what tells the operator something is happening.
+        let a = activity_field("Thinking", 0, 0, 0, false).expect("live field");
+        let b = activity_field("Thinking", 240, 0, 0, false).expect("live field");
+        assert_ne!(a, b, "the spinner frame did not step with the clock");
+
+        // Past the threshold the clock and both token sides appear, formatted by `status.rs`.
+        let late = activity_field("Thinking", 151_000, 73_000, 313, false).expect("live field");
+        assert_eq!(
+            late,
+            format!(
+                "{} Thinking 2m31s ↑73.0k ↓313",
+                crate::status::spinner_frame(151_000)
+            ),
+            "the late-turn field does not match the default row's own shapes: {late:?}"
+        );
+
+        // A side the provider has not reported stays ABSENT — never a fabricated `↑0`.
+        let in_only = activity_field("Reading", 31_000, 500, 0, false).expect("live field");
+        assert!(in_only.contains("↑500"), "{in_only:?}");
+        assert!(
+            !in_only.contains('↓'),
+            "a fabricated output count: {in_only:?}"
+        );
+        let out_only = activity_field("Writing", 31_000, 0, 7, false).expect("live field");
+        assert!(out_only.contains("↓7"), "{out_only:?}");
+        assert!(
+            !out_only.contains('↑'),
+            "a fabricated input count: {out_only:?}"
+        );
+        let neither = activity_field("Working", 31_000, 0, 0, false).expect("live field");
+        assert!(
+            !neither.contains('↑') && !neither.contains('↓'),
+            "{neither:?}"
+        );
+
+        // A stalled turn says so: a frozen spinner alone reads as a healthy turn.
+        let stalled = activity_field("Thinking", 9_000, 0, 0, true).expect("live field");
+        assert!(
+            stalled.ends_with('!'),
+            "the stall cue is missing: {stalled:?}"
+        );
     }
 }

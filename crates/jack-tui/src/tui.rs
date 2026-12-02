@@ -3089,6 +3089,38 @@ impl<B: Backend> TuiUi<B> {
         if !model.is_empty() {
             push_field(&mut spans, &crate::irc::model_field(&model));
         }
+        // #754: the live turn state. Without this the bar showed only `[Lag]`/`[Act]`, and `Act`
+        // exists only while a TOOL runs — so a long model call painted an idle screen and the
+        // operator could not tell whether anything was happening.
+        //
+        // The verb and the reveal rules are the default row's, not a second copy: `spinner_verb`
+        // is stable per turn (T-32), `TOOL_VERB` renames it while a tool call is in flight (#437),
+        // and the elapsed/token columns stay absent until `ELAPSED_REVEAL_MS` so a quick turn does
+        // not flicker the bar. No turn in flight draws NO field, leaving an idle bar byte-identical
+        // to #738's.
+        if let Some((turn, mut metrics)) = working {
+            let tool_running = *self.tools_in_flight.lock().unwrap() > 0;
+            let verb = if tool_running {
+                crate::status::TOOL_VERB
+            } else {
+                crate::status::spinner_verb(turn)
+            };
+            // The clock must be re-read HERE, per frame: `working`'s copy is stamped at submit and
+            // its `elapsed_ms` stays 0 for the life of the turn. The default row recomputes it on
+            // every render for exactly this reason (`turn_elapsed_ms`), and a bar that trusted the
+            // stored value would paint a frozen spinner and never reach the reveal threshold — the
+            // very "is anything happening?" the #754 report is about.
+            metrics.elapsed_ms = self.turn_elapsed_ms();
+            if let Some(text) = crate::irc::activity_field(
+                verb,
+                metrics.elapsed_ms,
+                metrics.input_tokens,
+                metrics.output_tokens,
+                metrics.is_stalled() && !tool_running,
+            ) {
+                push_field(&mut spans, &text);
+            }
+        }
         // Lag: the live turn's own latency when it has one, else the last one observed.
         let live_lag = working.and_then(|(_, m)| m.time_to_first_token_ms);
         let lag = live_lag.or(*self.last_lag_ms.lock().unwrap());
@@ -3112,6 +3144,21 @@ impl<B: Backend> TuiUi<B> {
                 status.to_string(),
                 Style::default().fg(theme.resolve(Token::StatusText)),
             ));
+        }
+        // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
+        // idle bar is the dead-key class #145/T-50 bans. The key comes from the live keymap, so a
+        // rebind renames it and an unbound interrupt drops the hint instead of naming a dead key.
+        // Bracketed like every other cell on this bar, but in the hint token: it is advice, not a
+        // measurement, and reads as such next to `[Lag]`.
+        if working.is_some() {
+            if let Some(hint) = self.keymap.lock().unwrap().interrupt_hint() {
+                spans.push(Span::styled("[", text_style));
+                spans.push(Span::styled(
+                    hint,
+                    Style::default().fg(theme.resolve(Token::Hint)),
+                ));
+                spans.push(Span::styled("]", text_style));
+            }
         }
         spans
     }
