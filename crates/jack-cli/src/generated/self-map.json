@@ -2459,6 +2459,10 @@
         },
         {
           "name": "JACK_THEME",
+          "path": "crates/jack-cli/tests/tui_pty.rs"
+        },
+        {
+          "name": "JACK_THEME",
           "path": "crates/jack-tui/src/theme.rs"
         },
         {
