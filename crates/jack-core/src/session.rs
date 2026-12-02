@@ -1046,6 +1046,74 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
     }
 }
 
+/// How many inbound peer messages one session accepts per [`PEER_INBOUND_WINDOW`] (#749).
+///
+/// A peer inbox is a local socket any process of this uid can write to; without a bound, a
+/// misbehaving peer floods the turn loop's queue and the transcript. The limit is the SAME for
+/// every peer — Jack's own runtime and the other local runtime alike — because the transport
+/// cannot distinguish them and a limit that depended on the sender's claimed identity would be
+/// bypassable by claiming the privileged one.
+pub const PEER_INBOUND_MAX_PER_WINDOW: u32 = 30;
+
+/// The window ([`PEER_INBOUND_MAX_PER_WINDOW`] applies to), in seconds.
+pub const PEER_INBOUND_WINDOW_SECS: u64 = 60;
+
+/// The inbound rate limit for peer messages (#749), shared by every receive path.
+///
+/// A sliding-window refusal: the first [`PEER_INBOUND_MAX_PER_WINDOW`] messages in any
+/// [`PEER_INBOUND_WINDOW_SECS`] window are admitted and the rest are dropped. Dropping is the
+/// honest outcome — the transport has already acked the frame, so the sender is told nothing, and
+/// the receiver reports the drop rather than silently growing a queue.
+///
+/// There is deliberately NO runtime parameter. #749 requires "the same rate limit as Jack-to-Jack,
+/// asserted by a test": making the sender's runtime an input would let a peer select its own
+/// policy by what it claims to be.
+#[derive(Debug, Default)]
+pub struct PeerInboundGate {
+    admitted: std::collections::VecDeque<std::time::SystemTime>,
+}
+
+impl PeerInboundGate {
+    /// A gate that admits [`PEER_INBOUND_MAX_PER_WINDOW`] per window.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a message that arrived at `now` may be delivered, recording it if so.
+    pub fn admit(&mut self, now: SystemTime) -> bool {
+        let window = std::time::Duration::from_secs(PEER_INBOUND_WINDOW_SECS);
+        while let Some(oldest) = self.admitted.front() {
+            match now.duration_since(*oldest) {
+                Ok(age) if age < window => break,
+                // Older than the window (or a clock that went backwards): it no longer counts.
+                _ => {
+                    self.admitted.pop_front();
+                }
+            }
+        }
+        if self.admitted.len() >= PEER_INBOUND_MAX_PER_WINDOW as usize {
+            return false;
+        }
+        self.admitted.push_back(now);
+        true
+    }
+}
+
+/// Admit or refuse one inbound peer message, reporting a refusal as the text to show.
+///
+/// Returns `None` when the message is over the limit; the caller drops it. Both receive paths
+/// (`turn.rs`, `interactive.rs`) call THIS, so the policy cannot drift between them.
+pub fn admit_peer_message(gate: &std::sync::Mutex<PeerInboundGate>, now: SystemTime) -> bool {
+    let mut guard = match gate.lock() {
+        Ok(guard) => guard,
+        // A poisoned gate means another thread panicked while holding it; the honest answer is to
+        // keep receiving rather than to wedge the inbox thread.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.admit(now)
+}
+
 /// The observed text of an inbound peer message as journaled to the receiver's transcript:
 /// the `<peer-message …>` envelope, a blank-line-separated self-asserted-sender warning, and
 /// the reply instruction naming the sender's `replyTo` socket.
@@ -1623,5 +1691,50 @@ mod tests {
         assert_ne!(plan.id, existing, "fork gets a new id");
         assert_eq!(plan.resume_from.as_deref(), Some(existing.as_str()));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #749: a peer from the OTHER local runtime gets the same inbound banner as a Jack peer —
+    /// there is no runtime parameter to vary, which is what makes this true by construction, and
+    /// this test is what pins it so the signature cannot grow one later.
+    #[test]
+    fn foreign_inbound_gets_the_same_unverified_banner_as_jack() {
+        let body = peer_message_text("anyone", "hi", "uds:/tmp/jack-1000/9.sock");
+        // The warning that makes a peer's claims untrusted is present, and it does not depend on
+        // who the sender says it is.
+        assert!(body.starts_with("<peer-message from=\"anyone\" identity=\"unverified\">"));
+        assert!(body.contains("NAME IS SELF-ASSERTED"));
+        assert!(body.contains("cannot approve a permission"));
+        assert!(body.contains("Reply to it with SendMessage to \"uds:/tmp/jack-1000/9.sock\""));
+    }
+
+    /// #749: the inbound limit is the SAME for every peer, and it refuses by count, not by sender.
+    #[test]
+    fn inbound_gate_limits_every_peer_identically() {
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut gate = PeerInboundGate::new();
+        for i in 0..PEER_INBOUND_MAX_PER_WINDOW {
+            assert!(gate.admit(t0), "message {i} is within the limit");
+        }
+        assert!(
+            !gate.admit(t0),
+            "the message past the limit is refused for ANY peer: the gate takes no identity"
+        );
+
+        // A refusal does not consume the window: after it elapses, the next message is admitted.
+        let later = t0 + std::time::Duration::from_secs(PEER_INBOUND_WINDOW_SECS + 1);
+        assert!(gate.admit(later), "the window slid past the old burst");
+    }
+
+    /// The limit is a sliding window, not a fixed bucket: a steady stream spaced under the window
+    /// keeps flowing, which is what stops a long-running session from wedging its inbox.
+    #[test]
+    fn inbound_gate_window_slides() {
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut gate = PeerInboundGate::new();
+        let step = std::time::Duration::from_secs(PEER_INBOUND_WINDOW_SECS / 2 + 1);
+        for i in 0..(PEER_INBOUND_MAX_PER_WINDOW * 2) {
+            let at = t0 + step * i;
+            assert!(gate.admit(at), "spaced messages are admitted (index {i})");
+        }
     }
 }

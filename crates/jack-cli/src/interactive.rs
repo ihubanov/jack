@@ -1997,9 +1997,11 @@ pub async fn run_interactive(
     );
     // #534: the discovery tool the `SendMessage` description names. Its registry lives in
     // `jack-peer`; this runner reads this session's config home and drops the session's own entry
-    // unless `include_self` was asked for.
+    // unless `include_self` was asked for. #749: it also reads the configured foreign locations,
+    // resolved once here rather than mid-turn.
     let runner: Box<dyn jack_core::ToolRunner> = Box::new(
         crate::peer::ListPeersRunner::new(config_home.clone())
+            .with_locations(crate::peer::peer_locations())
             .with_identity(Arc::clone(&peer_identity))
             .with_inner(runner),
     );
@@ -2287,6 +2289,11 @@ pub async fn run_interactive(
     // turn's `history` (the same seam `run_held` uses).
     let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    // #749: the SAME inbound gate the held path uses — one type, one set of constants, so a
+    // foreign peer and a Jack peer are limited identically (asserted in `turn.rs`'s tests).
+    let peer_inbound_gate = Arc::new(std::sync::Mutex::new(
+        jack_core::session::PeerInboundGate::new(),
+    ));
     // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
     // socket a peer can see must already have an armed owner that unlinks it.
     let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path);
@@ -2308,6 +2315,19 @@ pub async fn run_interactive(
             else {
                 return;
             };
+            // #749: the SAME inbound gate the held path uses, applied to every peer regardless of
+            // which runtime it claims to come from. A refusal is reported, not silently swallowed.
+            if !jack_core::session::admit_peer_message(
+                &peer_inbound_gate,
+                std::time::SystemTime::now(),
+            ) {
+                crate::notice_sink::emit(&format!(
+                    "error: peer inbound limit: dropped a message from `{from}` (more than {} in {}s)",
+                    jack_core::session::PEER_INBOUND_MAX_PER_WINDOW,
+                    jack_core::session::PEER_INBOUND_WINDOW_SECS
+                ));
+                return;
+            }
             match &peer_journal {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {

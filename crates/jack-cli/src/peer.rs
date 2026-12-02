@@ -56,15 +56,34 @@ impl SessionUdsTransport {
 
 impl UdsTransport for SessionUdsTransport {
     fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String> {
+        match self.deliver_tracked(socket_path, text)? {
+            jack_core::DeliveryReceipt::Delivered => Ok(()),
+            other => Err(format!("peer did not ack delivery: {other:?}")),
+        }
+    }
+
+    /// #749: report WHICH receipt came back instead of collapsing "silent" into an error.
+    ///
+    /// The three shapes were observed on this machine: a Jack peer acks `delivered`; a stock
+    /// session of the other runtime accepts the bytes and sends nothing (fixture
+    /// `peer/foreign-wire-probe.log`). A connect failure is still an `Err`.
+    fn deliver_tracked(
+        &self,
+        socket_path: &str,
+        text: &str,
+    ) -> Result<jack_core::DeliveryReceipt, String> {
         let identity = self.identity.get().ok_or_else(|| {
             "no peer inbox is bound for this session; cannot route a uds: message".to_string()
         })?;
         let addr = format!("uds:{socket_path}");
         let reply_to = format!("uds:{}", identity.socket_path.display());
-        // The #83 message frame, written immediately; wait for the single receipt reply.
-        match jack_peer::send_message(&addr, &identity.name, text, &reply_to) {
-            Ok(reply) if reply.is_delivered() => Ok(()),
-            Ok(reply) => Err(format!("peer did not ack delivery: {reply:?}")),
+        match jack_peer::send_message_tracked(&addr, &identity.name, text, &reply_to) {
+            // Any reply frame means the peer answered: `delivered` is the ack observed from a
+            // Jack peer (`docs/spec/peer/peer-message-frame.md`), and a peer that answers
+            // something else has still been reached.
+            Ok(jack_peer::Reply::Frame(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
+            Ok(jack_peer::Reply::Silent) => Ok(jack_core::DeliveryReceipt::Silent),
+            Ok(jack_peer::Reply::Closed) => Ok(jack_core::DeliveryReceipt::Closed),
             Err(err) => Err(format!("peer unreachable at {addr}: {err}")),
         }
     }
@@ -82,6 +101,7 @@ impl UdsTransport for SessionUdsTransport {
 pub struct ListPeersRunner {
     config_home: PathBuf,
     identity: Option<Arc<OnceLock<PeerIdentity>>>,
+    locations: Vec<jack_peer::PeerLocation>,
     inner: Option<Box<dyn jack_core::ToolRunner>>,
 }
 
@@ -92,8 +112,16 @@ impl ListPeersRunner {
         Self {
             config_home: config_home.into(),
             identity: None,
+            locations: Vec::new(),
             inner: None,
         }
+    }
+
+    /// Also list the peers at the configured foreign locations (#749).
+    #[must_use]
+    pub fn with_locations(mut self, locations: Vec<jack_peer::PeerLocation>) -> Self {
+        self.locations = locations;
+        self
     }
 
     /// Read this session's own address from `identity` so `include_self: false` can exclude it.
@@ -112,26 +140,57 @@ impl ListPeersRunner {
 
 /// Render the registry under `config_home` for one `ListPeers` call.
 ///
-/// An absent `sessions/` directory is the empty listing (`jack_peer::list_peers` already maps
-/// `NotFound` to an empty vector); any other read failure is an `Err` the caller surfaces as a
-/// tool error rather than as a silent "no peers". `own_address` is `uds:<socket>` for this
-/// session when it has a bound inbox; it is removed unless `include_self`.
+/// `locations` are resolved by the caller at launch (see [`peer_locations`]), never re-derived
+/// here — a listing must not depend on ambient state read mid-turn. Jack's own registry is
+/// authoritative; a foreign location's read failures are non-fatal, because another product's
+/// directory must not take this tool down.
 ///
 /// # Errors
 ///
-/// The registry's read error, rendered.
-pub fn list_peers_text(
+/// Jack's own registry's read error, rendered.
+pub fn list_peers_text_with_locations(
     config_home: &Path,
+    locations: &[jack_peer::PeerLocation],
     own_address: Option<&str>,
     include_self: bool,
 ) -> Result<String, String> {
-    let mut peers = jack_peer::list_peers(config_home).map_err(|err| err.to_string())?;
+    let mut peers = jack_peer::discover(config_home, locations).map_err(|err| err.to_string())?;
     if !include_self {
         if let Some(own) = own_address {
             peers.retain(|peer| peer.address != own);
         }
     }
     Ok(jack_peer::render_list(&peers))
+}
+
+/// The foreign peer locations for this host, resolved ONCE at launch (#749).
+///
+/// The product default is the official runtime's standard per-user socket directory under
+/// `$XDG_RUNTIME_DIR` (falling back to `/run/user/<uid>`), which is listed when the runtime's
+/// registry home exists. Anything else — a self-hosted runtime's directory — arrives from
+/// [`jack_peer::PEER_SOCKET_DIRS_KEYS`], so no such runtime's path is compiled in.
+#[must_use]
+pub fn peer_locations() -> Vec<jack_peer::PeerLocation> {
+    let mut locations = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Some(registry) = jack_peer::official_registry_home(&home) {
+            // The standard per-user socket dir is the runtime base plus `cc-socks`; the base is
+            // `$XDG_RUNTIME_DIR` when set, else `/run/user/<uid>` (the systemd user layout).
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", current_uid())));
+            locations.push(jack_peer::PeerLocation::official(
+                jack_peer::official_socket_dir(base),
+                Some(registry),
+            ));
+        }
+    }
+    for key in jack_peer::PEER_SOCKET_DIRS_KEYS {
+        if let Some(spec) = std::env::var_os(key) {
+            locations.extend(jack_peer::parse_locations(&spec.to_string_lossy()));
+        }
+    }
+    locations
 }
 
 #[async_trait::async_trait]
@@ -163,7 +222,12 @@ impl jack_core::ToolRunner for ListPeersRunner {
             .as_ref()
             .and_then(|cell| cell.get())
             .map(|identity| format!("uds:{}", identity.socket_path.display()));
-        match list_peers_text(&self.config_home, own.as_deref(), include_self) {
+        match list_peers_text_with_locations(
+            &self.config_home,
+            &self.locations,
+            own.as_deref(),
+            include_self,
+        ) {
             Ok(content) => jack_core::ToolOutput {
                 content,
                 blocks: None,
@@ -264,6 +328,8 @@ impl SessionPeer {
             // without it (`None`), as a no-name launch is.
             name,
             agent_id: None,
+            status: None,
+            peer_protocol: None,
         };
         self.registry_path = write_entry(config_home, &entry)?;
 
@@ -438,6 +504,8 @@ mod tests {
             messaging_socket_path: socket.into(),
             name: Some(name.into()),
             agent_id: None,
+            status: None,
+            peer_protocol: None,
         }
     }
 
@@ -461,7 +529,7 @@ mod tests {
             .unwrap();
         let own = format!("uds:{own_path}");
 
-        let text = list_peers_text(&home, Some(&own), false).unwrap();
+        let text = list_peers_text_with_locations(&home, &[], Some(&own), false).unwrap();
         assert!(text.contains("peer-one"), "{text}");
         assert!(text.contains("uds:/tmp/jack-534-one.sock"), "{text}");
         assert!(
@@ -474,7 +542,7 @@ mod tests {
         );
         assert!(text.starts_with("1 session(s)"), "{text}");
 
-        let all = list_peers_text(&home, Some(&own), true).unwrap();
+        let all = list_peers_text_with_locations(&home, &[], Some(&own), true).unwrap();
         assert!(all.contains("self-peer"), "{all}");
         assert!(all.contains("peer-one"), "{all}");
         assert!(all.starts_with("2 session(s)"), "{all}");
@@ -489,7 +557,7 @@ mod tests {
     async fn list_peers_handles_empty_and_unreadable_registries() {
         let empty = scratch_home("list-empty");
         assert_eq!(
-            list_peers_text(&empty, None, false).unwrap(),
+            list_peers_text_with_locations(&empty, &[], None, false).unwrap(),
             "No other Jack sessions are running on this machine."
         );
         let out = ListPeersRunner::new(&empty)
@@ -504,7 +572,7 @@ mod tests {
         let unreadable = scratch_home("list-unreadable");
         std::fs::create_dir_all(&unreadable).unwrap();
         std::fs::write(unreadable.join("sessions"), b"not a directory").unwrap();
-        assert!(list_peers_text(&unreadable, None, false).is_err());
+        assert!(list_peers_text_with_locations(&unreadable, &[], None, false).is_err());
         let out = ListPeersRunner::new(&unreadable)
             .run("call-2", "ListPeers", &serde_json::json!({}))
             .await;
