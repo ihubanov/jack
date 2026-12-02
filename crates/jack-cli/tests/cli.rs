@@ -356,16 +356,15 @@ fn the_plugin_surface_refuses_by_name() {
     // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present).
     // #159/#160 made the STORE verbs act — `install`, `uninstall`, `update`, `list` and the four
     // `marketplace` children now read and write the config home — so what is left to refuse by name
-    // is the runtime state Jack does not have: `disable`, `enable`, and a manifest-format
-    // `validate`. Those must say so, and say what Jack does instead; never accept-and-ignore.
+    // is a manifest-format `validate`, which must say so and what Jack does instead; never
+    // accept-and-ignore. #741 made `enable`/`disable` ACT — they are the persisted consent that
+    // gates whether a pin is a session root, covered by `the_plugin_enable_and_disable_verbs_act`.
     //
     // `--plugin-dir` still refuses on a top-level COMMAND with no consuming arm; `agents` consumes
     // it (#158) and a session turn consumes the roots' other payload kinds (#282).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
-        vec!["plugin", "disable"],
-        vec!["plugin", "enable"],
         vec!["plugin", "validate", "path"],
         vec!["--plugin-dir", "/tmp/nowhere", "plugin", "list"],
     ] {
@@ -381,6 +380,40 @@ fn the_plugin_surface_refuses_by_name() {
             err.contains("not supported") && err.contains("Jack"),
             "`{}` must name the non-coverage and what Jack does instead: {err:?}",
             args.join(" ")
+        );
+    }
+}
+
+/// #741: `enable` and `disable` are ACTS now, not non-coverage refusals.
+///
+/// They are the explicit consent `plugin-format-interop.md` §7 requires — an install is inert, and
+/// enabling is what puts a pin's root in front of a session. On an empty store they fail for the
+/// honest reason (nothing is installed), which is a store error naming the fix, never "not
+/// supported".
+#[test]
+fn the_plugin_enable_and_disable_verbs_act() {
+    for verb in ["enable", "disable"] {
+        let (code, stdout, err) = run_isolated(&["plugin", verb, "widget"]);
+        assert_ne!(
+            code,
+            Some(0),
+            "`plugin {verb}` with no such pin must fail: {err:?}"
+        );
+        assert_eq!(
+            stdout, "",
+            "a failed `plugin {verb}` prints nothing to stdout"
+        );
+        assert!(
+            !err.contains("not supported"),
+            "`plugin {verb}` acts now; the refusal must be about the missing pin: {err:?}"
+        );
+        assert!(
+            err.contains("widget"),
+            "`plugin {verb}` must name the plugin it could not find: {err:?}"
+        );
+        assert!(
+            err.contains("plugin list"),
+            "`plugin {verb}` must point at the verb that shows what exists: {err:?}"
         );
     }
 }
@@ -792,17 +825,26 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
 
     let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
     assert_eq!(code, Some(0), "{err:?}");
-    // #628: the census is no longer only in the dump — the same entry is REFUSED on stderr, so a
-    // caller who never asked for `--dump-skills` still learns it was carried and unread. stderr, not
-    // stdout: the JSON above is a byte contract.
+    // #628: the census is no longer only in the dump — the same entry is WARNED about on stderr, so
+    // a caller who never asked for `--dump-skills` still learns it was carried and unread. stderr,
+    // not stdout: the JSON above is a byte contract.
+    //
+    // #741: the verdict is `ignored` — the plugin still loads — not `refused`, which read as "Jack
+    // rejected this plugin". The warning stays, because silent acceptance is the worse failure.
     assert_eq!(
         err.lines().count(),
         1,
-        "one refusal per extra entry: {err:?}"
+        "one warning per extra entry: {err:?}"
     );
     assert!(
-        err.contains("oddplug") && err.contains("vendor-notes") && err.contains("refused"),
-        "the refusal must name the plugin and the entry: {err:?}"
+        err.contains("oddplug")
+            && err.contains("vendor-notes")
+            && err.contains("ignored, the plugin still loads"),
+        "#741: the warning must name the plugin, the entry and the `ignored` verdict: {err:?}"
+    );
+    assert!(
+        !err.contains("refused"),
+        "#741: the verdict must not claim the plugin was refused: {err:?}"
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
     assert_eq!(
@@ -860,7 +902,9 @@ fn an_unknown_kind_is_ignored_with_a_warning_on_a_launch_and_roster_741() {
     // acceptance the plugin surface exists to prevent. `agents` is the other call site (it returns
     // before `roots` is built) and must warn from `--plugin-dir` just the same. #741: the verdict is
     // `ignored` — the plugin loads — not `refused`, which read as "Jack rejected this plugin".
-    let root = scratch("payload-refused");
+    // The scratch tag must not contain the word this test forbids: the directory name lands in the
+    // warning, so a tag like `payload-refused` would satisfy its own negative assertion.
+    let root = scratch("payload-unknown-kind-judged");
     plugin_payload_root(&root, "oddplug", &[]);
     std::fs::create_dir_all(root.join("lsp")).unwrap();
     let r = root.to_str().unwrap();

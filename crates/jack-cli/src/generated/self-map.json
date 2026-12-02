@@ -687,6 +687,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/src/plugin_report.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
@@ -848,6 +852,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/planner_split_611.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/plugins_741.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",

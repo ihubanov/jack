@@ -13,6 +13,7 @@
 
 pub mod config_import;
 pub mod ident;
+pub mod plugins;
 pub mod report;
 pub mod session;
 pub mod source;
@@ -74,6 +75,29 @@ pub enum TakeoverCommand {
     Config(ConfigArgs),
     /// List, inspect or copy recorded sessions
     Session(SessionArgs),
+    /// List and install the source install's plugins
+    Plugins(PluginsArgs),
+}
+
+/// `takeover plugins` (#741).
+///
+/// `--root DIR` names the source install; `--dry-run` reports the plan without writing; `--force`
+/// replaces an existing pin instead of skipping it. Any trailing names narrow the run to those
+/// plugins (a typo is refused rather than ignored, so "installed nothing" always has an owner).
+#[derive(Debug, Args)]
+pub struct PluginsArgs {
+    /// Only these plugins (bare name or `<name>@<source>`); the default is every recorded plugin.
+    #[arg(value_name = "PLUGIN")]
+    pub only: Vec<String>,
+    /// Report what would happen, without writing anywhere.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Replace an existing pin instead of skipping it.
+    #[arg(long)]
+    pub force: bool,
+    /// The source install's config root.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
 }
 
 /// `takeover detect` — recon; always the first command (spec §3.2).
@@ -321,6 +345,7 @@ fn dispatch(args: &TakeoverArgs, streams: &mut Streams) -> Outcome {
         TakeoverCommand::Detect(a) => run_detect(a, streams),
         TakeoverCommand::Config(a) => run_config(a, streams),
         TakeoverCommand::Session(a) => run_session(a, streams),
+        TakeoverCommand::Plugins(a) => run_plugins(a, streams),
     }
 }
 
@@ -1118,6 +1143,85 @@ fn session_import(
         ));
     }
     Outcome::Ok
+}
+
+/// `plugins` (#741) — list and install the source install's plugins.
+///
+/// The source's `installed_plugins.json` is the whole input; the installs go through the SAME
+/// installer `jack plugin install <dir>` uses, so a plugin brought over here is pinned exactly as a
+/// hand-run install would pin it. Nothing under the source root is written (§4).
+fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
+    let root = match resolved_root(args.root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => return fail(&e, streams),
+    };
+    let home = match source::destination_home() {
+        Ok(home) => home,
+        Err(e) => return fail(&e, streams),
+    };
+    let recorded = match plugins::read_record(&root.path) {
+        Ok(recorded) => recorded,
+        Err(e) => return fail(&e, streams),
+    };
+    // An empty record is a finding, not a failure (§3.3): the operator's source install simply has
+    // no plugins, and reporting it as an error would read as a broken importer.
+    if recorded.is_empty() {
+        streams.out(&format!(
+            "source root: {} (from {})",
+            root.path.display(),
+            root.origin.label()
+        ));
+        streams.err(&format!(
+            "takeover: the source install records no plugins ({} is absent or empty)",
+            root.path
+                .join("plugins")
+                .join(plugins::RECORD_FILE)
+                .display()
+        ));
+        return Outcome::Ok;
+    }
+
+    let store = crate::plugin_install::Store::at(&home);
+    let plan = match plugins::plan(&recorded, &store, &args.only, args.force) {
+        Ok(plan) => plan,
+        Err(e) => return fail(&e, streams),
+    };
+    let run = plugins::apply(&store, &plan, args.dry_run);
+
+    if let Some(header) = Report::header(args.dry_run) {
+        streams.out(header);
+    }
+    for done in &run.done {
+        streams.out(&plugins::row(done));
+    }
+    // The installer's own message (which carries the compatibility report and the `plugin enable`
+    // hint) is a diagnostic, not a row: the rows are the index a caller scans, and a multi-line
+    // report inside one would break that column.
+    for done in &run.done {
+        if let plugins::Applied::Installed(message) = &done.applied {
+            for line in message.lines() {
+                streams.err(line);
+            }
+        } else if let plugins::Applied::Failed(message) = &done.applied {
+            streams.err(&format!("takeover: {}: {message}", done.plugin.key));
+        }
+    }
+    if !run.wrote {
+        streams.err("takeover: nothing to install");
+    } else if args.dry_run {
+        streams.err("takeover: dry run — nothing was written");
+    } else {
+        // Install is inert (§7), so the one thing the operator must know is what to do next.
+        streams.err(
+            "takeover: installed but NOT enabled — run `jack plugin enable <name>` to load a \
+plugin in a session",
+        );
+    }
+    if run.failed {
+        Outcome::Failed
+    } else {
+        Outcome::Ok
+    }
 }
 
 /// Print a config report and choose the exit code (§3.3, §3.5).

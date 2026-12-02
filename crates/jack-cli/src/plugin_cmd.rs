@@ -143,14 +143,16 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
         );
     };
     match cmd {
+        // #741: both ACT now. These arms are unreachable from `run`, kept only so the match stays
+        // exhaustive; the sentence says what the store does rather than claiming non-coverage.
         PluginCommand::Disable { rest } => format!(
-            "jack: `plugin disable` is not supported: Jack has no plugin registry, so there is \
-             nothing to disable — {WHAT_JACK_DOES}{}",
+            "jack: `plugin disable` acts on the plugin store; there is no plugin to disable — \
+             {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
         PluginCommand::Enable { rest } => format!(
-            "jack: `plugin enable` is not supported: Jack has no plugin registry, so there is \
-             nothing to enable — {WHAT_JACK_DOES}{}",
+            "jack: `plugin enable` acts on the plugin store; there is no plugin to enable — \
+             {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
         PluginCommand::Install { rest } => format!(
@@ -209,10 +211,12 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
 
 /// Dispatch a `plugin` invocation.
 ///
-/// The four store verbs ACT (#159/#160): `install`, `update`, `uninstall` and `list`, plus the four
-/// `marketplace` children. `disable`, `enable` and `validate` still **refuse by name** — there is no
-/// runtime enable/disable state and no manifest-format validator, and a refusal that says so is what
-/// keeps "this did something" distinguishable from "this silently did nothing".
+/// The store verbs ACT (#159/#160): `install`, `update`, `uninstall` and `list`, plus the four
+/// `marketplace` children. #741 added `enable` and `disable`, which are the persisted consent that
+/// gates whether a pin is a session root (`plugin-format-interop.md` §7: install is inert, enabling
+/// is the explicit act). `validate` still **refuses by name** — there is no manifest-format
+/// validator, and a refusal that says so is what keeps "this did something" distinguishable from
+/// "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let Some(cmd) = cmd else {
         return refuse(refusal(None));
@@ -220,12 +224,18 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let store = crate::plugin_install::Store::at(&crate::config_home());
     let outcome: Result<String, String> = match cmd {
         PluginCommand::Install { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::install(&store, &name)),
+            .and_then(|name| crate::plugin_install::install_with_report(&store, &name)),
         PluginCommand::Uninstall { rest } => one_argument(rest, "plugin")
             .and_then(|name| crate::plugin_install::uninstall(&store, &name)),
         PluginCommand::Update { rest } => one_argument(rest, "plugin")
             .and_then(|name| crate::plugin_install::update(&store, &name)),
         PluginCommand::List { .. } => crate::plugin_install::list(&store),
+        // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
+        // session root. `validate` remains a refusal (no manifest-format validator exists).
+        PluginCommand::Enable { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::enable(&store, &name)),
+        PluginCommand::Disable { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::disable(&store, &name)),
         PluginCommand::Marketplace { cmd: None } => {
             Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
         }
@@ -235,10 +245,8 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
             MarketplaceCommand::Remove { rest } => marketplace_remove(rest, &store),
             MarketplaceCommand::Update { rest } => marketplace_update(rest, &store),
         },
-        // Still refusals, and deliberately so.
-        PluginCommand::Disable { .. }
-        | PluginCommand::Enable { .. }
-        | PluginCommand::Validate { .. } => return refuse(refusal(Some(cmd))),
+        // Still a refusal, and deliberately so.
+        PluginCommand::Validate { .. } => return refuse(refusal(Some(cmd))),
     };
     match outcome {
         Ok(message) => {
