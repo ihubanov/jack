@@ -164,10 +164,18 @@ Three consequences worth stating, because they are the design, not accidents:
   surfaces disagree.
 
 The verbs are the CLI's own: `detect`, `config [--project-only|--global-only]`, and
-`session <uuid|latest|list|info>`, plus `--dry-run`, `--force` and `--root DIR`. A bare `/takeover`
-means `detect` (spec §3.2 makes recon the always-first command, and it is the safe read-only one);
-the CLI still requires an explicit verb. A `session` import ends by offering to resume the imported
-session, exactly as the CLI's resume line does.
+`session <uuid|latest|list|info>`, plus `--dry-run`, `--force` and `--root DIR`. A `session` import
+ends by offering to resume the imported session, exactly as the CLI's resume line does.
+
+**A bare `/takeover` prints SHORT HELP (#736).** This reverses the earlier rule that it meant
+`detect`. That rule was justified by §3.2 — recon is the always-first *command* — and it is still
+the CLI's rule; what it missed is that the two surfaces have different costs. Off a terminal, `detect`
+is a thing the operator asked the binary for. In-session, `/takeover` is a keystroke typed before the
+operator knows what the command does, and on a real machine the recon performs the single most
+expensive read the tool has: every session in the source install, thousands of rows, overwhelmingly an
+observer plugin's transcripts. The least-informed keystroke must not be the most expensive one. So
+the empty word list answers with the verbs, their flags, and `detect` as the next step, drawn from a
+constant so nothing is scanned — and a constant that cannot regrow into the dump it replaced.
 
 **Streams keep their meaning.** Rows land as a notice; a run that would have exited non-zero lands
 as an error, so a failure is never rendered as a quiet result. A usage error is shown with clap's own

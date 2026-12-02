@@ -146,7 +146,9 @@ pub(crate) const ORCHESTRATE: &str = "orchestrate";
 /// second grammar that could accept something the CLI refuses, or the reverse. `Clap::try_parse_from`
 /// runs the same derive, so `/takeover` accepts exactly what the CLI accepts.
 ///
-/// A bare `/takeover` (no words at all) means `detect` — see the note in the body.
+/// A bare `/takeover` does NOT reach this function: the interactive arm answers it with
+/// [`TAKEOVER_HELP`] (#736). Meaning `detect` made the least-informed invocation the most
+/// expensive one to read — a full session listing, thousands of rows.
 ///
 /// # Errors
 ///
@@ -157,14 +159,9 @@ pub(crate) const ORCHESTRATE: &str = "orchestrate";
 #[cfg(any(test, feature = "tui"))]
 pub(crate) fn parse_takeover(args: &str) -> Result<crate::takeover::TakeoverArgs, String> {
     use clap::Parser;
-    // A bare `/takeover` means `detect`, not a usage error: spec §3.2 makes recon the always-first
-    // command, so the operator's least-informed invocation is also the safe, read-only one. The
-    // CLI keeps requiring an explicit verb — this is a convenience of the in-session spelling.
-    let args = if args.trim().is_empty() {
-        "detect"
-    } else {
-        args
-    };
+    // #736: NO bare-`/takeover` convenience here. The interactive arm answers an empty word list
+    // with `TAKEOVER_HELP`, so anything reaching this parser has named a verb — the full listing
+    // can never start from a keystroke the operator did not mean as one.
     // `[program, verb, …]` — see `PROGRAM_NAME`: `TakeoverInvocation` already IS the `takeover`
     // level, so the operator's first word must land in the subcommand slot, not be prefixed.
     let mut argv: Vec<String> = vec![PROGRAM_NAME.to_string()];
@@ -185,6 +182,24 @@ pub(crate) fn parse_takeover(args: &str) -> Result<crate::takeover::TakeoverArgs
 /// `takeover`, which does not exist.
 #[cfg(any(test, feature = "tui"))]
 const PROGRAM_NAME: &str = "/takeover";
+
+/// The short help a bare `/takeover` prints in-session (#736).
+///
+/// **Why a const and not a `detect` run.** The operator's least-informed keystroke used to cost
+/// the most: `/takeover` with no words meant `detect`, which lists every session in the source
+/// install — thousands of rows on a real machine, overwhelmingly an observer plugin's transcripts.
+/// The spec calls recon the always-first *command* (§3.2) and the CLI keeps that rule; the
+/// in-session spelling differs because the operator is already inside a session and wants to know
+/// what the verb does, not what an upstream install holds. It stays a static string, so it is
+/// printed instantly and cannot grow into the dump it replaced.
+#[cfg(any(test, feature = "tui"))]
+pub(crate) const TAKEOVER_HELP: &str = "\
+/takeover — import agents, skills, config and sessions from an upstream Claude Code install
+  /takeover detect                 what the source install holds, and its sessions (read-only)
+  /takeover config [--dry-run]     copy agents, skills, commands and hooks into Jack
+  /takeover session                pick a recorded session to copy (then Enter imports it)
+  /takeover session <id|latest>    copy that session
+Every verb takes --root DIR for an install that is not in the default place.";
 
 /// The interactive built-in names (no leading `/`) — DERIVED from the one command registry in
 /// `jack_tui::slash_menu::COMMANDS` (#512). The interception table can never name a command the
@@ -722,5 +737,31 @@ Example: /orchestrate find all API endpoints and document their authentication m
         // therefore refuses the pair for the same reason the CLI does, with no rule of its own.
         parse_takeover("config --project-only --global-only")
             .expect_err("the conflicting scope flags must be refused");
+    }
+
+    /// #736: a bare `/takeover` prints SHORT HELP. The interactive arm answers an empty word list
+    /// from `TAKEOVER_HELP` and never reaches the parser, so the acceptance is two-part: the text
+    /// names all three verbs and the next step, and it is short enough to be read at a glance.
+    #[test]
+    fn a_bare_takeover_shows_short_help_naming_every_verb() {
+        // The same test the operator applies: in one screenful? A terminal is at least 24 rows,
+        // and this must leave room for the prompt and the status line.
+        let lines = TAKEOVER_HELP.lines().count();
+        assert!(
+            lines <= 12,
+            "the bare-command help must stay short; got {lines} lines"
+        );
+        // Every verb the parser accepts is advertised, so the help cannot drift from the grammar.
+        for verb in ["detect", "config", "session"] {
+            assert!(
+                TAKEOVER_HELP.contains(&format!("/takeover {verb}")),
+                "the help must name the {verb} verb: {TAKEOVER_HELP}"
+            );
+        }
+        // The next step is explicit: the first thing to run is recon.
+        assert!(
+            TAKEOVER_HELP.lines().nth(1).is_some_and(|l| l.contains("detect")),
+            "the line after the header must be the next step: {TAKEOVER_HELP}"
+        );
     }
 }

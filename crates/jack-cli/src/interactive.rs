@@ -2866,6 +2866,21 @@ pub async fn run_interactive(
                             "takeover" => {
                                 let rest = cmd.trim_start();
                                 let args = rest[word.len()..].trim();
+                                // #736: a bare `/takeover` ORIENTS. It used to mean `detect`,
+                                // which on a real machine is thousands of session rows, mostly an
+                                // observer plugin's transcripts -- so the least-informed keystroke
+                                // was also the slowest and least readable one. The help is a
+                                // constant, so nothing is scanned and nothing can regrow into a
+                                // dump. Emitted and `continue`d, like `/rewind` above: this arm's
+                                // own rendering path is for a real run, not for a constant.
+                                if args.is_empty() {
+                                    ui.emit(UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
+                                        message: crate::slash::TAKEOVER_HELP.to_string(),
+                                    })
+                                    .await;
+                                    continue;
+                                }
                                 match crate::slash::parse_takeover(args) {
                                     Ok(parsed) => {
                                         // #589: a bare `session` raises the picker OVERLAY. It must
