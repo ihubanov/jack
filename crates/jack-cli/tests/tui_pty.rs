@@ -15965,7 +15965,7 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
 /// proves the dump path was taken. The help words alone would not — a `detect` failure could be
 /// followed by a rendering that happened to echo one of them.
 #[test]
-fn gate736_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
+fn gate124_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
     let _serial = pty_lock();
     // A private home with no source install in it: `detect` here has nothing to list, so its
     // failure line is the ONLY thing the old behaviour could have put on screen.

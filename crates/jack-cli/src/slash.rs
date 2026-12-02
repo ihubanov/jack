@@ -194,7 +194,7 @@ const PROGRAM_NAME: &str = "/takeover";
 /// printed instantly and cannot grow into the dump it replaced.
 #[cfg(any(test, feature = "tui"))]
 pub(crate) const TAKEOVER_HELP: &str = "\
-/takeover — import agents, skills, config and sessions from an upstream Claude Code install
+/takeover — import agents, skills, config and sessions from an upstream CLI install
   /takeover detect                 what the source install holds, and its sessions (read-only)
   /takeover config [--dry-run]     copy agents, skills, commands and hooks into Jack
   /takeover session                pick a recorded session to copy (then Enter imports it)
