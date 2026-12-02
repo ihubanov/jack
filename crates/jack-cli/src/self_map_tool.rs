@@ -719,7 +719,9 @@ fn section_payload(
     ctx: &ToolContext,
     format: Format,
 ) -> Result<(String, Value), String> {
-    let data = map.get("static").and_then(|static_map| static_map.get(name));
+    let data = map
+        .get("static")
+        .and_then(|static_map| static_map.get(name));
     let Some(data) = data else {
         // The table and the artifact disagree. That is a real inconsistency, not a request for a
         // fallback, so it is named rather than served from a neighbour.
@@ -759,11 +761,7 @@ fn section_payload(
 }
 
 /// The `live` pseudo-section: `data` is `null`, `live` is the whole overlay.
-fn live_payload(
-    state: &LiveState,
-    map: &Value,
-    format: Format,
-) -> Result<(String, Value), String> {
+fn live_payload(state: &LiveState, map: &Value, format: Format) -> Result<(String, Value), String> {
     let mut live = full_live(state);
     redact_live(&mut live);
     let envelope = json!({
@@ -928,10 +926,7 @@ mod tests {
             .map(String::as_str)
             .collect();
         artifact.sort_unstable();
-        let mut table: Vec<&str> = SECTION_SUMMARIES
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
+        let mut table: Vec<&str> = SECTION_SUMMARIES.iter().map(|(name, _)| *name).collect();
         table.sort_unstable();
         assert_eq!(
             table, artifact,
@@ -1007,8 +1002,14 @@ mod tests {
         let out = call(&pinned(), json!({"section": "nonsense"})).await;
         let text = message(&out);
         assert!(text.contains("nonsense"), "the bad name is echoed: {text}");
-        assert!(text.contains("permissions"), "the known names are listed: {text}");
-        assert!(text.contains("live"), "the live pseudo-section is listed: {text}");
+        assert!(
+            text.contains("permissions"),
+            "the known names are listed: {text}"
+        );
+        assert!(
+            text.contains("live"),
+            "the live pseudo-section is listed: {text}"
+        );
     }
 
     /// An unknown format is an error, not a silent default.
