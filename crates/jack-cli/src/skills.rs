@@ -147,6 +147,14 @@ impl SkillTool {
 /// the `Skill` tool resolves against, so the catalog the prompt advertises and the names a redirect
 /// knows cannot drift.
 #[must_use]
+// Its two callers are the live launch (`turn.rs`, `live-transport`) and the interactive launch
+// (`interactive.rs`, `tui`). Neither is on in a default build, and clippy runs `-D warnings`, so the
+// "no launch compiled" shape would otherwise fail as dead code — the same reason `gc.rs`
+// carries it rather than an unconditional allow.
+#[cfg_attr(
+    not(any(feature = "live-transport", feature = "tui")),
+    allow(dead_code)
+)]
 pub(crate) fn skill_names(skills: &SkillSet) -> Vec<String> {
     skills.skills().iter().map(|s| s.name.clone()).collect()
 }

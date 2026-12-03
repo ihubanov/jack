@@ -3930,6 +3930,100 @@ mod tests {
         assert!(read_only_dispatch_refusal(&spec("general-purpose")).is_none());
     }
 
+    /// A [`SubagentSpawner`] that records whether it was asked to spawn (#744). Local to this
+    /// module: the one in `report_313_tests` is private to that module, so reaching it from here
+    /// did not compile.
+    struct CountingSpawner {
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSpawner {
+        fn new() -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn spawns(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl SubagentSpawner for CountingSpawner {
+        async fn spawn(&self, _spec: SubagentSpec) -> ToolOutput {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #744 item 2, at the **runner** path — the guard must actually intercept the dispatch, not
+    /// merely judge a spec. The write brief spawns nothing and tells the lead; the read brief about
+    /// the same subject spawns normally. Both halves are one test so the contrast is the assertion.
+    #[tokio::test]
+    async fn the_runner_refuses_a_write_brief_to_explore_and_spawns_a_read_one() {
+        // Held through an `Arc` so the test can count spawns after handing the runner its spawner —
+        // the blanket `SubagentSpawner for Arc<T>` impl exists for exactly this kind of lending.
+        let spawner = std::sync::Arc::new(CountingSpawner::new());
+        let runner = AgentToolRunner::only(spawner.clone());
+        let refused = runner
+            .run(
+                "c1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "set up the VPN peer",
+                    "prompt": "create a WireGuard peer over SSH and add it to the config",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            refused.is_error,
+            "#744: a write brief to Explore must be REFUSED, not spawned: {}",
+            refused.content
+        );
+        assert!(refused.content.contains("READ-ONLY"), "{}", refused.content);
+        assert!(
+            refused.content.contains("general-purpose"),
+            "the refusal names the type that can do the work: {}",
+            refused.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            0,
+            "#744: a refused brief must not spawn at all — the incident cost 54 tool calls"
+        );
+
+        let passed = runner
+            .run(
+                "c2",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "look at the peer config",
+                    "prompt": "how does the WireGuard peer config work",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            !passed.is_error,
+            "a READ brief must still reach Explore: {}",
+            passed.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            1,
+            "the widening must not swallow read work: exactly the read brief spawned"
+        );
+    }
+
     /// #744 — the incident this issue exists for. #601's judge counted `implement/add/fix/refactor/
     /// build` as implementation verbs, so "create a WireGuard peer" classified as *exploration* and
     /// reached the read-only `Explore` agent, which spent 54 tool calls discovering it could not
@@ -3954,53 +4048,6 @@ mod tests {
         assert!(
             refusal.contains("general-purpose"),
             "the refusal names the type that CAN do the work: {refusal}"
-        );
-    }
-
-    /// #744 item 2, at the **runner** path — the guard must actually intercept the dispatch, not
-    /// merely judge a spec. The write brief spawns nothing and tells the lead; the read brief about
-    /// the same subject spawns normally. Both halves are one test so the contrast is the assertion.
-    #[tokio::test]
-    async fn the_runner_refuses_a_write_brief_to_explore_and_spawns_a_read_one() {
-        let runner = AgentToolRunner::only(RecordingSpawner::new());
-        let refused = runner
-            .run(
-                "c1",
-                AGENT_TOOL_NAME,
-                &serde_json::json!({
-                    "description": "set up the VPN peer",
-                    "prompt": "create a WireGuard peer over SSH and add it to the config",
-                    "subagent_type": "Explore",
-                }),
-            )
-            .await;
-        assert!(
-            refused.is_error,
-            "#744: a write brief to Explore must be REFUSED, not spawned: {}",
-            refused.content
-        );
-        assert!(refused.content.contains("READ-ONLY"), "{}", refused.content);
-        assert!(
-            refused.content.contains("general-purpose"),
-            "the refusal names the type that can do the work: {}",
-            refused.content
-        );
-
-        let passed = runner
-            .run(
-                "c2",
-                AGENT_TOOL_NAME,
-                &serde_json::json!({
-                    "description": "look at the peer config",
-                    "prompt": "how does the WireGuard peer config work",
-                    "subagent_type": "Explore",
-                }),
-            )
-            .await;
-        assert!(
-            !passed.is_error,
-            "a READ brief must still reach Explore: {}",
-            passed.content
         );
     }
 

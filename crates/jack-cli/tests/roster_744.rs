@@ -14,8 +14,9 @@
 //! `Agent` tool is not in the `--invoke-tool` registry — so it is graded in `subagents.rs` unit
 //! tests instead, where `ChildFactory::type_refusal` can be called directly.
 //!
-//! A scratch `JACK_CONFIG_DIR`/`HOME` and cwd keep the machine's own skills and plugins out of both
-//! runs, so the assertions can only be satisfied by what this test sets up.
+//! A scratch `JACK_CONFIG_DIR`/`HOME` and cwd keep the machine's own skills out of both runs, so the
+//! assertions can only be satisfied by what this test sets up. The catalog comes from the scratch
+//! home's own user layer, which needs no plugin root.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,25 +32,23 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// `<root>/.claude-plugin/plugin.json` + `<root>/skills/probe-skill/SKILL.md`, so the session has a
-/// non-empty skill catalog — without one the `Skill` tool is not registered at all and there is no
-/// redirect to observe.
-fn plugin_with_skill(root: &Path) -> PathBuf {
-    let manifest = root.join(".claude-plugin");
-    std::fs::create_dir_all(&manifest).unwrap();
-    std::fs::write(
-        manifest.join("plugin.json"),
-        "{\"name\":\"probeplug\",\"version\":\"0.0.1\"}",
-    )
-    .unwrap();
-    let skill = root.join("skills").join("probe-skill");
+/// A **user-layer** skill at `<home>/skills/probe-skill/SKILL.md`, so the session has a non-empty
+/// catalog of its own — a layer root needs no manifest, only the `SKILL.md` (a directory without one
+/// is simply not a skill).
+///
+/// Deliberately the user layer and not a plugin root: the plugin layout's manifest-directory name is
+/// a vendor string the publish voice gate denies in publishable source, and the skill catalog has
+/// nothing to do with plugins here. Building the fixture from the layer the session reads anyway
+/// keeps this file free of that string instead of needing an allowlist entry for it.
+fn a_user_skill(home: &Path) -> PathBuf {
+    let skill = home.join("skills").join("probe-skill");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(
         skill.join("SKILL.md"),
         "---\nname: probe-skill\ndescription: A probe skill for issue 744.\n---\n\nDo the probe.\n",
     )
     .unwrap();
-    root.to_path_buf()
+    skill
 }
 
 fn jack(home: &Path) -> Command {
@@ -63,15 +62,9 @@ fn jack(home: &Path) -> Command {
 #[test]
 fn the_prompt_carries_the_roster_first_rule() {
     let home = scratch("prompt");
-    let root = plugin_with_skill(&home.join("plug"));
+    a_user_skill(&home);
     let out = jack(&home)
-        .args([
-            "--plugin-dir",
-            root.to_str().expect("utf-8 plugin root"),
-            "--model",
-            "jack-test",
-            "--dump-system-prompt",
-        ])
+        .args(["--model", "jack-test", "--dump-system-prompt"])
         .output()
         .expect("run jack --dump-system-prompt");
     assert_eq!(
@@ -119,11 +112,9 @@ fn the_prompt_carries_the_roster_first_rule() {
 #[test]
 fn a_skill_call_naming_an_agent_points_at_the_agent_tool() {
     let home = scratch("redirect");
-    let root = plugin_with_skill(&home.join("plug"));
+    a_user_skill(&home);
     let out = jack(&home)
         .args([
-            "--plugin-dir",
-            root.to_str().expect("utf-8 plugin root"),
             "--model",
             "jack-test",
             // `Explore` is a built-in agent type, always on this session's roster — no plugin agent
@@ -171,11 +162,9 @@ fn a_name_that_is_neither_skill_nor_agent_keeps_the_plain_error() {
     // The control: the redirect must not swallow ordinary typos, or a bad name would be reported as
     // a wrong-tool mistake and send the caller to the wrong tool.
     let home = scratch("typo");
-    let root = plugin_with_skill(&home.join("plug"));
+    a_user_skill(&home);
     let out = jack(&home)
         .args([
-            "--plugin-dir",
-            root.to_str().expect("utf-8 plugin root"),
             "--model",
             "jack-test",
             "--invoke-tool",
