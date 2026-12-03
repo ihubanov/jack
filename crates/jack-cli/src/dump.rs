@@ -951,6 +951,39 @@ pub fn dump_agents(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack --dump-egress <address>…` (#756): resolve the data-egress decision for each `uds:` address.
+///
+/// Jack's own test surface. The policy is resolved from the SAME layer files a turn reads, through
+/// the same precedence, and the classification is the same one the live `SendMessage` runner
+/// applies — so what this prints is what a send would do, not a parallel implementation of it.
+///
+/// Exit 2 on a usage error (no address given), 0 when every address produced a decision.
+pub fn dump_egress(addresses: &[String], json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    if addresses.is_empty() {
+        eprintln!("error: --dump-egress needs at least one `uds:<path>` address");
+        return ExitCode::from(2);
+    }
+    let policy = jack_core::egress_resolve_policy(&ctx.layers);
+    let locations = crate::peer_locations::peer_locations();
+    let reports: Vec<crate::peer_locations::EgressReport> = addresses
+        .iter()
+        .map(|address| crate::peer_locations::EgressReport::resolve(address, policy, &locations))
+        .collect();
+    if json_out {
+        let array: Vec<Value> = reports.iter().map(|r| r.to_json()).collect();
+        println!("{}", Value::Array(array));
+    } else {
+        println!("policy: {}", policy.label());
+        for report in &reports {
+            println!("{}", report.to_line());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack agents` (#169) — the `agents` subcommand: a roster of the configured agents in up to three
 /// groups (`User agents:` / `Plugin agents:` / `Built-in agents:`), each entry
 /// `  <name> · <model>` (middle dot U+00B7).
