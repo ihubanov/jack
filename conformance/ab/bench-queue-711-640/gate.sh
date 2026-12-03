@@ -260,6 +260,15 @@ on_map = env_keys(out / "job-640-on-map.yaml")
 if not {"JACK_REASONING_AGENT", "JACK_DIRECTIVE_NAME_MAP"} <= on_map:
     bad.append(f"640-on-map is missing a key: {sorted(on_map)}")
 
+# #752's outcome-grounded rewrite rides on the SAME armed agent, so its yaml must carry the agent
+# switch AND its own, and must NOT carry the name map. Three directions, because the failure this
+# catches is a treatment arm that silently became a copy of a sibling's.
+on_og = env_keys(out / "job-640-on-og.yaml")
+if not {"JACK_REASONING_AGENT", "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"} <= on_og:
+    bad.append(f"640-on-og is missing a key: {sorted(on_og)}")
+if "JACK_DIRECTIVE_NAME_MAP" in on_og:
+    bad.append(f"640-on-og carries the name map, so it is not `on` + the rewrite: {sorted(on_og)}")
+
 # EVERY arm of EVERY set, read back off the file it will actually be launched from. The checks
 # above are the per-set specifics; this loop is the seam that makes them non-exhaustive without
 # leaving a set unchecked -- #680's `cap` arm would render here and nowhere else assert its key.

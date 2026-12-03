@@ -38,13 +38,28 @@ another.
 | `off` | (none of the four) |
 | `on` | `JACK_COMPANION`, `JACK_COMPANION_MEMORY`, `JACK_COMPANION_STEER`, `JACK_COMPANION_INTERRUPT` = `1` |
 
-**`#640` — reasoning agent, three arms.**
+**`#640` — reasoning agent, four arms.**
 
 | arm | env |
 | --- | --- |
 | `off` | (nothing) |
 | `on` | `JACK_REASONING_AGENT=1` |
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
+| `on-og` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED=1` |
+
+`on-og` is #752 candidate 1, the outcome-grounded lesson rewrite. It is a fourth arm of THIS set
+rather than a set of its own, and the reason is reachability rather than taste: the rewrite is
+reached only from `record_task_end`, which returns `Skipped(GateOff)` unless the reasoning window
+is on (`crates/jack-core/src/reasoning.rs:1831`; `is_on()` is `gate` alone, `:386-388`), and
+`BASE_ENV` pins `JACK_REASONING_AGENT=off`. A standalone `off`/`on` pair differing by the rewrite
+switch alone would therefore be **inert in both arms** — exactly the failure this whole directory
+exists to prevent. It also gives the "same task set and attempts as #640" by construction: it is
+the same cell, the same task list, the same repeat count and the same
+`nvidia/DeepSeek-V4.1-Flash-NVFP4` endpoint, because none of that is restated per arm.
+
+Its pair is `on` -> `on-og`, judged against `on` and never against `off`, for the same reason
+`on-map` is: the rewrite is a treatment ON TOP of the armed agent, so an `off`-based comparison
+would measure the window and say nothing about the rewrite.
 
 Every arm of both sets also carries the **`#698` r2 base env**, copied key-for-key from the
 reference yamls of the one run that produced a valid result:
@@ -77,6 +92,40 @@ the name map.
 The control is **absent, not falsy** — the rule `build_arm_envs` already enforces in the frozen
 instrument. A switch set to `0` is a different environment from one never set, and only the absent
 form is the shipped default.
+
+## How `#752`'s pair is read — and what "closing the tools gap" means here
+
+The criterion, as pre-registered for this pair: **`on-og` closes at least half the tools gap that
+`on` shows against the one-run baseline, with no recovery loss.** The two halves of that sentence
+are different measurements and are NOT averaged into one number:
+
+- **"half the tools gap"** is a paired difference in the `conformance/ab` sense — the same
+  `analysis.py` bootstrap over tasks measured in both arms, with the diff taken on the tasks in the
+  tool-shaped categories (`software-engineering`, `debugging`, `file-operations`,
+  `system-administration`). Half, not "any improvement", because the rewrite cannot plausibly
+  recover a capability the agent never had: it changes what the WRITER is told, not what the loop
+  can do. A smaller movement is a null on this hypothesis, not a weak win.
+- **"no recovery loss"** is the guard rail, and it is a SEPARATE claim rather than the complement
+  of the first: the same paired read restricted to the `debugging` category must not go negative.
+  A writer told to name concrete triggers can plausibly over-fit — lessons that fire on the exact
+  step that failed last time and stay silent on the next novel one — and that cost lands on
+  recovery first. A gain on the wider set with a loss here is a fail, not a partial.
+
+**Both halves need a category split that `analysis.py` does not print today.** This is stated
+rather than assumed: `analysis.py`'s paired block (`:1108`ff) walks `arms.PAIRS` over the whole
+task list and reads no category at all. The data for the split exists and is pinned —
+`bench/tbench2-holdout/holdout.json` carries a `category` per task — so reading the criterion costs
+a filter, not a re-run. Written down here so the reader of a finished block knows that the split
+must be applied before the criterion can be judged, and does not mistake the whole-set mean for it.
+
+**What this directory does NOT claim.** The activation proof for the rewrite itself lives in the
+merged shipped-binary test (`crates/jack-cli/tests/reasoning_task_end_write_640.rs`): armed, the
+rewrite message gains the "Outcome-grounded evidence:" block; off, it is byte-identical. Nothing in
+the smoke gate can re-prove that, because the block is rendered into the lesson-writer prompt and
+is written to no counter and no sink line (`crates/jack-core/src/reasoning.rs:11081`). The smoke
+gate earns its place for `on-og` by the different claim that keeps this pair from being inert
+twice over: BOTH sides must show `directives_applied > 0`, which proves the shared agent arm is
+live on each.
 
 ## Where each set's evidence lives — and why it changes the plan
 
