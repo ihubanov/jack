@@ -17724,4 +17724,169 @@ fn gate140_a_normal_exit_prints_the_resume_hint() {
         "the resume hint was emitted BEFORE the alternate screen was given back (hint at \
          {hint_at}, leave at {leave}) — it is wiped on teardown (#765)"
     );
+/// The descriptors of `pid` that point at `id`'s transcript — `/proc/<pid>/fd` read as a set.
+///
+/// Deliberately by file NAME (`<id>.jsonl`), because the id is a uuid: a second session cannot
+/// share it, so the name identifies the file without this having to guess how the child spelled a
+/// path it opened. Linux-only, which is the platform the fd leak was reported on and the one CI
+/// runs; the lock half of `gate141` is asserted everywhere.
+#[cfg(target_os = "linux")]
+fn transcript_fds(pid: libc::pid_t, id: &str) -> Vec<std::path::PathBuf> {
+    let want = format!("{id}.jsonl");
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if target.file_name().and_then(|n| n.to_str()) == Some(want.as_str()) {
+                found.push(target);
+            }
+        }
+    }
+    found
+}
+
+/// GATE 141 (#763) — switching sessions IN PLACE releases the session that was left.
+///
+/// The operator's report: a process launched into A that ran `/resume B` still had A's transcript
+/// open (`/proc/<pid>/fd` listed BOTH `.jsonl` files), so it looked like A was open in two windows
+/// when it was not. Once #753's exclusive lock landed that leak also became a STRANDING: A stayed
+/// locked until the process exited, and no other window could open it.
+///
+/// The leak had two holders, and that is why this asserts on the file AND the lock rather than on
+/// the lock alone: the session's own append handle, and the peer-journal writer — which is a `dup`
+/// of that same descriptor *and* a clone of the lock `Arc` (`Session::peer_writer`). Closing one
+/// leaves the fd and the `flock` alive through the other, which is exactly how the bug survived a
+/// fix that only dropped the session.
+///
+/// Each assertion is POSITIVE and the un-fixed tree cannot satisfy it:
+///   * A's `.jsonl` is in the child's fd table BEFORE the switch and GONE after it;
+///   * B's `.jsonl` is still there after it, so the release did not simply drop everything;
+///   * A's lock is free to a second opener, which then re-opens A;
+///   * B's lock is still HELD by this child, by pid.
+#[test]
+fn gate141_in_place_resume_releases_the_previous_sessions_handle_and_lock() {
+    let _serial = pty_lock();
+    const A_TITLE: &str = "ALPHA-ONE-763";
+    const B_TITLE: &str = "BETA-TWO-763";
+    const A_MARK: &str = "ALPHAMARK_763";
+    const B_MARK: &str = "BETAMARK_763";
+
+    let home = private_home("763-release");
+    persist_titled_turn(&home, A_MARK, "ALPHAREPLY_763", Some(A_TITLE));
+    persist_titled_turn(&home, B_MARK, "BETAREPLY_763", Some(B_TITLE));
+
+    let a_id = session_id_with(&home, A_MARK);
+    let b_id = session_id_with(&home, B_MARK);
+    assert_ne!(a_id, b_id, "the fixture wrote one session twice");
+
+    // The store is rooted at the SAME cwd the child inherits, so it resolves the child's project
+    // and speaks about the very lock files the switch touched.
+    let cwd = std::env::current_dir().expect("the test's cwd");
+    let store = jack_core::session::SessionStore::new(home.clone(), cwd);
+
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--resume", a_id.as_str()],
+        true,
+        &[("JACK_THEME", ""), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the default composer `\u{276f}` never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| header_row(s)
+            .map(|row| row.contains(A_TITLE))
+            .unwrap_or(false)),
+        "the launch never resumed A ({A_TITLE}); header: {:?}\ngrid:\n{}",
+        header_row(&sess),
+        sess.grid_text()
+    );
+
+    // --- baseline: A is held and open, so the absences below mean something -------------------
+    let held_a = store
+        .holder_of(&a_id)
+        .expect("A must be held by the child after launch");
+    assert_eq!(
+        held_a.pid, sess.pid as u32,
+        "A is held, but not by the child this gate launched"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !transcript_fds(sess.pid, &a_id).is_empty(),
+        "precondition: the child must have A's transcript OPEN before the switch"
+    );
+
+    // --- the switch --------------------------------------------------------------------------
+    type_and_submit(&sess, &format!("/resume {b_id}"));
+    // The header is repainted by the CALLER once `resume_into` has returned, and the release is
+    // the last thing that function does — so this is a post-release signal, not a guess at timing.
+    await_or_block!(
+        sess.wait_until(|s| header_row(s)
+            .map(|row| row.contains(B_TITLE))
+            .unwrap_or(false)),
+        "`/resume {b_id}` never moved the header to B ({B_TITLE}); header: {:?}\ngrid:\n{}",
+        header_row(&sess),
+        sess.grid_text()
+    );
+
+    // --- the leak the issue reports ----------------------------------------------------------
+    #[cfg(target_os = "linux")]
+    {
+        let stale = transcript_fds(sess.pid, &a_id);
+        assert!(
+            stale.is_empty(),
+            "the child still holds the session it LEFT (#763) — its transcript fd ({}) is still \
+             open on {stale:?}. The release must drop the peer-journal `dup` BEFORE the session, \
+             or the fd survives through that clone.",
+            stale.len()
+        );
+        assert!(
+            !transcript_fds(sess.pid, &b_id).is_empty(),
+            "the child does not hold the session it ENTERED — the release dropped too much"
+        );
+    }
+
+    // --- and the lock that the leak strands ---------------------------------------------------
+    assert!(
+        store.holder_of(&a_id).is_none(),
+        "the session that was LEFT is still locked (#763), so no other window can open it until \
+         this process exits"
+    );
+    // A second opener is the operator's other window: it must get IN to A now.
+    let reopened = store
+        .resume(&a_id)
+        .expect("a session released by the switch must re-open from outside");
+    drop(reopened);
+
+    // The other half: B is the child's now, so the release released exactly the session it left.
+    let held_b = store
+        .holder_of(&b_id)
+        .expect("the session that was ENTERED must stay held by the child");
+    assert_eq!(
+        held_b.pid, sess.pid as u32,
+        "B is held, but not by the child this gate launched"
+    );
+    let refused = store
+        .resume(&b_id)
+        .expect_err("a second opener must be refused the session the child is typing into");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the refusal must be the held-session WouldBlock, not a generic open failure: {refused}"
+    );
+    let message = store.refused_message(&b_id);
+    assert!(
+        message.contains(&sess.pid.to_string()),
+        "the refusal must name the holding pid, else 'in use' leaves nothing to act on: {message}"
+    );
+
+    sess.quit();
 }
