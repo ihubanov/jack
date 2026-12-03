@@ -168,6 +168,42 @@ pub(crate) fn action_evidence(messages: &[Message]) -> ActionEvidence {
     }
 }
 
+/// Whether the turn in flight has a concrete step OPEN — a `ToolUse` in the newest round with no
+/// matching `ToolResult` yet (#774).
+///
+/// This is not a second notion of "step". It is the same one [`action_evidence`] and [`summary`]
+/// already read: a round is a step, and [`completed_rounds`] is what decides a round is finished.
+/// The one addition is the round that is still open, which `completed_rounds` cannot express
+/// because it only keeps calls whose result came back.
+///
+/// The planner needs it because a re-plan is a request to go and plan: folded in while the model is
+/// mid-call, it reads as "drop what you are doing". Measured, that is the #774 stall — the main
+/// thread re-planned over an unfinished read again and again instead of answering it.
+///
+/// Only the **newest** tool-issuing round counts. An older unanswered call cannot exist (the loop
+/// answers every call of a round before it moves on, and a cancel still stamps a result), so
+/// scanning older rounds would only re-report a shape the newest one already describes.
+///
+/// Reads count like anything else: a read IS the concrete step the operator watched get dropped.
+pub(crate) fn step_in_flight(messages: &[Message]) -> bool {
+    let Some(start) = jack_dynmem::live_ask_index(messages) else {
+        return false;
+    };
+    let turn = &messages[start..];
+    let results = read_ledger::result_index(turn);
+    let Some(newest) = turn.iter().rev().find(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+    }) else {
+        return false;
+    };
+    newest.content.iter().any(|block| {
+        matches!(block, ContentBlock::ToolUse { id, .. } if !results.contains_key(id.as_str()))
+    })
+}
+
 /// One assistant round that issued at least one tool call.
 struct Round {
     /// The actions in the round whose result came back. A call whose result has not arrived is not

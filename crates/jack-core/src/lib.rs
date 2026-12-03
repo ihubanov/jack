@@ -210,6 +210,10 @@ mod read_ledger;
 // surviving the same fold. #606's stagnation detector folds the same `ActionEvidence` the ledger
 // renders, so the detector and the ledger can never disagree about what "the same action" means.
 mod progress_ledger;
+// #774: the per-USER-TASK re-plan budget, the refusal to re-plan over an unfinished step, and the
+// stall latch. The planner's two injection sites both spend from it; before this the only bound was
+// `agent`'s per-RUN `PLANNER_TURNS_MAX`, which is about model calls and not about interruptions.
+mod planner_budget;
 // #547: the fixed-overhead preflight — what every request carries before the conversation, summed
 // and compared against the model window BEFORE the request is sent, so an overhead that alone
 // cannot fit fails loudly instead of being sent.
