@@ -73,7 +73,9 @@ every child spawned from them — so they cannot differ:
 
 1. It deposits each window on the session's report `NotificationChannel` as a folded report
    (`[monitor "<label>" output]` / `[monitor "<label>" finished: <ending>]`, then the script's
-   bytes, then the full-output path). Reusing that channel means ONE tested wake path — the same
+   bytes, then the full-output path). An unchanged window is folded rather than deposited, and the
+   report that follows a folded run says so in its header (§5.2). Reusing that channel means ONE
+   tested wake path — the same
    one both drivers already drain — instead of a second notification system with its own timing.
    A window is deposited **before** the wake fires, so the relay turn always finds a non-empty
    queue. #463: the channel's fold now carries a **progress/ending** flag, and only the terminal
@@ -119,6 +121,60 @@ the tool and the TUI read that one set:
 
 The model-facing description stays the captured 1,986-char text: this knowledge is delivered in the
 tool **result** and the status row, not by paraphrasing the capture.
+
+### 5.2 An unchanged window is not a wake (#768)
+
+The sampler emits a window whenever the script printed **anything** in the interval, which is the
+capture's contract. A script that repeats itself — the documented `until <check>; do sleep 2;
+done` echoing the same line each tick, a `tail -f` that reprints, a poller whose status line has
+not moved — therefore deposited a window **and fired the waker every interval** carrying bytes the
+lead already had. Each wake interrupts an idle driver to start a relay turn that narrates nothing.
+
+`MonitorRelay` now compares each mid-stream window with the one it last **delivered** for the same
+job (keyed by job id, FNV-1a 64 over the bytes plus their length). An identical window is folded:
+no deposit, no wake. Its `--debug` line is `jack-monitor fold=<id> folded=<n> bytes=<n>`, so a log
+that already shows `tool=Monitor window=` every interval can still be told from a session whose lead
+was woken every interval.
+
+- The fold is recorded, not silent. The next window that differs, and the job's ending, name the
+  run they absorbed (`[monitor "…" output 3 unchanged window(s) folded]`), so a watch that reprinted
+  one line for a minute reads as **quiet**, not as broken. The count rides the header so it survives
+  the fold that keeps a report's first line.
+- A **terminal** event is never folded, even when its closing residue repeats the last window: how
+  the job ended is the one thing a lead must always be woken for. The entry is dropped with the
+  watch, so a reused job id starts fresh rather than being folded against a dead job's window.
+- The comparison is per job, so two watches printing the same bytes never fold each other, and the
+  first window of a watch is always delivered.
+- No output is lost: the script's bytes are in the window that IS delivered and in the job log at
+  the path every rendered window names.
+
+#### A stalled watch is reported once, then folded silently
+
+The fold above removes the *wake*, but it also removes the only thing that would ever have said the
+watch is stuck: the transcript simply goes quiet, and a lead promised "you will be woken as it
+prints" cannot tell a silent watch from a dead one. The fold therefore carries its own clock.
+
+- The clock starts at the **first repeat**, not at the window's delivery. The question is "how long
+  has it been stuck", not "how long has this window existed" — a window delivered ten minutes ago
+  that only began repeating now has not been stalled for ten minutes.
+- Once one uninterrupted run of repeats passes `JACK_MONITOR_STALL_SECS` (default **120 s** — the
+  issue measured the stuck watch reprinting "roughly every 1-2 minutes"), the sink delivers **one**
+  report: `[monitor "…" stalled: no new output for 120s]`, with the `--debug` line
+  `jack-monitor stall=<id> quiet=<n>s folded=<n>`. Every further repeat of that run is folded
+  silently, so a watch stuck for twenty minutes produces one report and not twenty.
+- The report is **not** an ending and not a failure. `terminal` stays false, the live count still
+  holds the driver, `-p` keeps waiting, and `timeoutSeconds` still bounds the job. It is the
+  information the fold withheld, said once.
+- The unchanged bytes are **not** re-sent with it: the lead already had them on the last delivery
+  and in the job log, and sending them again would be the very repetition the fold exists to stop.
+- New output ends the run, so a recovered poller is delivered normally, reads as progress, and can
+  stall **again** later — a separate fact about a still-live job, reported once in its own right.
+- `JACK_MONITOR_STALL_SECS=0` keeps the fold and drops the report, for a caller who only wanted the
+  wakes stopped. A malformed value falls back to the default, because a typo must not silently
+  switch the report off.
+- A watch that prints **nothing at all** cannot be detected this way — there is no window to
+  observe — and is bounded by the `timeoutSeconds` the arm result already states. This module never
+  invents a second timer for a job it has heard nothing from.
 
 Job logs live at `<config-home>/monitor/<session-id>/<job-id>.log`
 (`jack_tools::session_output_dir`), so two sessions never share a file and a resumed session can

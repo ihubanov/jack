@@ -126,7 +126,7 @@ pub fn shorten_lines(message: &str) -> Vec<String> {
 /// alone), so the source is recovered from the message's own leading form. Only TWO kinds
 /// repeat, and each is recognised by the exact header its producer emits:
 ///
-/// - a monitor's poll window, `[monitor "<desc>" output] full output: <path>`
+/// - a monitor's poll window, `[monitor "<desc>" output[ N unchanged window(s) folded]] full output: <path>`
 ///   (`crates/jack-cli/src/monitor_relay.rs::render`) — key `monitor <desc>`;
 /// - a child's progress window, `[background subagent <id> ("<desc>") update]`
 ///   (`agent.rs::CompletionNotification::folded`) — key `subagent <id>`.
@@ -148,11 +148,14 @@ pub fn shorten_lines(message: &str) -> Vec<String> {
 #[must_use]
 pub fn source_key(message: &str) -> Option<String> {
     // A monitor's poll window. Its sibling `finished:` line is deliberately NOT a match: the
-    // header between the quotes is followed by ` output]` for a window and ` finished:` for the
-    // exit, and only the former repeats.
+    // header between the quotes is followed by ` output` for a window and ` finished:` for the
+    // exit, and only the former repeats. #768 appends a fold note to the window header
+    // (` output 3 unchanged window(s) folded]`), so the test is on the status WORD rather than on
+    // the closing `]` — matching the bracket exactly would quietly stop grouping every window that
+    // followed an unchanged run.
     if let Some(rest) = message.strip_prefix("[monitor \"") {
         let (desc, tail) = rest.split_once('"')?;
-        if !tail.starts_with(" output]") {
+        if !tail.starts_with(" output") {
             return None;
         }
         return Some(format!("monitor {desc}"));
@@ -258,6 +261,40 @@ mod tests {
         assert_eq!(
             source_key("[monitor \"tail the log\" output] full output: /var/log/a.log"),
             Some("monitor tail the log".to_string())
+        );
+    }
+
+    /// #768 puts a fold count inside the window header, before the closing bracket. The grouping
+    /// key must survive that, or every window following an unchanged run would stop grouping —
+    /// the exact repeat-collapsing this module exists for.
+    #[test]
+    fn a_window_with_a_fold_note_still_shares_its_sources_key() {
+        assert_eq!(
+            source_key(
+                "[monitor \"tail the log\" output 3 unchanged window(s) folded] full output: /var/log/a.log"
+            ),
+            Some("monitor tail the log".to_string())
+        );
+        assert_eq!(
+            source_key("[monitor \"tail the log\" output] full output: /var/log/a.log"),
+            source_key(
+                "[monitor \"tail the log\" output 3 unchanged window(s) folded] full output: /var/log/a.log"
+            )
+        );
+    }
+
+    /// A stalled watch's ONE report is a state change, not another poll window: it says the watch
+    /// has stopped printing, which is a different fact from "it printed the same thing again".
+    /// Folding it into the window count would leave `N updates` as the only trace of a watch the
+    /// lead needs to go and look at, so it keeps its own row — the same rule as `finished:` below,
+    /// and it falls out of the header being ` stalled:` rather than ` output`.
+    #[test]
+    fn a_stall_report_is_not_a_repeat_of_its_window() {
+        assert_eq!(
+            source_key(
+                "[monitor \"watch a\" stalled: no new output for 120s] full output: /var/log/a.log"
+            ),
+            None
         );
     }
 
