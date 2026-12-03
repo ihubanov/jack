@@ -1959,6 +1959,23 @@ pub async fn run_interactive(
             }),
             None => jack_tui::ClockZone::from_env(),
         });
+        // #771: the bottom bar's height — `ui.status_lines` = 1 (default) or 2. Absent keeps the
+        // single row, so every existing frame is untouched; 2 buys the context line under it. Any
+        // other value is clamped into 1..=2 rather than refused: a `3` still wants the feature.
+        let status_lines =
+            crate::session_facts::resolved_setting(&settings_layers, "ui.status_lines")
+                .and_then(|v| match v {
+                    serde_json::Value::Number(n) => n.as_u64(),
+                    serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                })
+                .map_or(1, |n| u8::try_from(n).unwrap_or(2).clamp(1, 2));
+        ui.set_status_lines(status_lines);
+        if status_lines >= 2 {
+            // #771: seed the one-time tips from the operator's own store, so a tip already read in
+            // an earlier session is never shown again.
+            ui.set_tips_shown(crate::tips::load(&config_home));
+        }
         // #737: the session label is set once the session and its history exist (below) -- at
         // this point neither is open, so the recorded title and the first-ask fallback are not
         // readable yet and naming the session here would pin it to the launch flag forever.
@@ -4757,6 +4774,17 @@ pub async fn run_interactive(
                     ui.set_permission_mode(jack_tui::PermMode::BypassPermissions.label());
                 }
             }
+        }
+    }
+
+    // #771: persist the one-time tips this session showed, so an operator who read one in a
+    // two-line bar never sees it again. Best-effort like the lifecycle write below: a tip that is
+    // right on screen and stale on disk is a finding, not a reason to fail the exit. Only on the
+    // two-line path (a one-line session never draws a tip) and only when something was shown.
+    if ui.status_lines() >= 2 {
+        let shown = ui.tips_shown();
+        if !shown.is_empty() {
+            let _ = crate::tips::save(&config_home, &shown);
         }
     }
 

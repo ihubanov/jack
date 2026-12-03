@@ -1192,6 +1192,21 @@ pub struct TuiUi<B: Backend> {
     selection_view: Mutex<Option<SelectionView>>,
     /// The `copied N chars` footer hint and when it was set (#343) — dropped once stale.
     copy_hint: Mutex<Option<(String, Instant)>>,
+    /// #771: how many lines the bottom bar draws — `1` (the default) or `2`. Resolved once at
+    /// launch from `ui.status_lines`; `1` must stay byte-identical to the footer without it.
+    status_lines: Mutex<u8>,
+    /// #771: the tip ids already shown to this operator, loaded from the store at launch and
+    /// extended as each one is drawn. A tip leads off the list with [`status::next_tip`] and the
+    /// ledger is written back by the runner, so a tip is shown once across sessions, not per frame.
+    tips_shown: Mutex<Vec<String>>,
+    /// #771: the tip currently on the second line — `(id, text, frames left)`. It is cleared (and
+    /// its id moved into [`Self::tips_shown`]) when the hold expires, so a tip is shown **once**
+    /// for a readable window rather than once per repaint.
+    tip_slot: Mutex<Option<(&'static str, &'static str, u8)>>,
+    /// #771: notices that ride the second line. Separate from the transcript notice rows (#685):
+    /// these are the ones a two-line bar is allowed to show, and the list is drawn here until it
+    /// grows past what the line can hold.
+    notices: Mutex<Vec<String>>,
     /// The composer caret's column within the composer text (0-based), moved by a click (#200).
     composer_cursor: Mutex<u16>,
     /// The composer's permission-mode indicator (**T-40**): the label of the mode currently in
@@ -1416,6 +1431,10 @@ impl<B: Backend> TuiUi<B> {
             selection: Mutex::new(None),
             selection_view: Mutex::new(None),
             copy_hint: Mutex::new(None),
+            status_lines: Mutex::new(1),
+            tips_shown: Mutex::new(Vec::new()),
+            tip_slot: Mutex::new(None),
+            notices: Mutex::new(Vec::new()),
             composer_cursor: Mutex::new(0),
             perm_mode: Mutex::new(crate::keymap::PermMode::Default.label().to_string()),
             transcript_screen: Mutex::new(false),
@@ -1695,6 +1714,76 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #771: how many lines the bottom bar draws (`ui.status_lines`). `1` is the default and
+    /// leaves every frame byte-identical; `2` adds the context line under the identity line.
+    ///
+    /// Set once at launch, like the theme. Also switches the keymap's context hints on or off so
+    /// the bar never derives a hint line it will not draw.
+    pub fn set_status_lines(&self, lines: u8) {
+        *self.status_lines.lock().unwrap() = lines;
+        self.keymap.lock().unwrap().set_context_hints(lines >= 2);
+        self.draw();
+    }
+
+    /// #771: the lines the bottom bar draws (clamped to `1..=2`), so the launcher and a test can
+    /// observe the resolved value.
+    #[must_use]
+    pub fn status_lines(&self) -> u8 {
+        (*self.status_lines.lock().unwrap()).clamp(1, 2)
+    }
+
+    /// #771: seed the tips already shown, from the operator's store. A tip whose id is in here is
+    /// never drawn again.
+    pub fn set_tips_shown(&self, shown: Vec<String>) {
+        *self.tips_shown.lock().unwrap() = shown;
+        *self.tip_slot.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// #771: the tip ids shown so far — what the runner persists after a frame drew one.
+    ///
+    /// Reads the settled ledger plus a tip that is still on screen, so the runner picks up an id
+    /// without having to wait out the hold.
+    #[must_use]
+    pub fn tips_shown(&self) -> Vec<String> {
+        let mut shown = self.tips_shown.lock().unwrap().clone();
+        if let Some((id, _, _)) = *self.tip_slot.lock().unwrap() {
+            if !shown.iter().any(|seen| seen == id) {
+                shown.push(id.to_string());
+            }
+        }
+        shown
+    }
+
+    /// #771: replace the notices the second line carries. Drawn newest-last; the first line never
+    /// sees them, so a single-line session is untouched.
+    pub fn set_notices(&self, notices: Vec<String>) {
+        *self.notices.lock().unwrap() = notices;
+        self.draw();
+    }
+
+    /// #771: append one short notice to the second line's tail, keeping the newest
+    /// [`BAR_NOTICE_CAP`] and dropping an exact repeat of the one already at the tail so a source
+    /// that re-reports does not stack identical copies. A no-op on a one-line bar, where nothing
+    /// draws the list.
+    ///
+    /// Takes the already-shortened text ([`crate::notice::shorten`]) the caller computed, so the
+    /// bar and the transcript row show the same redaction.
+    fn record_bar_notice(&self, short: &str) {
+        if self.status_lines() < 2 {
+            return;
+        }
+        let mut notices = self.notices.lock().unwrap();
+        if notices.last().is_some_and(|last| last == short) {
+            return;
+        }
+        notices.push(short.to_string());
+        let over = notices.len().saturating_sub(Self::BAR_NOTICE_CAP);
+        if over > 0 {
+            notices.drain(..over);
+        }
+    }
+
     /// #738: set the `irc` status bar's session label (`<name>·<short id>`, or the id alone).
     /// The runner supplies it because only the runner holds the session plan.
     pub fn set_session_label(&self, label: impl Into<String>) {
@@ -1712,7 +1801,11 @@ impl<B: Backend> TuiUi<B> {
 
     /// Install the session's resolved key table — the pinned defaults with the user's
     /// `keybindings` merged over them (**T-49**) — and redraw so the idle hint row follows.
-    pub fn set_keymap(&self, keymap: crate::keymap::Keymap) {
+    pub fn set_keymap(&self, mut keymap: crate::keymap::Keymap) {
+        // #771: carry the bar's context switch across a rebind. `set_status_lines` is what turns
+        // it on, so a keymap installed afterwards (a `/keys` rebind, a re-resolve at launch) must
+        // inherit it or the second line would silently lose its hints.
+        keymap.set_context_hints(self.status_lines() >= 2);
         *self.keymap.lock().unwrap() = keymap;
         self.draw();
     }
@@ -3008,6 +3101,10 @@ impl<B: Backend> TuiUi<B> {
         // shape, so a background report is not mistaken for either a nick line or a tool call.
         let irc = theme.is_irc();
         let short = crate::notice::shorten(message);
+        // #771: on a two-line bar the newest notice ALSO rides the context line, so a background
+        // report is readable without scrolling the transcript to it. Recorded before the grouping
+        // below, so a notice that collapses onto an existing row still refreshes the bar.
+        self.record_bar_notice(&short);
         let key = crate::notice::source_key(message);
         // A model-call retry is a progress indicator, not a fact: attempt k REPLACES attempt k-1
         // in place. Every other notice is a distinct thing that happened.
@@ -3131,7 +3228,256 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript_append();
     }
 
-    /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
+    /// #771: the frame budget a tip stays on the second line before it is retired.
+    ///
+    /// A frame budget (not a wall clock) so a pinned capture shows the tip deterministically, and
+    /// long enough that the tip is nowhere near the next frame: the bar redraws only on activity,
+    /// so an idle session is what actually holds it on screen. At 12 the tip is visible to an
+    /// operator and never touches a second one.
+    const TIP_HOLD_FRAMES: u8 = 12;
+
+    /// #771: how many notices the second line keeps before the oldest rolls off. The bar is one
+    /// row, so anything past the first few is clipped by the fitter anyway; the cap just stops the
+    /// list growing without bound in a long session.
+    const BAR_NOTICE_CAP: usize = 8;
+
+    /// #771: move the one-time tip cursor. Settle a tip whose hold expired into
+    /// [`Self::tips_shown`], then raise the next unshown one.
+    fn advance_tip(&self) {
+        if self.status_lines() < 2 {
+            return;
+        }
+        let mut slot = self.tip_slot.lock().unwrap();
+        if let Some((id, text, left)) = *slot {
+            if left > 0 {
+                *slot = Some((id, text, left - 1));
+                return;
+            }
+            // Hold spent: retire the id so the next frame raises the one after it.
+            let mut shown = self.tips_shown.lock().unwrap();
+            if !shown.iter().any(|seen| seen == id) {
+                shown.push(id.to_string());
+            }
+        }
+        // Read the settled ledger and pick the next unshown tip. Taken as a clone rather than held
+        // across the borrow so `next_tip` sees the id just retired above.
+        let shown = self.tips_shown.lock().unwrap().clone();
+        *slot = crate::status::next_tip(&shown).map(|(id, text)| (id, text, Self::TIP_HOLD_FRAMES));
+    }
+
+    /// #771: the context line — the keymap's own hints, then a one-time tip, then any notices,
+    /// fitted to `width`, or `None` when it is genuinely empty so the row is not painted.
+    ///
+    /// The hints are the line's backbone and come from the LIVE keymap
+    /// ([`crate::keymap::Keymap::context_hints`]), so a rebound key advertises its new chord and an
+    /// unbound action drops out — nothing here is hardcoded. The hints lead because they are the
+    /// standing answer to "what can I press"; the tip sits right behind them so a burst of notices
+    /// can never bury the one-time copy, and notices sit last as the transient tail. Assembly is
+    /// [`crate::status::context_entries`], the same one a unit pins.
+    ///
+    /// The entries are joined ONCE and that one string is fitted and drawn — the #617 rule at the
+    /// line level: the string measured is the string drawn.
+    fn context_line(&self, width: usize) -> Option<String> {
+        if width == 0 {
+            return None;
+        }
+        let hints = self.keymap.lock().unwrap().context_hints();
+        let tip = self.tip_slot.lock().unwrap().map(|(_, text, _)| text);
+        let notices = self.notices.lock().unwrap().clone();
+        let entries = crate::status::context_entries(&hints, tip, &notices);
+        if entries.is_empty() {
+            return None;
+        }
+        let joined = entries.join(" \u{b7} ");
+        let line = fit_line(&joined, width);
+        if line.trim().is_empty() {
+            None
+        } else {
+            Some(line)
+        }
+    }
+
+    /// #771: the identity line — the SAME precedence the single-line row uses (a stop label, then
+    /// the `copied` ack, then the live/`starting…` row), fitted to `bar_width`. Line 2 carries
+    /// context on a two-line bar, so the idle row's single-line key hints are dropped here and the
+    /// two bars stay distinct.
+    ///
+    /// `mode`/`badge_here` mirror #295 U4: exactly one row always names the mode, so the line names
+    /// it when the composer row had no room for its badge.
+    ///
+    /// `live_notice` is the mid-turn notice (#685) to sit dimmed and ahead of the rest, or `None`.
+    /// It is folded in HERE rather than prepended by the caller after the fact, so the one `…`
+    /// budget covers the whole line — done outside, a notice was pre-clipped to `width - 1` and the
+    /// spans that followed it were then trimmed again, spending the width twice.
+    // The arguments are the draw's own live state, all read once by the caller; bundling them into
+    // a struct would add a type whose only purpose is to be destructured two lines later.
+    #[allow(clippy::too_many_arguments)]
+    fn identity_spans(
+        &self,
+        theme: &Theme,
+        status: &str,
+        working: Option<(u64, TurnMetrics)>,
+        copy_hint: Option<String>,
+        input_live: bool,
+        live_notice: Option<String>,
+        mode: &str,
+        badge_here: bool,
+        bar_width: u16,
+    ) -> Vec<Span<'static>> {
+        if theme.is_irc() {
+            // #738: the irc bar is a colour block with its own field set; its `status` already
+            // rides the end of the row.
+            //
+            // #771: and it is fitted like the default bar. This was the arm with the actual defect
+            // — its free-text status is appended past a full set of fields with nothing truncating,
+            // so one long notice pushed `[Act]` and the rest off the terminal edge. The identity
+            // fields are built FIRST and the status is last, so parking the cut at the tail is
+            // exactly the fixed-priority order the issue asks for: the fields survive, the notice
+            // ends in `…`. The full text still reaches the transcript, so nothing is lost.
+            let spans = self.irc_status_spans(theme, status, working);
+            return fit_spans(spans, bar_width as usize, true);
+        }
+        let two_line = self.status_lines() >= 2;
+        // The precedence the row has always had: a stop label, then the `copied` ack. A live notice
+        // only exists while a turn runs, where neither of those is up.
+        let head: Vec<Span<'static>> = if !status.is_empty() {
+            vec![Span::styled(
+                status.to_string(),
+                Style::default().fg(theme.resolve(Token::StatusText)),
+            )]
+        } else if let Some(hint) = copy_hint {
+            vec![Span::styled(
+                hint,
+                Style::default().fg(theme.resolve(Token::StatusText)),
+            )]
+        } else {
+            Vec::new()
+        };
+        if !head.is_empty() {
+            head
+        } else {
+            let monitors = *self.monitors.lock().unwrap();
+            let background_tasks = *self.background_tasks.lock().unwrap();
+            let monitor_labels: Vec<String> = self
+                .monitor_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.label.clone())
+                .collect();
+            let row = match working {
+                Some((turn, mut metrics)) => {
+                    // A capture harness can pin the origin (#319): the spinner frame is
+                    // `elapsed_ms / 120`, so the header pin alone would leave the frame
+                    // wall-clock dependent. A test's per-instance pin wins over it (#437).
+                    if let Some(started) = self.turn_started.lock().unwrap().as_ref() {
+                        metrics.elapsed_ms = self
+                            .elapsed_now()
+                            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                    }
+                    let interrupt = self.keymap.lock().unwrap().interrupt_hint();
+                    let tool_running = *self.tools_in_flight.lock().unwrap() > 0;
+                    Row::working(turn, metrics, interrupt.as_deref())
+                        .with_tool_running(tool_running)
+                        .with_waiting(self.waiting_on())
+                }
+                None if !input_live => Row::starting(),
+                None => {
+                    // #771: on a two-line bar line 1 is identity only — every key hint (the task/bg
+                    // chips included) has moved to line 2's `context_hints`, so repeating any of them
+                    // here would say the same thing twice on one bar. The single-line shape keeps its
+                    // exact historical chip set, and the `mode` chip below still rides line 1 either
+                    // way because it is STATE, not a hint.
+                    let chips = if two_line {
+                        Vec::new()
+                    } else {
+                        self.one_line_chips()
+                    };
+                    let base = if two_line {
+                        String::new()
+                    } else {
+                        self.keymap.lock().unwrap().composer_hints()
+                    };
+                    // #295 U4: when the composer had no room for its badge, this row names the mode
+                    // instead — the one row that can always spare the words. Pushed as a chip so the
+                    // fitter protects it: the mode is state, the hints are optional copy.
+                    let mut chips = chips;
+                    if !badge_here {
+                        chips.push(mode.to_string());
+                    }
+                    // #617 rule, kept: build the row carrying the suffix ONCE and measure THAT, so a
+                    // reservation can never under-count the labels it is reserving for.
+                    let suffix = Row::idle("")
+                        .with_monitors(monitors)
+                        .with_monitor_labels(monitor_labels.clone())
+                        .with_background_tasks(background_tasks);
+                    let reserved: usize = suffix
+                        .segments()
+                        .iter()
+                        .map(|s| s.text.chars().count())
+                        .sum();
+                    let width = (bar_width as usize).saturating_sub(reserved);
+                    let fitted = fit_footer(&base, &chips, width);
+                    if fitted.is_empty() && !suffix.segments().is_empty() {
+                        // Nothing but the suffix: draw it alone, skipping the leading ` · ` a
+                        // separator would otherwise leave orphaned at the row's start.
+                        suffix
+                    } else {
+                        Row::idle(&fitted)
+                    }
+                }
+            };
+            let mut spans = row_spans(
+                &row.with_monitors(monitors)
+                    .with_monitor_labels(monitor_labels)
+                    .with_background_tasks(background_tasks),
+                theme,
+            );
+            // #685, kept: a notice that landed MID-TURN rides the live row, dimmed and ahead of the
+            // spinner. Folded in HERE rather than prepended by the caller afterwards, so the single
+            // `…` budget below covers it too — done outside, it was clipped to `width - 1` first and
+            // the spans after it were then trimmed again, spending the width twice.
+            if let Some(note) = live_notice {
+                let mut merged = vec![Span::styled(
+                    format!("{note} \u{b7} "),
+                    Style::default().fg(theme.resolve(Token::DimDetail)),
+                )];
+                merged.extend(spans);
+                spans = merged;
+            }
+            // #771: line 1 must ALWAYS fit. Measure the finished spans — the row actually drawn, the
+            // #617 lesson — and trim them here. Single-line keeps ratatui's own edge clip so no
+            // existing frame moves; only the two-line bar adds the `…` that marks the cut.
+            fit_spans(spans, bar_width as usize, two_line)
+        }
+    }
+
+    /// #771: the chip set the single-line idle footer has always drawn (tasks/bg/mode).
+    fn one_line_chips(&self) -> Vec<String> {
+        let mut chips: Vec<String> = Vec::new();
+        if self.task_count() > 0 {
+            let bound = self
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::ToggleTaskList);
+            if let Some(key) = bound {
+                chips.push(format!("{} tasks", key.label()));
+            }
+        }
+        if self.background_task_count() > 0 {
+            let bound = self
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::ToggleBackgroundTasks);
+            if let Some(key) = bound {
+                chips.push(format!("{} bg", key.label()));
+            }
+        }
+        chips
+    }
+
     /// [`decorate_row`] stretches it to the pane width on every draw, so the line never depends on
     /// a width captured when the turn was typed.
     fn push_exchange_rule(&self) {
@@ -5091,6 +5437,10 @@ impl<B: Backend> TuiUi<B> {
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
+        // #771: advance the one-time tip cursor for THIS frame before anything can return early.
+        // Doing it here (not in the shortcut-view draws) means the tips still cycle when a pager
+        // or the full transcript is up, so a hold always expires and a tip can never stick.
+        self.advance_tip();
         // #478: pay any deferred in-flight re-render BEFORE the terminal lock and before the
         // transcript is read, so this frame carries the text every held delta left in the buffer
         // and the render cost is paid once per frame instead of once per delta.
@@ -5122,7 +5472,6 @@ impl<B: Backend> TuiUi<B> {
         };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
-        let turn_started = *self.turn_started.lock().unwrap();
         let theme = self.theme.lock().unwrap().clone();
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
@@ -5497,6 +5846,10 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 Vec::new()
             };
+            // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
+            // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
+            // conversation by exactly the line it draws — never more.
+            let status_h = self.status_lines();
             let chunks = Layout::vertical([
                 Constraint::Length(banner.len() as u16), // #319 ASCII mark
                 Constraint::Length(1),                   // header (#190)
@@ -5505,9 +5858,18 @@ impl<B: Backend> TuiUi<B> {
                 Constraint::Length(1),                   // rule above the composer (#200)
                 Constraint::Length(composer_line_count), // composer (T-11: grows with the buffer)
                 Constraint::Length(1),                   // rule below the composer (#200)
-                Constraint::Length(1),                   // status
+                Constraint::Length(status_h as u16),     // status (one row, or two — #771)
             ])
             .split(f.area());
+            // The bar's own rows: `[0]` is always the identity line; `[1]` exists only when two
+            // lines were asked for. Splitting the block here (rather than a second layout
+            // constraint) keeps every `chunks[7]` below meaning "the whole bar" for the width that
+            // the line-1 reservation measures against.
+            let bar_rows = Layout::vertical([
+                Constraint::Length(1), // identity + activity (always)
+                Constraint::Length(status_h.saturating_sub(1) as u16), // context line (#771)
+            ])
+            .split(chunks[7]);
             if activity_h > 0 {
                 // #387: the pane's origin turns each recorded row index into the terminal row a
                 // click resolves; `activity_lines` produced both the rows and their indices.
@@ -5970,131 +6332,6 @@ impl<B: Backend> TuiUi<B> {
                 }
                 fresh
             };
-            let spans: Vec<Span> = if theme.is_irc() {
-                // #738: the classic-client bar — `[time] [nick(+jack)] [session·id] [model]
-                // [Lag N] [Act: N]` on the blue band. A set `status` still rides the end of the
-                // row, so a stop label or an error is never swallowed by the theme.
-                self.irc_status_spans(&theme, &status, working)
-            } else if !status.is_empty() {
-                vec![Span::styled(
-                    status.clone(),
-                    Style::default().fg(theme.resolve(Token::StatusText)),
-                )]
-            } else if let Some(hint) = copy_hint {
-                vec![Span::styled(
-                    hint,
-                    Style::default().fg(theme.resolve(Token::StatusText)),
-                )]
-            } else {
-                // Elapsed ticks from the wall-clock start so the column stays honest between
-                // redraws; a token count arrives with the runner's push, not measured here.
-                //
-                // #471 / #295 gap 2: the live monitor and detached-children counts are appended to
-                // *either* row, so they are read here rather than after the match — the idle arm
-                // needs their width to know how much of the row its hints may take.
-                let monitors = *self.monitors.lock().unwrap();
-                let background_tasks = *self.background_tasks.lock().unwrap();
-                // #617: the watches' own labels, in arm order. Cloned here (the rows are the same
-                // list `ctrl+b` draws) so the row names the same watches in the same order.
-                let monitor_labels: Vec<String> = self
-                    .monitor_rows
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|row| row.label.clone())
-                    .collect();
-                let row = match working {
-                    Some((turn, mut metrics)) => {
-                        if let Some(started) = turn_started {
-                            // A capture harness can pin the origin (#319): the spinner frame is
-                            // `elapsed_ms / 120`, so the header pin alone would leave the frame
-                            // wall-clock dependent. A test's per-instance pin wins over it (#437).
-                            metrics.elapsed_ms = self
-                                .elapsed_now()
-                                .unwrap_or_else(|| started.elapsed().as_millis() as u64);
-                        }
-                        // #295 U4: the interrupt key comes from the live keymap, like the idle
-                        // hints. No AGENT count is drawn on the status row: #373 owns the
-                        // waiting-on-agent status. The activity tree (#371) is the observable
-                        // listing for agents. Monitors are different — they are not rows at all,
-                        // so their count is pushed by `MonitorsChanged` (#471) and drawn below.
-                        let interrupt = self.keymap.lock().unwrap().interrupt_hint();
-                        // #373: a sub-agent running for this turn IS observable — its spawn and
-                        // every tool call arrive as `AgentStarted`/`AgentToolCall` — so the row
-                        // names the child and its live count. A wait with no child has none.
-                        // #437: a call in flight renames the verb (`Running…`, stable for the
-                        // whole call) and explains the executor's silence to the stall cue.
-                        let tool_running = *self.tools_in_flight.lock().unwrap() > 0;
-                        Row::working(turn, metrics, interrupt.as_deref())
-                            .with_tool_running(tool_running)
-                            .with_waiting(self.waiting_on())
-                    }
-                    // #513: before the key reader is live the idle row says so. The key hints
-                    // would advertise bindings the tty cannot deliver yet, which is exactly the
-                    // "screen looks ready" defect: the operator types and nothing echoes.
-                    None if !input_live => Row::starting(),
-                    None => {
-                        let tasks = self.task_count();
-                        let keymap = self.keymap.lock().unwrap();
-                        let mut chips: Vec<String> = Vec::new();
-                        // #295 gap 4: name the task-list key only when there IS a list to open.
-                        // Advertising a key that does nothing is the dead-key class the status row
-                        // bans (#145/T-50), and a session that never uses `TodoWrite` must render
-                        // exactly the footer it rendered before this change.
-                        if tasks > 0 {
-                            let bound = keymap.composer_binding(ComposerKey::ToggleTaskList);
-                            if let Some(key) = bound {
-                                chips.push(format!("{} tasks", key.label()));
-                            }
-                        }
-                        // #295 gap 2b: and name the background-task key only when something is
-                        // actually detached. Same rule as above — a session with nothing in the
-                        // background must render exactly the footer it rendered before this
-                        // change, and must never advertise a key that opens nothing.
-                        if self.background_task_count() > 0 {
-                            let bound = keymap.composer_binding(ComposerKey::ToggleBackgroundTasks);
-                            if let Some(key) = bound {
-                                chips.push(format!("{} bg", key.label()));
-                            }
-                        }
-                        let base = keymap.composer_hints();
-                        drop(keymap);
-                        // #295 U4: when the composer had no room for its badge, the footer names
-                        // the mode instead — the one row that can always spare the words. Pushed
-                        // as a chip so `fit_footer` protects it from clipping: the mode is state,
-                        // the hints are optional copy. In the ordinary case (badge drawn) this
-                        // adds nothing, so every pinned idle frame is byte-identical.
-                        if !badge_here {
-                            chips.push(mode);
-                        }
-                        // The monitor / detached-child counts are appended to this same row after
-                        // the match, so the hints must leave room for them. Their width is measured
-                        // from the row that actually carries them — building it with empty hints —
-                        // rather than re-spelling their format here, so the two can never drift.
-                        // #617: the labels are part of what that row draws, so they are
-                        // measured too. Reserving only the counts left room for `1 monitor` and
-                        // then drew `1 monitor (POLL-CI-617)` over the hint text, pushing the
-                        // label past the edge — the very label the row exists to show.
-                        let suffix = Row::idle("")
-                            .with_monitors(monitors)
-                            .with_monitor_labels(monitor_labels.clone())
-                            .with_background_tasks(background_tasks);
-                        let reserved: usize = suffix
-                            .segments()
-                            .iter()
-                            .map(|s| s.text.chars().count())
-                            .sum();
-                        let width = (chunks[7].width as usize).saturating_sub(reserved);
-                        Row::idle(&fit_footer(&base, &chips, width))
-                    }
-                };
-                row_spans(
-                    &row.with_monitors(monitors)
-                        .with_monitor_labels(monitor_labels)
-                        .with_background_tasks(background_tasks),
-                    &theme,
-                )
-            };
             // #685: a notice that landed MID-TURN rides the live row, dimmed and ahead of the
             // spinner, so a background report is visible while the turn still runs instead of
             // only after it ends. Gated on the working row, so every idle frame — and every
@@ -6105,22 +6342,21 @@ impl<B: Backend> TuiUi<B> {
                 .unwrap()
                 .clone()
                 .filter(|_| working.is_some());
-            let spans = match live {
-                None => spans,
-                Some(note) => {
-                    let width = chunks[7].width as usize;
-                    let text: String = format!("{note} \u{b7} ")
-                        .chars()
-                        .take(width.saturating_sub(1))
-                        .collect();
-                    let mut merged = vec![Span::styled(
-                        text,
-                        Style::default().fg(theme.resolve(Token::DimDetail)),
-                    )];
-                    merged.extend(spans);
-                    merged
-                }
-            };
+            // #771: the whole line build lives in `identity_spans` — same precedence, same
+            // measure-the-row-you-draw rule (the suffix it reserves for IS the suffix it returns),
+            // so the two-line path cannot drift from the one-line one. The mid-turn notice is passed
+            // IN so the single `…` budget covers it too.
+            let spans = self.identity_spans(
+                &theme,
+                &status,
+                working,
+                copy_hint,
+                input_live,
+                live,
+                &mode,
+                badge_here,
+                bar_rows[0].width,
+            );
             // #738: the `irc` bar is a colour block, so the band is painted as the paragraph's
             // own background rather than per span — an unfilled tail stays blue instead of
             // showing the terminal's default behind a half-width row.
@@ -6130,7 +6366,36 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 bar
             };
-            f.render_widget(bar, chunks[7]);
+            f.render_widget(bar, bar_rows[0]);
+            // #771: line 2 — the context row, drawn only when the bar has a second row to spend.
+            // It is fitted by the caller (`context_line` measures the very string it returns) and
+            // trimmed again to the row here, so the line can never bleed past the frame. Under
+            // `irc` it takes the same full-width band as line 1: a half-width second row under a
+            // coloured first one would show the terminal's background on the tail.
+            if let Some(line) = bar_rows.get(1) {
+                if line.height > 0 {
+                    if let Some(text) = self.context_line(line.width as usize) {
+                        let ctx = Paragraph::new(Line::from(Span::styled(
+                            text,
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        )));
+                        let ctx = if theme.is_irc() {
+                            ctx.style(Style::default().bg(theme.resolve(Token::StatusBarBg)))
+                        } else {
+                            ctx
+                        };
+                        f.render_widget(ctx, *line);
+                    } else if theme.is_irc() {
+                        // An empty context row still carries the band, or the bar would end in a
+                        // bare terminal-coloured gap under a coloured line 1.
+                        f.render_widget(
+                            Paragraph::new(Line::from(""))
+                                .style(Style::default().bg(theme.resolve(Token::StatusBarBg))),
+                            *line,
+                        );
+                    }
+                }
+            }
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -6501,6 +6766,104 @@ fn fit_hints(hints: &str, width: usize) -> String {
         return hints.chars().take(budget).collect();
     }
     out.push('\u{2026}');
+    out
+}
+
+/// Fit one free-form line to `width`, cutting at a ` · ` separator with a `…`, else at a grace of
+/// 12 cells past the budget (a word), else hard (#771, the context line).
+///
+/// [`fit_hints`] splits on nothing but the separator because a hint is a unit that means nothing
+/// half-written. A notice or a tip is prose: dropping all of it the moment it passes the edge
+/// would show a lone `…` for a long notice, so the graceful word cut is tried first.
+fn fit_line(line: &str, width: usize) -> String {
+    if line.chars().count() <= width {
+        return line.to_string();
+    }
+    let budget = width.saturating_sub(1);
+    // Take whole ` · `-separated entries while they fit. Recorded as a CHAR count so the slice
+    // below is taken by chars, never bytes (a whole entry can be multi-byte: `·` alone is two).
+    let mut keep_chars = 0;
+    for (i, part) in line.split(" \u{b7} ").enumerate() {
+        let sep = if i == 0 { 0 } else { 3 };
+        let next = keep_chars + sep + part.chars().count();
+        if next > budget {
+            break;
+        }
+        keep_chars = next;
+    }
+    if keep_chars > 0 {
+        let head: String = line.chars().take(keep_chars).collect();
+        let head = head.trim_end().trim_end_matches('\u{b7}').trim_end();
+        if !head.is_empty() {
+            return format!("{head}\u{2026}");
+        }
+    }
+    // No whole entry fits: take the word past the budget, then hard-cut if that is still past it.
+    let take = budget.saturating_add(12).min(line.chars().count());
+    let head: String = line.chars().take(take).collect();
+    match head.rfind(' ') {
+        Some(i) if i > 0 => format!("{}\u{2026}", head[..i].trim_end()),
+        _ => format!("{}\u{2026}", head.trim_end()),
+    }
+}
+
+/// Fit rendered `spans` to `width` cells (#771). Measuring a line and then drawing a longer one is
+/// the #617 defect one step out; this trims the spans that are actually drawn.
+///
+/// Spans are kept whole where they fit and the first that overflows is cut — the row's own order
+/// puts the monitor/background suffix last, so it is the last thing lost. `ellipsis` is only added
+/// on the two-line path: the single-line row keeps its exact historical clipping (ratatui's own
+/// truncation at the edge), so `ui.status_lines=1` frames cannot move.
+fn fit_spans(spans: Vec<Span<'static>>, width: usize, ellipsis: bool) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= width {
+        return spans;
+    }
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+    let mut used = 0;
+    for span in spans {
+        let len = span.content.chars().count();
+        // One cell of headroom for the ellipsis itself, so the cut result never overflows.
+        let room = if ellipsis {
+            width.saturating_sub(used).saturating_sub(1)
+        } else {
+            width.saturating_sub(used)
+        };
+        if len <= room {
+            used += len;
+            out.push(span);
+            continue;
+        }
+        let head: String = span.content.chars().take(room).collect();
+        if !head.is_empty() {
+            out.push(Span::styled(head, span.style));
+        }
+        break;
+    }
+    if ellipsis {
+        // Drop the ` · ` a cut leaves dangling, then mark the truncation. Popped by INDEX: an
+        // `out.last_mut()` borrow cannot coexist with the `out.pop()`/`out.len()` the search needs.
+        while out.len() > 1
+            && out.last().is_some_and(|s| {
+                s.content
+                    .trim_end()
+                    .trim_end_matches('\u{b7}')
+                    .trim_end()
+                    .is_empty()
+            })
+        {
+            out.pop();
+        }
+        if let Some(last) = out.last_mut() {
+            let trimmed = last
+                .content
+                .trim_end()
+                .trim_end_matches('\u{b7}')
+                .trim_end()
+                .to_string();
+            last.content = format!("{trimmed}\u{2026}").into();
+        }
+    }
     out
 }
 

@@ -726,6 +726,9 @@ pub struct Keymap {
     /// click, and every `Key` carries modifiers that a terminal reports inconsistently across
     /// `crossterm` releases for a wheel event. A separate row type keeps the two seams honest.
     pointer: Vec<(PointerKind, PointerAction)>,
+    /// #771: whether [`Keymap::context_hints`] is non-empty. Off on the default single-line
+    /// footer, so a one-line session never renders a string it does not draw.
+    context_hints: bool,
 }
 
 /// What a pointer event IS, independent of any button (#289, T-48).
@@ -896,6 +899,7 @@ impl Keymap {
                 (PointerKind::Drag, PointerAction::Drag),
                 (PointerKind::Release, PointerAction::Release),
             ],
+            context_hints: false,
         }
     }
 
@@ -1144,6 +1148,60 @@ impl Keymap {
             .iter()
             .find(|(_, action)| *action == ComposerKey::Interrupt)
             .map(|(key, _)| format!("{} to interrupt", key.label()))
+    }
+
+    /// The **context** hint line — the second status line of `ui.status_lines=2` (#771).
+    ///
+    /// Deliberate counterpart to [`Self::composer_hints`]. That method is the fixed-form line the
+    /// single-line footer draws and must stay byte-identical for every existing frame, so its
+    /// wording (abbreviated nouns, `⇥/⌥↵ newline`, …) is frozen. This one is the roomier surface
+    /// the opt-in second line buys: the operator who asked for two lines is the one who can afford
+    /// to be told what `shift+down` actually does, so the nouns are spelled out.
+    ///
+    /// Derived **entirely from the live table** (T-50): every entry reads its own chord through
+    /// [`Self::composer_binding`], so a rebind advertises the new key and an unbound action drops
+    /// out — the dead-key ban (#145) holds by construction. Ordering follows likely need:
+    /// navigation to a live view, then the views a session may earn, then the turn's own controls,
+    /// then the incidental ones.
+    ///
+    /// Empty unless [`Self::set_context_hints`] was called, so a single-line session never renders
+    /// a string it does not draw.
+    #[must_use]
+    pub fn context_hints(&self) -> String {
+        if !self.context_hints {
+            return String::new();
+        }
+        // (action, label). `Submit` is absent (Enter is discoverable on the composer) and
+        // `ToggleAgentDetail` too (`ctrl+p` is a second view of something already labelled).
+        const HINTS: &[(ComposerKey, &str)] = &[
+            (ComposerKey::NextAgent, "watch agent"),
+            (ComposerKey::ToggleTaskList, "tasks"),
+            (ComposerKey::ToggleBackgroundTasks, "bg"),
+            (ComposerKey::ToggleTranscript, "transcript"),
+            (ComposerKey::ToggleThinking, "thinking"),
+            (ComposerKey::CycleMode, "mode"),
+            (ComposerKey::Complete, "complete"),
+            (ComposerKey::Interrupt, "interrupt"),
+            (ComposerKey::InterruptExit, "cancel"),
+            (ComposerKey::ExitIfEmpty, "exit"),
+            (ComposerKey::StopAgents, "stop agents"),
+            (ComposerKey::PasteImage, "paste image"),
+            (ComposerKey::Redraw, "redraw"),
+        ];
+        let mut parts: Vec<String> = Vec::with_capacity(HINTS.len());
+        for (action, label) in HINTS {
+            if let Some(key) = self.composer_binding(*action) {
+                parts.push(format!("{} {label}", key.label()));
+            }
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    /// Opt into the context view (`ui.status_lines=2`, #771). Set once at launch; the footer reads
+    /// [`Self::context_hints`] only on the two-line path, so this switch never changes a one-line
+    /// frame.
+    pub fn set_context_hints(&mut self, on: bool) {
+        self.context_hints = on;
     }
 }
 
@@ -1625,6 +1683,35 @@ mod tests {
             .apply_composer_override("interrupt", None)
             .expect("unbind interrupt");
         assert_eq!(keymap.interrupt_hint(), None);
+    }
+
+    /// #771: the context hint line is derived from the live table, exactly like the single-line
+    /// hints — a rebind renames it, an unbind drops it, and the switch keeps it empty on the
+    /// default one-line footer so nothing an existing frame draws moves.
+    #[test]
+    fn context_hints_name_the_live_keys_and_stay_empty_until_asked() {
+        let mut keymap = Keymap::defaults();
+        assert_eq!(keymap.context_hints(), "", "off by default");
+        keymap.set_context_hints(true);
+        let hints = keymap.context_hints();
+        assert!(
+            hints.contains("shift+\u{2193} watch agent"),
+            "the agent-view hint must name its live key: {hints:?}"
+        );
+        assert!(hints.contains("^T tasks"), "{hints:?}");
+        assert!(hints.contains("esc interrupt"), "{hints:?}");
+        // A rebound key is advertised under its new chord, and an unbound action disappears.
+        keymap
+            .apply_composer_override("toggle-task-list", Some("ctrl+y"))
+            .expect("rebind the task list");
+        assert!(keymap.context_hints().contains("^Y tasks"));
+        assert!(!keymap.context_hints().contains("^T tasks"));
+        keymap
+            .apply_composer_override("next-agent", None)
+            .expect("unbind the agent view");
+        assert!(!keymap.context_hints().contains("watch agent"));
+        // Every entry reads a live binding, so nothing here can advertise a dead key.
+        assert!(!keymap.context_hints().is_empty());
     }
 
     /// T-49: dialog actions are overridable through the same table.
