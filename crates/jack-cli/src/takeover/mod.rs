@@ -11,6 +11,7 @@
 //! stdout; diagnostics go to stderr; `1` means the action failed or a write was refused, and leaves
 //! stdout empty.
 
+pub mod adopt;
 pub mod config_import;
 pub mod ident;
 pub mod plugins;
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 
 use self::config_import::Scope;
-use self::report::{Action, Report};
+use self::report::{Action, Layer, Report};
 
 /// `jack takeover` — import work from an upstream CLI installation.
 ///
@@ -713,12 +714,59 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
             )
         }
     };
-    let report = match config_import::run(&root.path, &home, &cwd, scope, args.dry_run, args.force)
+    let mut report =
+        match config_import::run(&root.path, &home, &cwd, scope, args.dry_run, args.force) {
+            Ok(report) => report,
+            Err(e) => return fail(&e, streams),
+        };
+
+    // #759: the copy lands the source bytes; this pass makes them a Jack install. It runs AFTER the
+    // copy because it edits what the copy wrote, and BEFORE the report is rendered so its rows sort
+    // into the same grouped list the operator already reads.
+    let src_project = config_import::project_source_root(&cwd);
+    let mut targets: Vec<(PathBuf, Layer)> = Vec::new();
+    if scope.global() {
+        targets.push((home.clone(), Layer::User));
+    }
+    // The project destination is the SAME directory as the config home when the run happens in
+    // `$HOME`; the copy skips that case, so this pass must skip it too or every project-layer row
+    // would appear twice.
+    if scope.project() && src_project.is_some() && cwd.join(jack_config::PROJECT_SETTINGS_DIR) != home
     {
-        Ok(report) => report,
-        Err(e) => return fail(&e, streams),
+        targets.push((cwd.join(jack_config::PROJECT_SETTINGS_DIR), Layer::Project));
+    }
+    // A library clash is a finding about the operator's tree, not a reason to lose the whole run's
+    // report, so an adoption error is reported and the copy's rows still print.
+    let snapshot = match adopt::run(
+        &root.path,
+        src_project.as_deref(),
+        &home,
+        &cwd,
+        &targets,
+        args.dry_run,
+        args.force,
+    ) {
+        Ok(adoption) => {
+            // Read the snapshot BEFORE absorbing: `absorb` consumes the pass to move its rows into
+            // the run's report, so taking the field afterwards asks for a moved value.
+            let snapshot = adoption.snapshot.clone();
+            adoption.absorb(&mut report);
+            snapshot
+        }
+        Err(e) => {
+            streams.err(&format!("takeover: adoption pass did not complete: {e}"));
+            None
+        }
     };
     let outcome = emit(&report, args.dry_run, streams);
+    if let Some(snap) = snapshot {
+        // stderr, not a report row: a snapshot exists only on a real run, and a stdout row would
+        // make the dry and real reports differ in length (spec §11.1(3)).
+        streams.err(&format!(
+            "takeover: adopted files snapshotted to {}",
+            snap.display()
+        ));
+    }
     // #739: the report says what was COPIED; the operator still cannot see what that becomes once
     // the loaders read it — a skill imported as `user` is only user-wide if the user layer is the
     // one that wins it. So a successful real import in the SESSION ends with the same per-source
