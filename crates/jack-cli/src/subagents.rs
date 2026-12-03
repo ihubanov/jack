@@ -110,6 +110,16 @@ impl Provider for SharedProvider {
     ) -> Result<EventStream, ProviderError> {
         self.0.stream_attempt_with(request, attempt, options)
     }
+
+    // #661: the wire's own answer about whether it can honour a per-call effort hint. A wrapper
+    // that inherits the trait's `false` default makes `think_policy::capped_effort` answer `None`
+    // on EVERY round, so the per-step budget is decided correctly and then never emitted — the
+    // identical silent failure the two blocks above document, one seam over. Every shipped `-p`
+    // and TUI turn goes through this wrapper, so without this forward
+    // `JACK_THINK_POLICY=budget` sends the uncapped body in production while its unit tests pass.
+    fn accepts_effort(&self) -> bool {
+        self.0.accepts_effort()
+    }
 }
 
 /// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
@@ -3032,6 +3042,52 @@ mod tests {
             recorder.0.load(Ordering::SeqCst),
             "the wrapper must carry the per-call knobs to the inner provider, never fall back to \
              `stream` — a dropped `thinking=disabled` makes every directive call answer empty"
+        );
+    }
+
+    /// #661: the wrapper must forward `accepts_effort`, the wire's own answer about whether it can
+    /// honour a per-call effort hint.
+    ///
+    /// This is the third instance of the same silent-wrapper failure in this file, and the quietest
+    /// of the three: the trait default is `false`, so a wrapper that omits the forward reports every
+    /// wire as incapable. `think_policy::capped_effort` then answers `None` on every round — the
+    /// per-step budget is classified correctly, the decision is right, and nothing is ever emitted.
+    /// The run looks like the switch did nothing rather than like a wiring bug.
+    ///
+    /// Found exactly that way on jetson-agx-orin: `think_budget_661`'s cap arm sent
+    /// `[Some("high"), Some("high")]` on both rounds with the classifier's own tests green.
+    #[test]
+    fn shared_provider_forwards_accepts_effort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Capable(AtomicBool);
+
+        impl Provider for Capable {
+            fn name(&self) -> &str {
+                "capable"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                Err(ProviderError::Transport("not used".into()))
+            }
+            fn accepts_effort(&self) -> bool {
+                self.0.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let inner = Arc::new(Capable(AtomicBool::new(false)));
+        let shared = shared_provider(inner.clone());
+        assert!(
+            shared.accepts_effort(),
+            "the wrapper must report the inner wire's capability; the trait default `false` makes \
+             `capped_effort` answer `None` on every round and the per-step budget inert"
+        );
+        assert!(
+            inner.0.load(Ordering::SeqCst),
+            "the wrapper must ASK the inner provider rather than answer `true` itself"
         );
     }
 

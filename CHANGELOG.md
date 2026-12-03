@@ -41,6 +41,18 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   the saving is the reasoning share of those rounds, and only the bench can say what survives the
   pass-rate check. An unrecognised value is ignored with a warning rather than silently switching
   reasoning off across a run.
+- **A per-step reasoning budget caps the rounds that do not need to think hard
+  (`JACK_THINK_POLICY=budget`, #661).** A second mode on the same switch, using the same round
+  classifier as `adaptive`: the first round, a round after a failed tool call, a round after a plan
+  and a round after a user or meta message all keep the session's full budget, while a plain
+  continuation — one successful tool result and nothing else — is sent with a lower per-call effort
+  hint instead of reasoning being switched off. Unset, nothing changes; an unrecognised value is
+  warned about and ignored. The cap is `low` by default, the one rung measured (496 → 355 completion
+  tokens on a rewrite-shaped prompt) and the same vocabulary `--effort` uses; a deployment that wants
+  a different rung declares `JACK_THINK_BUDGET_EFFORT` (`low`, `medium`, `high`, `max`, with the
+  wire's `xhigh` accepted as `max`). An unrecognised cap warns and keeps `low` rather than sending a
+  level nobody measured. A wire that cannot honour a per-call effort is sent today's request
+  unchanged, so on such a provider `budget` states nothing rather than inventing a field.
 
 - **`jack --version` now names the build, not just the version (#687).** It prints
   `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from

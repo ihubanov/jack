@@ -58,7 +58,12 @@ ROOT = HERE.parents[2]
 #: a live turn per trial, #680 spends none at all (`--dump-tools --json`), and #606 deliberately
 #: WASTES its clock with `sleep 10` to reach the 2/3 fire point. A queue that ran #606 first would
 #: leave the endpoint warm and busy for the two sets that read latency.
-QUEUE: tuple[str, ...] = ("640", "680", "680-maxout", "680-think", "606", "592")
+#:
+#: `661-budget` sits beside the two #680 lever cells for the same cost reason: it spends ONE real
+#: `-p` turn per trial against `wire_gateway.py`'s scripted server, so a process and a transport but
+#: no model token. Like them it must run BEFORE #606, whose `sleep 10` would otherwise leave the
+#: endpoint warm for a set that never touches it.
+QUEUE: tuple[str, ...] = ("640", "680", "680-maxout", "680-think", "661-budget", "606", "592")
 
 #: Sets the queue expects but that are not defined yet. Named rather than merely absent so that
 #: "the architect has not landed it" is a recorded decision and not an oversight, and so

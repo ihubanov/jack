@@ -199,12 +199,18 @@ pub struct AgentConfig {
     /// run may cost is a deployment's decision, and the count is the RUN's, not a constant.
     /// [`crate::malformed::MalformedSettings::default`] keeps the shipped value.
     pub malformed: crate::malformed::MalformedSettings,
-    /// The per-round thinking policy (#680 Lever B), from `JACK_THINK_POLICY`.
+    /// The per-round thinking policy (#680 Lever B, #661), from `JACK_THINK_POLICY`.
     ///
     /// Default [`crate::think_policy::ThinkPolicy::Off`]: the loop states no per-round thinking
     /// mode, so every request is exactly what it was before the policy existed. `Adaptive` turns
     /// hidden reasoning off on the one round class it was measured on — a plain continuation after
-    /// a single successful tool result — and inherits the session's mode everywhere else.
+    /// a single successful tool result — and inherits the session's mode everywhere else. `Budget`
+    /// (#661) keeps every round's session thinking mode and instead **caps** that same round class
+    /// with a per-call effort hint; every other round states nothing.
+    ///
+    /// The cap level travels INSIDE [`crate::think_policy::ThinkPolicy::Budget`], resolved once per
+    /// run from `JACK_THINK_BUDGET_EFFORT`, so the policy and the level it applies cannot disagree
+    /// and there is no second field a caller could set without the first.
     pub think_policy: crate::think_policy::ThinkPolicy,
 }
 
@@ -7681,9 +7687,32 @@ impl Agent {
             crate::think_policy::ThinkPolicy::Adaptive => {
                 (!crate::think_policy::wants_thinking(&request.messages)).then_some("disabled")
             }
+            // #661: `budget` NEVER silences a round — every round keeps the session's thinking
+            // mode, so `thinking` is `None` here without exception. The cap rides the per-call
+            // effort hint instead, and only on the classifier's ONE false answer: a plain
+            // continuation after a single successful tool result. On every other round (the first,
+            // after a failure, after a plan, after a user/meta message) `effort` stays `None`, so
+            // the session's own effort stands and the request is byte-identical to the shipped
+            // path. Same `request.messages` argument as above: classify what is SENT. The carried
+            // level is ignored HERE because this arm answers the thinking mode, not the effort.
+            crate::think_policy::ThinkPolicy::Budget(_) => None,
+        };
+        // #661: the measured lever, guarded on the wire that can honour it. `capped_effort` is the
+        // named predicate rather than an inline `&&` so the two halves — "this is the routine
+        // round" and "this wire accepts the hint" — are stated where their test can read them. The
+        // cap itself is the level the run resolved ONCE (`JACK_THINK_BUDGET_EFFORT`, default `low`)
+        // and carries in the policy, not a second value that could drift from it.
+        let effort = match self.config.think_policy {
+            crate::think_policy::ThinkPolicy::Budget(cap) => crate::think_policy::capped_effort(
+                !crate::think_policy::wants_thinking(&request.messages),
+                self.provider.accepts_effort(),
+                cap,
+            ),
+            _ => None,
         };
         let options = CallOptions {
             thinking: think_mode,
+            effort,
             ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {

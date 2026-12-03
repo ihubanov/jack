@@ -191,6 +191,11 @@ def render(
                       "above b2-control's slowest USEFUL call",
         "680-think": "the per-round thinking policy (#680 lever B), OFF vs adaptive -- thinking "
                      "off only on a plain continuation round",
+        # #661's cell, and the note has to carry one extra fact the other two do not: the mode it
+        # arms is not a value the shipped product accepts yet, so a reader of this yaml who saw
+        # nothing on the wire would otherwise read a broken switch rather than an unlanded one.
+        "661-budget": "the per-step reasoning budget (#661), OFF vs JACK_THINK_POLICY=budget -- "
+                      "a capped effort hint on a routine continuation round only",
         # #606 is the one set whose treatment is not only the env key: `budget_pressure` needs a
         # DECLARED ceiling, and `--timeout` is the only thing that declares one. Both arms carry it
         # (smoke.py adds it for this set alone), so the pair still differs by the switch alone --

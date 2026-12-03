@@ -20,6 +20,9 @@ use crate::MutexExt;
 pub struct StubProvider {
     name: String,
     quirks: Quirks,
+    /// Whether this stub reports that its wire accepts a per-call effort hint (#661). Default
+    /// `false`, the trait's own default, so every existing test keeps the wire it always had.
+    accepts_effort: bool,
     scripts: Mutex<VecDeque<Vec<Result<Event, ProviderError>>>>,
     requests: Mutex<Vec<Request>>,
     /// The per-call knobs each call stated (#680 Lever B), in call order — the same index as
@@ -33,10 +36,22 @@ impl StubProvider {
         Self {
             name: "stub".into(),
             quirks,
+            accepts_effort: false,
             scripts: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             call_options: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A stub that reports its wire **accepts** a per-call effort hint (#661).
+    ///
+    /// The trait default is `false`, so a stub is a wire that can honour nothing until a test says
+    /// otherwise — which is exactly what makes the two arms of [`Provider::accepts_effort`]
+    /// assertable without a socket.
+    #[must_use]
+    pub fn with_accepts_effort(mut self) -> Self {
+        self.accepts_effort = true;
+        self
     }
 
     /// Queue one turn from a list of events (each delivered as `Ok`).
@@ -74,6 +89,12 @@ impl Provider for StubProvider {
 
     fn quirks(&self) -> Quirks {
         self.quirks
+    }
+
+    /// #661: the stub's wire accepts a per-call effort when a test asked it to. Default `false`,
+    /// the trait's own answer, so no existing test changes shape.
+    fn accepts_effort(&self) -> bool {
+        self.accepts_effort
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
@@ -133,6 +154,12 @@ impl Provider for SharedStub {
 
     fn quirks(&self) -> Quirks {
         self.0.quirks()
+    }
+
+    /// #661: forwarded, like the two below — a wrapper that answered the trait default would make
+    /// the effort arm read as "wire cannot honour it" on every test holding a `SharedStub`.
+    fn accepts_effort(&self) -> bool {
+        self.0.accepts_effort()
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {

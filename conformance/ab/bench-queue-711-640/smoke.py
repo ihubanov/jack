@@ -208,6 +208,17 @@ PROMPTS: dict[str, str] = {
     "680-think": (
         "Use the Bash tool to run `echo smoke`, then reply DONE with one line saying it ran."
     ),
+    # `#661-budget` is never answered by a model either: `wire_gateway.py` scripts both turns, so
+    # this text reaches a server that does not read it. The entry exists because the selftest
+    # asserts every set in `arms.ARMS` has a prompt, and it records what a trial WOULD say.
+    #
+    # The requirement is exactly the one `680-think` carries, and for the same structural reason:
+    # the capped round is a CONTINUATION -- the round after ONE SUCCESSFUL single-call tool result
+    # -- so the turn must ask for a tool call. A run that calls nothing never sends a second round,
+    # and the gate would then read "the policy had no round to act on" on a perfectly armed arm.
+    "661-budget": (
+        "Use the Bash tool to run `echo smoke`, then reply DONE with one line saying it ran."
+    ),
     # `#606`'s prompt deliberately WASTES the run's clock, and that is the requirement rather than a
     # shortcut. Mechanism B fires only when all three hold at once: past 2/3 of a declared ceiling,
     # evidence has NOT risen, and the provider is answering. So a trial of this set must (a) declare
@@ -1035,13 +1046,21 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
         CONTINUATION while the FIRST round stays enabled. The second half is the whole mechanism:
         a build that disabled thinking unconditionally would satisfy "a disabled round exists" and
         is exactly the behaviour the policy exists to avoid.
+      * `661-budget` -- the same shape as `680-think`, one field over. The control carries NO capped
+        round at all, and the armed arm carries `output_config.effort: "low"` on a CONTINUATION
+        while the FIRST round carries no cap. The second half is again the whole mechanism: a build
+        that capped unconditionally would satisfy "a capped round exists" and is precisely the
+        behaviour the switch exists to avoid.
 
     Only TURN requests are judged (`_is_turn_request`). Every side call -- the reasoning agent's
     directive and decision calls, the verifier, the planner, a hook prompt -- states `tools: []`
     and its own budget, and the reasoning ones state `thinking: disabled` from the CALLER. Judged
     as rounds they answer both levers wrongly in both directions, silently: a side call is a
     disabled request with the policy absent, and it carries a `max_tokens` nobody configured.
-    Neither switch was ever a statement about a side call.
+    Neither switch was ever a statement about a side call. `661-budget` has the same hazard on the
+    other field: a side call states its OWN per-call effort (`CallOptions::side_with_effort`), so a
+    sub-call is a capped body no matter what `JACK_THINK_POLICY` says, and reading it as a round
+    would red the control for a cap the switch never sent.
     """
     failures: list[str] = []
 
@@ -1055,6 +1074,9 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
     print()
     if set_name == "680-maxout":
         header = (f"{'arm':<8} {'turns':>7} {'side':>6} {'distinct max_tokens':>22}")
+    elif set_name == "661-budget":
+        header = (f"{'arm':<8} {'turns':>7} {'side':>6} {'continuations':>14} "
+                  f"{'capped rounds':>16}")
     else:
         header = (f"{'arm':<8} {'turns':>7} {'side':>6} {'continuations':>14} "
                   f"{'disabled rounds':>16}")
@@ -1065,6 +1087,10 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
         if set_name == "680-maxout":
             caps = sorted({b.get("max_tokens") for b in got})
             print(f"{arm:<8} {len(got):>7} {side_calls[arm]:>6} {str(caps):>22}")
+        elif set_name == "661-budget":
+            conts = sum(1 for b in got if _is_continuation(b))
+            capped = sum(1 for b in got if b.get("output_config") == arms.CAPPED_OUTPUT_CONFIG)
+            print(f"{arm:<8} {len(got):>7} {side_calls[arm]:>6} {conts:>14} {capped:>16}")
         else:
             conts = sum(1 for b in got if _is_continuation(b))
             dis = sum(1 for b in got if b.get("thinking") == arms.THINKING_DISABLED)
@@ -1133,6 +1159,50 @@ def _judge_wire(set_name: str, arm_names: list[str], bodies: dict[str, list[dict
                     f"the configured {want} nor the documented retry raise {_retry_cap(want)} -- an "
                     f"unexplained value is not a measurement of the switch"
                 )
+    elif set_name == "661-budget":
+        # 2. The control must carry NO capped round at all -- the off path is the shipped body,
+        #    byte for byte, and that is an ASSERTION rather than an assumption. Without this half a
+        #    switch that leaked through the default would pass for the right reason on the wrong
+        #    arm, which is exactly the inert-A/B shape this directory exists to catch.
+        for arm in off_arms:
+            capped = [b for b in turns[arm] if b.get("output_config") == arms.CAPPED_OUTPUT_CONFIG]
+            if capped:
+                failures.append(
+                    f"arm {arm} (OFF): {len(capped)} request(s) carry "
+                    f"output_config={arms.CAPPED_OUTPUT_CONFIG} with the switch absent -- the off "
+                    f"path must be the shipped behaviour, byte for byte"
+                )
+        # 3. The armed arm must cap a CONTINUATION, and ONLY there. Read from `turns`, never
+        #    `bodies`, for the reason the think branch above states: a side call states its own
+        #    per-call effort, so it is a capped body whatever the policy says.
+        for arm in on_arms:
+            conts = [b for b in turns[arm] if _is_continuation(b)]
+            if not conts:
+                failures.append(
+                    f"arm {arm} (BUDGET): no continuation request was sent, so the policy had no "
+                    f"round to act on -- the scripted turn must call a tool before it answers"
+                )
+                continue
+            if not any(b.get("output_config") == arms.CAPPED_OUTPUT_CONFIG for b in conts):
+                failures.append(
+                    f"arm {arm} (BUDGET): not one of {len(conts)} continuation round(s) carries "
+                    f"output_config={arms.CAPPED_OUTPUT_CONFIG} -- {arms.THINK_POLICY_SWITCH}="
+                    f"{arms.THINK_POLICY_BUDGET_MODE} did not reach the wire"
+                )
+            # The negative half, and the whole mechanism: a build that capped UNCONDITIONALLY
+            # satisfies "a capped round exists" above while being precisely the behaviour the
+            # switch exists to avoid. So the first round is asserted uncapped, by name.
+            firsts = [b for b in turns[arm] if not _is_continuation(b)]
+            for body in firsts:
+                if body.get("output_config") == arms.CAPPED_OUTPUT_CONFIG:
+                    failures.append(
+                        f"arm {arm} (BUDGET): the FIRST round carries "
+                        f"output_config={arms.CAPPED_OUTPUT_CONFIG}. The budget is a PER-STEP cap "
+                        f"on a routine continuation -- a build that caps the first round (or every "
+                        f"round) has become an unconditional cap, which is the behaviour this "
+                        f"switch exists to avoid, not the policy it arms"
+                    )
+                    break
     else:
         # 2. The control must carry no disabled round at all.
         for arm in off_arms:
@@ -1906,7 +1976,7 @@ def _selftest() -> int:
     # so every case below would silently become "no turn request".
     roster = [{"name": "Bash", "description": "run a command", "input_schema": {}}]
 
-    def wire_body(max_tokens=32000, thinking=None, tool_result=False):
+    def wire_body(max_tokens=32000, thinking=None, tool_result=False, output_config=None):
         """One recorded TURN body, in the shape the wire actually sends."""
         messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         if tool_result:
@@ -1921,6 +1991,8 @@ def _selftest() -> int:
         body = {"max_tokens": max_tokens, "messages": messages, "tools": roster}
         if thinking is not None:
             body["thinking"] = thinking
+        if output_config is not None:
+            body["output_config"] = output_config
         return body
 
     def side_body(max_tokens=32, thinking=arms.THINKING_DISABLED):
@@ -1974,6 +2046,40 @@ def _selftest() -> int:
            _judge_wire("680-think", ["off", "on"], {"off": [first, cont_off], "on": [first, cont_off]}), 3)
     expect("680-think unmeasured (no continuation sent)",
            _judge_wire("680-think", ["off", "on"], {"off": [first], "on": [first]}), 3)
+
+    # --- #661-budget: the per-step reasoning budget, in both directions --------------------------
+    # Built from the same `wire_body`, one field over: the cap is `output_config.effort`, not
+    # `thinking`, and the case list is deliberately the think list transposed -- including the
+    # negative half, which is the mechanism. All five must be green with no binary and no model.
+    cont_capped = wire_body(tool_result=True, output_config=arms.CAPPED_OUTPUT_CONFIG)
+    first_capped = wire_body(output_config=arms.CAPPED_OUTPUT_CONFIG)
+    # The session's OWN effort level, seen on a shipped build: `--effort` defaults to `high`
+    # (crates/jack-cli/src/main.rs, `DEFAULT_EFFORT`) and rides `output_config.effort` too. A capped
+    # round must be the low cap and not that, or the control's body and the treatment's would be
+    # the same object and the pair would measure nothing.
+    session_effort = wire_body(tool_result=True, output_config={"effort": "high"})
+
+    expect("661-budget active (capped on the continuation only)",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first, cont], "budget": [first, cont_capped]}), 0)
+    expect("661-budget inert (the continuation stays uncapped)",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first, cont], "budget": [first, cont]}), 3)
+    expect("661-budget unconditional cap (the FIRST round capped too)",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first, cont], "budget": [first_capped, cont_capped]}), 3)
+    expect("661-budget leaking (the control already capped)",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first, cont_capped], "budget": [first, cont_capped]}), 3)
+    expect("661-budget unmeasured (no continuation sent)",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first], "budget": [first]}), 3)
+    # A session effort level is NOT the cap. The capped arm's continuation here carries `high`,
+    # which is what a shipped build sends when nothing caps it -- so this must read INERT, not
+    # ACTIVE, and the comparison is why the marker is a whole VALUE.
+    expect("661-budget reads the session level as NOT the cap",
+           _judge_wire("661-budget", ["off", "budget"],
+                       {"off": [first, cont], "budget": [first, session_effort]}), 3)
 
     # The SIDE-CALL seam. Every real run of these cells sends the agent's own sub-calls on the
     # same connection as its turns: the reasoning directive call is `tools: []`, carries
