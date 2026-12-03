@@ -134,9 +134,7 @@ fn failing_tool_round(call_id: &str) -> String {
 ///
 /// Returns the base URL and the bodies — the bodies are the whole point of the wire seam, since the
 /// per-step budget is only provable from what the process actually sent.
-fn serve_gateway(
-    script: Script,
-) -> (String, Arc<Mutex<Vec<String>>>) {
+fn serve_gateway(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let n = Arc::new(AtomicUsize::new(0));
@@ -332,12 +330,7 @@ struct Ran {
 /// 0 on its own. `--messaging-socket-path` points outside the scratch home because the peer socket
 /// is per-PID by default and two held arms in one binary would otherwise fight for it (and because
 /// the path is capped at `SUN_LEN`, which a per-arm temp dir can overrun — #680 measured that).
-fn run_arm(
-    label: &str,
-    policy: Option<&str>,
-    script: Script,
-    session: &str,
-) -> Ran {
+fn run_arm(label: &str, policy: Option<&str>, script: Script, session: &str) -> Ran {
     let home = scratch_home(label);
     let (base_url, bodies) = serve_gateway(script);
     let socket = std::env::temp_dir().join(format!("j661-{}-{label}.sock", std::process::id()));

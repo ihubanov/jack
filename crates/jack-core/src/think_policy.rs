@@ -481,7 +481,10 @@ mod tests {
                 ThinkPolicy::Off,
                 "mode {mode:?} is listed in THINK_POLICY_MODES but has no arm"
             );
-            assert_eq!(warning, None, "mode {mode:?} must resolve without a warning");
+            assert_eq!(
+                warning, None,
+                "mode {mode:?} must resolve without a warning"
+            );
         }
     }
 
@@ -592,7 +595,10 @@ mod tests {
             "a typo keeps the default rather than sending an unmeasured level"
         );
         let warning = warning.expect("a typo is announced, never silent");
-        assert!(warning.contains("lo"), "the warning names the value: {warning}");
+        assert!(
+            warning.contains("lo"),
+            "the warning names the value: {warning}"
+        );
         assert!(
             warning.contains("low") && warning.contains("medium"),
             "and names the valid set so the fix is in the message: {warning}"
@@ -610,7 +616,10 @@ mod tests {
         );
         // The other modes carry no level at all: they read no second key, so their behaviour cannot
         // depend on an environment variable they never use.
-        assert_eq!(ThinkPolicy::resolve(Some("adaptive")), (ThinkPolicy::Adaptive, None));
+        assert_eq!(
+            ThinkPolicy::resolve(Some("adaptive")),
+            (ThinkPolicy::Adaptive, None)
+        );
         assert_eq!(ThinkPolicy::resolve(None), (ThinkPolicy::Off, None));
     }
 
