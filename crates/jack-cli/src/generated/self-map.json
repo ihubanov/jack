@@ -559,7 +559,15 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_REASONING_EXPLORE",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_REASONING_INERT_DECISION_CALL",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_REASONING_REWRITE_COUNT_FILL",
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
