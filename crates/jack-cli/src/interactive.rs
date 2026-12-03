@@ -116,19 +116,6 @@ const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(50
 /// be the opposite defect.
 const UNATTENDED_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// #551: is this session unattended — a fleet lane, with nobody at a keystroke?
-///
-/// The signal is the `--name` the launch was given, not a guess about what the terminal is. A
-/// lane is launched with `--name <lane>` (measured on this machine: `jack-core`, `jack-spec`,
-/// `jack-lane`, `jack-archit…` all carry it), and it satisfies "this is the interactive driver"
-/// while failing "a human will answer". Only the flag separates those two, which is why the
-/// decision is made here and not from `isatty`.
-///
-/// An ordinary attended launch passes no `--name` and is therefore NOT unattended: it keeps its
-/// dialog, exactly as before. A `--name` an operator sets for their own attended session is
-/// treated as unattended too, which is the safe direction — the turn gets a plain-text refusal
-/// rather than parking forever.
-
 /// #757: which surface raised the session picker. The two share one overlay
 /// (`TuiUi::render_session` / `render_resume_session`) and one `SessionChoice`, so this is the
 /// only thing that can tell a dismissal of one from a dismissal of the other.
@@ -141,6 +128,18 @@ enum PickerSurface {
     Resume,
 }
 
+/// #551: is this session unattended — a fleet lane, with nobody at a keystroke?
+///
+/// The signal is the `--name` the launch was given, not a guess about what the terminal is. A
+/// lane is launched with `--name <lane>` (measured on this machine: `jack-core`, `jack-spec`,
+/// `jack-lane`, `jack-archit…` all carry it), and it satisfies "this is the interactive driver"
+/// while failing "a human will answer". Only the flag separates those two, which is why the
+/// decision is made here and not from `isatty`.
+///
+/// An ordinary attended launch passes no `--name` and is therefore NOT unattended: it keeps its
+/// dialog, exactly as before. A `--name` an operator sets for their own attended session is
+/// treated as unattended too, which is the safe direction — the turn gets a plain-text refusal
+/// rather than parking forever.
 fn is_unattended(name: Option<&str>) -> bool {
     name.is_some()
 }
