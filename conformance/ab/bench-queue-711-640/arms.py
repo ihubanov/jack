@@ -1,4 +1,4 @@
-"""The arm definitions shared by the #711, #640 and #680 bench queues.
+"""The arm definitions shared by the #711, #640, #680 and #661 bench queues.
 
 ONE place knows what each arm sets. The renderer, the smoke gate, the analysis and the
 pre-flight check all import from here, so an arm cannot be rendered one way and judged another
@@ -179,6 +179,44 @@ THINK_POLICY_MODE = "adaptive"
 #: must surface as a gate that stops recognising it rather than one that silently passes.
 THINKING_DISABLED = {"type": "disabled"}
 
+#: #661: the per-step **reasoning budget**, a NEW MODE on the SAME switch rather than a new key.
+#: `JACK_THINK_POLICY=budget` keeps the #680 lever B policy shape -- the same round classifier, the
+#: same "only a routine continuation is touched" rule -- and spends a capped per-call effort on it
+#: instead of switching thinking off. So the OFF arm is `{}` again: an absent `JACK_THINK_POLICY`
+#: resolves to `ThinkPolicy::Off`, states no per-call effort at all, and every request is the
+#: shipped body byte for byte.
+#:
+#: `budget` IS a listed mode: it is in `THINK_POLICY_MODES`
+#: (crates/jack-core/src/think_policy.rs, which now reads `["adaptive", "budget"]`), so
+#: `ThinkPolicy::resolve` answers `ThinkPolicy::Budget` with no warning. This set was written
+#: before the product half landed, when `budget` was still UNRECOGNISED and failed open to `Off`
+#: with a warning -- which is why the activation gate, not this constant, is what says whether a
+#: given build actually resolves the mode. A binary older than the product half resolves `budget`
+#: to `Off`, sends the shipped body, and the gate reads that as an unarmed treatment rather than
+#: a policy that did nothing.
+THINK_POLICY_BUDGET_MODE = "budget"
+
+#: The capped effort level the treatment puts on a ROUTINE continuation round -- the round after
+#: ONE SUCCESSFUL single-call tool result, the same class `wants_thinking` classifies.
+#:
+#: `low` is not a label chosen here, it is the measured key into the numeric hint this endpoint's
+#: chat template reads: `effort_hint` in crates/jack-provider/src/openai.rs maps `"low" => Some(25)`
+#: because the template takes a NUMBER (`Reasoning Effort: N`) and **`low` is 25**. Measured on the
+#: gateway with a real rewrite-shaped prompt at temperature 0, that numeric hint cut completion
+#: tokens **496 -> 355** (openai.rs, the #640 comment above the `chat_template_kwargs` insert). The
+#: TOP-LEVEL `reasoning_effort` is a different field and must never be used here: it was measured to
+#: RAISE output tokens (548 vs 372 median) instead of lowering them (#597).
+ROUTINE_EFFORT_CAP = "low"
+
+#: The exact object `budget` puts on a routine continuation round, on the **Messages** wire:
+#: `output_config: {"effort": "low"}` (crates/jack-provider/src/wire.rs -- a per-call effort rides
+#: `output_config.effort` and WINS over the session's `request.effort`, so the one capped round is
+#: the only one that says `low`). Compared as a VALUE, not a substring, exactly as
+#: `THINKING_DISABLED` is: the mode can only ever emit this one capped shape, and a reworded marker
+#: in the product must surface as a gate that stops recognising it rather than one that silently
+#: passes.
+CAPPED_OUTPUT_CONFIG = {"effort": ROUTINE_EFFORT_CAP}
+
 #: #721 phase 2: the kind-name fallback, off by default
 #: (crates/jack-core/src/reasoning.rs:234 `ENV_REASONING_DIRECTIVE_NAME_MAP`). It runs only when
 #: the letter parse found no label, so it can only ever move replies out of `malformed` into
@@ -307,6 +345,20 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "off": {},
         "on": {THINK_POLICY_SWITCH: THINK_POLICY_MODE},
     },
+    # #661: the per-step reasoning budget. Two arms, one key -- the SAME key #680 lever B uses,
+    # carrying a different mode. That is why the pair can be read as "budget against shipped" and
+    # not as "budget against adaptive": the control states no policy at all, so it is today's
+    # behaviour, and the one difference is the mode name.
+    #
+    # Named `budget` rather than `on` because the mode is the thing, and it is a CAP rather than an
+    # arming (the same reason #680's capped arms are `cap`): the treatment does not switch a
+    # subsystem on, it lowers the effort hint on the one round class that has nothing to reason
+    # about. Both arms spend ONE real `-p` turn against `wire_gateway.py`'s scripted server, so the
+    # cost is a process and a transport but no model token -- see `EVIDENCE`.
+    "661-budget": {
+        "off": {},
+        "budget": {THINK_POLICY_SWITCH: THINK_POLICY_BUDGET_MODE},
+    },
     # #606: the budget steer, OFF vs armed. Both arms carry the injected `--timeout` (see
     # `STAGNATION_SWITCH`), so the pair's ONLY difference is the switch, exactly as rule 2
     # requires -- the ceiling is shared context, not treatment.
@@ -391,6 +443,10 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "680-maxout": (("off", "cap"),),
     # #680 lever B: one pair, the adaptive per-round policy against the shipped one.
     "680-think": (("off", "on"),),
+    # #661: one pair, the capped per-step budget against the shipped one. Judged here rather than
+    # across modes: `off` vs `budget` answers "did the cap reach the wire", and `adaptive` vs
+    # `budget` would answer a question nobody asked and would silently assume lever B had fired.
+    "661-budget": (("off", "budget"),),
     # #606 is one pair: the budget steer against the shipped behaviour. Both arms declare the
     # same ceiling, so the pair is the switch and nothing else.
     "606": (("off", "on"),),
@@ -445,6 +501,13 @@ EVIDENCE: dict[str, str] = {
     # that says "judged from the bodies a scripted gateway recorded" (`wire_gateway.py`).
     "680-maxout": "wire",
     "680-think": "wire",
+    # #661 is the third such cell, and for the identical structural reason rather than by analogy:
+    # the budget's whole effect is the `output_config.effort` field of a REQUEST (a per-call value
+    # on the Messages wire, crates/jack-provider/src/wire.rs). Nothing on the terminal frame reports
+    # it -- the frame has no per-round effort block, `--dump-tools` opens no transport at all, and
+    # the sink logs `output_tokens` after the fact rather than the hint that was asked for. So the
+    # witness is the recorded body, and the gate needs the same scripted gateway the two levers use.
+    "661-budget": "wire",
     "606": "marker",
     "592": "marker",
     "diag680": "diagnostic",

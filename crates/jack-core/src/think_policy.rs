@@ -1,4 +1,5 @@
-//! #680 lever B: the per-round thinking policy (`JACK_THINK_POLICY=adaptive`).
+//! The per-round thinking policy (`JACK_THINK_POLICY`), in two modes: `adaptive` (#680 lever B)
+//! and `budget` (#661).
 //!
 //! Hidden reasoning dominates this model's output bill, and on b2-control the rounds that can
 //! least justify it are the plain continuations: a round that follows *one successful* tool result
@@ -6,7 +7,10 @@
 //! Measured over the 37 passing trials of b2-control (1288 rounds, 1,372,709 output tokens),
 //! **69.1% of rounds and 70.2% of output tokens** fall in that class.
 //!
-//! So the policy keeps thinking ON where it earns its keep and turns it OFF where it does not:
+//! Both modes classify the round with the SAME predicate ([`wants_thinking`]); they differ only in
+//! what they do with the answer.
+//!
+//! ## `adaptive` — thinking OFF on the mechanical rounds
 //!
 //! | round | thinking |
 //! |---|---|
@@ -15,6 +19,30 @@
 //! | after ANY tool call failed | ON — the reply must diagnose |
 //! | after a round that PLANNED (more than one tool call) | ON — the plan is still unfolding |
 //! | after exactly one successful tool result and nothing else | **OFF** |
+//!
+//! ## `budget` — FULL reasoning on the rounds that need it, a CAPPED budget on the rest
+//!
+//! `budget` never states a thinking mode at all (so the session's `JACK_THINKING` stands, exactly
+//! as under [`ThinkPolicy::Off`]). What it changes is the **per-call effort hint**, the measured
+//! lever: on a plain continuation it sends `effort = "low"`, which the Messages wire carries as
+//! `output_config.effort` and the OpenAI-compatible wire as the numeric
+//! `chat_template_kwargs.reasoning_effort`. Measured, `low` (=25 on that wire) cut completion
+//! tokens 496 → 355.
+//!
+//! | round | effort stated | why |
+//! |---|---|---|
+//! | the first round | none — the session's own effort stands | the task is being read for the first time |
+//! | after a user/meta message or a `[deliver]` steer | none | something new to weigh |
+//! | after ANY tool call failed | none | the reply must be free to diagnose |
+//! | after a round that PLANNED | none | the plan is still unfolding |
+//! | after exactly one successful tool result | **the cap** (`"low"` by default) | mechanical follow-up; the measured lever |
+//!
+//! The cap is `low` by default — the one rung the measurement covers — and a deployment that wants
+//! a different one declares `JACK_THINK_BUDGET_EFFORT` (see [`resolve_budget_effort`]). The
+//! DEFAULT is deliberately the measured rung rather than a fresh numeric knob, so an undeclared
+//! deployment sends exactly the request the measurement describes. On a wire that cannot honour a
+//! per-call effort (see [`jack_provider::Provider::accepts_effort`]) `budget` states nothing — it
+//! falls back to the shipped path rather than inventing a field.
 //!
 //! # Why the classifier reads the transcript, not a counter
 //!
@@ -35,11 +63,90 @@
 // The env chain for the per-round thinking policy: ONE name, Jack's own, declared in
 // `jack-config` beside every other env key so the `JACK_`-only chain test covers it. A second
 // copy here would let the two drift — and the self-map showed both.
-use jack_config::THINK_POLICY_KEYS;
+use jack_config::{THINK_BUDGET_EFFORT_KEYS, THINK_POLICY_KEYS};
 use jack_provider::{ContentBlock, Message, Role};
 
 /// The policy names accepted by `JACK_THINK_POLICY`, in resolution order.
-pub const THINK_POLICY_MODES: &[&str] = &["adaptive"];
+pub const THINK_POLICY_MODES: &[&str] = &["adaptive", "budget"];
+
+/// The effort levels `JACK_THINK_BUDGET_EFFORT` accepts — the same four `--effort` accepts
+/// (`low`, `medium`, `high`, `max`) — stated here as `&'static str` because the cap travels to the
+/// wire as [`jack_provider::CallOptions::effort`], whose field is `Option<&'static str>`.
+///
+/// A named table rather than a parse: the resolved value must be one of these literals, so an
+/// arbitrary `String` from the environment can never reach the wire. `xhigh` — the spelling a
+/// provider states on the wire — is accepted as an alias of `max` for the same reason
+/// [`crate::effort`] orders them as one rung.
+pub const BUDGET_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "max"];
+
+/// The DEFAULT per-call effort hint `budget` states on a routine follow-up (#661).
+///
+/// `low` is the rung the measurement covers (496 → 355 completion tokens), so it is what a
+/// deployment that says nothing sends — the request the measurement describes, not a guess. It is
+/// the same vocabulary [`jack_provider::CallOptions::effort`] and `--effort` already use.
+///
+/// It is a **default**, not a fixed cap: `JACK_THINK_BUDGET_EFFORT` overrides it (see
+/// [`resolve_budget_effort`]), because how much a routine round should be allowed to spend is a
+/// deployment's decision. `low` stays the default so the shipped behaviour remains the measured one.
+pub const BUDGET_EFFORT: &str = "low";
+
+/// Resolve a raw `JACK_THINK_BUDGET_EFFORT` value to the level the cap states, plus a warning when
+/// one is owed.
+///
+/// `None` — unset, empty, or whitespace-only — is [`BUDGET_EFFORT`] with no warning: saying nothing
+/// keeps the measured rung, so an undeclared deployment is byte-for-byte unchanged.
+///
+/// An **unrecognised** value also answers [`BUDGET_EFFORT`], with a warning naming the valid set.
+/// That is the same fail-safe direction [`ThinkPolicy::resolve`] takes: the cap is a cost lever, and
+/// a typo must not silently send a level nobody measured on exactly the rounds the lever exists
+/// for. Answering the default keeps the run on the request the measurement covers.
+///
+/// The answer is `&'static str` because it travels as [`jack_provider::CallOptions::effort`]: only a
+/// literal drawn from [`BUDGET_EFFORT_LEVELS`] can ever be returned, never a slice of what the
+/// operator typed — an arbitrary `String` from the environment must not reach the wire.
+#[must_use]
+pub fn resolve_budget_effort(raw: Option<&str>) -> (&'static str, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (BUDGET_EFFORT, None);
+    };
+    // `max` and `xhigh` are one rung (`crate::effort` orders them so), and the wire's own spelling
+    // is accepted rather than warned about — an operator copying it from a provider's message has
+    // asked for the top rung, not for a typo.
+    let wanted = if raw.eq_ignore_ascii_case("xhigh") {
+        "max"
+    } else {
+        raw
+    };
+    match BUDGET_EFFORT_LEVELS
+        .iter()
+        .copied()
+        .find(|level| level.eq_ignore_ascii_case(wanted))
+    {
+        Some(level) => (level, None),
+        None => (
+            BUDGET_EFFORT,
+            Some(format!(
+                "warning: JACK_THINK_BUDGET_EFFORT=`{raw}` is not a known effort level; expected one \
+                 of {BUDGET_EFFORT_LEVELS:?}. Keeping `{BUDGET_EFFORT}` — fix the value if you \
+                 meant to change the cap."
+            )),
+        ),
+    }
+}
+
+/// Resolve [`THINK_BUDGET_EFFORT_KEYS`] from the process environment, warning once per process on
+/// an unrecognised value (the same `Once` reasoning as [`ThinkPolicy::from_env`]: the value is one
+/// process-wide fact, so repeating it every round would bury it).
+#[must_use]
+pub fn budget_effort_from_env() -> &'static str {
+    let raw = jack_config::env_first_set(THINK_BUDGET_EFFORT_KEYS);
+    let (level, warning) = resolve_budget_effort(raw.as_deref());
+    if let Some(warning) = warning {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| eprintln!("{warning}"));
+    }
+    level
+}
 
 /// How a run decides each round's thinking mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,8 +155,21 @@ pub enum ThinkPolicy {
     /// whatever the session's `JACK_THINKING` resolved to (usually no field at all).
     #[default]
     Off,
-    /// `adaptive`: [`wants_thinking`] decides per round, ON everywhere but a plain continuation.
+    /// `adaptive`: [`wants_thinking`] decides per round, ON everywhere but a plain continuation,
+    /// and the OFF rounds state `thinking: disabled`.
     Adaptive,
+    /// `budget` (#661): [`wants_thinking`] decides per round, but the plain continuations are
+    /// **capped** rather than silenced — they state `effort` at the carried level and no thinking
+    /// mode at all, so the session's own mode stands and the round simply reasons less. Every other
+    /// round states nothing, i.e. the full session budget.
+    ///
+    /// The level travels INSIDE the variant rather than beside it: the cap and the policy that
+    /// applies it are one decision, so there is no state where one is set and the other is stale,
+    /// and every match on `Budget` must say which level it is acting on. It is always a level from
+    /// [`BUDGET_EFFORT_LEVELS`] — [`ThinkPolicy::resolve`] states the default,
+    /// [`ThinkPolicy::from_env`] the resolved one — which is what lets it stay `&'static str` and
+    /// reach [`jack_provider::CallOptions::effort`] without an allocation or a guess.
+    Budget(&'static str),
 }
 
 impl ThinkPolicy {
@@ -67,6 +187,10 @@ impl ThinkPolicy {
         };
         match THINK_POLICY_MODES.iter().copied().find(|mode| *mode == raw) {
             Some("adaptive") => (Self::Adaptive, None),
+            // #661: `budget` carries its cap. The DEFAULT here is the measured rung, so a caller
+            // that resolves the policy alone still gets the request the measurement describes; the
+            // environment path below states the deployment's own level instead.
+            Some("budget") => (Self::Budget(BUDGET_EFFORT), None),
             // `find` returned `Some` for a name this match does not handle: adding a mode to
             // `THINK_POLICY_MODES` without teaching this arm is a bug, and failing open (Off) with
             // the warning below is the safe report of it.
@@ -91,6 +215,11 @@ impl ThinkPolicy {
     /// Resolve from the process environment, warning once per process on an unrecognised value
     /// (the same `Once` reasoning as [`jack_provider::wire`]'s `JACK_THINKING` notice: the value is
     /// one process-wide fact, so repeating it every turn would bury it).
+    ///
+    /// `budget` also picks up its **cap** here, from `JACK_THINK_BUDGET_EFFORT` ([`BUDGET_EFFORT`]
+    /// when that is unset): the policy and the level it applies are one decision, so they resolve
+    /// together and a run cannot hold a `Budget` whose cap nobody chose. The other modes read no
+    /// second key — their compat answer must not depend on an environment variable they never use.
     #[must_use]
     pub fn from_env() -> Self {
         let raw = jack_config::env_first_set(THINK_POLICY_KEYS);
@@ -99,8 +228,40 @@ impl ThinkPolicy {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("{warning}"));
         }
+        // The cap is a deployment's choice, read once per run beside the policy: a cap that changed
+        // halfway through a run would make the policy's own account of the spend a lie.
+        if matches!(policy, Self::Budget(_)) {
+            return Self::Budget(budget_effort_from_env());
+        }
         policy
     }
+}
+
+/// The per-call effort hint `budget` states on a routine follow-up (#661), or `None` for the full
+/// session budget.
+///
+/// Both halves are required, and the second is not a formality — the same rule
+/// [`crate::reasoning::effort_ladder_applies`] applies to the rewrite ladder. A wire that cannot
+/// honour a per-call effort must not be asked differently for nothing, so on such a wire `budget`
+/// sends exactly today's request. The trait default is `false`, so a provider that has not measured
+/// its wire states the cap nowhere rather than inventing a field.
+///
+/// `routine` is [`wants_thinking`]'s answer, inverted: `true` means the round is a plain
+/// continuation after one successful tool result — the only class this cap applies to.
+///
+/// `cap` is the level the deployment declared through `JACK_THINK_BUDGET_EFFORT` (see
+/// [`budget_effort_from_env`]), defaulting to [`BUDGET_EFFORT`]. It is a parameter rather than a
+/// constant read here so the predicate stays pure and this module stays free of a second
+/// environment read: the level is resolved ONCE per run, beside the policy, and handed down. Every
+/// value passed must come from [`BUDGET_EFFORT_LEVELS`] — the resolver guarantees it, and that
+/// guarantee is what lets the field stay `Option<&'static str>`.
+#[must_use]
+pub fn capped_effort(
+    routine: bool,
+    provider_accepts_effort: bool,
+    cap: &'static str,
+) -> Option<&'static str> {
+    (routine && provider_accepts_effort).then_some(cap)
 }
 
 /// True when a block is a **harness frame**: text the harness added to a message, never part of
@@ -289,6 +450,193 @@ mod tests {
         assert!(
             warning.contains("adaptive"),
             "and names the valid set so the fix is in the message: {warning}"
+        );
+    }
+
+    /// #661: `budget` resolves, is NOT mistaken for `adaptive`, and every listed mode has an arm.
+    ///
+    /// The last assert is the one that catches the failure mode rule 2 of the design names: a name
+    /// added to `THINK_POLICY_MODES` whose arm is missing fails open to `Off` WITH a warning, so it
+    /// looks like a policy that silently does nothing. Asserting the whole list resolves cleanly
+    /// makes that an unpushed branch rather than a deployment surprise.
+    #[test]
+    fn budget_resolves_and_is_not_adaptive() {
+        for written in ["budget", "  budget  ", "budget\n"] {
+            assert_eq!(
+                ThinkPolicy::resolve(Some(written)),
+                (ThinkPolicy::Budget(BUDGET_EFFORT), None),
+                "{written:?} must resolve to Budget with no warning, at the default cap"
+            );
+        }
+        assert_ne!(
+            ThinkPolicy::resolve(Some("budget")),
+            ThinkPolicy::resolve(Some("adaptive")),
+            "the two modes differ in what they send, so the enum must not collapse them"
+        );
+        // Every listed mode has a real arm: none of them may resolve to Off-with-a-warning.
+        for mode in THINK_POLICY_MODES {
+            let (policy, warning) = ThinkPolicy::resolve(Some(mode));
+            assert_ne!(
+                policy,
+                ThinkPolicy::Off,
+                "mode {mode:?} is listed in THINK_POLICY_MODES but has no arm"
+            );
+            assert_eq!(warning, None, "mode {mode:?} must resolve without a warning");
+        }
+    }
+
+    /// The fail-safe direction is unchanged by the new mode: saying nothing (or saying nonsense)
+    /// still leaves the session exactly as the shipped path had it.
+    #[test]
+    fn budget_does_not_change_what_an_unset_or_blank_value_does() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                ThinkPolicy::resolve(unset),
+                (ThinkPolicy::Off, None),
+                "the new mode must not make an unset switch resolve to Budget"
+            );
+        }
+    }
+
+    /// #661: the cap is stated ONLY on the routine round of a wire that can honour it, at the level
+    /// the run resolved. All four arms of the predicate are asserted, because each one is
+    /// load-bearing: the first two are the policy, the second two are the guard that keeps a wire
+    /// which cannot honour the hint from being asked differently for nothing.
+    #[test]
+    fn the_capped_effort_applies_only_to_a_routine_round_on_a_capable_wire() {
+        assert_eq!(
+            capped_effort(true, true, BUDGET_EFFORT),
+            Some(BUDGET_EFFORT),
+            "a routine round on a capable wire states the run's cap"
+        );
+        assert_eq!(
+            capped_effort(false, true, BUDGET_EFFORT),
+            None,
+            "every other round keeps the full session budget"
+        );
+        assert_eq!(
+            capped_effort(true, false, BUDGET_EFFORT),
+            None,
+            "a wire that cannot honour a per-call effort must be sent today's request"
+        );
+        assert_eq!(capped_effort(false, false, BUDGET_EFFORT), None);
+        // The rung itself: `low` is the measured value (496 -> 355 completion tokens), and it is
+        // the same vocabulary `--effort` and `CallOptions::effort` already use.
+        assert_eq!(BUDGET_EFFORT, "low");
+    }
+
+    /// #661: an operator-declared cap reaches the wire INSTEAD of the default, and the predicate
+    /// says so verbatim — it is a parameter, not a constant read inside, so a resolved level is
+    /// what goes out and nothing re-derives it.
+    #[test]
+    fn a_declared_cap_replaces_the_default_on_the_routine_round() {
+        let (level, warning) = resolve_budget_effort(Some("medium"));
+        assert_eq!(warning, None, "a valid level resolves without a warning");
+        assert_eq!(level, "medium");
+        assert_eq!(
+            capped_effort(true, true, level),
+            Some("medium"),
+            "the routine round states the level the operator declared"
+        );
+        // And the guard is unchanged by the level: a non-routine round states nothing whatever the
+        // cap says. This is the half a "cap is configurable" change is most likely to break —
+        // widening the cap must not widen WHICH rounds it applies to.
+        for cap in BUDGET_EFFORT_LEVELS.iter().copied() {
+            assert_eq!(
+                capped_effort(false, true, cap),
+                None,
+                "cap `{cap}` must not reach a round that is not routine"
+            );
+        }
+    }
+
+    /// #661: every accepted spelling resolves to a `&'static str` from
+    /// [`BUDGET_EFFORT_LEVELS`] — the guarantee that lets the wire field stay static — while an
+    /// unset, blank or unrecognised value keeps the measured default.
+    ///
+    /// The unrecognised arm is the load-bearing one: the cap is a cost lever, so a typo must leave
+    /// the run on the rung the measurement covers rather than silently sending a level nobody
+    /// measured on exactly the rounds the lever exists for.
+    #[test]
+    fn the_cap_resolves_to_a_measured_level_and_fails_safe() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_budget_effort(unset),
+                (BUDGET_EFFORT, None),
+                "saying nothing keeps the measured rung, silently"
+            );
+        }
+        for level in BUDGET_EFFORT_LEVELS.iter().copied() {
+            assert_eq!(
+                resolve_budget_effort(Some(level)),
+                (level, None),
+                "{level:?} is an accepted level and must resolve without a warning"
+            );
+            let upper = level.to_uppercase();
+            assert_eq!(
+                resolve_budget_effort(Some(upper.as_str())),
+                (level, None),
+                "{level:?} is case-insensitive, as every other JACK_ knob is"
+            );
+        }
+        // `xhigh` is the wire's spelling of the same rung `--effort` calls `max`. An operator
+        // copying it has asked for the top rung, not made a typo.
+        assert_eq!(
+            resolve_budget_effort(Some("xhigh")),
+            ("max", None),
+            "the wire's own spelling maps onto the top rung"
+        );
+        let (level, warning) = resolve_budget_effort(Some("lo"));
+        assert_eq!(
+            level, BUDGET_EFFORT,
+            "a typo keeps the default rather than sending an unmeasured level"
+        );
+        let warning = warning.expect("a typo is announced, never silent");
+        assert!(warning.contains("lo"), "the warning names the value: {warning}");
+        assert!(
+            warning.contains("low") && warning.contains("medium"),
+            "and names the valid set so the fix is in the message: {warning}"
+        );
+    }
+
+    /// #661: the policy carries its cap, so `resolve` states the default and `Budget` can never be
+    /// held without a level — the two are one value, which is why nothing can drift.
+    #[test]
+    fn the_budget_policy_carries_the_default_cap_unless_the_environment_says_otherwise() {
+        assert_eq!(
+            ThinkPolicy::resolve(Some("budget")),
+            (ThinkPolicy::Budget(BUDGET_EFFORT), None),
+            "resolution states the measured rung, so a caller resolving the policy alone is safe"
+        );
+        // The other modes carry no level at all: they read no second key, so their behaviour cannot
+        // depend on an environment variable they never use.
+        assert_eq!(ThinkPolicy::resolve(Some("adaptive")), (ThinkPolicy::Adaptive, None));
+        assert_eq!(ThinkPolicy::resolve(None), (ThinkPolicy::Off, None));
+    }
+
+    /// The classifier `budget` relies on is the ADAPTIVE one, verbatim: a second classifier that
+    /// agreed today would drift tomorrow. This pins the direction of the reuse — flipping the
+    /// classifier's answer flips the cap, with no third notion of "routine" in between.
+    #[test]
+    fn the_routine_round_is_the_adaptive_classifier_s_false_answer() {
+        let routine = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![ok_result()]),
+        ];
+        assert_eq!(
+            capped_effort(!wants_thinking(&routine), true, BUDGET_EFFORT),
+            Some("low")
+        );
+        let must_diagnose = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![error_result()]),
+        ];
+        assert_eq!(
+            capped_effort(!wants_thinking(&must_diagnose), true, BUDGET_EFFORT),
+            None,
+            "a failed call is NOT routine, so it keeps the full budget"
         );
     }
 

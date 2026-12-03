@@ -577,6 +577,23 @@ pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 /// neither. Jack's own name (#153 class 2).
 pub const THINK_POLICY_KEYS: &[&str] = &["JACK_THINK_POLICY"];
 
+/// The env name for the **capped effort** the `budget` thinking policy states on a routine round
+/// (#661): `JACK_THINK_BUDGET_EFFORT`.
+///
+/// **Unset keeps `low`**, the one rung #661 measured (496 → 355 completion tokens), so a deployment
+/// that says nothing sends exactly the request the measurement covers. The value is one of the
+/// per-call effort levels the CLI already understands — `low`, `medium`, `high`, `max` (with
+/// `xhigh`, the spelling a provider states on the wire, accepted as `max`).
+///
+/// It is a separate key from `JACK_THINK_POLICY` because the two answer different questions: the
+/// policy says *whether* a routine round is capped, this says *by how much*. The cap is a
+/// **deployment's** choice rather than a per-round one, so it is read once per run beside the
+/// policy. An unrecognised value warns and keeps `low`: the cap is a cost lever, and a typo must
+/// never silently send a level nobody measured on the rounds the lever exists for.
+///
+/// Jack's own name (#153 class 2), like every other knob.
+pub const THINK_BUDGET_EFFORT_KEYS: &[&str] = &["JACK_THINK_BUDGET_EFFORT"];
+
 /// Whether an explicit `JACK_MISSING_TOOL_HINT` value turns the hint on.
 ///
 /// Only an explicit truthy value enables it: `1`, `true`, `yes` or `on`, case-insensitive and
@@ -1576,6 +1593,8 @@ mod tests {
             MAX_OUTPUT_TOKENS_KEYS,
             // #680 Lever B: the per-round thinking policy. Jack's own name, like every knob.
             THINK_POLICY_KEYS,
+            // #661: the capped effort the `budget` policy states. Jack's own name, like every knob.
+            THINK_BUDGET_EFFORT_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
