@@ -2557,8 +2557,10 @@ pub async fn run_interactive(
     // #762 item 3: the reminder is capped like the skill catalogue, and the tail moves behind
     // `find_agents`. Under the cap the bytes are the pre-#762 ones.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    let agents_cap =
-        crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(&cwd, &config_home));
+    let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
+        &cwd,
+        &config_home,
+    ));
     jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without

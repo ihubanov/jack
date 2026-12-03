@@ -683,7 +683,8 @@ pub(crate) mod tests {
     /// property that keeps the ordinary case byte-identical.
     #[test]
     fn under_the_budget_the_order_is_untouched() {
-        let (inlined, deferred) = split_by_budget(5, &[0, 1, 2, 3, 4], InlineBudget::default(), |_| 1);
+        let (inlined, deferred) =
+            split_by_budget(5, &[0, 1, 2, 3, 4], InlineBudget::default(), |_| 1);
         assert_eq!(inlined, vec![0, 1, 2, 3, 4]);
         assert_eq!(deferred, 0);
     }
@@ -695,7 +696,8 @@ pub(crate) mod tests {
             max_entries: 3,
             ..InlineBudget::default()
         };
-        let (inlined, deferred) = split_by_budget(120, &(0..120).collect::<Vec<_>>(), budget, |_| 1);
+        let (inlined, deferred) =
+            split_by_budget(120, &(0..120).collect::<Vec<_>>(), budget, |_| 1);
         assert_eq!(inlined.len(), 3);
         assert_eq!(deferred, 117);
     }
@@ -765,7 +767,12 @@ pub(crate) mod tests {
     /// distinguishable.
     #[tokio::test]
     async fn a_query_with_no_keywords_names_the_tool() {
-        let answer = search(FIND_SKILLS_TOOL_NAME, "a", &[("deploy", "Ship it.")], MAX_MATCHES);
+        let answer = search(
+            FIND_SKILLS_TOOL_NAME,
+            "a",
+            &[("deploy", "Ship it.")],
+            MAX_MATCHES,
+        );
         assert!(answer.contains(FIND_SKILLS_TOOL_NAME), "{answer}");
         assert!(answer.contains("no searchable keywords"), "{answer}");
     }
@@ -773,7 +780,12 @@ pub(crate) mod tests {
     /// A query that matches nothing says which tool was asked and how many entries it searched.
     #[tokio::test]
     async fn a_query_with_no_match_reports_the_catalogue_size() {
-        let answer = search(FIND_SKILLS_TOOL_NAME, "zzzz", &[("deploy", "Ship it.")], MAX_MATCHES);
+        let answer = search(
+            FIND_SKILLS_TOOL_NAME,
+            "zzzz",
+            &[("deploy", "Ship it.")],
+            MAX_MATCHES,
+        );
         assert!(answer.contains(FIND_SKILLS_TOOL_NAME), "{answer}");
         assert!(answer.contains("among 1 entries"), "{answer}");
     }
@@ -873,7 +885,10 @@ pub(crate) mod tests {
         assert_eq!(matches_of(&json!({})), MAX_MATCHES);
         assert_eq!(matches_of(&json!({ "max_results": 0 })), 1);
         assert_eq!(matches_of(&json!({ "max_results": 5 })), 5);
-        assert_eq!(matches_of(&json!({ "max_results": 999 })), MAX_MATCHES_CEILING);
+        assert_eq!(
+            matches_of(&json!({ "max_results": 999 })),
+            MAX_MATCHES_CEILING
+        );
         assert_eq!(matches_of(&json!({ "max_results": "x" })), MAX_MATCHES);
     }
 
@@ -959,6 +974,7 @@ pub(crate) mod tests {
     /// One process-wide lock for this module's env-mutating tests.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

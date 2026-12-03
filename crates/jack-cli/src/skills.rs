@@ -506,7 +506,10 @@ mod tests {
             max_entries: 40,
             max_tokens: 2_000,
         };
-        assert_eq!(catalog_section_with(&set, budget, &[]), pre_762_section(&set));
+        assert_eq!(
+            catalog_section_with(&set, budget, &[]),
+            pre_762_section(&set)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -526,15 +529,24 @@ mod tests {
         // The DEFAULT budget: the real 40-entry cap, not an unlimited render (which would inline
         // all 120 and prove nothing).
         let section = catalog_section_with(&set, crate::catalog::InlineBudget::default(), &[]);
-        let listed = section.lines().filter(|line| line.starts_with("- ")).count();
+        let listed = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
         assert!(
             listed <= crate::catalog::DEFAULT_INLINE_MAX,
             "listed {listed} entries over the cap"
         );
-        assert!(section.contains("more skills: search them with `find_skills`"), "{section}");
+        assert!(
+            section.contains("more skills: search them with `find_skills`"),
+            "{section}"
+        );
         assert!(section.contains("80 more skills"), "{section}");
         // The tail really is gone from the prompt, which is what makes the hint load-bearing.
-        assert!(!section.contains("s119"), "the last skill must not be inlined");
+        assert!(
+            !section.contains("s119"),
+            "the last skill must not be inlined"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

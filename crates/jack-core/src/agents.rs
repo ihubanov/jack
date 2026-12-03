@@ -405,9 +405,7 @@ pub const FIND_AGENTS_TOOL_NAME: &str = "find_agents";
 /// say how many are missing, name the tool, and leave loading to the existing `Agent` tool.
 #[must_use]
 pub fn agent_types_hint_line(deferred: usize) -> String {
-    format!(
-        "\n{deferred} more agent types: search them with `{FIND_AGENTS_TOOL_NAME}` <query>.\n"
-    )
+    format!("\n{deferred} more agent types: search them with `{FIND_AGENTS_TOOL_NAME}` <query>.\n")
 }
 
 /// [`agent_types_section_with_plugins`] under an inline `cap` (#762 item 3).
@@ -6863,7 +6861,10 @@ mod tests {
         // And with one line of headroom to spare.
         let roomy = agent_types_reminder_text_with_plugins_capped(&[], SUBAGENT_TYPES.len() + 5);
         assert_eq!(roomy, uncapped);
-        assert!(!uncapped.contains(FIND_AGENTS_TOOL_NAME), "no hint when nothing is withheld");
+        assert!(
+            !uncapped.contains(FIND_AGENTS_TOOL_NAME),
+            "no hint when nothing is withheld"
+        );
     }
 
     /// Over the cap the tail is withheld and the hint names the tool and the count — the issue's
@@ -6886,7 +6887,10 @@ mod tests {
         assert!(text.contains(FIND_AGENTS_TOOL_NAME), "{text}");
         // The tail really is gone, which is what makes searching load-bearing.
         let last = SUBAGENT_TYPES[SUBAGENT_TYPES.len() - 1];
-        assert!(!text.contains(last), "the last type must be withheld: {text}");
+        assert!(
+            !text.contains(last),
+            "the last type must be withheld: {text}"
+        );
     }
 
     /// A plugin agent takes the remaining budget after the built-ins, so a small cap still
