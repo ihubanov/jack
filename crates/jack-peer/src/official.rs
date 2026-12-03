@@ -236,9 +236,7 @@ pub fn parse_inbound(line: &str) -> Option<InboundOfficial> {
             let raw = inner.split(NOTICE_TAG).next().unwrap_or(inner).trim_end();
             let body = raw.strip_prefix('\n').unwrap_or(raw).to_owned();
             (
-                attr(tag, "from")
-                    .unwrap_or(env.from.as_str())
-                    .to_owned(),
+                attr(tag, "from").unwrap_or(env.from.as_str()).to_owned(),
                 attr(tag, "from-name").unwrap_or_default().to_owned(),
                 attr(tag, "from-mode").unwrap_or_default().to_owned(),
                 body,
@@ -355,7 +353,8 @@ mod tests {
     /// `from` must not match inside `from-name` — the leading-space match is what prevents it.
     #[test]
     fn attribute_lookup_does_not_confuse_from_with_from_name() {
-        let tag = r#"<cross-session-message from="uds:/a.sock" from-name="sess" from-mode="bypass">"#;
+        let tag =
+            r#"<cross-session-message from="uds:/a.sock" from-name="sess" from-mode="bypass">"#;
         assert_eq!(attr(tag, "from"), Some("uds:/a.sock"));
         assert_eq!(attr(tag, "from-name"), Some("sess"));
         assert_eq!(attr(tag, "from-mode"), Some("bypass"));

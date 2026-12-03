@@ -468,7 +468,12 @@ mod tests {
         // The callback saw it, decoded, with the sender's own address as the reply target.
         let seen = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         match seen {
-            Frame::Message { from, text, reply_to, .. } => {
+            Frame::Message {
+                from,
+                text,
+                reply_to,
+                ..
+            } => {
                 assert_eq!(from, "<official-runtime>");
                 assert_eq!(text, "JACK-#749-CAPTURE-2: second inert frame, for capture only. No action requested.");
                 assert_eq!(reply_to, "uds:/run/user/1000/cc-socks/<official-pid>.sock");
@@ -479,10 +484,16 @@ mod tests {
         // And NOTHING came back. A short timeout is decisive: the old path replied instantly.
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.get_mut().set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
         match reader.read_line(&mut line) {
-            Ok(0) => {}                     // EOF: no reply, connection closed by the writer
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut => {
+            Ok(0) => {} // EOF: no reply, connection closed by the writer
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
                 // Still open with nothing to read: also "no reply".
             }
             Ok(n) => panic!("inbox replied {n} bytes to an official envelope: {line:?}"),
