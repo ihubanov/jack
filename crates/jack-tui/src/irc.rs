@@ -365,11 +365,11 @@ mod tests {
     /// is omitted rather than printed as a labelled blank.
     #[test]
     fn banner_info_names_the_build_and_drops_values_it_does_not_have() {
-        let all = banner_info("0.2.0", "DeepSeek-V4.1", "lane-760", "/home/zoe/src/jack");
+        let all = banner_info("0.2.0", "DeepSeek-V4.1", "lane-760", "/srv/work/jack");
         assert_eq!(all[0], "-!- Jack 0.2.0");
         assert!(all.iter().any(|l| l.contains("model DeepSeek-V4.1")));
         assert!(all.iter().any(|l| l.contains("session lane-760")));
-        assert!(all.iter().any(|l| l.contains("cwd /home/zoe/src/jack")));
+        assert!(all.iter().any(|l| l.contains("cwd /srv/work/jack")));
         assert_eq!(all.last().unwrap(), "-!- type /help for commands");
 
         // No model and no session known: those lines are ABSENT, never blank labels.
