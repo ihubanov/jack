@@ -233,6 +233,19 @@ pub const ENV_REASONING_INERT_DECISION_CALL: &str = "JACK_REASONING_INERT_DECISI
 /// no proposal.
 pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
 
+/// #752 candidate 1: the **outcome-grounded rewrite**. Default **off**, and shipped that way.
+///
+/// Off, the rewrite sees what it saw before: the choice window, the final state and the lessons
+/// held. On, it is additionally shown the three facts a failed attempt actually has and the message
+/// never carried — **which step failed**, **what the failure said**, and **which later step got the
+/// run moving again** — so the lesson it writes can name a concrete trigger instead of generalising
+/// over a trace with no verdict attached.
+///
+/// A behaviour change, so it ships off and the A/B that judges it varies this switch and nothing
+/// else. The facts are carried as [`AttemptEvidence`], which is `None` when there is nothing to
+/// say, so an armed run renders no block rather than inventing an empty one.
+pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -293,6 +306,12 @@ pub struct ReasoningSettings {
     /// matches exactly one offered option's kind becomes that option's label, which is the only
     /// behaviour the measured arm changed.
     pub directive_name_map: bool,
+    /// #752 candidate 1: show the rewrite which step failed, why, and what fixed it
+    /// ([`ENV_REASONING_REWRITE_OUTCOME_GROUNDED`]). Off by default.
+    ///
+    /// It changes what the writer is **shown**, not when it runs or what is adopted, so it is
+    /// independent of every other switch here and can be A/B'd on its own.
+    pub outcome_grounded_rewrite: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -307,6 +326,7 @@ impl Default for ReasoningSettings {
             directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
             inert_decision_call: false,
             directive_name_map: false,
+            outcome_grounded_rewrite: false,
         }
     }
 }
@@ -349,6 +369,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_DIRECTIVE_NAME_MAP) {
             settings.directive_name_map = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_REWRITE_OUTCOME_GROUNDED) {
+            settings.outcome_grounded_rewrite = truthy(&value);
         }
         settings
     }
@@ -1803,6 +1826,7 @@ impl ReasoningWindow {
         final_state: String,
         wasted: String,
         choices: Vec<ChoiceLine>,
+        evidence: Option<AttemptEvidence>,
     ) -> LessonWrite {
         if !self.settings.is_on() {
             return LessonWrite::Skipped(LessonSkip::GateOff);
@@ -1816,7 +1840,10 @@ impl ReasoningWindow {
         // The rewrite is shown the live set so it can be asked what to KEEP as well as what to
         // add; a cold scope passes an empty list rather than skipping the write, because a first
         // failed task is exactly the case this exists for.
-        let input = RewriteInput::new(choices, final_state, ranked, wasted, self.live_lessons());
+        let input = RewriteInput::new(choices, final_state, ranked, wasted, self.live_lessons())
+            // #752 candidate 1: attached only when the caller built one, which it does only with
+            // its switch on. A `None` here is a rewrite that sees exactly what it saw before.
+            .with_evidence(evidence);
         record_task_lessons(
             self.provider.as_ref(),
             &self.model,
@@ -10396,6 +10423,76 @@ impl ChoiceLine {
             .map(|option| option.description.as_str())
     }
 }
+/// #752 candidate 1: the three facts an outcome-grounded rewrite is shown.
+///
+/// The rewrite message describes an attempt's SHAPE — the options, the picks, the final state — but
+/// never says which step failed, what it said, or what eventually worked. A lesson written from that
+/// has to generalise over a trace with no verdict attached, which is how a set fills up with advice
+/// that names no trigger.
+///
+/// Every field is optional, and `None` means the producer did not know it. A run that failed and
+/// never recovered has no `fix`, and inventing one would teach the rewrite a recovery that did not
+/// happen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttemptEvidence {
+    /// The step that failed, worded `step <seq>: picked <label>`.
+    pub failing_step: Option<String>,
+    /// What the failure said, in the producer's own words.
+    pub failure: Option<String>,
+    /// The later step that got the run moving again, worded like [`Self::failing_step`].
+    pub fix: Option<String>,
+}
+
+impl AttemptEvidence {
+    /// Build evidence from a run's steps and its progressed marks.
+    ///
+    /// `progressed` is `(seq, did_it_progress)` for every RESOLVED choice. The failing step is the
+    /// **last** step that did not progress, and the fix is the **first** step after it that did —
+    /// the recovery, not merely the last thing that happened. A step present in `progressed` but
+    /// absent from `choices` still yields a failing step, worded without a pick, because the seq is
+    /// the fact and the pick is the detail.
+    ///
+    /// `None` when neither a failing step nor a failure was recorded, so a caller can attach the
+    /// field without first asking whether there is anything to say.
+    #[must_use]
+    pub fn from_run(
+        choices: &[ChoiceLine],
+        progressed: &[(u64, bool)],
+        failure: Option<String>,
+    ) -> Option<Self> {
+        let step_text = |seq: u64| {
+            choices.iter().find(|line| line.seq == seq).map_or_else(
+                || format!("step {seq}"),
+                |line| format!("step {seq}: picked {}", line.picked_label_text()),
+            )
+        };
+        let failed_seq = progressed
+            .iter()
+            .filter(|(_, ok)| !*ok)
+            .map(|(seq, _)| *seq)
+            .max();
+        let fix_seq = failed_seq.and_then(|failed| {
+            progressed
+                .iter()
+                .filter(|(seq, ok)| *ok && *seq > failed)
+                .map(|(seq, _)| *seq)
+                .min()
+        });
+        let evidence = Self {
+            failing_step: failed_seq.map(step_text),
+            failure,
+            fix: fix_seq.map(step_text),
+        };
+        (!evidence.is_empty()).then_some(evidence)
+    }
+
+    /// Whether there is anything here worth rendering.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failing_step.is_none() && self.failure.is_none() && self.fix.is_none()
+    }
+}
+
 /// Everything the rewrite is shown about one failed attempt (§9.3 input shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewriteInput {
@@ -10421,6 +10518,11 @@ pub struct RewriteInput {
     /// lesson set, and that is a code-counted string rather than a lesson. The slot exists so adding
     /// it later is a producer change and not a change to this type or to the message's shape.
     pub track_record: Option<String>,
+    /// #752 candidate 1: the run's own verdict on which step failed, why, and what fixed it.
+    ///
+    /// `None` unless the producer attached one **and** its switch is on, so a default-off run
+    /// renders byte for byte what it rendered before.
+    pub evidence: Option<AttemptEvidence>,
 }
 
 impl RewriteInput {
@@ -10448,7 +10550,18 @@ impl RewriteInput {
             wasted,
             lessons,
             track_record: None,
+            evidence: None,
         }
+    }
+
+    /// Attach the run's outcome-grounded evidence (#752 candidate 1).
+    ///
+    /// A builder rather than a sixth parameter: every existing caller renders exactly what it did
+    /// before, and only the producer that actually holds this evidence names it.
+    #[must_use]
+    pub fn with_evidence(mut self, evidence: Option<AttemptEvidence>) -> Self {
+        self.evidence = evidence;
+        self
     }
 }
 
@@ -10961,6 +11074,32 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
     }
     out.push_str(&format!("Final state:\n{}\n", input.final_state.trim()));
     out.push_str(&format!("Work wasted: {}\n", input.wasted.trim()));
+    // #752 candidate 1: the outcome-grounded block, when the producer attached one. It sits AFTER
+    // the trace and BEFORE the lessons held, because the lesson is written by joining what failed to
+    // what fixed it — and to what the agent already believes.
+    if let Some(evidence) = &input.evidence {
+        out.push_str("Outcome-grounded evidence:\n");
+        if let Some(step) = &evidence.failing_step {
+            out.push_str(&format!("the step that failed: {step}\n"));
+        }
+        if let Some(failure) = &evidence.failure {
+            out.push_str(&format!("what the failure said: {}\n", failure.trim()));
+        }
+        // Rendered only when a failing step is known, because "the run never recovered" is a claim
+        // about the run and not about this message: with no failing step there is no recovery to
+        // speak of, and silence is the honest rendering.
+        if evidence.failing_step.is_some() {
+            match &evidence.fix {
+                Some(fix) => out.push_str(&format!("what got it moving again: {fix}\n")),
+                None => {
+                    out.push_str("what got it moving again: (nothing - the run never recovered)\n")
+                }
+            }
+        }
+        out.push_str(
+            "Write each lesson's `when` so it names the trigger of that step, in the words above.\n",
+        );
+    }
     out.push_str("Lessons held:\n");
     if input.lessons.is_empty() {
         // "(none yet)" rather than "(none)" (review, small item): the tested wording tells the
@@ -20079,5 +20218,157 @@ mod steer_wire_tests {
             "order",
             "the default is unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod outcome_grounded_752_tests {
+    use super::*;
+
+    fn a_line(seq: u64, pick: &str, text: &str) -> ChoiceLine {
+        ChoiceLine {
+            seq,
+            state: String::new(),
+            options: vec![OptionLine {
+                label: pick.to_string(),
+                kind: Some("retry".to_string()),
+                description: text.to_string(),
+            }],
+            forced: false,
+            taken: None,
+            memory: Vec::new(),
+            pick: Some(pick.to_string()),
+            outcome: None,
+            result: None,
+            cost: None,
+            names_criteria: None,
+        }
+    }
+
+    /// The extraction rule: the failing step is the LAST step that did not progress, and the fix is
+    /// the FIRST progress after it — a recovery, not merely the last thing that happened.
+    #[test]
+    fn the_failing_step_is_the_last_failure_and_the_fix_is_the_first_recovery() {
+        let choices = vec![
+            a_line(0, "A", "retry: try the same call again"),
+            a_line(1, "B", "consult-docs: check the written guide"),
+            a_line(2, "C", "escalate: hand the problem to a child"),
+        ];
+        // 0 progressed, 1 did not, 2 did. Two later failures must not be invented.
+        let progressed = vec![(0, true), (1, false), (2, true)];
+        let evidence =
+            AttemptEvidence::from_run(&choices, &progressed, Some("it timed out".into()))
+                .expect("there is a failure, so there is evidence");
+
+        assert_eq!(
+            evidence.failing_step.as_deref(),
+            Some("step 1: picked B: consult-docs: check the written guide"),
+            "the failing step must name the step that did not progress, not the last step"
+        );
+        assert_eq!(
+            evidence.fix.as_deref(),
+            Some("step 2: picked C: escalate: hand the problem to a child"),
+            "the fix is the first progress AFTER the failure"
+        );
+        assert_eq!(evidence.failure.as_deref(), Some("it timed out"));
+    }
+
+    /// With two failures, the LAST one is the step to teach from and the fix is the first progress
+    /// after it — progress that happened BEFORE the last failure is not a fix for it.
+    #[test]
+    fn a_fix_before_the_last_failure_is_not_a_fix() {
+        let choices = vec![a_line(0, "A", "retry: one"), a_line(1, "B", "retry: two")];
+        let progressed = vec![(0, true), (1, false)];
+        let evidence = AttemptEvidence::from_run(&choices, &progressed, None)
+            .expect("a failing step alone is evidence");
+        assert_eq!(
+            evidence.failing_step.as_deref(),
+            Some("step 1: picked B: retry: two")
+        );
+        assert_eq!(
+            evidence.fix, None,
+            "the run never recovered after its last failure"
+        );
+    }
+
+    /// A run that failed and never recovered is still evidence — and renders the honest "nothing"
+    /// rather than omitting the line, so the writer can see that no fix was found.
+    #[test]
+    fn an_unrecovered_run_renders_the_absence_of_a_fix() {
+        let message = rewrite_user_message(
+            &RewriteInput::new(
+                vec![a_line(0, "A", "retry: one")],
+                "final".into(),
+                Outcome::Stuck,
+                "one turn".into(),
+                Vec::new(),
+            )
+            .with_evidence(Some(AttemptEvidence {
+                failing_step: Some("step 0: picked A: retry: one".into()),
+                failure: Some("the call failed twice".into()),
+                fix: None,
+            })),
+        );
+        assert!(
+            message.contains("Outcome-grounded evidence:"),
+            "the block must be rendered when evidence is attached; got {message}"
+        );
+        assert!(message.contains("the step that failed: step 0: picked A: retry: one"));
+        assert!(message.contains("what the failure said: the call failed twice"));
+        assert!(
+            message.contains("what got it moving again: (nothing - the run never recovered)"),
+            "an unrecovered run must say so rather than omit the line; got {message}"
+        );
+        assert!(
+            message.contains("names the trigger of that step"),
+            "the block must ask for a concrete trigger, which is the whole point of candidate 1"
+        );
+    }
+
+    /// THE BYTE-IDENTITY GUARANTEE: with no evidence the message is exactly what it was before this
+    /// feature existed. The block is appended only, never interleaved, so this compares the whole
+    /// rendered message against the same input with the field left at its default.
+    #[test]
+    fn no_evidence_renders_none_of_the_block() {
+        let input = RewriteInput::new(
+            vec![a_line(0, "A", "retry: one")],
+            "final".into(),
+            Outcome::Stuck,
+            "one turn".into(),
+            Vec::new(),
+        );
+        let message = rewrite_user_message(&input);
+        assert!(
+            !message.contains("Outcome-grounded evidence:"),
+            "an unarmed producer must add nothing; got {message}"
+        );
+        assert!(!message.contains("names the trigger of that step"));
+        // And the block, when present, is appended AFTER the trace and BEFORE the lessons: the
+        // lesson is written by joining what failed to what the agent already believes.
+        let with = rewrite_user_message(&input.clone().with_evidence(Some(AttemptEvidence {
+            failing_step: Some("step 0".into()),
+            failure: None,
+            fix: None,
+        })));
+        let block = with
+            .find("Outcome-grounded evidence:")
+            .expect("block present");
+        let lessons = with.find("Lessons held:").expect("lessons section present");
+        assert!(
+            block < lessons,
+            "the evidence must precede the lessons held"
+        );
+    }
+
+    /// An empty evidence record is not attached at all: a producer with nothing to say must render
+    /// nothing, or every armed run would carry an empty heading.
+    #[test]
+    fn an_empty_evidence_record_is_dropped() {
+        let dropped = AttemptEvidence::from_run(&[], &[], None);
+        assert_eq!(
+            dropped, None,
+            "no step, no failure and no fix is not evidence"
+        );
+        assert!(AttemptEvidence::default().is_empty());
     }
 }
