@@ -787,7 +787,15 @@
           "path": "crates/jack-tui/src/tui.rs"
         },
         {
+          "name": "JACK_TUI_CLOCK_ZONE",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
           "name": "JACK_TUI_ELAPSED_MS",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
+          "name": "JACK_TUI_EPOCH",
           "path": "crates/jack-tui/src/tui.rs"
         },
         {

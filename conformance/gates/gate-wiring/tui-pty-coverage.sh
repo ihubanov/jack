@@ -33,7 +33,7 @@ esac
 SUITE="${TUI_PTY_SUITE:-crates/jack-cli/tests/tui_pty.rs}"
 # Bump this in the SAME change that adds a gate. The failure below prints the measured count and
 # the ordinal range, so the next addition cannot be a silent one.
-EXPECTED_GATES=135
+EXPECTED_GATES=136
 
 # The acceptance family (`fn accept_<issue>_…`) is the OTHER family in this suite: each row carries
 # a shipped-behaviour claim for one issue, and the ordinal pin above CANNOT see them — it counts
