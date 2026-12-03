@@ -4702,6 +4702,10 @@ fn lesson_key(text: &str) -> &str {
 /// `Relation::Part`: it is never offered to a directive, never removed, and code takes it anyway.
 #[must_use]
 pub fn maze_domain_spec() -> DomainSpec {
+    // #776: the maze is read with `MAZE_PARSE_STRICTNESS` = Lenient, so its kinds must not share a
+    // five-character head or a reply could not say which it meant. A construction-time refusal
+    // because the list is code-owned, so a collision is an authoring bug, not a model one.
+    assert_lenient_kinds_distinct(&MAZE_KINDS);
     DomainSpec {
         id: "maze".to_string(),
         kinds: MAZE_KINDS.iter().map(|kind| (*kind).to_string()).collect(),
@@ -11393,12 +11397,13 @@ fn lesson_from_rewrite(
 /// that a reply carrying a trailing noun (`one-way tile`) still resolves to the kind.
 const KIND_PREFIX_CHARS: usize = 5;
 
-/// Resolve one declared kind against the domain's closed list (§9.3, review D2, R2).
+/// Resolve one declared kind against the domain's closed list (§9.3, review D2, R2, #776).
 ///
-/// Strict: a kind outside the list refuses the set. Lenient (the tested rule): exact, then the
-/// **reply** starts with the first [`KIND_PREFIX_CHARS`] characters of a known kind (first match in
-/// list order, returning the domain's own spelling) — and otherwise `Ok(None)` so the lesson is kept
-/// with a null kind.
+/// Strict: a kind outside the list refuses the set. Lenient: an exact match (case-insensitive),
+/// then the **reply** starts with the first [`KIND_PREFIX_CHARS`] characters of a known kind —
+/// returning the domain's own spelling — and otherwise `Ok(None)` so the lesson is kept with a null
+/// kind. A prefix that fits more than one kind is ambiguous and also resolves to `Ok(None)`; see
+/// [`kind_prefix_collisions`] for why such a list is refused at construction instead of here.
 fn resolve_kind(
     kind: &str,
     domain: &DomainSpec,
@@ -11418,23 +11423,104 @@ fn resolve_kind(
     if lowered.is_empty() {
         return Ok(None);
     }
-    // The tested leniency runs ONE way: the REPLY starts with the first five characters of a known
-    // kind, first match in list order (`one-way tile` resolves to `one-way`). The direction is not
-    // symmetric — a reply that only *starts* with the known kind is the matched case, and a known
-    // kind that starts with the reply is NOT a match, because a short reply is a different word.
-    // Five is the tested width: long enough to pin a kind, short enough to survive a trailing noun.
-    Ok(domain
+    // An EXACT match first, before any prefix rule (#776). A reply naming a kind outright is the
+    // strongest evidence there is and must never lose to a prefix; two kinds sharing a head would
+    // otherwise take it in list order. Case-insensitively, since a cased `RETRY` is the same kind.
+    if let Some(exact) = domain
         .kinds
         .iter()
-        .find(|known| {
-            let known_lower = known.to_lowercase();
-            let head: String = known_lower.chars().take(KIND_PREFIX_CHARS).collect();
-            !head.is_empty() && lowered.starts_with(&head)
-        })
-        // Return the domain's OWN spelling: `knows_kind` is an exact match, so a canonicalisation
-        // that returned the reply's spelling would leave `prefer` set to a kind the domain does not
-        // agree it has, and eligibility would silently never match.
-        .cloned())
+        .find(|known| known.to_lowercase() == lowered)
+    {
+        return Ok(Some(exact.clone()));
+    }
+    // Then the tested leniency, which runs ONE way: the REPLY starts with the first five characters
+    // of a known kind (`one-way tile` resolves to `one-way`). The direction is not symmetric — a
+    // reply that only *starts* with the known kind is the matched case, and a known kind that
+    // starts with the reply is NOT a match, because a short reply is a different word. Five is the
+    // tested width: long enough to pin a kind, short enough to survive a trailing noun.
+    //
+    // Where the tested list is built so that first-match-wins is unambiguous this gives the same
+    // answer the tested rule gave; it does NOT where two heads collide. `searc…` fits both
+    // `search-the-web` and `search-the-code`, and taking whichever is listed first is the #776
+    // mis-binding — so a prefix match counts only when it is UNIQUE. An ambiguous one resolves to
+    // nothing and the caller keeps the lesson with a null kind rather than binding it to a kind the
+    // reply never clearly named. A lenient domain whose kinds collide is refused at construction
+    // (`lenient_domains_do_not_share_a_kind_prefix` survives freezing its list unchanged), so this
+    // refusal only bites in the gap that check leaves.
+    let mut matched = domain.kinds.iter().filter(|known| {
+        let head = kind_head(known);
+        !head.is_empty() && lowered.starts_with(&head)
+    });
+    let Some(first) = matched.next() else {
+        return Ok(None);
+    };
+    if let Some(second) = matched.next() {
+        jack_provider::debug::log(&format!(
+            "kind `{kind}` fits both `{first}` and `{second}` by their first \
+             {KIND_PREFIX_CHARS} characters and resolves to neither"
+        ));
+        return Ok(None);
+    }
+    // Return the domain's OWN spelling: `knows_kind` is an exact match, so a canonicalisation
+    // that returned the reply's spelling would leave `prefer` set to a kind the domain does not
+    // agree it has, and eligibility would silently never match.
+    Ok(Some(first.clone()))
+}
+
+/// The first [`KIND_PREFIX_CHARS`] characters of `kind`, lowercased: what a lenient reply must
+/// start with for `kind` to be a candidate.
+fn kind_head(kind: &str) -> String {
+    kind.to_lowercase()
+        .chars()
+        .take(KIND_PREFIX_CHARS)
+        .collect()
+}
+
+/// Pairs of kinds whose lenient heads are equal, so a reply naming one by its opening is ambiguous
+/// (#776): `(head, left, right)`.
+///
+/// The whole point of [`KIND_PREFIX_CHARS`] is that a reply can name a kind by its opening; two
+/// kinds sharing an opening break that, because the reply no longer says which. `Strict` uses no
+/// prefix at all, so a list is only questionable when the domain is read leniently — which is why
+/// the caller states its strictness.
+pub(crate) fn kind_prefix_collisions(kinds: &[String]) -> Vec<(String, String, String)> {
+    let mut collisions = Vec::new();
+    for (index, left) in kinds.iter().enumerate() {
+        let head = kind_head(left);
+        // An empty kind would otherwise "collide" with everything; skip it rather than pile up
+        // false pairs.
+        if head.is_empty() {
+            continue;
+        }
+        for right in &kinds[index + 1..] {
+            if kind_head(right) == head {
+                collisions.push((head.clone(), left.clone(), right.clone()));
+            }
+        }
+    }
+    collisions
+}
+
+/// Refuse, at construction, a **lenient** domain whose kinds share a [`KIND_PREFIX_CHARS`] head.
+///
+/// A construction-time refusal rather than a parse-time one because the list is code-owned: a
+/// collision is a mistake in the list, not in the model's reply, and failing it when the domain is
+/// built is far louder than nulling a kind on every reply that happens to be ambiguous. The
+/// ambiguity itself is still handled gracefully ([`resolve_kind`] returns `None`), so the two
+/// layers do different jobs: this catches the authoring bug, that keeps a run going if one slips
+/// through a list built some other way.
+pub(crate) fn assert_lenient_kinds_distinct(kinds: &[&str]) {
+    let owned: Vec<String> = kinds.iter().map(|kind| (*kind).to_string()).collect();
+    let collisions = kind_prefix_collisions(&owned);
+    assert!(
+        collisions.is_empty(),
+        "a lenient domain's kinds must not share their first {KIND_PREFIX_CHARS} characters: {}",
+        collisions
+            .iter()
+            .map(|(head, left, right)| format!("`{head}` fits both `{left}` and `{right}`"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
 }
 
 /// How a reply's defects are treated (§9.3, review D2).
@@ -18703,6 +18789,102 @@ mod tests {
             ),
             other => panic!("the lesson is still kept with a null kind; got {other:?}"),
         }
+    }
+
+    /// #776: two kinds sharing a five-character head made a truncated reply ambiguous, and the old
+    /// rule silently took whichever was listed first — the shape that stored `search-the-web` as
+    /// `search-the-code` in the peer harness. An exact match now wins outright, and a prefix that
+    /// fits more than one kind resolves to nothing.
+    #[test]
+    fn kinds_sharing_a_head_resolve_exactly_and_refuse_an_ambiguous_prefix() {
+        let domain = jack_domain_spec(
+            "search",
+            &["search-the-web", "search-the-code"],
+            "searching",
+        );
+        assert_eq!(
+            kind_prefix_collisions(&domain.kinds),
+            vec![(
+                "searc".to_string(),
+                "search-the-web".to_string(),
+                "search-the-code".to_string()
+            )],
+            "the shared head is what makes these ambiguous"
+        );
+
+        // The exact name resolves, in either order, whichever way the list happens to be built.
+        for (reply, expected) in [
+            ("search-the-web", "search-the-web"),
+            ("search-the-code", "search-the-code"),
+            ("SEARCH-THE-CODE", "search-the-code"),
+        ] {
+            let set = format!(r#"[{{"when":"x","lesson":"PREFER it","prefer":"{reply}"}}]"#);
+            match parse_rewrite_with(&domain, &set, ParseStrictness::Lenient) {
+                Rewrite::Accepted(lessons) => assert_eq!(
+                    lessons[0].prefer.as_deref(),
+                    Some(expected),
+                    "`{reply}` names the kind outright and must not lose to list order"
+                ),
+                other => panic!("an exact kind resolves; got {other:?}"),
+            }
+        }
+
+        // A prefix that fits both is ambiguous: the lesson is kept with a null kind rather than
+        // being bound to whichever one is listed first. Note this is EVERY prefix reply with a
+        // colliding pair — both heads are `searc`, so any reply opening that way fits both. That is
+        // why the exact match above has to exist: with the pair alone, exact is the only way in.
+        let ambiguous = r#"[{"when":"x","lesson":"PREFER the search","prefer":"searc"}]"#;
+        match parse_rewrite_with(&domain, ambiguous, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].prefer, None,
+                "`searc` fits both kinds, so it names neither"
+            ),
+            other => panic!("an ambiguous prefix nulls and keeps the lesson; got {other:?}"),
+        }
+
+        // The unique-prefix rule is not a blanket refusal of every prefix: in a domain whose heads
+        // differ, a reply fitting only one still resolves.
+        let distinct = jack_domain_spec("mixed", &["search-the-web", "retry"], "mixed");
+        let unique = r#"[{"when":"x","lesson":"PREFER retrying","prefer":"retrying"}]"#;
+        match parse_rewrite_with(&distinct, unique, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].prefer.as_deref(),
+                Some("retry"),
+                "`retrying` fits only `retry`'s head and still resolves"
+            ),
+            other => panic!("a unique prefix resolves; got {other:?}"),
+        }
+    }
+
+    /// #776: the construction-time refusal, and that it does NOT fire on the domains that exist.
+    #[test]
+    fn a_lenient_domain_refuses_kinds_that_share_a_head() {
+        // The live lenient domain is clean, so its constructor does not panic.
+        assert!(kind_prefix_collisions(&maze_domain_spec().kinds).is_empty());
+        assert!(kind_prefix_collisions(&test_domain().kinds).is_empty());
+
+        // Three kinds, two of them sharing a head: the pair is named, the odd one is not.
+        assert_eq!(
+            kind_prefix_collisions(&[
+                "search-the-web".to_string(),
+                "retry".to_string(),
+                "search-the-code".to_string(),
+            ]),
+            vec![(
+                "searc".to_string(),
+                "search-the-web".to_string(),
+                "search-the-code".to_string()
+            )]
+        );
+
+        // And the assert actually fires on such a list.
+        let fired = std::panic::catch_unwind(|| {
+            assert_lenient_kinds_distinct(&["search-the-web", "search-the-code"]);
+        });
+        assert!(
+            fired.is_err(),
+            "a colliding list must be refused at construction"
+        );
     }
 
     /// The task-specific check is a Jack-domain rule with no tested counterpart, so the leniency
