@@ -20,10 +20,8 @@ fn script(calls: &str, dirs: &[&Path]) -> Vec<serde_json::Value> {
     // scripts are the same length, so the pid alone would collide.
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = PathBuf::from(std::env::temp_dir()).join(format!(
-        "jack-780-script-{}-{seq}.json",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("jack-780-script-{}-{seq}.json", std::process::id()));
     std::fs::write(&path, calls).expect("write script");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.arg("--invoke-tool-script").arg(&path);
@@ -33,7 +31,8 @@ fn script(calls: &str, dirs: &[&Path]) -> Vec<serde_json::Value> {
     let out = cmd.output().expect("run jack");
     let _ = std::fs::remove_file(&path);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("script output is not JSON: {e}\n{stdout}"))
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("script output is not JSON: {e}\n{stdout}"))
 }
 
 /// A directory this test owns, removed on the panic path too.
@@ -91,10 +90,9 @@ fn a_read_licenses_an_edit_across_the_path_spellings() {
     // The `~/` spelling only means this file if the file IS under the home dir, so make a second
     // file there for that arm and skip it when the home dir is not writable.
     let home = std::env::var("HOME").ok().map(PathBuf::from);
-    let home_file = home.as_ref().map(|h| h.join(format!(
-        "jack-780-home-{}.md",
-        std::process::id()
-    )));
+    let home_file = home
+        .as_ref()
+        .map(|h| h.join(format!("jack-780-home-{}.md", std::process::id())));
     if let Some(home_file) = home_file.as_ref() {
         std::fs::write(home_file, "present\n").expect("write home file");
     }
@@ -125,7 +123,11 @@ fn a_read_licenses_an_edit_across_the_path_spellings() {
 
     if out.len() > 2 {
         // The record has arm through `~/`: read and edit must agree on one key.
-        assert_eq!(out[3]["status"], "ok", "a `~/` read must license a `~/` edit: {}", out[3]["content"]);
+        assert_eq!(
+            out[3]["status"], "ok",
+            "a `~/` read must license a `~/` edit: {}",
+            out[3]["content"]
+        );
         assert_eq!(
             std::fs::read_to_string(home_file.as_ref().unwrap()).unwrap(),
             "changed\n"
@@ -195,7 +197,10 @@ fn a_read_also_licenses_a_write_across_spellings() {
         r#"{{"name":"Write","input":{{"file_path":{},"content":"new\n"}}}}"#,
         serde_json::to_string(&link.join("rewrite.md").display().to_string()).unwrap()
     );
-    let out = script(&format!("[{},{}]", read(&file.display().to_string()), write), &[&dir]);
+    let out = script(
+        &format!("[{},{}]", read(&file.display().to_string()), write),
+        &[&dir],
+    );
     assert_eq!(
         out[1]["status"], "ok",
         "a Write through the symlinked spelling must be licensed by the read: {}",

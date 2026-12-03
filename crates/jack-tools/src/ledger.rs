@@ -176,7 +176,10 @@ mod tests {
 
         let ledger = new_ledger();
         record(&ledger, &link.join("f.md"));
-        assert!(has(&ledger, &file), "the real spelling must match a linked read");
+        assert!(
+            has(&ledger, &file),
+            "the real spelling must match a linked read"
+        );
 
         let ledger = new_ledger();
         record(&ledger, &file);

@@ -752,9 +752,15 @@ mod tests {
         let mut with_scratch = ctx(&workspace);
         with_scratch.scratch_tmpdir = Some(scratch.clone());
         let out = Read::new(ledger.clone())
-            .call(json!({ "file_path": file.to_str().unwrap() }), &with_scratch)
+            .call(
+                json!({ "file_path": file.to_str().unwrap() }),
+                &with_scratch,
+            )
             .await;
-        assert!(matches!(out, Outcome::Ok { .. }), "the scratch read succeeds");
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the scratch read succeeds"
+        );
         assert!(
             crate::ledger::has(&ledger, &file),
             "a scratch read must be recorded, or no Edit can reach the file"
@@ -765,9 +771,15 @@ mod tests {
         // reason the arm above works at all.
         let plain = new_ledger();
         let out = Read::new(plain.clone())
-            .call(json!({ "file_path": file.to_str().unwrap() }), &ctx(&workspace))
+            .call(
+                json!({ "file_path": file.to_str().unwrap() }),
+                &ctx(&workspace),
+            )
             .await;
-        assert!(matches!(out, Outcome::Error { .. }), "gate still refuses: {out:?}");
+        assert!(
+            matches!(out, Outcome::Error { .. }),
+            "gate still refuses: {out:?}"
+        );
         assert!(!crate::ledger::has(&plain, &file));
 
         let _ = std::fs::remove_dir_all(workspace);
