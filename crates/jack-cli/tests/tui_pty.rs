@@ -14549,22 +14549,29 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
 #[test]
 fn gate103_jacks_answer_opens_with_its_own_header_row() {
     let _serial = pty_lock();
-    // `[jack] <HH:MM:SSZ>` — see the doc comment. Matched structurally so the gate needs no pinned
-    // clock; the digits are the live wall clock `header_clock` derives.
+    // `[jack] <HH:MM:SS>` — see the doc comment. Matched structurally so the gate needs no pinned
+    // clock; the digits are the live wall clock `header_clock` derives. The `Z` suffix is OPTIONAL
+    // (#758): it marks a UTC stamp, and the display clock now defaults to the operator's own zone,
+    // which carries no suffix. Both are the same live clock in the same format, so both pass.
     let is_header_row = |r: &str| {
         let r = r.trim_end();
         let Some(rest) = r.strip_prefix(JACK_LABEL) else {
             return false;
         };
-        // Exactly one separating space, then `HH:MM:SSZ` and NOTHING after it.
+        // Exactly one separating space, then `HH:MM:SS` with an optional `Z`, and NOTHING after.
         let Some(clock) = rest.strip_prefix(' ') else {
             return false;
         };
         let b = clock.as_bytes();
-        if b.len() != 9 || b[8] != b'Z' || b[2] != b':' || b[5] != b':' {
+        let (digits_end, len_ok) = match b.len() {
+            8 => (8, b[7] != b'Z'),
+            9 => (8, b[8] == b'Z'),
+            _ => (0, false),
+        };
+        if !len_ok || b[2] != b':' || b[5] != b':' {
             return false;
         }
-        b[..8].iter().enumerate().all(|(i, c)| {
+        b[..digits_end].iter().enumerate().all(|(i, c)| {
             if i == 2 || i == 5 {
                 *c == b':'
             } else {
