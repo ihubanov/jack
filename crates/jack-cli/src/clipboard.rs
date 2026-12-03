@@ -235,7 +235,7 @@ fn downscale(bytes: &[u8], media_type: &str) -> Option<(Vec<u8>, String)> {
             .unwrap_or(0)
     ));
     let input = stem.with_extension(ext);
-    let output = stem.with_extension(format!("scaled.png"));
+    let output = stem.with_extension("scaled.png");
     std::fs::write(&input, bytes).ok()?;
     // The scale filter caps the LONG edge: `min(1568,iw)` on width and `-1` lets the height follow
     // the aspect ratio, which is what keeps a tall screenshot from being stretched.

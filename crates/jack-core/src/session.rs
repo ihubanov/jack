@@ -92,13 +92,73 @@ fn hhmm_from_ms(ms: u64) -> String {
     format!("{:02}:{:02}", rem / 3600, (rem % 3600) / 60)
 }
 
-/// Who currently has a session open (#753): the pid, and when it took the lock.
+/// The same instant in the operator's **local** zone (#765).
+///
+/// The refusal tells a human where to find the window holding their session, so the clock it shows
+/// has to be the one on their wall. #758 settled the rule for the TUI clock and this follows it:
+/// ask `libc::localtime_r` rather than reading `TZ` by hand, because only the C library knows the
+/// DST transitions. Falls back to UTC when there is no local zone to ask — wrong by an offset,
+/// never by a crash or an empty string.
+fn local_hhmm_from_ms(ms: u64) -> String {
+    #[cfg(unix)]
+    {
+        // The same conversion `jack-tui`'s `local_offset_secs` makes for the header clock.
+        let t = (ms / 1000).min(i64::MAX as u64) as libc::time_t;
+        // SAFETY: `localtime_r` writes into a caller-owned `tm` and reads only `t`; no shared
+        // state is touched and the null return (no local zone) is checked before use.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return hhmm_from_ms(ms);
+        }
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+    #[cfg(not(unix))]
+    {
+        hhmm_from_ms(ms)
+    }
+}
+
+/// The terminal this process is on, as `/dev/pts/4`, for the refusal to name (#765).
+///
+/// A pid alone cannot be found among a dozen windows; the tty is what the operator can actually
+/// look at. Read as a symlink, because that is what the descriptor IS: `/proc/self/fd/0` (Linux)
+/// and `/dev/fd/0` (the BSDs and macOS) both point at the device. `None` when no descriptor is a
+/// terminal — a redirected or headless run — which the refusal then says out loud rather than
+/// leaving a gap.
+fn our_tty() -> Option<String> {
+    #[cfg(unix)]
+    {
+        for fd in 0..=2 {
+            for base in ["/proc/self/fd", "/dev/fd"] {
+                let Ok(target) = std::fs::read_link(format!("{base}/{fd}")) else {
+                    continue;
+                };
+                let shown = target.to_string_lossy().into_owned();
+                // `/dev/pts/4`, `/dev/ttys003`: a character device, not a pipe or a socket, which
+                // is what a redirected run's descriptors resolve to.
+                if shown.starts_with("/dev/") && shown != "/dev/null" {
+                    return Some(shown);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Who currently has a session open (#753): the pid, when it took the lock, and where it is (#765).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHolder {
     /// The holding process.
     pub pid: u32,
     /// When it took the lock, epoch milliseconds.
     pub since_ms: u64,
+    /// The holder's terminal (`/dev/pts/4`), when it had one (#765). `None` is a real answer — a
+    /// headless holder — and the refusal says so rather than omitting the field.
+    pub tty: Option<String>,
 }
 
 impl SessionHolder {
@@ -109,14 +169,54 @@ impl SessionHolder {
             since_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
+            tty: our_tty(),
         }
     }
 
-    /// The instant the lock was taken, as `HH:MM` (UTC) — what the refusal and the picker row say
-    /// (`in use by pid 1234 (started 22:02)`).
+    /// The instant the lock was taken, as `HH:MM`. Local, because the reader is a human looking at
+    /// a clock (#765); the picker row and the refusal share it.
     #[must_use]
     pub fn since_hhmm(&self) -> String {
-        hhmm_from_ms(self.since_ms)
+        local_hhmm_from_ms(self.since_ms)
+    }
+
+    /// The holder's terminal as a phrase: `on /dev/pts/4`, or `on no tty` when it has none.
+    ///
+    /// Always a phrase, never empty: "in pid 1234" with no terminal sentence is exactly the
+    /// information gap #765 is about.
+    #[must_use]
+    pub fn tty_phrase(&self) -> String {
+        match self.tty.as_deref() {
+            Some(tty) => format!("on {tty}"),
+            None => "on no tty".to_string(),
+        }
+    }
+
+    /// Is the recorded holder still running? The takeover question (#765 item 4).
+    ///
+    /// Asks the OS rather than assuming: `flock(2)` already releases on process death, so a lock
+    /// this process just acquired whose record names a DEAD pid was a stale file, and saying so is
+    /// the difference between a silent takeover and a confusing one. Signal 0 checks for
+    /// existence and permission only — nothing is delivered.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Ok(pid) = libc::pid_t::try_from(self.pid) else {
+                return false;
+            };
+            // SAFETY: `kill` with signal 0 performs the existence/permission check only.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == 0 {
+                return true;
+            }
+            // `EPERM` means it exists and belongs to someone else: alive.
+            io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
 }
 
@@ -176,11 +276,13 @@ impl SessionLock {
                 // Only the holder writes, and only while holding, so a reader can never see a
                 // holder record written by a process that does not own the lock.
                 file.set_len(0)?;
-                file.write_all(
-                    json!({ "pid": holder.pid, "since": holder.since_ms })
-                        .to_string()
-                        .as_bytes(),
-                )?;
+                // #765: the tty is written too, so a refusal can point the operator at the
+                // window rather than at a pid they would have to look up.
+                let mut record = json!({ "pid": holder.pid, "since": holder.since_ms });
+                if let Some(tty) = holder.tty.as_deref() {
+                    record["tty"] = json!(tty);
+                }
+                file.write_all(record.to_string().as_bytes())?;
                 file.flush()?;
             }
             Ok(Self { _file: file })
@@ -346,11 +448,48 @@ impl SessionStore {
                         Some(SessionHolder {
                             pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
                             since_ms: value.get("since").and_then(Value::as_u64).unwrap_or(0),
+                            tty: value.get("tty").and_then(Value::as_str).map(str::to_string),
                         })
                     })
             }
             Err(_) => None,
         }
+    }
+
+    /// The notice for a lock file left behind by a DEAD holder (#765 item 4).
+    ///
+    /// `flock(2)` already releases on process death, so the next open simply succeeds — the session
+    /// is never refused. What is left is the *record* in the file naming a pid that is gone, and
+    /// taking the lock over silently would leave the operator wondering which of their windows is
+    /// still running. This answers that question once, at open time.
+    ///
+    /// `None` in the ordinary case: no file, or a file whose holder is alive (which cannot happen
+    /// while a lock is free, but the check is cheap and the confusion it prevents is real).
+    #[must_use]
+    pub fn stale_lock_notice(&self, id: &str) -> Option<String> {
+        let path = self.lock_path(id);
+        if !path.is_file() {
+            return None;
+        }
+        // Nobody holds it (or we would be refused, not taking over). The bytes are a leftover.
+        let Ok(_free) = SessionLock::try_acquire(&path, None) else {
+            return None;
+        };
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+        let holder = SessionHolder {
+            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
+            since_ms: value.get("since").and_then(Value::as_u64).unwrap_or(0),
+            tty: value.get("tty").and_then(Value::as_str).map(str::to_string),
+        };
+        if holder.is_alive() {
+            return None;
+        }
+        Some(format!(
+            "took over a stale lock from pid {} {} — that process is gone, \
+             so this session is yours",
+            holder.pid,
+            holder.tty_phrase()
+        ))
     }
 
     /// The one operator-facing sentence for a session this process could not open because someone
@@ -364,8 +503,14 @@ impl SessionStore {
     /// Names the session the way a picker row does — its recorded `/rename` title, else the short
     /// id — because a full uuid is unreadable in a one-line notice. The holder is named when the
     /// lock file knows it: "in use" with no pid leaves the operator unable to tell their own other
-    /// window from a stranded process. Both actions that actually resolve it are offered, and
-    /// `fork` is among them because continuing in a copy is often what was wanted anyway.
+    /// window from a stranded process.
+    ///
+    /// The way out is an exact COMMAND, not a description (#765). "fork to continue in a copy" said
+    /// what to do but not what to type, so the sentence ends with the copyable
+    /// `jack --resume <id> --fork-session`. The `<id>` there is the FULL uuid even though the
+    /// session is shown by its title: the title is for recognition, the command is for the shell,
+    /// and `--resume` accepts only the id. Getting this wrong is not cosmetic — the operator in
+    /// #765 was left at a silent shell with no way back into the work.
     #[must_use]
     pub fn refused_message(&self, id: &str) -> String {
         let shown = self
@@ -373,17 +518,23 @@ impl SessionStore {
             .ok()
             .flatten()
             .unwrap_or_else(|| id.get(..8).unwrap_or(id).to_string());
+        // #765: the holder is named by pid, TERMINAL and time — the three facts needed to go and
+        // find it. A pid on its own is a number; the tty is the window.
         let detail = self.holder_of(id).map_or_else(
             || "is open in another process".to_string(),
             |holder| {
                 format!(
-                    "is open in pid {} (started {})",
+                    "is open in pid {} {} since {}",
                     holder.pid,
+                    holder.tty_phrase(),
                     holder.since_hhmm()
                 )
             },
         );
-        format!("\"{shown}\" {detail}; attach to that window, or fork to continue in a copy")
+        format!(
+            "\"{shown}\" {detail}; attach to that window, or continue in a copy: \
+             jack --resume {id} --fork-session"
+        )
     }
 
     /// `<config-home>/projects/<slug>/<id>.reports.ndjson` — this session's durable
@@ -2061,6 +2212,115 @@ mod lock_tests {
         let lock = store.lock_path(&id);
         assert_eq!(store.holder_of(&id), None);
         assert!(!lock.exists(), "probing created {}", lock.display());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #765 item 4: a lock taken OVER from a dead holder says so, and one from a live holder says
+    /// nothing — the takeover is silent only when there is nothing to explain.
+    #[test]
+    fn a_taken_over_lock_names_the_dead_holder_once() {
+        let home = scratch("takeover");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/takeover-cwd"));
+        let id = new_session_id();
+        std::fs::create_dir_all(store.project_dir()).unwrap();
+        // A pid no process can have: "the process is gone", without depending on a corpse that a
+        // busy host might have already reused.
+        let dead_pid = 4_000_000_u32;
+        assert!(
+            !SessionHolder {
+                pid: dead_pid,
+                since_ms: 0,
+                tty: None,
+            }
+            .is_alive(),
+            "precondition: an unused pid must read as dead"
+        );
+        std::fs::write(
+            store.lock_path(&id),
+            json!({ "pid": dead_pid, "since": 1_700_000_000_000u64, "tty": "/dev/pts/9" })
+                .to_string(),
+        )
+        .unwrap();
+        let notice = store
+            .stale_lock_notice(&id)
+            .expect("a dead holder's lock must be announced");
+        assert!(
+            notice.contains(&dead_pid.to_string()) && notice.contains("/dev/pts/9"),
+            "the notice must name the corpse and its window: {notice}"
+        );
+        // A session with no lock file at all has nothing to announce.
+        assert_eq!(
+            store.stale_lock_notice(&new_session_id()),
+            None,
+            "a session with no lock file has nothing to announce"
+        );
+        // A record naming a LIVE pid is not a stale lock: someone is there, and the notice would be
+        // a lie. (This process is alive by definition.)
+        std::fs::write(
+            store.lock_path(&id),
+            json!({ "pid": std::process::id(), "since": 1_700_000_000_000u64 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.stale_lock_notice(&id),
+            None,
+            "a live holder must not be announced as stale"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #765: the refusal says where the holder IS — pid, terminal and local start time — because a
+    /// pid alone cannot be found among many windows. The tty is the fact the operator acts on.
+    ///
+    /// The lock is really HELD here, not merely recorded in the file: `refused_message` asks
+    /// `flock` who the holder is (a dead pid's leftover bytes are not a holder), so a test that
+    /// only wrote the record would grade the "another process" fallback instead of the message.
+    #[test]
+    fn the_refusal_names_the_pid_the_terminal_and_the_time() {
+        let home = scratch("refusal");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/refusal-cwd"));
+        let id = new_session_id();
+        std::fs::create_dir_all(store.project_dir()).unwrap();
+        let path = store.lock_path(&id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open the lock file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `file` owns a valid fd for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(
+                rc, 0,
+                "the test could not take the lock it is about to report"
+            );
+        }
+        let record = json!({
+            "pid": std::process::id(),
+            "since": 1_700_000_000_000u64,
+            "tty": "/dev/pts/7",
+        });
+        std::fs::write(&path, record.to_string()).unwrap();
+
+        let message = store.refused_message(&id);
+        assert!(
+            message.contains(&std::process::id().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains("/dev/pts/7"),
+            "the refusal must name the holder's terminal (#765): {message}"
+        );
+        // The way out is a copyable COMMAND naming the full id, not a description of one.
+        assert!(
+            message.contains(&format!("jack --resume {id} --fork-session")),
+            "{message}"
+        );
+        drop(file);
         std::fs::remove_dir_all(&home).ok();
     }
 

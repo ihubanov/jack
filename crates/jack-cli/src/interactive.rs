@@ -991,6 +991,41 @@ impl Drop for Screen {
     }
 }
 
+/// How to come back to this session, printed once the terminal is the operator's again (#765 item
+/// 3).
+///
+/// A `Drop` guard declared BEFORE [`Screen`], so it runs AFTER the screen is restored: drop order is
+/// the reverse of declaration, and a line written while the alternate screen is held is discarded
+/// by the restore. That ordering is the whole point — #765 is a report of exactly that mistake made
+/// with the refusal sentence, leaving `jack --resume` looking like a silent exit.
+///
+/// It names the id always and the `/rename` title when there is one: the id is what `--resume`
+/// accepts, the title is how a human recognises the session they just left.
+struct ResumeHint {
+    id: String,
+    /// The store the name is read from at DROP time, not at declaration time: a `/rename` during
+    /// the session must be what the operator sees on the way out, and by then the terminal is
+    /// restored so the read happens on the ordinary screen.
+    store: SessionStore,
+    /// Set once this run's transcript is actually open. The guard is declared BEFORE the screen so
+    /// it drops after the restore, but the session is opened much later — so a launch that dies
+    /// between the two (a renderer that cannot attach, a terminal that will not take the screen)
+    /// must not offer `--resume` for a session it never created.
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ResumeHint {
+    fn drop(&mut self) {
+        if !self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match self.store.read_custom_title(&self.id).ok().flatten() {
+            Some(name) => eprintln!("resume this session: jack --resume {}  ({name})", self.id),
+            None => eprintln!("resume this session: jack --resume {}", self.id),
+        }
+    }
+}
+
 /// Unlink the bound peer socket and its discovery entry when the interactive launch returns
 /// (#534). A normal return runs destructors; the terminating signals are owned by
 /// `turn::spawn_peer_cleanup`, which does not rely on them.
@@ -1178,6 +1213,40 @@ pub async fn run_interactive(
     // slow tier notices above were moved off this path (#442). The subset is local-only, so
     // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
     crate::vitals::print_startup_line();
+
+    // #765: the two things the operator has to be able to read AFTER this process gives the
+    // terminal back — the refusal that keeps them out of a held session, and the way back in.
+    //
+    // The refusal is decided HERE, while the ordinary screen is still up. It used to be decided
+    // after `Screen::enter` below, so the sentence was painted into the alternate buffer and
+    // discarded by the restore: `jack --resume <id>` returned to the shell with no reason given,
+    // which is the silent exit #765 reports. The open site further down keeps its own refusal as
+    // the race guard for a lock taken between this check and that open.
+    //
+    // The hint is a guard declared BEFORE `screen`, so it drops AFTER the terminal is restored.
+    let session_probe = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    if plan.persist {
+        // A FORK reads the parent WITHOUT locking it (#753): continuing in a copy while the
+        // original window keeps running is exactly what `--fork-session` is for, so a held parent
+        // is not a refusal on that path.
+        let opening = plan.resume_from.as_deref().unwrap_or(&plan.id);
+        if !plan.fork {
+            if let Some(notice) = session_probe.stale_lock_notice(opening) {
+                eprintln!("warning: {notice}");
+            }
+            if session_probe.holder_of(opening).is_some() {
+                eprintln!("error: {}", session_probe.refused_message(opening));
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let resume_hint_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut resume_hint = plan.persist.then(|| ResumeHint {
+        id: plan.id.clone(),
+        store: session_probe.clone(),
+        armed: resume_hint_armed.clone(),
+    });
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
@@ -2413,10 +2482,21 @@ pub async fn run_interactive(
             None => store.create(&plan.id),
         };
         match opened {
-            Ok(session) => Some(Arc::new(Mutex::new(session))),
+            Ok(session) => {
+                // #765: the transcript is open, so the exit hint is now true — from here on this
+                // run owns a session a later `--resume` can really return to.
+                resume_hint_armed.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Arc::new(Mutex::new(session)))
+            }
             // #753: a session open elsewhere is not a generic I/O failure — say who holds it and
             // what to do, rather than the bare error text.
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                // #765: give the terminal back BEFORE the sentence is written. The pre-screen
+                // check above already refuses the ordinary case; this arm catches a lock taken in
+                // the race between that check and this open, and a refusal printed into the
+                // alternate buffer is the invisible-exit bug this issue is about.
+                drop(screen);
+                crate::sage_node::set_screen_owned(false);
                 eprintln!("error: {}", store.refused_message(opening));
                 return ExitCode::from(1);
             }
@@ -3527,6 +3607,14 @@ pub async fn run_interactive(
                                             {
                                                 session = Some(new_session);
                                                 history = new_history;
+                                                // #765: the exit hint must name the session this
+                                                // window is in NOW. Left pointing at the launch
+                                                // id, it would send the operator back to the
+                                                // session they deliberately left (#763 is the
+                                                // same switch seen from the lock side).
+                                                if let Some(hint) = resume_hint.as_mut() {
+                                                    hint.id.clone_from(&id);
+                                                }
                                                 // #737/#761: say which session this window is
                                                 // typing into NOW, not the one it left. The
                                                 // launch `--name` is deliberately NOT passed on:
@@ -4557,6 +4645,11 @@ pub async fn run_interactive(
                             {
                                 session = Some(new_session);
                                 history = new_history;
+                                // #765: same retarget as the direct `/resume` arm above — the
+                                // picker is the other way into a session.
+                                if let Some(hint) = resume_hint.as_mut() {
+                                    hint.id.clone_from(&id);
+                                }
                                 // #761: the picker is the OTHER way in, and it left the header
                                 // and the status bar naming the session that was left.
                                 active_session_changed(
