@@ -100,6 +100,11 @@ mod session_facts;
 // outside the edit tools). Compiled with the turn it serves.
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 mod git;
+// Reading an IMAGE off the clipboard for a prompt (#740) — the READ half the operator's screenshot
+// paste needed (the write half already lives in `jack-tui`). Only the interactive surface has a
+// composer to attach to, so this is compiled with that surface.
+#[cfg(feature = "tui")]
+mod clipboard;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;

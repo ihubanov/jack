@@ -224,6 +224,9 @@ impl Key {
     pub const CTRL_D: Self = Self::ctrl_char('d');
     /// Ctrl+Q — a quit key; the same exit intent as `/quit` (§10 action table).
     pub const CTRL_Q: Self = Self::ctrl_char('q');
+    /// Ctrl-V — attach the clipboard's image to this prompt (#740). Free in the composer: no
+    /// other action claims it, and the reader's raw fall-through ignores an unbound ctrl letter.
+    pub const CTRL_V: Self = Self::ctrl_char('v');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
     pub const CTRL_O: Self = Self::ctrl_char('o');
     /// Ctrl+G — expand the last finished tool card's full output in a pager (#319).
@@ -583,6 +586,14 @@ pub enum ComposerKey {
     /// terminal. These two chords are distinguishable on the plain wire (ESC CR and LF), and the
     /// trailing-`\\` continuation stays as the third spelling.
     Newline,
+    /// `Ctrl-V` — attach the clipboard's IMAGE to this prompt (#740).
+    ///
+    /// The operator pasted a screenshot and nothing was attached, because Jack could only WRITE the
+    /// clipboard; there was no read path at all. A bracketed paste is text by definition, so an
+    /// image needs its own intent. `Ctrl-V` is free in the composer (no other action claims it, and
+    /// it is not on the `Ctrl-C`/`Ctrl-D` policy paths), and the reader treats it as a best-effort
+    /// probe: on a text-only clipboard it says so and attaches nothing.
+    PasteImage,
 }
 
 impl ComposerKey {
@@ -635,6 +646,7 @@ impl ComposerKey {
             "scroll-page-up" | "scroll_page_up" => Some(Self::ScrollPageUp),
             "scroll-page-down" | "scroll_page_down" => Some(Self::ScrollPageDown),
             "newline" => Some(Self::Newline),
+            "paste-image" | "paste_image" => Some(Self::PasteImage),
             _ => None,
         }
     }
@@ -835,6 +847,9 @@ impl Keymap {
                 // as a ctrl-modified char rather than as Enter).
                 (Key::ALT_ENTER, ComposerKey::Newline),
                 (Key::CTRL_J, ComposerKey::Newline),
+                // #740: attach the clipboard's image. A bracketed paste is TEXT by definition, so
+                // an image needs an intent of its own; `ctrl+v` is free in the composer.
+                (Key::CTRL_V, ComposerKey::PasteImage),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.

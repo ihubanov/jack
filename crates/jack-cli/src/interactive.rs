@@ -34,6 +34,8 @@
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
 use std::collections::HashMap;
+// #740: the probe message a clipboard/attachment read sends back from its worker.
+use crate::clipboard::ImageProbe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,6 +95,12 @@ fn normalise_paste_newlines(text: &str) -> String {
 /// head plus a count of what is hidden, so a 5 MB paste cannot scroll the turn off screen.
 const PASTE_PREVIEW_MAX_LINES: usize = 20;
 
+/// #740: how many CHARACTERS of the preview the transcript shows before truncating. A line bound
+/// alone is not a bound: a single-line paste (base64, a minified blob, one log line) has ONE line,
+/// passes the line gate whole, and floods the viewport until the turn's own attribution row scrolls
+/// off it — which reads as "no turn was rendered".
+const PASTE_PREVIEW_MAX_CHARS: usize = 400;
+
 /// How many lines a normalised paste holds — always at least one, so an empty paste is never
 /// announced as `0 lines`.
 fn paste_line_count(blob: &str) -> usize {
@@ -117,12 +125,27 @@ fn paste_size_label(bytes: usize) -> String {
 /// the operator can see that more was sent than is on screen.
 fn paste_preview(blob: &str) -> String {
     let lines: Vec<&str> = blob.lines().collect();
-    if lines.len() <= PASTE_PREVIEW_MAX_LINES {
+    if lines.len() <= PASTE_PREVIEW_MAX_LINES && blob.chars().count() <= PASTE_PREVIEW_MAX_CHARS {
         return blob.to_string();
     }
-    let shown = lines[..PASTE_PREVIEW_MAX_LINES].join("\n");
-    let hidden = lines.len() - PASTE_PREVIEW_MAX_LINES;
-    format!("{shown}\n\u{2026} (+{hidden} more lines sent)")
+    let head = lines
+        .iter()
+        .take(PASTE_PREVIEW_MAX_LINES)
+        .copied()
+        .collect::<Vec<&str>>()
+        .join("\n");
+    // Bound CHARACTERS as well as lines. A single-line 8000 B paste has ONE line, so the line gate
+    // passed it whole; it then flooded ~100 rows and scrolled the turn's own `operator@jack \u{276f} `
+    // attribution row out of the viewport, which reads as "no turn was rendered" (gate120).
+    let shown: String = head.chars().take(PASTE_PREVIEW_MAX_CHARS).collect();
+    let hidden_lines = lines.len().saturating_sub(PASTE_PREVIEW_MAX_LINES);
+    let hidden_chars = head.chars().count().saturating_sub(PASTE_PREVIEW_MAX_CHARS);
+    let trailer = match (hidden_lines, hidden_chars) {
+        (0, c) => format!("\u{2026} (+{c} more chars sent)"),
+        (l, 0) => format!("\u{2026} (+{l} more lines sent)"),
+        (l, c) => format!("\u{2026} (+{l} more lines, {c} more chars sent)"),
+    };
+    format!("{shown}\n{trailer}")
 }
 
 /// Expand every placeholder in `text` to a **bounded** preview for the TRANSCRIPT (#740).
@@ -2993,6 +3016,7 @@ pub async fn run_interactive(
                 InputEvent::Submit {
                     text,
                     display: String::new(),
+                    images: Vec::new(),
                 },
                 false,
             )
@@ -3038,6 +3062,7 @@ pub async fn run_interactive(
                                         InputEvent::Submit {
                                             text: String::new(),
                                             display: String::new(),
+                                            images: Vec::new(),
                                         },
                                         true,
                                     )
@@ -3088,7 +3113,11 @@ pub async fn run_interactive(
             }
         };
         match event {
-            InputEvent::Submit { mut text, display } => {
+            InputEvent::Submit {
+                mut text,
+                display,
+                images,
+            } => {
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -3688,9 +3717,20 @@ pub async fn run_interactive(
                         display.clone()
                     };
                     ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                    // #740: the prompt's text first, then one real image block per attachment —
+                    // the model must RECEIVE the picture, not a `[Image #N]` description of one.
+                    // The label stays in the text so the operator's own turn reads as they wrote
+                    // it, and each block carries only its payload and media type.
+                    let mut content = vec![ContentBlock::Text { text: text.clone() }];
+                    for image in &images {
+                        content.push(ContentBlock::Image {
+                            data: image.data.clone(),
+                            media_type: image.media_type.clone(),
+                        });
+                    }
                     history.push(Message {
                         role: Role::User,
-                        content: vec![ContentBlock::Text { text: text.clone() }],
+                        content,
                         is_meta: false,
                     });
 
@@ -5993,6 +6033,20 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
         // #740: the counter starts at 1, not 0. The placeholder is an operator-facing label, and
         // `[pasted #0: ...]` read as "the paste before the first one" in the report.
         let mut next_paste_id: u32 = 1;
+        // #740: images attached to THIS prompt, and the counter behind their `[Image #N]` labels.
+        // They live beside the paste store because they are the same kind of thing — an attachment
+        // the operator added to the composer that must reach the model as real content, not prose.
+        // A label deleted from the composer removes its image at submit, so "removable before
+        // send" is just editing text.
+        let mut images: Vec<jack_tui::ComposerImage> = Vec::new();
+        let mut next_image_id: u32 = 1;
+        // Reading the clipboard spawns a worker and reports back here, so a slow (or hung) tool
+        // never parks the reader. The reader drains this at its tick, which is where an attachment
+        // becomes visible in the composer.
+        // #740: the probe's result PLUS the paste text to fall back to. A pasted path can only be
+        // classified by reading it, which happens on a worker, so the decision "attach the image"
+        // vs "paste this as text" is made at the tick — one place, never both.
+        let (image_tx, image_rx) = std::sync::mpsc::channel::<ImageProbe>();
         // Echo the current composer (text + caret) to the renderer after each edit.
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // #718: whether an edit has landed that the renderer has not been told about yet. Burst text
@@ -6061,6 +6115,49 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                 // A tick with nothing pending: the burst is over, so this is where the one
                 // deferred repaint goes out.
                 Ok(false) => {
+                    // #740: an image read that finished while the loop was idle becomes an
+                    // attachment here — the tick is the loop's one "something happened" point, so
+                    // a worker's result never has to interrupt a read.
+                    while let Ok(probe) = image_rx.try_recv() {
+                        match probe.outcome {
+                            Ok(Some(prepared)) => {
+                                let label = format!("[Image #{next_image_id}]");
+                                next_image_id += 1;
+                                if let Some(note) = prepared.note.clone() {
+                                    on_notice(&note);
+                                }
+                                images.push(crate::clipboard::composer_image(
+                                    label.clone(),
+                                    prepared,
+                                ));
+                                composer.insert_str(&format!("{label} "));
+                                echo_owed = true;
+                            }
+                            // #740: a pasted path that turned out not to be an image keeps the
+                            // meaning it always had — it is pasted as the text it was.
+                            Ok(None) if !probe.fallback_text.is_empty() => {
+                                // The SAME rule the ordinary paste path uses: a small, single-line
+                                // paste is inlined and only a large one becomes a placeholder. A
+                                // text path is one short line, so it lands as text — exactly what
+                                // pasting it without the probe would have produced.
+                                let text = probe.fallback_text;
+                                if paste_line_count(&text) > 1
+                                    || text.chars().count() > PASTE_INLINE_MAX_CHARS
+                                {
+                                    let id = next_paste_id;
+                                    next_paste_id += 1;
+                                    composer.insert_str(&paste_placeholder(id, &text));
+                                    paste_store.insert(id, text);
+                                } else {
+                                    composer.insert_str(&text);
+                                }
+                                echo_owed = true;
+                            }
+                            // No image on the clipboard is the ordinary case, not a failure.
+                            Ok(None) => on_notice("the clipboard holds no image to attach"),
+                            Err(message) => on_notice(&message),
+                        }
+                    }
                     if echo_owed {
                         echo(&composer);
                         echo_owed = false;
@@ -6229,8 +6326,25 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                     // placeholder back to its stored blob so the model receives the
                                     // real content; a dangling id is left verbatim (never panics).
                                     let text = expand_pastes(&text, &paste_store);
+                                    // #740: an image travels only while its label survives in the
+                                    // prompt. Deleting the `[Image #N]` marker IS the removal, so
+                                    // "removable before send" needs no second key: what the
+                                    // composer no longer names is not attached.
+                                    let attached: Vec<jack_tui::ComposerImage> = images
+                                        .iter()
+                                        .filter(|image| text.contains(&image.label))
+                                        .cloned()
+                                        .collect();
+                                    images.clear();
                                     echo(&composer); // clear the composer on submit
-                                    if tx.send(InputEvent::Submit { text, display }).is_err() {
+                                    if tx
+                                        .send(InputEvent::Submit {
+                                            text,
+                                            display,
+                                            images: attached,
+                                        })
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -6498,6 +6612,19 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                             composer.insert_newline();
                             echo(&composer);
                         }
+                        // #740: attach the clipboard's image. The read happens on a WORKER so a
+                        // slow or hung clipboard tool can never park the key reader; the result
+                        // comes back through `image_rx` and the loop head attaches it. Nothing is
+                        // echoed here — there is no attachment yet.
+                        Some(ComposerKey::PasteImage) => {
+                            let tx = image_tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::clipboard::ImageProbe {
+                                    outcome: crate::clipboard::read_clipboard_image(),
+                                    fallback_text: String::new(),
+                                });
+                            });
+                        }
                         // #343: ctrl+End jumps to the live tail from anywhere — the pill names it,
                         // and unlike a bare End it keeps working while the composer holds text.
                         Some(ComposerKey::ScrollTail) => on_scroll(ScrollCmd::End),
@@ -6548,6 +6675,24 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     // said `1 lines` for a five-line paste. The blob stored below is the normalised
                     // text too, so the rows the transcript draws match the count it was given.
                     let text = normalise_paste_newlines(&text);
+                    // #740: a pasted PATH to an image file is an attachment, not prose. The check
+                    // is on a single-line paste only (a path is one line) and on the file's
+                    // CONTENTS, not its suffix, so `/tmp/shot.dat` holding PNG bytes attaches and a
+                    // `notes.png` holding words still pastes as text. The read runs on a worker for
+                    // the same reason the clipboard read does: the UI thread never waits on I/O.
+                    let path = text.trim();
+                    if !text.contains('\n') && std::path::Path::new(path).is_file() {
+                        let owned = path.to_string();
+                        let fallback = text.clone();
+                        let tx = image_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::clipboard::probe_pasted_path(&owned, fallback));
+                        });
+                        // The TICK decides — attaching the image, or inserting this as the text
+                        // paste it would have been. Inserting it here would put the path in the
+                        // prompt AND attach the picture, which is neither.
+                        continue;
+                    }
                     let lines = paste_line_count(&text);
                     if lines > 1 || text.chars().count() > PASTE_INLINE_MAX_CHARS {
                         let id = next_paste_id;

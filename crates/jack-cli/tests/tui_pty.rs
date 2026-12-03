@@ -17578,3 +17578,244 @@ fn gate139_ctrl_j_inserts_a_newline_instead_of_submitting() {
     );
     sess.quit();
 }
+
+/// A 1x1 PNG with real magic bytes, so a probe types it from CONTENT alone (#740). Shared by the
+/// three attachment gates rather than copied: the literal is the input to every one of them, and a
+/// divergent copy would make one gate pass on bytes the others never see.
+const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+/// GATE 140 (#740) — a pasted image reaches the MODEL as an image block, not as a description.
+///
+/// The operator's report was that pasting a screenshot attached nothing: Jack could WRITE the
+/// clipboard but had no READ path, so `ctrl+v` did nothing at all. This drives the whole route —
+/// the chord, the readiness→attachment hand-off, the composer label, the submit — and asserts the
+/// CAPTURED request, because a label drawn on screen proves nothing about what was sent.
+///
+/// The clipboard is stubbed through `JACK_CLIPBOARD_IMAGE_FILE` (the same shape `JACK_BASE_URL`
+/// uses to stub the provider): a pty gate has no display server, and the worker thread that does
+/// the real read is the production path either way.
+///
+/// **Non-coverage:** the real `wl-paste`/`xclip`/`pngpaste` invocations, which need a session
+/// clipboard; and a payload large enough to trigger the downscaler.
+#[test]
+fn gate140_ctrl_v_attaches_the_clipboard_image_to_the_request() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let shot = home.join("clipboard-stub.png");
+    std::fs::write(&shot, ONE_PIXEL_PNG).expect("stub clipboard file");
+    let env: &[(&str, &str)] = &[(
+        "JACK_CLIPBOARD_IMAGE_FILE",
+        shot.to_str().expect("utf-8 path"),
+    )];
+    let (base_url, captured) = serve_capturing("ACK140");
+    let sess = Session::start_full(&base_url, &home, &[], true, env, true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    for b in b"SHOTPROBE_ZZZ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // Ctrl-V: the attach intent. The read runs on a worker and lands at the next tick (50 ms).
+    sess.send(b"\x16");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[Image #1]")),
+        "ctrl+v never attached the clipboard image (#740):\n{}",
+        sess.grid_text()
+    );
+    // Attaching is not sending: nothing may be in flight before the submit.
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "ctrl+v submitted the prompt instead of attaching (#740): composer row = {:?}",
+        sess.composer_row()
+    );
+
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the prompt never submitted after the attachment (#740):\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+
+    // The request carries an IMAGE content block on the Messages wire — the only proof that the
+    // model receives the picture rather than the phrase `[Image #1]`.
+    assert!(
+        req.contains("\"type\":\"image\""),
+        "the request carried no image block (#740): {req:?}"
+    );
+    assert!(
+        req.contains("\"media_type\":\"image/png\""),
+        "the image block did not name its media type (#740): {req:?}"
+    );
+    assert!(
+        req.contains("\"type\":\"base64\""),
+        "the image block was not a base64 source (#740): {req:?}"
+    );
+    // And the operator's text still travels with it.
+    assert!(
+        req.contains("SHOTPROBE_ZZZ"),
+        "the prompt text was lost when the image was attached (#740): {req:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 141 (#740) — an image DELETED from the composer is not sent.
+///
+/// "Removable before send" is the issue's second half. It needs no separate key: the `[Image #N]`
+/// label is ordinary composer text, so backspacing it away IS the removal — and this gate pins that
+/// the wire honours the edit, because a label deleted on screen but still sent would be the
+/// silent-attachment defect in reverse.
+#[test]
+fn gate141_deleting_the_image_label_removes_the_attachment() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let shot = home.join("clipboard-stub-2.png");
+    std::fs::write(&shot, ONE_PIXEL_PNG).expect("stub clipboard file");
+    let env: &[(&str, &str)] = &[(
+        "JACK_CLIPBOARD_IMAGE_FILE",
+        shot.to_str().expect("utf-8 path"),
+    )];
+    let (base_url, captured) = serve_capturing("ACK141");
+    let sess = Session::start_full(&base_url, &home, &[], true, env, true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"\x16");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[Image #1]")),
+        "ctrl+v never attached the clipboard image (#740):\n{}",
+        sess.grid_text()
+    );
+    // The label is `[Image #1] ` — eleven characters, and the caret sits after them. Backspace the
+    // whole thing away, then type a plain prompt.
+    for _ in 0.."[Image #1] ".len() {
+        sess.send(b"\x7f");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("[Image #1]")),
+        "the image label was not deleted from the composer (#740):\n{}",
+        sess.grid_text()
+    );
+    for b in b"NOPIC_QQQ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the prompt never submitted after the label was deleted (#740):\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+    assert!(
+        req.contains("NOPIC_QQQ"),
+        "the prompt text did not reach the model (#740): {req:?}"
+    );
+    assert!(
+        !req.contains("\"type\":\"image\""),
+        "a DELETED image label was still sent to the model (#740): {req:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 142 (#740) — a pasted PATH to an image file attaches that file.
+///
+/// The issue's third route: some terminals paste a screenshot as a path, not as bytes. The decision
+/// is made by CONTENT (a worker reads the file and magic-types it), so the gate deliberately uses a
+/// suffixless name — a `.png` that is really text must still paste as text, and that negative half
+/// is asserted here too.
+#[test]
+fn gate142_a_pasted_image_path_attaches_the_file() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // A suffixless name: only the bytes say this is a PNG.
+    let shot = home.join("shot-data");
+    std::fs::write(&shot, ONE_PIXEL_PNG).expect("write the image to paste");
+    // A `.png` that holds words: the negative half of the same rule.
+    let not_image = home.join("notes.png");
+    std::fs::write(&not_image, b"just words").expect("write the text file");
+    // The child runs IN `home` and is handed RELATIVE names: a pasted absolute path begins with
+    // `/`, which the composer treats as a slash command — a pre-existing rule that would otherwise
+    // decide this gate instead of the content check it exists to pin.
+    let (base_url, captured) = serve_capturing("ACK142");
+    let sess = Session::start_full(&base_url, &home, &[], true, &[], true, Some(&home));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // Bracketed-paste the PATH, the way a terminal that pastes paths does.
+    let payload = "\x1b[200~shot-data\x1b[201~".to_string();
+    sess.send(payload.as_bytes());
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[Image #1]")),
+        "a pasted image path attached nothing (#740):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the prompt with a pasted image path never submitted (#740):\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+    assert!(
+        req.contains("\"type\":\"image\"") && req.contains("\"media_type\":\"image/png\""),
+        "a pasted image path did not attach the file (#740): {req:?}"
+    );
+    sess.quit();
+
+    // …and a text file named `.png` pastes as TEXT: no image block, the path in the prompt.
+    let (base_url2, captured2) = serve_capturing("ACK142b");
+    let sess2 = Session::start_full(&base_url2, &home, &[], true, &[], true, Some(&home));
+    await_or_block!(
+        sess2.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (second session):\n{}",
+        sess2.grid_text()
+    );
+    let payload2 = "\x1b[200~notes.png\x1b[201~".to_string();
+    sess2.send(payload2.as_bytes());
+    // A short single-line paste is INLINED (the ordinary paste rule), so the composer shows the
+    // path itself; the verdict is that no label appeared and no image block goes to the wire.
+    await_or_block!(
+        sess2.wait_until(|s| s.composer_row().contains("notes.png")),
+        "a pasted non-image path was never inserted (#740):\n{}",
+        sess2.grid_text()
+    );
+    assert!(
+        !sess2.grid_text().contains("[Image #"),
+        "a text file named `.png` was attached as an image (#740):\n{}",
+        sess2.grid_text()
+    );
+    sess2.send(b"\r");
+    await_or_block!(
+        sess2.wait_until(|_| !captured2.lock().unwrap().is_empty()),
+        "the text-path prompt never submitted (#740):\n{}",
+        sess2.grid_text()
+    );
+    let req2 = captured2.lock().unwrap().clone();
+    let req2 = String::from_utf8_lossy(&req2);
+    assert!(
+        !req2.contains("\\\"type\\\":\\\"image\\\""),
+        "a text file named `.png` was attached as an image (#740): {req2:?}"
+    );
+    sess2.quit();
+}

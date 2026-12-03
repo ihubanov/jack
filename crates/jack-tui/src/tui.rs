@@ -13762,12 +13762,14 @@ mod tests {
         ui.queue_input(InputEvent::Submit {
             text: "hi".into(),
             display: String::new(),
+            images: Vec::new(),
         });
         assert_eq!(
             ui.next_input().await,
             InputEvent::Submit {
                 text: "hi".into(),
                 display: String::new(),
+                images: Vec::new(),
             }
         );
         assert_eq!(ui.next_input().await, InputEvent::Quit);
