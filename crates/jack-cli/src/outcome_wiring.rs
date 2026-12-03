@@ -110,6 +110,12 @@ fn picked_by(source: Option<PickSource>) -> PickedBy {
         Some(PickSource::Code(CodePick::OnlyOption)) | Some(PickSource::DomainDefault) | None => {
             PickedBy::DomainDefault
         }
+        // #752 candidate 3: an exploratory pick was forced by CODE because NO kind on the table had
+        // evidence yet. No lesson caused it — that the set said nothing about the kind is exactly
+        // why it was forced — so it takes the same "no lesson decided" arm as a forced
+        // single-option step: crediting a directive here would bill a PREFER that does not exist,
+        // and blaming a removal would fault the AVOID that made the exploration worth doing.
+        Some(PickSource::Code(CodePick::Explore)) => PickedBy::DomainDefault,
     }
 }
 

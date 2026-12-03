@@ -93,6 +93,7 @@ use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role}
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -264,6 +265,30 @@ pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str = "JACK_REASONING_REWRITE
 /// longer run's early steps are invisible here. See [`count_fill_tallies`].
 pub const ENV_REASONING_REWRITE_COUNT_FILL: &str = "JACK_REASONING_REWRITE_COUNT_FILL";
 
+/// #752 candidate 3: **training-time exploration**. Default **off**, and shipped that way.
+///
+/// The peer measured that the fill alone does nothing: a lesson set with no `PREFER` for a kind
+/// cannot learn that the kind works, because the agent never takes it and so never produces the
+/// witness the fill counts. Exploration plus fill moved DS tools 56 -> 78 and recovery 85 -> 102;
+/// fill alone did not. This is the exploration half of that pair.
+///
+/// In a **training** episode only, on a decision where **no option's kind has strong evidence** (no
+/// live lesson prefers it), code forces one **never-taken, non-give-up** option, at most **once per
+/// `(situation, kind)`** per episode. Forcing means the pick is code's, not the decision call's:
+/// [`PickSource::Code`] with [`CodePick::Explore`], so a run can tell an exploratory pick from a
+/// decided one and no lesson can be credited with a pick it did not cause.
+///
+/// Three limits are deliberate and each is a fact the A/B needs:
+///
+/// * **training only** — a scored evaluation must not be steered by code, or the thing being
+///   measured changes while it is measured ([`RunKind::may_write`] is the same switch);
+/// * **once per `(situation, kind)`** — without the ledger a run would re-take the same kind every
+///   time it reached the same situation, which is not exploration but a new fixed rule;
+/// * **the give-up kind is excluded** — [`DomainSpec::give_up_kind`] is the one option that must
+///   never be forced, because "we never tried stopping, so try stopping" is the opposite of what
+///   this exists for.
+pub const ENV_REASONING_EXPLORE: &str = "JACK_REASONING_EXPLORE";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -336,6 +361,20 @@ pub struct ReasoningSettings {
     /// It changes what is **stored**, not what the writer is shown, so it is independent of
     /// `outcome_grounded_rewrite` above and can be A/B'd on its own.
     pub count_fill_rewrite: bool,
+    /// #752 candidate 3: force one never-taken non-give-up option in a training episode where no
+    /// kind has strong evidence ([`ENV_REASONING_EXPLORE`]). Off by default.
+    ///
+    /// It changes what a choice **picks**, and only in a training run, so it is independent of both
+    /// rewrite switches above and can be A/B'd with the fill as one treatment.
+    pub explore: bool,
+    /// What kind of run this is, so a **scored evaluation** is never steered by code (§12.4).
+    ///
+    /// Carried here rather than passed to each consult because exploration is the only behaviour
+    /// that reads it mid-run, and it must read the SAME value the write half already takes:
+    /// [`ENV_REASONING_EVAL`] resolved once, in [`Self::from_get`], beside the switches it has to
+    /// agree with. Defaults to [`RunKind::Training`], which is inert on its own — `explore` above is
+    /// the switch, so a run that never arms it cannot explore whether this is training or not.
+    pub run_kind: RunKind,
 }
 
 impl Default for ReasoningSettings {
@@ -352,6 +391,8 @@ impl Default for ReasoningSettings {
             directive_name_map: false,
             outcome_grounded_rewrite: false,
             count_fill_rewrite: false,
+            explore: false,
+            run_kind: RunKind::Training,
         }
     }
 }
@@ -401,6 +442,13 @@ impl ReasoningSettings {
         if let Some(value) = get(ENV_REASONING_REWRITE_COUNT_FILL) {
             settings.count_fill_rewrite = truthy(&value);
         }
+        if let Some(value) = get(ENV_REASONING_EXPLORE) {
+            settings.explore = truthy(&value);
+        }
+        // Resolved here, beside the switch it governs, so the run kind exploration reads is the
+        // same value the write half takes: one environment, one reading, no chance of a run that
+        // explores as training and writes as evaluation.
+        settings.run_kind = run_kind_from_get(&get);
         settings
     }
 
@@ -1788,6 +1836,63 @@ pub struct ReasoningWindow {
     /// [`crate::Agent`] while a driver keeps a handle, and the two must count into ONE tally or the
     /// summary would report a number the loop never produced.
     counters: Arc<DecisionCounters>,
+    /// #752 candidate 3: the episode's two exploration sets.
+    ///
+    /// Shared for the same reason `counters` is — the window is cloned into the `Agent` while the
+    /// driver keeps a handle, and two ledgers would let one clone re-explore what the other already
+    /// spent, and re-take a kind this episode has already taken.
+    ///
+    /// Unused unless [`ReasoningSettings::explore`] is armed, so a default-off run pays only an
+    /// `Arc` clone.
+    ledger: Arc<ExplorationLedger>,
+}
+
+/// #752 candidate 3: what this episode has already **taken** and already **explored**.
+///
+/// Two sets and not one, because they answer different questions and measure different things:
+///
+/// * `taken` — every option a consult in this episode **picked**. "Never taken" is the whole reason
+///   exploration exists: a kind the agent has not tried is exactly the kind the fill cannot count a
+///   `PREFER` for, so the only way to learn about it is to take it once.
+/// * `explored` — every option **code forced**. This is the rate limit: without it a run would
+///   re-force the same pair every time the same situation came up, which is not exploration but a
+///   new fixed rule that happens to be code's.
+///
+/// Keyed by [`ChoiceOption::match_text`], which is exactly "the situation and kind, with the target
+/// dropped" (§7.5) — the same key the matcher uses, so "one situation" here means what it means
+/// everywhere else in this module.
+#[derive(Debug, Default)]
+pub struct ExplorationLedger {
+    taken: Mutex<HashSet<String>>,
+    explored: Mutex<HashSet<String>>,
+}
+
+impl ExplorationLedger {
+    /// A fresh episode's ledger.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that this episode's consult picked `label` from `choice`.
+    ///
+    /// Called by the window on every consult that returned a pick, forced or decided, because both
+    /// are the agent having TAKEN the option: an exploratory pick is still a pick.
+    pub fn note_taken(&self, choice: &Choice, label: &str) {
+        if let Some(option) = choice.options.iter().find(|option| option.label == label) {
+            self.taken.lock_ok().insert(option.match_text.clone());
+        }
+    }
+
+    /// Whether this episode has already taken or already forced `match_text`.
+    fn spent(&self, match_text: &str) -> bool {
+        self.taken.lock_ok().contains(match_text)
+    }
+
+    /// Claim `match_text` for exploration, returning false when it was already claimed.
+    fn claim(&self, match_text: &str) -> bool {
+        self.explored.lock_ok().insert(match_text.to_string())
+    }
 }
 
 impl ReasoningWindow {
@@ -1813,6 +1918,7 @@ impl ReasoningWindow {
             scope,
             settings,
             counters: Arc::new(DecisionCounters::new()),
+            ledger: Arc::new(ExplorationLedger::new()),
         }
     }
 
@@ -2031,8 +2137,20 @@ impl ReasoningWindow {
             // The done-or-continue domain arms no situation rule of its own: §5's rule is the
             // recovery arm's, and arming it here would make one decision pay for another's test.
             SituationRule::Off,
+            &self.ledger,
         );
         self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+        // #752 candidate 3: an option this episode's consult PICKED is an option it has TAKEN, and
+        // the "never taken" test reads that ledger. Recorded here, at the one seam every pick
+        // passes, so an exploratory pick and a decided one both count — the fill can count a
+        // `PREFER` for either, and which arm caused the taking is a separate question the record
+        // already answers.
+        if let Some(pick) = consultation
+            .as_ref()
+            .and_then(|c| c.verdict.pick.as_deref())
+        {
+            self.ledger.note_taken(&choice, pick);
+        }
         if let Some(consultation) = consultation.as_ref() {
             let (kind, reason) = decision_kind(&consultation.record);
             self.counters.bump(kind);
@@ -2141,8 +2259,18 @@ impl ReasoningWindow {
             similarity,
             self.settings,
             situation,
+            &self.ledger,
         );
         self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+        // #752 candidate 3: the same "this option was TAKEN" note the done-or-continue seam makes,
+        // for the same reason — one ledger, written at both consult seams, so exploration cannot
+        // re-force a kind the other domain already took this episode.
+        if let Some(pick) = consultation
+            .as_ref()
+            .and_then(|c| c.verdict.pick.as_deref())
+        {
+            self.ledger.note_taken(&choice, pick);
+        }
         if let Some(consultation) = consultation.as_ref() {
             let (kind, reason) = decision_kind(&consultation.record);
             self.counters.bump(kind);
@@ -8260,6 +8388,84 @@ fn remaining_labels(choice: &Choice, verdict: &Verdict) -> Vec<String> {
         .collect()
 }
 
+/// #752 candidate 3: the option code should **force** to explore it, or `None`.
+///
+/// Exploration is the half the fill cannot supply. A `PREFER` can only be counted for a kind the
+/// agent actually **took**, so a set with no lesson about a kind will never learn that the kind
+/// works: the fill alone measures nothing, which is what the peer's run showed. This forces the
+/// taking, at a price of exactly one decision per `(situation, kind)`.
+///
+/// Five conditions, each one a fact the A/B depends on:
+///
+/// * **armed, and training only** — [`RunKind::may_write`] is the same gate the write half takes,
+///   so a scored evaluation is never steered by code (§12.4);
+/// * **nothing already picked** — a proved completion or a single remaining option is CODE's answer
+///   and stands; exploration fills a vacuum, it does not overrule one;
+/// * **no strong evidence on the table** — a live `PREFER` for any kind still offered means the set
+///   already has something to say, and forcing a different kind would be overriding the memory this
+///   feature exists to serve rather than probing past its silence;
+/// * **never taken, and not the give-up kind** — the give-up kind is excluded outright: "we never
+///   tried stopping, so try stopping" is the opposite of what exploration is for;
+/// * **once per `(situation, kind)` per episode** — the ledger, because re-forcing the same pair
+///   every time would be a new fixed rule wearing exploration's name.
+///
+/// Returned as `(label, key)` so the caller can record the key it spent.
+fn exploration_pick(
+    choice: &Choice,
+    verdict: &Verdict,
+    lessons: &[Lesson],
+    settings: ReasoningSettings,
+    ledger: &ExplorationLedger,
+) -> Option<String> {
+    if !settings.explore || !settings.run_kind.may_write() || verdict.pick.is_some() {
+        return Option::None;
+    }
+    // An abstention is a decision NOT to pick, and it stands: the ranking failed, the config was
+    // wrong, a deadline was blown. Forcing past it would turn a unit the A/B voids into a scored
+    // exploratory pick, which is the one thing exploration must never do — it exists to add takes,
+    // not to launder a broken unit into a take.
+    if verdict.abstained {
+        return Option::None;
+    }
+    // Strong evidence: the live set prefers a kind that is still on the table. Read from the set,
+    // not from the record's tally, because the question is "does the memory I hold say anything
+    // about what is here", and a tally answers a different one.
+    let strong: HashSet<&str> = lessons
+        .iter()
+        .filter_map(|lesson| lesson.prefer.as_deref())
+        .collect();
+    let give_up = choice.domain.give_up_kind.as_deref();
+    let remains = remaining_labels(choice, verdict);
+    let has_strong = choice.options.iter().any(|option| {
+        remains.contains(&option.label)
+            && option
+                .kind
+                .as_deref()
+                .is_some_and(|kind| strong.contains(kind))
+    });
+    if has_strong {
+        return Option::None;
+    }
+    for option in &choice.options {
+        if !remains.contains(&option.label) {
+            continue;
+        }
+        let Some(kind) = option.kind.as_deref() else {
+            continue;
+        };
+        // The give-up kind is never forced: "we never tried stopping, so try stopping" is the
+        // opposite of what this exists for. An option already TAKEN this episode needs no
+        // exploring — the fill can already count it — so it is skipped for the same reason.
+        if Some(kind) == give_up || ledger.spent(&option.match_text) {
+            continue;
+        }
+        if ledger.claim(&option.match_text) {
+            return Some(option.label.clone());
+        }
+    }
+    Option::None
+}
+
 /// Milliseconds since the Unix epoch, for the record's `ts`.
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -8881,6 +9087,7 @@ pub fn consult(
     similarity: &dyn Similarity,
     settings: ReasoningSettings,
     situation: SituationRule<'_>,
+    ledger: &ExplorationLedger,
 ) -> Option<Consultation> {
     if !settings.is_on() {
         return None;
@@ -9283,6 +9490,36 @@ pub fn consult(
     //
     // It runs only when the domain arms it, no code rule already picked, and either something
     // stands or the domain says to ask anyway with `(none)` (§8.1, N1).
+    //
+    // #752 candidate 3 EXPLORES BEFORE IT ASKS. An exploratory pick is CODE's, so it is taken here,
+    // ahead of the call, and the call is not made: forcing after the reply would either discard a
+    // paid-for answer or leave two deciders disagreeing about the same choice, and either way the
+    // spend the fill cannot earn back would already have happened. With the switch off this is a
+    // single boolean and nothing else changes.
+    let explored = exploration_pick(choice, &verdict, lessons, settings, ledger);
+    if let Some(label) = &explored {
+        verdict.pick = Some(label.clone());
+        verdict.source = Some(PickSource::Code(CodePick::Explore));
+        // The witness, and the only one: an exploratory pick changes what the AGENT does next, so
+        // its effect surfaces in the transcript as a different step rather than as a line. This is
+        // written at the forcing site so the #752 A/B can count forced picks from the debug sink
+        // instead of inferring them from a difference in behaviour, which cannot distinguish
+        // "explored more" from "ran differently".
+        jack_provider::debug::log(&format!(
+            "#752 explore: forced={label} kind={} situation={}",
+            choice
+                .options
+                .iter()
+                .find(|option| &option.label == label)
+                .and_then(|option| option.kind.as_deref())
+                .unwrap_or("-"),
+            choice
+                .options
+                .iter()
+                .find(|option| &option.label == label)
+                .map_or("-", |option| option.match_text.as_str()),
+        ));
+    }
     let code_picked = verdict.pick.is_some();
     let standing = shown(&verdict);
     // The domain's own policy, plus #640 note 36788's opt-in. The switch is OR-ed in rather than
@@ -15440,6 +15677,9 @@ mod tests {
             &TokenOverlap,
             settings,
             situation,
+            // A test's own ledger, fresh per call: exploration is chapter 3's behaviour and this
+            // seam's tests drive the code half, so nothing here may carry state between calls.
+            &ExplorationLedger::new(),
         )
     }
 
@@ -20960,6 +21200,233 @@ mod count_fill_752_tests {
         assert_eq!(
             tallies[0].1.taken, 1,
             "the unresolved step is not in the denominator"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exploration_tests {
+    use super::*;
+    use jack_graph::choice::{ChoiceGoal, Relation};
+
+    fn an_option(label: &str, kind: &str) -> ChoiceOption {
+        ChoiceOption {
+            label: label.to_string(),
+            kind: Some(kind.to_string()),
+            description: format!("{label}: {kind} — 60% of budget left"),
+            match_text: format!("{kind} after a failed call"),
+            relation: Relation::Alternative,
+            group: Some("exits".to_string()),
+        }
+    }
+
+    /// The recovery domain: four kinds, `stop` declared the give-up kind (line 864).
+    fn a_choice(kinds: &[(&str, &str)]) -> Choice {
+        Choice {
+            domain: recovery_spec(),
+            goal: ChoiceGoal {
+                id: RECOVERY_GOAL_ID.to_string(),
+                summary: "how to recover from a failed call".to_string(),
+            },
+            known: Vec::new(),
+            options: kinds.iter().map(|(l, k)| an_option(l, k)).collect(),
+            completing: None,
+        }
+    }
+
+    fn exploring() -> ReasoningSettings {
+        ReasoningSettings {
+            gate: true,
+            explore: true,
+            ..Default::default()
+        }
+    }
+
+    fn a_lesson(id: &str, prefer: Option<&str>) -> Lesson {
+        Lesson {
+            id: id.to_string(),
+            cue: "after a failed call".to_string(),
+            instruction: "PREFER narrow".to_string(),
+            prefer: prefer.map(str::to_string),
+            avoid: None,
+            stored_rank: 0,
+        }
+    }
+
+    /// The switch is the whole off path: with it off nothing is forced, whatever the table looks
+    /// like, and the ledger is never written.
+    #[test]
+    fn the_switch_off_forces_nothing() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let off = ReasoningSettings {
+            gate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], off, &ledger),
+            None,
+            "off must be byte-identical to today: no forcing at all"
+        );
+    }
+
+    /// The gap the fill cannot fill: an empty set has nothing to say about any kind, so code takes
+    /// the first never-taken non-give-up option. The give-up kind (`stop`) is never forced.
+    #[test]
+    fn an_empty_set_forces_a_never_taken_kind_but_never_the_give_up() {
+        let choice = a_choice(&[
+            ("A", "stop"),
+            ("B", "retry"),
+            ("C", "narrow"),
+            ("D", "change-approach"),
+        ]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            Some("B".to_string()),
+            "`stop` is the give-up kind (recovery_spec), so exploration starts at the next option"
+        );
+    }
+
+    /// At most once per (situation, kind) per episode: the second ask of the same table forces
+    /// nothing, because the ledger already spent that kind.
+    #[test]
+    fn a_kind_is_forced_at_most_once_per_episode() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let first = exploration_pick(&choice, &verdict, &[], exploring(), &ledger);
+        assert_eq!(first, Some("A".to_string()));
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            Some("B".to_string()),
+            "the same situation forces the NEXT untried kind, not the same one again"
+        );
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            Some("C".to_string())
+        );
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            None,
+            "every kind has been explored once, so the episode is done exploring"
+        );
+    }
+
+    /// A kind this episode already TOOK needs no exploring: the fill can already count it. The
+    /// ledger's `taken` half is what carries that, and it is written by the window, not here.
+    #[test]
+    fn an_already_taken_kind_is_not_explored() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        // The window notes every pick, so record that `retry` was taken in an earlier step.
+        ledger.note_taken(&choice, "A");
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            Some("B".to_string()),
+            "`retry` was taken, so exploration moves past it to the next untried kind"
+        );
+    }
+
+    /// Strong evidence stops exploration: a live PREFER for a kind still on the table means the
+    /// set has something to say, and probing past it would override the memory this feature
+    /// exists to serve.
+    #[test]
+    fn a_live_prefer_on_the_table_stops_exploration() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let lessons = vec![a_lesson("l-1", Some("narrow"))];
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &lessons, exploring(), &ledger),
+            None,
+            "the set already prefers a kind that is offered, so there is no silence to probe"
+        );
+    }
+
+    /// A PREFER for a kind NOT on the table says nothing about this choice, so exploration still
+    /// runs: the test is what the set says about what is HERE.
+    #[test]
+    fn a_prefer_for_an_absent_kind_does_not_stop_exploration() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let lessons = vec![a_lesson("l-1", Some("change-approach"))];
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &lessons, exploring(), &ledger),
+            Some("A".to_string()),
+            "`change-approach` is not offered, so its PREFER is silent about this choice"
+        );
+    }
+
+    /// A scored evaluation is never steered by code (§12.4), even with the switch armed.
+    #[test]
+    fn an_evaluation_run_never_explores() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let eval = ReasoningSettings {
+            gate: true,
+            explore: true,
+            run_kind: RunKind::Evaluation,
+            ..Default::default()
+        };
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], eval, &ledger),
+            None,
+            "a run being measured must not change while it is measured"
+        );
+    }
+
+    /// Code's own pick stands: exploration fills a vacuum rather than overruling a decision.
+    #[test]
+    fn a_code_pick_is_never_overruled() {
+        let options = vec![an_option("A", "retry")];
+        let verdict = adjudicate(&options, &[], None);
+        assert_eq!(
+            verdict.source,
+            Some(PickSource::Code(CodePick::OnlyOption)),
+            "a single option is forced by code, and that is the case under test"
+        );
+        let choice = a_choice(&[("A", "retry")]);
+        let ledger = ExplorationLedger::new();
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            None,
+            "exploration must not contradict a pick code already made"
+        );
+    }
+
+    /// An abstention stands: a unit the A/B voids must never be laundered into a scored take.
+    #[test]
+    fn an_abstained_verdict_is_never_explored_past() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow")]);
+        let mut verdict = adjudicate(&choice.options, &[], None);
+        verdict.abstained = true;
+        let ledger = ExplorationLedger::new();
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger),
+            None,
+            "an abstention is a decision not to pick, and exploration must not overturn it"
+        );
+    }
+
+    /// The source records the pick as CODE's, so a lesson is never credited with — or blamed for —
+    /// a pick it did not cause.
+    #[test]
+    fn an_exploratory_pick_is_recorded_as_codes() {
+        assert_eq!(
+            PickSource::Code(CodePick::Explore).as_str(),
+            "code:explore",
+            "the wire word the journal carries"
+        );
+        assert_eq!(
+            PickSource::parse("code:explore"),
+            Some(PickSource::Code(CodePick::Explore)),
+            "and it round-trips, so a replay reads the same source"
         );
     }
 }

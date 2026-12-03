@@ -269,6 +269,38 @@ if not {"JACK_REASONING_AGENT", "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"} <= on
 if "JACK_DIRECTIVE_NAME_MAP" in on_og:
     bad.append(f"640-on-og carries the name map, so it is not `on` + the rewrite: {sorted(on_og)}")
 
+# #752's code-side count fill rides on the SAME armed agent for the same reachability reason, so
+# its yaml must carry the agent switch AND its own, and must NOT carry either sibling's treatment.
+# Without this block the arm would still be caught by the generic loop below, but only as a key-set
+# mismatch -- this says WHICH arm and WHY, which is the difference between a fixable failure and a
+# puzzling one.
+on_cf = env_keys(out / "job-640-on-cf.yaml")
+if not {"JACK_REASONING_AGENT", "JACK_REASONING_REWRITE_COUNT_FILL"} <= on_cf:
+    bad.append(f"640-on-cf is missing a key: {sorted(on_cf)}")
+if "JACK_DIRECTIVE_NAME_MAP" in on_cf:
+    bad.append(f"640-on-cf carries the name map: {sorted(on_cf)}")
+if "JACK_REASONING_REWRITE_OUTCOME_GROUNDED" in on_cf:
+    bad.append(
+        f"640-on-cf carries the outcome-grounded rewrite, so it is not `on` + the fill alone "
+        f"-- the two #752 mechanisms are measured apart by design: {sorted(on_cf)}"
+    )
+
+# #752 candidate 3 rides on the SAME armed agent AND on the fill, because the fill alone is the
+# peer-measured null: exploration supplies the takes the fill counts. So this yaml must carry all
+# three keys and NEITHER sibling's treatment -- the failure this catches is an arm that silently
+# became a copy of `on-cf` (then it measures the null again) or of `on-og`.
+on_exf = env_keys(out / "job-640-on-exf.yaml")
+if not {"JACK_REASONING_AGENT", "JACK_REASONING_REWRITE_COUNT_FILL",
+        "JACK_REASONING_EXPLORE"} <= on_exf:
+    bad.append(f"640-on-exf is missing a key: {sorted(on_exf)}")
+if "JACK_DIRECTIVE_NAME_MAP" in on_exf:
+    bad.append(f"640-on-exf carries the name map: {sorted(on_exf)}")
+if "JACK_REASONING_REWRITE_OUTCOME_GROUNDED" in on_exf:
+    bad.append(
+        f"640-on-exf carries the outcome-grounded rewrite, so it is not `on` + explore + fill: "
+        f"{sorted(on_exf)}"
+    )
+
 # EVERY arm of EVERY set, read back off the file it will actually be launched from. The checks
 # above are the per-set specifics; this loop is the seam that makes them non-exhaustive without
 # leaving a set unchecked -- #680's `cap` arm would render here and nowhere else assert its key.

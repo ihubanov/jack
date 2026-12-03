@@ -1030,6 +1030,10 @@ pub enum CodePick {
     /// -> <result>") into the rewrite input: the step must reach the journal even though it spent
     /// no calls.
     OnlyOption,
+    /// #752: code **forced** one never-taken option to explore it, because no kind on the table had
+    /// strong evidence. Recorded as code's pick, not the decision call's, so a lesson can never be
+    /// credited with — or blamed for — a pick it did not cause.
+    Explore,
 }
 
 impl CodePick {
@@ -1040,6 +1044,7 @@ impl CodePick {
             Self::Completed => "completed",
             Self::LastRemaining => "last-remaining",
             Self::OnlyOption => "only-option",
+            Self::Explore => "explore",
         }
     }
 
@@ -1050,6 +1055,7 @@ impl CodePick {
             "completed" => Some(Self::Completed),
             "last-remaining" => Some(Self::LastRemaining),
             "only-option" => Some(Self::OnlyOption),
+            "explore" => Some(Self::Explore),
             _ => None,
         }
     }
@@ -1071,7 +1077,7 @@ pub enum PickSource {
 
 impl PickSource {
     /// The wire form: `"code:completed"`, `"code:last-remaining"`, `"code:only-option"`,
-    /// `"decision-call"`, `"domain-default"`.
+    /// `"code:explore"`, `"decision-call"`, `"domain-default"`.
     #[must_use]
     pub fn as_str(self) -> String {
         match self {
@@ -2155,6 +2161,7 @@ mod tests {
             PickSource::Code(CodePick::Completed),
             PickSource::Code(CodePick::LastRemaining),
             PickSource::Code(CodePick::OnlyOption),
+            PickSource::Code(CodePick::Explore),
             PickSource::DecisionCall,
             PickSource::DomainDefault,
         ] {

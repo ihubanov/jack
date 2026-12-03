@@ -45,6 +45,18 @@ const FILL_MARKER: &str = "#752 count fill:";
 /// The switch under test (crates/jack-core/src/reasoning.rs, `ENV_REASONING_REWRITE_COUNT_FILL`).
 const COUNT_FILL_SWITCH: &str = "JACK_REASONING_REWRITE_COUNT_FILL";
 
+/// #752 candidate 3's switch (crates/jack-core/src/reasoning.rs, `ENV_REASONING_EXPLORE`).
+///
+/// Quoted rather than imported: `jack-core`'s constant is in the library this test binary links,
+/// but naming it here keeps the test's removal list greppable beside the driver that uses it, and
+/// a renamed product constant then fails to match here rather than silently arming the wrong key.
+const EXPLORE_SWITCH: &str = "JACK_REASONING_EXPLORE";
+
+/// The marker exploration writes to the debug sink, quoted verbatim from the forcing site in
+/// `consult` (crates/jack-core/src/reasoning.rs) so a reworded line surfaces as a test that stops
+/// recognising it rather than one that silently passes.
+const EXPLORE_MARKER: &str = "#752 explore:";
+
 /// A TOOL round whose call will fail: the F3 wall the lesson write is triggered by.
 fn failing_read_turn() -> String {
     let input = format!(
@@ -187,12 +199,72 @@ fn store_path(home: &Path) -> PathBuf {
         .join(format!("{project}~actor~recovery.lessons.jsonl"))
 }
 
+/// Seed a LIVE generation: one lesson that names no kind on the recovery table.
+///
+/// Exploration is only reachable with a non-empty live set — an armed window against an empty
+/// pointer SKIPS the consultation entirely (`decision kind=skipped reason=no-live-lessons`), so no
+/// forcing site is ever entered and a cold run would read as "exploration did not fire" for a reason
+/// that has nothing to do with the switch. That is the premise the first cut of this test got wrong.
+///
+/// The lesson must also name **no kind the recovery domain offers**. It carries an `AVOID stop`
+/// (keep trying while budget remains) and no `PREFER`: a lesson preferring `retry`, `narrow` or
+/// `change-approach` would be strong evidence for an option actually on the table, and
+/// `exploration_pick` would correctly decline to force anything — the opposite of what this test
+/// needs to observe.
+///
+/// Written by hand in the store's two-record JSONL form because the point is a chosen starting
+/// state, not a run's output: a seeding run would have to have its own opinion about the set.
+fn seed_live_generation(home: &Path) {
+    let project = home
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the scratch home has a name")
+        .to_string();
+    let dir = home.join("lessons");
+    std::fs::create_dir_all(&dir).expect("lessons dir");
+    let generation = serde_json::json!({
+        "record": "generation",
+        "gen": 1,
+        "lessons": [{
+            "id": "l1",
+            "when": "a call failed on the first ask",
+            "lesson": "AVOID stop: keep trying while budget remains",
+            "prefer": null,
+            "avoid": "stop",
+            "stored_rank": 0,
+        }],
+        "from_failure": null,
+        "trial": { "successes": 0, "tasks": 0, "matched_tasks": 0 },
+    });
+    let pointer = serde_json::json!({
+        "record": "pointer",
+        "scope": { "project": project, "role": "actor", "domain": "recovery" },
+        "live": 1,
+        "best": 1,
+    });
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&generation).expect("generation is JSON-encodable"),
+        serde_json::to_string(&pointer).expect("pointer is JSON-encodable")
+    );
+    std::fs::write(store_path(home), body).expect("write seed");
+}
+
 /// Drive one `--print` run and return `(request bodies, debug sink, stderr)`.
 ///
 /// `--debug-file` is passed by the TEST rather than inherited from the environment: it is CLI-only
 /// (there is no `JACK_DEBUG_FILE`), and the fill's line is written through it, so a run without it
 /// would leave the switch unobservable however correctly it was armed.
-fn drive_in(home: &Path, fill: Option<&str>) -> (Vec<String>, String, String) {
+///
+/// `explore` arms #752 candidate 3 ([`EXPLORE_SWITCH`]) beside the fill, because that candidate's
+/// own activation witness is also a sink line. It is a separate parameter rather than folded into
+/// `fill`: the two switches are distinct arms, and a driver that could only set both would make the
+/// fill's negative twin untestable.
+fn drive_in(
+    home: &Path,
+    fill: Option<&str>,
+    explore: Option<&str>,
+) -> (Vec<String>, String, String) {
     let (base_url, bodies) = serve();
     let debug_log = home.join("jack-debug.log");
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -225,11 +297,19 @@ fn drive_in(home: &Path, fill: Option<&str>) -> (Vec<String>, String, String) {
     for key in [
         "JACK_REASONING_REWRITE_COUNT_FILL",
         "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
+        EXPLORE_SWITCH,
+        // Forced to the training default explicitly: evaluation runs never explore, so an
+        // inherited `JACK_REASONING_EVAL=1` would make the positive arm below pass vacuously by
+        // making it impossible for any forcing to happen.
+        "JACK_REASONING_EVAL",
     ] {
         command.env_remove(key);
     }
     if let Some(value) = fill {
         command.env(COUNT_FILL_SWITCH, value);
+    }
+    if let Some(value) = explore {
+        command.env(EXPLORE_SWITCH, value);
     }
     let out = command
         .output()
@@ -254,7 +334,7 @@ fn has_marker(rows: &[String], marker: &str) -> bool {
 #[test]
 fn the_count_fill_switch_reaches_a_real_run() {
     let home = scratch_home("cf-armed");
-    let (rows, debug, stderr) = drive_in(&home, Some("1"));
+    let (rows, debug, stderr) = drive_in(&home, Some("1"), None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the run ended unproved with the gate on, so the rewrite must have been attempted. \
@@ -288,7 +368,7 @@ fn the_count_fill_switch_reaches_a_real_run() {
 #[test]
 fn the_count_fill_switch_off_never_reaches_the_fill() {
     let home = scratch_home("cf-off");
-    let (rows, debug, stderr) = drive_in(&home, None);
+    let (rows, debug, stderr) = drive_in(&home, None, None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the agent gate is still on, so the rewrite must still be spent — the fill is a separate \
@@ -303,5 +383,61 @@ fn the_count_fill_switch_off_never_reaches_the_fill() {
     assert!(
         store_path(&home).exists(),
         "the off arm still writes the writer's own set — only the fill is off. stderr: {stderr}"
+    );
+}
+
+/// #752 candidate 3's activation witness: with the switch on, a live run FORCES a never-taken kind
+/// and says so in the debug sink.
+///
+/// The point is reachability, the same one the fill's positive arm makes: the switch has to survive
+/// `from_env`, the armed window and the `RunKind::Training` bound to be legible here. The scope is
+/// seeded with a LIVE generation whose lesson names no on-table kind — the only state in which a
+/// consultation happens at all and yet nothing has strong evidence, which is exactly the situation
+/// exploration exists for.
+#[test]
+fn the_explore_switch_forces_a_pick_in_a_real_run() {
+    let home = scratch_home("exf-armed");
+    seed_live_generation(&home);
+    let (rows, debug, stderr) = drive_in(&home, None, Some("1"));
+    assert!(
+        has_marker(&rows, REWRITE_MARKER),
+        "the run must end unproved for a recovery choice to open at all. requests made: {}\n\
+         stderr: {stderr}",
+        rows.len()
+    );
+    assert!(
+        debug.contains(EXPLORE_MARKER),
+        "the switch is on, the run kind is training and no lesson names an offered kind, so \
+         `exploration_pick` must have forced one and logged it. debug sink: {debug}\n\
+         stderr: {stderr}"
+    );
+    assert!(
+        debug.contains("forced="),
+        "the forcing line must name the option it forced. sink: {debug}"
+    );
+}
+
+/// THE NEGATIVE TWIN for exploration: the SAME seeded fixture, switch unset, forces nothing.
+///
+/// The seed matters here as much as in the positive arm: without it both arms would skip the
+/// consultation, and "no forcing happened" would be true for the wrong reason. With the same live
+/// set on both sides the only difference is the switch, so the absence of the line is the switch's
+/// doing. A line saying "forced nothing" would be indistinguishable from a run that considered
+/// forcing and declined, so the claim is unreachability, not silence about a decision.
+#[test]
+fn the_explore_switch_off_forces_nothing() {
+    let home = scratch_home("exf-off");
+    seed_live_generation(&home);
+    let (rows, debug, stderr) = drive_in(&home, None, None);
+    assert!(
+        has_marker(&rows, REWRITE_MARKER),
+        "the agent gate is still on, so the same failing run still writes lessons — exploration is \
+         a separate arm. requests made: {}\nstderr: {stderr}",
+        rows.len()
+    );
+    assert!(
+        !debug.contains(EXPLORE_MARKER),
+        "with the switch absent `exploration_pick` returns before it can force anything. debug \
+         sink: {debug}\nstderr: {stderr}"
     );
 }

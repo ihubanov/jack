@@ -238,6 +238,25 @@ OUTCOME_GROUNDED_SWITCH = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"
 #: proves the SHARED agent arm is live (`directives_applied > 0`) on both sides.
 COUNT_FILL_SWITCH = "JACK_REASONING_REWRITE_COUNT_FILL"
 
+#: #752 candidate 3: training-time exploration, off by default
+#: (crates/jack-core/src/reasoning.rs, `ENV_REASONING_EXPLORE`).
+#:
+#: It varies on top of the armed agent for the same reachability reason the two switches above do:
+#: exploration is forced inside `consult`, and `consult` is only reached through an armed window.
+#: With `BASE_ENV` pinning `JACK_REASONING_AGENT=off`, a standalone `off`/`on` pair differing by
+#: this key alone would be inert in BOTH arms.
+#:
+#: The treatment arm carries exploration AND the fill, because the peer measured that the fill alone
+#: does nothing: a set with no lesson about a kind never learns the kind works, since the agent never
+#: takes it and the fill only counts kinds already taken. Exploration supplies the takes the fill
+#: counts, so the two are one treatment and the pair is `on` vs `on-exf`. Splitting them would
+#: reproduce the peer's null result rather than test the finding.
+#:
+#: The witness is the sink line `#752 explore: forced=<label> kind=<kind> situation=<match_text>`,
+#: written at the forcing site in `consult`; off, `exploration_pick` returns early, so no such line
+#: can appear.
+EXPLORE_SWITCH = "JACK_REASONING_EXPLORE"
+
 #: #592: the deliverable check -- before the final answer, compare the task's EXPLICIT deliverables
 #: against the workspace and re-enter the loop ONCE naming what is missing
 #: (crates/jack-core/src/deliverable_check.rs, `DELIVERABLE_CHECK_ENV`; armed in
@@ -311,6 +330,16 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "on-map": {REASONING_AGENT_SWITCH: "1", NAME_MAP_SWITCH: "1"},
         "on-og": {REASONING_AGENT_SWITCH: "1", OUTCOME_GROUNDED_SWITCH: "1"},
         "on-cf": {REASONING_AGENT_SWITCH: "1", COUNT_FILL_SWITCH: "1"},
+        # #752 candidates 2+3 together, and the reason they are one arm: the peer measured that the
+        # fill ALONE does nothing (a kind no lesson mentions is never taken, so the fill has nothing
+        # to count) while exploration PLUS fill moved DS tools 56 -> 78 and recovery 85 -> 102. The
+        # pair is therefore `on` vs `on-exf`, whose treatment differs from the shipped writer by both
+        # switches; `on-cf` stays in the set so the fill-on-its-own null can still be read here.
+        "on-exf": {
+            REASONING_AGENT_SWITCH: "1",
+            COUNT_FILL_SWITCH: "1",
+            EXPLORE_SWITCH: "1",
+        },
     },
     # #680 step 2, two arms. The capped arm is named `cap`, not `on`, on purpose: in #711 and #640
     # `on` means "the companion / reasoning treatment is armed", and this switch is a byte budget
@@ -421,7 +450,15 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     # after the writer's accepted set, so `on` is the arm it must be read against (the shipped
     # writer, no fill). Comparing the two #752 candidates to each other would measure which
     # mechanism is stronger, a different question from whether either beats the shipped writer.
-    "640": (("off", "on"), ("on", "on-map"), ("on", "on-og"), ("on", "on-cf")),
+    "640": (
+        ("off", "on"),
+        ("on", "on-map"),
+        ("on", "on-og"),
+        ("on", "on-cf"),
+        # #752 candidate 3: exploration plus fill against the shipped writer. Read against `on` for
+        # the same reason `on-cf` is: `on` is the arm whose writer is the shipped one.
+        ("on", "on-exf"),
+    ),
     # #680 is one pair and that pair is the whole set: the capped surface against the shipped one.
     # No third arm -- a second budget would answer "which budget", a different question from "did
     # the switch reach the surface", and this queue answers only the second.

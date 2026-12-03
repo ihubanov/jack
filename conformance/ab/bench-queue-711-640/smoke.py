@@ -1324,6 +1324,7 @@ def _judge(
             a for a in plain
             if arms.OUTCOME_GROUNDED_SWITCH not in arms.ARMS[set_name][a]
             and arms.COUNT_FILL_SWITCH not in arms.ARMS[set_name][a]
+            and arms.EXPLORE_SWITCH not in arms.ARMS[set_name][a]
         ]
         if not baseline and named:
             failures.append(

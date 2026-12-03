@@ -38,7 +38,7 @@ another.
 | `off` | (none of the four) |
 | `on` | `JACK_COMPANION`, `JACK_COMPANION_MEMORY`, `JACK_COMPANION_STEER`, `JACK_COMPANION_INTERRUPT` = `1` |
 
-**`#640` — reasoning agent, four arms.**
+**`#640` — reasoning agent, six arms.**
 
 | arm | env |
 | --- | --- |
@@ -47,6 +47,7 @@ another.
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
 | `on-og` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED=1` |
 | `on-cf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1` |
+| `on-exf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1`, `JACK_REASONING_EXPLORE=1` |
 
 `on-og` is #752 candidate 1, the outcome-grounded lesson rewrite. It is a fourth arm of THIS set
 rather than a set of its own, and the reason is reachability rather than taste: the rewrite is
@@ -57,6 +58,10 @@ switch alone would therefore be **inert in both arms** — exactly the failure t
 exists to prevent. It also gives the "same task set and attempts as #640" by construction: it is
 the same cell, the same task list, the same repeat count and the same
 `nvidia/DeepSeek-V4.1-Flash-NVFP4` endpoint, because none of that is restated per arm.
+
+Its pair is `on` -> `on-og`, judged against `on` and never against `off`, for the same reason
+`on-map` is: the rewrite is a treatment ON TOP of the armed agent, so an `off`-based comparison
+would measure the window and say nothing about the rewrite.
 
 `on-cf` is #752 candidate 2, the code-side count fill, and it is a fifth arm for the same
 reachability reason: `apply_count_fill` runs on the set the writer has already had accepted, inside
@@ -75,9 +80,20 @@ with no extra flag. No terminal-frame counter can see this switch — it changes
 what a run consults. The shipped-binary test `crates/jack-cli/tests/reasoning_count_fill_752.rs`
 pins both directions against a real `jack --print` run.
 
-Its pair is `on` -> `on-og`, judged against `on` and never against `off`, for the same reason
-`on-map` is: the rewrite is a treatment ON TOP of the armed agent, so an `off`-based comparison
-would measure the window and say nothing about the rewrite.
+`on-exf` is #752 candidate 3, training-time exploration, and it carries the fill **too** — that
+pairing is the treatment, not an oversight. The peer measured the fill on its own as a null: a
+`PREFER` can only be counted for a kind the agent actually **took**, so a kind no lesson mentions
+is never taken, the fill has nothing to count, and the set never learns the kind works. Exploration
+supplies the takes the fill counts (peer measurement: exploration plus fill moved DS tools 56 -> 78
+and recovery 85 -> 102, where the fill alone moved nothing). An `on-exf` arm without the fill would
+therefore reproduce the null rather than test the finding. Its pair is `on` -> `on-exf`, against
+the shipped writer, and `on-cf` stays in the set so that null remains readable here.
+
+Its activation witness is again the sink: armed, `consult` writes
+`#752 explore: forced=<label> kind=<kind> situation=<match_text>` at the forcing site, and with the
+switch absent `exploration_pick` returns before it can force anything, so no such line can appear.
+Forcing is further bounded to `RunKind::Training`, so a scored evaluation is never steered by code
+(`crates/jack-core/src/reasoning.rs`, `RunKind::may_write`).
 
 Every arm of both sets also carries the **`#698` r2 base env**, copied key-for-key from the
 reference yamls of the one run that produced a valid result:
@@ -111,23 +127,33 @@ The control is **absent, not falsy** — the rule `build_arm_envs` already enfor
 instrument. A switch set to `0` is a different environment from one never set, and only the absent
 form is the shipped default.
 
-## How `#752`'s pair is read — and what "closing the tools gap" means here
+## How `#752`'s pairs are read — and what "closing the tools gap" means here
 
-The criterion, as pre-registered for this pair: **`on-og` closes at least half the tools gap that
-`on` shows against the one-run baseline, with no recovery loss.** The two halves of that sentence
-are different measurements and are NOT averaged into one number:
+`#752` contributes THREE pairs to this set, and they are read the same way because they are the
+same kind of claim about different mechanisms: `on` -> `on-og` (candidate 1, what the writer is
+SHOWN), `on` -> `on-cf` (candidate 2, what is STORED afterwards) and `on` -> `on-exf` (candidate 3,
+which options the agent TAKES, plus that fill). All are judged against `on`, the shipped writer, and
+never against each other or against `off`.
+
+The criterion, as pre-registered for ALL THREE pairs: **the treatment arm closes at least half the
+tools gap that `on` shows against the one-run baseline, with no recovery loss.** The two halves of
+that sentence are different measurements and are NOT averaged into one number:
 
 - **"half the tools gap"** is a paired difference in the `conformance/ab` sense — the same
   `analysis.py` bootstrap over tasks measured in both arms, with the diff taken on the tasks in the
   tool-shaped categories (`software-engineering`, `debugging`, `file-operations`,
-  `system-administration`). Half, not "any improvement", because the rewrite cannot plausibly
-  recover a capability the agent never had: it changes what the WRITER is told, not what the loop
-  can do. A smaller movement is a null on this hypothesis, not a weak win.
+  `system-administration`). Half, not "any improvement", because neither mechanism can plausibly
+  recover a capability the agent never had: one changes what the WRITER is told, the other changes
+  which of the writer's own counts become a stored `PREFER`, and neither changes what the loop can
+  do. A smaller movement is a null on this hypothesis, not a weak win.
 - **"no recovery loss"** is the guard rail, and it is a SEPARATE claim rather than the complement
   of the first: the same paired read restricted to the `debugging` category must not go negative.
-  A writer told to name concrete triggers can plausibly over-fit — lessons that fire on the exact
-  step that failed last time and stay silent on the next novel one — and that cost lands on
-  recovery first. A gain on the wider set with a loss here is a fail, not a partial.
+  Read it twice over, once per mechanism, because the two ways it can bite are different:
+  a writer told to name concrete triggers can plausibly over-fit — lessons that fire on the exact
+  step that failed last time and stay silent on the next novel one — and the code-side fill can
+  write a `PREFER` from counts that a *later, different* situation does not bear out. Either way
+  the cost lands on recovery first. A gain on the wider set with a loss here is a fail, not a
+  partial.
 
 **Both halves need a category split that `analysis.py` does not print today.** This is stated
 rather than assumed: `analysis.py`'s paired block (`:1108`ff) walks `arms.PAIRS` over the whole
