@@ -360,6 +360,7 @@ impl Tool for NotebookEdit {
         }
         // The same read-before-edit gate `Edit`/`Write` apply (§7 of the spec).
         if !ledger::has(&self.ledger, &path) {
+            crate::edit::refuse_not_read(&self.ledger, &path);
             return Outcome::error(NOT_READ);
         }
 

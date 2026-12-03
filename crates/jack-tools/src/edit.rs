@@ -23,6 +23,40 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
+///
+/// The refusal itself is byte-pinned, so the evidence cannot live in it. This names the path the
+/// call asked for, its canonical form, and every path the session HAS recorded — so the next report
+/// of this class says whether the key differs (a spelling or symlink mismatch), whether the ledger
+/// is empty (a reset, or a tracker on another handle), or whether some unrelated file was recorded.
+///
+/// `pub(crate)` because `Write` and `NotebookEdit` refuse with the same pinned string and must
+/// report it the same way.
+pub(crate) fn refuse_not_read(ledger: &ReadLedger, path: &std::path::Path) {
+    let canonical = path
+        .canonicalize()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("<uncanonicalisable: {e}>"));
+    let recorded = ledger::recorded(ledger);
+    // Bounded: a session may have read a whole tree, and one debug line is not a manifest.
+    const SHOWN: usize = 24;
+    let mut listing: Vec<String> = recorded
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.display().to_string())
+        .collect();
+    if recorded.len() > SHOWN {
+        listing.push(format!("… {} more", recorded.len() - SHOWN));
+    }
+    let line = format!(
+        "Edit/Write refused (not read this session): asked={} canonical={canonical} recorded={} [{}]",
+        path.display(),
+        recorded.len(),
+        listing.join(", ")
+    );
+    jack_provider::debug::log(&line);
+}
+
 /// The `Edit` tool.
 ///
 /// The description's line-prefix guidance is **built** from the same flag that decides whether
@@ -116,6 +150,7 @@ impl Tool for Edit {
         // #673: `~` is the running user's home for every file tool, this one included.
         let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         if !ledger::has(&self.ledger, &path) {
+            refuse_not_read(&self.ledger, &path);
             return Outcome::error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand

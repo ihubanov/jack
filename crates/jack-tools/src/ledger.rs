@@ -42,16 +42,40 @@ pub fn new_ledger() -> ReadLedger {
 }
 
 /// Record `path` as read. A poisoned lock is recovered (the set is trivial).
+///
+/// Both sides canonicalise, exactly as [`record_created`]/[`created`] do for the written set
+/// (#780). Without it the key is the SPELLING a caller happened to hold: a read through a
+/// symlinked scratch directory and an edit through the resolved one were two different keys, and
+/// the edit was refused for a file the session had just read. A path that cannot be canonicalised
+/// (it was deleted between the read and the check) is stored in its textual form, which is also
+/// what [`has`] falls back to.
 pub fn record(ledger: &ReadLedger, path: &std::path::Path) {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(path.to_path_buf());
+    guard.insert(key);
 }
 
 /// Whether `path` has been read this session.
+///
+/// Matches on either the canonical form or the textual one, so the answer does not depend on
+/// which spelling the read and the check happened to use (#780).
 #[must_use]
 pub fn has(ledger: &ReadLedger, path: &std::path::Path) -> bool {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.contains(path)
+    guard.contains(path) || guard.contains(&target)
+}
+
+/// The paths recorded in `ledger`, sorted, for a refusal's self-diagnosing `--debug` line (#780).
+///
+/// Sorted so two runs of the same session produce comparable evidence, and read under the same
+/// lock as [`has`] so a concurrent `Read` cannot tear the snapshot.
+#[must_use]
+pub fn recorded(ledger: &ReadLedger) -> Vec<PathBuf> {
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<PathBuf> = guard.iter().cloned().collect();
+    out.sort();
+    out
 }
 
 /// A shared, mutable set of paths this session's own tools WROTE (#680).
@@ -119,4 +143,84 @@ pub fn created(created: &CreatedPaths, path: &std::path::Path) -> bool {
         || guard.iter().any(|seen| {
             target.starts_with(seen) || seen.canonicalize().is_ok_and(|c| target.starts_with(c))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory this test owns.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-780-ledger-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// #780: the key is the FILE, not the spelling. A read through a symlinked directory licenses
+    /// a check through the real one and the reverse — the two sides canonicalise together.
+    #[test]
+    fn a_read_is_matched_across_a_symlinked_directory() {
+        let real = scratch("real");
+        let file = real.join("f.md");
+        std::fs::write(&file, b"x").expect("write");
+        let link_parent = scratch("link");
+        let link = link_parent.join("via-link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let ledger = new_ledger();
+        record(&ledger, &link.join("f.md"));
+        assert!(has(&ledger, &file), "the real spelling must match a linked read");
+
+        let ledger = new_ledger();
+        record(&ledger, &file);
+        assert!(
+            has(&ledger, &link.join("f.md")),
+            "the linked spelling must match a real read"
+        );
+
+        let _ = std::fs::remove_dir_all(real);
+        let _ = std::fs::remove_dir_all(link_parent);
+    }
+
+    /// The tightening must not have become "everything matches": an unread file stays unread.
+    #[test]
+    fn an_unread_file_does_not_match() {
+        let dir = scratch("unread");
+        let read_file = dir.join("read.md");
+        let other = dir.join("other.md");
+        std::fs::write(&read_file, b"x").expect("write");
+        std::fs::write(&other, b"x").expect("write");
+
+        let ledger = new_ledger();
+        record(&ledger, &read_file);
+        assert!(has(&ledger, &read_file));
+        assert!(!has(&ledger, &other));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The refusal line's snapshot is sorted and holds exactly what was recorded (#780).
+    #[test]
+    fn the_recorded_snapshot_is_sorted_and_complete() {
+        let dir = scratch("snapshot");
+        let ledger = new_ledger();
+        for name in ["c.md", "a.md", "b.md"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").expect("write");
+            record(&ledger, &path);
+        }
+        let snapshot = recorded(&ledger);
+        assert_eq!(snapshot.len(), 3);
+        let mut sorted = snapshot.clone();
+        sorted.sort();
+        assert_eq!(snapshot, sorted, "the snapshot must be sorted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

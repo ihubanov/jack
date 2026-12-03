@@ -88,11 +88,29 @@ impl Read {
     /// to license a write, and `Write`/`Edit` have no scope gate of their own — they refuse an
     /// out-of-workspace file precisely because the `Read` that would have licensed it was refused.
     /// So recording a read that the new switch (or the created set) let in would widen the WRITE
-    /// surface as a side effect of widening the read one, which this issue does not do. The
-    /// consequence is stated rather than papered over: with the switch on you may read
-    /// `/etc/nginx/nginx.conf`, and editing it still refuses with the read-before-write message.
+    /// surface as a side effect of widening the read one, which this issue does not do.
+    ///
+    /// #780: the ONE narrow exception is the session's own scratch subtree (`/tmp` scratch remap
+    /// from #604), which is out of the workspace by construction. It is recorded even though the
+    /// explicit rule is not met, because the alternative is a file Jack itself placed that no
+    /// `Edit` can ever touch — the exact complaint in #780. The exception is stated, not silent:
+    /// [`Self::record_read`] logs it under `--debug`.
+    ///
+    /// The consequence for everything else is stated rather than papered over: with the switch on
+    /// you may read `/etc/nginx/nginx.conf`, and editing it still refuses with the
+    /// read-before-write message.
     fn record_read(&self, ctx: &ToolContext, path: &std::path::Path) {
         if self.scope.in_scope_explicitly(ctx, path) {
+            ledger::record(&self.ledger, path);
+            return;
+        }
+        if self.scope.in_scratch(ctx, path) {
+            let line = format!(
+                "read ledger: recorded out-of-scope SCRATCH read {} (the #604 session temp tree; \
+                 an Edit of it is now licensed)",
+                path.display()
+            );
+            jack_provider::debug::log(&line);
             ledger::record(&self.ledger, path);
         }
     }
@@ -715,6 +733,45 @@ mod tests {
             other => panic!("expected Ok for a relative path, got {other:?}"),
         }
         std::fs::remove_file(cwd.join(&name)).ok();
+    }
+
+    /// #780: a read inside the session's own scratch subtree is RECORDED even though the explicit
+    /// scope does not admit it. The `/tmp` scratch remap (#604) puts files there that no `Edit`
+    /// could otherwise ever touch, which is one of the reported routes into the refusal.
+    #[tokio::test]
+    async fn a_scratch_read_is_recorded_although_out_of_scope() {
+        let workspace = std::env::temp_dir().join(format!("jack-780-ws-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("jack-780-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file = scratch.join("note.md");
+        std::fs::write(&file, "present\n").unwrap();
+
+        // WITH the scratch seam: the read is licensed by the #604 exception, so it is recorded.
+        let ledger = new_ledger();
+        let mut with_scratch = ctx(&workspace);
+        with_scratch.scratch_tmpdir = Some(scratch.clone());
+        let out = Read::new(ledger.clone())
+            .call(json!({ "file_path": file.to_str().unwrap() }), &with_scratch)
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "the scratch read succeeds");
+        assert!(
+            crate::ledger::has(&ledger, &file),
+            "a scratch read must be recorded, or no Edit can reach the file"
+        );
+
+        // WITHOUT the scratch seam the same path is out of the workspace, so the gate refuses it
+        // outright and nothing is recorded — the control that shows the scratch route is the
+        // reason the arm above works at all.
+        let plain = new_ledger();
+        let out = Read::new(plain.clone())
+            .call(json!({ "file_path": file.to_str().unwrap() }), &ctx(&workspace))
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }), "gate still refuses: {out:?}");
+        assert!(!crate::ledger::has(&plain, &file));
+
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     #[test]

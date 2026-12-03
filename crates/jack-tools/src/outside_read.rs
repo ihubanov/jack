@@ -191,18 +191,33 @@ impl SessionScope {
 
     /// Whether `target` may be READ by this session.
     ///
-    /// Three ways in, in order of how little they depend on the operator:
+    /// Four ways in, in order of how little they depend on the operator:
     ///
     /// 1. the path is inside the workspace root or an `--add-dir` root — the pre-#680 rule, still
     ///    the ordinary case;
     /// 2. the path is one this session's own tools wrote — admitted always, switch or no switch,
     ///    because reading back your own artifact is not a boundary crossing;
-    /// 3. the gate is open, which needs the operator's switch AND an unprompted posture.
+    /// 3. the path is inside the session's own scratch tree (#780). The #604 `/tmp` remap puts
+    ///    files there that Jack itself placed, out of the workspace by construction, so requiring
+    ///    the operator's switch to read them back was the bug the reporter hit. This is the one
+    ///    widening that does not depend on the switch at all;
+    /// 4. the gate is open, which needs the operator's switch AND an unprompted posture.
     #[must_use]
     pub fn admits(&self, ctx: &ToolContext, target: &Path) -> bool {
         self.in_scope_explicitly(ctx, target)
             || ledger::created(&self.created, target)
+            || self.in_scratch(ctx, target)
             || self.gate.is_open()
+    }
+
+    /// Whether `target` is inside the session's own scratch tree (the #604 remap, see [`admits`]).
+    ///
+    /// `false` when the session has no scratch dir, which keeps every pre-#604 context unchanged.
+    #[must_use]
+    pub fn in_scratch(&self, ctx: &ToolContext, target: &Path) -> bool {
+        ctx.scratch_tmpdir.as_ref().is_some_and(|scratch| {
+            crate::canonical_or_self(target).starts_with(crate::canonical_or_self(scratch))
+        })
     }
 
     /// Whether `target` is inside the workspace root or an `--add-dir` root — the pre-#680 scope

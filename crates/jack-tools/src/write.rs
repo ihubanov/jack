@@ -99,6 +99,7 @@ impl Tool for Write {
 
         // §1: an existing file must have been Read; a new file needs no prior read.
         if existed && !ledger::has(&self.ledger, &path) {
+            crate::edit::refuse_not_read(&self.ledger, &path);
             return Outcome::error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
