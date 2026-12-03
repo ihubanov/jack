@@ -452,6 +452,37 @@ struct Planned {
     notes: Vec<String>,
 }
 
+/// The adopted form of one imported document, and the tool drops that produced it.
+///
+/// This is the WHOLE adoption transform in one place, because two callers must agree on it byte for
+/// byte: the pass below, which writes it, and the copy, which has to recognise its own previous
+/// output as `already current` on a re-run (without this, a second `takeover config` saw the adopted
+/// bytes differ from the source it had just re-read and reported the file as `exists, kept` — exit 1
+/// on a tree the previous run had already finished).
+///
+/// `text` is the document as the COPY would land it — already path-rewritten (§6) — so the pass
+/// never reintroduces a source path the copy removed. `category` is `agents` or `skills`; only an
+/// agent has `tools:` to audit.
+#[must_use]
+pub fn adopt_text(
+    text: &str,
+    category: &str,
+    configured: &BTreeSet<String>,
+    facts: Option<&str>,
+) -> (String, Vec<(String, usize)>) {
+    let mut out = swap_runtime_block(text);
+    let mut dropped = Vec::new();
+    if category == AGENTS_DIR {
+        let (audited, audit_dropped) = audit_tools(&out, configured);
+        out = audited;
+        dropped = audit_dropped;
+    }
+    if let Some(facts) = facts {
+        out = inject_facts(&out, facts);
+    }
+    (out, dropped)
+}
+
 /// Run the adoption pass over the layers a `config` run just copied (#759).
 ///
 /// `targets` is `(destination root, layer)` — the same pairs the copy used, so a `--project-only`
@@ -494,39 +525,50 @@ pub fn run(
         };
         for category in [AGENTS_DIR, SKILLS_DIR] {
             for (relative, name) in adopted_entries(&source_root.join(category), category) {
-                let original = fs::read_to_string(source_root.join(category).join(&relative))
-                    .map_err(|e| {
-                        format!(
-                            "read {}: {e}",
-                            source_root.join(category).join(&relative).display()
-                        )
-                    })?;
-                let mut text = swap_runtime_block(&original);
+                // The bytes the COPY lands: the source's own, with §6's path rewrite applied.
+                // Adopting the raw source instead would put the source root back into the
+                // destination the copy had just cleaned of it — so the rewrite comes FIRST, and
+                // this pass only ever edits what the copy wrote.
+                let raw = fs::read(source_root.join(category).join(&relative)).map_err(|e| {
+                    format!(
+                        "read {}: {e}",
+                        source_root.join(category).join(&relative).display()
+                    )
+                })?;
+                let original = String::from_utf8_lossy(
+                    &crate::takeover::config_import::rewrite_paths(&raw, source_root, dest_root),
+                )
+                .into_owned();
+                let (text, dropped) =
+                    adopt_text(&original, category, &configured, facts.as_deref());
                 let mut notes = Vec::new();
-
-                if category == AGENTS_DIR {
-                    let (audited, dropped) = audit_tools(&text, &configured);
-                    text = audited;
-                    for (server, count) in dropped {
-                        notes.push(format!(
-                            "agent {name}: {count} tool(s) from unconfigured server {server} \
-                             removed — Jack has no such MCP server, so those tools never existed"
-                        ));
-                    }
-                }
-                if let Some(facts) = &facts {
-                    text = inject_facts(&text, facts);
+                for (server, count) in dropped {
+                    notes.push(format!(
+                        "agent {name}: {count} tool(s) from unconfigured server {server} \
+                         removed — Jack has no such MCP server, so those tools never existed"
+                    ));
                 }
                 if text == original {
                     // Already adopted: nothing to plan, and nothing to report as a drop.
                     continue;
                 }
                 let destination = dest_root.join(category).join(&relative);
-                // A destination that already exists is the COPY's to replace, and without `--force`
-                // it reported that file as kept and wrote nothing (§3.5). Editing it here would make
-                // that row untrue — the run would have overwritten the very file it said it kept.
-                if !force && destination.exists() {
-                    continue;
+                // Who owns the bytes on disk decides whether this pass may write (#759). The copy
+                // has already run, so `exists` alone says nothing:
+                //
+                // * the adopted text is there — a previous run finished this file, so nothing to do;
+                // * the pristine copy is there — the copy just landed it (`created` / `overwritten`),
+                //   and adopting it is the whole point of this pass;
+                // * anything else — the operator's own edited file, which the copy kept and reported
+                //   as `exists, kept`. Writing here would make that row untrue (§3.5).
+                let existing = fs::read(&destination)
+                    .ok()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                match existing {
+                    Some(ref on_disk) if *on_disk == text => continue,
+                    Some(ref on_disk) if *on_disk == original || force => {}
+                    Some(_) => continue,
+                    None => {}
                 }
                 plan.push(Planned {
                     destination,

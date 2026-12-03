@@ -232,7 +232,22 @@ pub fn run(
     force: bool,
 ) -> Result<Report, String> {
     let mut report = Report::default();
-    let ctx = Ctx { dry_run, force };
+    // #759: the adoption pass edits what this copy lands, so the copy has to know the adopted form
+    // to recognise it on a re-run. Both inputs are read here, from the DESTINATION layers, so a
+    // second `takeover config` reports `already current` instead of `exists, kept` — which exited 1
+    // on a tree the previous run had finished.
+    let ctx = Ctx {
+        dry_run,
+        force,
+        configured: crate::takeover::adopt::configured_servers(jack_home, cwd),
+        facts: fs::read(
+            cwd.join(jack_config::PROJECT_SETTINGS_DIR)
+                .join(crate::takeover::adopt::PROJECT_FACTS_FILE),
+        )
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .filter(|text| !text.trim().is_empty()),
+    };
 
     // The USER pass: the source's own config home into Jack's config home (§5.1).
     if scope.global() {
@@ -343,6 +358,10 @@ fn item_name(category: Category, path: &Path) -> String {
 struct Ctx {
     dry_run: bool,
     force: bool,
+    /// The MCP servers this project actually has — the agent tool audit's input (#759).
+    configured: std::collections::BTreeSet<String>,
+    /// The operator's shared project-facts block, if they wrote one (#759 repair 5).
+    facts: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,9 +456,26 @@ fn write_one(
     // error — and only an import that would actually CHANGE an existing file is `exists, kept`
     // without `--force`. That is a ROW, not an abort (#743): before, the first differing file
     // stopped the whole run with a wall of `refusing to overwrite …` lines.
+    // #759: the bytes a finished adoption would leave. The adoption pass edits what this copy
+    // lands, so on a re-run the destination holds the ADOPTED form while `rewritten` holds the
+    // pristine one — comparing only the pristine bytes reported every adopted file as
+    // `exists, kept` (exit 1) on a tree the previous run had already completed.
+    let adopted: Option<Vec<u8>> = match category {
+        Category::Agents | Category::Skills => {
+            let (text, _) = crate::takeover::adopt::adopt_text(
+                &String::from_utf8_lossy(&rewritten),
+                category.dir(),
+                &ctx.configured,
+                ctx.facts.as_deref(),
+            );
+            Some(text.into_bytes())
+        }
+        _ => None,
+    };
+
     let action = if dest.exists() {
         let existing = fs::read(dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
-        if existing == rewritten {
+        if existing == rewritten || adopted.as_deref() == Some(existing.as_slice()) {
             Action::Skip(SkipReason::AlreadyCurrent)
         } else if ctx.force {
             Action::Overwrite

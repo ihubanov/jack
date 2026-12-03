@@ -1181,3 +1181,241 @@ fn a_long_name_is_listed_cut_at_a_word() {
     );
     assert!(text.contains('…'), "the cut is marked:\n{text}");
 }
+
+/// #759: one `takeover config` must leave a tree that RUNS, not just a tree that was copied.
+///
+/// The fixture is one instance of each repair the operator was doing by hand: an agent carrying the
+/// source runtime's delegation block, an agent whose `tools:` name an MCP server Jack was never
+/// configured with, two skill-shaped `libraries/` (one of whose names is already taken), and a hook
+/// event Jack does not fire. Every claim is checked against the FILES ON DISK and the REPORT the
+/// operator reads — this is the only test that observes the copy and the adoption pass TOGETHER,
+/// which is exactly where their interaction can go wrong.
+fn adopt_fixture(src: &Path, repo: &Path) {
+    // (a)+(b): the user layer's agent. The `tools:` line names one configured server and two tools
+    // of a server this project never configures, so the audit must drop exactly the latter.
+    let agents = src.join("agents");
+    fs::create_dir_all(&agents).expect("agents");
+    fs::write(
+        agents.join("legacy-agent.md"),
+        "\
+---
+name: legacy-agent
+description: a taken-over agent
+tools: Read, Edit, mcp__keep__query, mcp__absent__read, mcp__absent__write
+---
+
+<!-- RUNTIME-MODE: do not remove; read before acting -->
+## Runtime mode — decide before acting
+There are **three** runtimes. Only one has no direct access and must delegate to a live session
+(ListAgents + SendMessage). Decide from your config path.
+
+## Procedure
+Do the work yourself.
+",
+    )
+    .expect("agent");
+
+    // The server the agent MAY name: configured in the project's `.mcp.json`, which is what the
+    // audit reads. Without it the audit would be indistinguishable from "drop every mcp tool".
+    fs::write(
+        repo.join(".mcp.json"),
+        serde_json::json!({ "mcpServers": { "keep": { "command": "true" } } }).to_string(),
+    )
+    .expect("mcp");
+
+    // (c): the project layer holds a skill AND two libraries — one fresh, one whose name the
+    // imported skill already took.
+    let proj = repo.join(".claude");
+    let skill = proj.join("skills").join("clash-lib");
+    fs::create_dir_all(&skill).expect("layer skill");
+    fs::write(
+        skill.join("SKILL.md"),
+        "# clash-lib\n\nimported skill body\n",
+    )
+    .expect("skill");
+    for name in ["fresh-lib", "clash-lib"] {
+        let lib = proj.join("libraries").join(name);
+        fs::create_dir_all(lib.join("references")).expect("library");
+        fs::write(lib.join("SKILL.md"), format!("# {name}\n\nlibrary body\n")).expect("lib md");
+        fs::write(lib.join("references").join("notes.md"), "reference body\n").expect("ref");
+    }
+
+    // (d): one event Jack fires and one it does not — the unmapped one must be NAMED.
+    fs::write(
+        proj.join("settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash hook.sh" }] }],
+                "PreCompact": [{ "hooks": [{ "type": "command", "command": "bash compact.sh" }] }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("settings");
+
+    // Repair 5's input: the shared project facts the operator writes once.
+    fs::create_dir_all(repo.join(".jack")).expect("jack dir");
+    fs::write(
+        repo.join(".jack").join("project-facts.md"),
+        "auth: sessions live in pgsql\n",
+    )
+    .expect("facts");
+}
+
+#[test]
+fn config_adopts_an_imported_tree_end_to_end() {
+    let scratch = Scratch::new("adopt");
+    let src = scratch.path.join("src");
+    let repo = scratch.path.join("repo");
+    let home = scratch.path.join("home");
+    fs::create_dir_all(&src).expect("src");
+    fs::create_dir_all(&repo).expect("repo");
+    adopt_fixture(&src, &repo);
+    let root = src.to_str().unwrap();
+    let before_src = fingerprint(&src);
+
+    // A dry run reports the plan and writes NOTHING — not in the config home, not in the project
+    // layer. The facts file the operator already wrote stays byte-identical too.
+    let before_project = walk_files(&repo.join(".jack"));
+    let dry = jack(&home, Some(&repo), &["config", "--root", root, "--dry-run"]);
+    assert!(dry.status.success(), "dry run exits 0: {}", stderr_of(&dry));
+    let dry_text = stdout_of(&dry);
+    assert!(
+        dry_text.contains("DRY RUN"),
+        "a dry run says so:\n{dry_text}"
+    );
+    assert!(
+        !home.exists(),
+        "--dry-run created the config home: {}",
+        home.display()
+    );
+    assert_eq!(
+        before_project,
+        walk_files(&repo.join(".jack")),
+        "--dry-run wrote the project layer"
+    );
+
+    // The real run: every repair lands.
+    let first = jack(&home, Some(&repo), &["config", "--root", root]);
+    assert!(
+        first.status.success(),
+        "config exits 0: {}{}",
+        stdout_of(&first),
+        stderr_of(&first)
+    );
+    let text = stdout_of(&first);
+
+    // (a) the delegation block is replaced, and the document's own prose survives it.
+    let agent =
+        fs::read_to_string(home.join("agents").join("legacy-agent.md")).expect("adopted agent");
+    assert!(
+        agent.contains("you run in Jack"),
+        "the runtime block is Jack's:\n{agent}"
+    );
+    assert!(
+        !agent.contains("ListAgents + SendMessage"),
+        "the delegation phrasing is gone:\n{agent}"
+    );
+    assert!(
+        agent.contains("Do the work yourself."),
+        "the agent's own prose survives:\n{agent}"
+    );
+
+    // (b) the unconfigured server's tools are gone, the configured one's are kept, and the report
+    // says which server and how many — a silent drop would be the same bug one layer down.
+    assert!(
+        agent.contains("mcp__keep__query"),
+        "a configured server's tool is kept:\n{agent}"
+    );
+    assert!(
+        !agent.contains("mcp__absent__"),
+        "an unconfigured server's tools are dropped:\n{agent}"
+    );
+    assert!(
+        text.contains("unconfigured server absent"),
+        "the drop is reported:\n{text}"
+    );
+    assert!(text.contains("2 tool(s)"), "the drop is counted:\n{text}");
+
+    // (5) the shared facts block is injected, and it is the operator's own text.
+    assert!(
+        agent.contains("PROJECT-FACTS"),
+        "the facts block is marked:\n{agent}"
+    );
+    assert!(
+        agent.contains("auth: sessions live in pgsql"),
+        "the facts are the operator's:\n{agent}"
+    );
+
+    // (c) the library becomes a project plugin skill, with its references, and the clash is a ROW.
+    let fresh = repo
+        .join(".jack")
+        .join("plugin")
+        .join("skills")
+        .join("fresh-lib");
+    assert_eq!(
+        fs::read_to_string(fresh.join("SKILL.md")).unwrap(),
+        "# fresh-lib\n\nlibrary body\n"
+    );
+    assert!(
+        fresh.join("references").join("notes.md").is_file(),
+        "the library's whole tree travels"
+    );
+    assert!(
+        text.contains("fresh-lib"),
+        "the import is reported:\n{text}"
+    );
+    assert!(
+        text.contains("name already taken"),
+        "the clash is a named skip, not a silent overwrite:\n{text}"
+    );
+    let kept = fs::read_to_string(
+        repo.join(".jack")
+            .join("skills")
+            .join("clash-lib")
+            .join("SKILL.md"),
+    )
+    .unwrap();
+    assert!(
+        kept.contains("imported skill body"),
+        "the existing skill keeps its name and its bytes:\n{kept}"
+    );
+
+    // (d) the unmapped event is NAMED, never silently dropped.
+    assert!(
+        text.contains("NO Jack equivalent"),
+        "the unmapped hook is reported:\n{text}"
+    );
+    assert!(
+        text.contains("PreCompact"),
+        "the unmapped event is named:\n{text}"
+    );
+
+    // §4: the source is byte-identical — the adoption edits ONLY Jack's copies.
+    assert_eq!(
+        before_src,
+        fingerprint(&src),
+        "the adoption wrote to the source tree"
+    );
+
+    // Idempotent: a second run changes no byte in either destination (§6).
+    let after_first: Vec<(PathBuf, Vec<u8>)> = walk_files(&home)
+        .into_iter()
+        .chain(walk_files(&repo.join(".jack")))
+        .collect();
+    let second = jack(&home, Some(&repo), &["config", "--root", root]);
+    assert!(
+        second.status.success(),
+        "a second run is not an error (§6): {}{}",
+        stdout_of(&second),
+        stderr_of(&second)
+    );
+    let after_second: Vec<(PathBuf, Vec<u8>)> = walk_files(&home)
+        .into_iter()
+        .chain(walk_files(&repo.join(".jack")))
+        .collect();
+    assert_eq!(
+        after_first, after_second,
+        "a second import must change nothing (§6)"
+    );
+}
