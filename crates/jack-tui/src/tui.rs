@@ -7064,8 +7064,8 @@ fn clock_at(secs: u64, zone: ClockZone, offset: fn(u64) -> Option<i64>) -> Strin
 /// The local zone's offset from UTC at `secs`, in seconds east (#758).
 ///
 /// Only the C library knows this: `TZ` and `/etc/localtime` are its inputs, and the offset CHANGES
-/// twice a year. Reimplementing it from `TZ` would be wrong for half the year, so `localtime_r`
-/// is asked for the offset *at that instant* — which is exactly what DST requires.
+/// twice a year. Reading `TZ` by hand would be wrong for half the year, so `localtime_r` is asked
+/// for the offset *at that instant* — which is exactly what DST requires.
 ///
 /// `None` when the zone is unreadable, so the caller can degrade rather than draw a wrong hour.
 fn local_offset_secs(secs: u64) -> Option<i64> {
