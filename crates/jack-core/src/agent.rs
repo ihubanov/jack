@@ -2098,6 +2098,75 @@ fn emit_stop_verdict(
     ));
 }
 
+/// **#768**: the text of the run's **latest** real user turn — the identity of "one user task".
+///
+/// Deliberately the last such turn, not the first. The ledger keyed by this ([`crate::verify::
+/// task_key`]) has to change exactly when the operator asks something new, and that is what appends
+/// a user turn: a monitor wake re-sends the same transcript and appends only `is_meta` frames
+/// (a folded window, a harness refusal), so it cannot move this key — while a genuinely new ask
+/// necessarily does. Keying on the *first* user turn would make a long interactive session one
+/// eternal task and the budget could never be handed back.
+///
+/// **The words, not the whole block.** [`Self::fold_background_reports`] merges a window into the
+/// *existing* last user message instead of pushing a fresh one (#501/#328: two user messages must
+/// never sit back-to-back), so on the live path the monitor text lands INSIDE a non-meta user turn.
+/// Hashing that message verbatim would move the key on every wake — the precise bug, reintroduced by
+/// the very fix meant to prevent it. [`user_words`] therefore cuts the harness's own blocks off
+/// first.
+///
+/// This is NOT the string the deriver is shown: [`Agent::stop_verify`] keeps #600's rule that the
+/// criteria describe what the run was OPENED with, so the two are separate facts on purpose — what
+/// task this is, and what that task asked for.
+fn latest_user_task(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.is_user_turn() && !message.is_meta())
+        .map(|message| {
+            let text = message.user_text();
+            user_words(&text).to_string()
+        })
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
+}
+
+/// The operator's own words from a user turn: everything before the first harness block (#768).
+///
+/// A folded monitor window or a bounded-history digest is appended to the user's text, not written
+/// over it, so the operator's ask is always a **prefix**. Cutting at the first line-start unit header
+/// therefore recovers exactly what the human typed — which is the only part that identifies the task,
+/// and the only part a wake cannot change.
+///
+/// The headers are the two this module already knows how to recognise: [`REPORT_UNIT_PREFIX`] (a
+/// live window or report) and [`MONITOR_DIGEST_PREFIX`] (a window folded by
+/// [`bound_monitor_windows`]). Anything else in the turn is left alone: this must not silently
+/// rewrite text it does not understand, because the key's whole job is to be stable and honest.
+fn user_words(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut cut = text.len();
+    for prefix in [REPORT_UNIT_PREFIX, MONITOR_DIGEST_PREFIX] {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(prefix) {
+            let at = from + found;
+            // Line start only, the same rule `report_unit_spans` uses to find a unit — otherwise a
+            // user quoting the format in a sentence would truncate their own task.
+            if at == 0 || bytes[at - 1] == b'\n' {
+                cut = cut.min(at);
+                break;
+            }
+            from = at + prefix.len();
+        }
+    }
+    // The tail is TRIMMED, not just cut. `fold_background_reports` joins a unit onto the operator's
+    // text with a blank line, so the cut lands on the "\n\n" that separated them rather than on the
+    // ask itself — and `"the ask"` would then hash differently from `"the ask\n\n[background …]"`.
+    // That one-newline difference is the livelock wearing a disguise: the key moves on every wake,
+    // so the goal list is re-derived and the budget handed back, which is the whole #768 bug. The
+    // property that must hold is "the same ask is the same key however it was woken", and a trailing
+    // separator is not part of the ask.
+    text[..cut].trim_end()
+}
+
 /// #649 (A.2 rung 4): the code chain's answer, for the arms where the judge could not give one.
 ///
 /// `code` is rung 1 (the task's own acceptance surface, over the call log) and `evidence` is rung 2
@@ -2972,6 +3041,18 @@ pub struct Agent {
     /// the agent rather than owning it, and shared through [`RunCounters`] so the terminal frame
     /// reports the same storage the loop wrote — a snapshot would be a different claim.
     stop_gate: Arc<Mutex<StopGateTally>>,
+    /// **#768: the done-check's state that belongs to the USER TASK, not to the run.**
+    ///
+    /// A stuck background monitor re-woke the agent every one to two minutes, and each wake is a
+    /// fresh `run` — so the goal list (re-derived per run, with new wording every time) and the
+    /// refusal budget (a run local) both reset on every wake. Nothing the model could do converged,
+    /// because both its target and its allowance moved when the monitor fired.
+    ///
+    /// This ledger is keyed by a hash of the run's first real user turn, so a wake — which re-sends
+    /// the same ask — keeps both, and a genuinely new ask clears both. See
+    /// [`crate::verify::VerifyLedger`] for why that key, rather than a session id or a turn index,
+    /// is the fact the fix turns on.
+    verify_ledger: Arc<Mutex<crate::verify::VerifyLedger>>,
     /// #669: the run's live turn count and token total, mirrored here so a signal thread — which
     /// cannot borrow the agent, and never awaits the loop's future — can still report the turns and
     /// tokens actually spent. The loop's own `turns`/`usage` locals remain the ones it returns;
@@ -3310,6 +3391,7 @@ impl Agent {
             malformed_tool_calls: Arc::new(AtomicU32::new(0)),
             empty_stream: Arc::new(crate::empty_stream::EmptyStreamCounters::default()),
             stop_gate: Arc::new(Mutex::new(StopGateTally::default())),
+            verify_ledger: Arc::new(Mutex::new(crate::verify::VerifyLedger::default())),
             turns_spent: Arc::new(AtomicU32::new(0)),
             usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
             api_ms_spent: Arc::new(AtomicU64::new(0)),
@@ -4877,7 +4959,30 @@ impl Agent {
         // SPENT budget ends the run `BudgetExhausted` — "I ran out of turns to fix this" — instead
         // of the anonymous prevent-continuation. The stop-loop invariant (axis C is dropped on a
         // retry) reads it as `refusals > 0`.
-        let mut refusals: u32 = 0;
+        //
+        // **#768: the count is SEEDED from the task ledger, not started at zero.** A monitor wake is
+        // a fresh `run` over the same transcript, so a budget that began at zero here was handed
+        // back whole on every wake — the loop could not end, because the allowance and the goal list
+        // both reset. The ledger's key is the latest real user turn, so this run inherits the
+        // refusals handed back against the SAME ask and pays for a new one with a fresh key.
+        //
+        // This block also stamps the run's sequence number, which is what lets the goal list be
+        // reused across a wake while its CITATIONS are not (see `VerifyLedger::derived_run`): one
+        // guard, taken once, so the two facts cannot disagree later in the run.
+        let mut refusals: u32 = {
+            let mut ledger = self.verify_ledger.lock_ok();
+            // The run number is STAMPED here and read back from the ledger where it is needed
+            // (`stop_verify`, a separate method), so nothing has to carry it across the loop.
+            let run_seq = ledger.begin_run();
+            let key = crate::verify::task_key(&latest_user_task(&messages));
+            if ledger.begin_task(key) {
+                jack_provider::debug::log(&format!(
+                    "done-check: task={key} new-task — goal list and refusal budget cleared \
+                     (run {run_seq})"
+                ));
+            }
+            ledger.refusals()
+        };
         let mut force_non_stream = false;
         // #600: the fault facts the two discard checks read, and how many times the
         // execution-evidence pre-checks have already refused this run.
@@ -6970,6 +7075,9 @@ impl Agent {
                         is_meta: true,
                     });
                     refusals = now;
+                    // **#768**: the count is spent against the TASK, so the next wake of this same
+                    // ask finds it spent instead of being handed a whole fresh budget.
+                    self.verify_ledger.lock_ok().spend_refusal();
                     // #659: a refusal handed back under the judge's budget.
                     self.stop_gate.lock_ok().count_refusal();
                     force_non_stream = true;
@@ -6995,6 +7103,29 @@ impl Agent {
                     "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent reason={}",
                     decision.axis, refusals, decision.reason
                 ));
+                // **#768**: a spent budget used to end the run with a bare "the budget ran out".
+                // The operator needs the other half — WHAT was never proved — because there is no
+                // correction turn left to say it, and a monitor wake may end the run before another
+                // one exists. The summary is read off the task ledger, so a refusal handed back in
+                // an EARLIER run of the same task still ends this one honestly, and the ending
+                // carries it on the trace plus the pane rather than inventing a new result field.
+                //
+                // Both reads happen under ONE guard: `lock_ok` is a plain `Mutex`, so taking it
+                // twice on this thread would deadlock the run rather than merely re-read a field.
+                let spent = {
+                    let ledger = self.verify_ledger.lock_ok();
+                    ledger
+                        .unverified_summary()
+                        .map(|summary| (ledger.task_key(), summary))
+                };
+                if let Some((task, summary)) = spent {
+                    jack_provider::debug::log(&format!(
+                        "done-check: task={task} budget=spent {summary}"
+                    ));
+                    if let Some(observer) = observer {
+                        observer.notice(&summary);
+                    }
+                }
                 // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
                 // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
                 // prevent-continuation. That is the ending whenever the model HAD something to fix.
@@ -11332,13 +11463,59 @@ impl Agent {
                 });
             }
         }
+        // **#768**: the goal list is derived ONCE per user task and then reused verbatim.
+        //
+        // The measured defect: every monitor wake was a fresh `run`, so this side-call ran again,
+        // and the fresh wording it produced made the model's work from the previous wake moot —
+        // the operator saw the goal list change eight times in fifteen minutes while the model
+        // dutifully proved each version. The key is the latest real user turn, which a wake cannot
+        // change (see [`latest_user_task`]); a genuinely new ask clears it.
+        //
+        // Inside the cache hit NOTHING is spent: no side-call, no thread. The hash line is the
+        // telemetry the issue asks for, so "the wording drifted" is a fact in the log rather than a
+        // story told from the transcript.
         let derived = if settings.done_check {
-            self.criteria_deriver.as_ref().and_then(|deriver| {
-                std::thread::scope(|scope| {
-                    scope.spawn(|| deriver.derive(&request, &task, used)).join()
-                })
-                .unwrap_or_default()
-            })
+            let key = crate::verify::task_key(&latest_user_task(messages));
+            // The run number is READ from the ledger rather than taken as a parameter: `stop_verify`
+            // is a separate method from `run`, so a run local is not in scope here, and the ledger is
+            // already the one place that knows which run is current (`begin_run` stamped it at the
+            // top of the run). Reading it under the SAME guard as the cache is what keeps the trace
+            // line and the cached-citation decision describing one run.
+            //
+            // `cached_criteria_ACROSS_RUNS`, not the plain cache: #768's freeze is between wakes, and
+            // a wake is a new `run`. Within one run the deriver must still be asked again (after a
+            // steer the call log has grown, and a criterion's citation is a position in it), which
+            // is what #600's bound is built on — see the method's own note.
+            let (cached, run_seq) = {
+                let ledger = self.verify_ledger.lock_ok();
+                (ledger.cached_criteria_across_runs(key), ledger.run_seq())
+            };
+            match cached {
+                Some(criteria) => {
+                    jack_provider::debug::log(&format!(
+                        "done-check: task={key} goal_list={} source=cached run={run_seq}",
+                        criteria.as_deref().map_or(0, crate::verify::goal_list_hash)
+                    ));
+                    criteria
+                }
+                None => {
+                    let criteria = self.criteria_deriver.as_ref().and_then(|deriver| {
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| deriver.derive(&request, &task, used)).join()
+                        })
+                        .unwrap_or_default()
+                    });
+                    jack_provider::debug::log(&format!(
+                        "done-check: task={key} goal_list={} source=derived answered={}",
+                        criteria.as_deref().map_or(0, crate::verify::goal_list_hash),
+                        criteria.is_some(),
+                    ));
+                    self.verify_ledger
+                        .lock_ok()
+                        .store_run(key, criteria.clone());
+                    criteria
+                }
+            }
         } else {
             None
         };
@@ -11431,6 +11608,23 @@ impl Agent {
                 } else {
                     crate::verify::unverified_reason(&unverified)
                 };
+                // **#768**: remember WHAT was unproved on the task's ledger. The refusal is a
+                // correction turn the model may never get — a monitor wake can end this run before
+                // another turn — and the issued requirement is that such a run ends with an
+                // "unverified" summary rather than silence. Recording it here is the only point
+                // that sees the list.
+                self.verify_ledger.lock_ok().record_unverified(&unverified);
+                // **#768 telemetry**: the round's VERDICT on the same line as the goal-list hash,
+                // so a reader of the trace can tell false drift from a real one. Without it the
+                // hash was visible only on the derivation line above, which says what list was
+                // judged and not what came of it — and "the goal list churned for fifteen
+                // minutes" is a claim about the pair. `round=block` here, `round=passed` below.
+                jack_provider::debug::log(&format!(
+                    "done-check: task={} goal_list={} round=block unverified={}",
+                    self.verify_ledger.lock_ok().task_key(),
+                    crate::verify::goal_list_hash(criteria),
+                    unverified.len(),
+                ));
                 emit(
                     crate::verify::AXIS_VERIFICATION,
                     "block",
@@ -11449,6 +11643,16 @@ impl Agent {
                     cites_check: true,
                 });
             }
+            // #768 telemetry: the passing half of the per-round pair. Two lines with the same
+            // `goal_list=` and different `round=` is a stable list being judged repeatedly, which
+            // is the fix working; two different hashes across one task is the drift the issue is
+            // about, visible without reading a transcript.
+            jack_provider::debug::log(&format!(
+                "done-check: task={} goal_list={} round=passed criteria={}",
+                self.verify_ledger.lock_ok().task_key(),
+                crate::verify::goal_list_hash(criteria),
+                criteria.len(),
+            ));
             emit(
                 crate::verify::AXIS_VERIFICATION,
                 "ok",
@@ -31800,5 +32004,128 @@ mod tests {
             .clone()
             .expect("the fallback still builds the memo");
         assert_eq!(memo.len(), 2, "the sync answer is intact, not truncated");
+    }
+
+    // --- #768: the task identity a wake cannot move ----------------------------------------------
+
+    /// **The property the whole #768 fix rests on.** `latest_user_task` names the task by the
+    /// operator's own words, so the goal list and the refusal budget survive a monitor wake. It can
+    /// only do that because a folded window is *appended* to the user's turn rather than written
+    /// over it (#501/#328 forbid two user turns back-to-back), and because `user_words` cuts those
+    /// harness blocks off before the text is hashed. Hashing the message verbatim would move the
+    /// key on every wake — the exact bug, reintroduced by the fix meant to prevent it.
+    #[test]
+    fn a_folded_monitor_window_cannot_move_the_task_key() {
+        let ask = "sweep today's conversations into a digest";
+        let plain = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: ask.to_string(),
+            }],
+            is_meta: false,
+        }];
+        let before = latest_user_task(&plain);
+        assert_eq!(before, ask, "the operator's own words are the task");
+
+        // The wake: the same turn, now carrying a folded report unit on the end. This is the live
+        // shape — `fold_background_reports` merges into the EXISTING last user message.
+        let woken = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!(
+                    "{ask}\n\n{REPORT_UNIT_PREFIX}shell \"watch\"]\nstill nothing\n\
+                     {MONITOR_DIGEST_PREFIX}watch\"] window elided"
+                ),
+            }],
+            is_meta: false,
+        }];
+        assert_eq!(
+            latest_user_task(&woken),
+            before,
+            "a wake appends harness text; the task identity must not move with it"
+        );
+
+        // And the two therefore hash alike, which is what makes `begin_task` a no-op on a wake.
+        assert_eq!(
+            crate::verify::task_key(&latest_user_task(&woken)),
+            crate::verify::task_key(&before),
+            "same task, same key — so the goal list and the budget are inherited, not reset"
+        );
+    }
+
+    /// A NEW ask must move the key, or the budget could never be handed back. This is the other
+    /// half of the discrimination and it is why resetting is tied to the text rather than to a turn
+    /// index or a session id.
+    #[test]
+    fn a_genuine_new_ask_moves_the_task_key() {
+        let first = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "sweep today's conversations".to_string(),
+            }],
+            is_meta: false,
+        }];
+        let second = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "now check the deploy log".to_string(),
+            }],
+            is_meta: false,
+        }];
+        assert_ne!(
+            crate::verify::task_key(&latest_user_task(&first)),
+            crate::verify::task_key(&latest_user_task(&second)),
+            "a different ask is a different task, so the budget starts over"
+        );
+    }
+
+    /// The cut is at a LINE START, the same rule `report_unit_spans` uses. A user who quotes the
+    /// window format inside a sentence must not have their own task truncated — the key's job is to
+    /// be stable and honest, and silently rewording the operator's ask is neither.
+    #[test]
+    fn quoting_the_window_format_does_not_truncate_the_ask() {
+        assert_eq!(
+            user_words("explain why [background shell] blocks look like this"),
+            "explain why [background shell] blocks look like this",
+            "mid-sentence is prose, not a harness block"
+        );
+        assert_eq!(
+            user_words("[background shell] is the header"),
+            "",
+            "at line start it IS a unit, so everything from there on is harness text"
+        );
+        assert_eq!(
+            user_words("the ask\n[monitor-digest \"w\"] elided"),
+            "the ask",
+            "a digest at line start is cut, and the separating blank line goes with it"
+        );
+    }
+
+    /// Meta turns are harness-authored and never identify the task. A correction turn injected by
+    /// the gate is exactly this shape, so hashing it would let a refusal move the key and hand the
+    /// budget back to itself on the next wake.
+    #[test]
+    fn a_meta_turn_never_names_the_task() {
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the sweep".to_string(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "The turn continues (refusal 1 of 1): address this".to_string(),
+                }],
+                is_meta: true,
+            },
+        ];
+        assert_eq!(
+            latest_user_task(&messages),
+            "do the sweep",
+            "the harness's own continuation is skipped, so a refusal cannot re-key its own task"
+        );
     }
 }

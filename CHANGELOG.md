@@ -66,6 +66,44 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Fixed
 
+- **A monitor that reprints the same output no longer wakes you every interval (#768).** The
+  sampler emits a window whenever the script printed anything, so a poller whose status line had
+  not moved — the documented `until <check>; do sleep 2; done` shape echoing the same line each
+  tick, a `tail -f` that repeats — deposited a window **and woke the driver** every ~5 s with bytes
+  the lead already had. A window byte-identical to the previous one from the same watch is now
+  folded: no deposit, no wake. The fold is recorded rather than silent — the next window that does
+  differ, and the job's ending, name how many unchanged windows were absorbed (`[monitor "…" output
+  3 unchanged window(s) folded]`), so a watch that reprinted one line for a minute reads as quiet,
+  not as stalled. A watch's **ending** is never folded, even when its closing residue repeats the
+  last window, because how the job ended is the one thing a lead must always be woken for; the
+  first window and every changed window are delivered exactly as before, so no output is lost.
+
+  A **stalled** watch is now still reported, **once**. Folding alone left the transcript silent, and
+  a lead promised "you will be woken as it prints" could not tell a stuck watch from a dead one.
+  Once one uninterrupted run of repeats passes 120 s (`JACK_MONITOR_STALL_SECS`, `0` to disable),
+  the sink delivers a single `[monitor "…" stalled: no new output for 120s]` and folds the rest of
+  that run silently, so a watch stuck for twenty minutes produces one report and not twenty. The
+  report is **not** an ending: the watch still holds the driver, `-p` keeps waiting and
+  `timeoutSeconds` still bounds it. New output ends the run and reads as progress, so a recovered
+  poller is delivered normally and can stall again later — reported once in its own right.
+
+- **The done-check's goal list and refusal budget now belong to your TASK, not to the turn
+  (#768).** Two per-run facts used to reset on every wake: the criteria side-call re-worded the
+  goal list each time ("a sweep artifact exists" → "the sweep identifies which conversations" →
+  "a sweep is produced"), so the model proved a list that no longer existed by the next wake; and
+  `DEFAULT_MAX_REFUSALS` was a run-local counter, so a monitor wake handed the allowance back
+  whole. Neither could converge, which is the livelock the operator saw. The goal list is now
+  derived **once per user task** and reused verbatim, and the refusal count rides the same record,
+  cleared only when your input changes — a wake re-sends the same transcript, so it is the same
+  task, while a genuinely new ask necessarily is not. Reusing the list keeps its **texts** and
+  drops its **citations**, because a citation is a position in a call log each run rebuilds from
+  empty; a stale position would let the gate match an unrelated call and pass work it never
+  earned, so the dropped citation becomes the honest "no call in this run shows it" refusal
+  instead. When the budget is finally spent the run ends with an explicit **`unverified: …`**
+  summary naming what was never proved — carried on the trace and to the pane, and read off the
+  task record, so a refusal found in an earlier run still ends this one honestly — rather than
+  waking you again with a bare "the budget ran out".
+
 - **The linux-x64 bundle no longer needs the host's `python3` (#516).** `hunch.pyz` now runs under
   a pinned `python-build-standalone` CPython that ships inside the tarball
   (`<prefix>/lib/jack/python`); the host interpreter is only a fallback for legacy artifacts. This

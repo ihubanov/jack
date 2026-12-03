@@ -2311,6 +2311,308 @@ pub fn unverified_reason(items: &[Unverified]) -> String {
     lines.join("\n")
 }
 
+/// **#768**: the explicit `unverified: …` summary a run ends with when its refusal budget is spent.
+///
+/// [`unverified_reason`] is a *steer*: it asks the model to check the criterion now, which is right
+/// while a correction turn remains. Once the budget is gone there is no correction turn, so the
+/// same list has to be a **report** — a statement to the operator about what the run could not
+/// prove, not an instruction to a model that will never read it again. The issue asks for exactly
+/// this ending instead of another wake, so the two wordings are deliberately different strings.
+///
+/// Empty input renders as the empty string: there is nothing to report, and the caller must not
+/// pretend there was.
+#[must_use]
+pub fn unverified_summary(items: &[Unverified]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = vec![format!(
+        "unverified: {} acceptance {} still not proved when the run stopped:",
+        items.len(),
+        if items.len() == 1 {
+            "criterion was"
+        } else {
+            "criteria were"
+        }
+    )];
+    for item in items.iter().take(UNVERIFIED_SHOWN) {
+        lines.push(format!("- {} ({})", one_line(item.text()), item.explain()));
+    }
+    if items.len() > UNVERIFIED_SHOWN {
+        lines.push(format!("- ...and {} more.", items.len() - UNVERIFIED_SHOWN));
+    }
+    lines.join("\n")
+}
+
+// --- #768: ONE goal list per user task, and a budget that belongs to the task ------------------
+//
+// The measured failure (issue #768, KAIv2 `pptp-fix`): a stuck background monitor re-woke the agent
+// every one to two minutes, and **every wake was a fresh `run`**. Two per-RUN facts therefore reset
+// on every wake —
+//
+// 1. the criteria side-call, which re-worded the goal list each time ("a sweep artifact … exists" →
+//    "… the sweep identifies which conversations" → "a sweep … is produced"), so the model proved a
+//    list that no longer existed by the next wake; and
+// 2. [`DEFAULT_MAX_REFUSALS`], because the loop's `refusals` counter is a run local, so a budget
+//    that is meant to end the run could never be spent — the next wake handed it back whole.
+//
+// The pair is a livelock: nothing the model does can converge, because both the target and the
+// allowance move when the monitor fires.
+//
+// The fix is one record keyed by the **user task** rather than by the turn:
+//
+// * the criteria are derived once for a key and reused verbatim until the key changes;
+// * the refusal count belongs to the same key;
+// * both are cleared only when the key changes — which is exactly "new user input", since the key
+//   is a content hash of the run's first non-meta user turn.
+//
+// A monitor wake re-sends the same transcript, so it cannot change the key. A genuinely new ask
+// necessarily does. That is the whole discrimination, and it needs no monitor-specific plumbing:
+// the gateway separates "the same task, woken again" from "a new task" for every cause at once.
+
+/// The FNV-1a 64-bit hash of a task statement — the identity of "one user task" (#768).
+///
+/// A plain content hash on purpose. Tying the ledger to a session id or a turn index would make a
+/// wake reset it (a new turn) while a re-asked task kept it (a long session) — the opposite of
+/// both requirements. Two prompts with identical text *are* the same task, which is the property
+/// the fix rests on.
+///
+/// FNV-1a rather than `std`'s hasher because the value is written to the debug log as the goal-list
+/// identity: a stable, documented, dependency-free hash is what lets two runs' traces be compared.
+#[must_use]
+pub fn task_key(request: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in request.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The hash of a **derived goal list** — the telemetry the issue asks for, so drift is visible.
+///
+/// Hashing the texts (not the citations) is deliberate: the complaint was that the *wording*
+/// changed between wakes, so the wording is what the operator needs to see settle. Citation ids are
+/// run-local and would change for a reason that is not drift, which would make the line noisy and
+/// the property untestable.
+#[must_use]
+pub fn goal_list_hash(criteria: &[DerivedCriterion]) -> u64 {
+    let joined = criteria
+        .iter()
+        .map(|criterion| criterion.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
+    task_key(&joined)
+}
+
+/// **#768**: the persisted verification state of one user task — its goal list and its refusal
+/// budget.
+///
+/// Lives on the [`crate::Agent`] and outlives a run, because the defect is precisely that these two
+/// facts were run-scoped and a wake starts a run. Every method here is deliberately cheap and
+/// total: the ledger is read on the turn path and must never be able to wedge a run.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyLedger {
+    /// The task this ledger belongs to. `0` is "no task seen yet" only in the sense that no
+    /// statement hashes to it in practice — every real key is compared for equality, never for
+    /// truthiness.
+    task_key: u64,
+    /// The derived goal list, once. `None` is a derivation that **failed open** (no deriver armed,
+    /// the side-call garbled, the transport unreachable) and `Some(vec![])` is an ANSWER of "nothing
+    /// checkable" — two different facts that must not be confused, so [`Self::derived`] says whether
+    /// a derivation happened at all and this field says what it returned.
+    criteria: Option<Vec<DerivedCriterion>>,
+    /// Whether this task's goal list has been derived. Separate from `criteria` exactly because a
+    /// failed-open derivation must not be retried on the next wake (asking an unreachable deriver
+    /// once per monitor window is the same livelock with a different side-call), and must still
+    /// leave `criteria = None` so the regex end-state check keeps its place.
+    derived: bool,
+    /// How many derivations this task has spent. Should never exceed one per task key; a trace
+    /// showing more is the drift the issue is about, arriving through a bug rather than a wake.
+    derivations: u32,
+    /// Refusals handed back against this task, across every run it spans.
+    refusals: u32,
+    /// The last unverified list, kept so the budget-spent ending can report what was never proved
+    /// even when the refusal happened in an earlier run (#768's "end with an unverified summary").
+    unverified: Option<String>,
+    /// How many `run`s of this agent have started — the clock that says whether a stored citation
+    /// is still meaningful.
+    run_seq: u64,
+    /// The `run_seq` in which [`Self::criteria`] were derived.
+    ///
+    /// **This is a soundness guard, not bookkeeping.** A [`DerivedCriterion`]'s `evidence` is the
+    /// cited call's **position in the run's own log** ([`ToolCall::id`]), and that log is rebuilt
+    /// empty at the top of every run. Reusing a stored citation in a later run would therefore
+    /// point at whatever *different* call happens to sit at that position — and
+    /// [`prove_goal`]'s lookup is `find(|call| call.id == id)`, so it would find that unrelated call
+    /// and could pass a criterion on it. That is a false pass produced by the fix, which is the one
+    /// outcome worse than the loop #768 is about.
+    ///
+    /// The goal list is still reused verbatim (its TEXTS are what must stop drifting). Only the
+    /// citations are dropped when the derivation and the check are in different runs, which turns
+    /// the hazard into an honest "no call in this run shows it" refusal.
+    derived_run: u64,
+}
+
+impl VerifyLedger {
+    /// Start `key` as the current task, resetting everything **iff** it is a different task.
+    ///
+    /// Returns `true` when it reset, which is the event worth logging: it is the only thing in the
+    /// whole mechanism that can hand the budget back, so a trace in which it fires on every wake is
+    /// the bug, visible.
+    pub fn begin_task(&mut self, key: u64) -> bool {
+        if self.task_key == key {
+            return false;
+        }
+        self.task_key = key;
+        self.criteria = None;
+        self.derived = false;
+        self.derivations = 0;
+        self.refusals = 0;
+        self.unverified = None;
+        true
+    }
+
+    /// The current task's key.
+    #[must_use]
+    pub fn task_key(&self) -> u64 {
+        self.task_key
+    }
+
+    /// Note that a `run` has started, and return its sequence number.
+    ///
+    /// Called once at the top of each run, next to [`Self::begin_task`]. The number is what tells
+    /// [`Self::cached_criteria`] whether a stored citation is still addressable: a citation is a
+    /// position in one run's call log, so only a same-run reuse may keep it (see [`Self::derived_run`]).
+    pub fn begin_run(&mut self) -> u64 {
+        self.run_seq = self.run_seq.saturating_add(1);
+        self.run_seq
+    }
+
+    /// The current run's sequence number, for tests and trace lines.
+    #[must_use]
+    pub fn run_seq(&self) -> u64 {
+        self.run_seq
+    }
+
+    /// This key's already-derived goal list — `Some(None)` for a derivation that failed open,
+    /// `Some(Some(criteria))` for one that answered, and the outer `None` for "derive it".
+    ///
+    /// The nested shape is what keeps the two facts apart: a failed-open derivation is remembered
+    /// (so an unreachable deriver is asked once per task, not once per wake) while still reporting
+    /// "no criteria" to the caller, which keeps the regex end-state check's place.
+    #[must_use]
+    pub fn cached(&self, key: u64) -> Option<Option<Vec<DerivedCriterion>>> {
+        if self.task_key != key || !self.derived {
+            return None;
+        }
+        Some(self.criteria.clone())
+    }
+
+    /// [`Self::cached`] **with the citations made safe for the current run** — the form the turn
+    /// path uses.
+    ///
+    /// The texts come back exactly as they were derived, which is the whole point of #768. The
+    /// `evidence` citation is cleared unless the goal list was derived in this same run, because a
+    /// citation is a position in a call log that each run rebuilds from empty; keeping it across a
+    /// wake would let [`prove_goal`] match an unrelated call that now sits at that position and
+    /// report a pass the work never earned.
+    ///
+    /// A cleared citation is not a weaker check dressed up as equal — it lands in
+    /// [`Unverified::NoEvidence`], the same refusal an undeclared criterion gets, so the model is
+    /// asked for a call of its own. That is the conservative direction: it can only refuse more
+    /// than the uncached path, never pass more.
+    ///
+    /// The run is read from [`Self::run_seq`] rather than passed in, so the caller cannot get it
+    /// wrong: `begin_run` advanced it at the top of this run, and the comparison is against the run
+    /// `store_run` recorded.
+    #[must_use]
+    pub fn cached_criteria(&self, key: u64) -> Option<Option<Vec<DerivedCriterion>>> {
+        let mut criteria = self.cached(key)?;
+        if self.derived_run != self.run_seq {
+            if let Some(list) = criteria.as_mut() {
+                for criterion in list.iter_mut() {
+                    // The claim's own `id` is the same run-local position, so it has to go with the
+                    // citation: leaving it would let §4's "claim and citation name the same call"
+                    // rule compare two stale ids and agree.
+                    criterion.claim = None;
+                    criterion.evidence = None;
+                }
+            }
+        }
+        Some(criteria)
+    }
+
+    /// [`Self::cached_criteria`] **only when the list was derived in an earlier run** — the form the
+    /// turn path uses, and the reason it is a separate method.
+    ///
+    /// #768's defect is that every monitor wake is a fresh `run`, so the deriver ran again and a
+    /// re-worded list discarded the previous wake's work. Freezing the list **across** runs is the
+    /// fix. Freezing it **within** one run is a different thing and is wrong: #600's bound relies on
+    /// the deriver being asked again after a steer, because the run's call log has grown and a
+    /// criterion's citation is a position in it. Serving the mid-run cache would keep the
+    /// `evidence: None` the first derivation returned (nothing was in the log yet), so the criterion
+    /// could never be proved and the run would be steered a second time — the same livelock, one run
+    /// deep.
+    ///
+    /// So: derived in an earlier run → reuse its texts (citations cleared by
+    /// [`Self::cached_criteria`]); derived in THIS run → `None`, meaning "derive it", exactly as
+    /// before #768.
+    #[must_use]
+    pub fn cached_criteria_across_runs(&self, key: u64) -> Option<Option<Vec<DerivedCriterion>>> {
+        if self.derived_run == self.run_seq {
+            return None;
+        }
+        self.cached_criteria(key)
+    }
+
+    /// Record the goal list this task derived in the **current** run, starting `key` if it is new.
+    pub fn store_run(&mut self, key: u64, criteria: Option<Vec<DerivedCriterion>>) {
+        self.store(key, criteria);
+        self.derived_run = self.run_seq;
+    }
+
+    /// Record the goal list this task derived, and start `key` if it is a new task.
+    pub fn store(&mut self, key: u64, criteria: Option<Vec<DerivedCriterion>>) {
+        self.begin_task(key);
+        self.derived = true;
+        self.derivations = self.derivations.saturating_add(1);
+        self.criteria = criteria;
+    }
+
+    /// How many times this task's goal list has been derived. One is correct; more is drift.
+    #[must_use]
+    pub fn derivations(&self) -> u32 {
+        self.derivations
+    }
+
+    /// Refusals handed back against this task so far — the number the budget is compared against.
+    #[must_use]
+    pub fn refusals(&self) -> u32 {
+        self.refusals
+    }
+
+    /// Count one refusal handed back, and return the new total.
+    pub fn spend_refusal(&mut self) -> u32 {
+        self.refusals = self.refusals.saturating_add(1);
+        self.refusals
+    }
+
+    /// Remember the unverified list from a refusal, so the ending can report it.
+    pub fn record_unverified(&mut self, items: &[Unverified]) {
+        let summary = unverified_summary(items);
+        if !summary.is_empty() {
+            self.unverified = Some(summary);
+        }
+    }
+
+    /// The summary the budget-spent ending reports, if a refusal left one.
+    #[must_use]
+    pub fn unverified_summary(&self) -> Option<String> {
+        self.unverified.clone()
+    }
+}
+
 // --- #600: the four code-counted EXECUTION-EVIDENCE checks ------------------------------------
 //
 // Provenance: Yu et al., "Self-Improvement Memory Enables Continual Recursive Self-Improvement"
@@ -5769,6 +6071,265 @@ mod tests {
                 .len(),
             sshd_run().len(),
             "and the rest of the context is the shipped one"
+        );
+    }
+
+    // --- #768: the per-task goal list, the per-task refusal budget, and the ending --------------
+
+    /// The ending the issue asks for: once the budget is spent the run must SAY what was never
+    /// proved instead of waking again. Empty input is the empty string — there is nothing to report,
+    /// and a caller must not print a header over no findings.
+    #[test]
+    fn the_spent_budget_ends_with_an_explicit_unverified_summary() {
+        assert_eq!(
+            unverified_summary(&[]),
+            "",
+            "nothing unproved is silence, not an empty report"
+        );
+        let one = unverified_summary(&[Unverified::NoEvidence {
+            text: "a sweep artifact exists".into(),
+        }]);
+        assert!(
+            one.starts_with("unverified: 1 acceptance criterion was"),
+            "the issue's own word, in the singular: {one}"
+        );
+        assert!(one.contains("a sweep artifact exists"), "{one}");
+        let many = unverified_summary(&[
+            Unverified::NoEvidence { text: "a".into() },
+            Unverified::Missing {
+                text: "b".into(),
+                id: 3,
+            },
+        ]);
+        assert!(
+            many.starts_with("unverified: 2 acceptance criteria were"),
+            "and the plural when there are two: {many}"
+        );
+        // It is a REPORT, not a steer: the wording that asks a model to act belongs to the other
+        // helper, and handing a model an instruction it will never read is the confusion this
+        // distinction exists to prevent.
+        assert!(
+            !many.contains("Check it now"),
+            "the summary states, it does not instruct: {many}"
+        );
+        assert!(
+            !many.contains("Not verified yet"),
+            "and it is a different string from the steer: {many}"
+        );
+    }
+
+    /// The summary is bounded like every other operator-facing list, so a deriver that returns
+    /// hundreds of criteria cannot turn a run ending into a wall of text.
+    #[test]
+    fn the_unverified_summary_is_bounded() {
+        let items: Vec<Unverified> = (0..UNVERIFIED_SHOWN + 3)
+            .map(|n| Unverified::NoEvidence {
+                text: format!("criterion {n}"),
+            })
+            .collect();
+        let summary = unverified_summary(&items);
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(
+            lines.len(),
+            UNVERIFIED_SHOWN + 2,
+            "a header, the shown criteria and one count: {summary}"
+        );
+        assert!(lines[UNVERIFIED_SHOWN + 1].contains("3 more"), "{summary}");
+    }
+
+    /// The task key is a pure content hash: the same ask is the same task however many times it is
+    /// woken, and any new ask is a different one. This is the whole discrimination the fix rests
+    /// on, so it is pinned directly rather than inferred from the ledger's behaviour.
+    #[test]
+    fn the_task_key_is_the_text_and_nothing_else() {
+        assert_eq!(
+            task_key("sweep today's conversations"),
+            task_key("sweep today's conversations"),
+            "the same ask is the same task"
+        );
+        assert_ne!(
+            task_key("sweep today's conversations"),
+            task_key("sweep today's conversations into a digest"),
+            "a different ask is a different task"
+        );
+        assert_ne!(task_key(""), task_key(" "), "even whitespace is content");
+        assert_eq!(
+            task_key(""),
+            0xcbf2_9ce4_8422_2325,
+            "FNV-1a 64's offset basis, so the digest is the documented function"
+        );
+    }
+
+    /// The goal list is derived ONCE and reused verbatim: a monitor wake (a fresh `run`) finds the
+    /// same texts rather than a re-worded list. The recorded derivation count is the drift
+    /// telemetry — it must stay at one.
+    #[test]
+    fn a_woken_task_reuses_its_goal_list_verbatim() {
+        let mut ledger = VerifyLedger::default();
+        let key = task_key("sweep today's conversations");
+        ledger.begin_run();
+        assert!(
+            ledger.begin_task(key),
+            "the first sight of a task resets it"
+        );
+        assert_eq!(
+            ledger.cached(key),
+            None,
+            "nothing is derived yet, so the caller must derive"
+        );
+        ledger.store_run(
+            key,
+            Some(vec![
+                DerivedCriterion::citing("a sweep artifact exists", None),
+                DerivedCriterion::citing("it names the conversations", None),
+            ]),
+        );
+        // The wake: a NEW run, the SAME transcript.
+        ledger.begin_run();
+        assert!(
+            !ledger.begin_task(key),
+            "a wake re-sends the same ask, so it is not a new task"
+        );
+        let reused = ledger
+            .cached_criteria(key)
+            .expect("the goal list survives the wake");
+        let reused = reused.expect("a derivation DID happen, so it is Some");
+        assert_eq!(
+            reused.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["a sweep artifact exists", "it names the conversations"],
+            "the TEXTS are what must stop drifting"
+        );
+        assert_eq!(
+            ledger.derivations(),
+            1,
+            "the side-call ran once for the whole task, not once per wake"
+        );
+        // And a genuinely new ask clears it.
+        let fresh = task_key("now summarise last week");
+        assert!(ledger.begin_task(fresh), "a new ask starts a new task");
+        assert_eq!(
+            ledger.cached(fresh),
+            None,
+            "a new task has nothing derived, so it must be derived"
+        );
+    }
+
+    /// **The soundness guard.** A criterion's citation is a POSITION in one run's call log, and each
+    /// run rebuilds that log from empty — so reusing a stored citation across a wake would let
+    /// `prove_goal` match an unrelated call that now sits at that position and report a pass the
+    /// work never earned. A reused goal list therefore keeps its texts and loses its citations.
+    #[test]
+    fn a_reused_goal_list_keeps_its_texts_and_drops_its_run_local_citations() {
+        let mut ledger = VerifyLedger::default();
+        let key = task_key("serve hello.html");
+        ledger.begin_run();
+        // Written with `claiming`, not `citing`: a LIVING claim carries the same run-local id in
+        // `claim`, which is the second half of the hazard and the half `citing` would leave unset.
+        ledger.store_run(
+            key,
+            Some(vec![DerivedCriterion::claiming(
+                "hello.html is served on :8080",
+                Evidence::Artifact {
+                    what: "hello.html".into(),
+                    id: 0,
+                },
+            )]),
+        );
+        // Same run: the citation is addressable and is kept.
+        let same_run = ledger.cached_criteria(key).unwrap().unwrap();
+        assert_eq!(
+            same_run[0].evidence,
+            Some(0),
+            "a same-run citation still points at the call it named"
+        );
+
+        ledger.begin_run();
+        let next_run = ledger.cached_criteria(key).unwrap().unwrap();
+        assert_eq!(
+            next_run[0].text, "hello.html is served on :8080",
+            "the wording that must not drift is kept verbatim"
+        );
+        assert_eq!(
+            next_run[0].evidence, None,
+            "but a run-local citation is dropped rather than pointed at another run's call"
+        );
+        // A live criterion's own id is the same run-local position, so it must go with the citation:
+        // leaving it would let §4's "claim and citation name the same call" rule agree with itself.
+        assert_eq!(next_run[0].claim, None, "and the claim's id with it");
+    }
+
+    /// The budget belongs to the TASK: a refusal handed back in one run is still spent in the next
+    /// wake of the same ask, and is handed back whole only when the operator asks something new.
+    /// This is the second half of the livelock — the allowance used to reset on every wake.
+    #[test]
+    fn the_refusal_budget_rides_the_task_and_resets_only_on_a_new_ask() {
+        let mut ledger = VerifyLedger::default();
+        let key = task_key("do the sweep");
+        ledger.begin_run();
+        ledger.begin_task(key);
+        assert_eq!(ledger.refusals(), 0, "a fresh task starts unspent");
+        assert_eq!(ledger.spend_refusal(), 1, "one refusal handed back");
+
+        // The wake: a new run over the same transcript. The count is what `run` SEEDS `refusals`
+        // with, so the budget is not handed back.
+        ledger.begin_run();
+        ledger.begin_task(key);
+        assert_eq!(
+            ledger.refusals(),
+            1,
+            "the same task keeps the refusal it already spent — the loop can now end"
+        );
+        ledger.spend_refusal();
+        assert_eq!(ledger.refusals(), 2, "and the next refusal adds to it");
+
+        // New user input. This is the one event that returns the budget.
+        let new_ask = task_key("now check the deploy log");
+        assert!(ledger.begin_task(new_ask), "a new ask is a new task");
+        assert_eq!(
+            ledger.refusals(),
+            0,
+            "the operator asking something new hands the budget back"
+        );
+    }
+
+    /// The ending has to carry WHAT was unproved even when the refusal that found it happened in an
+    /// EARLIER run: a monitor wake can end the run before a correction turn exists, and the
+    /// operator still needs the list. A refusal with nothing unproved records nothing.
+    #[test]
+    fn a_refusal_found_in_an_earlier_run_still_ends_the_task_honestly() {
+        let mut ledger = VerifyLedger::default();
+        let key = task_key("do the sweep");
+        ledger.begin_run();
+        ledger.begin_task(key);
+        assert_eq!(
+            ledger.unverified_summary(),
+            None,
+            "nothing has been refused yet"
+        );
+        ledger.record_unverified(&[]);
+        assert_eq!(
+            ledger.unverified_summary(),
+            None,
+            "a refusal that found nothing must not leave an empty report behind"
+        );
+        ledger.record_unverified(&[Unverified::NoEvidence {
+            text: "a sweep artifact exists".into(),
+        }]);
+
+        ledger.begin_run();
+        ledger.begin_task(key);
+        let summary = ledger
+            .unverified_summary()
+            .expect("the wake inherits what was never proved");
+        assert!(summary.starts_with("unverified: "), "{summary}");
+        assert!(summary.contains("a sweep artifact exists"), "{summary}");
+
+        // And a new task does not inherit the previous one's findings.
+        ledger.begin_task(task_key("something else entirely"));
+        assert_eq!(
+            ledger.unverified_summary(),
+            None,
+            "one task's unproved list is not another's"
         );
     }
 }

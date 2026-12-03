@@ -44,11 +44,57 @@
 //! fact, and it is bounded by the same `timeoutSeconds` the capture already documents: `started`
 //! fires only after a successful spawn, and every sampler path ends in an event whose `exit` is
 //! `Some`, so the count returns to zero on its own.
+//!
+//! ## An unchanged window is not a wake (#768)
+//!
+//! The sampler emits a window whenever the script printed **anything** in the interval, which is the
+//! capture's contract ("multiple lines from one window are coalesced"). A script that repeats
+//! itself — the documented `until <check>; do sleep 2; done` shape echoing the same line every
+//! tick, a `tail -f` that reprints, a poller whose status line has not moved — therefore produced
+//! one deposit **and one wake every interval** carrying bytes the lead already had. Each wake
+//! interrupts an idle driver to start a relay turn that adds nothing.
+//!
+//! So a window whose content is identical, in full, to the window just delivered is folded here
+//! rather than delivered: no deposit, no wake. The folded run is not silent — the next window that
+//! does differ (or the job's ending) names how many unchanged windows were folded before it, so a
+//! watch that printed the same line for a minute reads as a quiet watch. A watch that stays quiet
+//! past the stall threshold is reported once; see the next section.
+//!
+//! Three deliberate limits, stated rather than implied:
+//!
+//! - the comparison is against the **previously delivered** window only, one slot per session and
+//!   shared by every clone, because that is the only repeat the sampler can produce (it prints
+//!   again, it never prints selectively);
+//! - a repeat is compared by **content**, not by arrival — a window that equals itself is folded
+//!   even if another watch delivered a window in between, and two watches printing the same bytes
+//!   never fold each other, because the id is part of the key;
+//! - a **terminal** event is never folded. It states how the job ended, which is the one thing a
+//!   lead must be woken for even when the closing residue repeats the last window's content.
+//!
+//! ## A stalled watch is reported once, then left alone (#768)
+//!
+//! Folding an unchanged window removes the *wake*, but it also removes the only thing that would
+//! ever have told the operator the watch is stuck: the transcript simply goes quiet, and a lead that
+//! was promised "you will be woken as it prints" cannot tell a silent watch from a dead one. So the
+//! fold carries its own clock. The first repeat starts it; once the same window has been reprinted
+//! for `MonitorRelay::stall_after` (default `DEFAULT_STALL_AFTER`, 120 s), the sink delivers **one**
+//! report naming the watch and how long it has been quiet, and then folds the rest of that run
+//! silently. A watch that prints something new resets the clock, so a recovered poller is delivered
+//! normally and can stall again later (and be reported once more).
+//!
+//! The report is deliberately not a failure: the job is still running, `timeoutSeconds` still bounds
+//! it, and the live count still holds the driver. It is the *information* the fold withheld, said
+//! once rather than on every interval.
+//!
+//! A watch that prints **nothing at all** cannot be detected here — there is no window to observe —
+//! and is bounded by the `timeoutSeconds` the capture already documents. That limit is stated, not
+//! implied: this module never invents a second timer for a job it has heard nothing from.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_tools::{LiveWatch, MonitorEvent, MonitorJob, MonitorSink};
@@ -111,22 +157,157 @@ impl PendingMonitors {
     }
 }
 
-/// How one monitor event reads to the lead once it is folded into its context.
+/// How long a watch must reprint the SAME window before it is reported as stalled (#768).
+///
+/// Two minutes, chosen to match the failure the issue measured: the stuck watch there posted an
+/// identical update "roughly every 1-2 minutes" and ran for a quarter of an hour. A shorter value
+/// would report an ordinary slow poller (`until curl ...; do sleep 20; done` whose check takes a
+/// while) as stuck; a longer one would let the operator's 15-minute loop go a third unreported.
+///
+/// It is a **threshold on one uninterrupted repeat**, not a total: any new output resets it, so a
+/// watch that is merely verbose never trips it, and a watch that stalls once can stall again later
+/// and be reported again — both are separate events about a live job, and both are said once.
+const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(120);
+
+/// The environment knob for [`DEFAULT_STALL_AFTER`], in seconds (`JACK_MONITOR_STALL_SECS`).
+///
+/// A separate key from `JACK_STALL_SECS` on purpose: that one bounds a *child's* silence and is read
+/// by [`jack_core::tasks`], while this bounds a *monitor's* unchanged windows. Sharing one key would
+/// make the two thresholds the same age and a reader could not tell which fired; `0` disables the
+/// report, because a caller who wants only the fold must be able to say so.
+const STALL_ENV: &str = "JACK_MONITOR_STALL_SECS";
+
+/// One watch's last delivered window, for the #768 fold.
+///
+/// `hash` is FNV-1a over the window's bytes — the same stable, dependency-free digest
+/// `jack_core::companion_steer` uses for tool-call identity, chosen over `DefaultHasher` because
+/// this value OUTLIVES nothing but must still be reproducible in a test and across a rebuild.
+///
+/// `len` is why the pair is kept rather than the hash alone: it is what makes a collision
+/// unobservable in practice, since a colliding pair would have to differ in length as well. `folded`
+/// counts the unchanged windows this one has absorbed, so the next delivered report can say how
+/// many, and `since` is when that run started — the clock the stall report reads.
+struct LastWindow {
+    hash: u64,
+    len: usize,
+    folded: usize,
+    /// When the FIRST of the currently-folded repeats arrived. Not the window's own arrival time:
+    /// the window may have been delivered a while before it began repeating, and the question the
+    /// stall report answers is "how long has it been stuck", not "how long has this window existed".
+    since: Instant,
+    /// Whether this run of repeats has already been reported as stalled. One report per run, which
+    /// is the requirement: the second one would be the very wake-on-every-interval the fold exists
+    /// to stop, arriving by a different door.
+    reported: bool,
+}
+
+/// FNV-1a, 64-bit. Stable across runs and builds (unlike `std::collections::hash_map::DefaultHasher`,
+/// whose seed is unspecified), which is what lets a test pin an exact value.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+impl LastWindow {
+    fn new(output: &str, now: Instant) -> Self {
+        Self {
+            hash: content_hash(output.as_bytes()),
+            len: output.len(),
+            folded: 0,
+            since: now,
+            reported: false,
+        }
+    }
+
+    /// Whether `output` is byte-for-byte the window this one recorded.
+    fn same_as(&self, output: &str) -> bool {
+        self.len == output.len() && self.hash == content_hash(output.as_bytes())
+    }
+
+    /// Count one folded repeat and say whether THIS is the moment to report the watch as stalled.
+    ///
+    /// The clock starts at the first repeat of a run, not at the window's delivery, so an intensely
+    /// chatty script that happens to repeat itself twice in a row is not aged by the time it took to
+    /// produce those windows. `limit` of zero disables the report entirely.
+    ///
+    /// Returns the repeats absorbed so far and the quiet span to name, once and only once per run.
+    /// A caller that has already reported this run gets `None` and folds silently, which is what
+    /// keeps the stream bounded however long the watch is stuck.
+    ///
+    /// The count is RESET when the report is returned, because the report is itself a delivery: the
+    /// next window that differs names the repeats since THAT report, not since the last window, so no
+    /// window is counted twice across two things the lead reads.
+    fn fold_again(&mut self, now: Instant, limit: Duration) -> Option<(usize, Duration)> {
+        if self.folded == 0 && !self.reported {
+            // The first repeat is the moment the watch became quiet, so the clock starts here.
+            self.since = now;
+        }
+        self.folded += 1;
+        if self.reported || limit.is_zero() {
+            return None;
+        }
+        let quiet = now.saturating_duration_since(self.since);
+        if quiet < limit {
+            return None;
+        }
+        self.reported = true;
+        let absorbed = self.folded;
+        // The report accounts for these repeats, so the next delivery must not name them again.
+        self.folded = 0;
+        Some((absorbed, quiet))
+    }
+}
+
+/// The stall threshold to use: [`STALL_ENV`] in seconds when it parses, else [`DEFAULT_STALL_AFTER`].
+///
+/// A malformed value falls back to the default for the same reason `jack_core::tasks`' env readers
+/// do: a typo must not silently switch the report off. An explicit `0` is not a typo — it is the
+/// documented way to keep the fold and drop the report.
+fn stall_after_from_env() -> Duration {
+    std::env::var(STALL_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_STALL_AFTER, Duration::from_secs)
+}
+
+/// How a monitor event reads to the lead once it is folded into its context.
 ///
 /// The label and the ending are on the first line, so a folded window is attributable without
 /// reading the body; the body is the script's own bytes, unmodified — an `until` loop that prints
-/// once is the documented pattern, and rewriting that text would break it.
-fn render(job_description: &str, event: &MonitorEvent) -> String {
-    let ending = match event.exit {
-        Some(exit) => format!(" finished: {}", exit.describe()),
-        None => " output".to_string(),
+/// once is the documented pattern, and rewriting that text would break it. `folded` is #768's count
+/// of unchanged windows absorbed before this one, and it rides the HEADER so the fold summary
+/// carries it even when the fold keeps only the first line.
+///
+/// `stall` is #768's ONE report for a watch that has reprinted the same window past the threshold.
+/// It replaces the `output`/`finished` clause rather than joining it — a stalled watch has neither
+/// new output nor an ending to state — so the lead reads `stalled: no new output for 120s` and
+/// cannot mistake the report for fresh bytes.
+fn render(
+    job_description: &str,
+    event: &MonitorEvent,
+    folded: usize,
+    stall: Option<Duration>,
+) -> String {
+    let ending = match (stall, event.exit) {
+        (Some(quiet), _) => format!(" stalled: no new output for {}s", quiet.as_secs()),
+        (None, Some(exit)) => format!(" finished: {}", exit.describe()),
+        (None, None) => " output".to_string(),
+    };
+    let quiet = if folded == 0 {
+        String::new()
+    } else {
+        format!(" {folded} unchanged window(s) folded")
     };
     let path = event.output_path.display();
-    if event.output.is_empty() {
-        format!("[monitor \"{job_description}\"{ending}] full output: {path}")
+    if stall.is_some() || event.output.is_empty() {
+        format!("[monitor \"{job_description}\"{ending}{quiet}] full output: {path}")
     } else {
         format!(
-            "[monitor \"{job_description}\"{ending}]\n{}\nfull output: {path}",
+            "[monitor \"{job_description}\"{ending}{quiet}]\n{}\nfull output: {path}",
             event.output.trim_end_matches('\n')
         )
     }
@@ -150,6 +331,15 @@ pub struct MonitorRelay {
     /// #471: the watches themselves, so the model can be told what is live, a duplicate can be
     /// replaced instead of doubled, and the session (Ctrl-K) can stop them by process group.
     live: Arc<Mutex<Vec<LiveEntry>>>,
+    /// #768: the last window delivered for each live job, keyed by job id, so an unchanged window is
+    /// folded instead of deposited. Shared like `live`, so a clone (the tool's `Arc`, a child's, a
+    /// test's) folds against the same record the session has. An entry is dropped when the job's
+    /// terminal event is handled — the watch is over, and a re-read of the same id is not a repeat.
+    last: Arc<Mutex<HashMap<String, LastWindow>>>,
+    /// #768: how long one uninterrupted run of repeats must last before the watch is reported as
+    /// stalled, once. [`DEFAULT_STALL_AFTER`] unless [`Self::with_stall_after`] or [`STALL_ENV`] says
+    /// otherwise; `Duration::ZERO` disables the report and keeps only the fold.
+    stall_after: Duration,
     /// #471: fired with the live watches whenever the set changes, so the TUI's status row can show
     /// how many without polling. `None` where the driver has no renderer to tell (`-p`).
     ///
@@ -170,6 +360,10 @@ impl std::fmt::Debug for MonitorRelay {
             .field(
                 "live",
                 &self.live.lock().map(|live| live.len()).unwrap_or(0),
+            )
+            .field(
+                "last",
+                &self.last.lock().map(|last| last.len()).unwrap_or(0),
             )
             .finish_non_exhaustive()
     }
@@ -217,8 +411,29 @@ impl MonitorRelay {
             wake,
             pending,
             live: Arc::new(Mutex::new(Vec::new())),
+            last: Arc::new(Mutex::new(HashMap::new())),
+            // Read HERE rather than at the two live call sites, so a launch cannot forget it and
+            // silently lose the knob. A caller that wants a specific threshold overrides it with
+            // [`Self::with_stall_after`]; tests do, because a test must not depend on ambient env.
+            stall_after: stall_after_from_env(),
             on_change: None,
         }
+    }
+
+    /// #768: how long one uninterrupted run of repeats may last before the watch is reported as
+    /// stalled, once.
+    ///
+    /// Test-only by construction: the shipped threshold comes from [`STALL_ENV`] at
+    /// [`Self::new`], so production has no reason to override it. Gated to `cfg(test)` because
+    /// CI's `cargo clippy -p jack-cli --features tui -- -D warnings` lints `bin`+`lib` WITHOUT
+    /// `--all-targets`, where an ungated test-only builder is dead code and reds the job.
+    /// `Duration::ZERO` keeps the fold and drops the report — the documented way to say "I only
+    /// wanted the wakes stopped".
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_stall_after(mut self, stall_after: Duration) -> Self {
+        self.stall_after = stall_after;
+        self
     }
 
     /// #471/#617: tell `on_change` WHICH watches are live whenever that changes.
@@ -356,15 +571,98 @@ impl MonitorSink for MonitorRelay {
 
     fn event(&self, event: MonitorEvent) {
         let terminal = event.exit.is_some();
+        let now = Instant::now();
+        // #768: an unchanged window is not a wake. Checked BEFORE anything else so a folded window
+        // deposits nothing and wakes nobody — which is the whole point, since the wake (not the
+        // deposit) is what interrupts an idle driver. A terminal event always falls through: it
+        // states how the job ended, and that is never a repeat even when its residue is.
+        let folded = if terminal {
+            // The watch is over, so its recorded window has no successor to fold against. Taking the
+            // entry (rather than reading it) also bounds the map to the live set. Any unchanged
+            // windows folded since the last delivery are reported on the ending.
+            self.last
+                .lock()
+                .ok()
+                .and_then(|mut last| last.remove(&event.id))
+                .map_or(0, |held| held.folded)
+        } else {
+            let Ok(mut last) = self.last.lock() else {
+                // A poisoned map only costs the fold, never the delivery: a window is still relayed.
+                return self.deliver(&event, 0, terminal, None);
+            };
+            if let Some(held) = last.get_mut(&event.id) {
+                if held.same_as(&event.output) {
+                    // #768: the fold carries its own clock. `fold_again` counts this repeat and says
+                    // whether THIS is the moment the watch has been quiet long enough to be worth one
+                    // report — once per run, never again until it prints something new.
+                    let stalled = held.fold_again(now, self.stall_after);
+                    let count = held.folded;
+                    drop(last);
+                    if let Some((absorbed, quiet)) = stalled {
+                        // #768: the fold has silently withheld the only evidence that the watch is
+                        // stuck. Said once, so the lead is not left reading silence as progress.
+                        jack_provider::debug::log(&format!(
+                            "jack-monitor stall={} quiet={}s folded={absorbed}",
+                            event.id,
+                            quiet.as_secs()
+                        ));
+                        // A stall is NOT an ending: `terminal` stays false, so the live count still
+                        // holds the driver and `-p` keeps waiting. Its own bytes are not re-sent —
+                        // the lead already had them on the last delivery and in the job log — so the
+                        // report carries the fact and the count, not a copy of the content.
+                        return self.deliver(&event, absorbed, false, Some(quiet));
+                    }
+                    // #768: `fold=` — the record that a window reached the sink but was NOT
+                    // relayed, so a `--debug` log that shows the sampler emitting every interval
+                    // can still be told from one where the lead was woken every interval.
+                    jack_provider::debug::log(&format!(
+                        "jack-monitor fold={} folded={count} bytes={}",
+                        event.id,
+                        event.output.len()
+                    ));
+                    return;
+                }
+                // It differs, so it is delivered and its predecessor's quiet run is reported with it:
+                // the fold count then measures the gap to the PREVIOUS DELIVERED window, which is the
+                // number of wakes a lead actually skipped. A NEW window also ends any stall: the
+                // watch printed something, so the clock restarts and a later stall is a new report.
+                let absorbed = held.folded;
+                *held = LastWindow::new(&event.output, now);
+                drop(last);
+                return self.deliver(&event, absorbed, terminal, None);
+            }
+            // The first window of this job: nothing to be a repeat of.
+            last.insert(event.id.clone(), LastWindow::new(&event.output, now));
+            drop(last);
+            0
+        };
+        self.deliver(&event, folded, terminal, None);
+    }
+}
+
+impl MonitorRelay {
+    /// Deposit one event on the report channel and wake the driver (#768 split from `event`).
+    ///
+    /// `folded` is how many unchanged windows were absorbed before it, and `terminal` is passed in
+    /// rather than re-derived so the flag the fold, the deposit and the pending count read is one
+    /// value computed once. `stall` is `Some(quiet span)` only for the one report a stalled watch
+    /// gets: it replaces the body instead of repeating it, and it is never `terminal`.
+    fn deliver(
+        &self,
+        event: &MonitorEvent,
+        folded: usize,
+        terminal: bool,
+        stall: Option<Duration>,
+    ) {
         self.reports.notify(CompletionNotification {
             handle: SpawnHandle::new(event.id.clone(), event.description.clone()),
-            report: render(&event.description, &event),
+            report: render(&event.description, event, folded, stall),
             bound_note: None,
             is_error: event.exit.is_some_and(|exit| exit.is_error()),
             // #463: a window (`exit: None`) is progress; only the event that carries the exit
             // closes the watch. Folding a window as `completed` told the lead the job was over
             // while the script was still printing.
-            terminal: event.exit.is_some(),
+            terminal,
             brief: None,
         });
         // #552: `deposit=` — the stretch between "the report is queued" and "the driver is told"
@@ -373,13 +671,14 @@ impl MonitorSink for MonitorRelay {
         // the fact. `queued` is read AFTER the deposit, so `queued=true` that the driver never
         // drained names the driver, not the sink.
         jack_provider::debug::log(&format!(
-            "jack-monitor deposit={} terminal={terminal} queued={}",
+            "jack-monitor deposit={} terminal={terminal} stalled={} queued={}",
             event.id,
+            stall.is_some(),
             !self.reports.is_empty()
         ));
         // #467: the watch stops holding the driver the moment its exit is known. Done BEFORE the
         // wake so a driver woken here re-checks its predicate and correctly sees nothing left.
-        if event.exit.is_some() {
+        if terminal {
             self.pending.finished();
             // #471: the watch is no longer live, whether it exited on its own or was stopped.
             if let Ok(mut live) = self.live.lock() {
@@ -398,7 +697,7 @@ impl MonitorSink for MonitorRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn event(
         description: &str,
@@ -415,6 +714,19 @@ mod tests {
         }
     }
 
+    /// A mid-stream window of one named job, for the #768 tests that need TWO watches at once.
+    /// `event` pins the id to `monitor-1`, which cannot express "the same bytes from another watch".
+    fn window(id: &str, output: &str) -> MonitorEvent {
+        MonitorEvent {
+            id: id.to_string(),
+            description: format!("watch {id}"),
+            command: "echo hi".to_string(),
+            output: output.to_string(),
+            output_path: PathBuf::from(format!("/tmp/jobs/{id}.log")),
+            exit: None,
+        }
+    }
+
     /// A window is attributable and keeps the script's bytes; the terminal event says how it ended.
     /// This is what the lead actually reads, so it is asserted rather than assumed.
     #[test]
@@ -422,6 +734,8 @@ mod tests {
         let text = render(
             "tail the deploy log",
             &event("tail the deploy log", "line one\nline two\n", None),
+            0,
+            None,
         );
         assert!(
             text.starts_with("[monitor \"tail the deploy log\""),
@@ -441,6 +755,8 @@ mod tests {
                 "",
                 Some(jack_tools::MonitorExit::Exited(Some(0))),
             ),
+            0,
+            None,
         );
         assert!(done.contains("finished: exit code 0"), "{done}");
         let failed = render(
@@ -450,6 +766,8 @@ mod tests {
                 "",
                 Some(jack_tools::MonitorExit::TimedOut(60)),
             ),
+            0,
+            None,
         );
         assert!(failed.contains("finished: killed after 60s"), "{failed}");
     }
@@ -583,6 +901,358 @@ mod tests {
         assert!(
             folded.contains("finished: exit code 0"),
             "the terminal event states how it ended: {folded}"
+        );
+    }
+
+    /// #768: the line an `until` loop reprints every tick used to become a deposit AND a wake every
+    /// interval — the lead's idle loop interrupted to narrate bytes it already had. An unchanged
+    /// window is now folded: one deposit and one wake for the whole run of identical windows.
+    ///
+    /// Both halves are asserted because they are separate failures: a fold that still woke the
+    /// driver would leave the interrupt (the cost this issue is about), and one that still deposited
+    /// would leave the fold invisible in a queue the driver then drains.
+    #[test]
+    fn an_unchanged_window_is_not_deposited_and_does_not_wake() {
+        let reports = NotificationChannel::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            reports.clone(),
+            Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        // Pinned far beyond this test's lifetime: the assertion is about the FOLD, and a small
+        // threshold (from the ambient env or a sibling test) would make the stall report appear and
+        // turn a fold assertion into a timing one.
+        .with_stall_after(Duration::from_secs(3_600));
+        for _ in 0..5 {
+            relay.event(event("poll the queue", "STILL-WAITING\n", None));
+        }
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "only the first of five identical windows woke the driver"
+        );
+        let deposited = reports.drain();
+        assert_eq!(deposited.len(), 1, "four unchanged windows were folded");
+        assert!(
+            deposited[0].report.contains("STILL-WAITING"),
+            "the delivered window keeps the script's bytes: {:?}",
+            deposited[0].report
+        );
+        assert!(
+            !deposited[0].report.contains("unchanged window"),
+            "a window with nothing folded before it carries no fold note: {:?}",
+            deposited[0].report
+        );
+    }
+
+    /// The fold is not silent: the next window that DOES differ names how many unchanged windows
+    /// were absorbed before it. That count is the gap to the previous DELIVERED window, which is the
+    /// number of wakes the lead actually skipped — a watch that reprinted one line for a minute
+    /// must read as quiet, not as stalled.
+    #[test]
+    fn a_changed_window_is_delivered_and_names_the_windows_it_folded() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None)
+            .with_stall_after(Duration::from_secs(3_600));
+        relay.event(event("poll the queue", "waiting\n", None));
+        assert_eq!(reports.drain().len(), 1, "the first window is delivered");
+        relay.event(event("poll the queue", "waiting\n", None));
+        relay.event(event("poll the queue", "waiting\n", None));
+        assert!(reports.is_empty(), "the two repeats deposited nothing");
+        relay.event(event("poll the queue", "ready\n", None));
+        let delivered = reports.drain();
+        assert_eq!(delivered.len(), 1, "the changed window is delivered");
+        assert!(
+            delivered[0].report.contains("2 unchanged window(s) folded"),
+            "the change names the run it folded: {:?}",
+            delivered[0].report
+        );
+        assert!(
+            delivered[0].report.contains("ready"),
+            "and carries its own bytes: {:?}",
+            delivered[0].report
+        );
+        // The count rides the HEADER, so it survives a fold that keeps only the first line — the
+        // same reason the label and the ending are there.
+        let first_line = delivered[0].report.lines().next().unwrap_or_default();
+        assert!(
+            first_line.contains("2 unchanged window(s) folded"),
+            "{first_line:?}"
+        );
+    }
+
+    /// #463's rule is not weakened by the fold: an ENDING is never a repeat. A job whose closing
+    /// residue repeats its last window still delivers, states how it ended, reports the windows it
+    /// folded, and still releases the hold `-p`'s end-of-run wait reads.
+    #[test]
+    fn an_ending_is_never_folded_even_when_its_residue_repeats() {
+        let reports = NotificationChannel::new();
+        let pending = PendingMonitors::new();
+        let relay = MonitorRelay::new_counting(
+            &std::env::temp_dir(),
+            "s1",
+            reports.clone(),
+            None,
+            pending.clone(),
+        )
+        // Pinned beyond this test's lifetime: the assertion is about the ENDING never being folded,
+        // and a small ambient threshold would add a stall report the assertions do not expect.
+        .with_stall_after(Duration::from_secs(3_600));
+        relay.started(job("monitor-1", "until ready; do sleep 1; done", None));
+        assert_eq!(pending.count(), 1, "the watch holds the driver");
+
+        relay.event(event("watch monitor-1", "still waiting\n", None));
+        assert_eq!(reports.drain().len(), 1, "the first window is delivered");
+        relay.event(event("watch monitor-1", "still waiting\n", None));
+        assert!(reports.is_empty(), "the repeat deposited nothing");
+        assert_eq!(
+            pending.count(),
+            1,
+            "folding a window is not an ending, so it must not release the hold"
+        );
+
+        // The closing residue repeats the last window byte for byte, which is exactly the shape a
+        // killing timeout produces: the script printed nothing new before it was signalled.
+        relay.event(event(
+            "watch monitor-1",
+            "still waiting\n",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        let delivered = reports.drain();
+        assert_eq!(
+            delivered.len(),
+            1,
+            "the ending is delivered whatever it repeats"
+        );
+        assert!(delivered[0].terminal, "and it is the terminal report");
+        assert!(
+            delivered[0].report.contains("finished: exit code 0"),
+            "the ending states how it ended: {:?}",
+            delivered[0].report
+        );
+        assert!(
+            delivered[0].report.contains("1 unchanged window(s) folded"),
+            "the ending accounts for the window it folded: {:?}",
+            delivered[0].report
+        );
+        assert_eq!(pending.count(), 0, "the ending still releases the driver");
+    }
+
+    /// The record is per job. Two watches printing the same bytes are two facts — each is woken for
+    /// its own output — so the comparison can never be against another watch's window.
+    #[test]
+    fn two_watches_printing_the_same_bytes_do_not_fold_each_other() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None);
+        relay.event(window("m-1", "READY\n"));
+        relay.event(window("m-2", "READY\n"));
+        let deposited = reports.drain();
+        assert_eq!(deposited.len(), 2, "each watch's first window is its own");
+        // And each still folds against ITSELF.
+        relay.event(window("m-1", "READY\n"));
+        relay.event(window("m-2", "READY\n"));
+        assert!(reports.is_empty(), "both repeats were folded");
+    }
+
+    /// The record is dropped with the watch, so an id that comes round again (a re-armed watch, a
+    /// test) is not folded against a dead job's last window — that would swallow a live job's first
+    /// output.
+    #[test]
+    fn a_reused_id_starts_from_a_fresh_window() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None);
+        relay.event(window("m-1", "same bytes\n"));
+        assert_eq!(reports.drain().len(), 1);
+        relay.event(MonitorEvent {
+            exit: Some(jack_tools::MonitorExit::Exited(Some(0))),
+            ..window("m-1", "same bytes\n")
+        });
+        assert_eq!(reports.drain().len(), 1, "the ending is delivered");
+        relay.event(window("m-1", "same bytes\n"));
+        assert_eq!(
+            reports.drain().len(),
+            1,
+            "a window after the ending is not a repeat of it"
+        );
+    }
+
+    /// The digest is FNV-1a 64, pinned to published vectors. A "simplified" constant would change
+    /// what a repeat means between builds, and no behaviour test would notice.
+    #[test]
+    fn the_content_hash_is_fnv1a_64() {
+        assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(content_hash(b"abc"), 0xe71f_a219_0541_574b);
+    }
+
+    /// #768: the fold's own clock, driven with synthetic instants so the threshold can be crossed
+    /// without waiting two minutes. Three separate claims, because each is a different bug:
+    ///
+    /// 1. the span is measured from the FIRST repeat, not from the window's delivery — a window
+    ///    that was delivered long before it began repeating has not been stalled that whole time;
+    /// 2. it fires ONCE, so a watch stuck for twenty minutes produces one report and not twenty;
+    /// 3. the report states the quiet span, which is the only thing the lead can act on.
+    #[test]
+    fn the_stall_clock_starts_at_the_first_repeat_and_reports_once() {
+        let limit = Duration::from_secs(120);
+        let delivered_at = Instant::now();
+        let mut held = LastWindow::new("STILL-WAITING\n", delivered_at);
+        // The first repeat is where the watch became quiet, so `since` is pinned there — even
+        // though the window itself was delivered at `delivered_at`.
+        let first_repeat = delivered_at + Duration::from_secs(300);
+        assert_eq!(
+            held.fold_again(first_repeat, limit),
+            None,
+            "too early to call it"
+        );
+        assert_eq!(
+            held.fold_again(first_repeat + Duration::from_secs(119), limit),
+            None,
+            "one second short of the threshold"
+        );
+        assert_eq!(
+            held.fold_again(first_repeat + Duration::from_secs(120), limit),
+            Some((3, Duration::from_secs(120))),
+            "at the threshold it is reported, naming the repeats it accounts for and how long the \
+             watch has been quiet"
+        );
+        // Said once. This is the half that keeps the stream bounded: without it the report would be
+        // the very wake-on-every-interval the fold exists to stop, arriving by a different door.
+        for after in [121u64, 600, 3_600] {
+            assert_eq!(
+                held.fold_again(first_repeat + Duration::from_secs(after), limit),
+                None,
+                "the stall was already reported; {after}s must fold silently"
+            );
+        }
+        assert_eq!(
+            held.folded, 3,
+            "the report accounted for the repeats before it, so only the silent ones after it are \
+             still counted for the next delivery"
+        );
+    }
+
+    /// `0` is the documented way to keep the fold and drop the report — the operator who only
+    /// wanted the wakes stopped must not start receiving stall notices instead.
+    #[test]
+    fn a_zero_threshold_keeps_the_fold_and_drops_the_report() {
+        let mut held = LastWindow::new("STILL-WAITING\n", Instant::now());
+        let late = Instant::now() + Duration::from_secs(100_000);
+        assert_eq!(held.fold_again(late, Duration::ZERO), None);
+        assert_eq!(
+            held.folded, 1,
+            "the repeat is still counted, so the next delivery names it"
+        );
+    }
+
+    /// #768, end to end through the sink: a watch stuck past the threshold delivers ONE report that
+    /// says it is stalled, is not an ending, and still holds the driver. The wake count is the point
+    /// of the test — six windows must not be six wakes.
+    #[test]
+    fn a_stalled_watch_is_reported_once_and_still_holds_the_driver() {
+        let reports = NotificationChannel::new();
+        let pending = PendingMonitors::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let relay = MonitorRelay::new_counting(
+            &std::env::temp_dir(),
+            "s1",
+            reports.clone(),
+            Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+            pending.clone(),
+        )
+        // A test cannot wait the shipped two minutes; the threshold is a builder for exactly this.
+        .with_stall_after(Duration::from_millis(1));
+        relay.started(job("monitor-1", "until ready; do sleep 1; done", None));
+
+        let window = || event("watch monitor-1", "STILL-WAITING\n", None);
+        relay.event(window());
+        assert_eq!(reports.drain().len(), 1, "the window itself is delivered");
+        // The first repeat starts the clock; it does not report.
+        relay.event(window());
+        assert!(reports.is_empty(), "the first repeat is still only a fold");
+        std::thread::sleep(Duration::from_millis(5));
+        for _ in 0..4 {
+            relay.event(window());
+        }
+        let stalled = reports.drain();
+        assert_eq!(
+            stalled.len(),
+            1,
+            "five repeats past the threshold are said once, not five times"
+        );
+        assert!(
+            stalled[0].report.contains("stalled: no new output for"),
+            "the report says the watch is stalled: {:?}",
+            stalled[0].report
+        );
+        assert!(
+            !stalled[0].report.contains("STILL-WAITING"),
+            "the unchanged bytes are not resent — the lead already has them: {:?}",
+            stalled[0].report
+        );
+        assert!(
+            !stalled[0].terminal,
+            "a stalled watch has not ended, so it must not read as a completion"
+        );
+        assert_eq!(pending.count(), 1, "and it must not release the driver");
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            2,
+            "two wakes for seven windows: the delivery and the one stall report"
+        );
+    }
+
+    /// A stall is about one run of repeats. When the watch prints something new it has recovered,
+    /// and a later stall is a NEW fact about a still-live job — so it is reported again. Without
+    /// this, `reported` would latch for the watch's whole life and a second, different stall would
+    /// be silent.
+    #[test]
+    fn the_second_run_of_repeats_is_reported_on_its_own() {
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None)
+            .with_stall_after(Duration::from_millis(1));
+
+        // First run of repeats: reported.
+        relay.event(event("poll the queue", "waiting\n", None));
+        assert_eq!(reports.drain().len(), 1);
+        relay.event(event("poll the queue", "waiting\n", None));
+        std::thread::sleep(Duration::from_millis(5));
+        relay.event(event("poll the queue", "waiting\n", None));
+        assert_eq!(reports.drain().len(), 1, "first stall");
+
+        // The watch recovers: new bytes are delivered, and the delivery reads as progress. The
+        // folded run was already accounted for by the stall report, so it is NOT named again here.
+        relay.event(event("poll the queue", "ready\n", None));
+        let recovered = reports.drain();
+        assert_eq!(recovered.len(), 1, "the changed window is delivered");
+        assert!(
+            recovered[0].report.contains("ready"),
+            "{:?}",
+            recovered[0].report
+        );
+        assert!(
+            !recovered[0].report.contains("stalled"),
+            "a recovered watch reads as progress, not a stall: {:?}",
+            recovered[0].report
+        );
+
+        // Second run of repeats on the NEW window: its own stall, its own single report.
+        relay.event(event("poll the queue", "ready\n", None));
+        std::thread::sleep(Duration::from_millis(5));
+        relay.event(event("poll the queue", "ready\n", None));
+        let second = reports.drain();
+        assert_eq!(second.len(), 1, "the second run is reported again");
+        assert!(
+            second[0].report.contains("stalled"),
+            "{:?}",
+            second[0].report
         );
     }
 

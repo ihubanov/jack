@@ -366,6 +366,177 @@ async fn a_run_that_verifies_only_its_sub_goal_is_continued() {
     assert_eq!(deriver.asked(), 2, "asked again after the steer");
 }
 
+// --- row 1b (#768): every done-check round logs the goal-list hash ----------------------------
+
+/// The ask this row uses. Deliberately its own text: every test in this binary shares ONE
+/// process-wide debug sink (the seam is first-wins), so the lines are filtered by this task's key
+/// and a neighbour's round cannot be mistaken for one of ours.
+const TELEMETRY_REQUEST: &str = "sweep today's conversations into a digest";
+
+#[derive(Default)]
+struct LineSink(Mutex<Vec<String>>);
+
+impl jack_provider::debug::DebugSink for LineSink {
+    fn log(&self, message: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.to_string());
+    }
+}
+
+/// Install the recorder once and hand it to every row that reads it.
+fn line_sink() -> Arc<LineSink> {
+    static SINK: std::sync::OnceLock<Arc<LineSink>> = std::sync::OnceLock::new();
+    SINK.get_or_init(|| {
+        let sink = Arc::new(LineSink::default());
+        assert!(
+            jack_provider::debug::install(sink.clone()),
+            "the first install in this test binary wins the process-wide sink"
+        );
+        sink
+    })
+    .clone()
+}
+
+/// `name=value` out of one debug line, for the fields this row compares.
+fn field(line: &str, name: &str) -> Option<String> {
+    let at = line.find(&format!("{name}="))? + name.len() + 1;
+    line[at..]
+        .split_whitespace()
+        .next()
+        .map(std::string::ToString::to_string)
+}
+
+/// **The telemetry the issue asks for.** #768's operator could not see WHY the goal list moved
+/// eight times in fifteen minutes: the trace showed a re-derivation, never the list's identity
+/// across rounds. One line per done-check round now carries the goal-list hash, so two rounds
+/// judging the SAME list — the fix working — and two rounds judging different ones — the drift —
+/// are different facts in the log.
+///
+/// The two runs here are the monitor wake in miniature: the same `Agent`, the same ask, two `run`s.
+/// The second run must inherit the goal list (a `source=cached` line, no second side-call) and its
+/// hash must equal the first's. A wake cannot change the ask, so it must not change the hash.
+///
+/// Deliberately asserts only what the fix GUARANTEES. Whether the second run ends `passed` or on a
+/// spent budget is #768's other half and is pinned in `verify.rs`; here the subject is the trace.
+#[tokio::test]
+async fn every_done_check_round_logs_its_goal_list_hash() {
+    let sink = line_sink();
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // The first run: it does the work and claims done.
+            .with_script(tool_turn(
+                "c1",
+                "Bash",
+                bash("curl -s localhost:8080/hello.html"),
+            ))
+            .with_script(text_turn("Done — hello.html is served."))
+            // The wake: a fresh `run` over the same ask, with its own log. Scripted twice because
+            // a reused goal list drops its run-local citation, so the wake is owed a correction
+            // turn and can claim done again.
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("curl -s localhost:8080/hello.html"),
+            ))
+            .with_script(text_turn("Done — hello.html is served."))
+            .with_script(tool_turn(
+                "c3",
+                "Bash",
+                bash("curl -s localhost:8080/hello.html"),
+            ))
+            .with_script(text_turn("Done — hello.html is served.")),
+    );
+    // Position 0 is the fetch, and each run rebuilds its log from empty, so the same citation is
+    // call 0 in both runs.
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "hello.html is served over HTTP on port 8080",
+        Some(0),
+    )])]);
+    // ONE agent for both runs: the ledger that holds the goal list is per agent, and a fresh
+    // `Agent` would of course have nothing to reuse — which is the trap this row must not fall in.
+    let agent = agent(provider, deriver.clone(), done_check_settings());
+    let _ = agent.run_with(vec![user(TELEMETRY_REQUEST)], None).await;
+    let _ = agent.run_with(vec![user(TELEMETRY_REQUEST)], None).await;
+
+    let key = jack_core::verify::task_key(TELEMETRY_REQUEST);
+    let prefix = format!("done-check: task={key} ");
+    let lines: Vec<String> = sink
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|line| line.starts_with(&prefix))
+        .cloned()
+        .collect();
+
+    let derived: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("source=derived"))
+        .collect();
+    let cached: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("source=cached"))
+        .collect();
+    assert_eq!(
+        derived.len(),
+        1,
+        "one derivation for the whole task, not one per wake: {lines:#?}"
+    );
+    // The wake reuses the list, so it logs `source=cached` on **every done-check round it runs** —
+    // not once. This row's own doc says the subject is the trace and that "whether the second run
+    // ends `passed` or on a spent budget is #768's other half"; a round count is that other half,
+    // so pinning `len() == 1` asserted a number this test does not own. What the fix guarantees is
+    // that a cached line EXISTS for the wake (the side-call was not repeated) and that it names the
+    // same list — both asserted below and in the hash check.
+    assert!(
+        !cached.is_empty(),
+        "the wake reuses the derived list and says so with a source=cached line: {lines:#?}"
+    );
+    assert_eq!(
+        deriver.asked(),
+        1,
+        "and the side-call really did not run again: {lines:#?}"
+    );
+
+    // The property the line exists to expose: the hash is the SAME across the wake.
+    let hash = field(derived[0], "goal_list").expect("the derivation line states the hash");
+    assert!(
+        !hash.is_empty() && hash != "0",
+        "the line carries a real digest, not the empty-list placeholder: {}",
+        derived[0]
+    );
+    assert_eq!(
+        field(cached[0], "goal_list").as_deref(),
+        Some(hash.as_str()),
+        "a wake cannot change the ask, so it must not change the goal-list hash"
+    );
+
+    // And every ROUND line names the list it judged. This is the issue's actual ask — a reader
+    // must be able to see, round by round, whether the goal posts moved — so a round line without
+    // the hash, or with a different one under the same task, is the defect.
+    let rounds: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("round="))
+        .collect();
+    assert!(
+        !rounds.is_empty(),
+        "the done-check ran, so at least one round line exists: {lines:#?}"
+    );
+    for line in &rounds {
+        assert_eq!(
+            field(line, "goal_list").as_deref(),
+            Some(hash.as_str()),
+            "a round line must name the list it judged: {line}"
+        );
+        assert!(
+            line.contains("round=block") || line.contains("round=passed"),
+            "and say what came of it: {line}"
+        );
+    }
+}
+
 // --- row 2: evidence older than the run's last edit is stale ---------------------------------
 
 #[tokio::test]
