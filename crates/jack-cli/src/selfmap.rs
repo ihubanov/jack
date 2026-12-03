@@ -631,32 +631,51 @@ fn config_section(root: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Every `"JACK_…"` name used in the PRODUCTION region of `crates/**/*.rs`, one row per distinct
-/// `(name, path)` pair sorted by name then `path`. The line number is deliberately NOT recorded:
-/// it moves on every unrelated edit, nothing reads it, and recording it turned `--check` into a
-/// whole-tree line-shift tax. A rename, a removal, or a name newly appearing in a file still
-/// changes this map; an extra use of a name the file already carries does not. The
-/// `#[cfg(test)]` cut is load-bearing: without it, test probes such as `JACK_FIRST_SET_PROBE`
-/// would enter the shipped map. The cut must land on the TEST MODULE, not on the first
-/// `#[cfg(test)]` token: `crates/jack-cli/src/sage_node.rs` declares three `#[cfg(test)] const`
-/// fallbacks before its real reads, and a first-token cut erased five shipped names there
-/// (`JACK_NODE_ADDR`, `JACK_TLS_ADDR`, `JACK_CMT_RPC_ADDR`, `JACK_CMT_P2P_ADDR`, `JACK_SAGE_BIN`).
+/// Every `"JACK_…"` name used in the PRODUCTION region of the source the SHIPPED binary is built
+/// from — `crates/<crate>/src/**/*.rs` and `crates/<crate>/build.rs` — one row per distinct
+/// `(name, path)` pair sorted by name then `path`.
+///
+/// **`tests/`, `examples/` and `benches/` are not scanned (#742).** Each is a separate cargo
+/// target: `cargo build` never compiles it and no release binary links it, so a `JACK_*` literal
+/// there is not part of the surface this map describes — the spec's contract is that the map
+/// describes the shipped build (§1). Indexing them was a correctness bug *and* the churn engine:
+/// every merge that added a test file invalidated the committed artifact, so every open branch
+/// then needed a rebase plus a Jetson regen. Measured before this change: 532 of 714 rows (74%)
+/// were test-file rows, and the drift diffs of all five failed `conformance` jobs that were traced
+/// named `tests/` paths. Dropping them shrinks `config.env_names` from ~66 KiB to ~16 KiB, which
+/// also lifts it back under the one-section cap and retires its truncation.
+///
+/// The line number is deliberately NOT recorded: it moves on every unrelated edit, nothing reads
+/// it, and recording it turned `--check` into a whole-tree line-shift tax. A rename, a removal, or
+/// a name newly appearing in a file still changes this map; an extra use of a name the file
+/// already carries does not. The `#[cfg(test)]` cut stays load-bearing for the files that do hold
+/// both production code and an inline test module: without it, test probes such as
+/// `JACK_FIRST_SET_PROBE` would enter the shipped map. The cut must land on the TEST MODULE, not
+/// on the first `#[cfg(test)]` token: `crates/jack-cli/src/sage_node.rs` declares three
+/// `#[cfg(test)] const` fallbacks before its real reads, and a first-token cut erased five shipped
+/// names there (`JACK_NODE_ADDR`, `JACK_TLS_ADDR`, `JACK_CMT_RPC_ADDR`, `JACK_CMT_P2P_ADDR`,
+/// `JACK_SAGE_BIN`).
 fn scan_jack_env(root: &Path) -> Result<Vec<Value>, String> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files)?;
     let mut hits: Vec<(String, String)> = Vec::new();
     for file in files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // #742: a `tests/`/`examples/`/`benches/` file is its own cargo target, never linked into
+        // the shipped binary, so its `JACK_*` literals are not part of this map's subject.
+        if !is_shipped_source(&rel) {
+            continue;
+        }
         let text = fs::read_to_string(&file)
             .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         let production = match test_module_start(&text) {
             Some(cut) => &text[..cut],
             None => &text[..],
         };
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
         for line in production.lines() {
             let code = strip_line_comment(line);
             for literal in string_literals(&code) {
@@ -769,6 +788,29 @@ fn skip_balanced(s: &str, open: char, close: char) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether `rel` (repo-relative, `/`-separated) is compiled into the SHIPPED binary.
+///
+/// True only for `crates/<crate>/src/**/*.rs` and `crates/<crate>/build.rs`. Every other `.rs`
+/// under a crate — `tests/`, `examples/`, `benches/` — belongs to a separate cargo target that
+/// `cargo build` never compiles and no release binary links, so it is not part of the surface the
+/// self-map describes (#742). This is a WHITELIST on purpose: a new non-src directory cannot
+/// silently rejoin the scan the way a `tests/`-blacklist would let it.
+fn is_shipped_source(rel: &str) -> bool {
+    let mut parts = rel.split('/');
+    if parts.next() != Some("crates") {
+        return false;
+    }
+    if parts.next().is_none() {
+        return false;
+    }
+    match parts.next() {
+        Some("src") => true,
+        // `crates/<crate>/build.rs` — runs at compile time for the shipped crate.
+        Some("build.rs") => parts.next().is_none(),
+        _ => false,
+    }
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -915,7 +957,9 @@ fn hooks_section() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{crates_section, dev_only_crate_names, hooks_section, test_module_start};
+    use super::{
+        crates_section, dev_only_crate_names, hooks_section, is_shipped_source, test_module_start,
+    };
 
     /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
     /// change `test_module_start` to `text.find(MARKER)` and this reds on the first assert —
@@ -966,6 +1010,41 @@ mod tests {}
     fn a_file_without_a_test_module_keeps_everything() {
         let text = "fn real() { std::env::var(\"JACK_ONLY\").ok(); }";
         assert_eq!(test_module_start(text), None);
+    }
+
+    /// The scan must index only files the SHIPPED binary is built from (#742). A `tests/` file is
+    /// its own cargo target that `cargo build` never compiles and no release binary links, so a
+    /// `JACK_*` literal there is not part of the map's subject. Indexing them was also the churn
+    /// engine: it made the committed artifact stale on every merge that added a test.
+    ///
+    /// Revert arm: make `is_shipped_source` return `true` unconditionally (the pre-#742 behaviour
+    /// was an unfiltered walk of `crates/**/*.rs`) and both loops below red on their first item.
+    #[test]
+    fn only_shipped_sources_are_scanned() {
+        for rel in [
+            "crates/jack-cli/src/selfmap.rs",
+            "crates/jack-cli/src/sage/node.rs",
+            "crates/jack-core/src/agents.rs",
+            // `build.rs` runs at compile time for its own crate, so its literals ship with it.
+            "crates/jack-tui/build.rs",
+        ] {
+            assert!(
+                is_shipped_source(rel),
+                "{rel} is compiled into the shipped binary and must be scanned"
+            );
+        }
+        for rel in [
+            "crates/jack-cli/tests/tui_pty.rs",
+            "crates/jack-dynmem/tests/hunch_e2e.rs",
+            "crates/jack-core/tests/toolcall_neutral_680.rs",
+            "crates/jack-dynmem/examples/demo.rs",
+            "crates/jack-cli/benches/bench.rs",
+        ] {
+            assert!(
+                !is_shipped_source(rel),
+                "{rel} is a separate cargo target and must NOT be scanned"
+            );
+        }
     }
 
     /// `PreCompact` is accepted as a config key but can never fire (H-04 is WONT), so the inventory

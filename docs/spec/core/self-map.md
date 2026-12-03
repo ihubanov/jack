@@ -70,7 +70,7 @@ hand-maintained list.
 | `permissions` | Vocabulary only: `Decision` (`crates/jack-perm/src/lib.rs:44`), `WorkspaceTrust` (`:65`), the resolved mode spellings `PermissionMode::wire` (`crates/jack-core/src/agents.rs:192`), and the `PermissionRule` field names (`crates/jack-perm/src/lib.rs:103`). | vocabulary static; resolved mode/trust live |
 | `stop_conditions` | `TurnOutcome` (`crates/jack-core/src/stop.rs:20`), `StopCondition` (`:77`) with each variant's `plain_english()` (`:63`). | static |
 | `providers` | `Quirks::VANILLA` field values (`crates/jack-provider/src/quirks.rs:30`). The adapter **names** are deliberately absent from the published artifact: `ADAPTER_NAMES` (`crates/jack-provider/src/lib.rs:55`) carries a vendor token, and the publish-voice fence refuses any allowlist key under `generated/` — so the artifact carries quirks only, the names stay in code (allowlisted where they are written), and the live gate `ops/openai-adapter-gate.sh` is where both adapters are exercised. | quirks static; adapter names live-only |
-| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` name used in the production region of `crates/**/*.rs`: one row per distinct `(name, path)` pair, sorted by name then `path`. | names/paths static; resolved values live |
+| `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` name used in the production region of the shipped sources (`crates/<crate>/src/**` and `build.rs`; `tests/`/`examples/` excluded): one row per distinct `(name, path)` pair, sorted by name then `path`. | names/paths static; resolved values live |
 | `skills` | `bundled_names()` (`crates/jack-skills/src/lib.rs:268`), `SKILL_FILE` (`:40`), and the layer labels from `SkillSource::as_str` (`:65`). | bundled names static; loaded set live |
 | `commands` | The interactive built-ins, derived from the one command registry `jack_tui::slash_menu::COMMANDS` (`crates/jack-cli/src/slash.rs::interactive_builtins`), the bundled `/orchestrate` (`:51`), and the non-interactive rule (skills only). | built-ins static; loaded plugin commands live |
 | `hooks` | The event constants and `FIRING_ORDER` (`crates/jack-hooks/src/lib.rs:50-72`), plus `unsupported_events`: names the reference accepts as `hooks` keys that Jack **can never fire**. Currently `PreCompact` alone — summary compaction is `WONT` (H-04), so there is no trigger to fire it from and none is planned. The list exists so the omission is stated, not silent: a name dropped from `events` with no record would leave a config that still parses and a hook that never runs (#572 §3). | static |
@@ -82,8 +82,11 @@ manifest as its row source, and only because MCP servers have no registry entry 
 
 **The `JACK_*` scan.** Rust has no reflection over `pub const`, so the env surface is derived by
 scanning source text: every string literal matching `^JACK_[A-Z0-9_]+$` in the production region
-of every `crates/**/*.rs`, collapsed to one row per distinct `(name, path)` pair and sorted by
-name then `path`. The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a
+of every source file the SHIPPED binary is built from — `crates/<crate>/src/**/*.rs` and
+`crates/<crate>/build.rs`, collapsed to one row per distinct `(name, path)` pair and sorted by
+name then `path`. `tests/`, `examples/` and `benches/` are deliberately NOT scanned: each is a
+separate cargo target that `cargo build` never compiles and no release binary links, so a literal
+there is not part of the surface this map describes (#742). The `*_KEYS` constants in `crates/jack-config/src/lib.rs:121-222` appear as a
 subset; they are not a second source.
 
 **Where the production region ends.** At the `#[cfg(test)]` that introduces a `mod` — not at the

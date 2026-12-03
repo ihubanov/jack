@@ -120,50 +120,6 @@
       "env_names": [
         {
           "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -187,292 +143,12 @@
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "name": "JACK_BACKGROUND_WAIT_SECS",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/src/sampling_host.rs"
         },
         {
           "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/background_child_debug_501.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/background_shell_431.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/graph_resume_610.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/held_session.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/held_sigint_329.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/held_sigterm_621.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/interactive_startup.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/killed_tail_661.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/print_sigint_329.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/print_stream_json_529.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/promised_resume_381.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/report_restart_383.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/result_frame_678.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/resume_lock_753.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/sage_turn.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/scratch_cleanup_604.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/skip_verified_696.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/slash_dispatch.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/squire_stub_431.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/tool_results_660.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-core/tests/provider_wire_turn.rs"
         },
         {
           "name": "JACK_BASE_URL",
@@ -532,10 +208,6 @@
         },
         {
           "name": "JACK_CHILD_PROMOTE_SECS",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
-        },
-        {
-          "name": "JACK_CHILD_PROMOTE_SECS",
           "path": "crates/jack-core/src/promotion.rs"
         },
         {
@@ -552,71 +224,7 @@
         },
         {
           "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION_INTERRUPT",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_COMPANION_INTERRUPT",
@@ -624,67 +232,7 @@
         },
         {
           "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION_MEMORY",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_COMPANION_STEER",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_COMPANION_STEER",
@@ -700,359 +248,11 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_child_debug_501.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_shell_431.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/cli.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/dump.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/graph_resume_610.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/held_session.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/held_sigint_329.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/held_sigterm_621.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/interactive_startup.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/killed_tail_661.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/plugins_741.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/print_sigint_329.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/print_stream_json_529.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/promised_resume_381.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/report_restart_383.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/rerank_gpu_wiring.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/rerank_wiring.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/result_frame_678.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/resume_lock_753.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_board.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_later_agent.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_node_signal.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_remote_691.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_setup.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_turn.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_wipe_empties.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/schedule_cap_expiry_626.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/scratch_cleanup_604.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/skills_502.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/skip_verified_696.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/slash_dispatch.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/squire_stub_431.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/takeover_558.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/tool_desc_cap_680.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/tool_results_660.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-tasks/src/lib.rs"
-        },
-        {
-          "name": "JACK_CONTEXT_WINDOW",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_CONTEXT_WINDOW",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
           "name": "JACK_CONTEXT_WINDOW",
@@ -1080,19 +280,7 @@
         },
         {
           "name": "JACK_DELIVERABLE_CHECK",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_DELIVERABLE_CHECK",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_DELIVERABLE_CHECK",
           "path": "crates/jack-core/src/deliverable_check.rs"
-        },
-        {
-          "name": "JACK_DIRECTIVE_NAME_MAP",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
         },
         {
           "name": "JACK_DIRECTIVE_NAME_MAP",
@@ -1104,23 +292,11 @@
         },
         {
           "name": "JACK_DYN_MEM_CUELESS_BOUND",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_DYN_MEM_CUELESS_BOUND",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_DYN_MEM_DEBUG",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_DYN_MEM_DEBUG_FILE",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_DYN_MEM_DEBUG_FILE",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_DYN_MEM_DEBUG_FILE",
@@ -1136,15 +312,7 @@
         },
         {
           "name": "JACK_DYN_MEM_SUFFICIENCY_GATE",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_DYN_MEM_SUFFICIENCY_GATE",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_DYN_MEM_THREAD",
@@ -1159,20 +327,8 @@
           "path": "crates/jack-cli/src/deferred.rs"
         },
         {
-          "name": "JACK_EAGER_TOOLS",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
           "name": "JACK_EGRESS_OVERRIDE",
           "path": "crates/jack-sandbox/src/egress.rs"
-        },
-        {
-          "name": "JACK_EMBED_API_KEY",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_EMBED_API_KEY",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
         },
         {
           "name": "JACK_EMBED_API_KEY",
@@ -1184,139 +340,11 @@
         },
         {
           "name": "JACK_EMBED_GGUF",
-          "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
-        },
-        {
-          "name": "JACK_EMBED_GGUF",
           "path": "crates/jack-sage/src/embed_server.rs"
         },
         {
           "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
-        },
-        {
-          "name": "JACK_EMBED_MODEL",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/judge_single_instance.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/sage.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/sage_board.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
         },
         {
           "name": "JACK_EMBED_URL",
@@ -1325,10 +353,6 @@
         {
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-sage/src/wire.rs"
-        },
-        {
-          "name": "JACK_EMBED_URL",
-          "path": "crates/jack-sage/tests/wire.rs"
         },
         {
           "name": "JACK_ENDPOINT",
@@ -1340,59 +364,7 @@
         },
         {
           "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/skip_verified_696.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_GRAPH",
           "path": "crates/jack-core/src/planner.rs"
-        },
-        {
-          "name": "JACK_GRAPH_MAX_WORKERS",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
         },
         {
           "name": "JACK_GRAPH_MAX_WORKERS",
@@ -1400,27 +372,11 @@
         },
         {
           "name": "JACK_GRAPH_PLANNER",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_GRAPH_PLANNER",
           "path": "crates/jack-core/src/planner.rs"
         },
         {
           "name": "JACK_GRAPH_WORKERS",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_GRAPH_WORKERS",
           "path": "crates/jack-core/src/planner.rs"
-        },
-        {
-          "name": "JACK_HUNCH_E2E",
-          "path": "crates/jack-dynmem/tests/hunch_e2e.rs"
-        },
-        {
-          "name": "JACK_HUNCH_E2E",
-          "path": "crates/jack-dynmem/tests/hunch_probe_e2e.rs"
         },
         {
           "name": "JACK_JUDGE_API_KEY",
@@ -1429,14 +385,6 @@
         {
           "name": "JACK_JUDGE_CAPTURE",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_JUDGE_CAPTURE",
-          "path": "crates/jack-dynmem/tests/judge_blocking.rs"
-        },
-        {
-          "name": "JACK_JUDGE_CHILD",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_JUDGE_CHILD",
@@ -1448,15 +396,7 @@
         },
         {
           "name": "JACK_JUDGE_DEADLINE_MS",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_JUDGE_DEADLINE_MS",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MANAGED_CONFIG",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_JUDGE_MANAGED_CONFIG",
@@ -1468,39 +408,7 @@
         },
         {
           "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-dynmem/src/judge.rs"
-        },
-        {
-          "name": "JACK_JUDGE_MODEL",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_JUDGE_MODEL",
@@ -1509,54 +417,6 @@
         {
           "name": "JACK_JUDGE_PROVIDER_AUTO",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_JUDGE_URL",
@@ -1572,27 +432,7 @@
         },
         {
           "name": "JACK_LESSONS_DIR",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_LESSONS_DIR",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_LESSONS_DIR",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_LESSONS_DIR",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_LLAMA_SERVER_BIN",
-          "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
-        },
-        {
-          "name": "JACK_LLAMA_SERVER_BIN",
-          "path": "crates/jack-cli/tests/rerank_gpu_wiring.rs"
         },
         {
           "name": "JACK_LLAMA_SERVER_BIN",
@@ -1604,19 +444,7 @@
         },
         {
           "name": "JACK_MAX_OUTPUT_TOKENS",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_MAX_OUTPUT_TOKENS",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_MEMORY",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_MEMORY",
-          "path": "crates/jack-cli/tests/sage_remote_691.rs"
         },
         {
           "name": "JACK_MEMORY",
@@ -1628,91 +456,7 @@
         },
         {
           "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_MEMORY_HOTSET",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_MEMORY_PREFETCH",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_MEMORY_PREFETCH",
@@ -1725,90 +469,6 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/src/main.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/held_session.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/held_sigterm_621.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/killed_tail_661.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/print_stream_json_529.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/result_frame_678.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/resume_lock_753.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/sage_turn.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/slash_dispatch.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_MODEL",
@@ -1855,16 +515,8 @@
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "name": "JACK_PERM_ASK",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
           "name": "JACK_PERM_DENY",
           "path": "crates/jack-cli/src/toolsel.rs"
-        },
-        {
-          "name": "JACK_PERM_DENY",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_PLUGIN_ROOT",
@@ -1876,95 +528,7 @@
         },
         {
           "name": "JACK_READ_BUDGET",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
-        },
-        {
-          "name": "JACK_READ_BUDGET",
           "path": "crates/jack-core/src/read_budget.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_REASONING_AGENT",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
         },
         {
           "name": "JACK_REASONING_AGENT",
@@ -1977,22 +541,6 @@
         {
           "name": "JACK_REASONING_AGENT_PARTS",
           "path": "crates/jack-core/src/reasoning.rs"
-        },
-        {
-          "name": "JACK_REASONING_ARM",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_ARM",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_ARM",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_ARM",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
         },
         {
           "name": "JACK_REASONING_ARM",
@@ -2012,10 +560,6 @@
         },
         {
           "name": "JACK_REASONING_INERT_DECISION_CALL",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_INERT_DECISION_CALL",
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
@@ -2024,15 +568,7 @@
         },
         {
           "name": "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
           "path": "crates/jack-core/src/reasoning.rs"
-        },
-        {
-          "name": "JACK_REASONING_SITUATION_MATCH",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
         },
         {
           "name": "JACK_REASONING_SITUATION_MATCH",
@@ -2040,15 +576,7 @@
         },
         {
           "name": "JACK_REASONING_STEER",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_REASONING_STEER",
           "path": "crates/jack-core/src/reasoning.rs"
-        },
-        {
-          "name": "JACK_REPEAT_NUDGE",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
         },
         {
           "name": "JACK_REPEAT_NUDGE",
@@ -2060,10 +588,6 @@
         },
         {
           "name": "JACK_RERANK_KIND",
-          "path": "crates/jack-cli/tests/rerank_gpu_wiring.rs"
-        },
-        {
-          "name": "JACK_RERANK_KIND",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -2072,19 +596,7 @@
         },
         {
           "name": "JACK_RERANK_URL",
-          "path": "crates/jack-cli/tests/rerank_gpu_wiring.rs"
-        },
-        {
-          "name": "JACK_RERANK_URL",
           "path": "crates/jack-config/src/lib.rs"
-        },
-        {
-          "name": "JACK_RETRY_WAIT_CAP_MS",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "name": "JACK_RETRY_WAIT_CAP_MS",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_RETRY_WAIT_CAP_MS",
@@ -2097,54 +609,6 @@
         {
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/src/self_heal.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/judge_single_instance.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/rerank_gpu_wiring.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/rerank_wiring.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/sage_board.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/sage_later_agent.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/sage_node_signal.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/sage_remote_691.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/sage_setup.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
-        },
-        {
-          "name": "JACK_SAGE_BIN",
-          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_SAGE_DOMAIN",
@@ -2168,14 +632,6 @@
         },
         {
           "name": "JACK_SAGE_MEMORY_GATE",
-          "path": "crates/jack-cli/tests/judge_single_instance.rs"
-        },
-        {
-          "name": "JACK_SAGE_MEMORY_GATE",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_SAGE_MEMORY_GATE",
           "path": "crates/jack-sage/src/judge_server.rs"
         },
         {
@@ -2189,10 +645,6 @@
         {
           "name": "JACK_SAGE_NODE_NO_SCOPE",
           "path": "crates/jack-cli/src/sage_node.rs"
-        },
-        {
-          "name": "JACK_SAGE_NODE_NO_SCOPE",
-          "path": "crates/jack-cli/tests/vitals.rs"
         },
         {
           "name": "JACK_SAGE_NODE_OOM_POLICY",
@@ -2223,200 +675,12 @@
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_ROLE",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
-        },
-        {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/src/sage.rs"
         },
         {
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/src/vitals.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/sage.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/sage_board.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/sage_remote_691.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
         },
         {
           "name": "JACK_SAGE_URL",
@@ -2455,14 +719,6 @@
           "path": "crates/jack-cli/src/self_heal.rs"
         },
         {
-          "name": "JACK_SELF_HEAL",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_SESSION_SETUP_OVERLAP",
-          "path": "crates/jack-cli/tests/session_setup_overlap_696.rs"
-        },
-        {
           "name": "JACK_SESSION_SETUP_OVERLAP",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -2476,10 +732,6 @@
         },
         {
           "name": "JACK_SQUIRE_VERSION",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_SQUIRE_VERSION",
           "path": "crates/jack-tools/src/bundled_squire.rs"
         },
         {
@@ -2488,23 +740,7 @@
         },
         {
           "name": "JACK_STAGNATION",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_STAGNATION",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_STAGNATION",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_STAGNATION",
           "path": "crates/jack-core/src/planner.rs"
-        },
-        {
-          "name": "JACK_STALL_SECS",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_STALL_SECS",
@@ -2512,31 +748,7 @@
         },
         {
           "name": "JACK_STALL_TERMINATE",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_STALL_TERMINATE",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_STALL_TERMINATE",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_STALL_TERMINATE",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_STALL_TERMINATE",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-core/src/stall_terminate.rs"
-        },
-        {
-          "name": "JACK_THEME",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_THEME",
@@ -2544,27 +756,7 @@
         },
         {
           "name": "JACK_THINKING",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_THINKING",
-          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
-        },
-        {
-          "name": "JACK_THINKING",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_THINKING",
           "path": "crates/jack-provider/src/wire.rs"
-        },
-        {
-          "name": "JACK_THINK_POLICY",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_THINK_POLICY",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
         },
         {
           "name": "JACK_THINK_POLICY",
@@ -2576,31 +768,7 @@
         },
         {
           "name": "JACK_TOKEN_LEDGER",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_TOKEN_LEDGER",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_TOKEN_LEDGER",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_TOKEN_LEDGER",
           "path": "crates/jack-core/src/token_ledger.rs"
-        },
-        {
-          "name": "JACK_TOOLCALL_NEUTRAL_680_ARM",
-          "path": "crates/jack-core/tests/toolcall_neutral_680.rs"
-        },
-        {
-          "name": "JACK_TOOLCALL_NEUTRAL_680_OUT",
-          "path": "crates/jack-core/tests/toolcall_neutral_680.rs"
-        },
-        {
-          "name": "JACK_TOOL_DESC_CAP",
-          "path": "crates/jack-cli/tests/tool_desc_cap_680.rs"
         },
         {
           "name": "JACK_TOOL_DESC_CAP",
@@ -2608,23 +776,7 @@
         },
         {
           "name": "JACK_TRANSCRIPT_DENSE",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_TRANSCRIPT_DENSE",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_TRANSCRIPT_DENSE",
-          "path": "crates/jack-cli/tests/vitals.rs"
-        },
-        {
-          "name": "JACK_TRANSCRIPT_DENSE",
           "path": "crates/jack-core/src/transcript_dense.rs"
-        },
-        {
-          "name": "JACK_TTFB_SECS",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
           "name": "JACK_TTFB_SECS",
@@ -2636,10 +788,6 @@
         },
         {
           "name": "JACK_TUI_ELAPSED_MS",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_TUI_ELAPSED_MS",
           "path": "crates/jack-tui/src/tui.rs"
         },
         {
@@ -2647,28 +795,12 @@
           "path": "crates/jack-cli/src/interactive.rs"
         },
         {
-          "name": "JACK_TUI_TEST_PANIC_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_VERIFY_CONFIRM",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
           "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
           "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-tools/src/gate_scope.rs"
-        },
-        {
-          "name": "JACK_VERIFY_DONE_CHECK",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
-          "name": "JACK_VERIFY_DONE_CHECK",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_VERIFY_DONE_CHECK",
@@ -2680,263 +812,11 @@
         },
         {
           "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/background_child_debug_501.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/background_shell_431.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/cache_ledger_680.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/companion_memory_711.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/companion_observe_711.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/companion_steer_711.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/companion_steer_711_held.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/deadline_steer_606.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/deadline_steer_606_held.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/deliverable_check_592.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/deliverable_check_592_held.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/dense_tier_watch_714.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/empty_stream_725.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/graph_resume_610.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/graph_subtask_status_723.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/held_session.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/held_sigterm_621.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/hook_root_quote_715.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/judge_deadline_696.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/killed_tail_661.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/language_drift_710.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/ledger_appended_recall_703.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/max_output_tokens_680.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/memory_cuelless_bound_707.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/memory_hotset_699.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/memory_mode_726.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/memory_prefetch_699.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/monitor_in_print_467.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/node_reattach_733.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/outcome_reports_695.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/print_sigint_329.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/print_stream_json_529.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/promised_resume_381.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_agent_wiring_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_choice_event_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_counts_frame_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_decision_log_704.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_directive_situation_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_inert_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_lesson_scope_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_side_call_thinking_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_steer_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_task_end_write_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/reasoning_thinking_setting_640.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/recall_path_dense_705.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/repeat_nudge_680.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/report_restart_383.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/result_frame_678.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/sage_turn.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/scratch_cleanup_604.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/skip_verified_696.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/squire_stub_431.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/subtask_kind_641.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/think_adaptive_language_680.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/tool_results_660.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
-          "path": "crates/jack-cli/tests/vitals_watch_708.rs"
-        },
-        {
-          "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-tools/src/gate_scope.rs"
-        },
-        {
-          "name": "JACK_VERIFY_MAINTENANCE_PATHS",
-          "path": "crates/jack-cli/tests/gate_intent_731.rs"
         },
         {
           "name": "JACK_VERIFY_MAINTENANCE_PATHS",
@@ -2948,19 +828,11 @@
         },
         {
           "name": "JACK_VERIFY_PREGATE_TOOLS",
-          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
-        },
-        {
-          "name": "JACK_VERIFY_PREGATE_TOOLS",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
           "name": "JACK_VERIFY_REFUSAL_EVIDENCE",
           "path": "crates/jack-core/src/verify.rs"
-        },
-        {
-          "name": "JACK_VERIFY_SKIP_VERIFIED",
-          "path": "crates/jack-cli/tests/skip_verified_696.rs"
         },
         {
           "name": "JACK_VERIFY_SKIP_VERIFIED",
