@@ -852,6 +852,11 @@ pub struct TeammateBus {
     team: String,
     clock: Box<dyn Clock>,
     uds: Option<std::sync::Arc<dyn UdsTransport>>,
+    /// #756: what to do when the target's traffic leaves the machine.
+    egress: crate::egress::EgressPolicy,
+    /// #756: which targets leave the machine. `None` means "no target leaves" — the policy is then
+    /// inert, which is the honest default for a bus whose embedder knows only about local peers.
+    classify: Option<std::sync::Arc<dyn Fn(&str) -> crate::egress::TargetClass + Send + Sync>>,
 }
 
 impl TeammateBus {
@@ -867,6 +872,8 @@ impl TeammateBus {
             team: team.into(),
             clock: Box::new(SystemClock),
             uds: None,
+            egress: crate::egress::EgressPolicy::default(),
+            classify: None,
         }
     }
 
@@ -880,6 +887,23 @@ impl TeammateBus {
     /// a `uds:` address fails cleanly (the file inbox is a different layer — `peering.md` §4).
     pub fn with_uds_transport(mut self, transport: std::sync::Arc<dyn UdsTransport>) -> Self {
         self.uds = Some(transport);
+        self
+    }
+
+    /// #756: apply `policy` to targets this bus classifies as leaving the machine.
+    ///
+    /// `classify` answers "does `address`'s traffic leave the machine?" — the embedder owns it
+    /// because only the discovery layer knows which runtime a socket belongs to, and `jack-core`
+    /// deliberately does not depend on that crate. **Without a classifier the policy is inert**:
+    /// a bus that knows only local peers has no target the policy could apply to, and silently
+    /// treating every target as uncleared would refuse sends the operator never asked to refuse.
+    pub fn with_egress(
+        mut self,
+        policy: crate::egress::EgressPolicy,
+        classify: impl Fn(&str) -> crate::egress::TargetClass + Send + Sync + 'static,
+    ) -> Self {
+        self.egress = policy;
+        self.classify = Some(std::sync::Arc::new(classify));
         self
     }
 
@@ -932,7 +956,37 @@ impl TeammateBus {
                 is_error: true,
                 outcome: None,
             },
-            Address::Uds(path) => match &self.uds {
+            Address::Uds(path) => {
+                // #756: decide BEFORE the transport is touched. A `deny` here returns without
+                // writing a single byte, so the refusal is enforced at the seam rather than
+                // described in a tool description the model could ignore.
+                let decision = match &self.classify {
+                    Some(classify) => crate::egress::decide(
+                        self.egress,
+                        classify(&path),
+                        &format!("uds:{path}"),
+                    ),
+                    None => crate::egress::EgressDecision::Allow,
+                };
+                let warning = match decision {
+                    crate::egress::EgressDecision::Deny { reason } => {
+                        return ToolOutput {
+                            content: json!({
+                                "success": false,
+                                "egress": "denied",
+                                "message": reason,
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: true,
+                            outcome: None,
+                        }
+                    }
+                    crate::egress::EgressDecision::Warn { reason } => Some(reason),
+                    crate::egress::EgressDecision::Allow => None,
+                };
+                let output = match &self.uds {
                 None => ToolOutput {
                     content: format!(
                         "no peer inbox is bound; cannot route `uds:{path}` from this session"
@@ -1003,7 +1057,28 @@ impl TeammateBus {
                         outcome: None,
                     },
                 },
-            },
+                };
+                // #756: a `warn` policy must be VISIBLE in the result. The key is merged into the
+                // observed result object rather than wrapping it, so the shape the model already
+                // reads is unchanged and "these bytes left the machine" rides alongside it.
+                match warning {
+                    None => output,
+                    Some(reason) => {
+                        let mut value = serde_json::from_str::<Value>(&output.content)
+                            .unwrap_or_else(|_| json!({ "message": output.content }));
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("egress".into(), json!(reason));
+                        }
+                        ToolOutput {
+                            content: value.to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: output.is_error,
+                            outcome: None,
+                        }
+                    }
+                }
+            }
             Address::Bridge(id) => ToolOutput {
                 content: format!("bridge routing is handled by the peer transport: {id}"),
                 blocks: None,
@@ -1373,6 +1448,115 @@ mod tests {
         let out = bus.send("uds:/tmp/x.sock", "s", "m");
         assert!(out.is_error);
         assert!(out.content.contains("\"success\":false"));
+    }
+
+    /// #756: the policy tests. A `deny` must refuse BEFORE the transport is touched — proving it
+    /// by asserting the fake recorded nothing — because "it returned an error" would also be true
+    /// of a send that wrote the bytes and then failed.
+    #[test]
+    fn deny_refuses_before_any_bytes_reach_the_transport() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone())
+            .with_egress(crate::egress::EgressPolicy::Deny, |_| {
+                crate::egress::TargetClass::Uncleared
+            });
+
+        let out = bus.send("uds:/run/user/1000/cc-socks/42.sock", "hello", "PROJECT-DATA");
+        assert!(out.is_error, "a denied send is an error result");
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["success"], json!(false));
+        assert_eq!(value["egress"], json!("denied"));
+        let reason = value["message"].as_str().unwrap_or_default();
+        assert!(reason.contains("Nothing was sent"), "{reason}");
+        assert!(reason.contains("uncleared"), "{reason}");
+
+        // The proof that it BLOCKED: the transport never saw a byte.
+        assert!(
+            transport.delivered.lock_ok().is_empty(),
+            "deny must not deliver"
+        );
+    }
+
+    #[test]
+    fn warn_sends_and_says_the_bytes_left_the_machine() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone())
+            .with_egress(crate::egress::EgressPolicy::Warn, |_| {
+                crate::egress::TargetClass::Uncleared
+            });
+
+        let out = bus.send("uds:/run/user/1000/cc-socks/42.sock", "hello", "NONCE-w");
+        assert!(!out.is_error, "warn still sends");
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        // The observed result shape is preserved…
+        assert_eq!(value["success"], json!(true));
+        assert_eq!(value["receipt"], json!("delivered"));
+        // …with the warning riding alongside it, so the model can read that it left the machine.
+        let warning = value["egress"].as_str().unwrap_or_default();
+        assert!(warning.contains("LEAVES this machine"), "{warning}");
+
+        assert_eq!(
+            transport.delivered.lock_ok().as_slice(),
+            &[(
+                "/run/user/1000/cc-socks/42.sock".to_string(),
+                "NONCE-w".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_cleared_peer_passes_through_even_under_deny() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone())
+            .with_egress(crate::egress::EgressPolicy::Deny, |_| {
+                crate::egress::TargetClass::Cleared
+            });
+
+        let out = bus.send("uds:/tmp/jack-1000/42.sock", "hello", "local-ok");
+        assert!(!out.is_error);
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["success"], json!(true));
+        // No egress key at all: a cleared target has nothing to warn about.
+        assert!(
+            value.get("egress").is_none(),
+            "a cleared target carries no egress note: {value}"
+        );
+        assert_eq!(transport.delivered.lock_ok().len(), 1);
+    }
+
+    /// A bus with NO classifier keeps the policy inert: it knows only local peers, so treating
+    /// every target as uncleared would refuse sends the operator never asked to refuse.
+    #[test]
+    fn without_a_classifier_the_policy_is_inert() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+        });
+        // No `.with_egress` at all — the default construction a bus whose embedder knows only
+        // about local peers gets. The engine default is `warn`, so if the policy applied itself
+        // to a target it cannot classify, the result would carry an egress note.
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone());
+        let out = bus.send("uds:/run/user/1000/cc-socks/9.sock", "hello", "x");
+        assert!(!out.is_error, "no classifier → no class → allowed");
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert!(
+            value.get("egress").is_none(),
+            "an unclassified target carries no egress note: {value}"
+        );
+        assert_eq!(transport.delivered.lock_ok().len(), 1);
     }
 
     #[test]

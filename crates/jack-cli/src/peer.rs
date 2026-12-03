@@ -26,6 +26,10 @@ use jack_core::UdsTransport;
 use jack_peer::registry::{entry_path, write_entry};
 use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry, SocketIdentity};
 
+// #756: the `geteuid` wrapper lives in the ungated `peer_locations` module so the egress surface a
+// bare build tests and this launch wiring share ONE definition.
+use crate::peer_locations::current_uid;
+
 use std::io;
 
 /// The session's own peering identity: the sender name it puts on the wire and the
@@ -182,50 +186,9 @@ pub fn list_peers_text_with_locations(
     Ok(jack_peer::render_list(&peers))
 }
 
-/// The foreign peer locations for this host, resolved ONCE at launch (#749).
-///
-/// The product default is the official runtime's standard per-user socket directory under
-/// `$XDG_RUNTIME_DIR` (falling back to `/run/user/<uid>`), which is listed when the runtime's
-/// registry home exists. Anything else — a self-hosted runtime's directory — arrives from
-/// [`jack_peer::PEER_SOCKET_DIRS_KEYS`], so no such runtime's path is compiled in.
-#[must_use]
-pub fn peer_locations() -> Vec<jack_peer::PeerLocation> {
-    let mut locations = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        if let Some(registry) = jack_peer::official_registry_home(&home) {
-            // The standard per-user socket dir is the runtime base plus `cc-socks`; the base is
-            // `$XDG_RUNTIME_DIR` when set, else `/run/user/<uid>` (the systemd user layout).
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", current_uid())));
-            locations.push(jack_peer::PeerLocation::official(
-                jack_peer::official_socket_dir(base),
-                Some(registry),
-            ));
-        }
-    }
-    for key in jack_peer::PEER_SOCKET_DIRS_KEYS {
-        if let Some(spec) = std::env::var_os(key) {
-            locations.extend(jack_peer::parse_locations(&spec.to_string_lossy()));
-        }
-    }
-    locations
-}
-
-/// The runtime kind whose socket directory contains `socket_path`, if it is one we configure
-/// (#749).
-///
-/// The two runtimes speak different wires, so the address alone cannot tell the transport which
-/// frame to write — the DISCOVERED location can. A path under no configured location (Jack's own
-/// `/tmp/jack-<uid>`, or a scratch socket in a test) is `None` and gets the self-hosted frame,
-/// which is the one Jack's inbox parses.
-fn kind_of_socket(socket_path: &str) -> Option<jack_peer::PeerKind> {
-    let target = Path::new(socket_path);
-    peer_locations()
-        .into_iter()
-        .find(|loc| target.starts_with(&loc.sockets))
-        .map(|loc| loc.kind)
-}
+/// The foreign peer locations for this host — resolved once at launch (#749) and defined in the
+/// UNGATED [`crate::peer_locations`] module so the #756 egress surface is testable in a bare build.
+pub use crate::peer_locations::{classify_egress, kind_of_socket, peer_locations};
 
 #[async_trait::async_trait]
 impl jack_core::ToolRunner for ListPeersRunner {
@@ -446,23 +409,6 @@ impl SessionPeer {
         }
         let _ = std::fs::remove_file(&self.registry_path);
     }
-}
-
-/// The current process's effective uid, for Jack's per-uid socket dir `/tmp/jack-<uid>`.
-///
-/// `geteuid(2)` works on every unix (#357 S3). The `/proc/self` read this used to do is
-/// Linux-only and fell back to `0` elsewhere, which put every macOS session in `/tmp/jack-0`.
-#[cfg(unix)]
-fn current_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-/// Windows has no uid. The per-uid socket dir is a unix convention and the peer inbox is not
-/// available on Windows yet (#365); this only keeps the path computation total.
-#[cfg(windows)]
-fn current_uid() -> u32 {
-    0
 }
 
 /// Epoch-milliseconds (`RegistryEntry.startedAt`).

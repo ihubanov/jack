@@ -3614,7 +3614,14 @@ async fn prepare(
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
     let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
+    // #756: the data-egress policy for sends whose target's traffic LEAVES the machine. Resolved
+    // here, once, from the same layers the rest of the turn reads; the classifier is the #749
+    // clearance rule. `deny` refuses the send at the bus seam, before any bytes are written.
     let bus = TeammateBus::new(config_home.clone(), DEFAULT_SENDER, DEFAULT_TEAM)
+        .with_egress(
+            jack_core::egress_resolve_policy(&settings_layers),
+            crate::peer::classify_egress,
+        )
         .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(
             peer_identity.clone(),
         )));

@@ -134,6 +134,10 @@ pub mod exit_stage;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;
+// #756: the data-egress policy for `SendMessage` to an uncleared peer — one whose conversation
+// reaches a hosted model API, so what is written to it leaves the machine. Per-project settings
+// choose `deny` or `warn`; the default is `warn` (operator item 4).
+pub mod egress;
 // #702: never send an effort level a model has just rejected. Reads the supported set out of the
 // provider's own message, maps to the nearest accepted level, and remembers it per model.
 pub mod effort;
@@ -288,6 +292,12 @@ pub use memory::{
     MEMORY_UNAVAILABLE_NOTICE,
 };
 pub use mutex::MutexExt;
+// #756: the data-egress policy for `SendMessage` to an uncleared (leaves-the-machine) peer.
+// Jack's own design — see `docs/provenance/peer/756-peer-egress.md`.
+pub use egress::{
+    decide as egress_decide, resolve_policy as egress_resolve_policy, EgressDecision, EgressPolicy,
+    TargetClass, EGRESS_SETTINGS_KEY,
+};
 pub use redact::{redact_secrets, redact_tool_output};
 pub use stop::{StopCondition, TurnOutcome};
 // #441: the lead-facing half of the child progress bound. [`TurnOutcome::ChildBound`] carries a

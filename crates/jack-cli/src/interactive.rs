@@ -1980,10 +1980,19 @@ pub async fn run_interactive(
     // is wired too. The identity is resolved once the inbox binds below; until then a `uds:` target
     // still fails with the bus's named refusal rather than pretending to deliver.
     let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
+    // #756: the data-egress policy for sends whose target's traffic LEAVES the machine. Resolved
+    // here, once, from the same `settings_layers` the rest of this launch reads — so a project's
+    // `.jack/settings.json` governs the interactive session exactly as it governs a held run. The
+    // deny gate below stays OUTERMOST (#348), so a `PreToolUse` hook that refuses `SendMessage`
+    // still refuses it first: this layer adds a rule, it does not displace one.
     let bus = jack_core::TeammateBus::new(
         config_home.clone(),
         jack_core::DEFAULT_SENDER,
         jack_core::DEFAULT_TEAM,
+    )
+    .with_egress(
+        jack_core::egress_resolve_policy(&settings_layers),
+        crate::peer::classify_egress,
     )
     .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(Arc::clone(
         &peer_identity,

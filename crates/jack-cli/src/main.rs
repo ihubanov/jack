@@ -31,6 +31,11 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+// #756: where a send target sits relative to the machine boundary (the data-egress rule's input),
+// and the `--dump-egress` surface. UNGATED on purpose: the launch wiring in `peer.rs` is
+// `live-transport`-gated, and a policy surface defined there would compile to nothing in a bare
+// `cargo test` — a green run proving nothing (#570).
+mod peer_locations;
 // The generated self-map (#314): `--dump-self-map`. Unconditional — it is a default-build
 // maintainer surface, and every row it reads is ungated (the crate list, the tool registry at its
 // captured environment, the manifest, and the static vocabulary).
@@ -787,6 +792,15 @@ struct Cli {
     /// Retire the auto-generated lifecycle rows to `dropped`, reporting what moved.
     #[arg(long = "retire-lifecycle-noise", hide = true)]
     retire_lifecycle_noise: bool,
+
+    // Jack's own test surface (#756): resolve the **data-egress decision** for each `uds:` address
+    // — the exact decision the live `SendMessage` runner makes, with the policy read from the same
+    // settings layers a turn reads. Part of the default build on purpose: `mod peer` (where the
+    // launch wiring lives) is `live-transport`-gated, so a surface there would compile to nothing
+    // in a bare `cargo test` and a green run would prove nothing (#570). Hidden.
+    /// Resolve the data-egress decision for `uds:` addresses.
+    #[arg(long = "dump-egress", value_name = "address", num_args = 1.., hide = true)]
+    dump_egress: Vec<String>,
 
     // Jack's own test surface (#175): a **self-contained** proof that **SAGE wins on disagreement**
     // — stage a local journal write that disagrees with a synthetic SAGE board and verify the
@@ -2021,6 +2035,11 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.retire_lifecycle_noise {
         return dump::retire_lifecycle_noise(cli.json);
+    }
+    // #756: the data-egress decision, from the same layers and the same classifier a live send
+    // uses. Ungated — see the flag's own comment for why (`#570`).
+    if !cli.dump_egress.is_empty() {
+        return dump::dump_egress(&cli.dump_egress, cli.json);
     }
     if cli.tasks_sage_wins {
         return dump::tasks_sage_wins(cli.json);
