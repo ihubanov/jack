@@ -67,6 +67,15 @@ const JACK_LABEL: &str = "[jack]";
 /// The environment variable a capture harness sets to pin Jack's header clock. `--record` runs
 /// must be byte-identical, so the wall clock is read only when nothing pinned it.
 const CLOCK_ENV: &str = "JACK_TUI_CLOCK";
+/// #758: the zone the display clock renders in — `local` (the default) or `utc`, matching the
+/// `ui.clock` setting. Kept separate from [`CLOCK_ENV`], which pins the clock's VALUE for captures.
+const CLOCK_ZONE_ENV: &str = "JACK_TUI_CLOCK_ZONE";
+/// #758: the INSTANT the live clock is read at, as an epoch second count.
+///
+/// `CLOCK_ENV` pins the rendered STRING, which cannot testify about the zone: the same pinned text
+/// is printed whatever the offset. A test that must prove "local shows 08:00, UTC shows 06:00Z"
+/// for one instant has to pin the INSTANT and let the zone do the arithmetic.
+const EPOCH_ENV: &str = "JACK_TUI_EPOCH";
 /// The environment variable a capture harness sets to pin the **live turn's elapsed time**.
 /// [`CLOCK_ENV`] pins only the header's wall-clock string; the status row's spinner frame is
 /// `elapsed_ms / 120`, so a recorded grid is byte-identical only when the elapsed origin is
@@ -1070,6 +1079,10 @@ pub struct TuiUi<B: Backend> {
     /// through it ([`TuiUi::set_theme`]) instead of naming a literal colour at the call site.
     /// Defaults to [`Theme::dark`] — the operator's one opinionated default (#190).
     theme: Mutex<Theme>,
+    /// #758: which zone the DISPLAY clock renders in. Resolved once at launch (`ui.clock`, else
+    /// [`ClockZone::Local`]) and pushed in by the runner, so no render path reads the environment
+    /// and a pinned frame stays deterministic.
+    clock_zone: Mutex<ClockZone>,
     /// #738: the operator's nick on an `irc` transcript line. Resolved once at launch from
     /// `ui.nick`, else the OS username ([`crate::irc::nick`]); the renderer never reads the
     /// environment itself, so a pinned frame stays deterministic. Unused by every other theme.
@@ -1357,6 +1370,7 @@ impl<B: Backend> TuiUi<B> {
             input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
+            clock_zone: Mutex::new(ClockZone::Local),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             session_label: Mutex::new(String::new()),
             session_display: Mutex::new(String::new()),
@@ -1608,6 +1622,15 @@ impl<B: Backend> TuiUi<B> {
         // T-29: a fenced-code line's spans hold **resolved** colours, so cached blocks are stale
         // against the new theme; drop them rather than draw the old palette.
         self.markdown_cache.lock().unwrap().clear();
+        self.draw();
+    }
+
+    /// #758: choose the zone the display clock renders in (`ui.clock`, else local).
+    ///
+    /// Set at launch by the runner, exactly like the theme. The guard is released before `draw()`
+    /// runs, so this never holds two locks at once.
+    pub fn set_clock_zone(&self, zone: ClockZone) {
+        *self.clock_zone.lock().unwrap() = zone;
         self.draw();
     }
 
@@ -3089,7 +3112,10 @@ impl<B: Backend> TuiUi<B> {
         status: &str,
         working: Option<(u64, TurnMetrics)>,
     ) -> Vec<Span<'static>> {
-        let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+        let clock = header_clock(
+            std::env::var(CLOCK_ENV).ok().as_deref(),
+            *self.clock_zone.lock().unwrap(),
+        );
         let text_style = Style::default().fg(theme.resolve(Token::StatusBarBracket));
         let field_style = Style::default().fg(theme.resolve(Token::StatusText));
         let mut spans: Vec<Span<'static>> = Vec::new();
@@ -3275,7 +3301,10 @@ impl<B: Backend> TuiUi<B> {
         // the time the message opened, then every body row behind the accent gutter. The clock is
         // read once here (the header is rebuilt on each delta, so reading it per delta would tick
         // the header while the reply streams).
-        let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+        let clock = header_clock(
+            std::env::var(CLOCK_ENV).ok().as_deref(),
+            *self.clock_zone.lock().unwrap(),
+        );
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
         // #738: the `irc` theme opens a reply with `[hh:mm] <jack>` and hangs the body under a
         // blank indent of the same width. Every other theme keeps the `[jack] <clock>` header and
@@ -3910,7 +3939,10 @@ impl<B: Backend> TuiUi<B> {
         // `[hh:mm] -:- jack runs: git status   [ok 0.4s]` — with the verdict as a bracketed tag.
         // Every other theme keeps the #319/#358 header row byte-for-byte.
         let header = if theme.is_irc() {
-            let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+            let clock = header_clock(
+                std::env::var(CLOCK_ENV).ok().as_deref(),
+                *self.clock_zone.lock().unwrap(),
+            );
             let verb = crate::irc::tool_verb(tool.as_deref());
             let arg = crate::irc::tool_arg(&card.summary);
             let verdict = match outcome {
@@ -6934,16 +6966,120 @@ fn os_username() -> Option<String> {
 }
 
 #[must_use]
-fn header_clock(pinned: Option<&str>) -> String {
-    if let Some(p) = pinned {
+fn header_clock(pinned: Option<&str>, zone: ClockZone) -> String {
+    // #758: an EMPTY or whitespace-only pin means "not pinned", not "pin the clock to nothing".
+    // A capture harness exports a real value; a test that must see the LIVE clock can then pass
+    // `JACK_TUI_CLOCK=` to disarm one inherited from the job, the same way `NO_COLOR=` disarms an
+    // inherited `NO_COLOR` beside it. Returning "" here would blank every header in the grid.
+    if let Some(p) = pinned.filter(|p| !p.trim().is_empty()) {
         return p.to_string();
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}Z", day / 3_600, (day / 60) % 60, day % 60)
+    let secs = std::env::var(EPOCH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        });
+    clock_at(secs, zone, local_offset_secs)
+}
+
+/// Which zone the DISPLAY clock renders in (#758).
+///
+/// The operator saw every stamp two hours off: the clock was hard-coded UTC (`secs % 86400` plus a
+/// `Z`), and their zone is EET. Data on disk — debug logs, transcripts — stays UTC; this governs
+/// only what is drawn.
+///
+/// Local is the default because a terminal clock that disagrees with `date(1)` in the same window
+/// reads as broken, and the operator should not have to discover a setting to fix it. UTC is the
+/// opt-in (`ui.clock = "utc"`, or `JACK_TUI_CLOCK_ZONE=utc`) for anyone who wants it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ClockZone {
+    /// The operator's own zone: `TZ`, else `/etc/localtime`. No `Z` suffix — it is not UTC.
+    #[default]
+    Local,
+    /// UTC, with the trailing `Z` the stamp has always carried.
+    Utc,
+}
+
+impl ClockZone {
+    /// Parse a zone name, case- and whitespace-insensitively. `None` for an unknown name so a
+    /// caller can distinguish "not set" from "set to nonsense" rather than silently choosing.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "utc" => Some(Self::Utc),
+            _ => None,
+        }
+    }
+
+    /// Pick the zone from the process environment (`JACK_TUI_CLOCK_ZONE`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_vars(std::env::var(CLOCK_ZONE_ENV).ok())
+    }
+
+    /// The decision as a pure function, so it is testable without mutating the environment.
+    ///
+    /// An unset OR unrecognised value is [`ClockZone::Local`]: local is the documented default, and
+    /// a mistyped setting must not silently fall back to the very thing the operator was avoiding.
+    /// (The runner reports an unknown value by name; this stays total.)
+    #[must_use]
+    pub fn from_vars(value: Option<String>) -> Self {
+        value
+            .as_deref()
+            .and_then(Self::from_name)
+            .unwrap_or(Self::Local)
+    }
+}
+
+/// `HH:MM:SS` for an epoch second count shifted by `offset` — pure, so the arithmetic is testable
+/// without a timezone database or a clock. `rem_euclid` keeps a negative local offset (the Americas)
+/// on the correct day rather than wrapping to the previous one.
+fn hms(secs: i64) -> String {
+    let day = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", day / 3_600, (day / 60) % 60, day % 60)
+}
+
+/// The display clock for an epoch second count, in `zone` (#758).
+///
+/// `offset` is the LOCAL zone's offset at that instant, injected so the local arm is testable
+/// without touching the process environment; the live caller passes [`local_offset_secs`].
+#[must_use]
+fn clock_at(secs: u64, zone: ClockZone, offset: fn(u64) -> Option<i64>) -> String {
+    match zone {
+        ClockZone::Utc => format!("{}Z", hms(secs as i64)),
+        ClockZone::Local => {
+            // A host with no readable zone database still has to draw SOMETHING. Falling back to
+            // UTC keeps the clock truthful and merely un-suffixed, rather than blank.
+            let shift = offset(secs).unwrap_or(0);
+            hms(secs as i64 + shift)
+        }
+    }
+}
+
+/// The local zone's offset from UTC at `secs`, in seconds east (#758).
+///
+/// Only the C library knows this: `TZ` and `/etc/localtime` are its inputs, and the offset CHANGES
+/// twice a year. Reimplementing it from `TZ` would be wrong for half the year, so `localtime_r`
+/// is asked for the offset *at that instant* — which is exactly what DST requires.
+///
+/// `None` when the zone is unreadable, so the caller can degrade rather than draw a wrong hour.
+fn local_offset_secs(secs: u64) -> Option<i64> {
+    // SAFETY: `localtime_r` takes a pointer to an initialised `tm` it fills in, and writes nothing
+    // outside it. Both arguments outlive the call, and the return value is checked for null before
+    // `tm` is read -- so no uninitialised read and no dangling pointer.
+    unsafe {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        Some(tm.tm_gmtoff as i64)
+    }
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
@@ -8089,7 +8225,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
                 // `operator@jack ❯ ` command shape it has always drawn.
                 if theme.is_irc() {
-                    let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
+                    let clock = header_clock(
+                        std::env::var(CLOCK_ENV).ok().as_deref(),
+                        *self.clock_zone.lock().unwrap(),
+                    );
                     let nick = self.nick.lock().unwrap().clone();
                     let stamp_style = Style::default().fg(theme.resolve(Token::Timestamp));
                     let nick_style = Style::default()
@@ -11705,19 +11844,25 @@ mod tests {
             .strip_prefix(&format!("{JACK_LABEL} "))
             .unwrap_or_else(|| panic!("`{JACK_LABEL} ` must lead the header, got {head:?}"));
         let bytes = clock.as_bytes();
+        // #758: the DEFAULT zone is LOCAL, so the header is `HH:MM:SS` with no `Z` -- the suffix
+        // is what used to claim UTC. The `Z` form is asserted by the zone test below.
         assert!(
-            bytes.len() == 9
-                && bytes[8] == b'Z'
+            bytes.len() == 8
                 && bytes[2] == b':'
                 && bytes[5] == b':'
                 && bytes[..2].iter().all(u8::is_ascii_digit)
                 && bytes[3..5].iter().all(u8::is_ascii_digit)
                 && bytes[6..8].iter().all(u8::is_ascii_digit),
-            "the header carries HH:MM:SSZ, got {clock:?}: \n{screen}"
+            "the header carries HH:MM:SS (local), got {clock:?}: \n{screen}"
         );
         // The live clock is the one nondeterministic cell in the grid; the capture harness pins
         // it, so this asserts the pin is honoured verbatim rather than re-formatted.
-        assert_eq!(header_clock(Some("00:00:00Z")), "00:00:00Z");
+        assert_eq!(header_clock(Some("00:00:00Z"), ClockZone::Utc), "00:00:00Z");
+        // #758: a pin is honoured verbatim in either zone -- the capture harness owns the bytes.
+        assert_eq!(
+            header_clock(Some("00:00:00Z"), ClockZone::Local),
+            "00:00:00Z"
+        );
         // The elapsed pin is the second nondeterministic cell (the spinner frame steps every
         // 120 ms): a valid pin is honoured, an absent or malformed one leaves the live clock in
         // charge rather than silently drawing step 0.
@@ -15733,6 +15878,88 @@ mod tests {
             full.iter().filter(|r| r.starts_with("line ")).count(),
             20,
             "the ctrl+o view is never capped: {full:?}"
+        );
+    }
+
+    /// #758: the display clock renders in the operator's LOCAL zone by default, so a stamp stops
+    /// disagreeing with `date(1)` in the same window. The arithmetic is pure -- the offset is
+    /// injected -- so this proves the SHIFT, not the host's zone database.
+    #[test]
+    fn the_display_clock_shifts_into_the_local_zone_and_suffixes_utc_only() {
+        // 2026-12-03T06:00:00Z (verified against Python's datetime, not by hand).
+        let secs = 1_796_277_600u64;
+        assert_eq!(clock_at(secs, ClockZone::Utc, |_| Some(7_200)), "06:00:00Z");
+        assert_eq!(
+            clock_at(secs, ClockZone::Local, |_| Some(7_200)),
+            "08:00:00",
+            "local time carries NO `Z`: it is not UTC, and the suffix is what said it was"
+        );
+        // A westward offset moves the hour back, not forward.
+        assert_eq!(
+            clock_at(secs, ClockZone::Local, |_| Some(-7_200)),
+            "04:00:00"
+        );
+        // 00:30 UTC at UTC-5 is 19:30 the PREVIOUS day -- `rem_euclid` keeps it legal.
+        assert_eq!(
+            clock_at(1_800, ClockZone::Local, |_| Some(-18_000)),
+            "19:30:00"
+        );
+        // An unreadable zone database degrades to UTC rather than drawing a blank clock.
+        assert_eq!(clock_at(secs, ClockZone::Local, |_| None), "06:00:00");
+        // An EMPTY pin means "not pinned", not "pin to nothing": a gate that must see the live
+        // clock disarms an inherited pin with `JACK_TUI_CLOCK=`, and a blank header would be a
+        // worse failure than the leak it was avoiding.
+        //
+        // Shape, not value: this reads the REAL clock, so asserting a particular string would be
+        // a test that passes at one instant a day. The claim is that an empty pin falls through to
+        // a well-formed stamp instead of returning the empty string.
+        for blank in ["", "   ", "\t"] {
+            let got = header_clock(Some(blank), ClockZone::Utc);
+            assert_ne!(
+                got, blank,
+                "an empty pin was returned verbatim, blanking every header in the grid"
+            );
+            assert_eq!(
+                got.len(),
+                9,
+                "an empty pin must still yield HH:MM:SSZ, got {got:?}"
+            );
+            assert!(
+                got.ends_with('Z'),
+                "the UTC arm keeps its suffix, got {got:?}"
+            );
+        }
+    }
+
+    /// #758: `ui.clock` / `JACK_TUI_CLOCK_ZONE` select the zone, and LOCAL is the default.
+    #[test]
+    fn the_clock_zone_defaults_to_local_and_accepts_utc() {
+        assert_eq!(ClockZone::default(), ClockZone::Local);
+        // Unset and unrecognised both land on local: local is the documented default, and a typo
+        // must not silently hand back the UTC behaviour the operator was trying to leave.
+        assert_eq!(ClockZone::from_vars(None), ClockZone::Local);
+        assert_eq!(ClockZone::from_vars(Some(String::new())), ClockZone::Local);
+        assert_eq!(
+            ClockZone::from_vars(Some("nonsense".into())),
+            ClockZone::Local
+        );
+        assert_eq!(ClockZone::from_vars(Some("utc".into())), ClockZone::Utc);
+        // Case and surrounding whitespace are not the operator's problem.
+        assert_eq!(ClockZone::from_vars(Some(" UTC ".into())), ClockZone::Utc);
+        assert_eq!(ClockZone::from_vars(Some("Local".into())), ClockZone::Local);
+        assert_eq!(ClockZone::from_name("utc"), Some(ClockZone::Utc));
+        assert_eq!(ClockZone::from_name("bogus"), None);
+    }
+
+    /// #758: the host's own offset comes from the C library, which is the only thing that knows
+    /// `TZ` and the DST rules. This asserts a SANE RANGE, not a particular zone -- the job's zone
+    /// is not this test's business, and pinning one would fail on another host.
+    #[test]
+    fn the_local_offset_is_a_plausible_seconds_east() {
+        let offset = local_offset_secs(1_796_277_600).expect("a Linux host has a readable zone");
+        assert!(
+            (-18 * 3_600..=18 * 3_600).contains(&offset),
+            "an offset outside +/-18h is not a time zone: {offset}"
         );
     }
 }

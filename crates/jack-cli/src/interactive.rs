@@ -1677,6 +1677,19 @@ pub async fn run_interactive(
             configured_nick.as_deref(),
             username.as_deref(),
         ));
+        // #758: the zone the DISPLAY clock renders in -- `ui.clock = local|utc`, else the
+        // `JACK_TUI_CLOCK_ZONE` env, else LOCAL (the operator's own zone, which is what they
+        // expected all along; the hard-coded UTC read as a bug). Resolved here, once, so the
+        // renderer never reads the environment itself and a pinned frame stays deterministic.
+        let clock_setting = crate::session_facts::resolved_setting(&settings_layers, "ui.clock")
+            .and_then(|v| v.as_str().map(str::to_string));
+        ui.set_clock_zone(match clock_setting.as_deref() {
+            Some(name) => jack_tui::ClockZone::from_name(name).unwrap_or_else(|| {
+                eprintln!("error: unknown ui.clock {name:?} (want local or utc)");
+                std::process::exit(1);
+            }),
+            None => jack_tui::ClockZone::from_env(),
+        });
         // #737: the session label is set once the session and its history exist (below) -- at
         // this point neither is open, so the recorded title and the first-ask fallback are not
         // readable yet and naming the session here would pin it to the launch flag forever.

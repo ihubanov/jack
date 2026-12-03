@@ -39,6 +39,11 @@ crossterm = { version = "0.28", optional = true, features = ["use-dev-tty"] }
 # rustc 1.88, while instability 0.3.10 (rustc 1.64) resolves darling 0.20.x (rustc 1.56)
 # instead. Same constraint-not-code-dep shape as the root icu pins (#111).
 instability = { version = ">=0.3, <0.3.11", optional = true }
+# #758: the display clock renders in the operator's LOCAL zone by default, and only the C library
+# knows which zone that is (`TZ` / `/etc/localtime`, DST included). Parsing `TZ` and applying a
+# fixed offset would be wrong twice a year. Optional behind `tui`, like ratatui/crossterm above:
+# the headless renderer never draws a clock, so the default build gains no dependency.
+libc = { version = "0.2", optional = true }
 
 # The herdr pane producer server (§87), behind the `herdr` feature (off by default): the M6
 # bridge publishes this session's `UiEvent`s as `herdr-agent-stream/1` frames. [#88]
@@ -55,6 +60,6 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # selected nothing and misdescribed the build. `tui` and `herdr` stay opt-in (#431).
 # Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
 # (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
-tui = ["dep:ratatui", "dep:crossterm", "dep:instability"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:instability", "dep:libc"]
 # The herdr pane bridge (#88): publish this session's `UiEvent`s as herdr frames (plan §7-M6).
 herdr = ["dep:jack-herdr"]

@@ -17122,3 +17122,171 @@ fn gate131_irc_bar_keeps_a_live_activity_field_while_the_turn_runs() {
     );
     sess.quit();
 }
+
+/// GATE 136 (#758) — the display clock renders in the operator's LOCAL zone by default, and
+/// `ui.clock = utc` opts back out.
+///
+/// The operator's report was "the time stamp is not in my local time": the clock was hard-coded UTC
+/// (`secs % 86400` + `Z`) and their zone is EET, so every stamp read two hours off.
+///
+/// Determinism: the INSTANT is pinned (`JACK_TUI_EPOCH`) as well as the zone, because the zone
+/// arithmetic only has something to prove when the input is fixed. `JACK_TUI_CLOCK` is deliberately
+/// left unset — pinning the rendered STRING would satisfy both legs and prove nothing about the
+/// zone, which is the one thing this gate exists to check. 1796277600 is 2026-12-03T06:00:00Z, so
+/// Europe/Sofia (UTC+2, verified against the tz database, not by hand) is 08:00 that morning.
+///
+/// Both surfaces the issue names are asserted: an irc transcript line stamp AND the irc status-bar
+/// clock field. The `Z`-suffix half is the default theme's `[jack]` header, since `irc::hhmm`
+/// truncates to five characters and could never show a suffix.
+///
+/// Ordinal 136, not 133: #757's MR (!1922) is still open and claims 133-135 in this same file.
+/// Re-number on rebase once that lands.
+#[test]
+fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
+    let _serial = pty_lock();
+    const LOCAL_HHMM: &str = "08:00";
+    const UTC_HHMM: &str = "06:00";
+    const REPLY_758: &str = "T758_CLOCK_REPLY";
+
+    // --- leg 1: the DEFAULT is local, on both irc surfaces --------------------------------
+    let base = serve_sse("UNUSED_758_A");
+    let home = private_home("758-local");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[
+            ("JACK_THEME", "irc"),
+            ("USER", "zoe"),
+            ("NO_COLOR", ""),
+            ("TZ", "Europe/Sofia"),
+            ("JACK_TUI_EPOCH", "1796277600"),
+            // Disarm any inherited pin: this gate must see the LIVE clock, and an empty value now
+            // means "unpinned" rather than "pin to nothing" (a pinned string would satisfy both
+            // legs and prove nothing about the zone).
+            ("JACK_TUI_CLOCK", ""),
+        ],
+        true,
+        None,
+    );
+    // The irc composer lead is `[zoe] > `, not `❯`, so the default boot wait cannot be used.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the irc prompt never appeared under JACK_THEME=irc; grid:\n{}",
+        sess.grid_text()
+    );
+    // A typed turn stamps a transcript line AND paints the bar, so one submission exercises both.
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r"); // submit
+    let local_ok = sess.wait_until(|s| {
+        let grid = s.grid_text();
+        grid.contains(&format!("[{LOCAL_HHMM}]"))
+    });
+    let grid = sess.grid_text();
+    assert!(
+        local_ok,
+        "no `[{LOCAL_HHMM}]` stamp: the default clock is still UTC, which is exactly the #758 \
+         report (two hours off in EET).\ngrid:\n{grid}"
+    );
+    // The counter-assert: the UTC hour must NOT be there, or this proves nothing at all about the
+    // zone -- a bare `[08:00]` could be a coincidence, `[06:00]` beside it could not.
+    assert!(
+        !grid.contains(&format!("[{UTC_HHMM}]")),
+        "the grid shows the UTC hour too, so the local stamp proves nothing: \n{grid}"
+    );
+    sess.quit();
+
+    // --- leg 2: `ui.clock = utc` puts the UTC hour back -----------------------------------
+    let base = serve_sse("UNUSED_758_B");
+    let home = private_home("758-utc");
+    std::fs::write(home.join("settings.json"), r#"{"ui":{"clock":"utc"}}"#)
+        .expect("write the user settings layer");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[
+            ("JACK_THEME", "irc"),
+            ("USER", "zoe"),
+            ("NO_COLOR", ""),
+            ("TZ", "Europe/Sofia"),
+            ("JACK_TUI_EPOCH", "1796277600"),
+            // Disarm any inherited pin: this gate must see the LIVE clock, and an empty value now
+            // means "unpinned" rather than "pin to nothing" (a pinned string would satisfy both
+            // legs and prove nothing about the zone).
+            ("JACK_TUI_CLOCK", ""),
+        ],
+        true,
+        None,
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the irc prompt never appeared on the utc leg; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r");
+    let utc_ok = sess.wait_until(|s| s.grid_text().contains(&format!("[{UTC_HHMM}]")));
+    let grid = sess.grid_text();
+    assert!(
+        utc_ok,
+        "`ui.clock = utc` did not restore the UTC hour `[{UTC_HHMM}]`, so the setting is inert: \
+         \ngrid:\n{grid}"
+    );
+    assert!(
+        !grid.contains(&format!("[{LOCAL_HHMM}]")),
+        "the local hour is still drawn under `ui.clock = utc`, so the setting did not take: \
+         \n{grid}"
+    );
+    sess.quit();
+
+    // --- leg 3: the UTC path still carries its `Z`, on the default theme's reply header ----
+    // `irc::hhmm` truncates to five characters, so only the default theme can show the suffix.
+    let base = serve_sse(REPLY_758);
+    let home = private_home("758-z");
+    std::fs::write(home.join("settings.json"), r#"{"ui":{"clock":"utc"}}"#)
+        .expect("write the user settings layer");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[
+            ("NO_COLOR", ""),
+            ("TZ", "Europe/Sofia"),
+            ("JACK_TUI_EPOCH", "1796277600"),
+            // Disarm any inherited pin: this gate must see the LIVE clock, and an empty value now
+            // means "unpinned" rather than "pin to nothing" (a pinned string would satisfy both
+            // legs and prove nothing about the zone).
+            ("JACK_TUI_CLOCK", ""),
+        ],
+        true,
+        None,
+    );
+    // The default theme's composer prompt is `❯`; without a submitted turn no reply is ever
+    // requested, so the header this leg is about would never be drawn.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("\u{276f}")),
+        "the default composer prompt never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(REPLY_758)),
+        "the stubbed reply never landed on the default theme; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains(&format!("{UTC_HHMM}:00Z")),
+        "the utc reply header dropped its `Z` suffix, which is what marks the stamp as UTC: \
+         \n{grid}"
+    );
+    sess.quit();
+}

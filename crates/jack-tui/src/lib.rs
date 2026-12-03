@@ -86,6 +86,10 @@ pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
 pub use tool_render::{Tone, ToolKind, ToolRow};
+// #758: which zone the display clock renders in. Exported so the runner can resolve `ui.clock`
+// once at launch, exactly as it resolves the theme, instead of the renderer reading env per frame.
+#[cfg(feature = "tui")]
+pub use tui::ClockZone;
 // The ratatui backend bound `TuiUi<B>` is generic over, re-exported so a downstream driver
 // (jack-cli's interactive loop) can name it without taking its own ratatui dependency.
 #[cfg(feature = "tui")]
