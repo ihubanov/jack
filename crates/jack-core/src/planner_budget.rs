@@ -298,7 +298,7 @@ impl ReplanBudget {
     /// wire, because it is a statement ABOUT the turn — folded in as text it would become one more
     /// thing for the model to read and act on.
     pub(crate) fn line(&self, subtasks: u32) -> String {
-        format!("planner: {} re-plans, {subtasks} subtasks", self.spent)
+        format!("planner: {} re-plans, {subtasks} subtasks", self.spent())
     }
 
     /// Whether the stall latch has tripped: the pool must stop spawning for this ask.

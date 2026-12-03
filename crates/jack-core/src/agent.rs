@@ -8460,14 +8460,11 @@ impl Agent {
         // rows) rather than on the trigger or the model's words. The replay is the one the planner
         // needs anyway; a failed one skips the check rather than refusing, because a planner with
         // no graph declines a line later regardless.
-        let fingerprint = match self
+        let fingerprint = self
             .graph_journal
             .as_ref()
             .and_then(|journal| journal.replay().ok())
-        {
-            Some(graph) => Some(crate::planner_budget::inputs_fingerprint(&graph)),
-            None => None,
-        };
+            .map(|graph| crate::planner_budget::inputs_fingerprint(&graph));
         if let Some(fingerprint) = fingerprint {
             if !replan.inputs_changed(fingerprint) {
                 return;
