@@ -263,7 +263,7 @@ fn asks_for_deliverable(text_words: &[String]) -> bool {
 /// Whether `word` is an **ordered** implementation verb: the bare stem ("fix it") or its `-ing`
 /// form ("fixing the pty test"). The inflections are left to [`verb_matches`], so a passive
 /// "implemented" cannot outrank the read verb that a "find where …" brief actually asks for.
-fn ordered_verb_matches(word: &str, stems: &[&str]) -> bool {
+pub(crate) fn ordered_verb_matches(word: &str, stems: &[&str]) -> bool {
     stems
         .iter()
         .any(|stem| word == *stem || word.strip_prefix(*stem).is_some_and(|rest| rest == "ing"))
@@ -712,7 +712,7 @@ pub fn explicit_self_doing(text: &str) -> bool {
 }
 
 /// Split into lowercase alphanumeric words, treating every non-alphanumeric as a separator.
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !(c.is_alphanumeric() || c == '-'))
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)

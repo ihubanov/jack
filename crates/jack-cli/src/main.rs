@@ -2679,7 +2679,14 @@ async fn invoke_tool(
     // exercises the real path (the body comes back in the result) rather than a harness copy.
     let discovered = Arc::new(skills::discovered(&config_home(), &cwd, plugin_dirs));
     if !discovered.is_empty() {
-        set.register(Arc::new(skills::SkillTool::new(discovered)));
+        // #744: armed with this session's agent roster, so `--invoke-tool Skill` with an agent's
+        // name answers "that is an agent; use the Agent tool" — the same wording a live turn gets,
+        // which is what makes the redirect observable without a model.
+        let roster = plugin_cmd::plugin_agent_definitions(plugin_dirs);
+        set.register(Arc::new(skills::SkillTool::with_agent_names(
+            discovered,
+            skills::agent_names(&roster),
+        )));
     }
     // #626: the shipped `Schedule` register (a live launch and the dump both do it), so
     // `--invoke-tool Schedule` drives the real tool and its durable store rather than a copy.

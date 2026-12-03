@@ -3473,9 +3473,20 @@ async fn prepare(
     // model needs a way to load a body on demand. Registered before the final `disallow` below,
     // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
     // catalog is empty too, so there is nothing to invoke.
+    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
+    // resolves to that agent's own body and tools. Empty without the flag. Declared HERE, ahead of
+    // the `Skill` tool, because #744's misname redirect needs this session's real roster: a `Skill`
+    // call naming an agent must say so, and the roster is the only place that knows the names.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     let discovered = Arc::new(crate::skills::discovered(&config_home, &cwd, plugin_dirs));
     if !discovered.is_empty() {
-        set.register(Arc::new(crate::skills::SkillTool::new(discovered)));
+        set.register(Arc::new(crate::skills::SkillTool::with_agent_names(
+            // `discovered` is still needed below, at the `Agent` factory, for #744's mirror
+            // redirect (an `Agent` call naming a skill). Cloned rather than re-discovered so the
+            // catalog the tool resolves against and the names the redirect knows are one set.
+            Arc::clone(&discovered),
+            crate::skills::agent_names(&plugin_agents),
+        )));
     }
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
@@ -3862,9 +3873,6 @@ async fn prepare(
     // still emits one line.
     let dense_exit = Arc::new(jack_core::dynmem::DenseExitLine::default());
     let dense_exit_store = dynmem.clone();
-    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
-    // resolves to that agent's own body and tools. Empty without the flag.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
     // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -3904,6 +3912,9 @@ async fn prepare(
         // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
         // body/tools through the child factory.
         plugin_agents,
+        // #744: the skill catalog names, so an `Agent` call naming a skill is redirected to the
+        // `Skill` tool rather than refused as an unknown agent type.
+        crate::skills::skill_names(&discovered),
         // #420: the same registry the `SendMessage` runner above holds — a named spawn is
         // continuable, and a name never silently resumes one.
         Some(Arc::clone(&spawned)),

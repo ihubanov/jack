@@ -1348,7 +1348,18 @@ pub async fn run_interactive(
     // session that removes `Skill` still loses it (#348 ordering rule).
     let discovered = Arc::new(crate::skills::discovered(&config_home, &cwd, plugin_dirs));
     if !discovered.is_empty() {
-        set.register(Arc::new(crate::skills::SkillTool::new(discovered)));
+        // #744: the `Skill` tool is armed with this session's agent roster, so a `Skill` call naming
+        // an agent answers "that is an agent; use the Agent tool" instead of a bare "no skill
+        // named". The roster is resolved here rather than reused from the `Agent` wiring below,
+        // which runs later in this function.
+        let roster = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+        set.register(Arc::new(crate::skills::SkillTool::with_agent_names(
+            // `discovered` is still needed below, at the `Agent` factory, for #744's mirror
+            // redirect (an `Agent` call naming a skill). Cloned rather than re-discovered so the
+            // catalog the tool resolves against and the names the redirect knows are one set.
+            Arc::clone(&discovered),
+            crate::skills::agent_names(&roster),
+        )));
     }
 
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
@@ -1935,6 +1946,9 @@ pub async fn run_interactive(
         // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
         // body/tools through the child factory. The reminder below re-derives the same list.
         plugin_agents,
+        // #744: the skill catalog names, so an `Agent` call naming a skill is redirected to the
+        // `Skill` tool rather than refused as an unknown agent type.
+        crate::skills::skill_names(&discovered),
         // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
         // `Agent` tool spawned is continuable from this surface too (#341).
         Some(Arc::clone(&spawned)),

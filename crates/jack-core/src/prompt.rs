@@ -131,6 +131,7 @@ mod mcp_instructions;
 mod memory;
 mod memory_discipline;
 mod output_style;
+mod roster_first;
 mod scratchpad;
 mod summarize_reminder;
 
@@ -201,6 +202,13 @@ pub fn registry() -> Vec<Section> {
             name: "operating_discipline",
             side: Side::Static,
             render: operating_discipline,
+        },
+        // #744: the roster-first rule. Static, because it holds for every session: scan the listed
+        // skills and agent types before improvising a procedure or delegating a task.
+        Section {
+            name: "roster_first",
+            side: Side::Static,
+            render: |_facts| roster_first::render().to_string(),
         },
         // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
         // Order follows the spec's assembly (§1): # Session-specific guidance, then MEMORY, then
@@ -850,8 +858,9 @@ mod tests {
 
     /// THE GOLDEN TEST. The assembled bytes equal the operator's document **with the voice rename
     /// applied**: each §2 section is its fence byte-for-byte except the stand-ins, in the spec's
-    /// assembly order (§1) — the document's eight static sections plus Jack's own two overlays
-    /// (`self_description`, `operating_discipline`), then the §2.9 `# Session-specific guidance`
+    /// assembly order (§1) — the document's eight static sections plus Jack's own three overlays
+    /// (`self_description`, `operating_discipline`, `roster_first`), then the §2.9
+    /// `# Session-specific guidance`
     /// section, then the `# Environment` block, then the always-on `# Language` anchor (P-14, #515),
     /// then the always-on §2.12 summarize reminder (P-19). Every fence-derived part of `want` is READ
     /// from the document, so the two can never drift; Jack's own overlays and the language anchor are
@@ -868,6 +877,9 @@ mod tests {
             .collect();
         statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
         statics.push(SPEC_OPERATING_DISCIPLINE.to_string()); // #391, the always-on overlay
+        // #744: the roster-first rule is Jack's own static section, registered immediately after
+        // the overlay — the last of the always-on half, still above the dynamic boundary.
+        statics.push(apply_voice(roster_first::SPEC_ROSTER_FIRST));
 
         // P-14 (#515): the language anchor is ALWAYS on. It is Jack's own one-line prose, not a
         // doc fence, so the golden expectation pins its exact bytes rather than reading them back.
