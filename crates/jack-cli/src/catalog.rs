@@ -651,6 +651,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// The recency store round-trips: what `record_skill_use` writes is what `recent_skills` reads
+    /// back, newest first, and a re-use moves a name back to the front rather than duplicating it.
+    ///
+    /// Without this the ranking's middle key is only ever exercised against a hand-built `&[]` or
+    /// literal vec, so a store that wrote the wrong shape — or a reader that inverted the order —
+    /// would leave every other test green while the ranking silently degraded to "nothing recent".
+    #[test]
+    fn the_usage_store_round_trips_newest_first_and_dedupes() {
+        let home = scratch("usage");
+        // A cold store ranks nothing, which is the pre-#762 behaviour for a fresh machine.
+        assert!(recent_skills(&home).is_empty());
+
+        record_skill_use(&home, "alpha");
+        record_skill_use(&home, "beta");
+        assert_eq!(recent_skills(&home), vec!["beta", "alpha"]);
+
+        // Re-use must MOVE `alpha`, not append a second copy and not leave it last.
+        record_skill_use(&home, "alpha");
+        assert_eq!(recent_skills(&home), vec!["alpha", "beta"]);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The store is bounded: more uses than [`RECENT_KEEP`] retains the newest and drops the rest,
+    /// so the file cannot grow without limit on a long-lived config home.
+    #[test]
+    fn the_usage_store_is_bounded_to_the_newest() {
+        let home = scratch("usage-bound");
+        for index in 0..(RECENT_KEEP + 5) {
+            record_skill_use(&home, &format!("s{index:03}"));
+        }
+        let kept = recent_skills(&home);
+        assert_eq!(kept.len(), RECENT_KEEP);
+        // The newest survives; the two oldest are gone.
+        assert_eq!(kept[0], format!("s{:03}", RECENT_KEEP + 4));
+        assert!(!kept.contains(&"s000".to_string()));
+        assert!(!kept.contains(&"s001".to_string()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The issue's ranking, in one assertion: a project skill outranks a user skill, and a
     /// recently-used user skill outranks one with no history.
     #[test]
