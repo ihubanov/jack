@@ -1824,6 +1824,10 @@
         },
         {
           "name": "JACK_PERMISSION_MODE",
+          "path": "crates/jack-cli/src/peer.rs"
+        },
+        {
+          "name": "JACK_PERMISSION_MODE",
           "path": "crates/jack-core/src/session.rs"
         },
         {
