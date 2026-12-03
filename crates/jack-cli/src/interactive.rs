@@ -2237,9 +2237,12 @@ pub async fn run_interactive(
 
     // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
     // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
-    // attribution as live ones. The whole history is shown — the issue leaves "all or a tail"
-    // open, and "all" is what `--continue` implies.
-    emit_messages(&*ui, &history, 0).await;
+    // attribution as live ones.
+    //
+    // #753: only the TAIL is painted. A 32 MB transcript is tens of thousands of messages, and
+    // painting all of them made resume slow enough to look hung. `history` is untouched and the
+    // next turn is built from all of it, so this bounds the screen, not the context.
+    replay_restored(&*ui, &history, 0).await;
 
     // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph, exactly as the
     // `-p` and held drivers do. Pushed AFTER the restored history is rendered for the same reason
@@ -4969,6 +4972,36 @@ async fn resume_into<U: Ui>(
 ) -> Option<(Arc<Mutex<Session>>, Vec<Message>)> {
     let opened = match store.resume(id) {
         Ok(session) => session,
+        // #753: the store's per-session lock refused. Name the HOLDER when the lock file knows it,
+        // because "in use" without a pid leaves the operator with nothing to act on — they cannot
+        // tell their own other window from a stranded process. The suggestion is the two actions
+        // that actually resolve it, and `fork` is offered because switching into a copy is often
+        // what they wanted anyway.
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            let who = store
+                .holder_of(id)
+                .map(|holder| format!("pid {} (started {})", holder.pid, holder.since_hhmm()));
+            // Name the session the way the picker row does: its recorded title, else the short
+            // id. Read straight from the store so a title set by `/rename` is what the operator
+            // recognises, and fall back to the short id when nothing named it.
+            let shown = store
+                .read_custom_title(id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| short_id(id).to_string());
+            let detail = who.map_or_else(
+                || "is open in another process".to_string(),
+                |who| format!("is open in {who}"),
+            );
+            ui.emit(UiEvent::Notice {
+                level: jack_tui::NoticeLevel::Warn,
+                message: format!(
+                    "\"{shown}\" {detail}; attach to that window, or fork to continue in a copy"
+                ),
+            })
+            .await;
+            return None;
+        }
         Err(err) => {
             ui.emit(UiEvent::Error {
                 message: format!("could not resume {id}: {err}"),
@@ -4987,10 +5020,11 @@ async fn resume_into<U: Ui>(
             return None;
         }
     };
-    // #149: the restored turns are rendered by the SAME `emit_messages` a `--continue` uses, so a
-    // switched-to session carries the attribution a live one does and the model cannot fake it by
-    // quoting. Emitted before the notice so the notice lands under the history it describes.
-    emit_messages(ui, &history, 0).await;
+    // #149: the restored turns are rendered by the SAME `replay_restored` a `--continue` uses, so
+    // a switched-to session carries the attribution a live one does and the model cannot fake it
+    // by quoting. Emitted before the notice so the notice lands under the history it describes.
+    // #753: the tail only, for the same bounded-paint reason as start-up.
+    replay_restored(ui, &history, 0).await;
     // Name BOTH sides, never the raw id: `notice::shorten` replaces a uuid with `<id>` (that is
     // the documented one-row form), so an id-only notice would render as `resumed <id> … left
     // <id>` — which is exactly the "which session am I in?" question §6.4 says it must answer.
@@ -5090,6 +5124,46 @@ fn current_session_label(session: Option<&Arc<Mutex<Session>>>, plan_id: &str) -
     match guard.custom_title() {
         Ok(Some(name)) => format!("{name} ({})", short_id(guard.id())),
         Ok(None) | Err(_) => short_id(guard.id()).to_string(),
+    }
+}
+
+/// #753: how many restored messages a resume PAINTS.
+///
+/// The reported sessions are 9.5 MB and 32 MB — tens of thousands of messages. Painting every one
+/// paid the whole markdown cost before the operator could type a character, which is the "resume
+/// takes forever" half of the issue.
+///
+/// This bounds the VIEW only. The model-facing history is the full `Vec<Message>` the store hands
+/// back, so restoring context never depends on painting the past — the issue says so explicitly,
+/// and that separation is why a bounded paint is safe rather than lossy.
+const RESUME_TAIL_MESSAGES: usize = 40;
+
+/// Replay the TAIL of a restored transcript (#753), and say how much was held back.
+///
+/// The cut lands on a **user** message boundary wherever the tail holds one, so a replayed
+/// assistant reply is never shown without the prompt that opened it: cutting mid-turn would paint a
+/// tool result whose call is off the top of the view. When the tail holds no user message at all
+/// (a short transcript, or one ending in a run of assistant turns) the plain cut is used — still
+/// correct, just less tidy.
+async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
+    let cut = history.len().saturating_sub(RESUME_TAIL_MESSAGES);
+    let start = if cut == 0 {
+        0
+    } else {
+        history[cut..]
+            .iter()
+            .position(|m| m.role == Role::User)
+            .map_or(cut, |offset| cut + offset)
+    };
+    emit_messages(ui, &history[start..], turn).await;
+    if start > 0 {
+        // The count is what was NOT painted, and the second half is the fact that keeps it from
+        // reading as data loss: the model still has every one of them.
+        ui.emit(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Info,
+            message: format!("{start} earlier messages not shown — kept on disk, still in context"),
+        })
+        .await;
     }
 }
 

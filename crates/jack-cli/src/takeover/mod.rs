@@ -848,6 +848,10 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
             first_ts: probe.first_ts.clone(),
             last_ts: probe.last_ts.clone(),
             imported: session::held_under(&home, &probe.id).is_some(),
+            // #753: an import row is a transcript in ANOTHER install's tree, so no process of
+            // ours can hold it. The marker is a fact about THIS store's sessions, and asserting
+            // `None` here is stating that, not omitting it.
+            in_use: None,
         });
     }
     Ok(rows)
@@ -896,10 +900,21 @@ pub fn resume_rows(
             id: probe.id.clone(),
             // Whole, as in `picker_rows`: the render elides to the column, and the detail view
             // prints and the filter matches on this same field.
-            name: probe
-                .name
-                .as_deref()
-                .map_or_else(|| "-".to_string(), str::to_string),
+            // #753: a transcript with no records (or no bytes) has nothing to resume, and the
+            // bare `-` it used to print read as a broken name rather than an empty session. It
+            // is LABELLED here rather than hidden: the file exists in the store, so hiding it
+            // would be the same silent omission this issue is about — the operator sees the
+            // session and sees why it is worth nothing.
+            name: probe.name.as_deref().map_or_else(
+                || {
+                    if probe.records == 0 || probe.size == 0 {
+                        "(empty session)".to_string()
+                    } else {
+                        "-".to_string()
+                    }
+                },
+                str::to_string,
+            ),
             // Every row here is the session's own store, so the cwd is the folder we are in. A
             // transcript that names a different one was resumed from elsewhere and is shown at
             // its own word rather than ours.
@@ -913,6 +928,12 @@ pub fn resume_rows(
             first_ts: probe.first_ts.clone(),
             last_ts: probe.last_ts.clone(),
             imported: false,
+            // #753: ask the LOCK, not a registry file — `holder_of` probes `flock` itself, so a
+            // pid left behind by a crashed process reads as free while a live holder reads as in
+            // use. Shown, never filtered: see `SessionRow::in_use`.
+            in_use: store
+                .holder_of(&probe.id)
+                .map(|holder| format!("pid {} ({})", holder.pid, holder.since_hhmm())),
         });
     }
     Ok(rows)

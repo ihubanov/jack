@@ -24,6 +24,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jack_provider::{ContentBlock, Message, Role};
@@ -85,6 +86,126 @@ pub fn project_slug(cwd: &Path) -> String {
     cwd.to_string_lossy().replace('/', "-")
 }
 
+/// An epoch-millisecond instant as `HH:MM` (UTC), for a lock holder's start time (#753).
+fn hhmm_from_ms(ms: u64) -> String {
+    let rem = (ms / 1000).rem_euclid(86_400);
+    format!("{:02}:{:02}", rem / 3600, (rem % 3600) / 60)
+}
+
+/// Who currently has a session open (#753): the pid, and when it took the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHolder {
+    /// The holding process.
+    pub pid: u32,
+    /// When it took the lock, epoch milliseconds.
+    pub since_ms: u64,
+}
+
+impl SessionHolder {
+    /// This process, as a holder entry.
+    fn this_process() -> Self {
+        Self {
+            pid: std::process::id(),
+            since_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        }
+    }
+
+    /// The instant the lock was taken, as `HH:MM` (UTC) — what the refusal and the picker row say
+    /// (`in use by pid 1234 (started 22:02)`).
+    #[must_use]
+    pub fn since_hhmm(&self) -> String {
+        hhmm_from_ms(self.since_ms)
+    }
+}
+
+/// One session's exclusive cross-process lock (#753).
+///
+/// `flock(2)` `LOCK_EX` on `<id>.lock` in the project dir, held for as long as the value lives.
+/// The kernel drops it when the descriptor closes — including under `SIGKILL` — so a crashed
+/// process never strands a lock a human has to delete by hand. That is the whole reason a lock
+/// FILE is the right instrument here rather than a pid record in a registry: a registry entry and
+/// a pid both outlive the process that wrote them, while a held lock cannot.
+///
+/// While holding it the owner writes `{pid, since}` into the file. Those bytes are what let a
+/// SECOND process answer **who** has the session open (`pid 1234, started 22:02`) instead of only
+/// failing — and what lets a `/resume` row say the same thing while the holder is still running.
+#[derive(Debug)]
+pub struct SessionLock {
+    #[cfg(unix)]
+    _file: File,
+    #[cfg(not(unix))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SessionLock {
+    /// Take the lock at `path` WITHOUT waiting. `holder` is written into the file while held, so a
+    /// later process can name the pid that is in the way.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] when a live process holds it — on every platform, so callers
+    /// test one `ErrorKind` rather than an errno.
+    fn try_acquire(path: &Path, holder: Option<&SessionHolder>) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            // SAFETY: `file` owns a valid fd for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "the session is open in another process",
+                    ));
+                }
+                return Err(err);
+            }
+            if let Some(holder) = holder {
+                // Only the holder writes, and only while holding, so a reader can never see a
+                // holder record written by a process that does not own the lock.
+                file.set_len(0)?;
+                file.write_all(
+                    json!({ "pid": holder.pid, "since": holder.since_ms })
+                        .to_string()
+                        .as_bytes(),
+                )?;
+                file.flush()?;
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            // No `flock(2)` here, so this serializes the opens THIS process makes and nothing more.
+            // Two independent processes on one transcript is a case this fallback cannot see; that
+            // limit is named here rather than silently skipped.
+            fn lock() -> &'static std::sync::Mutex<()> {
+                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                &LOCK
+            }
+            let _ = holder;
+            let guard = lock().try_lock().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the session is open in this process",
+                )
+            })?;
+            Ok(Self { _guard: guard })
+        }
+    }
+}
+
 /// The on-disk session store for one config home and one working directory.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -141,6 +262,95 @@ impl SessionStore {
     #[must_use]
     pub fn transcript_path(&self, id: &str) -> PathBuf {
         self.project_dir().join(format!("{id}.{TRANSCRIPT_EXT}"))
+    }
+
+    /// `<config-home>/projects/<slug>/<id>.lock` — this session's exclusive open lock (#753).
+    ///
+    /// Deliberately **not** `<id>.jsonl.lock`, for the same reason the report log is not
+    /// `<id>.reports.jsonl`: [`Self::latest_session_id`] treats every `*.jsonl` as a transcript.
+    #[must_use]
+    pub fn lock_path(&self, id: &str) -> PathBuf {
+        self.project_dir().join(format!("{id}.lock"))
+    }
+
+    /// Take this session's exclusive lock (#753), or fail with [`io::ErrorKind::WouldBlock`] when
+    /// another process holds it.
+    ///
+    /// The returned guard must be kept alive for as long as this process writes the transcript:
+    /// dropping it releases the lock.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] when the session is open elsewhere, or the underlying I/O
+    /// error from opening/locking the file.
+    pub fn lock_session(&self, id: &str) -> io::Result<SessionLock> {
+        SessionLock::try_acquire(&self.lock_path(id), Some(&SessionHolder::this_process()))
+    }
+
+    /// Read `id`'s recorded `/rename` title WITHOUT opening the transcript (#753).
+    ///
+    /// [`Session::custom_title`] answers the same question but needs an open handle, and opening
+    /// takes the session's lock — so a refusal message that named the holder through that path
+    /// would deadlock against the very lock it is reporting. This reads the file directly and
+    /// holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript exists but cannot be read; a missing one is `Ok(None)`.
+    pub fn read_custom_title(&self, id: &str) -> io::Result<Option<String>> {
+        let path = self.transcript_path(id);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut title = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(name) = value.get("customTitle").and_then(Value::as_str) {
+                if !name.trim().is_empty() {
+                    title = Some(name.to_string());
+                }
+            }
+        }
+        Ok(title)
+    }
+
+    /// Who holds this session's lock, if anyone (#753) — for a picker row or a refusal message.
+    ///
+    /// Answers by ASKING the lock rather than trusting the file's contents: a process that holds
+    /// the lock is the definition of "in use", and a stale file left by a dead holder is not. The
+    /// probe releases the lock immediately when it succeeds, so a listing never blocks a resume.
+    #[must_use]
+    pub fn holder_of(&self, id: &str) -> Option<SessionHolder> {
+        let path = self.lock_path(id);
+        // A session that was never opened under a lock has no lock file, and a listing must not
+        // CREATE one: probing is a read. A held session always has the file (its holder made it),
+        // so this skips only the case where there is provably nothing to hold.
+        if !path.is_file() {
+            return None;
+        }
+        match SessionLock::try_acquire(&path, None) {
+            // Nothing holds it: the file's bytes (if any) are a dead holder's leftovers.
+            Ok(_lock) => None,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                serde_json::from_str::<Value>(&fs::read_to_string(&path).ok()?)
+                    .ok()
+                    .and_then(|value| {
+                        Some(SessionHolder {
+                            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
+                            since_ms: value.get("since").and_then(Value::as_u64).unwrap_or(0),
+                        })
+                    })
+            }
+            Err(_) => None,
+        }
     }
 
     /// `<config-home>/projects/<slug>/<id>.reports.ndjson` — this session's durable
@@ -435,6 +645,12 @@ pub struct Session {
     /// into every assistant row written from it, so the transcript shows what actually served the
     /// turn (after any `/model` switch). `None` leaves the row without a `model`, as before.
     effective_model: Option<String>,
+    /// #753: this session's exclusive open lock, held for as long as this handle lives.
+    ///
+    /// Shared with [`Session::peer_writer`] clones by `Arc`: the peer writer is the SAME process
+    /// appending to the SAME transcript, so it must not try to take a second lock (which would
+    /// deadlock against itself) and must not drop the last one while the original still writes.
+    lock: Option<Arc<SessionLock>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -452,6 +668,11 @@ impl Session {
     fn open(store: SessionStore, id: &str, existing: Option<&str>) -> io::Result<Self> {
         let dir = store.project_dir();
         fs::create_dir_all(&dir)?;
+        // #753: take the session's EXCLUSIVE lock before a single record is read or appended. Two
+        // processes appending to one jsonl interleave their lines and garble the chain; the lock
+        // is what makes that impossible rather than merely unlikely. `WouldBlock` is the caller's
+        // cue to refuse (naming the holder) or to fork instead.
+        let lock = Some(Arc::new(store.lock_session(id)?));
         let path = store.transcript_path(id);
 
         let (last_uuid, last_assistant_uuid): (Option<String>, Option<String>) = match existing {
@@ -480,6 +701,7 @@ impl Session {
             git_branch,
             prompt_id: new_session_id(),
             effective_model: None,
+            lock,
         })
     }
 
@@ -638,6 +860,9 @@ impl Session {
             git_branch: self.git_branch.clone(),
             prompt_id: new_session_id(),
             effective_model: self.effective_model.clone(),
+            // #753: the peer writer is this SAME process on this SAME transcript, so it shares
+            // the one lock rather than taking a second (which would deadlock against ourselves).
+            lock: self.lock.clone(),
         })
     }
 
@@ -1622,6 +1847,118 @@ mod tests {
         .unwrap();
         assert_ne!(plan.id, existing, "fork gets a new id");
         assert_eq!(plan.resume_from.as_deref(), Some(existing.as_str()));
+        std::fs::remove_dir_all(&home).ok();
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-session-lock-{name}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The load-bearing property (#753): a second open of a HELD session fails with `WouldBlock`,
+    /// so the driver can tell "in use" from any other I/O error and refuse instead of appending.
+    #[test]
+    fn a_held_session_refuses_a_second_open() {
+        let home = scratch("held");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/held-cwd"));
+        let id = new_session_id();
+        let first = store.create(&id).expect("first open");
+        let err = store.resume(&id).expect_err("second open must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "got {err:?}");
+        drop(first);
+        // Dropping the handle releases the lock, so the session is openable again — the property
+        // that makes a crashed process harmless rather than a stranded lock file.
+        let again = store.resume(&id).expect("re-open after release");
+        drop(again);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A session another process holds reports WHO holds it, so the refusal can name a pid rather
+    /// than saying only "in use". Here the "other process" is a second lock taken directly, which
+    /// is the same kernel state a second process produces.
+    #[test]
+    fn the_holder_is_named_while_held_and_gone_once_released() {
+        let home = scratch("holder");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/holder-cwd"));
+        let id = new_session_id();
+        let held = store.create(&id).expect("open");
+        let holder = store
+            .holder_of(&id)
+            .expect("a held session names its holder");
+        assert_eq!(holder.pid, std::process::id());
+        assert!(!holder.since_hhmm().is_empty());
+        drop(held);
+        assert_eq!(store.holder_of(&id), None, "released is not in use");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A listing must not CREATE a lock file: probing an untouched session is a read, and a store
+    /// an operator has never opened must stay byte-identical after a `/resume` listing.
+    #[test]
+    fn probing_an_unheld_session_writes_nothing() {
+        let home = scratch("probe");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/probe-cwd"));
+        let id = new_session_id();
+        let lock = store.lock_path(&id);
+        assert_eq!(store.holder_of(&id), None);
+        assert!(!lock.exists(), "probing created {}", lock.display());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A stale lock FILE left by a dead holder is not "in use": the probe asks `flock`, not the
+    /// bytes, so the operator is never locked out by a corpse.
+    #[test]
+    fn a_stale_lock_file_is_not_a_holder() {
+        let home = scratch("stale");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/stale-cwd"));
+        let id = new_session_id();
+        std::fs::create_dir_all(store.project_dir()).unwrap();
+        std::fs::write(store.lock_path(&id), r#"{"pid":1,"since":0}"#).unwrap();
+        assert_eq!(store.holder_of(&id), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #753 item 4: the title is readable WITHOUT opening (and therefore locking) the transcript —
+    /// the property the refusal message depends on, since it runs while another process holds it.
+    #[test]
+    fn the_title_reads_without_taking_the_lock() {
+        let home = scratch("title");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/title-cwd"));
+        let id = new_session_id();
+        let mut session = store.create(&id).expect("open");
+        session.record_custom_title("pptp-fix").expect("rename");
+        // Another handle already stands in for the holder; reading the title must still work.
+        let _held = store.create(&new_session_id()).expect("second session");
+        assert_eq!(
+            store.read_custom_title(&id).unwrap().as_deref(),
+            Some("pptp-fix")
+        );
+        assert_eq!(store.read_custom_title(&new_session_id()).unwrap(), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// The picker's rows come from the store, so the empty case must be answerable without a
+    /// session file at all — a missing transcript is "no title", not an error.
+    #[test]
+    fn a_missing_transcript_has_no_title_and_no_holder() {
+        let home = scratch("missing");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/missing-cwd"));
+        let id = new_session_id();
+        assert_eq!(store.read_custom_title(&id).unwrap(), None);
+        assert_eq!(store.holder_of(&id), None);
         std::fs::remove_dir_all(&home).ok();
     }
 }
