@@ -249,11 +249,19 @@ pub(crate) fn recent_skills(config_home: &Path) -> Vec<String> {
 pub(crate) fn record_skill_use(config_home: &Path, name: &str) {
     let mut map = usage_map(config_home);
     map.remove(name);
-    let now = std::time::SystemTime::now()
+    // Milliseconds, not seconds: two skills used inside the same second would otherwise take the
+    // same stamp and fall back to the alphabetical tiebreak, silently turning "recently used" into
+    // "alphabetical" for the burst — which is exactly the case a session hits (a skill loaded,
+    // then another). Existing second-valued stamps still sort below any new millisecond one.
+    let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    map.insert(name.to_string(), json!(now));
+    // Strictly above every stamp already held, so even two writes in the same millisecond order
+    // correctly instead of tying.
+    let newest = map.values().filter_map(Value::as_u64).max().unwrap_or(0);
+    let stamp = u64::try_from(now_ms).unwrap_or(u64::MAX).max(newest + 1);
+    map.insert(name.to_string(), json!(stamp));
     // Drop the oldest when the store is over its bound; recency is the only property it records.
     if map.len() > RECENT_KEEP {
         let mut rows: Vec<(String, u64)> = map
@@ -713,7 +721,23 @@ pub(crate) mod tests {
             .iter()
             .map(|&i| set.skills()[i].name.as_str())
             .collect();
-        assert_eq!(names, vec!["proj", "u001", "u000"], "{names:?}");
+        // `discover_layers` also carries the bundled skills, so pin the RELATIVE order of the three
+        // this test wrote rather than the whole list: that ranking is the claim, and the bundles
+        // would otherwise have to be restated here every time one is added.
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or_else(|| panic!("{name} missing from {names:?}"))
+        };
+        assert!(
+            at("proj") < at("u001"),
+            "project must outrank recent: {names:?}"
+        );
+        assert!(
+            at("u001") < at("u000"),
+            "recent must outrank unused: {names:?}"
+        );
         for dir in [&user, &project, &managed] {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -893,22 +917,35 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn max_results_narrows_and_clamps() {
         let root = scratch("max-results");
-        write_many(&root, "s", 30);
+        write_many(&root, "s", 40);
+        // `TokenOverlap` skips a token more than 80% of the pool carries, and "Skill" is in every
+        // description — so it ranks nothing on its own. Stamp a MINORITY word (30 of 40) on the
+        // entries this test needs: 30 matches clears the 25 ceiling while staying under the 80%
+        // noise floor, which is what makes the clamp observable.
+        for index in 0..30 {
+            std::fs::write(
+                root.join(format!("s{index:03}"))
+                    .join(jack_skills::SKILL_FILE),
+                format!("---\nname: s{index:03}\ndescription: Alpha tally {index}.\n---\nbody\n"),
+            )
+            .unwrap();
+        }
         let set = Arc::new(jack_skills::discover_root(&root, SkillSource::User));
         let tool = FindSkills::new(set);
         let listed = |content: &str| content.lines().filter(|l| l.starts_with("- ")).count();
 
-        // Every description says "Skill number N", so the query matches all 30; narrowed to 3.
+        // Narrowed to 3 of the 30 `alpha` matches.
         let out = tool
-            .call(json!({ "query": "skill", "max_results": 3 }), &ctx())
+            .call(json!({ "query": "alpha", "max_results": 3 }), &ctx())
             .await;
         match out {
             Outcome::Ok { content, .. } => assert_eq!(listed(&content), 3, "{content}"),
             other => panic!("got {other:?}"),
         }
-        // Over the ceiling: clamped to MAX_MATCHES_CEILING, not 999.
+        // Over the ceiling: clamped to MAX_MATCHES_CEILING, not 999 — and 30 matches could have
+        // filled it, so the clamp is the only reason the count is 25.
         let out = tool
-            .call(json!({ "query": "skill", "max_results": 999 }), &ctx())
+            .call(json!({ "query": "alpha", "max_results": 999 }), &ctx())
             .await;
         match out {
             Outcome::Ok { content, .. } => {
