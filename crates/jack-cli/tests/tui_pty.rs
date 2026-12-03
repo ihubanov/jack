@@ -17724,6 +17724,7 @@ fn gate140_a_normal_exit_prints_the_resume_hint() {
         "the resume hint was emitted BEFORE the alternate screen was given back (hint at \
          {hint_at}, leave at {leave}) — it is wiped on teardown (#765)"
     );
+}
 
 /// GATE 141 (#740) — `alt+Enter` inserts a NEWLINE instead of submitting.
 ///
