@@ -6010,8 +6010,13 @@ impl<B: Backend> TuiUi<B> {
                         // the match, so the hints must leave room for them. Their width is measured
                         // from the row that actually carries them — building it with empty hints —
                         // rather than re-spelling their format here, so the two can never drift.
+                        // #617: the labels are part of what that row draws, so they are
+                        // measured too. Reserving only the counts left room for `1 monitor` and
+                        // then drew `1 monitor (POLL-CI-617)` over the hint text, pushing the
+                        // label past the edge — the very label the row exists to show.
                         let suffix = Row::idle("")
                             .with_monitors(monitors)
+                            .with_monitor_labels(monitor_labels.clone())
                             .with_background_tasks(background_tasks);
                         let reserved: usize = suffix
                             .segments()
