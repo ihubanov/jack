@@ -34,6 +34,8 @@
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
 use std::collections::HashMap;
+// #740: the probe message a clipboard/attachment read sends back from its worker.
+use crate::clipboard::ImageProbe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,6 +67,128 @@ const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis
 /// single very long line (minified JSON, a bundled URL) is just as unreadable in a one-row
 /// composer, so this second gate catches it. Anything multi-line, or longer than this, is "large".
 const PASTE_INLINE_MAX_CHARS: usize = 200;
+
+/// Rewrite every line break in a pasted payload to `\n` (#740).
+///
+/// A terminal that pastes CRLF, or a lone CR (old Mac line ends, some editors), hands the bytes
+/// through unchanged, and `str::lines` breaks on `\n` only — so a five-line CR-only paste counted
+/// as ONE line and the placeholder read `1 lines`. The stored blob is normalised as well as the
+/// count, so the rows the transcript later draws are the rows the count described.
+fn normalise_paste_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            // CRLF is ONE break, not two: consume the `\n` that follows a `\r`.
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// #740: how many lines of a stored blob the TRANSCRIPT shows before it truncates. A short paste
+/// is shown whole (the operator must be able to check what they sent); a long one shows a bounded
+/// head plus a count of what is hidden, so a 5 MB paste cannot scroll the turn off screen.
+const PASTE_PREVIEW_MAX_LINES: usize = 20;
+
+/// #740: how many CHARACTERS of the preview the transcript shows before truncating. A line bound
+/// alone is not a bound: a single-line paste (base64, a minified blob, one log line) has ONE line,
+/// passes the line gate whole, and floods the viewport until the turn's own attribution row scrolls
+/// off it — which reads as "no turn was rendered".
+const PASTE_PREVIEW_MAX_CHARS: usize = 400;
+
+/// How many lines a normalised paste holds — always at least one, so an empty paste is never
+/// announced as `0 lines`.
+fn paste_line_count(blob: &str) -> usize {
+    blob.lines().count().max(1)
+}
+
+/// A paste's size in the operator's own units (#740): `37 B`, `2.1 KB`, `1.3 MB`.
+fn paste_size_label(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    let n = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if n < KIB * KIB {
+        format!("{:.1} KB", n / KIB)
+    } else {
+        format!("{:.1} MB", n / (KIB * KIB))
+    }
+}
+
+/// One blob's transcript preview (#740): the whole text when it is short enough to read, else a
+/// bounded head and a count of the lines held back. The count is what makes the truncation honest —
+/// the operator can see that more was sent than is on screen.
+fn paste_preview(blob: &str) -> String {
+    let lines: Vec<&str> = blob.lines().collect();
+    if lines.len() <= PASTE_PREVIEW_MAX_LINES && blob.chars().count() <= PASTE_PREVIEW_MAX_CHARS {
+        return blob.to_string();
+    }
+    let head = lines
+        .iter()
+        .take(PASTE_PREVIEW_MAX_LINES)
+        .copied()
+        .collect::<Vec<&str>>()
+        .join("\n");
+    // Bound CHARACTERS as well as lines. A single-line 8000 B paste has ONE line, so the line gate
+    // passed it whole; it then flooded ~100 rows and scrolled the turn's own `operator@jack \u{276f} `
+    // attribution row out of the viewport, which reads as "no turn was rendered" (gate120).
+    let shown: String = head.chars().take(PASTE_PREVIEW_MAX_CHARS).collect();
+    let hidden_lines = lines.len().saturating_sub(PASTE_PREVIEW_MAX_LINES);
+    let hidden_chars = head.chars().count().saturating_sub(PASTE_PREVIEW_MAX_CHARS);
+    let trailer = match (hidden_lines, hidden_chars) {
+        (0, c) => format!("\u{2026} (+{c} more chars sent)"),
+        (l, 0) => format!("\u{2026} (+{l} more lines sent)"),
+        (l, c) => format!("\u{2026} (+{l} more lines, {c} more chars sent)"),
+    };
+    format!("{shown}\n{trailer}")
+}
+
+/// Expand every placeholder in `text` to a **bounded** preview for the TRANSCRIPT (#740).
+///
+/// This is deliberately NOT [`expand_pastes`]: that one restores the whole blob because the MODEL
+/// must receive the real content. The transcript shows the operator what they pasted in a size they
+/// can actually read, so the same placeholder resolves to [`paste_preview`] here. A dangling id is
+/// left verbatim, exactly as [`expand_pastes`] does, so a hand-edited placeholder is never a panic.
+fn expand_pastes_for_transcript(text: &str, store: &HashMap<u32, String>) -> String {
+    const PREFIX: &str = "[pasted #";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        match parse_paste_placeholder(tail) {
+            Some((id, len)) => {
+                match store.get(&id) {
+                    Some(blob) => out.push_str(&paste_preview(blob)),
+                    None => out.push_str(&tail[..len]), // dangling id: keep placeholder as typed
+                }
+                rest = &tail[len..];
+            }
+            None => {
+                out.push_str(PREFIX);
+                rest = &tail[PREFIX.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The composer placeholder a stored paste leaves behind (**T-15**, #740): the blob id, how many
+/// lines it holds and how big it is — the two figures the operator checks before sending.
+fn paste_placeholder(id: u32, blob: &str) -> String {
+    format!(
+        "[pasted #{id}: {} lines, {}] ",
+        paste_line_count(blob),
+        paste_size_label(blob.len())
+    )
+}
 
 /// #718: how long the input loop waits for a key before it re-checks the terminal.
 ///
@@ -400,8 +524,15 @@ fn run_shell(body: &str, cwd: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// Parse a placeholder at the start of `s`: `[pasted #<id>, <n> lines]`. Returns `(id, consumed
-/// bytes)` when the whole shape matches, else `None` (so the caller treats the text as ordinary).
+/// Parse a placeholder at the start of `s`. Returns `(id, consumed bytes)` when the whole shape
+/// matches, else `None` (so the caller treats the text as ordinary).
+///
+/// TWO shapes are accepted, because both exist in the wild (#740):
+/// - legacy `[pasted #<id>, <n> lines]` — still in recalled history and earlier sessions;
+/// - current `[pasted #<id>: <n> lines, <size>]` — what the composer writes now.
+///
+/// The current shape is parsed FIRST: `[pasted #3: 5 lines, 2.1 KB]` also begins with a valid id,
+/// so a legacy-first order would consume `#3` and then reject the `: ` that follows.
 fn parse_paste_placeholder(s: &str) -> Option<(u32, usize)> {
     let after = s.strip_prefix("[pasted #")?;
     let id_digits = after.bytes().take_while(u8::is_ascii_digit).count();
@@ -409,7 +540,35 @@ fn parse_paste_placeholder(s: &str) -> Option<(u32, usize)> {
         return None;
     }
     let id: u32 = after[..id_digits].parse().ok()?;
-    let after = after[id_digits..].strip_prefix(", ")?;
+    let rest = &after[id_digits..];
+
+    // Current shape: `: <n> lines, <size>]`.
+    if let Some(tail) = rest.strip_prefix(": ") {
+        let n_digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if n_digits > 0 {
+            if let Some(unit) = tail[n_digits..].strip_prefix(" lines, ") {
+                // The size runs to the closing bracket and always carries a space and a unit.
+                if let Some(close) = unit.find(']') {
+                    let size = &unit[..close];
+                    if !size.is_empty() && size.contains(' ') {
+                        return Some((
+                            id,
+                            "[pasted #".len()
+                                + id_digits
+                                + ": ".len()
+                                + n_digits
+                                + " lines, ".len()
+                                + size.len()
+                                + "]".len(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy shape: `, <n> lines]`.
+    let after = rest.strip_prefix(", ")?;
     let n_digits = after.bytes().take_while(u8::is_ascii_digit).count();
     if n_digits == 0 {
         return None;
@@ -2951,6 +3110,7 @@ pub async fn run_interactive(
                 InputEvent::Submit {
                     text,
                     display: String::new(),
+                    images: Vec::new(),
                 },
                 false,
             )
@@ -2996,6 +3156,7 @@ pub async fn run_interactive(
                                         InputEvent::Submit {
                                             text: String::new(),
                                             display: String::new(),
+                                            images: Vec::new(),
                                         },
                                         true,
                                     )
@@ -3046,7 +3207,11 @@ pub async fn run_interactive(
             }
         };
         match event {
-            InputEvent::Submit { mut text, display } => {
+            InputEvent::Submit {
+                mut text,
+                display,
+                images,
+            } => {
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -3663,9 +3828,20 @@ pub async fn run_interactive(
                         display.clone()
                     };
                     ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                    // #740: the prompt's text first, then one real image block per attachment —
+                    // the model must RECEIVE the picture, not a `[Image #N]` description of one.
+                    // The label stays in the text so the operator's own turn reads as they wrote
+                    // it, and each block carries only its payload and media type.
+                    let mut content = vec![ContentBlock::Text { text: text.clone() }];
+                    for image in &images {
+                        content.push(ContentBlock::Image {
+                            data: image.data.clone(),
+                            media_type: image.media_type.clone(),
+                        });
+                    }
                     history.push(Message {
                         role: Role::User,
-                        content: vec![ContentBlock::Text { text: text.clone() }],
+                        content,
                         is_meta: false,
                     });
 
@@ -5611,6 +5787,17 @@ fn to_keymap_key(
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let alt = mods.contains(KeyModifiers::ALT);
     let shift = mods.contains(KeyModifiers::SHIFT);
+    // #740: the multiline chords are checked FIRST. `is_enter_key` sees only the KeyCode, so an
+    // `alt+Enter` would otherwise be claimed as a plain submit before its modifier was looked at —
+    // which is exactly the "Shift never arrives, Enter submits" failure in a legacy terminal.
+    let multiline = match code {
+        KeyCode::Enter if alt => Some(Key::ALT_ENTER),
+        KeyCode::Char('j') if ctrl => Some(Key::CTRL_J),
+        _ => None,
+    };
+    if let Some(key) = multiline {
+        return Some(key);
+    }
     // #553: Enter is recognised by ONE predicate, shared with the fallback at the composer match,
     // so the translation and the resolution can never disagree about what counts as Enter.
     if is_enter_key(code) {
@@ -5988,7 +6175,23 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
         // (A per-session `HashMap` in this reader scope — not a cross-crate store; #232's
         // content-addressed file-edit history is a separate concern and is not shared.)
         let mut paste_store: HashMap<u32, String> = HashMap::new();
-        let mut next_paste_id: u32 = 0;
+        // #740: the counter starts at 1, not 0. The placeholder is an operator-facing label, and
+        // `[pasted #0: ...]` read as "the paste before the first one" in the report.
+        let mut next_paste_id: u32 = 1;
+        // #740: images attached to THIS prompt, and the counter behind their `[Image #N]` labels.
+        // They live beside the paste store because they are the same kind of thing — an attachment
+        // the operator added to the composer that must reach the model as real content, not prose.
+        // A label deleted from the composer removes its image at submit, so "removable before
+        // send" is just editing text.
+        let mut images: Vec<jack_tui::ComposerImage> = Vec::new();
+        let mut next_image_id: u32 = 1;
+        // Reading the clipboard spawns a worker and reports back here, so a slow (or hung) tool
+        // never parks the reader. The reader drains this at its tick, which is where an attachment
+        // becomes visible in the composer.
+        // #740: the probe's result PLUS the paste text to fall back to. A pasted path can only be
+        // classified by reading it, which happens on a worker, so the decision "attach the image"
+        // vs "paste this as text" is made at the tick — one place, never both.
+        let (image_tx, image_rx) = std::sync::mpsc::channel::<ImageProbe>();
         // Echo the current composer (text + caret) to the renderer after each edit.
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // #718: whether an edit has landed that the renderer has not been told about yet. Burst text
@@ -6057,6 +6260,49 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                 // A tick with nothing pending: the burst is over, so this is where the one
                 // deferred repaint goes out.
                 Ok(false) => {
+                    // #740: an image read that finished while the loop was idle becomes an
+                    // attachment here — the tick is the loop's one "something happened" point, so
+                    // a worker's result never has to interrupt a read.
+                    while let Ok(probe) = image_rx.try_recv() {
+                        match probe.outcome {
+                            Ok(Some(prepared)) => {
+                                let label = format!("[Image #{next_image_id}]");
+                                next_image_id += 1;
+                                if let Some(note) = prepared.note.clone() {
+                                    on_notice(&note);
+                                }
+                                images.push(crate::clipboard::composer_image(
+                                    label.clone(),
+                                    prepared,
+                                ));
+                                composer.insert_str(&format!("{label} "));
+                                echo_owed = true;
+                            }
+                            // #740: a pasted path that turned out not to be an image keeps the
+                            // meaning it always had — it is pasted as the text it was.
+                            Ok(None) if !probe.fallback_text.is_empty() => {
+                                // The SAME rule the ordinary paste path uses: a small, single-line
+                                // paste is inlined and only a large one becomes a placeholder. A
+                                // text path is one short line, so it lands as text — exactly what
+                                // pasting it without the probe would have produced.
+                                let text = probe.fallback_text;
+                                if paste_line_count(&text) > 1
+                                    || text.chars().count() > PASTE_INLINE_MAX_CHARS
+                                {
+                                    let id = next_paste_id;
+                                    next_paste_id += 1;
+                                    composer.insert_str(&paste_placeholder(id, &text));
+                                    paste_store.insert(id, text);
+                                } else {
+                                    composer.insert_str(&text);
+                                }
+                                echo_owed = true;
+                            }
+                            // No image on the clipboard is the ordinary case, not a failure.
+                            Ok(None) => on_notice("the clipboard holds no image to attach"),
+                            Err(message) => on_notice(&message),
+                        }
+                    }
                     if echo_owed {
                         echo(&composer);
                         echo_owed = false;
@@ -6216,13 +6462,34 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                     // exactly the "no turn was rendered" the gates were reading.
                                     // Empty (no paste in the prompt) means the renderer falls back
                                     // to `text`, so ordinary typing is unchanged.
-                                    let display = text.clone();
+                                    // #740: the transcript expands the paste so the operator
+                                    // can check what they sent — bounded, so a huge paste cannot
+                                    // scroll the turn off screen. Computed BEFORE the model-facing
+                                    // expansion below, which replaces `text` with the full blob.
+                                    let display = expand_pastes_for_transcript(&text, &paste_store);
                                     // T-15: THIS is where the request is built — expand every
                                     // placeholder back to its stored blob so the model receives the
                                     // real content; a dangling id is left verbatim (never panics).
                                     let text = expand_pastes(&text, &paste_store);
+                                    // #740: an image travels only while its label survives in the
+                                    // prompt. Deleting the `[Image #N]` marker IS the removal, so
+                                    // "removable before send" needs no second key: what the
+                                    // composer no longer names is not attached.
+                                    let attached: Vec<jack_tui::ComposerImage> = images
+                                        .iter()
+                                        .filter(|image| text.contains(&image.label))
+                                        .cloned()
+                                        .collect();
+                                    images.clear();
                                     echo(&composer); // clear the composer on submit
-                                    if tx.send(InputEvent::Submit { text, display }).is_err() {
+                                    if tx
+                                        .send(InputEvent::Submit {
+                                            text,
+                                            display,
+                                            images: attached,
+                                        })
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -6484,6 +6751,25 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                 echo(&composer);
                             }
                         }
+                        // #740: the multiline keys. A newline is inserted rather than submitted,
+                        // and the buffer is echoed so the operator sees the second row appear.
+                        Some(ComposerKey::Newline) => {
+                            composer.insert_newline();
+                            echo(&composer);
+                        }
+                        // #740: attach the clipboard's image. The read happens on a WORKER so a
+                        // slow or hung clipboard tool can never park the key reader; the result
+                        // comes back through `image_rx` and the loop head attaches it. Nothing is
+                        // echoed here — there is no attachment yet.
+                        Some(ComposerKey::PasteImage) => {
+                            let tx = image_tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::clipboard::ImageProbe {
+                                    outcome: crate::clipboard::read_clipboard_image(),
+                                    fallback_text: String::new(),
+                                });
+                            });
+                        }
                         // #343: ctrl+End jumps to the live tail from anywhere — the pill names it,
                         // and unlike a bare End it keeps working while the composer holds text.
                         Some(ComposerKey::ScrollTail) => on_scroll(ScrollCmd::End),
@@ -6529,11 +6815,34 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                 // placeholder, so the prompt stays readable. Small/single-line pastes keep the T-14
                 // inline behaviour. The placeholder is expanded back on submit (below).
                 Ok(Event::Paste(text)) => {
-                    let lines = text.lines().count().max(1);
+                    // #740: normalise BEFORE counting. A paste whose breaks arrive as CRLF, or as a
+                    // lone CR, has no `\n` in it, so `str::lines` saw ONE line and the composer
+                    // said `1 lines` for a five-line paste. The blob stored below is the normalised
+                    // text too, so the rows the transcript draws match the count it was given.
+                    let text = normalise_paste_newlines(&text);
+                    // #740: a pasted PATH to an image file is an attachment, not prose. The check
+                    // is on a single-line paste only (a path is one line) and on the file's
+                    // CONTENTS, not its suffix, so `/tmp/shot.dat` holding PNG bytes attaches and a
+                    // `notes.png` holding words still pastes as text. The read runs on a worker for
+                    // the same reason the clipboard read does: the UI thread never waits on I/O.
+                    let path = text.trim();
+                    if !text.contains('\n') && std::path::Path::new(path).is_file() {
+                        let owned = path.to_string();
+                        let fallback = text.clone();
+                        let tx = image_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::clipboard::probe_pasted_path(&owned, fallback));
+                        });
+                        // The TICK decides — attaching the image, or inserting this as the text
+                        // paste it would have been. Inserting it here would put the path in the
+                        // prompt AND attach the picture, which is neither.
+                        continue;
+                    }
+                    let lines = paste_line_count(&text);
                     if lines > 1 || text.chars().count() > PASTE_INLINE_MAX_CHARS {
                         let id = next_paste_id;
                         next_paste_id += 1;
-                        composer.insert_str(&format!("[pasted #{id}, {lines} lines] "));
+                        composer.insert_str(&paste_placeholder(id, &text));
                         paste_store.insert(id, text);
                     } else {
                         composer.insert_str(&text);
@@ -6915,6 +7224,99 @@ mod tests {
             slash_arg("rename caf\u{e9} \u{2014} notes", "rename"),
             "caf\u{e9} \u{2014} notes"
         );
+    }
+
+    /// #740: a paste whose breaks arrive as CRLF or as a lone CR is still N lines, not one.
+    ///
+    /// The operator's report was a five-line paste announced as `1 lines`: `str::lines` breaks on
+    /// `\n` only, so a CR-only payload had nothing to count. This pins the fold AND its idempotence
+    /// (a payload that already uses `\n` must come through byte-identical).
+    #[test]
+    fn a_crlf_paste_counts_its_real_lines() {
+        assert_eq!(normalise_paste_newlines("a\r\nb\r\nc"), "a\nb\nc");
+        assert_eq!(paste_line_count("a\nb\nc"), 3);
+        // Lone CR: five lines the old count read as one.
+        assert_eq!(
+            paste_line_count(&normalise_paste_newlines("1\r2\r3\r4\r5")),
+            5
+        );
+        // CRLF is ONE break, never two: a naive replace would double it to six lines.
+        assert_eq!(
+            paste_line_count(&normalise_paste_newlines("1\r\n2\r\n3")),
+            3
+        );
+        // Already normalised input is untouched, and an empty paste is never "0 lines".
+        assert_eq!(normalise_paste_newlines("a\nb"), "a\nb");
+        assert_eq!(paste_line_count(""), 1);
+    }
+
+    /// #740: the composer placeholder carries the figures the operator is meant to check.
+    #[test]
+    fn the_paste_placeholder_names_lines_and_size() {
+        assert_eq!(
+            paste_placeholder(1, "a\nb\nc"),
+            "[pasted #1: 3 lines, 5 B] "
+        );
+        // Sizes use the operator's units, not raw bytes, past the first kilobyte.
+        assert_eq!(paste_size_label(999), "999 B");
+        assert_eq!(paste_size_label(1024), "1.0 KB");
+        assert_eq!(paste_size_label(2 * 1024 + 100), "2.1 KB");
+        assert_eq!(paste_size_label(1536 * 1024), "1.5 MB");
+    }
+
+    /// #740: the placeholder parser accepts BOTH shapes, so a paste survives a session that
+    /// recalls history written before the format changed.
+    #[test]
+    fn both_placeholder_shapes_parse() {
+        let (id, len) = parse_paste_placeholder("[pasted #1: 3 lines, 5 B] rest").unwrap();
+        assert_eq!(
+            (id, &"[pasted #1: 3 lines, 5 B] rest"[..len]),
+            (1, "[pasted #1: 3 lines, 5 B]")
+        );
+        let (id, len) = parse_paste_placeholder("[pasted #7, 4 lines] rest").unwrap();
+        assert_eq!(
+            (id, &"[pasted #7, 4 lines] rest"[..len]),
+            (7, "[pasted #7, 4 lines]")
+        );
+        // A malformed tail is ordinary text, not a panic and not a consumed prefix.
+        assert!(parse_paste_placeholder("[pasted #1: nope]").is_none());
+    }
+
+    /// #740: the TRANSCRIPT preview is bounded, while the MODEL still receives the whole blob.
+    ///
+    /// The operator's second report: "the transcript still shows only `[pasted #0, 1 lines]`, so
+    /// they can't check what was actually sent". A short paste is now shown whole; a long one shows
+    /// a head plus an honest count of what was held back.
+    #[test]
+    fn the_transcript_shows_a_bounded_paste_preview() {
+        let mut store: HashMap<u32, String> = HashMap::new();
+        store.insert(1, "line one\nline two\nline three".to_string());
+        let short = expand_pastes_for_transcript("see [pasted #1: 3 lines, 25 B] here", &store);
+        assert!(
+            short.contains("line one\nline two\nline three"),
+            "a short paste is shown in full so it can be checked: {short}"
+        );
+        assert!(
+            short.ends_with(" here"),
+            "surrounding text survives: {short}"
+        );
+
+        // A long blob truncates with a count of the hidden rows -- never silently.
+        let long: String = (1..=60).map(|i| format!("row {i}\n")).collect();
+        store.insert(2, long);
+        let preview = expand_pastes_for_transcript("[pasted #2: 60 lines, 500 B]", &store);
+        assert!(preview.contains("row 20"), "the head is shown: {preview}");
+        assert!(
+            !preview.contains("row 21"),
+            "the tail is held back: {preview}"
+        );
+        assert!(
+            preview.contains("+40 more lines sent"),
+            "the truncation names what it hid: {preview}"
+        );
+        // A dangling id stays verbatim, exactly as the model-facing path leaves it.
+        let dangling = expand_pastes_for_transcript("[pasted #9: 2 lines, 4 B]", &store);
+        assert_eq!(dangling, "[pasted #9: 2 lines, 4 B]");
     }
 
     /// #546 §4: an over-budget paste is spilled to disk and replaced by a marker, so the blob is

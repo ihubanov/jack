@@ -215,6 +215,10 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
+          "name": "JACK_CLIPBOARD_IMAGE_FILE",
+          "path": "crates/jack-cli/src/clipboard.rs"
+        },
+        {
           "name": "JACK_CMT_P2P_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },

@@ -701,6 +701,7 @@ mod tests {
             InputEvent::Submit {
                 text: "do this".into(),
                 display: String::new(),
+                images: Vec::new(),
             },
             InputEvent::Interrupt,
         ]);
@@ -709,6 +710,7 @@ mod tests {
             InputEvent::Submit {
                 text: "do this".into(),
                 display: String::new(),
+                images: Vec::new(),
             }
         );
         assert_eq!(ui.next_input().await, InputEvent::Interrupt);

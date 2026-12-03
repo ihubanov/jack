@@ -645,6 +645,24 @@ pub enum UiEvent {
     },
 }
 
+/// An image the operator pasted into the composer (#740).
+///
+/// The bytes are held base64-encoded, which is the form the provider wire wants (`source.data` on
+/// the Messages wire, a `data:` URL on the OpenAI one) — so an attachment costs one encode at the
+/// clipboard and no decode/encode round trip per turn. `label` is what the composer and transcript
+/// show (`[Image #1]`), never the payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerImage {
+    /// The `[Image #N]` label the operator saw and can delete.
+    pub label: String,
+    /// The base64 payload.
+    pub data: String,
+    /// The MIME type of that payload (`image/png`, `image/jpeg`, …).
+    pub media_type: String,
+    /// The payload's size in BYTES (decoded), for the size line and the cap.
+    pub bytes: usize,
+}
+
 /// An input event pulled from the renderer by `jack-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -661,6 +679,15 @@ pub enum InputEvent {
         /// (or empty) means "show `text`", which is every non-paste submit.
         #[serde(default)]
         display: String,
+        /// #740: images the operator attached to this prompt, each already read off the clipboard (or
+        /// off a pasted image path) before the submit was sent.
+        ///
+        /// They travel BESIDE `text` rather than inside it because the model needs them as real
+        /// image blocks, not prose: a "[Image #1]" marker in the text would be a description of a
+        /// picture the model was never given. Empty for every ordinary submit, which is what keeps
+        /// the wire shape unchanged for a text-only prompt.
+        #[serde(default)]
+        images: Vec<ComposerImage>,
     },
     /// The user interrupted the current turn (e.g. Ctrl-C).
     Interrupt,
