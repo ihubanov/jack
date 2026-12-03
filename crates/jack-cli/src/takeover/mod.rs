@@ -731,7 +731,9 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
     // The project destination is the SAME directory as the config home when the run happens in
     // `$HOME`; the copy skips that case, so this pass must skip it too or every project-layer row
     // would appear twice.
-    if scope.project() && src_project.is_some() && cwd.join(jack_config::PROJECT_SETTINGS_DIR) != home
+    if scope.project()
+        && src_project.is_some()
+        && cwd.join(jack_config::PROJECT_SETTINGS_DIR) != home
     {
         targets.push((cwd.join(jack_config::PROJECT_SETTINGS_DIR), Layer::Project));
     }

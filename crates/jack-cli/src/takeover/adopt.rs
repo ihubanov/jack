@@ -65,7 +65,8 @@ needs the operator's confirmation first, and every `DELETE`/`UPDATE` needs a `WH
 ";
 
 /// The marker pair around the shared project-facts block, so a re-run replaces rather than stacks.
-pub const FACTS_OPEN: &str = "<!-- PROJECT-FACTS (Jack adoption): keep in sync by re-running `jack takeover config` -->";
+pub const FACTS_OPEN: &str =
+    "<!-- PROJECT-FACTS (Jack adoption): keep in sync by re-running `jack takeover config` -->";
 /// The closing marker of the shared project-facts block.
 pub const FACTS_CLOSE: &str = "<!-- /PROJECT-FACTS -->";
 
@@ -470,10 +471,13 @@ pub fn run(
 ) -> Result<Adopt, String> {
     let mut out = Adopt::default();
     let configured = configured_servers(jack_home, cwd);
-    let facts = fs::read(cwd.join(jack_config::PROJECT_SETTINGS_DIR).join(PROJECT_FACTS_FILE))
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .filter(|text| !text.trim().is_empty());
+    let facts = fs::read(
+        cwd.join(jack_config::PROJECT_SETTINGS_DIR)
+            .join(PROJECT_FACTS_FILE),
+    )
+    .ok()
+    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    .filter(|text| !text.trim().is_empty());
 
     // Every byte this pass will write, collected first so the snapshot precedes the first write and
     // a dry run can print exactly the same plan.
@@ -528,7 +532,11 @@ pub fn run(
                     destination,
                     text,
                     layer: *layer,
-                    category: if category == AGENTS_DIR { "agent" } else { "skill" },
+                    category: if category == AGENTS_DIR {
+                        "agent"
+                    } else {
+                        "skill"
+                    },
                     name,
                     notes,
                 });
@@ -607,7 +615,8 @@ fn adopt_libraries(
 
     for library in libraries(src_project) {
         let dest = dest_plugin.join(&library.name);
-        if layer_skills.join(&library.name).is_dir() || (dest.is_dir() && !same_skill(&library.path, &dest))
+        if layer_skills.join(&library.name).is_dir()
+            || (dest.is_dir() && !same_skill(&library.path, &dest))
         {
             out.items.push(ItemReport {
                 category: "skill",
@@ -669,10 +678,7 @@ fn adopted_entries(base: &Path, category: &str) -> Vec<(PathBuf, String)> {
                 out.push((PathBuf::from(name), name.to_string()));
             }
         } else if path.is_dir() && path.join("SKILL.md").is_file() {
-            out.push((
-                PathBuf::from(name).join("SKILL.md"),
-                name.to_string(),
-            ));
+            out.push((PathBuf::from(name).join("SKILL.md"), name.to_string()));
         }
     }
     out
@@ -680,7 +686,10 @@ fn adopted_entries(base: &Path, category: &str) -> Vec<(PathBuf, String)> {
 
 /// Whether `dest` already holds exactly this library, so a re-run imports nothing.
 fn same_skill(src: &Path, dest: &Path) -> bool {
-    match (fs::read(src.join("SKILL.md")), fs::read(dest.join("SKILL.md"))) {
+    match (
+        fs::read(src.join("SKILL.md")),
+        fs::read(dest.join("SKILL.md")),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -828,7 +837,11 @@ You are the example specialist; the procedure follows this heading.
     fn tools_from_an_unconfigured_server_are_dropped_and_counted() {
         let configured: BTreeSet<String> = ["pgsql-kai".to_string()].into_iter().collect();
         let (out, dropped) = audit_tools(AGENT, &configured);
-        assert_eq!(dropped, vec![("absent".to_string(), 2)], "one row per server");
+        assert_eq!(
+            dropped,
+            vec![("absent".to_string(), 2)],
+            "one row per server"
+        );
         assert!(
             out.contains("tools: Read, Edit, mcp__pgsql-kai__query"),
             "the configured server and the built-ins survive: {out}"
