@@ -15,10 +15,25 @@ pre-registered at retrieval by top-1 cosine ≥ threshold, threshold set on a HO
 Outcome here = a DETERMINISTIC checker on the model's proposed fix (a verifiable red→green proxy for micro-tasks;
 honest caveat: not a full test-suite run). Writes a JSONL trace (observability) + prints the deltas.
 
+LATENCY (the reranker's own cost, kept separable from the model's): every row carries `latencyMs` =
+{recall, model}, two DISJOINT spans measured on a monotonic clock (time.perf_counter, never wall time):
+  recall — the retrieval/rerank leg only: the cosine scoring of the pool, the top-k pick, and the arm's
+           injected-pool selection (arm b does a second O(n) cosine pass for the distraction control).
+           This is the leg a shared reranker would lengthen, so it is timed on its own.
+  model  — the chat completion call only.
+Neither span covers embedding: task and pool vectors are embedded ONCE up front in main(), so no per-call
+embed is inside either number. Honest limit, stated rather than hidden: a live request that embeds its
+query every turn would add that cost to the recall leg, and this harness does not measure that part.
+Prompt assembly sits BETWEEN the two spans and is deliberately in neither. At end of run a
+`{"kind": "latency_summary"}` line is appended to the trace with per-arm p50/p90 of the recall leg (and
+of the model call, for contrast). Percentiles are NEAREST-RANK with no interpolation: on a small n the p90
+is one ACTUAL observed call, not an interpolated estimate — read the printed n alongside it.
+
 Endpoints (same as precedent_recall.py): chat 172.30.40.9:9510, embed 172.30.40.9:9501 gte-Qwen2.
 Usage: run_ab.py --tasks tasks.json [--threshold T | --calibrate holdout.json] [--k 8] [--trace out.jsonl]
+       run_ab.py --self-test   # pure python, NO network: proves the spans stay disjoint before a run
 """
-import argparse, json, math, os, re, sys, urllib.request
+import argparse, json, math, os, re, sys, time, urllib.request
 
 CHAT_URL = os.environ.get("DYNMEM_CHAT_URL", "http://172.30.40.9:9510/v1/chat/completions")
 CHAT_MODEL = os.environ.get("DYNMEM_CHAT_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
@@ -60,6 +75,56 @@ def chat(messages, max_tokens=400):
         except Exception:
             continue
     return ""
+
+
+# ---- latency: the two spans this harness must keep apart -------------------------------------
+# perf_counter is CLOCK_MONOTONIC: it cannot jump backwards when the wall clock is stepped (NTP, a
+# suspended box, a laptop lid), which is exactly the failure that would silently poison a p90.
+def _ms(t0):
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def pct(values, q):
+    """NEAREST-RANK percentile, no interpolation: the ceil(q*n)-th smallest OBSERVED value.
+    Chosen over linear interpolation on purpose — on a small n an interpolated p90 is a number no call
+    ever took, and the success criterion here is "p90 added latency under ~1 s", which must name a real
+    call. The row count n is printed beside every p90 so the reader can see how thin the tail is."""
+    if not values:
+        return None
+    s = sorted(values)
+    return s[max(0, math.ceil(q * len(s)) - 1)]
+
+
+def latency_summary(rows):
+    """Per-arm p50/p90 for each span. `model` is carried for CONTRAST only: it shows the recall leg is
+    small against the call it precedes, so a reranker delta is not lost in the noise of a slow model."""
+    out = {}
+    for arm in ARMS:
+        sub = [r for r in rows if r["arm"] == arm]
+        rec = [r["latencyMs"]["recall"] for r in sub]
+        mod = [r["latencyMs"]["model"] for r in sub]
+        out[arm] = {
+            "n": len(sub),
+            "recall": {"p50": pct(rec, 0.5), "p90": pct(rec, 0.9), "max": max(rec) if rec else None},
+            "model": {"p50": pct(mod, 0.5), "p90": pct(mod, 0.9), "max": max(mod) if mod else None},
+        }
+    return out
+
+
+def print_latency(summary):
+    print("\n=== RECALL LATENCY, per arm (ms, monotonic clock; p90 = one real observed call) ===")
+    print(f"{'arm':<4} {'n':>4} | {'recall p50':>10} {'recall p90':>10} {'recall max':>10} "
+          f"| {'model p50':>9} {'model p90':>9}")
+    for arm in ARMS:
+        s = summary[arm]
+        r, m = s["recall"], s["model"]
+        if not r["p50"]:
+            print(f"{arm:<4} {s['n']:>4} | {'-':>10} {'-':>10} {'-':>10} | {'-':>9} {'-':>9}")
+            continue
+        print(f"{arm:<4} {s['n']:>4} | {r['p50']:>10.2f} {r['p90']:>10.2f} {r['max']:>10.2f} "
+              f"| {m['p50']:>9.2f} {m['p90']:>9.2f}")
+    print("  recall = retrieval/rerank leg only (cosine scoring + top-k + injected-pool selection).")
+    print("  Does NOT include embedding (vectors are embedded once up front) nor prompt assembly.")
 
 
 # ---- force-use (mirrors src/services/dynMem/forceUse.ts) ----
@@ -111,6 +176,8 @@ def irrelevant_for(task, pool, k):
 
 def run_task_arm(task, arm, pool, k, threshold):
     # (1) REAL retrieval ALWAYS → topSim → tag (identical across arms).
+    # RECALL SPAN OPENS: everything that ranks/scans the pool belongs to this span, and nothing else does.
+    t_recall = time.perf_counter()
     real = retrieve(task["vec"], pool, k)
     top_sim = real[-1][0] if real else None
     tag = "recurring" if (top_sim is not None and top_sim >= threshold) else "novel"
@@ -123,13 +190,16 @@ def run_task_arm(task, arm, pool, k, threshold):
         injected, inj_texts = "irrelevant", [r["recipe"] for _, r in irrelevant_for(task, pool, k)]
     else:
         injected, inj_texts = "real", [r["recipe"] for _, r in real]
+    recall_ms = _ms(t_recall)   # RECALL SPAN CLOSES — the prompt is assembled outside it, below.
 
     sys_msg = "You are a precise coding assistant. Fix the stated problem with the smallest correct change."
     if arm == "a":
         user = f"{task['prompt']}\n\nReply with exactly one line: FIX: <your one-line fix>"
     else:
         user = f"{task['prompt']}\n\n{force_use_directive(inj_texts)}"
+    t_model = time.perf_counter()
     out = chat([{"role": "system", "content": sys_msg}, {"role": "user", "content": user}])
+    model_ms = _ms(t_model)     # MODEL SPAN: the completion call only, disjoint from recall above.
     parsed = parse_force_use(out)
     fix = parsed["fix"] or out
 
@@ -149,6 +219,8 @@ def run_task_arm(task, arm, pool, k, threshold):
     return {
         "taskId": task["id"], "arm": arm, "tag": tag, "injectedPool": injected,
         "recall": {"topSim": top_sim, "k": k, "results": [{"class": r["class"], "score": round(s, 4)} for s, r in real]},
+        # timing is ADDITIVE: it rides alongside the scored fields and changes none of them.
+        "latencyMs": {"recall": round(recall_ms, 3), "model": round(model_ms, 3)},
         "forceUse": {"fired": arm != "a", "acknowledged": parsed["acknowledged"],
                      "parsed": {kk: parsed[kk] for kk in ("recipe", "implies", "predict")}, "verdict": verdict},
         "acted": {"acknowledged": parsed["acknowledged"], "actuallyUsed": actually_used, "fix": fix[:200]},
@@ -156,14 +228,126 @@ def run_task_arm(task, arm, pool, k, threshold):
     }
 
 
+# ---- self-test: prove the timing instrument before trusting a run's p90 ------------------------
+def _st_task():
+    """A 3-recipe pool and one task with hand-checkable arithmetic. vecs are 2-D so cosine is exact."""
+    pool = [{"recipe": "ALPHA rule", "class": "alpha", "sig": "alpha", "vec": [1.0, 0.0]},
+            {"recipe": "BETA rule", "class": "beta", "sig": "beta", "vec": [0.0, 1.0]},
+            {"recipe": "GAMMA rule", "class": "gamma", "sig": "gamma", "vec": [-1.0, 0.0]}]
+    task = {"id": "st-1", "prompt": "fix alpha", "class": "alpha", "sig": "alpha",
+            "vec": [1.0, 0.0], "check": lambda fix: "alpha" in fix}
+    return task, pool
+
+
+def self_test():
+    """No network, no model, no embeddings. Three things must hold, or a p90 from a real run means nothing:
+    (1) the percentile is a REAL observed value (nearest-rank, not an interpolation);
+    (2) the recall span does NOT contain the model call, and the model span does NOT contain recall;
+    (3) the added timing changes NONE of the scored fields, so arm semantics are untouched."""
+    fails = []
+
+    def check(label, ok, detail=""):
+        print(f"  [{'ok' if ok else 'FAIL'}] {label}{'' if ok else '  <- ' + detail}")
+        if not ok:
+            fails.append(label)
+
+    # (1) nearest-rank percentile: the answer must be an element of the input, never a computed midpoint.
+    xs = list(range(1, 11))                      # 1..10
+    check("p50(1..10) == 5 (ceil(0.5*10)=5th)", pct(xs, 0.5) == 5, f"got {pct(xs, 0.5)}")
+    check("p90(1..10) == 9 (ceil(0.9*10)=9th)", pct(xs, 0.9) == 9, f"got {pct(xs, 0.9)}")
+    check("p90 is an OBSERVED value (in input)", pct(xs, 0.9) in xs)
+    check("p90([7]) == 7 (single sample)", pct([7.0], 0.9) == 7.0)
+    check("p90([]) is None (no calls, no number)", pct([], 0.9) is None)
+    check("p90 == max for q=1.0", pct(xs, 1.0) == 10)
+
+    task, pool = _st_task()
+    real_chat, real_retrieve, real_irr = chat, retrieve, irrelevant_for
+
+    # (2a) a SLOW MODEL must land in the model span and stay OUT of the recall span.
+    def slow_chat(_messages, max_tokens=400):
+        time.sleep(0.05)
+        return "RECIPE: none\nFIX: alpha done"
+    globals()["chat"] = slow_chat
+    try:
+        rows = {arm: run_task_arm(task, arm, pool, 2, 0.6) for arm in ARMS}
+    finally:
+        globals()["chat"] = real_chat
+    for arm, r in rows.items():
+        model_ms, recall_ms = r["latencyMs"]["model"], r["latencyMs"]["recall"]
+        check(f"arm {arm}: 50 ms model sleep counted in model span", model_ms >= 35.0, f"model={model_ms:.2f}ms")
+        check(f"arm {arm}: that sleep did NOT leak into recall span", recall_ms < 35.0, f"recall={recall_ms:.2f}ms")
+
+    # (2b) A SLOW RECALL must land in the recall span and stay OUT of the model span (the other direction).
+    def slow_retrieve(task_vec, pool, k):
+        time.sleep(0.03)
+        return real_retrieve(task_vec, pool, k)
+
+    def slow_irrelevant_for(task, pool, k):
+        time.sleep(0.03)
+        return real_irr(task, pool, k)
+    globals()["retrieve"], globals()["irrelevant_for"] = slow_retrieve, slow_irrelevant_for
+    try:
+        fast_chat = lambda _m, max_tokens=400: "RECIPE: none\nFIX: alpha done"
+        globals()["chat"] = fast_chat
+        try:
+            rc = run_task_arm(task, "c", pool, 2, 0.6)   # one recall pass
+            rb = run_task_arm(task, "b", pool, 2, 0.6)   # TWO passes: retrieve + irrelevant_for
+        finally:
+            globals()["chat"] = real_chat
+    finally:
+        globals()["retrieve"], globals()["irrelevant_for"] = real_retrieve, real_irr
+    check("arm c: 30 ms recall sleep counted in recall span", rc["latencyMs"]["recall"] >= 20.0,
+          f"recall={rc['latencyMs']['recall']:.2f}ms")
+    check("arm c: recall sleep did NOT leak into model span", rc["latencyMs"]["model"] < 20.0,
+          f"model={rc['latencyMs']['model']:.2f}ms")
+    check("arm b: TWO recall passes both counted (>= 2x one pass)", rb["latencyMs"]["recall"] >= 2 * 20.0,
+          f"recall={rb['latencyMs']['recall']:.2f}ms vs arm c {rc['latencyMs']['recall']:.2f}ms")
+    check("spans are DISJOINT (recall+model is the whole measured leg, both non-negative)",
+          all(r["latencyMs"]["recall"] >= 0 and r["latencyMs"]["model"] >= 0 for r in rows.values()))
+
+    # (3) the added key is the ONLY structural change, and the scored values are still the arithmetic's.
+    check("latencyMs is the only key added to a row",
+          set(rows["a"]) == {"taskId", "arm", "tag", "injectedPool", "recall", "latencyMs",
+                             "forceUse", "acted", "outcome"}, f"keys={sorted(rows['a'])}")
+    # tag: top_sim for vec [1,0] against the pool is 1.0, 0.0, -1.0 -> best is 1.0 >= 0.6 -> recurring.
+    check("tag still computed from topSim (recall semantics unchanged)",
+          all(r["tag"] == "recurring" for r in rows.values()), f"tags={[r['tag'] for r in rows.values()]}")
+    check("recall.topSim is still the top-1 cosine (1.0)", rows["c"]["recall"]["topSim"] == 1.0,
+          f"got {rows['c']['recall']['topSim']}")
+    check("arm a injects NOTHING", rows["a"]["injectedPool"] == "none")
+    check("arm b2 injects an EMPTY pool", rows["b2"]["injectedPool"] == "empty")
+    check("arm b injects the IRRELEVANT pool (least-similar first ranked)",
+          rows["b"]["injectedPool"] == "irrelevant")
+    check("arm c injects the REAL pool", rows["c"]["injectedPool"] == "real")
+    check("outcome is still the deterministic checker (green on 'alpha')",
+          all(r["outcome"]["green"] for r in rows.values()))
+
+    # (4) the summary is roll-uppable and names its method, so a reader cannot mistake it for interpolated.
+    summ = latency_summary(list(rows.values()))
+    check("summary has one entry per arm", set(summ) == set(ARMS), f"got {sorted(summ)}")
+    check("summary n counts the rows per arm", all(summ[a]["n"] == 1 for a in ARMS))
+    check("summary p50 == p90 == max on a single sample",
+          all(summ[a]["recall"]["p50"] == summ[a]["recall"]["p90"] == summ[a]["recall"]["max"] for a in ARMS))
+
+    print(f"\nself-test: {'PASS' if not fails else f'FAIL ({len(fails)} check(s): ' + '; '.join(fails) + ')'}")
+    return 0 if not fails else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tasks", required=True)
+    ap.add_argument("--tasks", default=None)
     ap.add_argument("--threshold", type=float, default=None)
     ap.add_argument("--calibrate", default=None, help="holdout tasks.json to pick the recurring threshold")
     ap.add_argument("--k", type=int, default=8)
     ap.add_argument("--trace", default="dynmem_trace.jsonl")
+    ap.add_argument("--self-test", action="store_true",
+                    help="pure python, NO network: prove the two latency spans stay disjoint + the percentiles")
     a = ap.parse_args()
+
+    if a.self_test:                      # runs before any embed/chat call, so it needs no endpoint and no task file
+        return self_test()
+    if not a.tasks:
+        ap.error("--tasks is required unless --self-test is given")
 
     spec = json.load(open(a.tasks))
     pool = spec["recipe_pool"]          # [{recipe, class, sig}]
@@ -188,7 +372,14 @@ def main():
                 rows.append(r)
                 tf.write(json.dumps(r) + "\n")
                 print(f"  {t['id']:<16} arm {arm:<2} tag={r['tag']:<9} green={int(r['outcome']['green'])} "
-                      f"ack={int(r['forceUse']['acknowledged'])} used={r['acted']['actuallyUsed']}", file=sys.stderr)
+                      f"ack={int(r['forceUse']['acknowledged'])} used={r['acted']['actuallyUsed']} "
+                      f"recall={r['latencyMs']['recall']:.1f}ms", file=sys.stderr)
+
+        # LATENCY ROLL-UP: one extra trace line, tagged `kind` so a reader can filter it out of the per-task
+        # rows by that field alone. Appended inside the with-block so the trace is complete when main returns.
+        summary = latency_summary(rows)
+        tf.write(json.dumps({"kind": "latency_summary", "percentileMethod": "nearest-rank",
+                             "units": "ms", "perArm": summary}) + "\n")
 
     # ---- aggregate: paired deltas by arm, split by pre-registered slice ----
     def succ(arm, slice_=None):
@@ -211,7 +402,8 @@ def main():
     bapp = [r for r in rows if r["arm"] == "b" and r["forceUse"]["verdict"] == "applied"]
     print(f"[arm b distraction] correctly-rejected(none)={len(bnone)} misapplied(applied)={len(bapp)} "
           f"→ (c-b) is {'clean recall-minus-scaffold' if len(bapp) <= len(bnone) else 'recall-minus-DISTRACTION'}")
+    print_latency(summary)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())   # propagates the --self-test verdict (0 pass / 1 fail); a run returns None -> 0
