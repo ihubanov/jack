@@ -170,7 +170,10 @@ impl EgressReport {
         if self.reason.is_empty() {
             format!("{} {} {}", self.decision, self.class, self.address)
         } else {
-            format!("{} {} {} — {}", self.decision, self.class, self.address, self.reason)
+            format!(
+                "{} {} {} — {}",
+                self.decision, self.class, self.address, self.reason
+            )
         }
     }
 }
@@ -257,7 +260,11 @@ mod tests {
         );
         assert_eq!(report.class, "uncleared");
         assert_eq!(report.decision, "deny");
-        assert!(report.reason.contains("Nothing was sent"), "{}", report.reason);
+        assert!(
+            report.reason.contains("Nothing was sent"),
+            "{}",
+            report.reason
+        );
     }
 
     #[test]

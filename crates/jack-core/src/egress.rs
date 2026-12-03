@@ -209,7 +209,11 @@ mod tests {
 
     #[test]
     fn deny_refuses_an_uncleared_target_and_names_it() {
-        let out = decide(EgressPolicy::Deny, TargetClass::Uncleared, "uds:/run/x/1.sock");
+        let out = decide(
+            EgressPolicy::Deny,
+            TargetClass::Uncleared,
+            "uds:/run/x/1.sock",
+        );
         match out {
             EgressDecision::Deny { reason } => {
                 assert!(reason.contains("uds:/run/x/1.sock"), "{reason}");
@@ -222,14 +226,22 @@ mod tests {
     #[test]
     fn a_cleared_target_passes_through_even_under_deny() {
         assert_eq!(
-            decide(EgressPolicy::Deny, TargetClass::Cleared, "uds:/tmp/j/2.sock"),
+            decide(
+                EgressPolicy::Deny,
+                TargetClass::Cleared,
+                "uds:/tmp/j/2.sock"
+            ),
             EgressDecision::Allow
         );
     }
 
     #[test]
     fn warn_allows_the_send_and_says_it_left_the_machine() {
-        match decide(EgressPolicy::Warn, TargetClass::Uncleared, "uds:/run/x/1.sock") {
+        match decide(
+            EgressPolicy::Warn,
+            TargetClass::Uncleared,
+            "uds:/run/x/1.sock",
+        ) {
             EgressDecision::Warn { reason } => {
                 assert!(reason.contains("LEAVES this machine"), "{reason}");
             }

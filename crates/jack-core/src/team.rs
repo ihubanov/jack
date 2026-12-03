@@ -961,11 +961,9 @@ impl TeammateBus {
                 // writing a single byte, so the refusal is enforced at the seam rather than
                 // described in a tool description the model could ignore.
                 let decision = match &self.classify {
-                    Some(classify) => crate::egress::decide(
-                        self.egress,
-                        classify(&path),
-                        &format!("uds:{path}"),
-                    ),
+                    Some(classify) => {
+                        crate::egress::decide(self.egress, classify(&path), &format!("uds:{path}"))
+                    }
                     None => crate::egress::EgressDecision::Allow,
                 };
                 let warning = match decision {
@@ -987,76 +985,76 @@ impl TeammateBus {
                     crate::egress::EgressDecision::Allow => None,
                 };
                 let output = match &self.uds {
-                None => ToolOutput {
-                    content: format!(
-                        "no peer inbox is bound; cannot route `uds:{path}` from this session"
-                    ),
-                    blocks: None,
-                    transcript: None,
-                    is_error: true,
-                    outcome: None,
-                },
-                Some(transport) => match transport.deliver_tracked(&path, message) {
-                    // The observed sender-side success result for a `uds:` target
-                    // (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the ack is what
-                    // makes it `true` — an unreachable socket yields `{"success":false,…}`.
-                    Ok(DeliveryReceipt::Delivered) => ToolOutput {
-                        content: json!({
-                            "success": true,
-                            "receipt": "delivered",
-                            "message": format!("“{summary}” → uds:{path}"),
-                        })
-                        .to_string(),
-                        blocks: None,
-                        transcript: None,
-                        is_error: false,
-                        outcome: None,
-                    },
-                    // #749: the frame was WRITTEN and the peer never acknowledged it. Not a
-                    // failure to send (the bytes reached the socket) and not a delivery either,
-                    // so `success` stays `false` and the receipt says exactly that. Reporting
-                    // `true` here is the success-result-for-work-that-cannot-happen this crate
-                    // refuses elsewhere.
-                    Ok(DeliveryReceipt::Silent) => ToolOutput {
-                        content: json!({
-                            "success": false,
-                            "receipt": "unacknowledged",
-                            "message": format!(
-                                "frame written to uds:{path}; the peer sent no receipt within \
-                                 {}s, so delivery is UNVERIFIED (it does not acknowledge \
-                                 messages)",
-                                UDS_RECEIPT_TIMEOUT_SECS
-                            ),
-                        })
-                        .to_string(),
-                        blocks: None,
-                        transcript: None,
-                        is_error: false,
-                        outcome: None,
-                    },
-                    Ok(DeliveryReceipt::Closed) => ToolOutput {
-                        content: json!({
-                            "success": false,
-                            "receipt": "closed",
-                            "message": format!(
-                                "frame written to uds:{path}; the peer closed the connection \
-                                 without a receipt, so delivery is UNVERIFIED"
-                            ),
-                        })
-                        .to_string(),
-                        blocks: None,
-                        transcript: None,
-                        is_error: false,
-                        outcome: None,
-                    },
-                    Err(err) => ToolOutput {
-                        content: json!({ "success": false, "message": err }).to_string(),
+                    None => ToolOutput {
+                        content: format!(
+                            "no peer inbox is bound; cannot route `uds:{path}` from this session"
+                        ),
                         blocks: None,
                         transcript: None,
                         is_error: true,
                         outcome: None,
                     },
-                },
+                    Some(transport) => match transport.deliver_tracked(&path, message) {
+                        // The observed sender-side success result for a `uds:` target
+                        // (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the ack is what
+                        // makes it `true` — an unreachable socket yields `{"success":false,…}`.
+                        Ok(DeliveryReceipt::Delivered) => ToolOutput {
+                            content: json!({
+                                "success": true,
+                                "receipt": "delivered",
+                                "message": format!("“{summary}” → uds:{path}"),
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                            outcome: None,
+                        },
+                        // #749: the frame was WRITTEN and the peer never acknowledged it. Not a
+                        // failure to send (the bytes reached the socket) and not a delivery either,
+                        // so `success` stays `false` and the receipt says exactly that. Reporting
+                        // `true` here is the success-result-for-work-that-cannot-happen this crate
+                        // refuses elsewhere.
+                        Ok(DeliveryReceipt::Silent) => ToolOutput {
+                            content: json!({
+                                "success": false,
+                                "receipt": "unacknowledged",
+                                "message": format!(
+                                    "frame written to uds:{path}; the peer sent no receipt within \
+                                     {}s, so delivery is UNVERIFIED (it does not acknowledge \
+                                     messages)",
+                                    UDS_RECEIPT_TIMEOUT_SECS
+                                ),
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                            outcome: None,
+                        },
+                        Ok(DeliveryReceipt::Closed) => ToolOutput {
+                            content: json!({
+                                "success": false,
+                                "receipt": "closed",
+                                "message": format!(
+                                    "frame written to uds:{path}; the peer closed the connection \
+                                     without a receipt, so delivery is UNVERIFIED"
+                                ),
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                            outcome: None,
+                        },
+                        Err(err) => ToolOutput {
+                            content: json!({ "success": false, "message": err }).to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: true,
+                            outcome: None,
+                        },
+                    },
                 };
                 // #756: a `warn` policy must be VISIBLE in the result. The key is merged into the
                 // observed result object rather than wrapping it, so the shape the model already
@@ -1465,7 +1463,11 @@ mod tests {
                 crate::egress::TargetClass::Uncleared
             });
 
-        let out = bus.send("uds:/run/user/1000/cc-socks/42.sock", "hello", "PROJECT-DATA");
+        let out = bus.send(
+            "uds:/run/user/1000/cc-socks/42.sock",
+            "hello",
+            "PROJECT-DATA",
+        );
         assert!(out.is_error, "a denied send is an error result");
         let value: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(value["success"], json!(false));

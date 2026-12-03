@@ -32,10 +32,8 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "jack-756-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-756-{tag}-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["cfg", "home", "cwd", "foreign"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
