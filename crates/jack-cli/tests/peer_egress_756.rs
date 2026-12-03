@@ -206,14 +206,17 @@ fn json_reports_the_class_policy_and_decision() {
 }
 
 #[test]
-fn no_address_is_a_usage_error_not_a_silent_success() {
-    // Exit 2 on a harness error, matching every other `--dump-*` surface: a caller that asked
-    // for a decision and got none must not read exit 0 as "allowed".
+fn no_address_is_the_documented_missing_argument_diagnostic() {
+    // `--dump-egress` takes `num_args = 1..`, so clap rejects the flag BEFORE `dump_egress` runs:
+    // the observable is `report()`'s missing-argument diagnostic and exit 1, not the exit 2 the
+    // handler returns for a harness error. Asserting 2 was wrong and the pipeline said so
+    // (12716). What the test still pins is the thing that matters — a caller that asked for a
+    // decision and got none must not read exit 0 as "allowed".
     let scratch = Scratch::new("usage");
     let (code, _stdout, stderr) = scratch.jack(&["--dump-egress"]);
-    assert_eq!(code, Some(2), "stderr: {stderr}");
-    assert!(
-        stderr.contains("address"),
-        "the usage error must say what is missing, got:\n{stderr}"
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr, "error: option '--dump-egress <address>...' argument missing\n",
+        "the diagnostic is the one every other missing-argument option prints"
     );
 }
