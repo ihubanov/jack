@@ -47,13 +47,19 @@ pub enum SkipReason {
     StructuralMismatch,
     /// The destination already holds exactly this content.
     AlreadyCurrent,
+    /// A library being adopted as a skill whose name is already taken (#759 repair 3).
+    ///
+    /// A clash is not an error and not a silent overwrite: the existing skill keeps the name and the
+    /// report says so, because two skills answering to one name is a defect either way.
+    NameClash,
 }
 
 /// Every [`SkipReason`], in report order — the order the grouped rows print in.
-const SKIP_REASONS: [SkipReason; 3] = [
+const SKIP_REASONS: [SkipReason; 4] = [
     SkipReason::NotTheLiveName,
     SkipReason::StructuralMismatch,
     SkipReason::AlreadyCurrent,
+    SkipReason::NameClash,
 ];
 
 impl SkipReason {
@@ -64,6 +70,7 @@ impl SkipReason {
             Self::NotTheLiveName => "not the live name",
             Self::StructuralMismatch => "structural mismatch",
             Self::AlreadyCurrent => "already current",
+            Self::NameClash => "name already taken",
         }
     }
 
@@ -78,6 +85,7 @@ impl SkipReason {
             Self::NotTheLiveName => "backup(s)",
             Self::StructuralMismatch => "item(s)",
             Self::AlreadyCurrent => "item(s)",
+            Self::NameClash => "library(ies)",
         }
     }
 }
