@@ -143,6 +143,30 @@ pub(crate) fn auto_dispatch_gate(layers: &SettingsLayers) -> Option<bool> {
     }
 }
 
+/// Whether the #778 built-in-redirect floor is armed (default **on**).
+///
+/// The floor refuses a shell stand-in for a built-in tool (a headless browser where the
+/// Squire tools exist, a foreground sleep-poll loop where `Monitor` exists). It is armed unless
+/// `policy.builtin_redirect` says otherwise, so an operator who wants the pre-#778 behaviour opts
+/// out once in settings rather than every session having to opt in. `false`/`"off"`/`"0"`/`"no"`
+/// disable it; any other value — including an absent key — leaves it on, because the refusal is
+/// the safer default and a typo in a settings file must not silently remove a policy floor.
+// Its call sites live in the `turn` and `interactive` modules, which are feature-gated
+// (`live-transport` / `tui`) — the same trap as `auto_dispatch_gate` above, and it failed the same
+// way: a default-feature build saw a genuinely unreachable function and `-D warnings` failed on
+// dead code. `cfg(test)` keeps the unit tests below compiling on the default set.
+#[cfg(any(test, feature = "tui", feature = "live-transport"))]
+pub(crate) fn builtin_redirect_enabled(layers: &SettingsLayers) -> bool {
+    match resolved_setting(layers, "policy.builtin_redirect") {
+        Some(Value::Bool(on)) => on,
+        Some(Value::String(raw)) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | "disabled"
+        ),
+        _ => true,
+    }
+}
+
 /// A non-empty trimmed string from a JSON value, or `None`.
 fn value_str(value: &Value) -> Option<String> {
     value
@@ -637,6 +661,72 @@ mod tests {
         assert_eq!(auto_dispatch_gate(&project_layers), Some(false));
         // Absent everywhere: no explicit value, so env/default apply.
         assert_eq!(auto_dispatch_gate(&layers()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #778: the floor is armed with no settings at all, and every documented "off" spelling
+    /// disarms it. The absent-key arm is the load-bearing one — an install that never writes the
+    /// key must still get the guard — and a typo must not remove it, so only an explicit truthy
+    /// value disarms.
+    #[test]
+    fn the_builtin_redirect_floor_is_armed_by_default_and_can_be_disarmed() {
+        let dir = std::env::temp_dir().join(format!("jack-redirect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let with_user = |user: PathBuf| SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user,
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+
+        // No settings anywhere: armed.
+        assert!(builtin_redirect_enabled(&layers()), "default is ON");
+
+        // Absent key in a real settings file: still armed.
+        assert!(
+            builtin_redirect_enabled(&with_user(write("empty.json", "{}"))),
+            "an install that never names the key keeps the guard"
+        );
+
+        // Every documented "off" spelling disarms, bool or string.
+        for (i, body) in [
+            r#"{"policy":{"builtin_redirect":false}}"#,
+            r#"{"policy":{"builtin_redirect":"off"}}"#,
+            r#"{"policy":{"builtin_redirect":"0"}}"#,
+            r#"{"policy":{"builtin_redirect":"no"}}"#,
+            r#"{"policy":{"builtin_redirect":"disabled"}}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = write(&format!("off{i}.json"), body);
+            assert!(
+                !builtin_redirect_enabled(&with_user(path)),
+                "must disarm: {body}"
+            );
+        }
+
+        // An explicit truthy value and an unrecognised value both leave it armed: a typo must
+        // never silently remove a policy floor.
+        for (i, body) in [
+            r#"{"policy":{"builtin_redirect":true}}"#,
+            r#"{"policy":{"builtin_redirect":"of"}}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = write(&format!("on{i}.json"), body);
+            assert!(
+                builtin_redirect_enabled(&with_user(path)),
+                "must stay armed: {body}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

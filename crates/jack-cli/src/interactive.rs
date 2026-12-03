@@ -45,7 +45,8 @@ use jack_core::{
     Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
 };
 use jack_perm::{
-    CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, WorkspaceTrust,
+    BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext, PermissionEngine,
+    WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
@@ -1583,6 +1584,11 @@ pub async fn run_interactive(
     // #438: a credential store is never read, in any mode — the floor is OUTERMOST and deny-only
     // (it never asks), so it cannot turn `bypassPermissions` into a prompt; it only refuses a read
     // of a stored token, matching the unconditional `credential-file-guard.sh` hook it backs up.
+    // #778: the built-in-redirect floor sits just under the credential floor, armed by default
+    // and disarmed by `policy.builtin_redirect = false`. Deny-only, so it never adds a prompt.
+    let redirect_enabled = crate::session_facts::builtin_redirect_enabled(&settings_layers);
+    let gated: Arc<dyn PermissionEngine> =
+        Arc::new(BuiltinRedirectEngine::new(gated).enabled(redirect_enabled));
     let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(gated));
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).

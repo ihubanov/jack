@@ -2623,8 +2623,8 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
 /// constructed and never called.
 async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
     use jack_perm::{
-        CredentialStoreEngine, Decision, PermissionContext, PermissionEngine, PermissionRequest,
-        RulesEngine, WorkspaceTrust,
+        BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext,
+        PermissionEngine, PermissionRequest, RulesEngine, WorkspaceTrust,
     };
 
     let input: Value = match input_json {
@@ -2637,7 +2637,12 @@ async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
             }
         },
     };
-    let engine = CredentialStoreEngine::new(Arc::new(RulesEngine::allow_all()));
+    // #778: the built-in-redirect floor is part of the shipped policy, so the test surface must
+    // show it — a caller asking "what does Jack decide" gets the same answer the session would.
+    // `allow_all` underneath keeps any `deny` attributable to a floor rather than to a rule.
+    let engine = CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(Arc::new(
+        RulesEngine::allow_all(),
+    ))));
     let request = PermissionRequest {
         call_id: "check-permission".into(),
         tool: tool.to_string(),
