@@ -982,29 +982,44 @@ _MCPFAIL = re.compile(r"\s*·?\s*\d+ MCP servers? failed · /mcp\s*")
 # `ALL=0)`, the tail of a banner line). Slice from the first row of the actual UI instead.
 _TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳✽·]\s+\S+…|^● ")
 # The startup BANNER is a declared non-comparison region (see the module docstring): the reference
-# opens with a framed welcome box, Jack with a one-line identity header + rule. Collapse each side's
-# banner to one marker so rows below stay aligned. Restrict the reference side to row 0 so a LATER
-# boxed component (e.g. a permission prompt framed with ╭) is not swallowed as a banner.
+# opens with a framed welcome box, Jack with a shading-ramp wordmark (with its identity line and rule
+# under it). Collapse each side's banner to one marker so rows below stay aligned. Restrict the
+# reference side to row 0 so a LATER boxed component (e.g. a permission prompt framed with ╭) is not
+# swallowed as a banner.
 _BANNER_REF_START = re.compile(r"^\s*╭")
 _BANNER_REF_END = re.compile(r"^\s*╰")
 _BANNER_JACK = re.compile(r"^jack · ")
-# The #319 launch WORDMARK is brand art, not UI: six block-glyph rows above the header (a
-# one-line ` ░ JACK ░` at or below 60 columns), drawn only while the transcript is EMPTY — i.e. on
-# the `paint`/`type` steps, which ARE grid-compared (`banner_lines` in
-# `crates/jack-tui/src/tui.rs`, drawn from `TuiUi::draw`). The reference draws its own framed
+# The #319 launch WORDMARK is brand art, not UI: block-glyph rows above the header, drawn only while
+# the transcript is EMPTY — i.e. on the `paint`/`type` steps, which ARE grid-compared (`banner_lines`
+# in `crates/jack-tui/src/tui.rs`, drawn from `TuiUi::draw`). The reference draws its own framed
 # banner in the same place, so comparing the marks compares two deliberately different brands.
 #
 # Match the WORDMARK'S OWN glyph run — never a general box-drawing class. The composer rule
-# (`─` U+2500), Jack's gutter (`│` U+2502) and the composer chevron (`❯`) appear in almost every
-# row and must stay comparable; a class spanning box-drawing would silently eat the two rule rows
-# that `conformance/fixtures/tui/parity/paint.txt` records. The measured forms are the 6-row mark
-# (rows lead `    ██╗`, `    ██║`, `    ██║`, `██  ██║`, `╚████╔╝`, ` ╚═══╝`) and the narrow
-# ` ░ JACK ░`. `═` U+2550 is in the class ONLY because the closing shadow row leads `╚═══╝`: the
-# rule rows use `─` U+2500, which is NOT here, so they stay comparable. (#493 grew the mark from
-# its first three rows, so the bottom row is now the one that leads with a shadow run.)
-_ART = re.compile(
-    r"^[ \t]*(?:[\u2588\u2554\u2557\u255a\u255d\u2551\u2550]{2,}|\u2591 JACK \u2591[ \t]*$)"
-)
+# (`─` U+2500), Jack's gutter (`│` U+2502) and the composer chevron (`❯`) appear in almost every row
+# and must stay comparable; a class spanning box-drawing would silently eat the two rule rows that
+# `conformance/fixtures/tui/parity/paint.txt` records.
+#
+# #773 replaced the ASCII shadow wordmark (`██╗`, `╚████╔╝`, …) with brush-script art drawn from a
+# four-step shading RAMP, and no letterform spends a run of two `█` any more — matching on `█` alone
+# would now mask a scattering of rows and leave the rest to be compared as content. So a mark is
+# matched by its RAMP, at the first non-blank row, and then through the rows that carry nothing but
+# art ink. The line-drawing letters stay in the class because the old marker is still reachable and
+# cheaper to mask than to special-case. `│` U+2502 (the gutter) is deliberately NOT in it — that is
+# what ends the block on the identity gateway and keeps a reply quoting art from being eaten.
+_ART_RAMP = "\u2588\u2593\u2592\u2591"
+_ART_GLYPHS = _ART_RAMP + "\u2550\u2551\u2554\u2557\u255a\u255d"
+# Per-cell texture the art draws INSIDE a row: the `::` scatter, the `▄▀` edge caps and the `▌` edge
+# bar (U+258C; `▐` U+2590 is its mirror, kept for symmetry).
+_ART_EXTRA = ":|\u2584\u2580\u258c\u2590"
+_ART_FILL = f" {_ART_GLYPHS}{_ART_EXTRA}"
+# A START row carries a RAMP glyph (every letterform does). A CONTINUATION row only has to be
+# entirely art ink, because the mark's lowest rows are pure `▄▀` caps, `::` scatter or a closing
+# shadow run with no ramp glyph of their own. Both must be entirely ink, so the `────` rule (whose
+# `─` is in neither class) and a reply row still fall out.
+_ART_START = re.compile(rf"^[{_ART_FILL}]*[{_ART_RAMP}][{_ART_FILL}]*$")
+_ART_ROW = re.compile(rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_GLYPHS}][{_ART_FILL}]*$")
+# The one-row COMPACT mark (` ░ JACK ░`), still reached below `ART_MIN_WIDTH`.
+_ART_COMPACT = re.compile(r"^[ \t]*\u2591 JACK \u2591[ \t]*$")
 # The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
 # non-comparison, same class as the banner. Both sides render exactly one such row; collapsing it
 # to a marker keeps a side that renders none a divergence.
@@ -1058,6 +1073,7 @@ def _collapse_banner(lines: list[str]) -> list[str]:
 def normalise(text: str) -> list[str]:
     out = []
     in_reply = False
+    in_art = False
     lines = text.split("\n")
     # Slice the preamble ONLY when a launcher row actually precedes a UI row. Slicing at the first
     # anchor unconditionally cuts a unit's own transcript: Jack's grid has no launcher and its first
@@ -1084,10 +1100,15 @@ def normalise(text: str) -> list[str]:
         if not line.strip():
             in_reply = False               # blank row closes the reply block
             continue                       # blank rows carry no content
-        if _ART.match(line):
+        if _ART_COMPACT.match(line) or _ART_START.match(line):
             in_reply = False
+            in_art = True
             if not out or out[-1] != "<ART>":
-                out.append("<ART>")        # ONE marker for the whole mark (3-row or 1-row form)
+                out.append("<ART>")        # ONE marker for the whole mark (art or COMPACT form)
+            continue
+        # A ramp-only row continues an art block already open (the mark's lower rows carry no
+        # glyph from the class that STARTED it), so it is the SAME region, not content.
+        if in_art and _ART_ROW.match(line):
             continue
         if _SPINNER.match(line) or _SPINNER_JACK.match(line):
             in_reply = False
@@ -3623,8 +3644,28 @@ def _drop_declared(lines: list[str]) -> list[str]:
 
 
 def _art_rows(text: str) -> list[str]:
-    """The raw rows the `<ART>` mask consumes, so the trace can name them."""
-    return [ln for ln in text.split("\n") if _ART.match(ln.rstrip())]
+    """The raw rows the `<ART>` mask consumes, so the trace can name them.
+
+    Mirrors the mask's own predicate and order: blank rows are dropped BEFORE the art test (a blank
+    closes the block), then a COMPACT mark or an art start row is consumed. Ramp-only rows continue
+    an art block already open, and a row carrying ink from the ramp next to box-drawing ends it.
+    """
+    out: list[str] = []
+    in_art = False
+    for ln in text.split("\n"):
+        line = ln.rstrip()
+        if not line.strip():
+            in_art = False
+            continue
+        if _ART_COMPACT.match(line) or _ART_START.match(line):
+            out.append(ln)
+            in_art = True
+            continue
+        if in_art and _ART_ROW.match(line):
+            out.append(ln)
+            continue
+        in_art = False
+    return out
 
 
 def _trace_rows(label: str, text: str, norm: list[str]) -> None:

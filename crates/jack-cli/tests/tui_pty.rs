@@ -17360,8 +17360,18 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
 /// The operator asked for an original 90s-client-style banner: a solid block wordmark plus the
 /// `-!-` info lines that name the build and tell them what to type. This drives the SHIPPED binary
 /// in a real pty and asserts that splash on the rendered grid — and, because the mark has a
-/// width-dependent shape, that a narrow frame falls back to the one-row mark instead of clipping
-/// the block art. The control case (the switch unset) proves the default logo is untouched.
+/// width-dependent shape, that a frame too narrow to hold the art at all falls back to the one-row
+/// mark. The control case (the switch unset) proves the default logo is untouched.
+///
+/// The `irc` splash keeps its OWN five-row block wordmark (`crate::irc::wordmark`) and its own
+/// 60-column fit rule, so the narrow half below drives the DEFAULT theme instead: that is where
+/// `splash::ART_MIN_WIDTH` and `splash::COMPACT` live, and 50 columns there is deliberately ABOVE
+/// the minimum, where #773 clips the picture rather than replacing it.
+/// The art's shading ramp. `░` (U+2591) is deliberately EXCLUDED even though the art uses it: the
+/// one-row COMPACT mark (` ░ JACK ░`) is drawn from `░` alone, so a class containing it would match
+/// the fallback and make "the art was not drawn" untestable.
+const BANNER_RAMP: &str = "\u{2588}\u{2593}\u{2592}";
+
 #[test]
 fn gate137_irc_opens_on_the_block_wordmark_splash() {
     let _serial = pty_lock();
@@ -17422,7 +17432,10 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
     );
     sess.quit();
 
-    // --- a narrow frame: the one-row mark, never clipped block art ---------------------------
+    // --- a narrow frame: clip the picture, do not reflow it -----------------------------------
+    // 50 columns is above ART_MIN_WIDTH, so #773 clips the 76-wide art rather than replacing it
+    // with the one-row COMPACT mark: a reflowed picture is a different picture. The one-row mark
+    // is therefore only reached BELOW the minimum, which the next frame tests.
     let base2 = serve_sse(REPLY_760);
     let home2 = temp_home();
     let narrow = Session::start_at(
@@ -17437,20 +17450,49 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
         ROWS,
     );
     assert!(
-        narrow.wait_until(|s| s.grid_text().contains("JACK")),
+        narrow.wait_until(|s| {
+            s.grid_text()
+                .lines()
+                .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c)))
+        }),
         "the narrow irc splash drew no mark at all:\n{}",
         narrow.grid_text()
     );
     let narrow_grid = narrow.grid_text();
     assert!(
-        narrow_grid.contains("\u{2591} JACK \u{2591}"),
-        "a 50-column frame did not fall back to the one-row mark:\n{narrow_grid}"
-    );
-    assert!(
-        !narrow_grid.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"),
-        "the block wordmark was drawn in a frame too narrow to hold it:\n{narrow_grid}"
+        !narrow_grid.contains(jack_tui::splash::COMPACT),
+        "a 50-column frame fell back to the one-row mark instead of clipping the art:\n{narrow_grid}"
     );
     narrow.quit();
+
+    // --- a frame too narrow for the art at all: the one-row mark ------------------------------
+    // Below ART_MIN_WIDTH the picture is worthlessly narrow, so COMPACT replaces it.
+    let base3 = serve_sse(REPLY_760);
+    let home3 = temp_home();
+    let tiny = Session::start_at(
+        &base3,
+        &home3,
+        &[],
+        true,
+        &[("NO_COLOR", "")],
+        true,
+        None,
+        jack_tui::splash::ART_MIN_WIDTH - 1,
+        ROWS,
+    );
+    assert!(
+        tiny.wait_until(|s| s.grid_text().contains(jack_tui::splash::COMPACT)),
+        "a frame below ART_MIN_WIDTH did not fall back to the one-row mark:\n{}",
+        tiny.grid_text()
+    );
+    let tiny_grid = tiny.grid_text();
+    assert!(
+        !tiny_grid
+            .lines()
+            .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c))),
+        "the art was still drawn in a frame below ART_MIN_WIDTH:\n{tiny_grid}"
+    );
+    tiny.quit();
 }
 
 // --- #765: a startup refusal must survive the teardown, and the exit must say how to come back -
