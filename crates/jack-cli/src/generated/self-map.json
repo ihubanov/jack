@@ -119,6 +119,10 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
+          "name": "JACK_AGENTS_INLINE_MAX",
+          "path": "crates/jack-cli/src/catalog.rs"
+        },
+        {
           "name": "JACK_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -737,6 +741,14 @@
         {
           "name": "JACK_SESSION_SETUP_OVERLAP",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_SKILLS_INLINE_MAX",
+          "path": "crates/jack-cli/src/catalog.rs"
+        },
+        {
+          "name": "JACK_SKILLS_INLINE_MAX_TOKENS",
+          "path": "crates/jack-cli/src/catalog.rs"
         },
         {
           "name": "JACK_SQUIRE_ENDPOINT",
