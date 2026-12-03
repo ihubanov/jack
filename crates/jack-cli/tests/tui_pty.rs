@@ -1101,6 +1101,23 @@ impl Session {
         dir: Option<&std::path::Path>,
         rows: u16,
     ) -> Self {
+        Self::start_with_cols(
+            base_url, home, extra, guardrails, child_env, record_trust, dir, COLS, rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_cols(
+        base_url: &str,
+        home: &std::path::Path,
+        extra: &[&str],
+        guardrails: bool,
+        child_env: &[(&str, &str)],
+        record_trust: bool,
+        dir: Option<&std::path::Path>,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
         if record_trust {
             // #188: the TUI is a live session; a fresh config home holds no trust record, and the
             // trust gate REFUSES there by design. Opt in exactly as a user does — record THIS test's
@@ -1193,7 +1210,7 @@ impl Session {
         let mut master: c_int = 0;
         let mut ws = libc::winsize {
             ws_row: rows,
-            ws_col: COLS,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -1255,7 +1272,7 @@ impl Session {
         }
 
         let raw = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let grid = Arc::new(Mutex::new(Grid::new_sized(COLS, rows)));
+        let grid = Arc::new(Mutex::new(Grid::new_sized(cols, rows)));
         {
             let raw = Arc::clone(&raw);
             let grid = Arc::clone(&grid);
@@ -1280,6 +1297,30 @@ impl Session {
             grid,
             pre,
         }
+    }
+
+    /// As [`Session::start_sized`], but with an explicit WIDTH as well.
+    ///
+    /// #760: the `irc` splash has a width-dependent shape — the block wordmark at 60+ cells, the
+    /// one-row mark below it — so a gate that must observe that boundary needs the frame's columns,
+    /// not just its height. `cols` goes into BOTH the `forkpty` winsize and the emulated [`Grid`],
+    /// for the same reason `rows` does: a child and a harness disagreeing about the viewport would
+    /// make the assertion describe a screen nobody sees.
+    #[allow(clippy::too_many_arguments)]
+    fn start_at(
+        base_url: &str,
+        home: &std::path::Path,
+        extra: &[&str],
+        guardrails: bool,
+        child_env: &[(&str, &str)],
+        record_trust: bool,
+        dir: Option<&std::path::Path>,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::start_with_cols(
+            base_url, home, extra, guardrails, child_env, record_trust, dir, cols, rows,
+        )
     }
 
     /// Write EVERY byte to the pty, retrying short writes and `EINTR`.
@@ -17296,4 +17337,102 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
          \n{grid}"
     );
     sess.quit();
+}
+
+/// GATE 137 (#760) — under `JACK_THEME=irc` the session opens on a classic startup splash.
+///
+/// The operator asked for an original 90s-client-style banner: a solid block wordmark plus the
+/// `-!-` info lines that name the build and tell them what to type. This drives the SHIPPED binary
+/// in a real pty and asserts that splash on the rendered grid — and, because the mark has a
+/// width-dependent shape, that a narrow frame falls back to the one-row mark instead of clipping
+/// the block art. The control case (the switch unset) proves the default logo is untouched.
+#[test]
+fn gate137_irc_opens_on_the_block_wordmark_splash() {
+    let _serial = pty_lock();
+    const REPLY_760: &str = "T760_IRC_BANNER";
+
+    // --- a roomy frame: the full five-row block wordmark plus the info lines -----------------
+    let base = serve_sse(REPLY_760);
+    let home = temp_home();
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    // The splash is drawn before the first turn, so wait on the composer and then read the grid.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("-!- Jack ")),
+        "the irc splash's build line never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // Solid block fills, not the default theme's line-drawn shadow font: `█████` is the J's top bar.
+    assert!(
+        grid.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"),
+        "the solid block wordmark is missing from the splash:\n{grid}"
+    );
+    // Five art rows, so the mark is the whole letterform rather than a clipped first row.
+    let art_rows: Vec<&str> = grid.lines().filter(|l| l.contains('\u{2588}')).collect();
+    assert!(
+        art_rows.len() >= 5,
+        "the wordmark rendered {} row(s), not the five the art defines:\n{grid}",
+        art_rows.len()
+    );
+    assert!(
+        grid.contains("-!- type /help for commands"),
+        "the splash does not tell the operator where to start:\n{grid}"
+    );
+    assert!(
+        grid.contains("-!- cwd "),
+        "the splash does not name the working directory:\n{grid}"
+    );
+    // The splash must not outlive the idle screen: it greets, then yields to the conversation.
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(REPLY_760)),
+        "the turn never landed, so the splash's departure could not be observed:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| !s.grid_text().contains("-!- type /help for commands")),
+        "the startup splash stayed on screen after the first turn:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+
+    // --- a narrow frame: the one-row mark, never clipped block art ---------------------------
+    let base2 = serve_sse(REPLY_760);
+    let home2 = temp_home();
+    let narrow = Session::start_at(
+        &base2,
+        &home2,
+        &[],
+        true,
+        &[("NO_COLOR", "")],
+        true,
+        None,
+        50,
+        ROWS,
+    );
+    assert!(
+        narrow.wait_until(|s| s.grid_text().contains("JACK")),
+        "the narrow irc splash drew no mark at all:\n{}",
+        narrow.grid_text()
+    );
+    let narrow_grid = narrow.grid_text();
+    assert!(
+        narrow_grid.contains("\u{2591} JACK \u{2591}"),
+        "a 50-column frame did not fall back to the one-row mark:\n{narrow_grid}"
+    );
+    assert!(
+        !narrow_grid.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"),
+        "the block wordmark was drawn in a frame too narrow to hold it:\n{narrow_grid}"
+    );
+    narrow.quit();
 }

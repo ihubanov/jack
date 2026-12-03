@@ -5410,7 +5410,29 @@ impl<B: Backend> TuiUi<B> {
             // greets the operator and then yields the screen to the conversation. It is skipped on
             // a frame too short or too narrow to hold it without squeezing the transcript.
             let banner = if transcript.is_empty() {
-                banner_lines(f.area().width, f.area().height, &theme)
+                if theme.is_irc() {
+                    // #760: the `irc` splash names the build, the model, the session and the cwd, so
+                    // it needs the facts the default mark does not. Read them under their locks only
+                    // for the length of this call, never across the draw.
+                    let (model, session) = {
+                        let display = self.session_display.lock().unwrap().clone();
+                        let label = self.session_label.lock().unwrap().clone();
+                        let model = self.model.lock().unwrap().clone();
+                        (model, if display.is_empty() { label } else { display })
+                    };
+                    let cwd = self.cwd.lock().unwrap().display().to_string();
+                    irc_banner_lines(
+                        f.area().width,
+                        f.area().height,
+                        &theme,
+                        crate::build_stamp::version(),
+                        &model,
+                        &session,
+                        &cwd,
+                    )
+                } else {
+                    banner_lines(f.area().width, f.area().height, &theme)
+                }
             } else {
                 Vec::new()
             };
@@ -6871,6 +6893,64 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
     .into_iter()
     .map(|row| Line::from(Span::styled(row, style)))
     .collect()
+}
+
+/// #760: the `irc` theme's startup splash — a solid block wordmark with a three-colour gradient and
+/// the `-!-` info lines a classic client printed under its banner.
+///
+/// Separate from [`banner_lines`] rather than folded into it, because the two marks have different
+/// art and different content: the default theme greets with its shadow wordmark alone, while the
+/// `irc` splash also names the build, the model, the session and the cwd. Keeping them apart is what
+/// lets every existing pinned default frame stay byte-identical.
+///
+/// Fit rules (the issue's): the six-row wordmark needs the full 23 cells plus its info lines, so a
+/// narrow frame gets the one-row [`crate::irc::BANNER_COMPACT`] mark, and a frame too short or too
+/// narrow for even that draws nothing. Every info line is clipped to the frame width here rather
+/// than relying on the pane to mask it, so "fits the width" is a fact the renderer guarantees.
+fn irc_banner_lines(
+    width: u16,
+    height: u16,
+    theme: &Theme,
+    version: &str,
+    model: &str,
+    session: &str,
+    cwd: &str,
+) -> Vec<Line<'static>> {
+    if width < 40 || height < 24 {
+        return Vec::new();
+    }
+    let dim = Style::default().fg(theme.resolve(Token::DimDetail));
+    let clip = |text: &str| -> String { text.chars().take(width as usize).collect() };
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    if (width as usize) < 60 {
+        // Too narrow for the block art: the one-row mark, in Jack's own green.
+        rows.push(Line::from(Span::styled(
+            clip(crate::irc::BANNER_COMPACT),
+            Style::default().fg(theme.resolve(Token::SpeakerJack)),
+        )));
+    } else {
+        // A top-to-bottom gradient in the irc palette: the operator's cyan, Jack's green, then the
+        // amber the bar already uses for its spinner — three distinct hues, all from `IRC_TABLE`.
+        let gradient = [
+            Token::NickUser,
+            Token::NickUser,
+            Token::SpeakerJack,
+            Token::SpeakerJack,
+            Token::Spinner,
+        ];
+        for (row, token) in crate::irc::wordmark().iter().zip(gradient) {
+            rows.push(Line::from(Span::styled(
+                clip(row),
+                Style::default().fg(theme.resolve(token)),
+            )));
+        }
+    }
+    // The blank line separates the art from the facts, the way the old clients spaced their splash.
+    rows.push(Line::from(""));
+    for line in crate::irc::banner_info(version, model, session, cwd) {
+        rows.push(Line::from(Span::styled(clip(&line), dim)));
+    }
+    rows
 }
 
 /// A pinned elapsed time in milliseconds, or `None` when a capture harness did not set

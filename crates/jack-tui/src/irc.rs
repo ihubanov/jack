@@ -261,9 +261,127 @@ pub fn activity_field(
     Some(text)
 }
 
+/// #760: one 5x5 **solid** block letter of the `irc` startup wordmark.
+///
+/// Solid fills rather than the line-drawn shadow font the default theme uses — that heavier shape is
+/// what makes the `irc` splash read as the 90s-client banner the operator asked for, while the
+/// default logo stays untouched. The art is Jack's own: box-drawing text composed here, and no other
+/// client's art or strings are reproduced.
+const GLYPH_J: [&str; 5] = [
+    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}",
+    "   \u{2588}\u{2588}",
+    "   \u{2588}\u{2588}",
+    "\u{2588}\u{2588} \u{2588}\u{2588}",
+    " \u{2588}\u{2588}\u{2588} ",
+];
+const GLYPH_A: [&str; 5] = [
+    " \u{2588}\u{2588}\u{2588} ",
+    "\u{2588}\u{2588} \u{2588}\u{2588}",
+    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}",
+    "\u{2588}\u{2588} \u{2588}\u{2588}",
+    "\u{2588}\u{2588} \u{2588}\u{2588}",
+];
+const GLYPH_C: [&str; 5] = [
+    " \u{2588}\u{2588}\u{2588}\u{2588}",
+    "\u{2588}\u{2588}   ",
+    "\u{2588}\u{2588}   ",
+    "\u{2588}\u{2588}   ",
+    " \u{2588}\u{2588}\u{2588}\u{2588}",
+];
+const GLYPH_K: [&str; 5] = [
+    "\u{2588}\u{2588}  \u{2588}",
+    "\u{2588}\u{2588} \u{2588} ",
+    "\u{2588}\u{2588}\u{2588}  ",
+    "\u{2588}\u{2588} \u{2588} ",
+    "\u{2588}\u{2588}  \u{2588}",
+];
+
+/// The wordmark's width in cells: four 5-wide glyphs and the three single spaces between them.
+/// Derived rather than written down, so the renderer's fit test cannot drift from the art.
+pub const BANNER_WORDMARK_WIDTH: usize = 4 * 5 + 3;
+
+/// The wordmark's height in rows.
+pub const BANNER_WORDMARK_HEIGHT: usize = 5;
+
+/// #760: the `irc` startup wordmark — `JACK` in five rows of solid blocks,
+/// [`BANNER_WORDMARK_WIDTH`] cells wide.
+///
+/// Composed from the glyph constants rather than typed out as five literal rows: a hand-typed row is
+/// one missed cell away from a ragged mark, and the width the renderer fits a frame against would
+/// then be a claim instead of a fact.
+#[must_use]
+pub fn wordmark() -> Vec<String> {
+    let glyphs = [GLYPH_J, GLYPH_A, GLYPH_C, GLYPH_K];
+    (0..BANNER_WORDMARK_HEIGHT)
+        .map(|row| glyphs.iter().map(|g| g[row]).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// #760: the one-row mark used when the frame is too narrow for [`wordmark`].
+pub const BANNER_COMPACT: &str = " \u{2591} JACK \u{2591}";
+
+/// #760: the `-!-` info lines old clients printed under their splash — the build, the model, the
+/// session and the cwd, then the `/help` hint, in the notice shape this module already gives a
+/// system message.
+///
+/// A value that is blank is **omitted** rather than drawn as a labelled blank: a renderer that was
+/// never told the model (the scripted test seam) must not print `-!- model ` with nothing after it.
+/// The caller clips to the frame width; this only decides what each line says.
+#[must_use]
+pub fn banner_info(version: &str, model: &str, session: &str, cwd: &str) -> Vec<String> {
+    let mut lines = vec![notice_line(&format!("Jack {version}"))];
+    for (label, value) in [("model", model), ("session", session), ("cwd", cwd)] {
+        if let Some(v) = Some(value.trim()).filter(|v| !v.is_empty()) {
+            lines.push(notice_line(&format!("{label} {v}")));
+        }
+    }
+    lines.push(notice_line("type /help for commands"));
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #760: the wordmark is the width it advertises on EVERY row — the renderer decides whether a
+    /// frame has room from [`BANNER_WORDMARK_WIDTH`], so a ragged row would either clip the mark or
+    /// leave a margin the fit test never accounted for.
+    #[test]
+    fn the_wordmark_is_rectangular_at_the_width_it_advertises() {
+        let rows = wordmark();
+        assert_eq!(rows.len(), BANNER_WORDMARK_HEIGHT);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.chars().count(),
+                BANNER_WORDMARK_WIDTH,
+                "row {i} is not {BANNER_WORDMARK_WIDTH} cells: {row:?}"
+            );
+        }
+        // Solid fills are what separate this mark from the default theme's shadow font.
+        assert!(rows.iter().all(|r| r.contains('\u{2588}')));
+    }
+
+    /// #760: the info lines carry the facts the issue names, and a fact the renderer does not have
+    /// is omitted rather than printed as a labelled blank.
+    #[test]
+    fn banner_info_names_the_build_and_drops_values_it_does_not_have() {
+        let all = banner_info("0.2.0", "DeepSeek-V4.1", "lane-760", "/home/zoe/src/jack");
+        assert_eq!(all[0], "-!- Jack 0.2.0");
+        assert!(all.iter().any(|l| l.contains("model DeepSeek-V4.1")));
+        assert!(all.iter().any(|l| l.contains("session lane-760")));
+        assert!(all.iter().any(|l| l.contains("cwd /home/zoe/src/jack")));
+        assert_eq!(all.last().unwrap(), "-!- type /help for commands");
+
+        // No model and no session known: those lines are ABSENT, never blank labels.
+        assert_eq!(
+            banner_info("0.2.0", "  ", "", "/tmp"),
+            vec![
+                "-!- Jack 0.2.0".to_string(),
+                "-!- cwd /tmp".to_string(),
+                "-!- type /help for commands".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn nick_prefers_the_setting_then_the_username_then_the_fallback() {
