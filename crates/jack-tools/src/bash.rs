@@ -70,6 +70,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -425,6 +427,10 @@ pub struct Bash {
     /// #696: the first look's offset, normally [`crate::observe::FIRST_LOOK`]. A field so a test
     /// can drive the schedule in milliseconds instead of sleeping through a real 30 s interval.
     look_first: Duration,
+    /// #775: the previous signal death, so the second identical opaque one can ask for diagnosis
+    /// instead of inviting a third blind retry.
+    #[cfg(unix)]
+    recent: RecentDeaths,
 }
 
 impl Bash {
@@ -454,6 +460,8 @@ impl Bash {
             // Wired by the session (`with_observer`); unwired means every look is `Continue`.
             observer: crate::observe::ObserverSlot::default(),
             look_first: crate::observe::FIRST_LOOK,
+            #[cfg(unix)]
+            recent: RecentDeaths::default(),
         }
     }
 
@@ -681,6 +689,8 @@ impl Tool for Bash {
                 spec.as_ref(),
                 ctx.cancelled.clone(),
                 self.missing_tool_hint,
+                #[cfg(unix)]
+                &self.recent,
                 // `get()` already clones out of the shared slot; a look with nothing wired is
                 // `Continue`, so `None` here is the armed-but-unwired case, not an error.
                 self.observe.then(|| (self.observer.get(), self.look_first)),
@@ -1035,8 +1045,12 @@ fn spawn_background(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = match spawn.spawn() {
         Ok(child) => child,
+        // #775: a spawn failure, not a death — the same distinction the foreground path draws.
         Err(err) => {
-            return Outcome::error(format!("Bash: failed to start the background job: {err}"))
+            return Outcome::error(format!(
+                "Bash: could not start the command shell `{shell}` for the background job — the \
+                 command never ran: {err}"
+            ))
         }
     };
     let group = child.id();
@@ -1056,6 +1070,7 @@ fn spawn_background(
         process_group: Some(group),
     });
 
+    let job_started = Instant::now();
     let job_id = id.clone();
     let job_description = description.to_string();
     let job_command = command.to_string();
@@ -1068,7 +1083,13 @@ fn spawn_background(
         // followed destroyed that output. Wait for every member of the group to leave the RUNNING
         // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
         // signals the group, and this poll then sees it empty.
-        let exit_code = child.wait().ok().and_then(|status| status.code());
+        // #775: the same distinction the foreground path draws — a death is not a missing code.
+        let status = child.wait().ok();
+        let exit_code = status.as_ref().and_then(|s| s.code());
+        #[cfg(unix)]
+        let signal = status.as_ref().and_then(|s| s.signal());
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
         while group_has_live_member(group) {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1082,6 +1103,8 @@ fn spawn_background(
             command: job_command,
             output_tail: read_tail(&job_path),
             exit_code,
+            signal,
+            elapsed: job_started.elapsed(),
             output_path: job_path,
         });
     });
@@ -1208,6 +1231,9 @@ fn run(
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     // #680 fix 2: name a missing tool on `exit 127`. `false` is the exact pre-#680 rendering.
     missing_tool_hint: bool,
+    // #775: the session's run of previous signal deaths, so a second identical opaque death can
+    // ask for diagnosis instead of inviting a third blind retry.
+    #[cfg(unix)] recent: &RecentDeaths,
     // #696: observe the live output and let an injected observer decide continue/abort/steer.
     // `None` is the exact pre-#696 path: no tail is kept and nothing is looked at. `Some` carries
     // who to ask (absent means nobody, so every look is `Continue`) and how far into the call the
@@ -1260,7 +1286,14 @@ fn run(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = match spawn.spawn() {
         Ok(child) => child,
-        Err(err) => return Outcome::error(format!("Bash: failed to spawn `sh`: {err}")),
+        // #775: a spawn failure is NOT a death — nothing ran, so it must not be read as one when
+        // `Exit code -1` (or a signal sentence) is the shape the model has learned to expect. Said
+        // apart, naming the shell, because the usual cause is the shell itself.
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: could not start the command shell `{shell}` — the command never ran: {err}"
+            ))
+        }
     };
     #[cfg(unix)]
     let group = child.id();
@@ -1597,6 +1630,40 @@ fn run(
         return Outcome::error(format!("{what}\n{stdout}{stderr}"));
     }
 
+    // #775: a death by SIGNAL is its own outcome, not a mystery `-1`. `status.code()` is `None`
+    // exactly when the shell was signalled, so the model used to be told `Exit code -1` with no
+    // name, no time, and no way to tell a timeout from an OOM kill from an SSH drop. It is now said
+    // explicitly — signal name and number, elapsed time, the cheap likely cause — with whatever
+    // output was captured before the death, and a diagnosis nudge if this is the second identical
+    // opaque death in a row.
+    //
+    // `--allowed` Windows has no signals here; the `-1` path below still covers it.
+    #[cfg(unix)]
+    if let Some(signal) = status.and_then(|s| s.signal()) {
+        let merged = format!("{stdout}{stderr}");
+        let mut sentence =
+            killed_sentence(&signal_label(signal), started.elapsed(), signal, command);
+        if recent.record_death(command, merged.is_empty()) {
+            sentence.push('\n');
+            sentence.push_str(DIAGNOSE_NUDGE);
+        }
+        // The SAME two shapes the non-zero exit uses below, so a reader sees one layout: nothing
+        // captured, or the evidence under its banner. The confinement note is the only extra.
+        let content = match &sandbox_note {
+            Some(note) if merged.is_empty() => note.clone(),
+            Some(note) => format!("{note}\n{merged}"),
+            None => merged.clone(),
+        };
+        return Outcome::error(if merged.is_empty() {
+            if content.is_empty() {
+                sentence
+            } else {
+                format!("{sentence}\n{content}")
+            }
+        } else {
+            format!("{sentence}\n\n--- command output (stdout+stderr) ---\n{content}")
+        });
+    }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     // Spec §3.1: the observed contract folds stderr into the single captured output and leaves the
     // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
@@ -1647,6 +1714,201 @@ fn run(
                 "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{content}"
             ))
         }
+    }
+}
+
+/// #775: the conventional NAME of `signal`, for the death sentence.
+///
+/// A fixed table rather than `strsignal` so the text is stable across libcs and does not depend on
+/// locale. An unknown number falls back at the call site to `SIGNAL <n>`, so no signal is ever
+/// rendered as nothing.
+#[cfg(unix)]
+fn signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGURG => "SIGURG",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGVTALRM => "SIGVTALRM",
+        libc::SIGPROF => "SIGPROF",
+        libc::SIGWINCH => "SIGWINCH",
+        libc::SIGIO => "SIGIO",
+        libc::SIGPWR => "SIGPWR",
+        libc::SIGSYS => "SIGSYS",
+        _ => return None,
+    })
+}
+
+/// #775: `SIGKILL (signal 9)` — a name when the number is known, a plain number otherwise.
+#[cfg(unix)]
+pub(crate) fn signal_label(signal: i32) -> String {
+    match signal_name(signal) {
+        Some(name) => format!("{name} (signal {signal})"),
+        None => format!("signal {signal}"),
+    }
+}
+
+/// #775: `0.8s` — the elapsed time, in one decimal, for the death sentence.
+///
+/// Coarser than milliseconds on purpose: the number exists to separate "died at once" from "died
+/// after a while", and false precision would invite reading more from it than it can support.
+#[cfg(unix)]
+fn elapsed_label(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+/// #775: whether THIS process sits in a cgroup with a finite `memory.max`.
+///
+/// Read lazily, only on a SIGKILL, so the happy path pays nothing. The child stays in the parent's
+/// cgroup, so a finite cap here is a cap on the command too. Any unreadable step answers `false`:
+/// an absent hint is harmless, a wrong one is not.
+#[cfg(target_os = "linux")]
+fn under_memory_cap() -> bool {
+    let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    // `0::/user.slice/…` — cgroup v2's unified hierarchy is the `0::` line.
+    let Some(path) = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let Ok(max) = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")) else {
+        return false;
+    };
+    !matches!(max.trim(), "" | "max")
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn under_memory_cap() -> bool {
+    false
+}
+
+/// #775: the cheap likely cause of a death, where one can be named without guessing.
+///
+/// Only shapes a `Bash` command actually meets are covered, and each one is cheap: a cgroup read for
+/// SIGKILL, a constant for SIGPIPE/SIGHUP, and a lexical scan of the command for a self-kill sweep
+/// (#680's `pkill`/`killall` class). Anything unrecognised answers `None` rather than a speculation.
+#[cfg(unix)]
+fn death_hint(signal: i32, command: &str) -> Option<&'static str> {
+    match signal {
+        libc::SIGKILL if under_memory_cap() => Some(
+            "possible cause: the lane memory cap (MemoryMax) — the OOM killer SIGKILLs inside a \
+             capped cgroup",
+        ),
+        libc::SIGKILL => Some(
+            "a SIGKILL is never the command's own choice: an OOM kill, a supervisor, or `kill -9`",
+        ),
+        libc::SIGPIPE => {
+            Some("possible cause: a pipe reader exited early (`| head`, a closed pager)")
+        }
+        libc::SIGHUP => Some(
+            "possible cause: it lost its controlling terminal — the parent went away, or a \
+             `nohup`-less child outlived it",
+        ),
+        _ => None,
+    }
+    .or_else(|| {
+        // #680: a sweep in the command's own text can match the wrapper shell (`killall zsh`) or a
+        // sibling; `pkill -f`/`killall`/`kill %N` are the observed shapes.
+        let sweep = ["pkill", "killall", "kill %"]
+            .iter()
+            .any(|p| command.contains(p));
+        sweep.then_some(
+            "possible cause: a process sweep in the command itself (`pkill`/`killall`/`kill %N`) \
+             matched this shell",
+        )
+    })
+}
+
+/// #775: the whole death sentence, without the captured output.
+#[cfg(unix)]
+fn killed_sentence(label: &str, elapsed: Duration, signal: i32, command: &str) -> String {
+    let mut line = format!(
+        "Bash: command killed by {label} after {}",
+        elapsed_label(elapsed)
+    );
+    if let Some(hint) = death_hint(signal, command) {
+        line.push_str(&format!("\nHint: {hint}"));
+    }
+    line
+}
+
+/// #775: the nudge once the SAME command has died opaquely twice in a row (requirement 4).
+///
+/// A third blind retry is what the issue asks to stop. One line, on the second failure only, and
+/// only when nothing at all was captured — with output in hand the model already has evidence.
+#[cfg(unix)]
+const DIAGNOSE_NUDGE: &str = "Hint: this command has now died twice with no output — stop \
+     retrying it blind: re-run it under `bash -x`, send its stderr to a file, or take another route";
+
+/// #775: how many opaque deaths IN A ROW of the SAME command it takes to earn [`DIAGNOSE_NUDGE`].
+#[cfg(unix)]
+const OPAQUE_DEATHS_BEFORE_NUDGE: u8 = 2;
+
+/// #775: the last command that died by signal, and how many identical opaque deaths it has now
+/// had in a row.
+///
+/// Held on the tool and cloned by `Arc`, so it survives across calls of one session (the tool is
+/// built once and reused) without a process global that two sessions in one process would share.
+/// "Identical" is the exact command text: a changed command is a different attempt.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RecentDeaths(std::sync::Arc<std::sync::Mutex<RecentDeath>>);
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct RecentDeath {
+    command: Option<String>,
+    opaque: u8,
+}
+
+#[cfg(unix)]
+impl RecentDeaths {
+    /// Record one signal death of `command`; `true` when the nudge is now owed.
+    ///
+    /// A command that HAS output is not opaque, so it resets the run — the model already has
+    /// evidence to work from and a nudge would be noise.
+    fn record_death(&self, command: &str, opaque: bool) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !opaque {
+            state.command = Some(command.to_string());
+            state.opaque = 0;
+            return false;
+        }
+        let same = state.command.as_deref() == Some(command);
+        state.opaque = if same {
+            state.opaque.saturating_add(1)
+        } else {
+            1
+        };
+        state.command = Some(command.to_string());
+        state.opaque == OPAQUE_DEATHS_BEFORE_NUDGE
     }
 }
 
@@ -3390,5 +3652,116 @@ mod tests {
             0,
             "an unarmed tool asked the observer anyway"
         );
+    }
+
+    /// #775: a signal is named, both ways it is rendered — the number is never lost and an unknown
+    /// number still reads as a signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_is_named_and_unknown_numbers_still_read() {
+        assert_eq!(signal_name(libc::SIGKILL), Some("SIGKILL"));
+        assert_eq!(signal_label(libc::SIGKILL), "SIGKILL (signal 9)");
+        assert_eq!(signal_label(libc::SIGHUP), "SIGHUP (signal 1)");
+        assert_eq!(signal_label(libc::SIGPIPE), "SIGPIPE (signal 13)");
+        assert_eq!(signal_name(12345), None);
+        assert_eq!(signal_label(12345), "signal 12345");
+    }
+
+    /// #775: the elapsed time is one decimal and coarse — it separates "at once" from "after a
+    /// while" and claims nothing finer.
+    #[cfg(unix)]
+    #[test]
+    fn the_elapsed_time_is_coarse() {
+        assert_eq!(elapsed_label(Duration::from_millis(800)), "0.8s");
+        assert_eq!(elapsed_label(Duration::from_millis(50)), "0.1s");
+        assert_eq!(elapsed_label(Duration::from_secs(12)), "12.0s");
+    }
+
+    /// #775: the cheap causes are named where they are known and nowhere else — a wrong hint is
+    /// worse than none.
+    #[cfg(unix)]
+    #[test]
+    fn a_likely_cause_is_named_only_where_one_is_cheap() {
+        let k = death_hint(libc::SIGKILL, "true").expect("SIGKILL always has a line");
+        assert!(k.contains("SIGKILL"), "{k}");
+        assert!(death_hint(libc::SIGPIPE, "true")
+            .unwrap()
+            .contains("pipe reader"));
+        assert!(death_hint(libc::SIGHUP, "true")
+            .unwrap()
+            .contains("controlling terminal"));
+        assert_eq!(
+            death_hint(libc::SIGTERM, "true"),
+            None,
+            "nothing cheap to say"
+        );
+        // #680: a self-kill sweep in the command's own text is called out on ANY death.
+        let sweep = death_hint(libc::SIGTERM, "killall zsh").expect("a sweep is named");
+        assert!(sweep.contains("pkill`/`killall"), "{sweep}");
+        assert!(death_hint(libc::SIGINT, "pkill -f xargs").is_some());
+    }
+
+    /// #775: the death sentence carries the label, the time and, only when there is one, the hint.
+    #[cfg(unix)]
+    #[test]
+    fn the_death_sentence_names_the_signal_and_the_time() {
+        let line = killed_sentence(
+            "SIGKILL (signal 9)",
+            Duration::from_millis(800),
+            libc::SIGKILL,
+            "true",
+        );
+        assert!(
+            line.starts_with("Bash: command killed by SIGKILL (signal 9) after 0.8s"),
+            "{line}"
+        );
+        assert!(line.contains("Hint: "), "{line}");
+        let bare = killed_sentence(
+            "SIGTERM (signal 15)",
+            Duration::from_millis(300),
+            libc::SIGTERM,
+            "true",
+        );
+        assert_eq!(
+            bare,
+            "Bash: command killed by SIGTERM (signal 15) after 0.3s"
+        );
+        assert!(!bare.contains("Hint"), "an unhelpful hint was emitted");
+    }
+
+    /// #775: the nudge is owed on the SECOND identical opaque death — once, not on every one after.
+    #[cfg(unix)]
+    #[test]
+    fn the_diagnosis_nudge_is_owed_once_on_the_second_identical_death() {
+        let recent = RecentDeaths::default();
+        assert!(
+            !recent.record_death("cmd", true),
+            "the first death must not nudge"
+        );
+        assert!(
+            recent.record_death("cmd", true),
+            "the second identical death owes the nudge"
+        );
+        assert!(!recent.record_death("cmd", true), "and not the third");
+        // A different command starts its own run.
+        assert!(!recent.record_death("other", true));
+        assert!(recent.record_death("other", true));
+    }
+
+    /// #775: a death that DID capture output is not opaque, so it breaks the run.
+    #[cfg(unix)]
+    #[test]
+    fn a_death_with_output_breaks_the_opaque_run() {
+        let recent = RecentDeaths::default();
+        assert!(!recent.record_death("cmd", true));
+        assert!(
+            !recent.record_death("cmd", false),
+            "output in hand: no nudge"
+        );
+        assert!(
+            !recent.record_death("cmd", true),
+            "the run restarted, so this is the first again"
+        );
+        assert!(recent.record_death("cmd", true));
     }
 }
