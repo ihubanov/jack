@@ -20251,7 +20251,7 @@ mod outcome_grounded_752_tests {
     fn the_failing_step_is_the_last_failure_and_the_fix_is_the_first_recovery() {
         let choices = vec![
             a_line(0, "A", "retry: try the same call again"),
-            a_line(1, "B", "read-the-docs: go and read the reference"),
+            a_line(1, "B", "consult-docs: check the written guide"),
             a_line(2, "C", "escalate: hand the problem to a child"),
         ];
         // 0 progressed, 1 did not, 2 did. Two later failures must not be invented.
@@ -20262,7 +20262,7 @@ mod outcome_grounded_752_tests {
 
         assert_eq!(
             evidence.failing_step.as_deref(),
-            Some("step 1: picked B: read-the-docs: go and read the reference"),
+            Some("step 1: picked B: consult-docs: check the written guide"),
             "the failing step must name the step that did not progress, not the last step"
         );
         assert_eq!(
