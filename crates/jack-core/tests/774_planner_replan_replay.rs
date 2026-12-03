@@ -405,13 +405,19 @@ async fn repeated_branch_events_stop_injecting_after_the_budget() {
 ///
 /// A `ToolUse` with no matching `ToolResult` is a step in flight. The assertion is on PLACEMENT in
 /// the transcript: no `[planner] ` steer may sit between a tool call and the result that answers
-/// it. Before #774 the steer was appended at the top of every loop iteration without regard to the
-/// round's state, so a steer could land on a half-finished round — the model then re-planned
-/// instead of finishing the read it had opened.
+/// it, so the model is never asked to re-plan instead of finishing the read it opened.
 ///
-/// This arm is not a duplicate of test 1: that one bounds the COUNT, this one bounds the PLACE, and
-/// a fix that stopped after two steers but still placed them mid-round satisfies test 1 and fails
-/// here.
+/// **Known limitation, measured.** This arm passes for a structural reason as much as for the
+/// refusal: both injection sites sit at the top of the loop body, and by the time control reaches
+/// them the round's results are already appended (`agent.rs`: the assistant turn is pushed, its
+/// results follow in the SAME iteration, then `continue`). Instrumenting
+/// `progress_ledger::step_in_flight` logs `false` on all ten calls of this replay, and removing the
+/// refusal from `may_inject` leaves this test green. So the arm pins the SHAPE the operator sees
+/// (no steer between a call and its result) but cannot prove the refusal is what produces it — the
+/// direct unit tests in `progress_ledger::tests` do that. The refusal still earns its place: it is
+/// what keeps the shape if a site ever moves below the result append.
+///
+/// It is not a duplicate of test 1: that one bounds the COUNT, this one bounds the PLACE.
 #[tokio::test]
 async fn an_unfinished_step_is_never_interrupted_by_a_replan() {
     let dir = scratch("placement");

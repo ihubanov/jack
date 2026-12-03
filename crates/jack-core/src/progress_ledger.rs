@@ -517,4 +517,84 @@ mod tests {
             "{ledger}"
         );
     }
+
+    // #774: `step_in_flight` is what the re-plan refusal consults. The integration replay cannot
+    // prove it in place — every live injection sits at a loop top where the round is already
+    // answered — so these are its only direct tests.
+
+    #[test]
+    fn a_call_with_no_result_is_a_step_in_flight() {
+        let messages = vec![
+            text(Role::User, "read the issue", false),
+            call("a", "Read", serde_json::json!({"file_path": "/w/issue.md"})),
+        ];
+        assert!(step_in_flight(&messages));
+    }
+
+    #[test]
+    fn an_answered_call_is_not_in_flight() {
+        let messages = vec![
+            text(Role::User, "read the issue", false),
+            call("a", "Read", serde_json::json!({"file_path": "/w/issue.md"})),
+            result("a", "contents", false),
+        ];
+        assert!(!step_in_flight(&messages));
+    }
+
+    #[test]
+    fn a_partly_answered_round_is_still_in_flight() {
+        // The newest round issued two calls; only one came back. The round is open, so a re-plan
+        // would still be landing over the model's work.
+        let messages = vec![
+            text(Role::User, "read both", false),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "a".to_string(),
+                        name: "Read".to_string(),
+                        input: serde_json::json!({"file_path": "/w/a.md"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "b".to_string(),
+                        name: "Read".to_string(),
+                        input: serde_json::json!({"file_path": "/w/b.md"}),
+                    },
+                ],
+                is_meta: false,
+            },
+            result("a", "one", false),
+        ];
+        assert!(step_in_flight(&messages));
+    }
+
+    #[test]
+    fn only_the_newest_round_is_consulted() {
+        // A completed round followed by a prompt and no call is not in flight: the shape every loop
+        // top actually has.
+        let messages = vec![
+            text(Role::User, "read it", false),
+            call("a", "Read", serde_json::json!({"file_path": "/w/a.md"})),
+            result("a", "done", false),
+            text(Role::User, "now summarise", false),
+        ];
+        assert!(!step_in_flight(&messages));
+    }
+
+    #[test]
+    fn a_cancelled_call_stamped_with_a_result_is_not_in_flight() {
+        // The loop stamps a cancelled call with an error result rather than dropping it, so a
+        // cancel can never read as an open step.
+        let messages = vec![
+            text(Role::User, "read it", false),
+            call("a", "Read", serde_json::json!({"file_path": "/w/a.md"})),
+            result("a", "cancelled", true),
+        ];
+        assert!(!step_in_flight(&messages));
+    }
+
+    #[test]
+    fn a_transcript_with_no_ask_is_not_in_flight() {
+        assert!(!step_in_flight(&[]));
+    }
 }
