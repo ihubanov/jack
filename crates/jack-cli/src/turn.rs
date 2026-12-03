@@ -1735,6 +1735,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 &prep,
                 &result.outcome,
                 result.verified,
+                result.turns,
                 final_text(&result.messages),
             );
             // Reported, never fatal: a lesson write is an optimisation, and a store fault must not
@@ -2143,7 +2144,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // loop. A held session's task ends where its stdin does, which is outside the loop — so the
     // outcome, the verified bit and the final text have to be carried out of it. `None` means no
     // turn ever completed (EOF before the first frame), and a run that did nothing teaches nothing.
-    let mut last_ending: Option<(TurnOutcome, bool, String)> = None;
+    let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
 
     // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
     // frame — the same "the process is parked and nothing is running" state the `-p` path names
@@ -2409,7 +2410,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // loop, so the three facts the lesson write needs are the last completed turn's.
                 // The set is a REPLACE rather than an append: a multi-turn session's task is the
                 // session, and the ending that matters is the one it stopped on.
-                last_ending = Some((result.outcome.clone(), result.verified, final_text));
+                last_ending = Some((
+                    result.outcome.clone(),
+                    result.verified,
+                    final_text,
+                    result.turns,
+                ));
                 // #678: NO terminal frame is written here. Each completed turn already wrote its own
                 // `result` before this settle ran (the answer turn), or inside the settle (a relay
                 // turn) — so a frame here would be a SECOND one for the same turn, which both the
@@ -2449,8 +2455,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // EOF is the task end for a held session (`at_task_end` is `true` inside the helper), and the
     // ending is the last COMPLETED turn's — a session that never answered a frame has none, and
     // teaches nothing.
-    if let Some((outcome, verified, final_state)) = last_ending {
-        if let Some(write) = write_task_end_lessons(&prep, &outcome, verified, final_state) {
+    if let Some((outcome, verified, final_state, turns)) = last_ending {
+        if let Some(write) = write_task_end_lessons(&prep, &outcome, verified, turns, final_state) {
             // Reported, never fatal: silent when the gate is off (the `None` above).
             eprintln!("reasoning agent: {}", write.as_str());
         }
@@ -2801,6 +2807,14 @@ fn task_graph_facts(graph_path: Option<&Path>) -> TaskGraphFacts {
             .iter()
             .map(jack_core::reasoning::ChoiceLine::from_record)
             .collect(),
+        // A pick says what the agent CHOSE; this says whether choosing it worked. The two are
+        // separate journal records that arrive at different times, and only this one can name the
+        // step that failed.
+        progressed: graph
+            .choice_outcomes()
+            .iter()
+            .map(|outcome| (outcome.seq, outcome.progressed))
+            .collect(),
         inert: Some(graph.inert_counts()),
     }
 }
@@ -2815,6 +2829,10 @@ fn task_graph_facts(graph_path: Option<&Path>) -> TaskGraphFacts {
 struct TaskGraphFacts {
     /// The choice lines the lesson rewrite reads (§640 stage 5).
     choices: Vec<jack_core::reasoning::ChoiceLine>,
+    /// #752 candidate 1: `(seq, progressed)` for every RESOLVED choice — the witness a
+    /// `ChoiceRecord` cannot carry. This is what tells the rewrite which step failed and what later
+    /// step got the run moving again, instead of asking it to infer a verdict from the picks.
+    progressed: Vec<(u64, bool)>,
     /// The inert-consult tally (#640 note 36788), or `None` when the journal could not be replayed.
     ///
     /// `None` and not an all-zero [`jack_graph::InertCounts`], because the derive's zero would
@@ -2964,6 +2982,7 @@ fn write_task_end_lessons(
     prep: &Prepared,
     outcome: &TurnOutcome,
     verified: bool,
+    turns: u32,
     final_state: String,
 ) -> Option<jack_core::reasoning::LessonWrite> {
     let window = prep.reasoning.as_ref()?;
@@ -2979,6 +2998,22 @@ fn write_task_end_lessons(
     // Counted BEFORE the vec is moved into the rewrite, so the line describes the input it was
     // actually given rather than a second reading of the journal.
     let choices = facts.choices.len();
+    // #752 candidate 1: the outcome-grounded evidence, built ONLY when its switch is on. Off, no
+    // evidence is constructed and the rewrite renders byte for byte what it rendered before — the
+    // same default-off discipline every switch in this feature keeps.
+    //
+    // The failure text is the ending's own plain-English sentence, not a tool message: the journal
+    // records `progressed` per choice and no error string, so `failure_detail` is the one honest
+    // account of WHY the run ended the way it did. A recovery run that never failed has none.
+    let evidence = if settings.outcome_grounded_rewrite {
+        jack_core::reasoning::AttemptEvidence::from_run(
+            &facts.choices,
+            &facts.progressed,
+            outcome.failure_detail(turns),
+        )
+    } else {
+        None
+    };
     let write = window.record_task_end(
         kind,
         outcome,
@@ -2991,6 +3026,7 @@ fn write_task_end_lessons(
         // cannot claim.
         "not counted".to_string(),
         facts.choices,
+        evidence,
     );
     jack_provider::debug::log(&task_end_summary(
         kind,

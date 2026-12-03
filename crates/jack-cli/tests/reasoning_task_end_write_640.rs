@@ -205,6 +205,16 @@ fn store_path(home: &Path) -> PathBuf {
 /// The home is a parameter rather than created here because the whole point is two runs sharing one
 /// store; a fresh home per run would make the second run a cold start and prove nothing.
 fn drive_in(home: &Path, gate: Option<&str>) -> (Vec<String>, String) {
+    drive_in_env(home, gate, &[])
+}
+
+/// [`drive_in`] with additional environment, so a test can arm a switch of its own (#752) without
+/// every existing caller having to name it.
+fn drive_in_env(
+    home: &Path,
+    gate: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (Vec<String>, String) {
     let (base_url, bodies) = serve();
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
@@ -233,6 +243,16 @@ fn drive_in(home: &Path, gate: Option<&str>) -> (Vec<String>, String) {
         None => {
             command.env_remove("JACK_REASONING_AGENT");
         }
+    }
+    // Removed FIRST, then armed by `extra`: a switch this test does not name must never be inherited
+    // from the shell running the suite, or a local export would silently change what it measures.
+    for key in [
+        "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
+    ] {
+        command.env_remove(key);
+    }
+    for (key, value) in extra {
+        command.env(key, value);
     }
     let out = command
         .output()
@@ -317,4 +337,71 @@ fn the_switch_off_writes_no_store() {
         !store_path(&home).exists(),
         "an ordinary launch must not create a lesson store at all. stderr: {stderr}"
     );
+}
+
+/// #752 candidate 1, ARMED: the rewrite request carries the outcome-grounded block.
+///
+/// The observable is the REQUEST the process actually sent, not a unit-call return: the switch has
+/// to survive `from_env`, the window, `record_task_end` and the renderer to appear here. A unit test
+/// that built the input by hand would prove none of that — which is the gap #640 stage 3/4 taught.
+///
+/// The failing run is the same `--max-turns` wall the other tests here use, so the ending is a real
+/// failure and `failure_detail` has a sentence to contribute.
+#[test]
+fn the_outcome_grounded_switch_reaches_the_writer() {
+    let home = scratch_home("og-armed");
+    let (rows, stderr) = drive_in_env(
+        &home,
+        Some("1"),
+        &[("JACK_REASONING_REWRITE_OUTCOME_GROUNDED", "1")],
+    );
+    let rewrite = rows
+        .iter()
+        .find(|row| row.contains(REWRITE_MARKER))
+        .unwrap_or_else(|| {
+            panic!(
+                "the run ended unproved with the gate on, so a rewrite must have been requested. \
+                 requests made: {}\nstderr: {stderr}",
+                rows.len()
+            )
+        });
+    assert!(
+        rewrite.contains("Outcome-grounded evidence:"),
+        "an armed run must show the writer the outcome block. request: {rewrite}"
+    );
+    assert!(
+        rewrite.contains("what the failure said:"),
+        "the block must carry the ending's own sentence, which is the error text this arm adds. \
+         request: {rewrite}"
+    );
+    assert!(
+        rewrite.contains("names the trigger of that step"),
+        "the block must ask for a concrete trigger — that is the behaviour change. request: {rewrite}"
+    );
+}
+
+/// #752 candidate 1, THE NEGATIVE TWIN: the same run with the switch unset shows none of it.
+///
+/// This is the shipped default. Asserted on the request body rather than on stderr, because the
+/// claim is "the writer was shown what it was shown before" — a stricter statement than "the switch
+/// was not logged".
+#[test]
+fn the_outcome_grounded_switch_off_shows_the_writer_nothing_new() {
+    let home = scratch_home("og-off");
+    let (rows, stderr) = drive_in_env(&home, Some("1"), &[]);
+    let rewrite = rows
+        .iter()
+        .find(|row| row.contains(REWRITE_MARKER))
+        .unwrap_or_else(|| {
+            panic!(
+                "the gate is still on, so the rewrite must still be requested — the outcome switch \
+                 is a separate arm. requests made: {}\nstderr: {stderr}",
+                rows.len()
+            )
+        });
+    assert!(
+        !rewrite.contains("Outcome-grounded evidence:"),
+        "the default-off arm must render none of the block. request: {rewrite}"
+    );
+    assert!(!rewrite.contains("names the trigger of that step"));
 }
