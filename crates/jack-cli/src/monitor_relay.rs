@@ -423,9 +423,13 @@ impl MonitorRelay {
     /// #768: how long one uninterrupted run of repeats may last before the watch is reported as
     /// stalled, once.
     ///
-    /// Builder-shaped for tests, which cannot wait two minutes and must not read ambient env.
+    /// Test-only by construction: the shipped threshold comes from [`STALL_ENV`] at
+    /// [`Self::new`], so production has no reason to override it. Gated to `cfg(test)` because
+    /// CI's `cargo clippy -p jack-cli --features tui -- -D warnings` lints `bin`+`lib` WITHOUT
+    /// `--all-targets`, where an ungated test-only builder is dead code and reds the job.
     /// `Duration::ZERO` keeps the fold and drops the report — the documented way to say "I only
     /// wanted the wakes stopped".
+    #[cfg(test)]
     #[must_use]
     pub fn with_stall_after(mut self, stall_after: Duration) -> Self {
         self.stall_after = stall_after;
