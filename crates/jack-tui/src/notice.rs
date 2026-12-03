@@ -74,7 +74,18 @@ pub fn shorten(message: &str) -> String {
     // eats a `\n`, which welds `update]working` into one word — the #186 defect in miniature. The
     // newlines become single spaces here, so the row reads as prose and the full-detail view's
     // `full.replace('\n', " ")` renders the same thing this does.
-    let message = message.replace('\n', " ");
+    shorten_line(&message.replace('\n', " "))
+}
+
+/// The same redaction over ONE line: no absolute paths, no raw uuids, indentation untouched.
+///
+/// Split out of [`shorten`] for #757. A *block* notice (the `/takeover` help, an import listing)
+/// must keep one row per source line, and a table's columns ARE its leading spaces — so the
+/// per-line unit has to be reachable without the newline weld the one-row form needs.
+///
+/// Leading spaces survive because `split(' ')` yields the empty tokens they create, and each one
+/// is re-emitted as the joining space.
+fn shorten_line(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     for (i, token) in message.split(' ').enumerate() {
         if i > 0 {
@@ -94,6 +105,19 @@ pub fn shorten(message: &str) -> String {
         }
     }
     out
+}
+
+/// #757: a block notice's rows — every SOURCE line keeps its own row and its own indentation.
+///
+/// Used where a notice is a *block* rather than a progress line: `/takeover help` is one verb per
+/// row and its columns are the indentation, and welding it into a single wrapped paragraph is the
+/// reported defect. Each line gets the same redaction the one-row form applies, so a block cannot
+/// leak a path or a raw uuid that a one-row notice would have hidden.
+///
+/// `lines()` drops a trailing newline, so a producer's final `\n` cannot add a blank row.
+#[must_use]
+pub fn shorten_lines(message: &str) -> Vec<String> {
+    message.lines().map(shorten_line).collect()
 }
 
 /// Which source a notice belongs to, for collapsing repeats — `None` when it is not a repeat.
@@ -309,5 +333,52 @@ mod tests {
     #[test]
     fn the_group_row_names_the_source_and_the_count() {
         assert_eq!(grouped_line("monitor-1", 7), "[note] monitor-1: 7 updates");
+    }
+
+    /// #757's defect at its smallest: `shorten` welds a block into one row, which is right for a
+    /// progress line and destroys a help table.
+    #[test]
+    fn shorten_welds_a_block_into_one_row() {
+        assert_eq!(
+            shorten("detect   what the install holds\nconfig  show the config"),
+            "detect   what the install holds config  show the config"
+        );
+    }
+
+    /// ...and the block form keeps every source line on its own row (#757 item 1).
+    #[test]
+    fn a_block_keeps_one_row_per_source_line() {
+        assert_eq!(
+            shorten_lines("detect   what the install holds\nconfig  show the config"),
+            vec!["detect   what the install holds", "config  show the config"]
+        );
+    }
+
+    /// A table's columns ARE its leading spaces, which `split(' ')` preserves as empty tokens --
+    /// the reason `shorten_line` re-emits them rather than collapsing whitespace.
+    #[test]
+    fn a_blocks_indentation_survives() {
+        assert_eq!(
+            shorten_lines("usage:\n    session <uuid>\n      --dry-run"),
+            vec!["usage:", "    session <uuid>", "      --dry-run"]
+        );
+    }
+
+    /// A block is redacted line by line, so it cannot leak what the one-row form hides.
+    #[test]
+    fn a_block_is_redacted_per_line() {
+        assert_eq!(
+            shorten_lines(
+                "wrote ~/.jack/state/run.log\nimported 0a0fdec4-1234-4abc-8def-0123456789ab"
+            ),
+            vec!["wrote run.log", "imported <id>"]
+        );
+    }
+
+    /// `lines()` drops a trailing newline, so a producer's own `\n` cannot add a blank row.
+    #[test]
+    fn a_trailing_newline_does_not_add_a_blank_row() {
+        assert_eq!(shorten_lines("one\ntwo\n"), vec!["one", "two"]);
+        assert!(shorten_lines("").is_empty());
     }
 }

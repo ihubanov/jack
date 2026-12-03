@@ -836,7 +836,10 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
     {
         use std::io::IsTerminal as _;
         if std::io::stdout().is_terminal() {
-            let rows = match picker_rows(root_arg) {
+            // #757: the standalone `jack takeover session` keeps its documented whole-install
+            // reach (its spec is "pick anything in the source install"); only the IN-SESSION
+            // overlay narrows to a project, because only there is there a project to narrow to.
+            let rows = match picker_rows(root_arg, true, None) {
                 Ok(rows) => rows,
                 Err(e) => return fail(&e, streams),
             };
@@ -868,11 +871,34 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
 /// Gated on `tui`: the rows are a `jack_tui` type and the only caller is the picker path, so a
 /// default build would otherwise carry a dead public function (`-D warnings` refuses it).
 #[cfg(feature = "tui")]
-pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>, String> {
+pub fn picker_rows(
+    root_arg: Option<&Path>,
+    all_projects: bool,
+    cwd: Option<&Path>,
+) -> Result<Vec<jack_tui::SessionRow>, String> {
     let root = resolved_root(root_arg)?;
     let home = source::destination_home()?;
     let mut entries = session::scan(&root.path);
     session::sort_newest_first(&mut entries);
+    // #757 item 2: the picker lists THIS project's sessions, newest first -- the operator raised
+    // it from inside a project and the whole-install listing is thousands of an observer plugin's
+    // transcripts. `--all-projects` is the documented way back out.
+    //
+    // Strict, not best-effort: when this project has nothing filed, the picker is EMPTY and the
+    // caller says so by name (`picker_empty_message`). Silently widening to every project would
+    // answer a different question than the one asked, and the operator would import a transcript
+    // from the wrong tree without being told.
+    if !all_projects {
+        if let Some(cwd) = cwd {
+            let slug = jack_core::session::project_slug(cwd);
+            let scoped: Vec<session::SessionEntry> = entries
+                .iter()
+                .filter(|e| e.source_slug == slug)
+                .cloned()
+                .collect();
+            entries = scoped;
+        }
+    }
     let mut rows = Vec::with_capacity(entries.len());
     for entry in &entries {
         let mut probe = entry.clone();
@@ -905,6 +931,34 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
         });
     }
     Ok(rows)
+}
+
+/// The sentence a picker with nothing to show says (#757 item 3).
+///
+/// The operator's report was `/takeover session — cancelled` arriving the instant the picker
+/// opened, which names the wrong cause: a picker that never had a row to offer was not cancelled
+/// by anyone. With project scoping (#757 item 2) the honest case is common -- a project with no
+/// transcripts filed under it in the source install -- so it must say which project, which root,
+/// and how to widen. `--all-projects` is the real flag, not the issue's shorthand `--all`.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn picker_empty_message(
+    root_arg: Option<&Path>,
+    all_projects: bool,
+    cwd: Option<&Path>,
+) -> String {
+    let root = resolved_root(root_arg).map_or_else(
+        |_| "the source install".to_string(),
+        |r| r.path.display().to_string(),
+    );
+    match (all_projects, cwd) {
+        (false, Some(cwd)) => format!(
+            "no sessions found for {} in {root}; /takeover session --all-projects to see every \
+             project",
+            jack_core::session::project_slug(cwd)
+        ),
+        _ => format!("no sessions found in {root}"),
+    }
 }
 
 /// Build the **`/resume`** picker's rows (#693 §6.2), newest first, from THIS folder's own

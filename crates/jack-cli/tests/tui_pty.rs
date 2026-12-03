@@ -16186,65 +16186,286 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
     );
 }
 
-/// #736 — a bare `/takeover` ORIENTS, it does not dump.
+/// GATE 124 (#757, superseding #736's bare-command claim) — `/takeover help` prints the short
+/// help as a BLOCK: one row per entry, not one welded paragraph.
 ///
-/// The operator typed `/takeover` with no arguments and waited: it meant `detect`, which lists
-/// every session in the upstream install, so on a real machine the least-informed keystroke was
-/// also the slowest and least readable one — thousands of rows, overwhelmingly an observer plugin's
-/// transcripts. In-session the empty word list now prints short help instead.
+/// #736 made a bare `/takeover` print this help, so the least-informed keystroke could not cost a
+/// whole-install `detect`. #757 keeps that intent but moves the entry point: a bare `/takeover` now
+/// OPENS THE PICKER (gate133), and the help moved one word away to `/takeover help`. The rendering
+/// claim is what #757 filed as item 1 — the help is a table, and `UiEvent::Notice` is one row by
+/// contract, so every newline was welded into a single run-on line. It now travels as
+/// `UiEvent::NoticeBlock`.
 ///
-/// Two claims, both on the rendered grid: the three verbs and their flags are named, and no
-/// `detect` ran. The second is the discriminator, and it is deliberately the ERROR path: `detect`
-/// against an empty home reports "source root … missing or unreadable", so that sentence on screen
-/// proves the dump path was taken. The help words alone would not — a `detect` failure could be
-/// followed by a rendering that happened to echo one of them.
+/// Two claims: every verb is named, and each entry keeps its OWN row. The second is the
+/// discriminator — a welded notice puts `detect` and `config` on the same wrapped line, which is
+/// exactly the operator's screenshot. No `detect` may run: `detect` against this empty home
+/// reports "source root … missing or unreadable", so that sentence proves the dump path was taken.
 #[test]
-fn gate124_a_bare_takeover_prints_short_help_instead_of_a_detect_dump() {
+fn gate124_takeover_help_prints_the_short_help_as_a_block() {
     let _serial = pty_lock();
     // A private home with no source install in it: `detect` here has nothing to list, so its
-    // failure line is the ONLY thing the old behaviour could have put on screen.
-    let home = private_home("takeover-736");
+    // failure line is the ONLY thing the old dump path could have put on screen.
+    let home = private_home("takeover-757-help");
     let sess = boot_home(&home);
 
-    submit(&sess, "/takeover");
+    submit(&sess, "/takeover help");
 
-    // The help is prose and the pane wraps it, so match on flattened words (gate23's rule).
-    fn flat(s: &Session) -> String {
-        s.grid_text()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
     await_or_block!(
-        sess.wait_until(|s| flat(s).contains("/takeover config")),
-        "a bare `/takeover` did not print its short help (#736):\n{}",
+        sess.wait_until(|s| s.grid_text().contains("/takeover config")),
+        "`/takeover help` did not print the short help (#757):\n{}",
         sess.grid_text()
     );
-    // NOT asserted: a wall-clock bound. The issue's bar is "under a second", but a pty gate
-    // measures the RENDER plus whatever else the runner has scheduled — this file's own history
-    // (gate23, gate70) is a list of reds caused by exactly that. The claim that carries the
-    // property is the negative below, which cannot be satisfied by a fast machine.
 
-    let flat = flat(&sess);
+    let grid = sess.grid_text();
     // Every verb the grammar accepts is advertised, so the help cannot drift from the parser.
     for verb in ["/takeover detect", "/takeover config", "/takeover session"] {
         assert!(
-            flat.contains(verb),
-            "the short help must name {verb}:\n{}",
-            sess.grid_text()
+            grid.contains(verb),
+            "the short help must name {verb}:\n{grid}"
         );
     }
-    // The next step, spelled out — recon first, which is the spec's always-first command (§3.2).
+    // THE discriminator for item 1. Row membership alone will NOT do it: a welded paragraph
+    // still WRAPS, so its verbs also land on separate grid rows. What welding cannot produce is
+    // a verb that STARTS a row -- each entry begins at its own indentation, while a wrapped
+    // paragraph breaks mid-word and carries the previous line's tail in front of the verb.
+    fn a_row_starts_with(grid: &str, verb: &str) -> bool {
+        grid.lines().any(|row| {
+            let row = row.trim_start();
+            // The default theme's one-row prefix, which a block row carries too.
+            let row = row.strip_prefix("[note] ").unwrap_or(row);
+            row.trim_start().starts_with(verb)
+        })
+    }
+    for verb in ["/takeover detect", "/takeover config", "/takeover session"] {
+        assert!(
+            a_row_starts_with(&grid, verb),
+            "{verb} does not begin its own row -- the help is still welded (#757 item 1):\n{grid}"
+        );
+    }
+    // And the trailing orientation sentence survived as its own row too.
     assert!(
-        flat.contains("what the source install holds"),
-        "the help must say what `detect` answers:\n{}",
+        grid.contains("Every verb takes --root DIR"),
+        "the help's closing line is missing:\n{grid}"
+    );
+    // No `detect` ran — its failure line is the proof.
+    assert!(
+        !grid.contains("missing or unreadable"),
+        "`/takeover help` ran `detect` instead of printing a constant:\n{grid}"
+    );
+
+    sess.quit();
+}
+
+/// GATE 133 (#757 item 2) — a bare `/takeover` opens the picker, scoped to THIS project.
+///
+/// The operator's expectation, verbatim from the issue: bare `/takeover` (or `/takeover session`
+/// with no id) opens a picker of the source install's sessions for the current project, newest
+/// first. #736 had the bare word print help instead; that help is now `/takeover help` (gate124).
+///
+/// Two claims. The picker OPENS with this project's session on it — the positive; and a transcript
+/// filed under a DIFFERENT project is absent — the scoping. Without the second, a picker that fell
+/// back to the whole install would satisfy the first while being the dump #736 was filed about.
+#[test]
+fn gate133_a_bare_takeover_opens_the_project_scoped_picker() {
+    let _serial = pty_lock();
+    let home = private_home("757-picker");
+
+    // The child's cwd is the fixture project, because the picker scopes to `project_slug(cwd)`.
+    // Canonicalized: the child reports `current_dir()`, which is the RESOLVED path, so a slug
+    // computed from an unresolved one would name a different directory and the picker would look
+    // empty for a reason that has nothing to do with the feature.
+    let projdir = home.join("work");
+    std::fs::create_dir_all(&projdir).expect("fixture project dir");
+    let projdir = std::fs::canonicalize(&projdir).expect("resolve the fixture project dir");
+    let slug = jack_core::session::project_slug(&projdir);
+
+    let here = "cccc1111-2222-3333-4444-555566667777";
+    let elsewhere = "dddd8888-9999-aaaa-bbbb-ccccddddeeee";
+    let projects = home.join(".claude").join("projects");
+    let mine = projects.join(&slug);
+    let other = projects.join("-some-other-project");
+    std::fs::create_dir_all(&mine).expect("source project dir");
+    std::fs::create_dir_all(&other).expect("decoy project dir");
+    let transcript = |cwd: &str, title: &str| {
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": cwd,
+            "timestamp": "2026-03-01T00:00:00Z",
+            "customTitle": title,
+            "message": { "role": "user", "content": title },
+        });
+        format!("{line}\n")
+    };
+    std::fs::write(
+        mine.join(format!("{here}.jsonl")),
+        transcript(&projdir.display().to_string(), "this project's session"),
+    )
+    .expect("write this project's transcript");
+    std::fs::write(
+        other.join(format!("{elsewhere}.jsonl")),
+        transcript("/some/other/project", "a different project's session"),
+    )
+    .expect("write the decoy transcript");
+
+    let base = serve_sse("UNUSED_757_PICKER");
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&projdir));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    // THE discriminator: `detect` ran and failed. Under the old bare-command behaviour it did.
-    assert!(
-        !flat.contains("missing or unreadable"),
-        "a bare `/takeover` still ran `detect` (#736):\n{}",
+
+    submit(&sess, "/takeover");
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(here)),
+        "a bare `/takeover` did not open a picker listing this project's session (#757 item 2):\n{}",
         sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    // The picker's own chrome is on screen, so this is the overlay and not a one-line reply.
+    assert!(
+        grid.contains("sessions: 1"),
+        "the picker did not report exactly this project's one session:\n{grid}"
+    );
+    // THE scoping discriminator: the other project's session must not be offered.
+    assert!(
+        !grid.contains(elsewhere),
+        "the picker fell back to the whole install — `{elsewhere}` is another project's session:\n{grid}"
+    );
+    // The importer's footer, so the surface is identifiable as the Import picker.
+    assert!(
+        grid.contains("q quit"),
+        "the import picker's footer is missing:\n{grid}"
+    );
+
+    sess.quit();
+}
+
+/// GATE 134 (#757 item 3) — an empty project is NAMED, and it is not a cancellation.
+///
+/// The operator's report was `/takeover session — cancelled` arriving the instant the picker
+/// opened, which names the wrong cause: a picker that never had a row was not dismissed by anyone.
+/// With project scoping (gate133) this case is common — a project with no transcripts filed under
+/// it in the source install — so the reply must say which project, which root, and how to widen.
+#[test]
+fn gate134_an_empty_project_says_no_sessions_and_how_to_widen() {
+    let _serial = pty_lock();
+    let home = private_home("757-empty");
+
+    let projdir = home.join("work");
+    std::fs::create_dir_all(&projdir).expect("fixture project dir");
+    // A source install that is READABLE but holds nothing for this project: the root resolves, so
+    // this is the empty case rather than the missing-root error.
+    let other = home
+        .join(".claude")
+        .join("projects")
+        .join("-some-other-project");
+    std::fs::create_dir_all(&other).expect("decoy project dir");
+    let line = serde_json::json!({
+        "type": "user",
+        "cwd": "/some/other/project",
+        "message": { "role": "user", "content": "elsewhere" },
+    });
+    std::fs::write(
+        other.join("eeee0000-1111-2222-3333-444455556666.jsonl"),
+        format!("{line}\n"),
+    )
+    .expect("write the decoy transcript");
+
+    let base = serve_sse("UNUSED_757_EMPTY");
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&projdir));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "/takeover");
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("no sessions found for")),
+        "an empty project did not get the explicit no-sessions reply (#757 item 3):\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    // It names the way out, which is what makes the reply actionable rather than a dead end.
+    assert!(
+        grid.contains("--all-projects"),
+        "the empty reply must name the way to widen the search:\n{grid}"
+    );
+    // THE discriminator: the old label claimed a cancellation that never happened.
+    assert!(
+        !grid.contains("cancelled"),
+        "an empty project was reported as a cancellation (#757 item 3):\n{grid}"
+    );
+
+    sess.quit();
+}
+
+/// GATE 135 (#757 item 3) — cancelling `/resume` names `/resume`, not `/takeover session`.
+///
+/// Both surfaces share one overlay and one `SessionChoice`, so the cancel arm labelled every
+/// dismissal with whichever command it happened to name — the operator pressing Esc on `/resume`
+/// was told `/takeover session — cancelled`. The flag now records the surface.
+#[test]
+fn gate135_cancelling_resume_does_not_mention_takeover() {
+    let _serial = pty_lock();
+    let home = private_home("757-cancel");
+
+    let projdir = home.join("work");
+    std::fs::create_dir_all(&projdir).expect("fixture project dir");
+    // `/resume` lists THIS folder's own store, so the past session lives in jack's own tree.
+    // Canonicalized for the same reason gate133 does it: the slug must be the one the child
+    // derives from its resolved cwd.
+    let projdir = std::fs::canonicalize(&projdir).expect("resolve the fixture project dir");
+    let slug = jack_core::session::project_slug(&projdir);
+    let store = home.join("projects").join(&slug);
+    std::fs::create_dir_all(&store).expect("session store dir");
+    let past = "ffff0000-1111-2222-3333-444455556666";
+    let line = serde_json::json!({
+        "type": "user",
+        "cwd": projdir.display().to_string(),
+        "customTitle": "a past session",
+        "message": { "role": "user", "content": "a past session" },
+    });
+    std::fs::write(store.join(format!("{past}.jsonl")), format!("{line}\n"))
+        .expect("write the past transcript");
+
+    let base = serve_sse("UNUSED_757_CANCEL");
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&projdir));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "/resume");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(past)),
+        "`/resume` did not open its picker:\n{}",
+        sess.grid_text()
+    );
+
+    // Esc on the LIST cancels (the picker's own grammar).
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("cancelled")),
+        "cancelling `/resume` produced no label at all:\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("/resume — cancelled"),
+        "the cancel label must name the surface that was dismissed:\n{grid}"
+    );
+    // THE discriminator: a command the operator never ran.
+    assert!(
+        !grid.contains("/takeover session — cancelled"),
+        "cancelling `/resume` was labelled `/takeover session — cancelled` (#757 item 3):\n{grid}"
     );
 
     sess.quit();

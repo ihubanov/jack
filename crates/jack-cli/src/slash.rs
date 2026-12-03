@@ -740,11 +740,11 @@ Example: /orchestrate find all API endpoints and document their authentication m
             .expect_err("the conflicting scope flags must be refused");
     }
 
-    /// #736: a bare `/takeover` prints SHORT HELP. The interactive arm answers an empty word list
-    /// from `TAKEOVER_HELP` and never reaches the parser, so the acceptance is two-part: the text
-    /// names all three verbs and the next step, and it is short enough to be read at a glance.
+    /// #736/#757: `/takeover help` prints SHORT HELP (the bare word opens the picker instead, per
+    /// #757 item 2). The text itself is still what #736 pinned: it names all three verbs and the
+    /// next step, and it is short enough to be read at a glance.
     #[test]
-    fn a_bare_takeover_shows_short_help_naming_every_verb() {
+    fn the_takeover_help_names_every_verb_and_stays_short() {
         // The same test the operator applies: in one screenful? A terminal is at least 24 rows,
         // and this must leave room for the prompt and the status line.
         let lines = TAKEOVER_HELP.lines().count();
