@@ -448,10 +448,7 @@ impl SessionStore {
                         Some(SessionHolder {
                             pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
                             since_ms: value.get("since").and_then(Value::as_u64).unwrap_or(0),
-                            tty: value
-                                .get("tty")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            tty: value.get("tty").and_then(Value::as_str).map(str::to_string),
                         })
                     })
             }
@@ -482,10 +479,7 @@ impl SessionStore {
         let holder = SessionHolder {
             pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
             since_ms: value.get("since").and_then(Value::as_u64).unwrap_or(0),
-            tty: value
-                .get("tty")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            tty: value.get("tty").and_then(Value::as_str).map(str::to_string),
         };
         if holder.is_alive() {
             return None;
@@ -2300,7 +2294,10 @@ mod lock_tests {
             use std::os::unix::io::AsRawFd;
             // SAFETY: `file` owns a valid fd for the duration of the call.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_eq!(rc, 0, "the test could not take the lock it is about to report");
+            assert_eq!(
+                rc, 0,
+                "the test could not take the lock it is about to report"
+            );
         }
         let record = json!({
             "pid": std::process::id(),
@@ -2310,7 +2307,10 @@ mod lock_tests {
         std::fs::write(&path, record.to_string()).unwrap();
 
         let message = store.refused_message(&id);
-        assert!(message.contains(&std::process::id().to_string()), "{message}");
+        assert!(
+            message.contains(&std::process::id().to_string()),
+            "{message}"
+        );
         assert!(
             message.contains("/dev/pts/7"),
             "the refusal must name the holder's terminal (#765): {message}"
