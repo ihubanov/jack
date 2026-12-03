@@ -2221,20 +2221,6 @@ pub async fn run_interactive(
         None => Vec::new(),
     };
 
-    // #737: which session this window is -- `<name> · <short id>`, on the header and (in its own
-    // shape) the `irc` bar. Set HERE because all three sources of a name exist only now: the
-    // transcript's recorded title, the restored history's first ask, and the plan id.
-    {
-        let sid = session
-            .as_ref()
-            .map(|s| s.lock_ok().id().to_string())
-            .unwrap_or_else(|| plan.id.clone());
-        let short = short_id(&sid).to_string();
-        let shown = session_display_name(name, session.as_ref(), &history);
-        ui.set_session_label(jack_tui::irc::session_field(Some(&shown), &short));
-        ui.set_session_display(format!("{shown} \u{b7} {short}"));
-    }
-
     // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
     // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
     // attribution as live ones. The whole history is shown — the issue leaves "all or a tail"
@@ -2351,6 +2337,20 @@ pub async fn run_interactive(
             socket_path: peer.socket_path().to_path_buf(),
         });
     }
+
+    // #737/#761: which session this window is -- `<name> · <short id>`, on the header and (in its
+    // own shape) the `irc` bar. Set HERE, below the bind, because all four sources of the answer
+    // exist only now: the launch `--name`, the transcript's recorded title, the restored history's
+    // first ask, and the plan id -- and #755's registry entry, which only exists once the peer is
+    // bound. Every later switch (`/resume`, the picker, `/rename`) goes through the same helper.
+    active_session_changed(
+        &*ui,
+        peer.as_ref(),
+        name,
+        session.as_ref(),
+        &plan.id,
+        &history,
+    );
 
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
     // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
@@ -3234,27 +3234,20 @@ pub async fn run_interactive(
                                             {
                                                 session = Some(new_session);
                                                 history = new_history;
-                                                // #737: say which session this window is typing
-                                                // into NOW, not the one it left.
-                                                let shown = session_display_name(
-                                                    name,
+                                                // #737/#761: say which session this window is
+                                                // typing into NOW, not the one it left. The
+                                                // launch `--name` is deliberately NOT passed on:
+                                                // it identifies the session this process
+                                                // started in, so after a switch the surface must
+                                                // read the NEW session's own recorded title.
+                                                active_session_changed(
+                                                    &*ui,
+                                                    peer.as_ref(),
+                                                    None,
                                                     session.as_ref(),
+                                                    &plan.id,
                                                     &history,
                                                 );
-                                                let short = short_id(
-                                                    &session
-                                                        .as_ref()
-                                                        .map(|s| s.lock_ok().id().to_string())
-                                                        .unwrap_or_default(),
-                                                )
-                                                .to_string();
-                                                ui.set_session_label(jack_tui::irc::session_field(
-                                                    Some(&shown),
-                                                    &short,
-                                                ));
-                                                ui.set_session_display(format!(
-                                                    "{shown} \u{b7} {short}"
-                                                ));
                                             }
                                         }
                                         // Refused, never guessed: a name that matches nothing
@@ -3322,26 +3315,21 @@ pub async fn run_interactive(
                                                 session.lock_ok().record_custom_title(arg);
                                             match renamed {
                                                 Ok(()) => {
-                                                    // #737: the surfaces follow the new name at
-                                                    // once -- seeing which session this is, is the
-                                                    // whole point of the command.
-                                                    // `id()` already yields `&str`, so the borrow goes
-                                                    // straight to `short_id`; an intermediate `to_string`
-                                                    // is `clippy::unnecessary_to_owned`, which is what
-                                                    // turned !1909's fmt-clippy job red. The guard
-                                                    // temporary lives to the end of this statement, so the
-                                                    // copy happens before the lock drops.
-                                                    let short = short_id(session.lock_ok().id())
-                                                        .to_string();
-                                                    ui.set_session_label(
-                                                        jack_tui::irc::session_field(
-                                                            Some(arg),
-                                                            &short,
-                                                        ),
+                                                    // #737/#761: the surfaces follow the new name
+                                                    // at once -- seeing which session this is, is
+                                                    // the whole point of the command. `arg` is
+                                                    // passed as the preferred name because the
+                                                    // rename is what is being COMMITTED here, so
+                                                    // it must outrank the launch identity that
+                                                    // `session_display_name` ranks first.
+                                                    active_session_changed(
+                                                        &*ui,
+                                                        peer.as_ref(),
+                                                        Some(arg),
+                                                        Some(session),
+                                                        &plan.id,
+                                                        &history,
                                                     );
-                                                    ui.set_session_display(format!(
-                                                        "{arg} \u{b7} {short}"
-                                                    ));
                                                     ui.emit(UiEvent::Notice {
                                                         level: jack_tui::NoticeLevel::Info,
                                                         message: format!(
@@ -3448,16 +3436,18 @@ pub async fn run_interactive(
                     // the same resolver and repaint -- it returns the explicit `--name` or the
                     // recorded title unchanged when either exists, so this can only ever fill a
                     // blank, never overwrite an operator's name.
-                    {
-                        let label = session_display_name(name, session.as_ref(), &history);
-                        let sid = session
-                            .as_ref()
-                            .map(|s| s.lock_ok().id().to_string())
-                            .unwrap_or_else(|| plan.id.clone());
-                        let short = short_id(&sid).to_string();
-                        ui.set_session_label(jack_tui::irc::session_field(Some(&label), &short));
-                        ui.set_session_display(format!("{label} \u{b7} {short}"));
-                    }
+                    //
+                    // #761: the same helper every switch path uses, so this repaint cannot drift
+                    // from theirs -- and #755's registry name follows the first ask too, which it
+                    // did not while this block set the two on-screen surfaces by hand.
+                    active_session_changed(
+                        &*ui,
+                        peer.as_ref(),
+                        name,
+                        session.as_ref(),
+                        &plan.id,
+                        &history,
+                    );
                     // #611 Stage 2: the root goal, seeded from the FIRST prompt this session was
                     // given — RFC #609 §2 makes the goal the task prompt, and on this path the
                     // operator is the one who supplies it, so this is the earliest instant one
@@ -4261,6 +4251,16 @@ pub async fn run_interactive(
                             {
                                 session = Some(new_session);
                                 history = new_history;
+                                // #761: the picker is the OTHER way in, and it left the header
+                                // and the status bar naming the session that was left.
+                                active_session_changed(
+                                    &*ui,
+                                    peer.as_ref(),
+                                    None,
+                                    session.as_ref(),
+                                    &plan.id,
+                                    &history,
+                                );
                             }
                         }
                         jack_tui::SessionChoice::Cancel => {
@@ -5078,6 +5078,56 @@ fn session_display_name(
         }
     }
     "(unnamed)".to_string()
+}
+
+/// #761: this terminal's ACTIVE session changed — repaint every surface that names it.
+///
+/// One helper, because there are four ways the answer changes and they had drifted: the launch
+/// (a `--name`, a recorded title, or the restored history's first ask), `/resume <id|name>`, a
+/// row chosen in the `/resume` picker, and `/rename`. `/resume` was the one that never repainted,
+/// so switching sessions left the header and the `irc` status bar naming the session that was
+/// LEFT while the transcript was the new one's — the operator's complaint in #761.
+///
+/// Three surfaces, one call:
+///
+/// - the header's `jack · <name> · <short id>` segment ([`crate::jack_tui`]'s display);
+/// - the `irc` status bar's `<name>·<short id>` field, which is a different shape for the same
+///   fact, and which `set_session_display` deliberately does not touch (#738);
+/// - the discovery entry `<config-home>/sessions/<pid>.json` (#755). `ListPeers` and a workspace
+///   manager read `name` from there, and it used to freeze at whatever `--name` the process was
+///   launched with, so the registry could disagree with the screen for the rest of the session.
+///
+/// `preferred_name` is the highest-precedence name the caller already holds — the launch `--name`
+/// on the ordinary paths, the new name on the `/rename` path (which is committing the rename, so
+/// it must win over the launch identity that [session_display_name] would otherwise rank first).
+///
+/// The registry half is best-effort and REPORTED, never fatal: an identity that is right on screen
+/// and stale on disk is a finding, and failing the operator's turn over it would be worse.
+fn active_session_changed<B: Backend>(
+    ui: &TuiUi<B>,
+    peer: Option<&crate::peer::SessionPeer>,
+    preferred_name: Option<&str>,
+    session: Option<&Arc<Mutex<Session>>>,
+    plan_id: &str,
+    history: &[Message],
+) {
+    let shown = session_display_name(preferred_name, session, history);
+    let sid = session
+        .map(|s| s.lock_ok().id().to_string())
+        .unwrap_or_else(|| plan_id.to_string());
+    let short = short_id(&sid).to_string();
+    ui.set_session_label(jack_tui::irc::session_field(Some(&shown), &short));
+    ui.set_session_display(format!("{shown} \u{b7} {short}"));
+
+    // The placeholder is not a name: writing `(unnamed)` into the registry would tell `ListPeers`
+    // a session is called that. `None` leaves the field absent, exactly as `bind` writes it.
+    let Some(peer) = peer else { return };
+    let registry_name = (shown != "(unnamed)").then_some(shown.as_str());
+    if let Err(err) = peer.set_name(registry_name) {
+        crate::notice_sink::emit(&format!(
+            "warning: session registry: could not record this session's name: {err}"
+        ));
+    }
 }
 
 /// The label the switch notice uses for the session that is being LEFT (#693): its `/rename`
