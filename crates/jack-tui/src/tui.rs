@@ -1079,6 +1079,19 @@ pub struct TuiUi<B: Backend> {
     /// through it ([`TuiUi::set_theme`]) instead of naming a literal colour at the call site.
     /// Defaults to [`Theme::dark`] — the operator's one opinionated default (#190).
     theme: Mutex<Theme>,
+    /// #773: which rendition of the startup mark to draw. Resolved once at launch
+    /// ([`TuiUi::set_rendition`]) from the terminal's declared colour support, so the render path
+    /// itself never reads the environment and a pinned frame stays deterministic.
+    rendition: Mutex<crate::splash::Rendition>,
+    /// #770: whether the startup splash is still owed. It starts owed, and the first REAL user turn
+    /// clears it, which is what makes the mark greet and then yield. Gating on an empty transcript
+    /// alone was the #770 bug: a resumed session replays its history before the first frame, so the
+    /// transcript was never empty and `--resume`/`-c` never drew the splash at all.
+    splash_owed: Mutex<bool>,
+    /// #770: true while a restored transcript is being replayed. A replayed turn emits the same
+    /// `UserTurn` a live one does, so without this guard the replay would clear [`Self::splash_owed`]
+    /// at its first message and the splash would be suppressed exactly as before.
+    replay_hold: Mutex<bool>,
     /// #758: which zone the DISPLAY clock renders in. Resolved once at launch (`ui.clock`, else
     /// [`ClockZone::Local`]) and pushed in by the runner, so no render path reads the environment
     /// and a pinned frame stays deterministic.
@@ -1370,6 +1383,9 @@ impl<B: Backend> TuiUi<B> {
             input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
+            rendition: Mutex::new(crate::splash::Rendition::from_env()),
+            splash_owed: Mutex::new(true),
+            replay_hold: Mutex::new(false),
             clock_zone: Mutex::new(ClockZone::Local),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             session_label: Mutex::new(String::new()),
@@ -1623,6 +1639,44 @@ impl<B: Backend> TuiUi<B> {
         // against the new theme; drop them rather than draw the old palette.
         self.markdown_cache.lock().unwrap().clear();
         self.draw();
+    }
+
+    /// #773: choose the splash rendition to draw, overriding the one resolved at construction.
+    ///
+    /// The render path never reads the environment, so this is the only seam that may pick a
+    /// rendition. Redraws because the choice changes the art's colours.
+    pub fn set_rendition(&self, rendition: crate::splash::Rendition) {
+        *self.rendition.lock().unwrap() = rendition;
+        self.draw();
+    }
+
+    /// #770: hold the splash open across a restored-transcript replay.
+    ///
+    /// A replayed turn emits the same [`UiEvent::UserTurn`] a live one does, so without this the
+    /// replay's first message would clear [`Self::splash_owed`] and a resumed session would open on
+    /// bare history — exactly the bug. [`Self::end_replay`] releases the hold; the flag stays owed
+    /// until a REAL turn clears it.
+    pub fn begin_replay(&self) {
+        *self.replay_hold.lock().unwrap() = true;
+    }
+
+    /// #770: end the replay hold; the mark still greets until the first live turn.
+    pub fn end_replay(&self) {
+        *self.replay_hold.lock().unwrap() = false;
+        self.draw();
+    }
+
+    /// #770: clear the owed splash at the first real user turn, so the mark greets and then yields.
+    ///
+    /// Called from the `UserTurn` arm; a no-op while a replay holds it open.
+    fn yield_splash(&self) {
+        if *self.replay_hold.lock().unwrap() {
+            return;
+        }
+        let mut owed = self.splash_owed.lock().unwrap();
+        if *owed {
+            *owed = false;
+        }
     }
 
     /// #758: choose the zone the display clock renders in (`ui.clock`, else local).
@@ -5406,10 +5460,17 @@ impl<B: Backend> TuiUi<B> {
             // zero rows and the conversation gets them back.
             let (activity, agent_hits) = self.activity_lines(f.area().width);
             let activity_h = activity.len() as u16;
-            // #319: the startup banner stands above the header until the first turn lands, so it
+            // #319: the startup splash stands above the header until the first turn lands, so it
             // greets the operator and then yields the screen to the conversation. It is skipped on
             // a frame too short or too narrow to hold it without squeezing the transcript.
-            let banner = if transcript.is_empty() {
+            //
+            // #770: the gate is `splash_owed`, NOT an empty transcript. A resumed session replays its
+            // history before the first frame, so the transcript was already populated and
+            // `--resume`/`-c` never drew the mark at all — they opened on a bare header. The replay
+            // is held off clearing the flag ([`Self::begin_replay`]), so a restored session greets
+            // exactly like a fresh one and yields at its first REAL turn.
+            let rendition = *self.rendition.lock().unwrap();
+            let banner = if *self.splash_owed.lock().unwrap() {
                 if theme.is_irc() {
                     // #760: the `irc` splash names the build, the model, the session and the cwd, so
                     // it needs the facts the default mark does not. Read them under their locks only
@@ -5431,7 +5492,7 @@ impl<B: Backend> TuiUi<B> {
                         &cwd,
                     )
                 } else {
-                    banner_lines(f.area().width, f.area().height, &theme)
+                    banner_lines(f.area().width, f.area().height, &theme, rendition)
                 }
             } else {
                 Vec::new()
@@ -6866,38 +6927,59 @@ fn decorate_row(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static>
     Line::from(spans)
 }
 
-/// #319: Jack's startup mark — block letters on a roomy frame, a one-line wordmark on a narrow
-/// one, and nothing when the frame is too short to hold it without squeezing the transcript.
+/// Jack's startup mark — the committed splash art on a roomy frame, a one-line wordmark on a
+/// narrow one, and nothing when the frame is too short to hold it without squeezing the transcript.
 ///
-/// #493: the mark is the WHOLE six-row ANSI-Shadow wordmark. An earlier cut kept only its top
-/// three rows, which are exactly the part of every letter that is still open at the bottom, so
-/// the startup screen read as a mark cut off mid-stroke. A three-row font would have to be a
-/// different typeface; this keeps the intended one and lets the layout carry all six rows.
+/// #773: the art is a DATA ASSET ([`crate::splash`]), not a `&'static str` array welded into this
+/// function. It carries its own shading, palette and provenance and is reproducible from a
+/// generator script; a rendition (256-colour, 16-colour or mono) is chosen once at the launch seam
+/// and passed in, so the renderer never reads the environment. The three renditions share one grid,
+/// so picking one changes the hue, never the shape.
 ///
-/// The mark is drawn only while the transcript is empty: it greets the operator at launch and
-/// yields the screen to the conversation at the first turn, so it never competes with content.
-fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
+/// A frame narrower than [`crate::splash::ART_MIN_WIDTH`] gets the one-row
+/// [`crate::splash::COMPACT`] mark instead — worthlessly narrow art is worse than a word. Between
+/// that and [`crate::splash::ART_WIDTH`] the picture is CLIPPED rather than reflowed, which is the
+/// module's own rule: the art is a picture, and a reflowed picture is a different picture.
+fn banner_lines(
+    width: u16,
+    height: u16,
+    theme: &Theme,
+    rendition: crate::splash::Rendition,
+) -> Vec<Line<'static>> {
     if width < 40 || height < 24 {
         return Vec::new();
     }
-    let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
-    // The six-row block wordmark needs MORE than 60 cells; a 60-wide frame still gets the one-row
-    // `░ JACK ░`. The boundary is INCLUSIVE at 60 — `width < 46` was the arithmetic slip that made
-    // the 60-wide assertion below unreachable, and an exclusive `< 60` would repeat it.
-    if width <= 60 {
-        return vec![Line::from(Span::styled(" \u{2591} JACK \u{2591}", style))];
+    if width < crate::splash::ART_MIN_WIDTH {
+        let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
+        return vec![Line::from(Span::styled(crate::splash::COMPACT, style))];
     }
-    [
-        "    \u{2588}\u{2588}\u{2557} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
-        "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
-        "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d} ",
-        "\u{2588}\u{2588}  \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2554}\u{2550}\u{2588}\u{2588}\u{2557} ",
-        "\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2551}\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2557}",
-        " \u{255a}\u{2550}\u{2550}\u{2550}\u{255d} \u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d} \u{255a}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d}",
-    ]
-    .into_iter()
-    .map(|row| Line::from(Span::styled(row, style)))
-    .collect()
+    crate::splash::rows(rendition)
+        .into_iter()
+        .map(|row| {
+            // A transparent cell still occupies its column: the art's offsets are part of the
+            // picture, so a space is emitted rather than dropped and the shading stays aligned.
+            let spans: Vec<Span<'static>> = row
+                .into_iter()
+                .map(|cell| match cell {
+                    None => Span::raw(" "),
+                    Some(cell) => {
+                        let mut style = Style::default();
+                        if let Some(token) = cell.token {
+                            style = style.fg(theme.resolve(token));
+                        }
+                        if cell.attr.bold {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                        if cell.attr.dim {
+                            style = style.add_modifier(Modifier::DIM);
+                        }
+                        Span::styled(cell.glyph.to_string(), style)
+                    }
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// #760: the `irc` theme's startup splash — a solid block wordmark with a three-colour gradient and
@@ -8203,6 +8285,17 @@ fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
 
 #[async_trait]
 impl<B: Backend + Send> Ui for TuiUi<B> {
+    // #770: the resumed-session hooks. They forward to the inherent pair above so the runner can
+    // reach them through `&U: Ui` — the resume path is generic over the renderer and has no
+    // `TuiUi` to name. `HeadlessUi` takes the trait's no-op default: `-p` never draws a splash.
+    fn begin_replay(&self) {
+        Self::begin_replay(self);
+    }
+
+    fn end_replay(&self) {
+        Self::end_replay(self);
+    }
+
     async fn emit(&self, event: UiEvent) {
         // #478: a streamed delta is one of hundreds a second, and each one used to paint a full
         // frame — the measured 99%-of-a-core case. Only these variants are held to the frame
@@ -8299,6 +8392,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
+                // #770: the first real turn is what the splash yields to. A replayed turn holds it
+                // open, so a resumed session keeps greeting until the operator actually types.
+                self.yield_splash();
                 self.seal_thinking_block();
                 // #319: the user's turn is a typed command — a rule opens the exchange, then the
                 // shell prompt and the operator's own words. T-11: a multiline prompt renders one
@@ -12079,47 +12175,75 @@ mod tests {
         );
     }
 
-    /// #319: the startup mark is six rows on a roomy frame, one row on a narrow one, and absent
-    /// when the frame is too short to hold it without squeezing the transcript.
+    /// The text of one rendered banner row, with every span's content joined back together.
+    fn banner_row_text(row: &Line<'_>) -> String {
+        row.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// #319: the startup mark is the whole art on a roomy frame, the compact wordmark when the frame
+    /// is narrower than [`crate::splash::ART_MIN_WIDTH`], and absent when the frame is too short to
+    /// hold it without squeezing the transcript.
     #[test]
     fn the_banner_collapses_and_yields_to_a_small_frame() {
         let theme = Theme::dark();
-        let roomy = banner_lines(90, 30, &theme);
-        assert_eq!(roomy.len(), 6, "the whole block wordmark on a roomy frame");
-        assert!(roomy[0].spans[0].content.contains('\u{2588}'));
-        // #493: the last row is the letters' closing shadow (`╚═╝`), not more stem.
-        let bottom = &roomy[5].spans[0].content;
-        assert!(
-            bottom.contains('\u{255a}') && bottom.contains('\u{2550}'),
-            "the mark's bottoms must be closed: {bottom:?}"
+        let rendition = crate::splash::Rendition::Primary;
+        let roomy = banner_lines(90, 30, &theme, rendition);
+        assert_eq!(
+            roomy.len(),
+            crate::splash::ART_HEIGHT,
+            "the whole art on a roomy frame"
         );
-        assert_eq!(banner_lines(60, 24, &theme).len(), 1, "one-row wordmark");
-        assert!(banner_lines(39, 30, &theme).is_empty(), "too narrow");
-        assert!(banner_lines(90, 20, &theme).is_empty(), "too short");
+        // The art is shading, not a solid block face: its first inked row is the dim top of the
+        // brush stroke, so the glyph present there is the light-shade `░`.
+        assert!(banner_row_text(&roomy[0]).contains('\u{2591}'));
+        // #493: the bottom row is the stroke's closing tail, not more stem.
+        let bottom = banner_row_text(&roomy[crate::splash::ART_HEIGHT - 1]);
+        assert!(
+            bottom.contains('\u{2580}') || bottom.contains('\u{2584}'),
+            "the mark must terminate: {bottom:?}"
+        );
+        let narrow = banner_lines(crate::splash::ART_MIN_WIDTH - 1, 24, &theme, rendition);
+        assert_eq!(narrow.len(), 1, "one-row wordmark");
+        assert_eq!(banner_row_text(&narrow[0]), crate::splash::COMPACT);
+        assert!(
+            banner_lines(39, 30, &theme, rendition).is_empty(),
+            "too narrow"
+        );
+        assert!(
+            banner_lines(90, 20, &theme, rendition).is_empty(),
+            "too short"
+        );
     }
 
-    /// #493: the startup mark must READ as JACK, not the top half of it. The old `banner_lines`
+    /// #493/#773: the startup mark must READ as JACK, not the top half of it. The old `banner_lines`
     /// kept only the first three rows of a six-row ANSI-Shadow font — exactly the rows where every
-    /// letter is still open — so the operator saw a mark cut off at the bottom. This pins the
-    /// mark AS THE DRAW PATH RENDERS IT at 120x40 (the acceptance window): six rows, bottoms
-    /// closed. A helper-only assertion could not catch a layout or masking regression; this reads
-    /// the `TestBackend` frame the operator would see before the first turn.
+    /// letter is still open — so the operator saw a mark cut off at the bottom. This pins the mark AS
+    /// THE DRAW PATH RENDERS IT at 120x40 (the acceptance window): every row of the art, bottoms
+    /// closed. A helper-only assertion could not catch a layout or masking regression; this reads the
+    /// `TestBackend` frame the operator would see before the first turn.
     #[test]
-    fn the_startup_mark_is_a_complete_six_row_wordmark_at_120x40() {
+    fn the_startup_mark_is_the_whole_art_at_120x40() {
         let ui = TuiUi::new(TestBackend::new(120, 40));
         let frame = frame(&ui);
-        let rows: Vec<&str> = frame.lines().take(6).map(str::trim_end).collect();
+        let rows: Vec<&str> = frame
+            .lines()
+            .take(crate::splash::ART_HEIGHT)
+            .map(str::trim_end)
+            .collect();
         let want = [
-            "    \u{2588}\u{2588}\u{2557} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
-            "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
-            "    \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}",
-            "\u{2588}\u{2588}  \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2554}\u{2550}\u{2588}\u{2588}\u{2557}",
-            "\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2551}\u{255a}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2557}",
-            " \u{255a}\u{2550}\u{2550}\u{2550}\u{255d} \u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d} \u{255a}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{255a}\u{2550}\u{255d}  \u{255a}\u{2550}\u{255d}",
+            "            \u{2591}\u{2591}\u{2591}      \u{2591}\u{2591}\u{2591}\u{2591}\u{2591}         \u{2591}\u{2591}\u{2591}\u{2591}\u{2591}       \u{2591}\u{2591}                         \u{258c}",
+            "           \u{2591}\u{2588}\u{2588}\u{2593}::   \u{2591}\u{2593}   \u{2593}\u{2591}:      \u{2591}\u{2593} ::\u{2593}\u{2591}:     \u{2593}\u{2593}::  \u{2591}\u{2591}\u{2591}   \u{2580}    \u{258c}    \u{2580}     \u{2584}",
+            "            \u{2593}\u{2592}\u{2593}::   \u{2593}\u{2593}   \u{2593}\u{2593}::     \u{2593}\u{2593}::   ::    \u{2593}\u{2593}::\u{2591}\u{2591}\u{2588}\u{2593}::\u{2584}     \u{2584}      \u{2584}",
+            "            \u{2593}\u{2588}\u{2593}::   \u{2593}\u{2592}\u{2591}\u{2591}\u{2591}\u{2588}\u{2593}::     \u{2593}\u{2593}::         \u{2593}\u{2592}\u{2591}\u{2591}\u{2592}\u{2588}\u{2593}:\u{2580}:       \u{258c}      \u{258c}   \u{2580}",
+            "            \u{2593}\u{2588}\u{2593}::   \u{2593}\u{2593}:::\u{2593}\u{2593}::     \u{2593}\u{2593}::         \u{2593}\u{2593}::\u{2593}\u{2593}\u{2584}\u{2591}:         \u{2580}    \u{2580}",
+            "      \u{2591}\u{2591}    \u{2593}\u{2593}\u{2593}::   \u{2593}\u{2593}:: \u{2593}\u{2593}::     \u{2593}\u{2593}:: \u{2591}\u{2591}      \u{2593}\u{2593}::\u{2584} \u{2593}\u{2593}\u{2591}:",
+            "      \u{2593}\u{2593}\u{2591}\u{2591}\u{2584}\u{2591}\u{2593} :::   \u{2593}\u{2593}\u{2591}\u{2591}  \u{2593}\u{2591}:      \u{2593}\u{2591}\u{2591}\u{2591}\u{2593} ::   \u{2584}\u{2593}\u{2593}::    :::",
+            "    \u{2584}   :::\u{2584}:::       ::::  ::       :::::     \u{2580} ::",
+            "     \u{2580}     \u{2580}                                    \u{2584}",
         ];
         assert_eq!(
             rows, want,
-            "the 120x40 banner is not the full wordmark:\n{frame}"
+            "the 120x40 banner is not the whole art:\n{frame}"
         );
     }
 

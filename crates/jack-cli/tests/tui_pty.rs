@@ -17360,8 +17360,18 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
 /// The operator asked for an original 90s-client-style banner: a solid block wordmark plus the
 /// `-!-` info lines that name the build and tell them what to type. This drives the SHIPPED binary
 /// in a real pty and asserts that splash on the rendered grid — and, because the mark has a
-/// width-dependent shape, that a narrow frame falls back to the one-row mark instead of clipping
-/// the block art. The control case (the switch unset) proves the default logo is untouched.
+/// width-dependent shape, that a frame too narrow to hold the art at all falls back to the one-row
+/// mark. The control case (the switch unset) proves the default logo is untouched.
+///
+/// The `irc` splash keeps its OWN five-row block wordmark (`crate::irc::wordmark`) and its own
+/// 60-column fit rule, so the narrow half below drives the DEFAULT theme instead: that is where
+/// `splash::ART_MIN_WIDTH` and `splash::COMPACT` live, and 50 columns there is deliberately ABOVE
+/// the minimum, where #773 clips the picture rather than replacing it.
+/// The art's shading ramp. `░` (U+2591) is deliberately EXCLUDED even though the art uses it: the
+/// one-row COMPACT mark (` ░ JACK ░`) is drawn from `░` alone, so a class containing it would match
+/// the fallback and make "the art was not drawn" untestable.
+const BANNER_RAMP: &str = "\u{2588}\u{2593}\u{2592}";
+
 #[test]
 fn gate137_irc_opens_on_the_block_wordmark_splash() {
     let _serial = pty_lock();
@@ -17422,7 +17432,10 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
     );
     sess.quit();
 
-    // --- a narrow frame: the one-row mark, never clipped block art ---------------------------
+    // --- a narrow frame: clip the picture, do not reflow it -----------------------------------
+    // 50 columns is above ART_MIN_WIDTH, so #773 clips the 76-wide art rather than replacing it
+    // with the one-row COMPACT mark: a reflowed picture is a different picture. The one-row mark
+    // is therefore only reached BELOW the minimum, which the next frame tests.
     let base2 = serve_sse(REPLY_760);
     let home2 = temp_home();
     let narrow = Session::start_at(
@@ -17437,20 +17450,49 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
         ROWS,
     );
     assert!(
-        narrow.wait_until(|s| s.grid_text().contains("JACK")),
+        narrow.wait_until(|s| {
+            s.grid_text()
+                .lines()
+                .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c)))
+        }),
         "the narrow irc splash drew no mark at all:\n{}",
         narrow.grid_text()
     );
     let narrow_grid = narrow.grid_text();
     assert!(
-        narrow_grid.contains("\u{2591} JACK \u{2591}"),
-        "a 50-column frame did not fall back to the one-row mark:\n{narrow_grid}"
-    );
-    assert!(
-        !narrow_grid.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"),
-        "the block wordmark was drawn in a frame too narrow to hold it:\n{narrow_grid}"
+        !narrow_grid.contains(jack_tui::splash::COMPACT),
+        "a 50-column frame fell back to the one-row mark instead of clipping the art:\n{narrow_grid}"
     );
     narrow.quit();
+
+    // --- a frame too narrow for the art at all: the one-row mark ------------------------------
+    // Below ART_MIN_WIDTH the picture is worthlessly narrow, so COMPACT replaces it.
+    let base3 = serve_sse(REPLY_760);
+    let home3 = temp_home();
+    let tiny = Session::start_at(
+        &base3,
+        &home3,
+        &[],
+        true,
+        &[("NO_COLOR", "")],
+        true,
+        None,
+        jack_tui::splash::ART_MIN_WIDTH - 1,
+        ROWS,
+    );
+    assert!(
+        tiny.wait_until(|s| s.grid_text().contains(jack_tui::splash::COMPACT)),
+        "a frame below ART_MIN_WIDTH did not fall back to the one-row mark:\n{}",
+        tiny.grid_text()
+    );
+    let tiny_grid = tiny.grid_text();
+    assert!(
+        !tiny_grid
+            .lines()
+            .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c))),
+        "the art was still drawn in a frame below ART_MIN_WIDTH:\n{tiny_grid}"
+    );
+    tiny.quit();
 }
 
 // --- #765: a startup refusal must survive the teardown, and the exit must say how to come back -
@@ -18258,4 +18300,115 @@ fn gate146_a_pasted_image_path_attaches_the_file() {
         "a text file named `.png` was attached as an image (#740): {req2:?}"
     );
     sess2.quit();
+}
+
+/// GATE 147 (#770) — a RESUMED session still opens on the splash.
+///
+/// The banner used to be gated on `transcript.is_empty()`. A fresh session satisfies that, but a
+/// resumed one replays its history before the first frame, so `--resume`/`-c` opened on bare
+/// history and the operator never saw the mark at all — the two paths disagreed about the same
+/// launch. The gate is now a splash owed at launch and cleared by the first REAL turn, with a
+/// replay hold so the replayed turns cannot clear it either.
+///
+/// Driven under a real pty, because the bug is a lifetime across a REPLAY, not a render: turn 1
+/// persists a turn; turn 2 resumes it, and the frame must carry both the replayed prompt and the
+/// art (the light-shade `░` row the art is drawn from). Either half alone would pass on the old
+/// code (the prompt always replayed) or on a fresh launch (the splash always showed); together
+/// they pin the actual regression.
+///
+/// The defect was REPORTED under `irc`, and that theme draws a different splash from a different
+/// function (`irc_banner_lines`: the five-row block wordmark plus the `-!-` info lines), so the
+/// default leg alone would leave the reported surface untested. Turn 3 repeats the resume under
+/// `JACK_THEME=irc` — via `-c`, the other path the report names — and asserts the BLOCK art
+/// survives the replay. `-c` resolves to the same `resume_from` as `--resume` (`resolve_session`),
+/// so this pins the shared replay hold, not a second mechanism.
+#[test]
+fn gate147_a_resumed_session_still_draws_the_startup_splash() {
+    let _serial = pty_lock();
+    let home = std::env::temp_dir().join(format!("jack-tui-pty-splash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home (gate147)");
+    let base = serve_sse("PRIORREPLY_SPL");
+    // Turn 1: create the session and let it persist.
+    {
+        let sess = Session::start(&base, &home);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared (turn 1):\n{}",
+            sess.grid_text()
+        );
+        for b in b"SPLASHMARK_770" {
+            sess.send(&[*b]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sess.send(b"\r");
+        await_or_block!(
+            sess.wait_until(|s| s
+                .grid_text()
+                .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_SPL"))),
+            "turn 1's reply never rendered:\n{}",
+            sess.grid_text()
+        );
+        await_or_block!(
+            wait_persisted(&home, "PRIORREPLY_SPL"),
+            "the completed turn was never persisted before the kill (#244):\n{}",
+            sess.grid_text()
+        );
+        sess.quit();
+    }
+    // Turn 2: resume the persisted id. The replayed turn must NOT take the mark down.
+    let id = sole_session_id(&home);
+    let sess = Session::start_with(&base, &home, &["--resume", id.as_str()]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (turn 2):\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SPLASHMARK_770")),
+        "the resumed user turn never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains('\u{2591}')),
+        "the splash was gone once the replay landed (#770) — a resumed session \
+         opened on bare history:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+
+    // Turn 3: the REPORTED surface — `irc`, reached by `-c`. The block wordmark is that theme's
+    // own art (`irc_banner_lines`), so this leg fails if only the default mark survived a replay.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["-c"],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    // The `irc` composer is `[<nick>] >`, not the default theme's `❯`, so `composer_row_index`
+    // (which keys on `❯`) would never match here — wait on the nick prompt instead.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] >")),
+        "the irc composer never appeared (turn 3):\n{}",
+        sess.grid_text()
+    );
+    // The `<zoe>` nick line, NOT a bare `SPLASHMARK_770`: the splash's own `-!- session` line
+    // carries the label, so a bare marker would match the splash and prove nothing replayed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("<zoe> SPLASHMARK_770")),
+        "the continued user turn never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}")),
+        "the irc splash was gone once the replay landed (#770) — `-c` opened on bare \
+         history under the theme the bug was reported on:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }

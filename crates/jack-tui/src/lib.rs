@@ -54,6 +54,7 @@ pub mod question_dialog;
 pub mod rewind;
 pub mod session_picker;
 pub mod slash_menu;
+pub mod splash;
 pub mod status;
 pub mod stream_batch;
 pub mod stream_json;
@@ -883,6 +884,16 @@ pub trait Ui: Send + Sync {
     /// ([`HeadlessUi`]) declines immediately without blocking: `-p` has nobody to ask, which is the
     /// same posture `AskUserQuestion` takes when no interviewer is installed.
     async fn request_question(&self, questions: Vec<DialogQuestion>) -> QuestionOutcome;
+
+    /// #770: a restored transcript is about to be replayed, so the startup splash must stay up.
+    ///
+    /// A replay emits the same [`UiEvent::UserTurn`] a live turn does; without this hold the first
+    /// replayed message would take the mark down before the operator ever saw it. Released by
+    /// [`Ui::end_replay`]. Renders nothing, so a non-interactive renderer ignores it.
+    fn begin_replay(&self) {}
+
+    /// #770: the replay is over. The mark still greets until the first real turn clears it.
+    fn end_replay(&self) {}
 }
 
 #[cfg(test)]
