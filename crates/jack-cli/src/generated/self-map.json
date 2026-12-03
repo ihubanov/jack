@@ -199,6 +199,10 @@
           "path": "crates/jack-tui/src/build_stamp.rs"
         },
         {
+          "name": "JACK_CHILD_MAX_MODEL_REQUESTS",
+          "path": "crates/jack-core/src/child_bound.rs"
+        },
+        {
           "name": "JACK_CHILD_MAX_TOOL_CALLS",
           "path": "crates/jack-core/src/child_bound.rs"
         },

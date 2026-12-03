@@ -582,8 +582,10 @@ fn stop_section() -> Value {
         TurnOutcome::BudgetExhausted,
         TurnOutcome::ChildBound(ChildBoundNote {
             tag: "child-bound:tool-calls",
+            budget: "tool-call",
             reason: String::new(),
             calls: 0,
+            requests: 0,
             elapsed_secs: 0,
             limit: String::new(),
         }),
