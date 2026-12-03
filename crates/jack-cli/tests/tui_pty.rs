@@ -17578,7 +17578,7 @@ fn rfind_bytes_765(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// `ESC[?1049h`, so a fix that refuses BEFORE taking the screen legitimately leaves nothing in the
 /// grid — and must not be graded as a failure for it.
 #[test]
-fn gate765a_a_held_session_refusal_survives_terminal_teardown() {
+fn gate138_a_held_session_refusal_survives_terminal_teardown() {
     let _serial = pty_lock();
     let home = private_home("765held");
     seed_transcript_765(&home);
@@ -17643,7 +17643,7 @@ fn gate765a_a_held_session_refusal_survives_terminal_teardown() {
 /// death, so the takeover must be visible as "the session simply opens" — no prompt, no
 /// hand-deleted file, and no human reading a pid table to decide whether it is safe.
 #[test]
-fn gate765b_a_stale_lock_with_a_dead_holder_is_taken_over() {
+fn gate139_a_stale_lock_with_a_dead_holder_is_taken_over() {
     let _serial = pty_lock();
     let home = private_home("765stale");
     seed_transcript_765(&home);
@@ -17678,7 +17678,7 @@ fn gate765b_a_stale_lock_with_a_dead_holder_is_taken_over() {
 /// the FINAL screen and after the alternate screen is given back, or it is the same silent exit
 /// this issue is about.
 #[test]
-fn gate765c_a_normal_exit_prints_the_resume_hint() {
+fn gate140_a_normal_exit_prints_the_resume_hint() {
     let _serial = pty_lock();
     let home = private_home("765hint");
     seed_transcript_765(&home);
