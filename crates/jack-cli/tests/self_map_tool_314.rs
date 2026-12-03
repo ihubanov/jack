@@ -185,13 +185,15 @@ fn a_known_built_in_is_listed_in_the_tools_section() {
 ///
 /// # Why this name, and not a better-known switch
 ///
-/// One section is capped at 32 KiB (§3 of `docs/spec/core/self-map.md`) and `config.env_names`
-/// alone is ~66 KiB pretty-printed, so the shipped section is **truncated to its first entries
-/// alphabetically** (`truncated: true`, with an `omitted` count). The config-dir key sorts early
-/// and is always present; `JACK_MEMORY`, `JACK_MODEL`, `JACK_PROVIDER` and `JACK_SAGE_URL` all
-/// sort *past* the cut and are legitimately absent. Asserting one of those here would red on
-/// correct behaviour, so the assertion stays on an early name and the limit is recorded rather
-/// than papered over.
+/// One section is capped at 32 KiB (§3 of `docs/spec/core/self-map.md`). That cap used to bite
+/// here: `config.env_names` was ~66 KiB pretty-printed, because the scan indexed `tests/` files
+/// — its own cargo targets, never linked into the shipped binary — so the section was truncated
+/// to its first entries alphabetically (`truncated: true`, `omitted` > 0) and names sorting past
+/// the cut (`JACK_MEMORY`, `JACK_MODEL`, `JACK_PROVIDER`, `JACK_SAGE_URL`) were legitimately
+/// absent. #742 dropped the non-shipped targets from the scan: the section is now ~16 KiB, fits
+/// under the cap, and is no longer truncated. The assertion below still stays on the config-dir
+/// key rather than a late-sorting name, so it does not depend on which of those two regimes the
+/// section is in.
 #[test]
 fn a_jack_switch_is_reported_by_the_config_section() {
     let scratch = Scratch::new("switches");
