@@ -18259,3 +18259,72 @@ fn gate146_a_pasted_image_path_attaches_the_file() {
     );
     sess2.quit();
 }
+
+/// GATE 147 (#770) — a RESUMED session still opens on the splash.
+///
+/// The banner used to be gated on `transcript.is_empty()`. A fresh session satisfies that, but a
+/// resumed one replays its history before the first frame, so `--resume`/`-c` opened on bare
+/// history and the operator never saw the mark at all — the two paths disagreed about the same
+/// launch. The gate is now a splash owed at launch and cleared by the first REAL turn, with a
+/// replay hold so the replayed turns cannot clear it either.
+///
+/// Driven under a real pty, because the bug is a lifetime across a REPLAY, not a render: turn 1
+/// persists a turn; turn 2 resumes it, and the frame must carry both the replayed prompt and the
+/// art (the light-shade `░` row the art is drawn from). Either half alone would pass on the old
+/// code (the prompt always replayed) or on a fresh launch (the splash always showed); together
+/// they pin the actual regression.
+#[test]
+fn gate147_a_resumed_session_still_draws_the_startup_splash() {
+    let _serial = pty_lock();
+    let home = std::env::temp_dir().join(format!("jack-tui-pty-splash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home (gate147)");
+    let base = serve_sse("PRIORREPLY_SPL");
+    // Turn 1: create the session and let it persist.
+    {
+        let sess = Session::start(&base, &home);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared (turn 1):\n{}",
+            sess.grid_text()
+        );
+        for b in b"SPLASHMARK_770" {
+            sess.send(&[*b]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sess.send(b"\r");
+        await_or_block!(
+            sess.wait_until(|s| s
+                .grid_text()
+                .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_SPL"))),
+            "turn 1's reply never rendered:\n{}",
+            sess.grid_text()
+        );
+        await_or_block!(
+            wait_persisted(&home, "PRIORREPLY_SPL"),
+            "the completed turn was never persisted before the kill (#244):\n{}",
+            sess.grid_text()
+        );
+        sess.quit();
+    }
+    // Turn 2: resume the persisted id. The replayed turn must NOT take the mark down.
+    let id = sole_session_id(&home);
+    let sess = Session::start_with(&base, &home, &["--resume", id.as_str()]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (turn 2):\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SPLASHMARK_770")),
+        "the resumed user turn never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains('\u{2591}')),
+        "the splash was gone once the replay landed (#770) — a resumed session \
+         opened on bare history:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}

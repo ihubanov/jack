@@ -5632,6 +5632,11 @@ const RESUME_TAIL_MESSAGES: usize = 40;
 /// (a short transcript, or one ending in a run of assistant turns) the plain cut is used — still
 /// correct, just less tidy.
 async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
+    // #770: hold the startup splash open for the whole replay. `emit_messages` below emits the same
+    // `UserTurn` a live turn does, so without the hold a resumed session's first replayed message
+    // would take the mark down before the operator saw it — which is the #770 defect exactly (a
+    // resumed session opened on bare history while a fresh one opened on the splash).
+    ui.begin_replay();
     let cut = history.len().saturating_sub(RESUME_TAIL_MESSAGES);
     let start = if cut == 0 {
         0
@@ -5651,6 +5656,8 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
         })
         .await;
     }
+    // The mark stays owed after the release, so it greets until the operator's first real turn.
+    ui.end_replay();
 }
 
 async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
