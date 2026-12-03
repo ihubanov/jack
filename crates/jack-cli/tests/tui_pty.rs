@@ -18733,3 +18733,99 @@ fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
     witness(&format!("772-open: kinds=agent,shell,monitor"));
     sess.quit();
 }
+
+/// GATE 150 (#783) — the live row keeps its own clock while the turn waits on the MODEL.
+///
+/// The operator (2026-12-03, 0.2.2318): "the thinking status sometimes freezes and it only updates
+/// when I scroll with the mouse." The in-turn ticker repainted only when
+/// `ui.tool_in_flight() || ui.stream_frame_pending()` — which covers a foreground command (#437)
+/// but NOT the other silent state: a turn waiting on the model. With no call in flight and no delta
+/// pending — a slow first token, reasoning that does not stream, a long budget-think — nothing
+/// repainted the live row, so its clock and spinner froze until some input forced a frame. A mouse
+/// scroll was one.
+///
+/// The SPINNER is what this asserts, not the elapsed cell: the clock and token columns stay hidden
+/// until `ELAPSED_REVEAL_MS` (30 s, `status.rs`) so a quick turn's row never flickers, and this
+/// gate cannot spend 30 s of wall clock. The spinner steps off the SAME clock (one frame per
+/// 120 ms, `spinner_frame` over `elapsed_ms`), so a frame that advances is a clock that is being
+/// repainted — the reported symptom, stated in the bytes that DO exist inside the window.
+///
+/// NO INPUT is written to the pty once the prompt is submitted. That is the entire point: under
+/// the old gate the only things that moved this row were a keystroke or a byte from the model, and
+/// `serve_hang` supplies neither. A fixed step count would measure the machine, so every wait goes
+/// through the shared deadline (#209).
+///
+/// This REDs on main: with the call hung there is no tool in flight and no delta pending, so the
+/// row stays on the single frame it was drawn with and no advance is ever observed.
+#[test]
+fn gate150_the_live_row_keeps_ticking_while_the_turn_waits_on_the_model() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let base = serve_hang();
+
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"MODELWAIT_783" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit — `serve_hang` accepts the request and never answers
+                      // The submitted turn's own attributed row is the sentinel that the turn is LIVE. Waiting on it
+                      // rather than on the spinner keeps the two failures apart: "the turn never started" is not
+                      // "the row stopped ticking".
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{USER_LABEL}MODELWAIT_783"))),
+        "the submitted turn never became visible:\n{}",
+        sess.grid_text()
+    );
+
+    // The frame glyph the row is currently drawing, if any. The scanline frames are Jack's own
+    // (`SPINNER_FRAMES`); the `jack ▸ ` wordmark uses a different glyph, so matching the frame
+    // followed by its separating space cannot hit the wordmark.
+    let frame_of = |row: &str| -> Option<&'static str> {
+        jack_tui::status::SPINNER_FRAMES
+            .iter()
+            .copied()
+            .find(|f| row.contains(&format!("{f} ")))
+    };
+    // Establish the row is actually drawing a frame BEFORE counting, so a transition is a real
+    // clock step rather than the first appearance of the spinner.
+    await_or_block!(
+        sess.wait_until(|s| frame_of(&s.status_row()).is_some()),
+        "the live row never drew a spinner while the turn waited on the model:\n{}",
+        sess.grid_text()
+    );
+
+    // From here NOTHING is sent to the pty — only the grid is sampled.
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    let mut last = frame_of(&sess.status_row());
+    let mut advances = 0u32;
+    while advances < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+        let cur = frame_of(&sess.status_row());
+        if cur.is_some() {
+            if cur != last {
+                advances += 1;
+            }
+            last = cur;
+        }
+    }
+
+    assert!(
+        advances >= 2,
+        "the live row's spinner froze while the turn waited on the model (#783): {advances} \
+         advance(s) in {:?} with no input sent, stuck on {:?}. The in-turn ticker must tick for the \
+         whole live turn — `TurnStarted` to `TurnFinished` — not only while a tool is in flight.\n{}",
+        started.elapsed(),
+        last,
+        sess.grid_text()
+    );
+    sess.quit();
+}

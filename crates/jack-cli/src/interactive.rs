@@ -4091,19 +4091,22 @@ pub async fn run_interactive(
                         finished = done_rx.recv() => break finished,
                         // #437: repaint the live row from its own clock. The renderer draws a
                         // byte-identical frame when nothing moved, so this is a diff, not a flood.
-                        // Asked only while a call is in flight: that is the silent state the tick
-                        // exists for, so a streaming model keeps exactly the frames it had.
+                        // #783: the loop is only ever in this arm while the turn is live, so it
+                        // ticks UNCONDITIONALLY. Gating on `tool_in_flight` covered a foreground
+                        // command but not the other silent state: waiting on the model. No tool is
+                        // in flight and no delta is pending while the first token is slow, while
+                        // reasoning does not stream, or during a long budget-think, so the elapsed
+                        // clock and spinner froze for the operator until some input forced a frame.
+                        // An idle tick is only a diff, so the widened gate costs no painting.
                         // #478: it is ALSO the flush for a frame the renderer's delta budget held
                         // back. A held delta still owes the terminal a frame, and the next delta
                         // may be a second away; the tick is that ceiling, so the streamed text can
                         // never lag its own arrival by more than one step.
                         _ = ticker.tick() => {
-                            // #772 §2: an open background tail also owes a repaint — its file is
-                            // written by another process, so nothing in this loop announces it.
-                            if ui.tool_in_flight() || ui.stream_frame_pending() || ui.tail_view_open()
-                            {
-                                ui.tick();
-                            }
+                            // #772 §2: an open background tail owes a repaint too — its file is
+                            // written by another process, so nothing in this loop announces it,
+                            // and #783's unconditional tick below already covers it.
+                            ui.tick();
                             // #685: a report that lands while this turn is still running is
                             // shown NOW, on the live row, instead of only after the turn ends.
                             // The read is non-destructive (`newest_headline`), so the idle
