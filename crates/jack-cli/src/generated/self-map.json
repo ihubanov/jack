@@ -483,6 +483,10 @@
           "path": "crates/jack-provider/src/live.rs"
         },
         {
+          "name": "JACK_MONITOR_STALL_SECS",
+          "path": "crates/jack-cli/src/monitor_relay.rs"
+        },
+        {
           "name": "JACK_NODE_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
