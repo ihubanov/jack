@@ -17452,3 +17452,129 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
     );
     narrow.quit();
 }
+
+/// GATE 138 (#740) — `alt+Enter` inserts a NEWLINE instead of submitting.
+///
+/// The operator's report was that a multiline message was impossible in a common terminal. Only
+/// `shift+Enter` inserted a newline, and the Shift modifier on Enter needs the
+/// keyboard-enhancement protocol (CSI-u), which Jack does not push blind — so a plain terminal
+/// sends a bare CR, Shift never arrives, and Enter submits. Alt+Enter does not need that protocol:
+/// a legacy terminal sends `ESC CR`, and crossterm ORs `ALT` onto the key it parses from the rest of
+/// the buffer (`event/sys/unix/parse.rs`, the ESC-prefixed `_ =>` arm), so the modifier survives.
+///
+/// The proof is the CAPTURED request, not just the screen: a submission would produce a request
+/// carrying only the first line. Both lines arriving in ONE request pins "newline, not submit".
+///
+/// Shown failing first: with the `Newline` binding absent, the `ESC CR` is read as a plain Enter
+/// and the first line is submitted on its own (the request carries `ALTONE` only).
+///
+/// **Non-coverage:** the `shift+Enter` path, which cannot be driven from a legacy pty at all.
+#[test]
+fn gate138_alt_enter_inserts_a_newline_instead_of_submitting() {
+    let _serial = pty_lock();
+    let (base_url, captured) = serve_capturing("ACK138");
+    let sess = Session::start(&base_url, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"ALTONE_ZZZ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // ESC CR in ONE write: the parser must see both bytes as one Alt+Enter, exactly as a legacy
+    // terminal sends it.
+    sess.send(b"\x1b\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ALTONE_ZZZ")),
+        "the first line never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    // The newline must NOT have submitted: nothing may be in flight yet.
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "alt+Enter submitted instead of inserting a newline (#740): composer row = {:?}",
+        sess.composer_row()
+    );
+    for b in b"ALTTWO_QQQ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r"); // the real submit
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the two-line prompt never submitted:\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+    assert!(
+        req.contains("ALTONE_ZZZ") && req.contains("ALTTWO_QQQ"),
+        "the request did not carry BOTH lines in one turn (#740): {req:?}"
+    );
+    assert!(
+        !req.contains("ALTONE_ZZZALTTWO_QQQ"),
+        "the two lines were welded onto one row instead of separated by a newline (#740): {req:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 139 (#740) — `ctrl+j` inserts a newline, the second chord that survives a legacy terminal.
+///
+/// A bare LF (`0x0A`) is also `ctrl+j`. In raw mode crossterm deliberately does NOT report it as
+/// Enter — it falls through to the control-character arm and arrives as `Char('j')` + CONTROL
+/// (`parse.rs`, upstream crossterm #371) — so it can never be confused with a CR submit, and it
+/// costs the terminal nothing.
+///
+/// Shown failing first: with the binding absent, a ctrl-modified letter is unbound and the reader
+/// swallows it, so the second line is typed onto the FIRST row and the two weld together.
+///
+/// **Non-coverage:** terminals that translate the keyboard into something other than a bare LF.
+#[test]
+fn gate139_ctrl_j_inserts_a_newline_instead_of_submitting() {
+    let _serial = pty_lock();
+    let (base_url, captured) = serve_capturing("ACK139");
+    let sess = Session::start(&base_url, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"CTRLJONE_ZZZ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\n"); // bare LF → ctrl+j
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("CTRLJONE_ZZZ")),
+        "the first line never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "ctrl+j submitted instead of inserting a newline (#740): composer row = {:?}",
+        sess.composer_row()
+    );
+    for b in b"CTRLJTWO_QQQ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the two-line prompt never submitted:\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+    assert!(
+        req.contains("CTRLJONE_ZZZ") && req.contains("CTRLJTWO_QQQ"),
+        "the request did not carry BOTH lines in one turn (#740): {req:?}"
+    );
+    assert!(
+        !req.contains("CTRLJONE_ZZZCTRLJTWO_QQQ"),
+        "ctrl+j did not separate the lines (#740): {req:?}"
+    );
+    sess.quit();
+}

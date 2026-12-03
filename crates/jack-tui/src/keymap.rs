@@ -146,6 +146,25 @@ impl Key {
         alt: false,
         shift: false,
     };
+    /// Alt+Enter — the MULTILINE newline on terminals without the keyboard-enhancement protocol
+    /// (#740).
+    ///
+    /// `shift+Enter` is only distinguishable when the terminal speaks CSI-u, which has to be pushed
+    /// blind at startup and which many common terminals ignore. A legacy terminal sends ESC CR for
+    /// Alt+Enter, and crossterm turns that into `Enter` carrying the ALT modifier — so this chord
+    /// reaches the composer without any protocol negotiation. That is why the issue asks for it.
+    pub const ALT_ENTER: Self = Self {
+        code: KeyCode::Enter,
+        ctrl: false,
+        alt: true,
+        shift: false,
+    };
+    /// Ctrl+J — the other newline the wire can distinguish (#740).
+    ///
+    /// A bare LF is `0x0A`, which is also `ctrl+j`; in raw mode crossterm reports it as
+    /// `Char('j')` + CONTROL rather than as Enter (`event/sys/unix/parse.rs`, upstream #371), so it
+    /// is a usable newline that can never be confused with a CR submit.
+    pub const CTRL_J: Self = Self::ctrl_char('j');
     /// Arrow up — scroll back one line while reading, previous history entry while editing
     /// (T-48: the split is the ACTION's policy, so a rebind moves the key, never the policy).
     pub const UP: Self = Self::plain(KeyCode::Up);
@@ -347,6 +366,7 @@ impl Key {
     #[must_use]
     pub fn label(self) -> String {
         match self.code {
+            KeyCode::Enter if self.alt => "\u{2325}\u{23ce}".to_string(),
             KeyCode::Enter if !self.ctrl && !self.alt => "enter".to_string(),
             KeyCode::Esc if !self.ctrl && !self.alt => "esc".to_string(),
             KeyCode::Tab if self.shift => "shift+\u{21e5}".to_string(),
@@ -556,6 +576,13 @@ pub enum ComposerKey {
     ScrollPageUp,
     /// `PgDn` — a page of scrollback toward newer content (#215).
     ScrollPageDown,
+    /// Alt+Enter or Ctrl+J — insert a newline instead of submitting (#740).
+    ///
+    /// `shift+Enter` already did this, but only where the terminal honours the keyboard-enhancement
+    /// protocol; the operator's report was that a multiline message was impossible in a common
+    /// terminal. These two chords are distinguishable on the plain wire (ESC CR and LF), and the
+    /// trailing-`\\` continuation stays as the third spelling.
+    Newline,
 }
 
 impl ComposerKey {
@@ -607,6 +634,7 @@ impl ComposerKey {
             "scroll-tail" | "scroll_tail" => Some(Self::ScrollTail),
             "scroll-page-up" | "scroll_page_up" => Some(Self::ScrollPageUp),
             "scroll-page-down" | "scroll_page_down" => Some(Self::ScrollPageDown),
+            "newline" => Some(Self::Newline),
             _ => None,
         }
     }
@@ -802,6 +830,11 @@ impl Keymap {
                 // and the footer hard-coded its glyph. Default chord unchanged: this row is what
                 // makes the T-49 override surface cover it.
                 (Key::TAB, ComposerKey::Complete),
+                // #740: the multiline keys that survive a terminal without CSI-u. Two bindings,
+                // one action: `alt+enter` (ESC CR) and `ctrl+j` (a bare LF, which raw mode reports
+                // as a ctrl-modified char rather than as Enter).
+                (Key::ALT_ENTER, ComposerKey::Newline),
+                (Key::CTRL_J, ComposerKey::Newline),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -1035,6 +1068,17 @@ impl Keymap {
             .find(|(_, action)| *action == ComposerKey::Complete)
         {
             parts.push(format!("{} complete", key.label()));
+        }
+        // #740: a multiline draft was impossible where the terminal drops CSI-u, so the newline
+        // chords are advertised rather than discovered. The `shift+enter` half has no table row
+        // (it is the Submit arm's modifier branch), so its glyph is literal; the alt half is
+        // derived from the live binding like every other hint (T-50), so a rebind moves it.
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::Newline)
+        {
+            parts.push(format!("\u{21e7}\u{23ce}/{} newline", key.label()));
         }
         // #358: the expand key is advertised ONCE here, not on every collapsed transcript row.
         // Read from the live table like the rest (T-50), so a rebound key is never mis-advertised.
@@ -1437,6 +1481,7 @@ mod tests {
             Keymap::defaults().composer_hints(),
             concat!(
                 "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ",
+                "\u{21e7}\u{23ce}/\u{2325}\u{23ce} newline \u{b7} ",
                 "^O expand \u{b7} shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
             )
         );
