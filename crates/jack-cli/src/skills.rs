@@ -62,37 +62,110 @@ pub(crate) fn discovered(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]
     set
 }
 
+/// The header every non-empty catalog opens with. One copy, so the capped and the uncapped
+/// render cannot drift.
+const CATALOG_HEADER: &str = "\n\n## Skills\n\nThe following skills are available. Each is listed \
+                              by name and description only; call the `Skill` tool with a skill's \
+                              name to load its full instructions when it fits the task.\n";
+
 /// The `## Skills` catalog to **append** to the base system prompt — empty when no skill is
 /// discovered, so an unskilled session sends exactly the base prompt it sent before #187.
 ///
 /// Every entry is `- <name> — <description>`; a body is never included (#502). The model asks for
 /// one with the [`SkillTool`].
+///
+/// #762: the catalog is capped. A set inside the resolved budget renders in discovery order and is
+/// **byte-identical** to the pre-#762 output; a larger set inlines the budget's worth (project
+/// first, then recently used, then the rest) and closes with the `find_skills` hint naming how many
+/// entries it did not list.
 #[must_use]
 pub(crate) fn skills_section(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]) -> String {
-    catalog_section(&discovered(config_home, cwd, plugin_dirs))
+    let set = discovered(config_home, cwd, plugin_dirs);
+    let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
+    let budget = crate::catalog::inline_budget(&layers);
+    let recent = crate::catalog::recent_skills(config_home);
+    catalog_section_with(&set, budget, &recent)
 }
 
-/// Render the catalog for an already-discovered [`SkillSet`].
+/// Render the catalog for an already-discovered [`SkillSet`] with **no cap** — the pre-#762
+/// rendering, kept as the byte-identity oracle.
 ///
-/// Split out of [`skills_section`] so the body-absence property is testable as a value, without a
-/// session or a live launch.
+/// [`crate::skills::skills_section`] resolves a budget and goes through [`catalog_section_with`],
+/// so the only callers left are tests. Gated `cfg(test)` or a default build reports it dead.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn catalog_section(set: &SkillSet) -> String {
+    catalog_section_with(set, crate::catalog::InlineBudget::unlimited(), &[])
+}
+
+/// Render the catalog for an already-discovered [`SkillSet`] under `budget` (#762).
+///
+/// **The byte-identity rule.** When `set` fits the budget — the ordinary case — this walks
+/// `set.summaries()` in discovery order and writes exactly the header and `- name — description`
+/// lines the pre-#762 builder wrote. No hint, no reordering, no trailing-whitespace difference.
+///
+/// Only a set over budget ranks ([`crate::catalog::ranked_indices`]) and appends the hint. The
+/// hint's count is the number of entries the prompt did NOT list, so the model can tell "I can see
+/// them all" from "there is more to search".
+#[must_use]
+pub(crate) fn catalog_section_with(
+    set: &SkillSet,
+    budget: crate::catalog::InlineBudget,
+    recent: &[String],
+) -> String {
     if set.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "\n\n## Skills\n\nThe following skills are available. Each is listed by name and \
-         description only; call the `Skill` tool with a skill's name to load its full \
-         instructions when it fits the task.\n",
-    );
-    for (name, description) in set.summaries() {
+    let summaries = set.summaries();
+    // One entry's cost is its own rendered line. Pricing the entries rather than the whole section
+    // keeps the token budget about what the cap actually decides.
+    let line_cost = |index: usize| {
+        let (name, description) = summaries[index];
+        let mut line = format!("- {name}");
+        if !description.trim().is_empty() {
+            line.push_str(&format!(" — {description}"));
+        }
+        jack_context::estimate_text(&line)
+    };
+    let order: Vec<usize> = if summaries.len() <= budget.max_entries {
+        // Inside the entry cap: discovery order, verbatim. Reordering here would break the
+        // byte-identity property for the one case that must not change.
+        (0..summaries.len()).collect()
+    } else {
+        crate::catalog::ranked_indices(set, recent)
+    };
+    let (inlined, deferred) =
+        crate::catalog::split_by_budget(summaries.len(), &order, budget, line_cost);
+    // #762 item 5: the cost of the WHOLE catalogue, so the log shows what the cap saved rather than
+    // only what survived. Computed here, from the same `line_cost` that decides, never re-measured.
+    let catalog_tokens: u64 = (0..summaries.len())
+        .map(&line_cost)
+        .fold(0u64, u64::saturating_add);
+    let mut out = String::from(CATALOG_HEADER);
+    let mut tokens = 0u64;
+    for &index in &inlined {
+        let (name, description) = summaries[index];
+        tokens = tokens.saturating_add(line_cost(index));
         out.push_str(&format!("\n- {name}"));
         if !description.trim().is_empty() {
             out.push_str(&format!(" — {description}"));
         }
         out.push('\n');
     }
+    if deferred > 0 {
+        out.push_str(&format!(
+            "\n{deferred} more skills: search them with `{}` <query>.\n",
+            crate::catalog::FIND_SKILLS_TOOL_NAME
+        ));
+    }
+    jack_provider::debug::log(&crate::catalog::catalog_telemetry_line(
+        "skills",
+        summaries.len(),
+        inlined.len(),
+        tokens,
+        catalog_tokens,
+        budget,
+    ));
     out
 }
 
@@ -115,6 +188,13 @@ pub(crate) struct SkillTool {
     /// a `--invoke-tool` surface with no plugin roots, or a unit test — and the pre-#744 wording is
     /// kept exactly there.
     agent_names: Vec<String>,
+    /// #762: where the recency ranking of the cap is recorded.
+    ///
+    /// A successful load writes the skill's name to `<config-home>/skill-usage.json`, which is the
+    /// only durable signal "recently used" can be read from — the catalog is composed before the
+    /// first turn, long before any skill is invoked. `None` (a bare `SkillTool::new`) records
+    /// nothing, which is the unit-test shape; every shipped surface arms it.
+    config_home: Option<PathBuf>,
 }
 
 impl SkillTool {
@@ -129,16 +209,27 @@ impl SkillTool {
         Self {
             skills,
             agent_names: Vec::new(),
+            config_home: None,
         }
     }
 
     /// A tool over `skills`, armed with this session's agent roster so a misnamed `Skill` call can
-    /// point at the `Agent` tool (#744).
+    /// point at the `Agent` tool (#744), and with the session's config home so a successful load
+    /// feeds the cap's recency ranking (#762).
+    ///
+    /// Both are positional and un-defaulted so no launch can forget either: the roster fixes a
+    /// wrong-tool mistake, the config home keeps the ranking alive, and a site that passed the
+    /// wrong one would be a silent bug rather than a compile error.
     #[must_use]
-    pub(crate) fn with_agent_names(skills: Arc<SkillSet>, agent_names: Vec<String>) -> Self {
+    pub(crate) fn with_agent_names(
+        skills: Arc<SkillSet>,
+        agent_names: Vec<String>,
+        config_home: PathBuf,
+    ) -> Self {
         Self {
             skills,
             agent_names,
+            config_home: Some(config_home),
         }
     }
 }
@@ -244,6 +335,11 @@ impl Tool for SkillTool {
         jack_provider::debug::log(&invocation_line(&skill.name, skill.source.as_str()));
         // #744: the roster-used line, so an A/B can count roster hits against improvisation.
         jack_provider::debug::log(&roster_line("skill", &skill.name, true));
+        // #762: a load is the one durable "recently used" signal the cap ranks by. Best-effort —
+        // an unwritable record must not fail an invocation that already succeeded.
+        if let Some(home) = &self.config_home {
+            crate::catalog::record_skill_use(home, &skill.name);
+        }
         let body = skill.body.trim();
         if body.is_empty() {
             return Outcome::ok(format!(
@@ -365,6 +461,95 @@ mod tests {
 
     /// Invocation applies the body to the turn — and the debug line names the skill (#502).
     /// Fails if invoking the tool does not return the body.
+    /// The pre-#762 renderer, copied verbatim from the body `catalog_section` replaced, so the
+    /// byte-identity test compares against the OLD code rather than against a second call into the
+    /// new one. A renderer compared to itself would prove nothing.
+    fn pre_762_section(set: &SkillSet) -> String {
+        if set.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "\n\n## Skills\n\nThe following skills are available. Each is listed by name and \
+             description only; call the `Skill` tool with a skill's name to load its full \
+             instructions when it fits the task.\n",
+        );
+        for (name, description) in set.summaries() {
+            out.push_str(&format!("\n- {name}"));
+            if !description.trim().is_empty() {
+                out.push_str(&format!(" — {description}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// THE NEGATIVE CONTROL (#762): a catalogue inside the budget is the pre-#762 bytes exactly —
+    /// no hint, no reordering, no whitespace drift. Pinned against the old renderer, so a future
+    /// "tidy-up" of the capped path that reflows the ordinary case fails here.
+    #[test]
+    fn under_the_cap_the_catalog_is_byte_identical() {
+        let root = scratch("byte-identical");
+        write_skill(
+            &root,
+            "deploy",
+            "---\nname: deploy\ndescription: Ship it.\n---\nbody\n",
+        );
+        write_skill(
+            &root,
+            "lint",
+            "---\nname: lint\ndescription: Check formatting.\n---\nbody\n",
+        );
+        let set = jack_skills::discover_root(&root, jack_skills::SkillSource::User);
+        assert_eq!(catalog_section(&set), pre_762_section(&set));
+        // Through the capping entry point too, with a budget both entries fit inside.
+        let budget = crate::catalog::InlineBudget {
+            max_entries: 40,
+            max_tokens: 2_000,
+        };
+        assert_eq!(
+            catalog_section_with(&set, budget, &[]),
+            pre_762_section(&set)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A catalogue over the budget inlines the budget's worth and prints the hint naming the tool
+    /// and the number it withheld — the issue's headline behaviour, with the real 40 default.
+    #[test]
+    fn over_the_cap_the_catalog_truncates_and_prints_the_hint() {
+        let root = scratch("over-cap");
+        for index in 0..120 {
+            write_skill(
+                &root,
+                &format!("s{index:03}"),
+                &format!("---\nname: s{index:03}\ndescription: Skill {index}.\n---\nbody\n"),
+            );
+        }
+        let set = jack_skills::discover_root(&root, jack_skills::SkillSource::User);
+        // The DEFAULT budget: the real 40-entry cap, not an unlimited render (which would inline
+        // all 120 and prove nothing).
+        let section = catalog_section_with(&set, crate::catalog::InlineBudget::default(), &[]);
+        let listed = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        assert!(
+            listed <= crate::catalog::DEFAULT_INLINE_MAX,
+            "listed {listed} entries over the cap"
+        );
+        assert!(
+            section.contains("more skills: search them with `find_skills`"),
+            "{section}"
+        );
+        assert!(section.contains("80 more skills"), "{section}");
+        // The tail really is gone from the prompt, which is what makes the hint load-bearing.
+        assert!(
+            !section.contains("s119"),
+            "the last skill must not be inlined"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn invocation_returns_the_body_and_the_debug_line_names_the_skill() {
         let root = scratch("invoke");

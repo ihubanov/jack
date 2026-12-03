@@ -941,8 +941,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // here, once per session, as a meta `<system-reminder>` turn — so the tool schemas stay
     // cache-stable and a different agent set changes only this reminder. #388d: the `--plugin-dir`
     // agents are advertised in the SAME reminder, by their plugin-qualified names.
+    //
+    // #762 item 3: the reminder is capped like the skill catalogue, from the session's own layers
+    // and env. Under the cap the bytes are unchanged; over it the tail moves behind `find_agents`.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
+    let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
+        &prep.cwd,
+        &prep.config_home,
+    ));
+    jack_core::ensure_agent_types_reminder_with_capped(&mut messages, &plugin_agents, agents_cap);
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the session start is byte-identical to the pre-#680 path.
@@ -2150,8 +2157,13 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #304: same session-start reminder as `-p` — a held session answers several turns, so it is
     // pushed once here, not per turn. A resumed transcript that already carries it is left alone.
     // #388d: the `--plugin-dir` agents join the same reminder.
+    // #762 item 3: the same cap as `-p`, resolved from the session's layers and env.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
+    let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
+        &prep.cwd,
+        &prep.config_home,
+    ));
+    jack_core::ensure_agent_types_reminder_with_capped(&mut messages, &plugin_agents, agents_cap);
     // #680 fix 2: the same once-per-session inventory as `-p`. Off by default.
     jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
 
@@ -3491,7 +3503,16 @@ async fn prepare(
             // catalog the tool resolves against and the names the redirect knows are one set.
             Arc::clone(&discovered),
             crate::skills::agent_names(&plugin_agents),
+            config_home.clone(),
         )));
+        // #762: the cap can hide skills from the prompt, so the model needs a way to find one it
+        // was never shown. Armed with the SAME set the `Skill` tool resolves against — the full
+        // discovery, never the inlined slice — so a name `find_skills` returns is always a name
+        // `Skill` can load.
+        set.register(Arc::new(crate::catalog::FindSkills::new(Arc::clone(
+            &discovered,
+        ))));
+        set.register(Arc::new(crate::catalog::FindAgents::new(&plugin_agents)));
     }
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.

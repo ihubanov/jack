@@ -393,6 +393,66 @@ pub fn agent_types_section_with_plugins(types: &[&str], plugin_agents: &[PluginA
     out
 }
 
+/// The search tool that finds an agent type the reminder did not inline (#762).
+///
+/// Named here rather than only in `jack-cli` because this is where the hint line is written; the
+/// tool itself is registered by the CLI (it needs the session roster).
+pub const FIND_AGENTS_TOOL_NAME: &str = "find_agents";
+
+/// The hint appended in place of the agent types the cap did not inline (#762 item 3).
+///
+/// The same shape as the skill catalogue's, so the model reads one instruction for both surfaces:
+/// say how many are missing, name the tool, and leave loading to the existing `Agent` tool.
+#[must_use]
+pub fn agent_types_hint_line(deferred: usize) -> String {
+    format!("\n{deferred} more agent types: search them with `{FIND_AGENTS_TOOL_NAME}` <query>.\n")
+}
+
+/// [`agent_types_section_with_plugins`] under an inline `cap` (#762 item 3).
+///
+/// **The byte-identity rule**, the same one the skill catalogue obeys: at or under `cap` this
+/// writes exactly the uncapped lines — no hint, no reordering. Over `cap` it inlines the first
+/// `cap` entries (the built-ins, then the plugin agents, which is already the advertised order) and
+/// closes with [`agent_types_hint_line`].
+///
+/// There is no project/recent ranking here, unlike skills: agent types have no source layer and no
+/// durable "recently spawned" record, so the honest order is the roster's own. Said plainly so the
+/// asymmetry with the skill catalogue is a decision rather than an omission.
+#[must_use]
+pub fn agent_types_section_with_plugins_capped(
+    types: &[&str],
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) -> String {
+    let total = types.len() + plugin_agents.len();
+    if total <= cap {
+        return agent_types_section_with_plugins(types, plugin_agents);
+    }
+    let mut out = String::from(AGENT_TYPES_REMINDER_HEADER);
+    let mut inlined = 0usize;
+    for &agent_type in types.iter().take(cap) {
+        let definition = subagent_definition(Some(agent_type));
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        ));
+        inlined += 1;
+    }
+    for agent in plugin_agents.iter().take(cap.saturating_sub(inlined)) {
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        ));
+        inlined += 1;
+    }
+    out.push_str(&agent_types_hint_line(total - inlined));
+    out
+}
+
 /// [`agent_types_reminder_text`], extended with the plugin agents (#388d). With no plugin agents
 /// this is byte-identical to the built-in-only reminder.
 #[must_use]
@@ -434,6 +494,125 @@ pub fn ensure_agent_types_reminder_with(history: &mut Vec<Message>, plugin_agent
         role: Role::User,
         content: vec![ContentBlock::Text {
             text: agent_types_reminder_text_with_plugins(plugin_agents),
+        }],
+        is_meta: true,
+    });
+}
+
+/// [`agent_types_reminder_text_with_plugins`] under an inline `cap` (#762 item 3).
+///
+/// With no plugins and a cap the built-ins fit inside, this is the built-in-only remainder byte for
+/// byte — the same property the uncapped builder keeps, so an ordinary launch is unchanged.
+#[must_use]
+pub fn agent_types_reminder_text_with_plugins_capped(
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) -> String {
+    if plugin_agents.is_empty() && SUBAGENT_TYPES.len() <= cap {
+        return agent_types_reminder_text();
+    }
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section_with_plugins_capped(SUBAGENT_TYPES, plugin_agents, cap)
+    )
+}
+
+/// The `--debug` line the agent-type cap writes (#762 item 5): the roster size, what it inlined,
+/// and the cost of the lines it did inline.
+///
+/// Item 5 asks for catalogue size and tokens per session. Kept beside the builder rather than in the
+/// catalogue path so both halves of the budget — entries and tokens — are reported from the values
+/// that actually decided, never a second measurement that could drift.
+#[must_use]
+pub fn agent_types_telemetry_line(
+    total: usize,
+    inlined: usize,
+    tokens: u64,
+    catalog_tokens: u64,
+    cap: usize,
+) -> String {
+    // `token_cap=unused` is honest, not a gap: the issue puts the agent cap in ENTRIES only, so
+    // there is no second budget here to report. The `tokens=a/b` shape is shared with the skill
+    // line so one grep reads both.
+    format!(
+        "catalog kind=agents entries={total} inlined={inlined} tokens={tokens}/{catalog_tokens} \
+         cap={cap} token_cap=unused"
+    )
+}
+
+/// The estimated tokens of the agent lines a capped reminder would inline — the `a` of `tokens=a/b`.
+fn agent_lines_tokens(plugin_agents: &[PluginAgent], cap: usize) -> u64 {
+    agent_lines_tokens_of(SUBAGENT_TYPES, plugin_agents, cap)
+}
+
+/// The estimated tokens of every agent line — the `b` of `tokens=a/b`, i.e. the uncapped cost.
+fn agent_lines_tokens_uncapped(plugin_agents: &[PluginAgent]) -> u64 {
+    let all = SUBAGENT_TYPES.len() + plugin_agents.len();
+    agent_lines_tokens_of(SUBAGENT_TYPES, plugin_agents, all)
+}
+
+/// The tokens `types`+`plugin_agents` cost when inlined, capped at `cap` lines.
+fn agent_lines_tokens_of(types: &[&str], plugin_agents: &[PluginAgent], cap: usize) -> u64 {
+    let mut tokens = 0u64;
+    for &agent_type in types.iter().take(cap) {
+        let definition = subagent_definition(Some(agent_type));
+        tokens = tokens.saturating_add(jack_context::estimate_text(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        )));
+    }
+    let remaining = cap.saturating_sub(types.len().min(cap));
+    for agent in plugin_agents.iter().take(remaining) {
+        tokens = tokens.saturating_add(jack_context::estimate_text(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        )));
+    }
+    tokens
+}
+
+/// [`ensure_agent_types_reminder_with`] under the resolved cap (#762 item 3).
+///
+/// The completeness test is that of [`ensure_agent_types_reminder_with`] — a resumed transcript that
+/// already names every plugin is left alone — so a resume does not re-inline a catalogue the cap had
+/// trimmed. A stale reminder is replaced, never duplicated.
+pub fn ensure_agent_types_reminder_with_capped(
+    history: &mut Vec<Message>,
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) {
+    let total = SUBAGENT_TYPES.len() + plugin_agents.len();
+    let inlined = total.min(cap);
+    jack_provider::debug::log(&agent_types_telemetry_line(
+        total,
+        inlined,
+        agent_lines_tokens(plugin_agents, cap),
+        agent_lines_tokens_uncapped(plugin_agents),
+        cap,
+    ));
+    if plugin_agents.is_empty() && total <= cap {
+        ensure_agent_types_reminder(history);
+        return;
+    }
+    let complete = history.iter().any(|message| {
+        is_agent_types_reminder(message)
+            && plugin_agents.iter().all(|agent| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text { text } => text.contains(agent.name.as_str()),
+                    _ => false,
+                })
+            })
+    });
+    if complete {
+        return;
+    }
+    history.retain(|message| !is_agent_types_reminder(message));
+    history.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text_with_plugins_capped(plugin_agents, cap),
         }],
         is_meta: true,
     });
@@ -6669,6 +6848,93 @@ mod tests {
         );
         assert!(section.contains("- statusline-setup:"));
         assert!(section.contains(" (Tools: Read, Edit)"));
+    }
+
+    /// THE NEGATIVE CONTROL (#762 item 3): at or under the cap the capped builder writes exactly
+    /// the uncapped bytes — no hint, no reordering. If this ever diverges, an ordinary launch
+    /// changes its prompt for no reason.
+    #[test]
+    fn under_the_cap_the_agent_reminder_is_byte_identical() {
+        let uncapped = agent_types_reminder_text_with_plugins(&[]);
+        let capped = agent_types_reminder_text_with_plugins_capped(&[], SUBAGENT_TYPES.len());
+        assert_eq!(capped, uncapped);
+        // And with one line of headroom to spare.
+        let roomy = agent_types_reminder_text_with_plugins_capped(&[], SUBAGENT_TYPES.len() + 5);
+        assert_eq!(roomy, uncapped);
+        assert!(
+            !uncapped.contains(FIND_AGENTS_TOOL_NAME),
+            "no hint when nothing is withheld"
+        );
+    }
+
+    /// Over the cap the tail is withheld and the hint names the tool and the count — the issue's
+    /// headline behaviour for the agent surface.
+    #[test]
+    fn over_the_cap_the_agent_reminder_truncates_and_hints() {
+        let cap = 3;
+        let text = agent_types_reminder_text_with_plugins_capped(&[], cap);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "<system-reminder>");
+        assert_eq!(lines[1], AGENT_TYPES_REMINDER_HEADER);
+        // `cap` entries, then the hint's blank-line-wrapped line, then the close.
+        let entries = lines[2..].iter().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(entries, cap, "{text}");
+        let withheld = SUBAGENT_TYPES.len() - cap;
+        assert!(
+            text.contains(&agent_types_hint_line(withheld)),
+            "hint must name {withheld} withheld: {text}"
+        );
+        assert!(text.contains(FIND_AGENTS_TOOL_NAME), "{text}");
+        // The tail really is gone, which is what makes searching load-bearing.
+        let last = SUBAGENT_TYPES[SUBAGENT_TYPES.len() - 1];
+        assert!(
+            !text.contains(last),
+            "the last type must be withheld: {text}"
+        );
+    }
+
+    /// A plugin agent takes the remaining budget after the built-ins, so a small cap still
+    /// advertises plugins once the built-ins are exhausted — and a zero cap inlines none.
+    #[test]
+    fn the_cap_spends_builtins_before_plugins_and_honours_zero() {
+        let plugin = PluginAgent {
+            name: "demo:shout".into(),
+            description: "shouts".into(),
+            system: "body".into(),
+            tools: None,
+            model: None,
+        };
+        let section = agent_types_section_with_plugins_capped(SUBAGENT_TYPES, &[plugin], 0);
+        assert_eq!(section.matches("- ").count(), 0, "{section}");
+        assert!(section.contains(&agent_types_hint_line(SUBAGENT_TYPES.len() + 1)));
+
+        // With a cap of exactly the built-ins, the plugin is the only thing withheld.
+        let one_short = agent_types_section_with_plugins_capped(
+            SUBAGENT_TYPES,
+            &[PluginAgent {
+                name: "demo:shout".into(),
+                description: "shouts".into(),
+                system: "body".into(),
+                tools: None,
+                model: None,
+            }],
+            SUBAGENT_TYPES.len(),
+        );
+        assert!(!one_short.contains("demo:shout"), "{one_short}");
+        assert!(one_short.contains("1 more agent types"), "{one_short}");
+    }
+
+    /// The telemetry line reports what the cap did, both token figures, and says the agent cap has
+    /// no token half rather than inventing one (#762 item 5).
+    #[test]
+    fn the_agent_telemetry_line_shows_what_the_cap_saved() {
+        let line = agent_types_telemetry_line(20, 5, 40, 160, 5);
+        assert!(line.contains("kind=agents"), "{line}");
+        assert!(line.contains("entries=20"), "{line}");
+        assert!(line.contains("inlined=5"), "{line}");
+        assert!(line.contains("tokens=40/160"), "{line}");
+        assert!(line.contains("cap=5"), "{line}");
+        assert!(line.contains("token_cap=unused"), "{line}");
     }
 
     #[test]
