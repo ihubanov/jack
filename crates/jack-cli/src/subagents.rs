@@ -507,6 +507,12 @@ struct ChildFactory {
     /// a plugin-qualified name resolves to its own body/tools through the resolved helpers; a
     /// built-in name (or an unknown one) is unaffected.
     plugin_agents: Vec<jack_core::PluginAgent>,
+    /// #744: this session's skill catalog — the names advertised in `## Skills`.
+    ///
+    /// The mirror of the `Skill` tool's roster arming: an `Agent` call whose `subagent_type` is a
+    /// SKILL name is a wrong-TOOL mistake, and only this factory knows the skill names. Empty (no
+    /// skill catalog, or an embedder) keeps the pre-#744 refusal exactly.
+    skill_names: Vec<String>,
     /// #445: the session's §10.2 judge, so a child inherits the verification gate's *transport*
     /// along with its settings. The config is cloned into the child, but an `Arc<dyn …>` is not
     /// comparable and is not carried there; without this the install default (gate on) left every
@@ -567,7 +573,30 @@ impl ChildAgentFactory for ChildFactory {
     /// where `plugin_agents` is not available. [`jack_core::agent_type_refusal`] carries the
     /// decision and the wording.
     fn type_refusal(&self, spec: &SubagentSpec) -> Option<String> {
-        jack_core::agent_type_refusal(spec, &self.plugin_agents)
+        // #744: a skill name is a wrong-TOOL mistake, so it is answered with the tool that resolves
+        // it. Asked BEFORE the type refusal, whose "not an agent type Jack registers" wording would
+        // otherwise send the caller hunting for a different agent instead of a different tool.
+        if let Some(name) = spec.subagent_type.as_deref() {
+            if let Some(redirect) = jack_core::skill_name_as_agent(name, &self.skill_names) {
+                // The name WAS on the roster — it reached the wrong tool, which is a hit on the
+                // SKILL surface, not an improvisation.
+                jack_provider::debug::log(&crate::skills::roster_line("skill", name, true));
+                return Some(redirect);
+            }
+        }
+        let refusal = jack_core::agent_type_refusal(spec, &self.plugin_agents);
+        // #744: the roster-used line for the Agent tool, so a later A/B can count spawns that named
+        // an advertised type against ones that improvised a name. A hit is a name the session can
+        // actually spawn — decided by the refusal, never by the name merely being non-empty, or an
+        // unknown type would be counted as a roster win.
+        if let Some(name) = spec.subagent_type.as_deref() {
+            jack_provider::debug::log(&crate::skills::roster_line(
+                "agent",
+                name,
+                refusal.is_none(),
+            ));
+        }
+        refusal
     }
 
     /// #622: an unserved model name is a NAMED refusal at spawn — never a silent fallback.
@@ -1363,6 +1392,9 @@ pub fn agent_tool_runner(
     // #388d: the `--plugin-dir` agents advertised this session; a spawn by a plugin-qualified
     // name resolves to that agent's own body and tools (built-ins unchanged).
     plugin_agents: Vec<jack_core::PluginAgent>,
+    // #744: this session's skill names, so an `Agent` call naming a skill is redirected to the
+    // `Skill` tool instead of being refused as an unknown agent type.
+    skill_names: Vec<String>,
     // #420: the same registry the session's `SendMessage` runner holds, so a named spawn can be
     // continued by name instead of only being addressable through a file inbox no child reads.
     // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
@@ -1396,6 +1428,7 @@ pub fn agent_tool_runner(
         monitor_sink,
         dynmem,
         plugin_agents,
+        skill_names,
         verify_judge,
         // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
         // frame reports rather than on a copy nobody reads.
@@ -1529,6 +1562,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots in these wiring tests unless the test supplies one.
             plugin_agents,
+            // #744: no skill catalog in these wiring tests, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -1837,6 +1872,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots here; the built-in classification is what this test exercises.
             plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2065,6 +2102,8 @@ mod tests {
             dynmem: None,
             // #388d: no plugin roots here; the built-in deny gate is what this test exercises.
             plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2175,6 +2214,80 @@ mod tests {
         }
     }
 
+    /// #744 — the mirror of the `Skill` redirect: an `Agent` call whose `subagent_type` is a SKILL
+    /// name must be answered with the `Skill` tool, not with "not an agent type Jack registers".
+    ///
+    /// The ordering is the whole point, so the control arm runs first: without the skill catalog the
+    /// SAME name still reads as an unknown type, which proves the redirect is what changed the
+    /// answer rather than the name having become valid.
+    #[test]
+    fn an_agent_call_naming_a_skill_is_redirected_to_the_skill_tool() {
+        let spec = SubagentSpec {
+            description: "look at the change".into(),
+            prompt: "review the diff".into(),
+            subagent_type: Some("review".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        // Control: no skill catalog -> the ordinary unknown-type refusal.
+        let unarmed = factory(facts()).type_refusal(&spec).expect("unknown type");
+        assert!(
+            !unarmed.contains("is a skill, not an agent"),
+            "unarmed, a skill name must not be redirected: {unarmed}"
+        );
+
+        // Armed: the same factory shape, now knowing this session's skill catalog.
+        let mut armed = factory(facts());
+        armed.skill_names = vec!["review".to_string()];
+        let redirect = armed.type_refusal(&spec).expect("a skill name is refused");
+        assert!(
+            redirect.contains("is a skill, not an agent"),
+            "an Agent call naming a skill must name the Skill tool: {redirect}"
+        );
+        assert!(redirect.contains("Skill tool"), "{redirect}");
+        assert!(redirect.contains("name=\"review\""), "{redirect}");
+    }
+
+    /// The redirect must not swallow a genuine unknown name, and a real agent type must still
+    /// resolve — so the check is a redirect, not a blanket refusal.
+    #[test]
+    fn the_skill_redirect_leaves_real_names_alone() {
+        let mut f = factory(facts());
+        f.skill_names = vec!["review".to_string()];
+        let base = || SubagentSpec {
+            description: "probe".into(),
+            prompt: "probe".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let unknown = SubagentSpec {
+            subagent_type: Some("no-such-thing".into()),
+            ..base()
+        };
+        let refusal = f.type_refusal(&unknown).expect("unknown type is refused");
+        assert!(
+            !refusal.contains("is a skill, not an agent"),
+            "an unknown name must not be redirected: {refusal}"
+        );
+        // A built-in type resolves with no refusal at all.
+        let explore = SubagentSpec {
+            subagent_type: Some("Explore".into()),
+            ..base()
+        };
+        assert!(f.type_refusal(&explore).is_none(), "Explore is a real type");
+    }
+
     /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
     /// that must not appear in publishable source (the export's voice gate denies it), so the root
     /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
@@ -2230,6 +2343,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents,
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2410,6 +2525,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3175,6 +3292,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             dynmem: None,
             plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3511,6 +3630,8 @@ mod tests {
                 denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
                 dynmem: None,
                 plugin_agents: Vec::new(),
+                // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+                skill_names: Vec::new(),
                 verify_judge: None,
                 reports: reports.clone(),
                 monitor_sink: None,

@@ -266,12 +266,13 @@ pub use agent::{
     SHELL_REPORT_MARKER,
 };
 pub use agents::{
-    agent_tool_definition, agent_type_line, agent_type_refusal, agent_types_reminder_message,
-    agent_types_reminder_text, agent_types_reminder_text_with_plugins, agent_types_section,
-    agent_types_section_for, agent_types_section_with_plugins, ensure_agent_types_reminder,
+    agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,
+    agent_types_reminder_message, agent_types_reminder_text,
+    agent_types_reminder_text_with_plugins, agent_types_section, agent_types_section_for,
+    agent_types_section_with_plugins, asks_for_change, ensure_agent_types_reminder,
     ensure_agent_types_reminder_with, is_agent_types_reminder, is_read_only_subagent,
-    is_read_only_subagent_resolved, plugin_agent, render_tool_allowlist, spawn_model,
-    subagent_definition, subagent_own_prompt, subagent_system_prompt,
+    is_read_only_subagent_resolved, plugin_agent, render_tool_allowlist, skill_name_as_agent,
+    spawn_model, subagent_definition, subagent_own_prompt, subagent_system_prompt,
     subagent_system_prompt_resolved, subagent_trailer, tool_allowlist_resolved,
     write_set_violation, AdoptedJob, AgentToolRunner, BackgroundDispatcher, BackgroundJob,
     ChildAgentFactory, ChildToolObserver, DispatchError, Isolation, ModelChoice, PermissionMode,

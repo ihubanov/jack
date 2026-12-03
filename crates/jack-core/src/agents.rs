@@ -34,7 +34,7 @@ use crate::agent::{
     Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
     TurnObserver, SPAWNED_MARKER,
 };
-use crate::dispatch::{classify_specialist, Specialist};
+use crate::dispatch::{classify_specialist, ordered_verb_matches, words, Specialist};
 use crate::hooks::SubagentHookSeam;
 use crate::stop::TurnOutcome;
 use crate::MutexExt;
@@ -1413,6 +1413,10 @@ pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
 #[must_use]
 pub fn subagent_trailer(environment_block: &str) -> String {
     let mut out = String::from(SUBAGENT_TRAILER_NOTES);
+    // #744: the roster-first rule reaches children too. It rides the ASSEMBLY, not the fence above:
+    // `SUBAGENT_TRAILER_NOTES` is a byte-locked spec fence (`the_trailer_is_the_spec_notes_fence`),
+    // and this rule is Jack's own addition rather than the document's §9 text.
+    out.push_str("\n- Check the roster before improvising: scan the skills catalog and the agent types\n  listed in this prompt, and use one that fits rather than re-deriving the procedure.");
     if !environment_block.is_empty() {
         out.push_str("\n\n");
         out.push_str(environment_block);
@@ -1595,7 +1599,7 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
     if !is_read_only_subagent(Some(agent_type)) {
         return None;
     }
-    if classify_specialist(&spec.prompt) != Specialist::Plan {
+    if !asks_for_change(&spec.prompt) && classify_specialist(&spec.prompt) != Specialist::Plan {
         return None;
     }
     // The type that can do this work: get it from the allowlist, not a hardcoded name.
@@ -1610,6 +1614,87 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
          plan and no change, after several minutes. Re-issue the SAME brief with \
          `subagent_type=\"{write_capable}\"` to actually make the change (or keep \
          `\"{agent_type}\"` only if you really do want a plan back)."
+    ))
+}
+
+/// #744: whether `prompt` asks for something to be CHANGED (created, modified, deleted, deployed,
+/// pushed, written), as opposed to read, inspected or explained.
+///
+/// This is the second judge [`read_only_dispatch_refusal`] consults, and it exists because #601's
+/// judge could not see the incident #744 was filed for. [`classify_specialist`] counts
+/// `implement/add/fix/refactor/build` as implementation verbs, so "create a WireGuard peer over
+/// SSH" — a clear write task, handed to the read-only `Explore` agent, which then stalled 54 tool
+/// calls — classified as *exploration* and passed. The verbs below are the ones that name a change
+/// directly, so they are asked first and independently.
+///
+/// **It errs toward refusing.** A bare stem or its `-ing` form counts, so "create a peer" is a
+/// change; the passive and the past tense do not, so "how is the peer created" and "the config that
+/// was modified" stay read-only questions — the property #601 depends on.
+///
+/// One honest limit: a bare stem carries no part of speech, so a noun use of `deploy` ("where does
+/// the deploy script live") reads as a change too. That direction is the cheap one — the refusal is
+/// one turn with a corrective message naming the write-capable type, and `general-purpose` answers
+/// a read question perfectly well — whereas the expensive direction is the incident: 54 tool calls
+/// spent discovering a read-only agent cannot write.
+#[must_use]
+pub fn asks_for_change(prompt: &str) -> bool {
+    const WRITE_VERBS: &[&str] = &[
+        "create",
+        "modify",
+        "delete",
+        "deploy",
+        "push",
+        "write",
+        "remove",
+        "rename",
+        "install",
+        "update",
+        "patch",
+        "commit",
+        "merge",
+        "migrate",
+        "provision",
+        "configure",
+    ];
+    words(prompt).any(|word| ordered_verb_matches(&word, WRITE_VERBS))
+}
+
+/// #744: the redirect when the `Skill` tool is given a name that is really an **agent**.
+///
+/// The observed failure was a bare `no skill named X` followed by a blind retry of the same call:
+/// the model was told the name was absent from a list, not that the name belongs to a *different
+/// tool*, so nothing in the error said which call would have worked. Naming the right tool is the
+/// whole content of the fix — an available-names list cannot express it.
+///
+/// `agent_names` is the caller's real roster: the built-ins plus this session's plugin agents, the
+/// same list the roster reminder advertises. An empty roster arms nothing, so an embedder or a stub
+/// session keeps the pre-#744 wording exactly.
+#[must_use]
+pub fn agent_name_as_skill(name: &str, agent_names: &[String]) -> Option<String> {
+    if !agent_names.iter().any(|agent| agent == name) {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is an agent, not a skill: call it with the Agent tool \
+         (`subagent_type=\"{name}\"`). The skills this session can load are those listed in the \
+         `## Skills` section."
+    ))
+}
+
+/// #744: the symmetric redirect — the `Agent` tool given a name that is really a **skill**.
+///
+/// The mirror image of [`agent_name_as_skill`], and for the same reason: a `subagent_type` naming a
+/// skill is a wrong-*tool* mistake, not a wrong-type one. It is consulted BEFORE
+/// [`agent_type_refusal`], whose "not an agent type Jack registers" wording would otherwise send the
+/// caller looking for a different agent instead of a different tool.
+#[must_use]
+pub fn skill_name_as_agent(name: &str, skill_names: &[String]) -> Option<String> {
+    if !skill_names.iter().any(|skill| skill == name) {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is a skill, not an agent: load it with the Skill tool (`name=\"{name}\"`). The \
+         agent types this session can spawn are those listed in the agent-type reminder."
     ))
 }
 
@@ -3843,6 +3928,229 @@ mod tests {
         }
         // A write-capable type is never refused, so the guard is not blanket.
         assert!(read_only_dispatch_refusal(&spec("general-purpose")).is_none());
+    }
+
+    /// A [`SubagentSpawner`] that records whether it was asked to spawn (#744). Local to this
+    /// module: the one in `report_313_tests` is private to that module, so reaching it from here
+    /// did not compile.
+    struct CountingSpawner {
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSpawner {
+        fn new() -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn spawns(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl SubagentSpawner for CountingSpawner {
+        async fn spawn(&self, _spec: SubagentSpec) -> ToolOutput {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #744 item 2, at the **runner** path — the guard must actually intercept the dispatch, not
+    /// merely judge a spec. The write brief spawns nothing and tells the lead; the read brief about
+    /// the same subject spawns normally. Both halves are one test so the contrast is the assertion.
+    #[tokio::test]
+    async fn the_runner_refuses_a_write_brief_to_explore_and_spawns_a_read_one() {
+        // Held through an `Arc` so the test can count spawns after handing the runner its spawner —
+        // the blanket `SubagentSpawner for Arc<T>` impl exists for exactly this kind of lending.
+        let spawner = std::sync::Arc::new(CountingSpawner::new());
+        let runner = AgentToolRunner::only(spawner.clone());
+        let refused = runner
+            .run(
+                "c1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "set up the VPN peer",
+                    "prompt": "create a WireGuard peer over SSH and add it to the config",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            refused.is_error,
+            "#744: a write brief to Explore must be REFUSED, not spawned: {}",
+            refused.content
+        );
+        assert!(refused.content.contains("READ-ONLY"), "{}", refused.content);
+        assert!(
+            refused.content.contains("general-purpose"),
+            "the refusal names the type that can do the work: {}",
+            refused.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            0,
+            "#744: a refused brief must not spawn at all — the incident cost 54 tool calls"
+        );
+
+        let passed = runner
+            .run(
+                "c2",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "look at the peer config",
+                    "prompt": "how does the WireGuard peer config work",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            !passed.is_error,
+            "a READ brief must still reach Explore: {}",
+            passed.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            1,
+            "the widening must not swallow read work: exactly the read brief spawned"
+        );
+    }
+
+    /// #744 — the incident this issue exists for. #601's judge counted `implement/add/fix/refactor/
+    /// build` as implementation verbs, so "create a WireGuard peer" classified as *exploration* and
+    /// reached the read-only `Explore` agent, which spent 54 tool calls discovering it could not
+    /// write. `create` is a clear write verb, so the widened test refuses it.
+    #[test]
+    fn the_dispatch_guard_refuses_a_create_brief_to_a_read_only_type() {
+        let spec = SubagentSpec {
+            description: "set up the VPN peer".into(),
+            prompt: "create a WireGuard peer over SSH and add it to the config".into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let refusal = read_only_dispatch_refusal(&spec)
+            .expect("#744: a `create` brief must not be dispatched to a read-only agent");
+        assert!(refusal.contains("READ-ONLY"), "{refusal}");
+        assert!(
+            refusal.contains("general-purpose"),
+            "the refusal names the type that CAN do the work: {refusal}"
+        );
+    }
+
+    /// The widening must not swallow read work: a question about the same subject still passes to
+    /// the read-only agent, which is the property #601 depends on.
+    #[test]
+    fn a_read_question_still_reaches_a_read_only_agent() {
+        for prompt in [
+            "how does the WireGuard peer config work",
+            "where is the peer config created",
+            "find where the peer config is created",
+            "investigate how peers are provisioned",
+        ] {
+            let spec = SubagentSpec {
+                description: "look into the peer config".into(),
+                prompt: prompt.into(),
+                subagent_type: Some("Explore".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            assert!(
+                read_only_dispatch_refusal(&spec).is_none(),
+                "`{prompt}` is read-only work and must reach Explore"
+            );
+        }
+    }
+
+    /// The judge itself, at its edges: an ordered write verb is a change; the same verb as a passive
+    /// or a noun is not, so a question about a change does not become an order to make one.
+    #[test]
+    fn asks_for_change_reads_ordered_verbs_only() {
+        assert!(asks_for_change("create a peer on the gateway"));
+        assert!(asks_for_change("modify the config and push it"));
+        assert!(asks_for_change("deploy the new rules"));
+        // Passive/inflected forms describe a change rather than ordering one.
+        assert!(!asks_for_change("how is the peer created"));
+        assert!(!asks_for_change("the config that was modified"));
+        assert!(!asks_for_change("read the config and tell me what it says"));
+        // Nothing write-shaped at all.
+        assert!(!asks_for_change("summarise this directory"));
+    }
+
+    /// #744 — the `Skill` tool given an agent's name. The point is that the message names the other
+    /// TOOL: the observed failure was a bare "no skill named X" followed by a blind retry.
+    #[test]
+    fn an_agent_name_is_redirected_to_the_agent_tool() {
+        let roster = vec!["Explore".to_string(), "jack-dev:jack-core".to_string()];
+        let msg = agent_name_as_skill("Explore", &roster).expect("a roster name is redirected");
+        assert!(msg.contains("is an agent, not a skill"), "{msg}");
+        assert!(msg.contains("Agent tool"), "{msg}");
+        assert!(msg.contains("subagent_type=\"Explore\""), "{msg}");
+        // A plugin-qualified name resolves the same way.
+        assert!(agent_name_as_skill("jack-dev:jack-core", &roster).is_some());
+        // Not in the roster -> not a redirect (the caller keeps its own wording).
+        assert!(agent_name_as_skill("no-such-thing", &roster).is_none());
+        // No roster known -> never fires, so an embedder keeps the pre-#744 wording.
+        assert!(agent_name_as_skill("Explore", &[]).is_none());
+    }
+
+    /// #744 — the symmetric case, which `agent_type_refusal` must not answer with "not an agent
+    /// type Jack registers": that wording sends the caller hunting for another AGENT when the fix is
+    /// another TOOL.
+    #[test]
+    fn a_skill_name_is_redirected_to_the_skill_tool() {
+        let skills = vec!["review".to_string(), "jack-dev:write-spec".to_string()];
+        let msg = skill_name_as_agent("review", &skills).expect("a skill name is redirected");
+        assert!(msg.contains("is a skill, not an agent"), "{msg}");
+        assert!(msg.contains("Skill tool"), "{msg}");
+        assert!(msg.contains("name=\"review\""), "{msg}");
+        assert!(skill_name_as_agent("jack-dev:write-spec", &skills).is_some());
+        assert!(skill_name_as_agent("Explore", &skills).is_none());
+        assert!(skill_name_as_agent("review", &[]).is_none());
+    }
+
+    /// #744 — the redirect is consulted BEFORE the unknown-type refusal, so a skill name never reads
+    /// as an unknown agent. This pins the ordering the wiring depends on: the same name, with and
+    /// without the skill catalog, must land on two different messages.
+    #[test]
+    fn a_skill_name_does_not_read_as_an_unknown_agent_type() {
+        let spec = SubagentSpec {
+            description: "look at the change".into(),
+            prompt: "review the diff".into(),
+            subagent_type: Some("review".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let skill_names = vec!["review".to_string()];
+        // Armed: the redirect, naming the Skill tool.
+        let redirected = skill_name_as_agent("review", &skill_names).expect("a skill redirect");
+        assert!(redirected.contains("Skill tool"), "{redirected}");
+        // Unarmed: the older unknown-type refusal, which is why the ordering matters.
+        assert!(skill_name_as_agent("review", &[]).is_none());
+        assert!(agent_type_refusal(&spec, &[]).is_some());
     }
 
     /// A representative `--plugin-dir` agent payload (#388d): plugin-qualified name, one-line
@@ -6546,6 +6854,20 @@ mod tests {
         assert!(t.contains("colon before tool calls"));
         // No environment block passed -> none appended (no trailing separator).
         assert!(!t.ends_with("\n\n"));
+    }
+
+    /// #744 item 1: the roster-first rule must reach **children**, not only the lead. A sub-agent
+    /// re-deriving a procedure its own catalogue already holds is the same waste the lead-level
+    /// rule addresses, so the trailer carries one line saying to check the roster first — and it
+    /// rides the ASSEMBLY, never the byte-locked spec fence above it.
+    #[test]
+    fn the_trailer_carries_the_roster_first_rule() {
+        let t = subagent_trailer("");
+        assert!(t.contains("Check the roster"), "{t}");
+        assert!(t.contains("skills catalog"), "{t}");
+        assert!(t.contains("agent types"), "{t}");
+        // Exactly once: a second copy would be a second instruction, not emphasis.
+        assert_eq!(t.matches("Check the roster").count(), 1, "{t}");
     }
 
     #[test]

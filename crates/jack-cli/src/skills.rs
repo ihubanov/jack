@@ -103,14 +103,75 @@ pub(crate) fn catalog_section(set: &SkillSet) -> String {
 /// is the on-demand application: it enters the conversation for this turn and only this turn.
 pub(crate) struct SkillTool {
     skills: Arc<SkillSet>,
+    /// #744: this session's agent-type roster — the built-ins plus its `--plugin-dir` agents.
+    ///
+    /// The `Skill` tool answers "no skill named X" for a name it does not hold, and before this the
+    /// answer was the same whether X was a typo or an **agent** the session could actually spawn.
+    /// That is the incident: the model called `Skill` with an agent's name, read a bare "no skill
+    /// named X", and retried instead of switching tools. Holding the roster lets the error say which
+    /// tool resolves the name.
+    ///
+    /// Empty by default (see `new`), which is the "no roster is known here" case — an embedder,
+    /// a `--invoke-tool` surface with no plugin roots, or a unit test — and the pre-#744 wording is
+    /// kept exactly there.
+    agent_names: Vec<String>,
 }
 
 impl SkillTool {
-    /// A tool over `skills`.
+    /// A tool over `skills`, with no agent roster (#744 keeps the old wording).
+    ///
+    /// Test-only since #744: every shipped surface arms the roster through
+    /// [`Self::with_agent_names`], so leaving this reachable in a product build would be dead code
+    /// (and a clippy `-D warnings` failure). The unit tests use it for the unarmed shape.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(skills: Arc<SkillSet>) -> Self {
-        Self { skills }
+        Self {
+            skills,
+            agent_names: Vec::new(),
+        }
     }
+
+    /// A tool over `skills`, armed with this session's agent roster so a misnamed `Skill` call can
+    /// point at the `Agent` tool (#744).
+    #[must_use]
+    pub(crate) fn with_agent_names(skills: Arc<SkillSet>, agent_names: Vec<String>) -> Self {
+        Self {
+            skills,
+            agent_names,
+        }
+    }
+}
+
+/// #744: the skill names an `Agent` call is checked against — built from the same discovered set
+/// the `Skill` tool resolves against, so the catalog the prompt advertises and the names a redirect
+/// knows cannot drift.
+#[must_use]
+// Its two callers are the live launch (`turn.rs`, `live-transport`) and the interactive launch
+// (`interactive.rs`, `tui`). Neither is on in a default build, and clippy runs `-D warnings`, so the
+// "no launch compiled" shape would otherwise fail as dead code — the same reason `gc.rs`
+// carries it rather than an unconditional allow.
+#[cfg_attr(
+    not(any(feature = "live-transport", feature = "tui")),
+    allow(dead_code)
+)]
+pub(crate) fn skill_names(skills: &SkillSet) -> Vec<String> {
+    skills.skills().iter().map(|s| s.name.clone()).collect()
+}
+
+/// #744: the name list a `Skill` call is checked against — the built-ins plus this session's
+/// `--plugin-dir` agents, the same roster the agent-type reminder advertises.
+///
+/// Split out so the two live launches and the `--invoke-tool` surface build it identically; a copy
+/// per call site is how the advertised roster and the redirected roster would drift.
+#[must_use]
+pub(crate) fn agent_names(plugin_agents: &[jack_core::PluginAgent]) -> Vec<String> {
+    let mut names: Vec<String> = jack_core::SUBAGENT_TYPES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    names.extend(plugin_agents.iter().map(|agent| agent.name.clone()));
+    names
 }
 
 impl std::fmt::Debug for SkillTool {
@@ -156,6 +217,17 @@ impl Tool for SkillTool {
             return Outcome::error("missing `name`");
         };
         let Some(skill) = self.skills.get(name) else {
+            // #744: an agent's name is a wrong-TOOL mistake, not a bad name, so it is answered
+            // with the tool that resolves it. Checked first: a name the session can spawn should
+            // never read as "no such skill".
+            if let Some(redirect) = jack_core::agent_name_as_skill(name, &self.agent_names) {
+                // The name WAS on the roster — it went to the wrong tool, which is a roster hit on
+                // the agent surface, not an improvisation. Logged once, under the surface it names.
+                jack_provider::debug::log(&roster_line("agent", name, true));
+                return Outcome::error(redirect);
+            }
+            // #744: a name the catalog does not hold — the improvisation signal a later A/B reads.
+            jack_provider::debug::log(&roster_line("skill", name, false));
             let available: Vec<&str> = self
                 .skills
                 .skills()
@@ -170,6 +242,8 @@ impl Tool for SkillTool {
         // The `--debug` witness: one line naming the skill and its source layer (#502). With no
         // instrumentation armed this is a no-op (the sink is absent), so the call path is unchanged.
         jack_provider::debug::log(&invocation_line(&skill.name, skill.source.as_str()));
+        // #744: the roster-used line, so an A/B can count roster hits against improvisation.
+        jack_provider::debug::log(&roster_line("skill", &skill.name, true));
         let body = skill.body.trim();
         if body.is_empty() {
             return Outcome::ok(format!(
@@ -190,10 +264,38 @@ pub(crate) fn invocation_line(name: &str, source: &str) -> String {
     format!("skill-invoked name={name} source={source}")
 }
 
+/// #744: the roster-used / roster-miss line, for a later A/B on "did the turn consult the
+/// catalogue, or improvise?".
+///
+/// `hit` is whether the name resolved from the advertised roster. The kind (`skill` or `agent`)
+/// is carried so one grep can count both surfaces without knowing which tool wrote the line.
+#[must_use]
+pub(crate) fn roster_line(kind: &str, name: &str, hit: bool) -> String {
+    format!(
+        "roster kind={kind} name={name} source={}",
+        if hit { "roster" } else { "improvised" }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use jack_skills::SkillSource;
+
+    /// #744 item 4: one line per roster decision, in a form a later A/B can count with a single
+    /// grep. The `source=` field is the decision, so a hit and a miss are distinguishable without
+    /// knowing which tool wrote the line.
+    #[test]
+    fn the_roster_line_distinguishes_a_hit_from_an_improvisation() {
+        assert_eq!(
+            roster_line("skill", "probe", true),
+            "roster kind=skill name=probe source=roster"
+        );
+        assert_eq!(
+            roster_line("agent", "improvised-type", false),
+            "roster kind=agent name=improvised-type source=improvised"
+        );
+    }
 
     /// A unique scratch dir under the system temp dir (no `tempfile` dep).
     fn scratch(tag: &str) -> PathBuf {
