@@ -1,11 +1,19 @@
 //! #756: where a send target sits relative to the machine boundary, and the surface that answers it.
 //!
-//! Ungated on purpose. The launch wiring lives in `peer.rs`, which is `#[cfg(feature =
+//! Mostly ungated, on purpose. The launch wiring lives in `peer.rs`, which is `#[cfg(feature =
 //! "live-transport")]`; a policy surface defined there would compile to nothing in a bare
 //! `cargo test` and a green run would prove nothing (the #570 failure mode this repository has
 //! already been bitten by). Everything here depends only on unconditional crates — `jack-peer`,
 //! `jack-config`, `jack-core`, `libc` — so the decision is reachable and testable from the binary
 //! in every build.
+//!
+//! **Which parts are gated, and why that is not the #570 trap.** The DECISION — [`classify_in`],
+//! [`EgressReport`] and the `jack-core` policy it drives — is ungated and is what the tests and
+//! `--dump-egress` exercise, so a bare build genuinely runs it. Only the two AMBIENT wrappers,
+//! `kind_of_socket` and `classify_egress`, read the environment and are called from nothing but
+//! `live-transport` code; leaving them ungated made them dead code in a bare build, which
+//! `-D warnings` rejects (`peer_locations.rs:56`, `:76` in pipeline 12712). Gating them with their
+//! only callers keeps the tested surface ungated and the untestable-in-a-bare-build wrappers out.
 //!
 //! **Jack's own design**; provenance `docs/provenance/peer/756-peer-egress.md`. The rule comes
 //! from the operator's item 4 (a per-project policy that refuses project data to targets whose
@@ -52,6 +60,10 @@ pub fn peer_locations() -> Vec<jack_peer::PeerLocation> {
 /// frame to write — the DISCOVERED location can. A path under no configured location (Jack's own
 /// `/tmp/jack-<uid>`, or a scratch socket in a test) is `None` and gets the self-hosted frame,
 /// which is the one Jack's inbox parses.
+///
+/// Gated with its only caller (`peer.rs`), see the module note: ungated it is dead code in a bare
+/// build and `-D warnings` rejects it.
+#[cfg(feature = "live-transport")]
 #[must_use]
 pub fn kind_of_socket(socket_path: &str) -> Option<jack_peer::PeerKind> {
     let target = std::path::Path::new(socket_path);
@@ -72,6 +84,10 @@ pub fn kind_of_socket(socket_path: &str) -> Option<jack_peer::PeerKind> {
 /// already takes for the wire choice (it treats such a path as a local Jack socket), and it is the
 /// safe one here: an unknown scratch socket is not a cloud target, and treating every unknown path
 /// as uncleared would refuse sends the operator never asked to refuse.
+///
+/// Gated with its only callers (`turn.rs`, `interactive.rs`); the decision itself stays testable
+/// through [`classify_in`], which is ungated.
+#[cfg(feature = "live-transport")]
 #[must_use]
 pub fn classify_egress(socket_path: &str) -> TargetClass {
     // One lookup path: the same `kind_of_socket` the wire choice uses, so classification and
@@ -82,7 +98,7 @@ pub fn classify_egress(socket_path: &str) -> TargetClass {
     }
 }
 
-/// [`classify_egress`] against an explicit location list.
+/// `classify_egress` against an explicit location list.
 ///
 /// The ambient wrapper above reads the environment; this one is pure, so its tests do not change
 /// meaning when the developer's own `HOME` or `JACK_PEER_SOCKET_DIRS` happens to be set.
