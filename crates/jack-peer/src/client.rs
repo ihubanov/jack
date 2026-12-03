@@ -118,7 +118,16 @@ pub fn send_message_tracked(
 /// Write `frame` and read its reply, mapping the two no-reply shapes to [`Reply`].
 #[cfg(unix)]
 pub fn tracked_exchange(stream: UnixStream, frame: &Frame) -> io::Result<Reply> {
-    match exchange_raw(stream, &frame.to_wire()) {
+    tracked_exchange_bytes(stream, &frame.to_wire())
+}
+
+/// Write pre-encoded wire bytes and read the reply, mapping the two no-reply shapes to [`Reply`].
+///
+/// This is the seam the **official** runtime needs (#749): its envelope is not a [`Frame`], so the
+/// bytes are built by [`crate::official`] and handed over already encoded.
+#[cfg(unix)]
+pub fn tracked_exchange_bytes(stream: UnixStream, bytes: &[u8]) -> io::Result<Reply> {
+    match exchange_raw(stream, bytes) {
         Ok(reply) => Ok(Reply::Frame(reply)),
         Err(err)
             if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock =>
@@ -127,6 +136,20 @@ pub fn tracked_exchange(stream: UnixStream, frame: &Frame) -> io::Result<Reply> 
         }
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(Reply::Closed),
         Err(err) => Err(err),
+    }
+}
+
+/// Connect to `addr`, write pre-encoded bytes, and report what came back (#749).
+pub fn send_bytes_tracked(addr: &str, bytes: &[u8]) -> io::Result<Reply> {
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(socket_path(addr))?;
+        tracked_exchange_bytes(stream, bytes)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, bytes);
+        Err(unsupported())
     }
 }
 

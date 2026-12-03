@@ -77,6 +77,25 @@ impl UdsTransport for SessionUdsTransport {
         })?;
         let addr = format!("uds:{socket_path}");
         let reply_to = format!("uds:{}", identity.socket_path.display());
+        // #749: the two runtimes speak DIFFERENT wires. A self-hosted peer (and Jack itself)
+        // reads `{"type":"message",…}` and answers a `receipt`; the official runtime reads the
+        // envelope captured at `peer/official-outbound-frame.raw` and answers nothing at all.
+        // Writing the wrong one is accepted by the kernel and then discarded — silently, which
+        // is what made the first #749 probe vanish. So the KIND decides the bytes.
+        if kind_of_socket(socket_path) == Some(jack_peer::PeerKind::Official) {
+            let from_mode = jack_peer::from_mode(
+                &std::env::var("JACK_PERMISSION_MODE").unwrap_or_else(|_| "default".to_string()),
+            );
+            let envelope = jack_peer::envelope(&reply_to, &identity.name, from_mode, text);
+            return match jack_peer::send_bytes_tracked(&addr, &envelope.to_wire()) {
+                Ok(jack_peer::Reply::Frame(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
+                // Observed: the official runtime accepts the envelope and sends nothing. The
+                // write succeeding is NOT delivery — it is exactly the unverified case.
+                Ok(jack_peer::Reply::Silent) => Ok(jack_core::DeliveryReceipt::Silent),
+                Ok(jack_peer::Reply::Closed) => Ok(jack_core::DeliveryReceipt::Closed),
+                Err(err) => Err(format!("peer unreachable at {addr}: {err}")),
+            };
+        }
         match jack_peer::send_message_tracked(&addr, &identity.name, text, &reply_to) {
             // Any reply frame means the peer answered: `delivered` is the ack observed from a
             // Jack peer (`docs/spec/peer/peer-message-frame.md`), and a peer that answers
@@ -191,6 +210,21 @@ pub fn peer_locations() -> Vec<jack_peer::PeerLocation> {
         }
     }
     locations
+}
+
+/// The runtime kind whose socket directory contains `socket_path`, if it is one we configure
+/// (#749).
+///
+/// The two runtimes speak different wires, so the address alone cannot tell the transport which
+/// frame to write — the DISCOVERED location can. A path under no configured location (Jack's own
+/// `/tmp/jack-<uid>`, or a scratch socket in a test) is `None` and gets the self-hosted frame,
+/// which is the one Jack's inbox parses.
+fn kind_of_socket(socket_path: &str) -> Option<jack_peer::PeerKind> {
+    let target = Path::new(socket_path);
+    peer_locations()
+        .into_iter()
+        .find(|loc| target.starts_with(&loc.sockets))
+        .map(|loc| loc.kind)
 }
 
 #[async_trait::async_trait]

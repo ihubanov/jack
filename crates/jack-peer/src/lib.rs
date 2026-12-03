@@ -36,11 +36,16 @@
 pub mod client;
 pub mod frame;
 pub mod inbox;
+pub mod official;
 pub mod registry;
 
-pub use client::{send, send_message, send_message_tracked, socket_path, Reply, RECEIPT_TIMEOUT};
+pub use client::{
+    send, send_bytes_tracked, send_message, send_message_tracked, socket_path, Reply,
+    RECEIPT_TIMEOUT,
+};
 pub use frame::Frame;
 pub use inbox::{PeerInbox, SocketIdentity};
+pub use official::{envelope, from_mode, OfficialEnvelope, OfficialMessage, RELAY_NOTICE};
 pub use registry::{
     clearance_of, discover, list_peers, official_registry_home, official_socket_dir,
     parse_locations, render_list, Clearance, Peer, PeerKind, PeerLocation, RegistryEntry,
