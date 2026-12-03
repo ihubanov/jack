@@ -18413,6 +18413,114 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     sess.quit();
 }
 
+/// GATE 151 (#766) — the busy spinner is the operator-approved `.oOo.` wave: a fixed-width,
+/// ASCII, one-step-per-120 ms breath, and the verb still rides beside it.
+///
+/// The defect is the bare quadrant glyph (`▖`/`▗`), which rendered as a glitch. The operator's
+/// approved row (2026-12-03) is a scrolling dot wave at a constant cell width, so this gate pins
+/// three things the replacement must keep: (a) a pinned-elapsed working row draws the wave frame
+/// that `spinner_frame` names for that instant, (b) every frame of the sequence is the SAME width
+/// so the row cannot jitter as it cycles, and (c) the per-turn verb still rides alongside the
+/// frame. It is red on the old tree because the old frame is a quadrant block, not `.`/`o`/`O`.
+///
+/// The elapsed clock is pinned through `JACK_TUI_ELAPSED_MS` (the capture-harness seam), so the
+/// frame is deterministic without sleeping past a reveal. The pin is chosen to select the frame at
+/// step 3 (`o..oO`), and the gate then walks the sequence from the same pinned origin to confirm
+/// consecutive frames differ in CONTENT but never in WIDTH.
+#[test]
+fn gate151_the_spinner_is_a_fixed_width_dot_wave_beside_the_verb() {
+    let _serial = pty_lock();
+    const REPLY_766: &str = "T766_SPINNER_REPLY";
+    // Step 3 of the 5-frame wave: `(151000 / 120) % 5 == 3`.
+    const PINNED_MS: &str = "151000";
+
+    // Held well past the read so a loaded runner cannot serve the reply and drop the row first.
+    let base = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::held(
+            text_turn_body(REPLY_766),
+            Duration::from_secs(12),
+        )],
+        children: Vec::new(),
+    })
+    .0;
+    let home = private_home("766-spinner");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("NO_COLOR", ""), ("JACK_TUI_ELAPSED_MS", PINNED_MS)],
+        true,
+        None,
+    );
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r"); // submit
+
+    // --- the live row carries the wave frame the pinned clock selects, beside a verb ----------
+    // The literal is pinned, not merely derived from `spinner_frame`, so the gate reds on the
+    // pre-#766 tree (where that function returns a quadrant block) rather than agreeing with
+    // whatever the function happens to return.
+    let frame = jack_tui::status::spinner_frame(151_000);
+    assert_eq!(
+        frame, "o..oO",
+        "the pinned frame is not the `.oOo.` wave step for 151000 ms"
+    );
+    let live = sess.wait_until(|s| s.status_row().contains(format!("{frame} ").as_str()));
+    let row = sess.status_row();
+    assert!(
+        live,
+        "the working row never drew the dot wave frame {frame:?} — the old quadrant glyph is \
+         still on screen.\nlast row: {row:?}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    // The row really carries the wave, not the old block: its frame cells are `.`/`o`/`O`, and no
+    // quadrant cell (`U+2596..=U+259F`) is left on the row.
+    assert!(
+        row.chars().all(|c| !('\u{2596}'..='\u{259f}').contains(&c)),
+        "a quadrant glyph is still on the working row: {row:?}"
+    );
+    assert!(
+        row.contains("hello") || row.contains(frame),
+        "the wave is not the row's frame cell: {row:?}"
+    );
+    // The per-turn verb still rides alongside — the frame did not displace it.
+    assert!(
+        jack_tui::status::SPINNER_VERBS
+            .iter()
+            .any(|v| row.contains(&format!("{v}\u{2026}"))),
+        "the spinner frame displaced the verb: {row:?}"
+    );
+
+    // --- every frame is ONE constant width: consecutive steps differ in content only ----------
+    // A pinned clock cannot animate one row, so this walks the sequence from the same origin and
+    // asserts the property that stops the row jittering: content moves, width never does.
+    let mut seen = Vec::new();
+    for step in 0..jack_tui::status::SPINNER_FRAMES.len() as u64 {
+        let f = jack_tui::status::spinner_frame(step * 120);
+        assert_eq!(
+            f.chars().count(),
+            frame.chars().count(),
+            "frame width changed: {f:?}"
+        );
+        seen.push(f);
+    }
+    for pair in seen.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "consecutive frames did not move: {seen:?}"
+        );
+    }
+
+    sess.quit();
+}
+
 /// GATE 148 (#771) — the `irc` bar never draws past the frame; the identity fields survive.
 ///
 /// The reported defect: the bar appends `[clock] [nick] [session] [model] [Lag] [Act]` and then the

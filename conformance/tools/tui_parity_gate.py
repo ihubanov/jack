@@ -592,20 +592,24 @@ _LAUNCHER = re.compile(r"^\[(?:beast-sage|peering|claude-local)\]")
 # renderer exposes as a knob. It cannot reach the REFERENCE-side half: that verb is model output on
 # a third-party binary with no knob, so a masked row is the only way to compare the region at all.
 _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
-# From #319 stage 2 the working status is Jack's OWN row (`jack ▸ ▖ Thinking…`) instead of the
-# reference's `✻ <Verb>…`: a lead-anchored `jack ▸ ` marker, a QUADRANT-block spinner glyph, and a
-# verb carrying the trailing ellipsis. It masks to the SAME `<SPINNER>` marker so the declared
-# non-comparison region is identical on both sides. The elapsed pin (#321) fixes the FRAME INDEX
-# on Jack's side only; the verb/status text has no counterpart on the reference, so the mask stays.
-# The predicate is deliberately narrow — the
-# quadrant glyph plus the trailing ellipsis — because `jack ▸ ` also opens ordinary reply rows, and
-# a reply swallowed as process noise would hide a real content difference (the self-test's
-# negative arm watches exactly that).
+# From #319 stage 2 the working status is Jack's OWN row (`jack ▸ .oOo. Thinking…`) instead of the
+# reference's `✻ <Verb>…`: a lead-anchored `jack ▸ ` marker, a spinner frame, and a verb carrying
+# the trailing ellipsis. It masks to the SAME `<SPINNER>` marker so the declared non-comparison
+# region is identical on both sides. The elapsed pin (#321) fixes the FRAME INDEX on Jack's side
+# only; the verb/status text has no counterpart on the reference, so the mask stays.
+# The predicate is deliberately narrow — the spinner frame plus the trailing ellipsis — because
+# `jack ▸ ` also opens ordinary reply rows, and a reply swallowed as process noise would hide a
+# real content difference (the self-test's negative arm watches exactly that).
+#
+# #766: the frame is now the operator-approved ASCII `.oOo.` wave (status.rs), not a quadrant
+# block, so the frame class is `[.oO]`. That class is still narrow — a reply row opens with a
+# word, never with a leading `.`/`o`/`O` cell followed by `…` — so the reply rows the negative
+# arm guards stay CONTENT.
 #
 # #295/U2: the row does NOT end at the ellipsis once the turn passes `ELAPSED_REVEAL_MS` (30 s,
 # `crates/jack-tui/src/status.rs:226`). Past that bound the renderer appends ` <elapsed>` and then
 # the in/out token pair, a `ctx N%` figure and a sub-agent clause (`status.rs:564`-`:600`), so the
-# line reads `jack ▸ ▖ Thinking… 2m03s · ↓ 12.1k tokens`. An END-ANCHORED predicate rejects that
+# line reads `jack ▸ .oOo. Thinking… 2m03s · ↓ 12.1k tokens`. An END-ANCHORED predicate rejects that
 # and the row falls through to the CONTENT path, carrying numbers that move between two captures of
 # one binary — the exactly-nondeterministic grid #321's pins exist to prevent. Measured: with `\s*$`
 # the three revealed forms above all miss the mask and normalise to their raw text.
@@ -615,9 +619,9 @@ _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
 # is therefore the hint-less revealed row — a real state (`interrupt: None` when no key is bound,
 # `status.rs:356`), not a hypothetical one. Widening is safe: the quadrant glyph plus the ellipsis
 # is still required, so `jack ▸ hello world` and a reply gutter row stay CONTENT.
-_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*\u2026(?:\s.*)?$")
+_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[.oO]{5}\s*\S*\u2026(?:\s.*)?$")
 # #421: the status row that marks a turn STILL RUNNING. Both products paint "esc to interrupt"
-# there while a turn streams (measured: Jack's `jack ▸ ▖ Thinking… · esc to interrupt`, job 138994
+# there while a turn streams (measured: Jack's `jack ▸ .oOo. Thinking… · esc to interrupt`, job 138994
 # @ 9c1deea2; the reference's working row / status bar), and an IDLE composer replaces it with the
 # hint row (`↑↓ scroll …` on Jack, `? for shortcuts` on the reference). The `submit` step must
 # settle on this STATE, not on a quiet window: a Ctrl-C delivered while the row is up INTERRUPTS
@@ -3758,7 +3762,7 @@ def self_test():
 
     # #319 stage 2's status row must collapse to the SAME marker, so the two trees compare; and it
     # must NOT reach into reply rows that merely share the `jack ▸ ` lead.
-    if normalise("jack ▸ ▖ Thinking…") == normalise("✻ Cogitating…"):
+    if normalise("jack ▸ .oOo. Thinking…") == normalise("✻ Cogitating…"):
         ok("#319 status row masks to the SAME <SPINNER> marker as the reference's")
     else:
         bad("the #319 status row must collapse to <SPINNER>")
@@ -3767,7 +3771,7 @@ def self_test():
         ok("a jack reply row stays content, not <SPINNER> (the mask is glyph-specific)")
     else:
         bad(f"a jack reply row was wrongly masked or lost: {jr}")
-    if normalise("jack ▸ ▖ Thinking…") != normalise(""):
+    if normalise("jack ▸ .oOo. Thinking…") != normalise(""):
         ok("a missing #319 status row still diverges (masking is not 'always equal')")
     else:
         bad("an absent #319 status row must remain a divergence")
@@ -3776,12 +3780,12 @@ def self_test():
     # END-ANCHORED predicate let those numbers reach the compared grid. Each revealed form must
     # mask to the SAME marker as the young one, or two captures of one binary disagree on numbers
     # that are not the renderer's behaviour.
-    young = normalise("jack ▸ ▖ Thinking…")
+    young = normalise("jack ▸ .oOo. Thinking…")
     for label, revealed in [
-        ("clock only", "jack ▸ ▖ Thinking… 2m03s"),
-        ("clock + tokens", "jack ▸ ▖ Thinking… 2m03s · ↓ 12.1k tokens"),
-        ("full pair", "jack ▸ ▖ Thinking… 12.4s · ↑ 1.2k / ↓ 12.1k tokens"),
-        ("ctx + sub-agent", "jack ▸ ▖ Thinking… 5m00s · ctx 42% · waiting on scout · 3 tools"),
+        ("clock only", "jack ▸ .oOo. Thinking… 2m03s"),
+        ("clock + tokens", "jack ▸ .oOo. Thinking… 2m03s · ↓ 12.1k tokens"),
+        ("full pair", "jack ▸ .oOo. Thinking… 12.4s · ↑ 1.2k / ↓ 12.1k tokens"),
+        ("ctx + sub-agent", "jack ▸ .oOo. Thinking… 5m00s · ctx 42% · waiting on scout · 3 tools"),
     ]:
         if normalise(revealed) == young:
             ok(f"the revealed live row ({label}) masks to <SPINNER> like the young one (#295/U2)")
@@ -6301,7 +6305,7 @@ def self_test():
     # sampled before the turn finished. The predicate must read BOTH products' running shapes as
     # running and both idle shapes as finished — otherwise the gate would either hang or settle
     # early on a still-running turn.
-    jack_active = "jack · m · /x · main\n❯\njack ▸ ▖ Thinking… · esc to interrupt"
+    jack_active = "jack · m · /x · main\n❯\njack ▸ .oOo. Thinking… · esc to interrupt"
     ref_active = "❯\n✻ Cogitating…\n  ? for shortcuts"
     jack_idle = "jack · m · /x · main\n❯\n↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit"
     ref_idle = "❯\n  ? for shortcuts                ● high ·"
