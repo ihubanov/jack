@@ -845,6 +845,14 @@ impl ToolRunner for ChildMessageRunner {
     }
 }
 
+/// #756: how a bus decides whether a target's traffic leaves the machine.
+///
+/// Aliased rather than written inline: clippy rejects the bare `Arc<dyn Fn(..)>` at a struct
+/// field as `type_complexity`, and naming it once is also what lets the field's doc read as a
+/// sentence about classification instead of about a trait object.
+pub type TargetClassifier =
+    std::sync::Arc<dyn Fn(&str) -> crate::egress::TargetClass + Send + Sync>;
+
 /// The teammate bus: route `SendMessage` to file inboxes under a config home.
 pub struct TeammateBus {
     inbox: TeamInbox,
@@ -856,7 +864,7 @@ pub struct TeammateBus {
     egress: crate::egress::EgressPolicy,
     /// #756: which targets leave the machine. `None` means "no target leaves" — the policy is then
     /// inert, which is the honest default for a bus whose embedder knows only about local peers.
-    classify: Option<std::sync::Arc<dyn Fn(&str) -> crate::egress::TargetClass + Send + Sync>>,
+    classify: Option<TargetClassifier>,
 }
 
 impl TeammateBus {

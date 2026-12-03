@@ -13,9 +13,9 @@
 //! * **deny** — the send is refused with a reason, and nothing is written to the socket;
 //! * **cleared peer** — a Jack-to-Jack send passes through even under `deny`.
 //!
-//! Hermetic by construction: `HOME` points at a scratch dir with no `.claude`, so no AMBIENT
-//! official location resolves; the uncleared location is the one this test declares through
-//! `JACK_PEER_SOCKET_DIRS`. Nothing here depends on whether the developer running the suite
+//! Hermetic by construction: `HOME` points at a scratch dir where no runtime registry is installed,
+//! so no AMBIENT official location resolves; the uncleared location is the one this test declares
+//! through `JACK_PEER_SOCKET_DIRS`. Nothing here depends on whether the developer running the suite
 //! happens to have a runtime installed.
 
 use std::path::PathBuf;
