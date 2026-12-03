@@ -461,6 +461,18 @@ pub struct DomainSpec {
     /// would exempt it from `AVOID` and make the most valuable lesson in that domain
     /// inexpressible.
     pub completing_kind: Option<String>,
+    /// The kind that **gives up**, or `None` when the domain has no such kind (#752).
+    ///
+    /// Read by the code-side count fill's **give-up mirror**: a directive preferring the give-up
+    /// kind is emitted only when every OTHER kind was tried in the window and none of them ever
+    /// worked. Named per domain, exactly like [`Self::completing_kind`], because the word is the
+    /// domain's own — `stop` in the recovery ladder, `declare-done` in done-or-continue — and a
+    /// hardcoded one would put a recovery kind in a maze set.
+    ///
+    /// `None` means the fill never writes a give-up directive for this domain, which is the right
+    /// answer for a domain whose kinds carry no "give up" meaning at all (the maze's four are all
+    /// ways of moving).
+    pub give_up_kind: Option<String>,
     /// Who picks (§9.2, M8).
     pub decides: Decides,
     /// What happens when no directive stands (§8.1, N1).
@@ -1018,6 +1030,10 @@ pub enum CodePick {
     /// -> <result>") into the rewrite input: the step must reach the journal even though it spent
     /// no calls.
     OnlyOption,
+    /// #752: code **forced** one never-taken option to explore it, because no kind on the table had
+    /// strong evidence. Recorded as code's pick, not the decision call's, so a lesson can never be
+    /// credited with — or blamed for — a pick it did not cause.
+    Explore,
 }
 
 impl CodePick {
@@ -1028,6 +1044,7 @@ impl CodePick {
             Self::Completed => "completed",
             Self::LastRemaining => "last-remaining",
             Self::OnlyOption => "only-option",
+            Self::Explore => "explore",
         }
     }
 
@@ -1038,6 +1055,7 @@ impl CodePick {
             "completed" => Some(Self::Completed),
             "last-remaining" => Some(Self::LastRemaining),
             "only-option" => Some(Self::OnlyOption),
+            "explore" => Some(Self::Explore),
             _ => None,
         }
     }
@@ -1059,7 +1077,7 @@ pub enum PickSource {
 
 impl PickSource {
     /// The wire form: `"code:completed"`, `"code:last-remaining"`, `"code:only-option"`,
-    /// `"decision-call"`, `"domain-default"`.
+    /// `"code:explore"`, `"decision-call"`, `"domain-default"`.
     #[must_use]
     pub fn as_str(self) -> String {
         match self {
@@ -1876,6 +1894,9 @@ mod tests {
                 },
             },
             completing_kind: completing_kind.map(std::string::ToString::to_string),
+            // #752: this helper builds the domains the choice tests exercise, none of which carries
+            // a give-up kind. A test that needs one sets `give_up_kind` on the returned spec.
+            give_up_kind: None,
             decides: Decides::DecisionCall,
             when_no_directive: WhenNoDirective::TodaysPath,
             adoptions_per_phase: Adoptions::Limited(3),
@@ -2140,6 +2161,7 @@ mod tests {
             PickSource::Code(CodePick::Completed),
             PickSource::Code(CodePick::LastRemaining),
             PickSource::Code(CodePick::OnlyOption),
+            PickSource::Code(CodePick::Explore),
             PickSource::DecisionCall,
             PickSource::DomainDefault,
         ] {

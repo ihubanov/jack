@@ -175,14 +175,17 @@ def render(
     # reaches the renderer without a note now says so by name.
     set_note = {
         "711": "the four companion switches (S1-S4), moved whole",
-        # #640 carries two treatment arms on top of the SAME plain ON arm, and each is named
-        # rather than counted: #721's name map (`on-map`) and #752's outcome-grounded rewrite
-        # (`on-og`). Both are judged against `on` and never against `off`, because each is a
-        # treatment ON TOP of the armed agent -- the rewrite is unreachable with the agent off
-        # (see `arms.OUTCOME_GROUNDED_SWITCH`), so an `off`-based comparison would measure the
-        # window and say nothing about the rewrite.
+        # #640 carries FOUR treatment arms on top of the SAME plain ON arm, and each is named
+        # rather than counted: #721's name map (`on-map`) and #752's three candidate mechanisms,
+        # the outcome-grounded rewrite (`on-og`), the code-side count fill (`on-cf`), and
+        # exploration plus fill (`on-exf`). All four are judged against `on` and never against
+        # `off`, because each is a treatment ON TOP of the armed agent -- all three #752
+        # mechanisms are unreachable with the agent off (see `arms.OUTCOME_GROUNDED_SWITCH`,
+        # `arms.COUNT_FILL_SWITCH` and `arms.EXPLORE_SWITCH`), so an `off`-based comparison would
+        # measure the window and say nothing about the mechanism.
         "640": "the reasoning agent, plus #721's name map (`on-map`) and #752's outcome-grounded "
-               "lesson rewrite (`on-og`) on top of the same plain ON arm",
+               "lesson rewrite (`on-og`), code-side count fill (`on-cf`), and exploration+fill "
+               "(`on-exf`) on top of the same plain ON arm",
         "680": "the tool-description byte budget (#680 step 2), OFF vs a capped surface",
         # The two #680 lever cells. Both are env-only treatments -- no `--timeout`, no prompt
         # trick -- and the note says what the pair IS, because a reader of the yaml alone would
