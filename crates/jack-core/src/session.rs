@@ -817,7 +817,11 @@ pub fn resolve_session(
 pub struct Session {
     store: SessionStore,
     id: String,
-    file: File,
+    /// #763: `Option` so an in-place switch can CLOSE the transcript handle rather than merely
+    /// dropping one reference to it. A released session must not accept a write, which is what
+    /// [`Session::release`] promises; a bare `File` closed behind a live reference would either be
+    /// resurrected by [`Session::peer_writer`]'s `try_clone` or fail unhelpfully.
+    file: Option<File>,
     path: PathBuf,
     last_uuid: Option<String>,
     last_assistant_uuid: Option<String>,
@@ -876,7 +880,7 @@ impl Session {
         Ok(Self {
             store,
             id: id.to_string(),
-            file,
+            file: Some(file),
             path,
             last_uuid,
             last_assistant_uuid,
@@ -899,6 +903,27 @@ impl Session {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// #763: flush and CLOSE this session's transcript handle, and release its exclusive lock.
+    ///
+    /// An in-place `/resume` used to leave the previous session's append handle open, so the
+    /// successor process could never reopen it — its `<id>.lock` stayed held until this process
+    /// exited. This drops both the data fd and the lock fd, which is what makes the switch
+    /// observable from outside via `/proc/<pid>/fd`.
+    ///
+    /// Anything else that duplicated this handle (`peer_writer`) or cloned the lock `Arc` must be
+    /// dropped BEFORE this is called, or the fd and the `flock` survive through those references —
+    /// closing one reference is not closing the file. Callers in the CLI drop the peer writer first
+    /// for exactly that reason.
+    ///
+    /// This is idempotent and best-effort: every record is already flushed and fsynced by the
+    /// write that produced it (see the module doc), so there is no dirty buffer to lose here.
+    pub fn release(&mut self) {
+        // Dropping the `File` closes the descriptor; dropping the `Arc` releases the `flock` (the
+        // kernel releases the lock when the last descriptor on it closes).
+        self.file = None;
+        self.lock = None;
     }
 
     /// The message history already on disk (oldest first), for context reassembly.
@@ -1035,7 +1060,15 @@ impl Session {
         Ok(Self {
             store: self.store.clone(),
             id: self.id.clone(),
-            file: self.file.try_clone()?,
+            file: match self.file.as_ref() {
+                Some(file) => Some(file.try_clone()?),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the session was released; it no longer accepts a transcript write",
+                    ))
+                }
+            },
             path: self.path.clone(),
             last_uuid: self.last_uuid.clone(),
             last_assistant_uuid: self.last_assistant_uuid.clone(),
@@ -1221,7 +1254,15 @@ impl Session {
     fn write_line(&self, record: &Value) -> io::Result<()> {
         let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
         line.push('\n');
-        let mut file = &self.file;
+        // #763: a released session must REFUSE the write rather than silently succeed against a
+        // closed descriptor, so the release path cannot leave a caller thinking its record landed.
+        let Some(file) = self.file.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the session was released; it no longer accepts a transcript write",
+            ));
+        };
+        let mut file = file;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         // Durability across an abrupt process death, not just across a graceful exit.

@@ -2557,19 +2557,24 @@ pub async fn run_interactive(
     //
     // The transcript writer is a second append handle, because the inbox is served on a
     // background thread while the turn loop owns the session mutex.
-    let peer_journal = match session.as_ref() {
+    // #763: a SWAPPABLE slot, not a fixed `Option`. This handle is a second `dup` of the
+    // transcript fd AND holds its own `Arc` onto the session's lock, so it would keep the
+    // previous session's file open and its `flock` held after an in-place switch even once the
+    // session itself had released. A slot lets the switch drop it and install the new session's
+    // handle in the same step.
+    let peer_journal: Arc<std::sync::Mutex<Option<Session>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    match session.as_ref() {
         Some(session) => match session.lock_ok().peer_writer() {
-            Ok(writer) => Some(writer),
+            Ok(writer) => *peer_journal.lock_ok() = Some(writer),
             Err(err) => {
                 eprintln!("error: peer journal: cannot open transcript for writing: {err}");
-                None
             }
         },
         None => {
             eprintln!("warning: peer messages will not be journaled (session persistence is off)");
-            None
         }
-    };
+    }
     // #464: the inbox thread hands each inbound body here; the turn loop folds it into the next
     // turn's `history` (the same seam `run_held` uses).
     let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
@@ -2585,6 +2590,9 @@ pub async fn run_interactive(
     // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
     crate::turn::spawn_peer_cleanup(peer.clone(), None);
     let peer_queue = Arc::clone(&peer_inbox);
+    // #763: the inbox thread reads the journal through its own `Arc` onto the slot, so the turn
+    // loop can still swap the handle underneath it on a switch.
+    let peer_journal_thread = Arc::clone(&peer_journal);
     let bound = peer.bind(
         &config_home,
         &plan.id,
@@ -2613,7 +2621,7 @@ pub async fn run_interactive(
                 ));
                 return;
             }
-            match &peer_journal {
+            match peer_journal_thread.lock_ok().as_ref() {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
                         // #746: this runs on the inbox thread at an arbitrary moment, including
@@ -3602,9 +3610,18 @@ pub async fn run_interactive(
                                         Some(id) => {
                                             let left =
                                                 current_session_label(session.as_ref(), &plan.id);
-                                            if let Some((new_session, new_history)) =
-                                                resume_into(&*ui, &store, &id, &left).await
-                                            {
+                                            // #763: bound to a local so the borrow of `session`
+                                            // ends before the switch rebinds it.
+                                            let switched = resume_into(
+                                                &*ui,
+                                                &store,
+                                                &id,
+                                                &left,
+                                                session.as_ref(),
+                                                &peer_journal,
+                                            )
+                                            .await;
+                                            if let Some((new_session, new_history)) = switched {
                                                 session = Some(new_session);
                                                 history = new_history;
                                                 // #765: the exit hint must name the session this
@@ -4640,9 +4657,18 @@ pub async fn run_interactive(
                         // differently.
                         jack_tui::SessionChoice::Resume { id } => {
                             let left = current_session_label(session.as_ref(), &plan.id);
-                            if let Some((new_session, new_history)) =
-                                resume_into(&*ui, &store, &id, &left).await
-                            {
+                            // #763: same choke point as `/resume <id>`, so the release cannot
+                            // cover one way in and miss the other.
+                            let switched = resume_into(
+                                &*ui,
+                                &store,
+                                &id,
+                                &left,
+                                session.as_ref(),
+                                &peer_journal,
+                            )
+                            .await;
+                            if let Some((new_session, new_history)) = switched {
                                 session = Some(new_session);
                                 history = new_history;
                                 // #765: same retarget as the direct `/resume` arm above — the
@@ -5367,11 +5393,19 @@ fn slash_arg<'a>(cmd: &'a str, word: &str) -> &'a str {
 /// method that writes it (see the `session.rs` module doc), so by the time a turn has returned the
 /// transcript on disk is already current — there is no dirty buffer for a switch to lose. A turn in
 /// flight cannot reach here: dispatch runs at the top of the loop, between turns.
+///
+/// #763: the session being LEFT is released here — its transcript fd closed and its exclusive lock
+/// dropped — because this function is the one choke point every in-place switch funnels through
+/// (`/resume <id>` and the picker's resume row alike). The release happens only AFTER the incoming
+/// session has been opened: when B is held elsewhere the `WouldBlock` arms above return with the
+/// current session untouched, so the operator stays on A and A keeps its lock.
 async fn resume_into<U: Ui>(
     ui: &U,
     store: &SessionStore,
     id: &str,
     left: &str,
+    current: Option<&Arc<Mutex<Session>>>,
+    peer_journal: &Arc<Mutex<Option<Session>>>,
 ) -> Option<(Arc<Mutex<Session>>, Vec<Message>)> {
     let opened = match store.resume(id) {
         Ok(session) => session,
@@ -5422,6 +5456,18 @@ async fn resume_into<U: Ui>(
         message: format!("resumed {entered} \u{2014} now typing into this session; left {left}"),
     })
     .await;
+    // #763: B's handle and lock are ours now, so the session we came from can let go. The order is
+    // load-bearing: the peer-journal handle is a `dup` of A's transcript fd AND holds its own `Arc`
+    // onto A's lock, so it is dropped FIRST — releasing the session while that handle lived would
+    // close one owner and leave the descriptor and the `flock` alive, which is precisely the leak
+    // #763 reports. Building B's successor before that point keeps the slot from ever being
+    // observed empty-and-then-filled by the inbox thread.
+    let successor = opened.peer_writer().ok();
+    *peer_journal.lock_ok() = None;
+    if let Some(current) = current {
+        current.lock_ok().release();
+    }
+    *peer_journal.lock_ok() = successor;
     Some((Arc::new(Mutex::new(opened)), history))
 }
 
