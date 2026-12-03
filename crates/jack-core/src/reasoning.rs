@@ -244,8 +244,7 @@ pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
 /// A behaviour change, so it ships off and the A/B that judges it varies this switch and nothing
 /// else. The facts are carried as [`AttemptEvidence`], which is `None` when there is nothing to
 /// say, so an armed run renders no block rather than inventing an empty one.
-pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str =
-    "JACK_REASONING_REWRITE_OUTCOME_GROUNDED";
+pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
@@ -10462,12 +10461,10 @@ impl AttemptEvidence {
         failure: Option<String>,
     ) -> Option<Self> {
         let step_text = |seq: u64| {
-            choices
-                .iter()
-                .find(|line| line.seq == seq)
-                .map_or_else(|| format!("step {seq}"), |line| {
-                    format!("step {seq}: picked {}", line.picked_label_text())
-                })
+            choices.iter().find(|line| line.seq == seq).map_or_else(
+                || format!("step {seq}"),
+                |line| format!("step {seq}: picked {}", line.picked_label_text()),
+            )
         };
         let failed_seq = progressed
             .iter()
@@ -11094,9 +11091,9 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
         if evidence.failing_step.is_some() {
             match &evidence.fix {
                 Some(fix) => out.push_str(&format!("what got it moving again: {fix}\n")),
-                None => out.push_str(
-                    "what got it moving again: (nothing - the run never recovered)\n",
-                ),
+                None => {
+                    out.push_str("what got it moving again: (nothing - the run never recovered)\n")
+                }
             }
         }
         out.push_str(
@@ -20259,8 +20256,9 @@ mod outcome_grounded_752_tests {
         ];
         // 0 progressed, 1 did not, 2 did. Two later failures must not be invented.
         let progressed = vec![(0, true), (1, false), (2, true)];
-        let evidence = AttemptEvidence::from_run(&choices, &progressed, Some("it timed out".into()))
-            .expect("there is a failure, so there is evidence");
+        let evidence =
+            AttemptEvidence::from_run(&choices, &progressed, Some("it timed out".into()))
+                .expect("there is a failure, so there is evidence");
 
         assert_eq!(
             evidence.failing_step.as_deref(),
@@ -20283,8 +20281,14 @@ mod outcome_grounded_752_tests {
         let progressed = vec![(0, true), (1, false)];
         let evidence = AttemptEvidence::from_run(&choices, &progressed, None)
             .expect("a failing step alone is evidence");
-        assert_eq!(evidence.failing_step.as_deref(), Some("step 1: picked B: retry: two"));
-        assert_eq!(evidence.fix, None, "the run never recovered after its last failure");
+        assert_eq!(
+            evidence.failing_step.as_deref(),
+            Some("step 1: picked B: retry: two")
+        );
+        assert_eq!(
+            evidence.fix, None,
+            "the run never recovered after its last failure"
+        );
     }
 
     /// A run that failed and never recovered is still evidence — and renders the honest "nothing"
@@ -20346,9 +20350,14 @@ mod outcome_grounded_752_tests {
             failure: None,
             fix: None,
         })));
-        let block = with.find("Outcome-grounded evidence:").expect("block present");
+        let block = with
+            .find("Outcome-grounded evidence:")
+            .expect("block present");
         let lessons = with.find("Lessons held:").expect("lessons section present");
-        assert!(block < lessons, "the evidence must precede the lessons held");
+        assert!(
+            block < lessons,
+            "the evidence must precede the lessons held"
+        );
     }
 
     /// An empty evidence record is not attached at all: a producer with nothing to say must render
@@ -20356,7 +20365,10 @@ mod outcome_grounded_752_tests {
     #[test]
     fn an_empty_evidence_record_is_dropped() {
         let dropped = AttemptEvidence::from_run(&[], &[], None);
-        assert_eq!(dropped, None, "no step, no failure and no fix is not evidence");
+        assert_eq!(
+            dropped, None,
+            "no step, no failure and no fix is not evidence"
+        );
         assert!(AttemptEvidence::default().is_empty());
     }
 }

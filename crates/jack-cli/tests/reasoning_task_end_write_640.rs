@@ -210,11 +210,7 @@ fn drive_in(home: &Path, gate: Option<&str>) -> (Vec<String>, String) {
 
 /// [`drive_in`] with additional environment, so a test can arm a switch of its own (#752) without
 /// every existing caller having to name it.
-fn drive_in_env(
-    home: &Path,
-    gate: Option<&str>,
-    extra: &[(&str, &str)],
-) -> (Vec<String>, String) {
+fn drive_in_env(home: &Path, gate: Option<&str>, extra: &[(&str, &str)]) -> (Vec<String>, String) {
     let (base_url, bodies) = serve();
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
@@ -246,9 +242,7 @@ fn drive_in_env(
     }
     // Removed FIRST, then armed by `extra`: a switch this test does not name must never be inherited
     // from the shell running the suite, or a local export would silently change what it measures.
-    for key in [
-        "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
-    ] {
+    for key in ["JACK_REASONING_REWRITE_OUTCOME_GROUNDED"] {
         command.env_remove(key);
     }
     for (key, value) in extra {
