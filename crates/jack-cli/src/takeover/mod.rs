@@ -898,6 +898,10 @@ pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>,
             first_ts: probe.first_ts.clone(),
             last_ts: probe.last_ts.clone(),
             imported: session::held_under(&home, &probe.id).is_some(),
+            // #753: an import row is a transcript in ANOTHER install's tree, so no process of
+            // ours can hold it. The marker is a fact about THIS store's sessions, and asserting
+            // `None` here is stating that, not omitting it.
+            in_use: None,
         });
     }
     Ok(rows)
@@ -946,10 +950,21 @@ pub fn resume_rows(
             id: probe.id.clone(),
             // Whole, as in `picker_rows`: the render elides to the column, and the detail view
             // prints and the filter matches on this same field.
-            name: probe
-                .name
-                .as_deref()
-                .map_or_else(|| "-".to_string(), str::to_string),
+            // #753: a transcript with no records (or no bytes) has nothing to resume, and the
+            // bare `-` it used to print read as a broken name rather than an empty session. It
+            // is LABELLED here rather than hidden: the file exists in the store, so hiding it
+            // would be the same silent omission this issue is about — the operator sees the
+            // session and sees why it is worth nothing.
+            name: probe.name.as_deref().map_or_else(
+                || {
+                    if probe.records == 0 || probe.size == 0 {
+                        "(empty session)".to_string()
+                    } else {
+                        "-".to_string()
+                    }
+                },
+                str::to_string,
+            ),
             // Every row here is the session's own store, so the cwd is the folder we are in. A
             // transcript that names a different one was resumed from elsewhere and is shown at
             // its own word rather than ours.
@@ -963,6 +978,12 @@ pub fn resume_rows(
             first_ts: probe.first_ts.clone(),
             last_ts: probe.last_ts.clone(),
             imported: false,
+            // #753: ask the LOCK, not a registry file — `holder_of` probes `flock` itself, so a
+            // pid left behind by a crashed process reads as free while a live holder reads as in
+            // use. Shown, never filtered: see `SessionRow::in_use`.
+            in_use: store
+                .holder_of(&probe.id)
+                .map(|holder| format!("pid {} ({})", holder.pid, holder.since_hhmm())),
         });
     }
     Ok(rows)
@@ -1833,5 +1854,67 @@ mod tests {
             err.contains("--root"),
             "and the rule that produced it, so the operator knows the flag took effect: {err}"
         );
+    }
+
+    /// #753 items 1 and 4: a picker row shows the session's RECORDED title (what `/rename`
+    /// persists) and marks it in use while another holder has it open.
+    ///
+    /// Both halves are the operator-facing contract, and both are easy to lose silently: the name
+    /// falls back through five sources, so a regression that dropped `custom-title` precedence
+    /// would still render a plausible first-message summary, and `in_use` would still render as
+    /// empty rather than wrong. Pinning both here keeps the row honest.
+    // `resume_rows` is itself `#[cfg(feature = "tui")]`: the picker only exists in a build that
+    // can draw it, so this test is gated with the function it exercises.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_picker_row_carries_the_recorded_title_and_marks_a_held_session() {
+        let home = std::env::temp_dir().join(format!(
+            "jack-753-rows-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).expect("scratch workspace");
+
+        let store = jack_core::session::SessionStore::new(home.clone(), work.clone());
+        const ID: &str = "75375378-3753-4753-8753-753753753756";
+        let held = store.create(ID).expect("create the session");
+        let mut held = held;
+        held.record_custom_title("pptp-fix").expect("record title");
+        // A turn's worth of records, so the row is not the "(empty session)" case: the title is
+        // what must win, and a summary is available for it to wrongly win over.
+        held.record_prompt("carry on with the queue")
+            .expect("user turn");
+
+        let rows = resume_rows(&store, None).expect("rows");
+        let row = rows
+            .iter()
+            .find(|r| r.id == ID)
+            .expect("the session is offered");
+        assert_eq!(
+            row.name, "pptp-fix",
+            "the row shows the recorded title, not a first-message summary"
+        );
+        let in_use = row
+            .in_use
+            .as_deref()
+            .expect("a held session is marked in use, not hidden and not blank");
+        assert!(
+            in_use.contains(&std::process::id().to_string()),
+            "the mark names the holding pid: {in_use}"
+        );
+
+        drop(held);
+        let rows = resume_rows(&store, None).expect("rows");
+        let row = rows.iter().find(|r| r.id == ID).expect("still offered");
+        assert!(
+            row.in_use.is_none(),
+            "a released session is no longer marked in use: {:?}",
+            row.in_use
+        );
+        assert_eq!(row.name, "pptp-fix", "the title survives the release");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

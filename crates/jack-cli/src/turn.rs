@@ -4147,13 +4147,21 @@ async fn prepare(
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
     let session: Option<Session> = if plan.persist {
+        // #753: the session being opened, so a refusal can name the one that is held.
+        let opening = plan.resume_from.as_deref().unwrap_or(&plan.id);
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
             Some(parent) => store.resume(parent),
             None => store.create(&plan.id),
         };
         Some(opened.map_err(|err| {
-            eprintln!("error: session: {err}");
+            // A session open elsewhere is not a generic I/O failure: name the holder and the way
+            // out, in the same words the interactive launch uses.
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                eprintln!("error: {}", store.refused_message(opening));
+            } else {
+                eprintln!("error: session: {err}");
+            }
             ExitCode::from(1)
         })?)
     } else {

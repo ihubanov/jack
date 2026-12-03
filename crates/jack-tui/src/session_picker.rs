@@ -74,6 +74,14 @@ pub struct SessionRow {
     pub last_ts: Option<String>,
     /// Whether Jack already holds a copy of this session.
     pub imported: bool,
+    /// #753: the process that currently has this session OPEN, when one does (`pid 1234,
+    /// started 22:02`). `None` means nothing holds it.
+    ///
+    /// A held session is listed anyway and merely MARKED: an earlier build filtered it out, which
+    /// silently hid a session the operator could see in the store — the one case where "it is not
+    /// in the list" was actively misleading. The picker never decides what to do about it; it
+    /// reports the fact and the driver refuses or forks.
+    pub in_use: Option<String>,
 }
 
 /// What the session picker returned.
@@ -258,11 +266,18 @@ impl SessionPicker {
                 " "
             };
             let held = if row.imported { " [held]" } else { "" };
+            // #753: a session another process holds is SHOWN, marked, never hidden. This is the
+            // whole point of the field: the operator typed `/resume` to find this session, so a
+            // row that vanished would read as "it is gone".
+            let in_use = match row.in_use.as_deref() {
+                Some(who) => format!(" [in use: {who}]"),
+                None => String::new(),
+            };
             // #589: the name gets the width that used to go to the cwd. The name is the field a
             // person picks a session BY, so it is the one worth spending columns on — and the
             // detail view still carries the whole cwd, so nothing is lost.
             lines.push(format!(
-                "{cursor} {}  {}  {}  {:>8}  {}{held}",
+                "{cursor} {}  {}  {}  {:>8}  {}{held}{in_use}",
                 row.id,
                 elide(&row.name, 30),
                 elide(&row.modified, 16),
@@ -438,6 +453,10 @@ impl SessionPicker {
             format!("first:    {}", detail(row.first_ts.as_deref())),
             format!("last:     {}", detail(row.last_ts.as_deref())),
             format!("imported: {}", if row.imported { "yes" } else { "no" }),
+            format!(
+                "in use:   {}",
+                row.in_use.as_deref().map_or("no", |who| who)
+            ),
             String::new(),
             if row.imported {
                 "already imported \u{b7} t to re-import \u{b7} Esc back".to_string()
@@ -594,6 +613,7 @@ mod tests {
             first_ts: Some("2025-01-02T03:00:00Z".into()),
             last_ts: Some("2025-01-02T03:04:00Z".into()),
             imported: false,
+            in_use: None,
         }
     }
 
