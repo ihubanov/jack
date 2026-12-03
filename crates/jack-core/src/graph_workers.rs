@@ -57,6 +57,15 @@ use jack_graph::claims::{Claims, Failure};
 use jack_graph::workers::{Pool, PoolError, RunReport, Spent};
 use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
 
+/// How many characters of a subtask's own text an observation carries (#782 b).
+///
+/// The `summary` field caps at 280 because it is rendered inline. That cap is not enough for
+/// evidence: the report #782 is about ran to 4,198 characters and the sentence naming its own
+/// killer was past it, so a node summarised at 280 still loses the reason. 8,192 keeps a whole
+/// report on one replay in the overwhelming case while a pathological stream cannot make every
+/// later replay huge.
+const EVIDENCE_MAX_CHARS: usize = 8_192;
+
 /// The subtask ids a run should offer: every subtask that is neither `done` nor `exhausted`.
 ///
 /// This mirrors [`crate::planner::Frontier`]'s readiness rule rather than inventing a second one —
@@ -369,7 +378,11 @@ pub type GraphExecute =
 /// cannot live. The caller that does own the runtime performs the await and constructs this.
 #[derive(Debug, Clone)]
 pub struct SubtaskRun {
-    /// The sub-agent's report — the text written back as the observation.
+    /// The sub-agent's report, or — on a failed run — its last words (#782 b).
+    ///
+    /// Either way this is the **evidence**: on a success it is written back as the observation a
+    /// successor derives from, and on a failure it is folded into the reason line and written back
+    /// as an observation too, so a successor can see what the failed attempt found before it died.
     pub content: String,
     /// How the run ended, in the pool's two-class vocabulary.
     pub failure: Option<Failure>,
@@ -516,14 +529,37 @@ pub fn is_promoted_placeholder(text: &str) -> bool {
 /// Best-effort by design: a subtask that ran was work that really happened, and a journal write
 /// failing afterwards must not turn that success into a retry. The pool's own contract already
 /// keeps a failed *claim* out of the report as a task failure.
-fn append_observation(journal: &Journal, subtask: &str, content: &str, wall_ms: u64) {
-    let id = format!("{subtask}#result-{wall_ms}");
+///
+/// #782 (b): called for a **failed** run too, not only a successful one. The early return that used
+/// to sit in front of it discarded the child's own evidence exactly when it was most needed — the
+/// measured session lost a 4,198-character read-budget report that named its own killer, so a
+/// successor had nothing to derive from and the parent had only an id. A failed row's observation
+/// is a record of what was tried and what came back, which is what a re-plan needs.
+fn append_observation(
+    journal: &Journal,
+    subtask: &str,
+    content: &str,
+    wall_ms: u64,
+    attempt: usize,
+) {
+    // The attempt is in the id for two reasons (#782 b). The graph refuses a duplicate node id, so a
+    // resumed or retried row must not reuse one — and a reader gets the attempt number for free,
+    // which is exactly the "third go at this" a planner needs.
+    let id = format!("{subtask}#result-{attempt}-{wall_ms}");
+    // #782 (b): the whole text, not only the 280-character `summary`. The report this issue is
+    // about ran to 4,198 characters and the sentence naming its own killer sat past that cut, so a
+    // node carrying only `summary` still loses it. `summary` stays because that is what a prompt or
+    // a listing renders; `evidence` is what a successor derives from. Capped so one runaway report
+    // cannot make every later replay huge, and the cap keeps the HEAD because that is where a
+    // verdict is written.
+    let evidence: String = content.chars().take(EVIDENCE_MAX_CHARS).collect();
     let node = GraphEvent::Node {
         id: id.clone(),
         kind: NodeKind::Observation,
         ts: wall_ms,
         fields: serde_json::json!({
             "summary": content.chars().take(280).collect::<String>(),
+            "evidence": evidence,
             "source": "graph-worker",
             "confidence": 1.0,
         }),
@@ -535,6 +571,83 @@ fn append_observation(journal: &Journal, subtask: &str, content: &str, wall_ms: 
     };
     let _ = journal.append(&node).and_then(|()| journal.append(&edge));
 }
+
+/// The reason line for a **failed** run, which is also the text written to the graph (#782 b).
+///
+/// #723 stopped at the child's own words, which is right for the case that raised it — a read
+/// budget, where the report names its killer — and wrong for every other: `SubtaskRun::failed`
+/// carries no words at all, so the row reached the parent as a bare id. A reason a planner can act
+/// on has to say *what was tried* and *how* it stopped, so this is built from what the caller
+/// actually holds rather than from a placeholder:
+///
+/// * the **brief** that was dispatched — the one thing a re-plan rewrites;
+/// * the failure **class**, in words, because "hard" and "transient" mean opposite next steps;
+/// * how many attempts this row has had, counted from the `#result-` observations already on the
+///   graph — so "third attempt, hard failure" tells the planner to stop retrying;
+/// * the elapsed time, which distinguishes "died immediately" from "spent its whole budget";
+/// * the child's own last words, when it produced any.
+///
+/// Deliberately no token counts: the dispatch seam returns a `ToolOutput`, which carries no usage
+/// (see [`SubtaskRun::done`]), so the columns are 0 by construction and would only be invented
+/// here. The `Spent` that reaches the report is already summed from what was really filled.
+///
+/// The brief is cut at [`ATTEMPT_BRIEF_CHARS`] — it is quoted inside one line of a re-plan message,
+/// and a whole decomposition brief there would drown the rest of the line, not the sentence that
+/// matters.
+fn failure_evidence(
+    prompt: &str,
+    content: &str,
+    failure: Failure,
+    wall_ms: u64,
+    attempt: usize,
+) -> String {
+    let class = match failure {
+        Failure::Transient => "transient — retryable",
+        Failure::Hard => "hard — not retried unchanged",
+    };
+    let brief: String = prompt.trim().chars().take(ATTEMPT_BRIEF_CHARS).collect();
+    let mut line =
+        format!("failed ({class}) on attempt {attempt}, after {wall_ms} ms, trying: {brief}");
+    let said = content.trim();
+    if said.is_empty() {
+        // Honest rather than silent: an executor that reports no words is a fact the planner should
+        // see, because it is the difference between "it explained itself" and "it just stopped".
+        line.push_str("; it reported no words of its own");
+    } else {
+        line.push_str("; its last words: ");
+        line.push_str(said);
+    }
+    line
+}
+
+/// The reason line for a **promoted** (still-running) row (#782 b).
+///
+/// Same shape and same reason as [`failure_evidence`], minus a class: nothing failed, the child
+/// simply outlived its foreground budget and went to the background. The wording carries the two
+/// facts a re-plan needs — it is still going, and re-dispatching it would duplicate the work.
+fn promoted_reason(prompt: &str, wall_ms: u64) -> String {
+    let brief: String = prompt.trim().chars().take(ATTEMPT_BRIEF_CHARS).collect();
+    format!(
+        "still running in the background after {wall_ms} ms, not failed — its report arrives on \
+         another channel, so do not re-dispatch it; trying: {brief}"
+    )
+}
+
+/// How many `#result-` observations the subtask already carries, i.e. how many times it has ended.
+///
+/// Read off the graph for the same reason the prompt is: the count is a property of the record, so
+/// it is right after a resume and after a retry, and no side table can drift from it. Filtered by
+/// the id prefix rather than by the edge so a node whose `Yields` edge was lost still counts.
+fn result_count(graph: &Graph, subtask: &str) -> usize {
+    let prefix = format!("{subtask}#result-");
+    graph
+        .nodes()
+        .filter(|node| node.id.starts_with(&prefix))
+        .count()
+}
+
+/// How much of a brief a reason line quotes (see [`failure_evidence`]).
+const ATTEMPT_BRIEF_CHARS: usize = 400;
 
 /// Run this session's ready subtasks through a pool, one sub-agent per subtask.
 ///
@@ -570,9 +683,15 @@ pub fn run_graph_workers(
     // The pool's own vocabulary is `(Outcome, Spent)` — a state and a cost — so a failure reaches
     // the parent as "this row is Exhausted" and nothing else. The issue asks for the failure **with
     // the reason** ("read budget"), and the only place that reason exists is the child's own
-    // `SubtaskRun::content`, which is consumed right here. It cannot ride `Spent`, and writing it as
-    // an `Observation` would be exactly defect (b) in reverse — a successor deriving findings from a
-    // task that produced none. So it is collected beside the run and merged into the report.
+    // `SubtaskRun::content`, which is consumed right here. It cannot ride `Spent`, and it must be
+    // available for EVERY failing arm, including one whose content is empty — so the line is built
+    // from what the caller has (the prompt that was tried, the class, the elapsed time) with the
+    // child's own words when there are any, and merged into the report.
+    //
+    // #723 wrote the reason only; #782 (b) writes it to the graph as well (see
+    // `append_observation`). Both are wanted and they are not the same reader: the report tells the
+    // parent *why it is re-planning*, the observation tells the successor *what the last attempt
+    // already established*. Neither is a substitute for the other.
     let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
     let mut report = run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
@@ -584,7 +703,22 @@ pub fn run_graph_workers(
         //
         // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
         // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
+        //
+        // #782 (b): and it still gets a reason. There is no prompt yet at this point — the brief is
+        // read *out of* the replay that just failed — so this is the one arm whose line is not
+        // self-describing, and it says so rather than leaving the parent a bare id.
         let Ok(graph) = journal.replay() else {
+            reasons
+                .lock()
+                .map(|mut held| {
+                    held.push((
+                        id.to_string(),
+                        "failed (hard): the journal could not be replayed, so the brief could not \
+                         be read; nothing was dispatched"
+                            .to_string(),
+                    ));
+                })
+                .ok();
             return Err(Failure::Hard);
         };
         // #609 (3): the declared set, read off the replayed node — this is the one place that has
@@ -593,18 +727,32 @@ pub fn run_graph_workers(
             .node(id)
             .and_then(|node| write_set_of(&node.fields))
             .map(|files| files.into_iter().collect::<Vec<_>>());
-        let run = execute(id, &subtask_prompt(&graph, id), declared);
+        // Captured rather than inlined so the failure arm can name what was tried: the brief IS
+        // the attempt, and a reason that says only "it failed" leaves the planner guessing which
+        // brief to change.
+        let prompt = subtask_prompt(&graph, id);
+        // How many times this row has already ended, read off the graph rather than kept in a
+        // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
+        // record and it survives a resume, which a local tally would not.
+        let prior_attempts = result_count(&graph, id);
+        let run = execute(id, &prompt, declared);
         let wall_ms = run
             .spent
             .wall_ms
             .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if let Some(failure) = run.failure {
-            if !run.content.trim().is_empty() {
-                reasons
-                    .lock()
-                    .map(|mut held| held.push((id.to_string(), run.content.clone())))
-                    .ok();
-            }
+            // #782 (b): the reason is also the evidence, and the evidence is also an observation.
+            // Ordering matters and it is the fix: this used to `return Err` before
+            // `append_observation` ran, so the graph never received the child's own report — the
+            // 4,198 characters that named the read budget were simply dropped. A successor
+            // `DerivedFrom` this node now sees what the attempt established and why it stopped.
+            let attempt = prior_attempts.saturating_add(1);
+            let evidence = failure_evidence(&prompt, &run.content, failure, wall_ms, attempt);
+            reasons
+                .lock()
+                .map(|mut held| held.push((id.to_string(), evidence.clone())))
+                .ok();
+            append_observation(journal, id, &evidence, wall_ms, attempt);
             return Err(failure);
         }
         // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
@@ -613,16 +761,35 @@ pub fn run_graph_workers(
         // that explicitly is not one, and a successor deriving from it would read "moved to the
         // background" as a finding.
         //
+        // #782 (b) decides this arm deliberately: **no observation**, but a reason like any other
+        // failure. Both halves are the same judgement. The child's report is coming on another
+        // channel and is not in this graph, so a `#result-` node here could only store the
+        // placeholder — "wait" frozen as if it were a finding, which is precisely what the
+        // observation means elsewhere. What the parent *does* still need is why the row is gone
+        // from the frontier, and a bare id in the re-plan text is that same #782 defect, so the
+        // reason line carries "still running, do not re-dispatch".
+        //
         // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
         // dispatch the same subtask again while the promoted child is still running it — the one
         // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
         // interest in it without claiming the work failed, and leaves the row's state visible to
         // the parent, which is what #723's item 1 asks for.
         if is_promoted_placeholder(&run.content) {
+            let reason = promoted_reason(&prompt, wall_ms);
+            reasons
+                .lock()
+                .map(|mut held| held.push((id.to_string(), reason)))
+                .ok();
             return Err(Failure::Hard);
         }
         // Record what the sub-agent produced as an observation the next subtask can derive from.
-        append_observation(journal, id, &run.content, wall_ms);
+        append_observation(
+            journal,
+            id,
+            &run.content,
+            wall_ms,
+            prior_attempts.saturating_add(1),
+        );
         Ok(Spent {
             steps: run.spent.steps,
             input_tokens: run.spent.input_tokens,
@@ -1569,22 +1736,55 @@ mod tests {
             0,
             "the placeholder is never stored as a result a successor could derive from"
         );
+        // #782 (b): no observation, but not a bare id either — the re-plan text has to say why the
+        // row left the frontier and that re-dispatching it would duplicate the running child.
+        let why = report
+            .reasons
+            .iter()
+            .find(|(row, _)| row == "a")
+            .map(|(_, why)| why.clone())
+            .expect("a promoted row still carries a reason");
+        for expected in ["still running", "do not re-dispatch", "fix the parser"] {
+            assert!(
+                why.contains(expected),
+                "the promoted reason names {expected:?}: {why:?}"
+            );
+        }
     }
 
-    #[test]
-    fn a_failed_sub_agent_exhausts_its_row_and_writes_no_observation() {
-        let dir = scratch("pooled-fail");
+    /// The tree's shape for a subtask that fails, so the two tests below do not rebuild it.
+    fn a_row_carrying_a_brief(tag: &str, brief: &str) -> (PathBuf, Journal) {
+        let dir = scratch(tag);
         let journal = Journal::new(dir.join("g.ndjson"));
         journal
             .append(&GraphEvent::Node {
                 id: "a".into(),
                 kind: NodeKind::Subtask,
                 ts: 1,
-                fields: json!({}),
+                fields: json!({ "summary": brief }),
             })
             .expect("append");
+        (dir, journal)
+    }
+
+    /// #782 (b), the core of it: a failed run now leaves its own report on the graph.
+    ///
+    /// The defect was an early `return Err(failure)` in front of `append_observation`, so the child's
+    /// evidence — on the measured session, 4,198 characters naming its own read budget — was dropped
+    /// twice over (`SubtaskRun::failed` empties `content`, and nothing wrote the node). A successor
+    /// could not `DerivedFrom` a failed row at all. The report is the only thing that survives a
+    /// failed child, so it has to be in the log.
+    #[test]
+    fn a_failed_run_writes_a_result_observation_carrying_its_report() {
+        let (dir, journal) = a_row_carrying_a_brief("pooled-fail-observation", "read the parser");
+        // Deliberately longer than the 280-character `summary`, because the boundary is the defect:
+        // the measured report ran to 4,198 characters and the sentence naming its killer was past
+        // the cut. A short payload would pass even with `evidence` wired to `summary`.
+        let filler = "checked the lexer, then the parser, then the emitter, then the resolver; ";
+        let killer = "CONCLUSION: the read budget is what killed this, nothing else.";
+        let words = format!("{}{killer}", filler.repeat(6));
         let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::failed(Failure::Hard, 3)
+            SubtaskRun::failed_with(words.clone(), Failure::Hard, 3)
         })
         .expect("a failing subtask is not a pool error");
 
@@ -1595,13 +1795,158 @@ mod tests {
             Some(NodeState::Exhausted),
             "and it is never offered again"
         );
+        let observations: Vec<&jack_graph::Node> = graph
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Observation)
+            .collect();
+        assert_eq!(
+            observations.len(),
+            1,
+            "the failed run DID write an observation, which the early return used to prevent"
+        );
+        let node = observations[0];
+        let evidence = node
+            .fields
+            .get("evidence")
+            .and_then(|v| v.as_str())
+            .expect("the observation carries an `evidence` field");
+        assert!(
+            evidence.contains(&words),
+            "the child's whole report reaches the graph, not just its first 280 characters"
+        );
+        assert!(
+            evidence.contains(killer),
+            "including the sentence past the 280-char cut that names the actual killer"
+        );
+        let summary = node.fields["summary"].as_str().unwrap_or("");
+        assert_eq!(
+            summary.chars().count(),
+            280,
+            "`summary` still caps, as it always did"
+        );
+        assert!(
+            !summary.contains(killer),
+            "the killer is past `summary` — which is exactly why `evidence` had to exist: {summary:?}"
+        );
+        assert!(
+            evidence.contains("read the parser"),
+            "and the brief that was tried is named, so a re-plan knows what to change: {evidence:?}"
+        );
+        assert!(
+            graph.edges().iter().any(|edge| edge.from == "a"
+                && edge.kind == EdgeKind::Yields
+                && edge.to == node.id),
+            "and the subtask yields it, so a successor can derive from it"
+        );
+        // …and it is reachable the way a successor reads it. The assertion is on a replayed
+        // `DerivedFrom`, not on `subtask_prompt` of the failed row itself: the node hangs off a
+        // `Yields` edge, which is what the graph requires of an observation, while
+        // `subtask_prompt` lists only that row's `DerivedFrom` antecedents. A retry is a NEW row
+        // that derives from it, so the mechanical check is the edge `subtask_prompt` actually
+        // follows, from the recovered node.
+        journal
+            .append(&GraphEvent::Edge {
+                from: "a".into(),
+                to: node.id.clone(),
+                kind: EdgeKind::DerivedFrom,
+            })
+            .expect("append the derivation");
+        let derived_graph = journal.replay().expect("replay");
+        assert!(
+            subtask_prompt(&derived_graph, "a").contains(&node.id),
+            "the observation is named as an antecedent a successor can derive from"
+        );
+    }
+
+    /// #782 (b), the other half: even an executor that reports no words gets a reason line.
+    ///
+    /// `SubtaskRun::failed` leaves `content` empty, and #723's arm wrote a reason only for non-empty
+    /// content — so exactly the failing rows that said nothing produced a bare id in the re-plan text
+    /// (`agent.rs`), which is nothing a planner can act on. The line now says what was tried, the
+    /// class, the attempt and the elapsed time, and says plainly that no words came back.
+    #[test]
+    fn an_empty_failure_still_produces_a_usable_reason() {
+        let (dir, journal) = a_row_carrying_a_brief("pooled-fail-silent", "migrate the schema");
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            SubtaskRun::failed(Failure::Hard, 12_000)
+        })
+        .expect("a failing subtask is not a pool error");
+
+        assert_eq!(report.exhausted, 1);
+        let (id, why) = report
+            .reasons
+            .iter()
+            .find(|(row, _)| row == "a")
+            .expect("the failed row carries a reason even with no content");
+        assert_eq!(id, "a");
+        for expected in [
+            "attempt 1",
+            "hard",
+            "12000 ms",
+            "migrate the schema",
+            "no words of its own",
+        ] {
+            assert!(
+                why.contains(expected),
+                "the reason names {expected:?}: {why:?}"
+            );
+        }
+        // The same line is what reached the graph, so the parent and the successor read one story.
+        let graph = journal.replay().expect("replay");
+        let evidence = graph
+            .nodes()
+            .find(|node| node.kind == NodeKind::Observation)
+            .and_then(|node| node.fields.get("evidence").and_then(|v| v.as_str()))
+            .expect("the failure evidence reached the graph")
+            .to_string();
+        assert_eq!(
+            evidence, *why,
+            "the reason in the report and the evidence on the graph are the same line"
+        );
+    }
+
+    /// The attempt count is read off the graph, so a retried row's second ending says "attempt 2"
+    /// and lands under its own node id instead of colliding with the first (#782 b).
+    ///
+    /// `Graph` refuses a duplicate node id, so before the attempt was in the id a retried row's
+    /// second `#result-` node was silently dropped by the best-effort append.
+    #[test]
+    fn a_retried_rows_second_failure_names_attempt_two_and_keeps_both_observations() {
+        let (dir, journal) = a_row_carrying_a_brief("pooled-fail-retry", "retry me");
+        // A transient failure leaves the row `Open`, and `run_ready` offers it again next call.
+        let first = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            SubtaskRun::failed_with("timeout on the provider", Failure::Transient, 5)
+        })
+        .expect("a transient failure is not a pool error");
+        assert_eq!(
+            first.retried, 1,
+            "a transient failure returns the row to Open"
+        );
+
+        let second = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            SubtaskRun::failed(Failure::Hard, 6)
+        })
+        .expect("a second round runs");
+        assert_eq!(second.exhausted, 1);
+
+        let why = second
+            .reasons
+            .iter()
+            .find(|(row, _)| row == "a")
+            .map(|(_, why)| why.clone())
+            .expect("the second ending carries a reason");
+        assert!(
+            why.contains("attempt 2"),
+            "the count survives the round, read off the graph: {why:?}"
+        );
+        let graph = journal.replay().expect("replay");
         assert_eq!(
             graph
                 .nodes()
                 .filter(|node| node.kind == NodeKind::Observation)
                 .count(),
-            0,
-            "a failed run contributes no observation to derive from"
+            2,
+            "both endings are kept, each under its own id, because the graph is a log"
         );
     }
 

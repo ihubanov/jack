@@ -7,14 +7,15 @@
 //! tool), and it counts only reads, so a `git reset`/`fetch`/fast-forward loop never advances its
 //! window either. This module is the outer bound that does.
 //!
-//! Two judge-free hard caps, evaluated together at every tool-round boundary (before the next model
-//! request), **first boundary at which either holds wins** — no semantic judgement of "progress" is
-//! involved:
+//! Three judge-free hard caps, evaluated together at every tool-round boundary (before the next
+//! model request), **first boundary at which any holds wins** — no semantic judgement of "progress"
+//! is involved:
 //!
 //! | Axis | Predicate | Default |
 //! |---|---|---|
 //! | **A — wall clock** | `now - spawned_at >= MAX_WALL_SECS` | 2700 s (45 min) |
 //! | **B — total tool calls** | `tool_uses(transcript) >= MAX_TOOL_CALLS` | 600 calls |
+//! | **C — model requests** (#782) | `requests >= MAX_MODEL_REQUESTS` | 60 requests |
 //!
 //! Every `ToolUse` block counts, whatever the tool ([`crate::read_budget::tool_uses`], the same
 //! unit as the #390 verification budget) — so a child reading through `Bash` (`cat`, `sed -n`,
@@ -23,12 +24,23 @@
 //! tight loop burns calls quickly. On the incident's own numbers (≈8.6 s per call) the wall clock
 //! trips first, at ~call 314; the call cap alone would trip ~41 min later.
 //!
+//! Axis C is #782's, and it is the axis the measured graph stall needed: that run spent ~210
+//! provider requests before the main thread could start a two-step serial job, and requests are
+//! invisible to the call axis — a request that answers with text and no tool call spends a whole
+//! round and counts zero calls, so a chatty child can run for tens of minutes with every other ruler
+//! reading healthy.
+//!
 //! The bound applies to **every** child ([`crate::AgentConfig::agent_id`] is `Some`) — including a
 //! read-only `Explore`/`Plan` child — and never to the lead, whose wide reading is its job.
 //!
-//! On trip the agent loop gives the child **exactly one** write-up turn with no tool definitions
-//! ([`Trip::meta_instruction`]) and ends the run with [`crate::TurnOutcome::ChildBound`], carrying
-//! [`Trip::note`] so the lead reads the report as **PARTIAL** rather than as completion.
+//! On trip the child's registry token is fired (so an in-flight tool or model call is dropped rather
+//! than waited out), the loop gives the child **exactly one** write-up turn with no tool definitions
+//! ([`Trip::meta_instruction`]), and the run ends with [`crate::TurnOutcome::ChildBound`] carrying
+//! [`Trip::bound`] so the lead reads the report as **PARTIAL** rather than as completion.
+//!
+//! #782 also adds [`SubtaskBudget`]: the caps used to be reachable only through the process
+//! environment, so every subtask of every graph got the same numbers and a planner had no way to
+//! bound one slice. A caller now pins them per subtask ([`Caps::with_budget`], [`caps_for`]).
 //!
 //! The design source is `docs/AGENTIC_HARNESS_SPEC.md` §12.1 (register item H-15, gap `B13`),
 //! pinned by `docs/spec/agents/child-progress-bound.md`. The sub-agent execution of the external
@@ -53,21 +65,106 @@ pub(crate) const MAX_WALL_ENV: &str = "JACK_CHILD_MAX_WALL_SECS";
 /// The environment variable an operator sets to override [`MAX_TOOL_CALLS`] for a run.
 pub(crate) const MAX_TOOL_CALLS_ENV: &str = "JACK_CHILD_MAX_TOOL_CALLS";
 
-/// The two caps one child run is bounded by.
+/// #782 axis C: how many model **requests** one child may make. The compile-time **default**; the
+/// live value comes from [`caps`], which honours `JACK_CHILD_MAX_MODEL_REQUESTS`.
+///
+/// New with #782, and the axis the measured stall needed most: that graph spent ~210 provider
+/// requests before the main thread could start a two-step serial job, and
+/// [`crate::read_budget::tool_uses`] cannot see them — a request that answers with text and no tool
+/// call spends a whole round and counts **zero** calls, so the call axis alone lets a chatty child
+/// run for tens of minutes while every ruler reads healthy.
+///
+/// 120 is set against the *other* bound rather than the incident's number: the read budget spends one
+/// request per executed read and one per refusal, so a child that legitimately runs its full
+/// [`crate::read_budget::READ_ONLY_BUDGET`] + refusal limit to the report needs ~81 requests and must
+/// not be cut short by this axis (the read-forever tests pin exactly that). At 120 it still roughly
+/// halves the ~210 the measured stall spent, so it bounds the chatty child it exists for without
+/// pre-empting the read budget's own, better-targeted stop.
+pub(crate) const MAX_MODEL_REQUESTS: u32 = 120;
+
+/// The environment variable an operator sets to override [`MAX_MODEL_REQUESTS`] for a run.
+pub(crate) const MAX_MODEL_REQUESTS_ENV: &str = "JACK_CHILD_MAX_MODEL_REQUESTS";
+
+/// #782: a per-subtask budget a **caller** supplies, rather than only the process environment.
+///
+/// Until #782 the caps were reachable only through `JACK_CHILD_MAX_*`, which is process-global:
+/// every subtask of every graph in every session got the same 600 calls / 45 min, and a graph
+/// planner had no way to say "this step is small". Every field is an `Option`, so a caller can pin
+/// one axis and keep the shipped value on the others, and `None` falls back to the live [`caps`]
+/// rather than disabling the bound — the same rule [`caps_from`] already applies to a bad env
+/// value, because a budget that silently disarms is worse than one that is merely wrong.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubtaskBudget {
+    /// Biggest total tool calls this subtask may make.
+    pub max_tool_calls: Option<usize>,
+    /// Biggest number of model requests this subtask may make.
+    pub max_model_requests: Option<u32>,
+    /// Longest this subtask may run.
+    pub max_wall: Option<Duration>,
+}
+
+impl SubtaskBudget {
+    /// The graph-pool default (#782): what one slice of a decomposed ask is allowed.
+    ///
+    /// Taken from the measured graph rather than from round numbers: 355 calls / ~210 requests /
+    /// 54 min for the WHOLE ask, so a single subtask needing more than 90 calls or 40 requests is
+    /// not doing one slice of the work any more. 900 s is a third of the ask's observed total —
+    /// long enough for a real read-and-edit cycle, short enough that a wedged subtask cannot eat
+    /// the graph's budget before the main thread starts its own work.
+    pub const POOL: Self = Self {
+        max_tool_calls: Some(90),
+        max_model_requests: Some(40),
+        max_wall: Some(Duration::from_secs(900)),
+    };
+
+    /// Whether this budget pins nothing. An empty budget leaves the live caps alone, so a run that
+    /// pins none is byte-identical to the pre-#782 path.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.max_tool_calls.is_none()
+            && self.max_model_requests.is_none()
+            && self.max_wall.is_none()
+    }
+}
+
+/// The three caps one child run is bounded by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Caps {
     /// Axis B: the total tool calls a child may make.
     pub(crate) max_tool_calls: usize,
+    /// Axis C (#782): the model requests a child may make.
+    pub(crate) max_model_requests: u32,
     /// Axis A: the wall-clock lifetime a child may reach.
     pub(crate) max_wall: Duration,
 }
 
 impl Caps {
-    /// The shipped §12.1 values (600 calls / 45 min).
+    /// The shipped defaults: the §12.1 pair (600 calls / 45 min) plus #782's request cap.
     pub(crate) const DEFAULT: Self = Self {
         max_tool_calls: MAX_TOOL_CALLS,
+        max_model_requests: MAX_MODEL_REQUESTS,
         max_wall: Duration::from_secs(MAX_WALL_SECS),
     };
+
+    /// These caps with `budget`'s pins applied over them.
+    ///
+    /// Bounds, never lifts: a pin can only tighten the run. The caller is narrowing work that was
+    /// already bounded, and a per-node pin *above* the shipped cap would read as "this child is
+    /// special", which a per-node limit is not.
+    #[must_use]
+    pub(crate) fn with_budget(self, budget: SubtaskBudget) -> Self {
+        Self {
+            max_tool_calls: budget
+                .max_tool_calls
+                .map_or(self.max_tool_calls, |n| n.min(self.max_tool_calls)),
+            max_model_requests: budget
+                .max_model_requests
+                .map_or(self.max_model_requests, |n| n.min(self.max_model_requests)),
+            max_wall: budget
+                .max_wall
+                .map_or(self.max_wall, |d| d.min(self.max_wall)),
+        }
+    }
 }
 
 /// Which cap tripped.
@@ -77,6 +174,8 @@ pub(crate) enum Axis {
     WallClock,
     /// Axis B: the child's total tool calls.
     ToolCalls,
+    /// Axis C (#782): the child's model requests.
+    ModelRequests,
 }
 
 impl Axis {
@@ -85,6 +184,22 @@ impl Axis {
         match self {
             Axis::WallClock => "child-bound:wall-clock",
             Axis::ToolCalls => "child-bound:tool-calls",
+            // Its own tag (#782): the lead and the re-plan must be able to tell a child that talked
+            // too much from one that ran too long, because the remedies differ — one wants a
+            // tighter brief, the other a smaller slice.
+            Axis::ModelRequests => "child-bound:model-requests",
+        }
+    }
+
+    /// Which budget expired, in the words the lead compares against its own brief (#782 item 2).
+    ///
+    /// The returned evidence has to NAME the budget so the lead can tell "send a tighter brief"
+    /// from "split the node again". Kept beside [`Self::tag`] so the two spellings cannot drift.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Axis::WallClock => "wall-time",
+            Axis::ToolCalls => "tool-call",
+            Axis::ModelRequests => "model-request",
         }
     }
 }
@@ -123,10 +238,14 @@ impl Partial {
 pub struct Bound {
     /// The stable machine tag of the tripped axis (`child-bound:tool-calls`).
     pub tag: &'static str,
+    /// Which budget expired, as a noun phrase (`tool-call`) — #782 item 2's carrying half.
+    pub budget: &'static str,
     /// The human reason, worded exactly as `docs/spec/agents/child-progress-bound.md` §3.1 pins it.
     pub reason: String,
     /// Tool calls in the child's transcript at the tripping boundary.
     pub calls: usize,
+    /// Model requests the child had made at the tripping boundary (#782).
+    pub requests: u32,
     /// Wall-clock seconds elapsed at the tripping boundary.
     pub elapsed_secs: u64,
     /// The limit that tripped, spelled for the reader (`600` for calls, `2700s` for the wall clock).
@@ -135,18 +254,31 @@ pub struct Bound {
 
 impl Bound {
     /// The bracketed note appended to the lead-facing report (§4). It always carries the
-    /// `child-bound:` tag, the counters at trip, the limit, the pinned PARTIAL phrase, and where the
-    /// partial text is.
+    /// `child-bound:` tag, the budget that expired, the counters at trip, the limit, the pinned
+    /// PARTIAL phrase, and where the partial text is.
     #[must_use]
     pub fn note(&self, partial: &Partial) -> String {
         format!(
-            "[child bound reached — {} (limit {}); {} tool calls, {}s elapsed. Treat the text above \
-             as PARTIAL findings: this is what the child established before it was stopped. {}]",
+            "[child bound reached — {} ({} budget, limit {}); {} tool calls, {} model requests, {}s \
+             elapsed. Treat the text above as PARTIAL findings: this is what the child established \
+             before it was stopped. {}]",
             self.tag,
+            self.budget,
             self.limit,
             self.calls,
+            self.requests,
             self.elapsed_secs,
             partial.sentence()
+        )
+    }
+
+    /// The one-line shape the lead reads on a subtask's failure row (#782 item 2): the budget that
+    /// expired, then what had been produced. [`Self::note`] is the long form.
+    #[must_use]
+    pub fn expiry_line(&self) -> String {
+        format!(
+            "{} budget expired (limit {}); {} calls, {} requests, {}s in — partial result kept",
+            self.budget, self.limit, self.calls, self.requests, self.elapsed_secs
         )
     }
 }
@@ -158,6 +290,8 @@ pub(crate) struct Trip {
     pub(crate) axis: Axis,
     /// Tool calls in the child's transcript at that boundary.
     pub(crate) calls: usize,
+    /// Model requests at that boundary (#782 axis C).
+    pub(crate) requests: u32,
     /// Wall-clock elapsed at that boundary.
     pub(crate) elapsed: Duration,
     /// The caps in force at that boundary.
@@ -175,6 +309,7 @@ impl Trip {
         match self.axis {
             Axis::WallClock => format!("{}s", self.caps.max_wall.as_secs()),
             Axis::ToolCalls => self.caps.max_tool_calls.to_string(),
+            Axis::ModelRequests => self.caps.max_model_requests.to_string(),
         }
     }
 
@@ -191,6 +326,10 @@ impl Trip {
                 "tool-call limit reached: {} tool calls (limit {})",
                 self.calls, self.caps.max_tool_calls
             ),
+            Axis::ModelRequests => format!(
+                "model-request limit reached: {} requests (limit {})",
+                self.requests, self.caps.max_model_requests
+            ),
         }
     }
 
@@ -198,8 +337,10 @@ impl Trip {
     pub(crate) fn bound(&self) -> Bound {
         Bound {
             tag: self.tag(),
+            budget: self.axis.label(),
             reason: self.reason(),
             calls: self.calls,
+            requests: self.requests,
             elapsed_secs: self.elapsed.as_secs(),
             limit: self.limit(),
         }
@@ -261,11 +402,25 @@ pub(crate) fn caps() -> Caps {
     }
 }
 
+/// [`caps`] with a caller's [`SubtaskBudget`] applied over it (#782).
+///
+/// What a spawn seam calls when a subtask carries a budget: the environment's numbers are the floor
+/// and the budget can only tighten them. An empty budget returns [`caps`] untouched, so a subtask
+/// without one is bounded exactly as every child was before #782.
+pub(crate) fn caps_for(budget: Option<SubtaskBudget>) -> Caps {
+    let live = caps();
+    match budget {
+        Some(budget) if !budget.is_empty() => live.with_budget(budget),
+        _ => live,
+    }
+}
+
 /// The caps the process environment currently asks for.
 fn env_caps() -> Caps {
-    caps_from(
+    caps_from_with(
         std::env::var(MAX_TOOL_CALLS_ENV).ok().as_deref(),
         std::env::var(MAX_WALL_ENV).ok().as_deref(),
+        std::env::var(MAX_MODEL_REQUESTS_ENV).ok().as_deref(),
     )
 }
 
@@ -274,9 +429,23 @@ fn env_caps() -> Caps {
 /// the bound, and a zero cap would stop the child's very first round.
 #[must_use]
 pub(crate) fn caps_from(tool_calls: Option<&str>, wall_secs: Option<&str>) -> Caps {
+    caps_from_with(tool_calls, wall_secs, None)
+}
+
+/// [`caps_from`] with the #782 request axis, so every pre-#782 caller keeps its two-argument call
+/// and only the request cap falls back to its default.
+#[must_use]
+pub(crate) fn caps_from_with(
+    tool_calls: Option<&str>,
+    wall_secs: Option<&str>,
+    model_requests: Option<&str>,
+) -> Caps {
     let default = Caps::DEFAULT;
     Caps {
         max_tool_calls: positive(tool_calls.map(str::trim)).unwrap_or(default.max_tool_calls),
+        max_model_requests: positive_u64(model_requests.map(str::trim))
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(default.max_model_requests),
         max_wall: Duration::from_secs(
             positive_u64(wall_secs).unwrap_or(default.max_wall.as_secs()),
         ),
@@ -297,13 +466,14 @@ fn positive_u64(raw: Option<&str>) -> Option<u64> {
 
 /// Whether the bound holds at this tool-round boundary, and on which axis.
 ///
-/// The two caps are co-equal and evaluated together; when both hold at the same boundary the
-/// wall-clock axis is reported (it is the axis the incident would have met first). The caps are
-/// explicit rather than read here: a run snapshots them ONCE at its start, so a variable changed
-/// mid-run cannot move the limit the lead was told about.
+/// The caps are co-equal and evaluated together; when more than one holds at the same boundary the
+/// wall-clock axis is reported (it is the axis the first incident would have met first), then calls,
+/// then requests. The caps are explicit rather than read here: a run snapshots them ONCE at its
+/// start, so a variable changed mid-run cannot move the limit the lead was told about.
 pub(crate) fn trip_with(
     caps: Caps,
     messages: &[Message],
+    requests: u32,
     spawned_at: Instant,
     now: Instant,
 ) -> Option<Trip> {
@@ -313,12 +483,17 @@ pub(crate) fn trip_with(
         Axis::WallClock
     } else if calls >= caps.max_tool_calls {
         Axis::ToolCalls
+    } else if requests >= caps.max_model_requests {
+        // #782: last, so the axes that already shipped keep their precedence and an existing
+        // session's first trip reads on the same axis it always did.
+        Axis::ModelRequests
     } else {
         return None;
     };
     Some(Trip {
         axis,
         calls,
+        requests,
         elapsed,
         caps,
     })
@@ -418,6 +593,7 @@ mod tests {
     fn the_caps_default_when_the_variables_are_unset() {
         assert_eq!(caps_from(None, None), Caps::DEFAULT);
         assert_eq!(Caps::DEFAULT.max_tool_calls, MAX_TOOL_CALLS);
+        assert_eq!(Caps::DEFAULT.max_model_requests, MAX_MODEL_REQUESTS);
         assert_eq!(Caps::DEFAULT.max_wall, Duration::from_secs(MAX_WALL_SECS));
     }
 
@@ -434,10 +610,16 @@ mod tests {
             Duration::from_secs(12)
         );
         assert_eq!(
+            caps_from_with(None, None, Some("9")).max_model_requests,
+            9,
+            "the #782 request cap is overrideable on its own"
+        );
+        assert_eq!(
             caps_from(Some("1"), Some("1")),
             Caps {
                 max_tool_calls: 1,
                 max_wall: Duration::from_secs(1),
+                ..Caps::DEFAULT
             },
             "each axis is independent, and one is honoured"
         );
@@ -452,6 +634,11 @@ mod tests {
                 Caps::DEFAULT,
                 "`{raw}` keeps both defaults"
             );
+            assert_eq!(
+                caps_from_with(None, None, Some(raw)),
+                Caps::DEFAULT,
+                "`{raw}` keeps the request default too"
+            );
         }
         // One axis bad must not disturb the other.
         let caps = caps_from(Some("7"), Some("nope"));
@@ -464,10 +651,11 @@ mod tests {
         let now = Instant::now();
         let caps = Caps {
             max_tool_calls: 10,
+            max_model_requests: 10,
             max_wall: Duration::from_secs(60),
         };
         assert_eq!(
-            trip_with(caps, &calls(9), now - Duration::from_secs(59), now),
+            trip_with(caps, &calls(9), 9, now - Duration::from_secs(59), now),
             None
         );
     }
@@ -477,9 +665,10 @@ mod tests {
         let now = Instant::now();
         let caps = Caps {
             max_tool_calls: 10,
+            max_model_requests: 10,
             max_wall: Duration::from_secs(60),
         };
-        let tripped = trip_with(caps, &calls(10), now - Duration::from_secs(1), now)
+        let tripped = trip_with(caps, &calls(10), 0, now - Duration::from_secs(1), now)
             .expect("ten calls is the cap");
         assert_eq!(tripped.axis, Axis::ToolCalls);
         assert_eq!(tripped.calls, 10);
@@ -490,14 +679,40 @@ mod tests {
         );
     }
 
+    /// #782 axis C: requests alone stop a child that never calls a tool, and the evidence names the
+    /// budget so the lead knows the remedy is a tighter brief rather than a louder one.
+    #[test]
+    fn the_request_cap_trips_without_any_tool_calls() {
+        let now = Instant::now();
+        let caps = Caps {
+            max_tool_calls: 10,
+            max_model_requests: 3,
+            max_wall: Duration::from_secs(60),
+        };
+        let tripped = trip_with(caps, &[], 3, now - Duration::from_secs(1), now)
+            .expect("three requests is the cap");
+        assert_eq!(tripped.axis, Axis::ModelRequests);
+        assert_eq!(tripped.requests, 3);
+        assert_eq!(tripped.tag(), "child-bound:model-requests");
+        assert_eq!(
+            tripped.reason(),
+            "model-request limit reached: 3 requests (limit 3)"
+        );
+        let bound = tripped.bound();
+        assert_eq!(bound.budget, "model-request");
+        let line = bound.expiry_line();
+        assert!(line.starts_with("model-request budget expired"), "{line}");
+    }
+
     #[test]
     fn the_wall_clock_cap_trips_at_its_threshold() {
         let now = Instant::now();
         let caps = Caps {
             max_tool_calls: 10,
+            max_model_requests: 10,
             max_wall: Duration::from_secs(60),
         };
-        let tripped = trip_with(caps, &calls(1), now - Duration::from_secs(60), now)
+        let tripped = trip_with(caps, &calls(1), 0, now - Duration::from_secs(60), now)
             .expect("sixty seconds is the cap");
         assert_eq!(tripped.axis, Axis::WallClock);
         assert_eq!(tripped.elapsed, Duration::from_secs(60));
@@ -515,9 +730,10 @@ mod tests {
         let now = Instant::now();
         let caps = Caps {
             max_tool_calls: 10,
+            max_model_requests: 10,
             max_wall: Duration::from_secs(60),
         };
-        let tripped = trip_with(caps, &calls(20), now - Duration::from_secs(90), now)
+        let tripped = trip_with(caps, &calls(20), 0, now - Duration::from_secs(90), now)
             .expect("both caps are past");
         assert_eq!(tripped.axis, Axis::WallClock);
         assert_eq!(tripped.calls, 20);
@@ -527,7 +743,7 @@ mod tests {
     fn the_write_up_instruction_carries_the_tag_and_forbids_more_calls() {
         let now = Instant::now();
         let tripped =
-            trip_with(Caps::DEFAULT, &calls(MAX_TOOL_CALLS), now, now).expect("at the cap");
+            trip_with(Caps::DEFAULT, &calls(MAX_TOOL_CALLS), 0, now, now).expect("at the cap");
         let message = tripped.meta_instruction();
         assert!(message.is_meta, "harness feedback is never a cue");
         assert_eq!(message.role, Role::User, "the wire has no system block");
@@ -550,16 +766,20 @@ mod tests {
         let tripped = trip_with(
             Caps::DEFAULT,
             &calls(MAX_TOOL_CALLS),
+            4,
             now - Duration::from_secs(61),
             now,
         )
         .expect("at the cap");
         let note = tripped.bound().note(&Partial::ThisResult);
         assert!(
-            note.starts_with("[child bound reached — child-bound:tool-calls (limit 600)"),
+            note.starts_with("[child bound reached — child-bound:tool-calls (tool-call budget"),
             "{note}"
         );
-        assert!(note.contains("600 tool calls, 61s elapsed"), "{note}");
+        assert!(
+            note.contains("600 tool calls, 4 model requests, 61s elapsed"),
+            "{note}"
+        );
         assert!(
             note.contains("Treat the text above as PARTIAL findings"),
             "{note}"
@@ -582,11 +802,12 @@ mod tests {
 
     #[test]
     fn a_call_emitted_in_the_write_up_turn_is_answered_unexecuted() {
-        let tripped = trip_with(Caps::DEFAULT, &[], Instant::now(), Instant::now());
+        let tripped = trip_with(Caps::DEFAULT, &[], 0, Instant::now(), Instant::now());
         assert!(tripped.is_none(), "no transcript traffic cannot trip");
         let tripped = trip_with(
             Caps::DEFAULT,
             &calls(MAX_TOOL_CALLS),
+            0,
             Instant::now(),
             Instant::now(),
         )
@@ -594,6 +815,46 @@ mod tests {
         let text = tripped.not_run_text("Bash");
         assert!(text.contains("was NOT run"), "{text}");
         assert!(text.contains(tripped.reason().as_str()), "{text}");
+    }
+
+    /// #782: a subtask budget only ever TIGHTENS the caps in force, and an empty one changes
+    /// nothing — so a spawn with no budget is bounded exactly as it was before this feature.
+    #[test]
+    fn a_subtask_budget_bounds_and_never_lifts() {
+        let live = Caps::DEFAULT;
+        assert_eq!(live.with_budget(SubtaskBudget::default()), live);
+
+        let pinned = live.with_budget(SubtaskBudget::POOL);
+        assert_eq!(pinned.max_tool_calls, 90);
+        assert_eq!(pinned.max_model_requests, 40);
+        assert_eq!(pinned.max_wall, Duration::from_secs(900));
+
+        // A pin above the shipped cap cannot lift it.
+        let loose = live.with_budget(SubtaskBudget {
+            max_tool_calls: Some(MAX_TOOL_CALLS * 10),
+            max_model_requests: Some(MAX_MODEL_REQUESTS * 10),
+            max_wall: Some(Duration::from_secs(MAX_WALL_SECS * 10)),
+        });
+        assert_eq!(loose, live, "a budget bounds, it does not lift");
+    }
+
+    /// An empty pin on one axis leaves that axis at the shipped value while a real pin on another
+    /// still applies — the `Option` fields are independent.
+    #[test]
+    fn a_partial_budget_pins_only_what_it_states() {
+        let caps = Caps::DEFAULT.with_budget(SubtaskBudget {
+            max_model_requests: Some(5),
+            ..SubtaskBudget::default()
+        });
+        assert_eq!(caps.max_model_requests, 5);
+        assert_eq!(caps.max_tool_calls, MAX_TOOL_CALLS);
+        assert_eq!(caps.max_wall, Duration::from_secs(MAX_WALL_SECS));
+    }
+
+    #[test]
+    fn an_empty_budget_reports_itself_empty() {
+        assert!(SubtaskBudget::default().is_empty());
+        assert!(!SubtaskBudget::POOL.is_empty());
     }
 
     /// The window is load-bearing: the holder sees its own override, another thread does not.

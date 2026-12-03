@@ -154,6 +154,15 @@ impl StopCondition {
                 "the run kept taking actions but changed nothing, so it was stopped instead of \
                  being left to loop"
             }
+            // #782 item 3: the escalation ladder's top rung, reached only after an informed
+            // re-plan named these rows, gave their reasons, and they still failed. It reads as
+            // the verdict rather than repeating the list — the report line above it has the rows
+            // and what each tried — and says plainly that re-planning again would re-word them.
+            StopCondition::SubtaskExhausted => {
+                "its subtasks failed again after being re-planned once with their reasons \
+                 attached; nothing else was ready, so the turn ended instead of planning over \
+                 them a third time"
+            }
         }
     }
 }
@@ -179,6 +188,16 @@ pub enum StopCondition {
     /// produces is an ordinary named stop, so the UI footer, the `stream-json` reason and the
     /// memory label all carry it without a second vocabulary to keep in step.
     NoProgress,
+    /// #782 item 3, the top of the escalation ladder: a subtask was marked failed with its reason,
+    /// an informed re-plan named it and its reason, and it failed again — with nothing else ready.
+    ///
+    /// A stop **condition** rather than a new [`TurnOutcome`] variant for the same reason
+    /// [`Self::NoProgress`] gives: the UI footer, the `stream-json` reason and the memory label all
+    /// already carry any condition, so the escalation inherits the whole vocabulary instead of
+    /// teaching four more match sites a new word. What differs from `NoProgress` is the source of
+    /// the judgement: that one counts the main thread's own dead rounds, this one is the pool
+    /// saying the graph itself has nothing left.
+    SubtaskExhausted,
 }
 
 #[cfg(test)]

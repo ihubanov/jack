@@ -584,6 +584,24 @@ impl<'a> Pool<'a> {
                         match claims.claim(id, pace.now_ms(), lease_ms) {
                             Ok(lease) => {
                                 tally.claimed += 1;
+                                // #782 (a): the CAS is the one moment a row is genuinely IN FLIGHT,
+                                // so it is the moment to say so in the graph. `Running` had no writer
+                                // on this path at all — `TodoWrite`'s `in_progress` was the only one
+                                // in the tree, and only for `todo-*` rows — so a planner-minted row
+                                // never read `Running`, `Frontier`'s ready count could not leave 0 on
+                                // a pool, and its `ready_total() > 1` branch arm was unreachable by
+                                // construction: `ready=0 stalled=1` was a fixed point, not a
+                                // transient.
+                                //
+                                // Written AFTER the CAS, never before: a row another worker won is
+                                // already `Running` and must not be described twice. Every settle arm
+                                // below overwrites it (`Done`, or `retry_state_for`'s `Open` /
+                                // `Exhausted`), so this record only ever describes a run that is
+                                // still going and never fights a settle write. `Lost` writes nothing,
+                                // correctly: the peer that took the row owns its state. The one way
+                                // it can outlive the run is a `?` return, and the next run's sweep
+                                // reclaims that to `Open`.
+                                record(journal, writes, id, NodeState::Running)?;
                                 // #609: bracket the EXECUTION, and take the peak before the `?`
                                 // so a failing run still releases its slot rather than leaving a
                                 // phantom worker counted.
