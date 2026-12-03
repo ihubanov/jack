@@ -21046,16 +21046,17 @@ mod count_fill_752_tests {
 
     /// The wrapper counts `worked = taken - blocked`, with `next_failed` NOT subtracted.
     ///
-    /// The addendum's whole point: the peer's harness is the reference, and a stricter count here
-    /// would fill fewer directives and make the two results incomparable. The stricter reading stays
-    /// visible in the debug line, which this pins by keeping the field itself.
+    /// That is the agreed definition, and it is what makes the two A/B results comparable at all: a
+    /// stricter count here would fill fewer directives and the difference would read as a weaker
+    /// mechanism rather than a different tally. The stricter reading stays visible in the debug
+    /// line, which this pins by keeping the field itself.
     #[test]
     fn worked_is_taken_minus_blocked_and_ignores_next_failed() {
         let mut tally = CountFillTally {
             taken: 5,
             blocked: 2,
             // A step that landed whose very next call was blocked. Under the stricter reading this
-            // would take `worked` to 1 and lose the directive; under the peer's it does not.
+            // would take `worked` to 1 and lose the directive; under the agreed one it does not.
             next_failed: 2,
         };
         assert_eq!(count_fill_worked(&tally), 3, "5 taken - 2 blocked");
