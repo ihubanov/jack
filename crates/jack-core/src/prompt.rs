@@ -877,6 +877,7 @@ mod tests {
             .collect();
         statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
         statics.push(SPEC_OPERATING_DISCIPLINE.to_string()); // #391, the always-on overlay
+
         // #744: the roster-first rule is Jack's own static section, registered immediately after
         // the overlay — the last of the always-on half, still above the dynamic boundary.
         statics.push(apply_voice(roster_first::SPEC_ROSTER_FIRST));

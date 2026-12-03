@@ -143,8 +143,8 @@ fn a_skill_call_naming_an_agent_points_at_the_agent_tool() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let result: serde_json::Value =
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|err| panic!("not JSON: {err}\n{stdout}"));
+    let result: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("not JSON: {err}\n{stdout}"));
     assert_eq!(result["status"], "error", "{stdout}");
     let content = result["content"].as_str().unwrap_or_default();
     assert!(
@@ -186,8 +186,8 @@ fn a_name_that_is_neither_skill_nor_agent_keeps_the_plain_error() {
         .output()
         .expect("run jack --invoke-tool Skill");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let result: serde_json::Value =
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|err| panic!("not JSON: {err}\n{stdout}"));
+    let result: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("not JSON: {err}\n{stdout}"));
     assert_eq!(result["status"], "error", "{stdout}");
     let content = result["content"].as_str().unwrap_or_default();
     assert!(

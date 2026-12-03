@@ -1639,8 +1639,22 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
 #[must_use]
 pub fn asks_for_change(prompt: &str) -> bool {
     const WRITE_VERBS: &[&str] = &[
-        "create", "modify", "delete", "deploy", "push", "write", "remove", "rename", "install",
-        "update", "patch", "commit", "merge", "migrate", "provision", "configure",
+        "create",
+        "modify",
+        "delete",
+        "deploy",
+        "push",
+        "write",
+        "remove",
+        "rename",
+        "install",
+        "update",
+        "patch",
+        "commit",
+        "merge",
+        "migrate",
+        "provision",
+        "configure",
     ];
     words(prompt).any(|word| ordered_verb_matches(&word, WRITE_VERBS))
 }
