@@ -1306,8 +1306,29 @@ def _judge(
                     f"than one per run means the latch is broken"
                 )
     else:
+        # THREE roles, and conflating any two of them mis-judges the others. `plain` is every ON arm
+        # that is a bare arming: each must fire the agent, and nothing more. `named` is the #721
+        # arms, judged on the map relieving `malformed`. `baseline` is the ONE arm the name map is
+        # measured against -- the plain ON arm with no other treatment on top.
+        #
+        # `baseline` exists because #752's `on-og` arm is a plain arming too (`on` plus the rewrite),
+        # so it lands in `plain` and would otherwise be used as a second base for the malformed
+        # comparison. That comparison is one-directional -- the map must make malformed LOWER than
+        # the base -- and the rewrite changes what the lesson writer is told, not how a directive
+        # reply is parsed, so demanding `on-map` also beat `on-og` on `malformed` would red the gate
+        # on a difference this switch cannot cause. Derived from the treatment keys rather than from
+        # position or name, so a further arm added later cannot silently become a baseline.
         plain = [a for a in on_arms if arms.NAME_MAP_SWITCH not in arms.ARMS[set_name][a]]
         named = [a for a in on_arms if arms.NAME_MAP_SWITCH in arms.ARMS[set_name][a]]
+        baseline = [
+            a for a in plain
+            if arms.OUTCOME_GROUNDED_SWITCH not in arms.ARMS[set_name][a]
+        ]
+        if not baseline and named:
+            failures.append(
+                f"{set_name}: no plain ON arm to measure the name map against -- `baseline` is "
+                f"empty, so the malformed comparison below has no control"
+            )
         for arm in plain:
             if not totals[arm]["directives_applied"]:
                 failures.append(
@@ -1323,7 +1344,7 @@ def _judge(
                 )
             # The map can only move a reply out of malformed, so a lower malformed is the
             # second half of the claim; equal counts mean nothing was rewritten.
-            for base in plain:
+            for base in baseline:
                 if totals[arm]["directives_malformed"] >= totals[base]["directives_malformed"]:
                     failures.append(
                         f"arm {arm} (ON+name-map): directives_malformed "

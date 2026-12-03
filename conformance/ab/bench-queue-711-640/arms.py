@@ -186,6 +186,33 @@ THINKING_DISABLED = {"type": "disabled"}
 #: than a restatement of `applied`.
 NAME_MAP_SWITCH = "JACK_DIRECTIVE_NAME_MAP"
 
+#: #752 candidate 1: the outcome-grounded lesson rewrite, off by default
+#: (crates/jack-core/src/reasoning.rs:247 `ENV_REASONING_REWRITE_OUTCOME_GROUNDED`).
+#:
+#: This is NOT a set of its own, and the reason is structural rather than stylistic. The rewrite is
+#: reached only from `record_task_end`, which returns `Skipped(GateOff)` unless the reasoning window
+#: is on (crates/jack-core/src/reasoning.rs:1831; `is_on()` is `gate` alone, :386-388), and the
+#: driver builds the evidence block behind the same gate (crates/jack-cli/src/turn.rs:2994, :3008).
+#: `BASE_ENV` pins `JACK_REASONING_AGENT=off`, so a standalone `off`/`on` pair differing by this key
+#: ALONE would be inert in BOTH arms -- the "armed but never reachable" failure this directory
+#: exists to prevent, and the one that made two earlier A/Bs measure nothing.
+#:
+#: So it varies on top of the armed agent, exactly as #721's name map does, and its pair is
+#: `on` vs `on-og`. That also gives the brief's "same task set and attempts as the #640 arms" by
+#: construction rather than by a second table that could drift: it IS the #640 cell, so the task
+#: list, the repeat count and the endpoint are shared rather than restated.
+#:
+#: What witnesses it, and what does NOT. `"frame"` cannot read this switch: the evidence block is
+#: rendered into the REWRITE MESSAGE and sent to the model (reasoning.rs:11081), never written to
+#: the debug sink, so no counter and no sink line names it. The activation proof for the rewrite
+#: itself is the merged shipped-binary test
+#: (crates/jack-cli/tests/reasoning_task_end_write_640.rs:345 armed, :383 off), which asserts the
+#: message gains the block when the switch is set and is byte-identical when it is not. The smoke
+#: gate still earns its place for this arm by a different claim: it proves the SHARED agent arm is
+#: live (`directives_applied > 0`) on BOTH sides, which is exactly the confound that would make
+#: this pair inert twice over.
+OUTCOME_GROUNDED_SWITCH = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"
+
 #: #592: the deliverable check -- before the final answer, compare the task's EXPLICIT deliverables
 #: against the workspace and re-enter the loop ONCE naming what is missing
 #: (crates/jack-core/src/deliverable_check.rs, `DELIVERABLE_CHECK_ENV`; armed in
@@ -236,13 +263,20 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         "off": {},
         "on": {name: "1" for name in COMPANION_SWITCHES},
     },
-    # #640 reasoning-agent relaunch, three arms. `on` is the arm the earlier 9-trial A/B ran;
+    # #640 reasoning-agent relaunch, four arms. `on` is the arm the earlier 9-trial A/B ran;
     # `on-map` adds #721's name mapping on top of it, so `on` vs `on-map` holds the window, the
     # consult and the pick fixed and changes only how a named reply is parsed.
+    #
+    # `on-og` adds #752 candidate 1's outcome-grounded rewrite on top of the SAME plain ON arm, so
+    # `on` vs `on-og` holds the window, the consult, the pick and the agent fixed and changes only
+    # what the lesson writer is shown. It is a fourth arm of THIS set rather than a set of its own
+    # for the reachability reason on `OUTCOME_GROUNDED_SWITCH`: with the agent off this switch is
+    # unreachable, so a standalone pair would be inert in both arms.
     "640": {
         "off": {},
         "on": {REASONING_AGENT_SWITCH: "1"},
         "on-map": {REASONING_AGENT_SWITCH: "1", NAME_MAP_SWITCH: "1"},
+        "on-og": {REASONING_AGENT_SWITCH: "1", OUTCOME_GROUNDED_SWITCH: "1"},
     },
     # #680 step 2, two arms. The capped arm is named `cap`, not `on`, on purpose: in #711 and #640
     # `on` means "the companion / reasoning treatment is armed", and this switch is a byte budget
@@ -345,7 +379,10 @@ SET_REPEATS: dict[str, int] = {name: DIAG_REPEATS for name in DIAGNOSTIC_SETS}
 #: about the name map and everything about the window.
 PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "711": (("off", "on"),),
-    "640": (("off", "on"), ("on", "on-map")),
+    # `on-og` is checked against `on`, not against `off`, for the same reason `on-map` is: the
+    # rewrite is a treatment ON TOP OF the agent, so comparing it to the control would say nothing
+    # about the rewrite and everything about the window. `on` is the base it must be judged against.
+    "640": (("off", "on"), ("on", "on-map"), ("on", "on-og")),
     # #680 is one pair and that pair is the whole set: the capped surface against the shipped one.
     # No third arm -- a second budget would answer "which budget", a different question from "did
     # the switch reach the surface", and this queue answers only the second.
