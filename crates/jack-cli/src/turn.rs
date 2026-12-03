@@ -1982,6 +1982,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // lands), so it hands the body over here and the loop folds it in before the next turn.
     let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    // #749: the inbound rate limit every peer message passes through, in this path and in the
+    // interactive one — the same gate type and the same constants, so the policy cannot drift.
+    let peer_inbound_gate = Arc::new(std::sync::Mutex::new(
+        jack_core::session::PeerInboundGate::new(),
+    ));
     let permission = permission_mode.unwrap_or("default").to_string();
     let mut seq: u64 = 0;
 
@@ -2082,6 +2087,20 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             else {
                 return;
             };
+            // #749: the inbound limit, shared with the interactive path so the two cannot drift.
+            // It applies to EVERY peer: the transport cannot tell Jack's own runtime from the
+            // other, so it must not depend on what the sender claims to be.
+            if !jack_core::session::admit_peer_message(
+                &peer_inbound_gate,
+                std::time::SystemTime::now(),
+            ) {
+                eprintln!(
+                    "error: peer inbound limit: dropped a message from `{from}` (more than {} in {}s)",
+                    jack_core::session::PEER_INBOUND_MAX_PER_WINDOW,
+                    jack_core::session::PEER_INBOUND_WINDOW_SECS
+                );
+                return;
+            }
             match &peer_journal {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
@@ -3614,7 +3633,10 @@ async fn prepare(
     // #534: `SendMessage`'s advertised text tells the model to discover `uds:` targets with
     // `ListPeers`, so this launch path wires the runner for the tool the shared surface
     // advertises. A `-p` run binds no inbox, so it lists every live registry entry.
+    // #749: the listing covers Jack's own sessions plus the configured foreign locations; those
+    // are resolved ONCE here, at launch, so a listing never depends on ambient state read mid-turn.
     let runner = crate::peer::ListPeersRunner::new(config_home.clone())
+        .with_locations(crate::peer::peer_locations())
         .with_identity(Arc::clone(&peer_identity))
         .with_inner(Box::new(runner));
 

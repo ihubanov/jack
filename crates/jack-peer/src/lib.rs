@@ -36,16 +36,27 @@
 pub mod client;
 pub mod frame;
 pub mod inbox;
+pub mod official;
 pub mod registry;
 
-pub use client::{send, send_message, socket_path};
+pub use client::{
+    send, send_bytes_tracked, send_message, send_message_tracked, socket_path, Reply,
+    RECEIPT_TIMEOUT,
+};
 pub use frame::Frame;
 pub use inbox::{PeerInbox, SocketIdentity};
-pub use registry::{list_peers, render_list, Peer, RegistryEntry};
+pub use official::{envelope, from_mode, OfficialEnvelope, OfficialMessage, RELAY_NOTICE};
+pub use registry::{
+    clearance_of, discover, list_peers, official_registry_home, official_socket_dir,
+    parse_locations, render_list, Clearance, Peer, PeerKind, PeerLocation, RegistryEntry,
+    OFFICIAL_REGISTRY_DIR_NAMES, OFFICIAL_SOCKET_DIR_NAME, PEER_SOCKET_DIRS_KEYS,
+};
 
 /// The per-uid directory Jack binds its peer sockets under: `/tmp/jack-<uid>`. The socket is
-/// `<dir>/<pid>.sock`. Jack's own namespace (#153 class 3) — it does NOT share the upstream
-/// tool's own per-uid socket directory, so peer discovery cannot cross between the two.
+/// `<dir>/<pid>.sock`. Jack's own namespace (#153 class 3) — it does NOT share the other runtime's
+/// own per-uid socket directory, so the two runtimes bind distinct paths. Discovery still reads
+/// that runtime's registry (#749): the paths differ, the address is the entry's own
+/// `messagingSocketPath`, and the wire is the one protocol both speak.
 #[must_use]
 pub fn default_socket_dir(uid: u32) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/jack-{uid}"))

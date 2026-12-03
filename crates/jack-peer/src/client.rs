@@ -28,22 +28,38 @@ pub fn socket_path(addr: &str) -> &str {
     addr.strip_prefix("uds:").unwrap_or(addr)
 }
 
-/// Write `frame` on `stream` and read back the single reply frame.
+/// The default wait for a peer's receipt reply (#749).
+///
+/// A peer that acknowledges a `message` does so with a `receipt` **in the same read**: it answers
+/// as soon as it has seen the frame, so the reply never needs to wait. A stock session of the
+/// official runtime was observed to accept the frame and reply with **nothing** (#749 probe,
+/// fixture `peer/foreign-wire-probe.log`: no bytes in 30 s), and the pre-#749 reader had no
+/// timeout, so such a send blocked the caller forever. This bound turns "it will never answer"
+/// into a reported outcome instead of a hang.
+pub const RECEIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Write `frame` on `stream` and read back the single reply frame, giving up after
+/// [`RECEIPT_TIMEOUT`].
 ///
 /// The reply is one newline-terminated frame (`pong` for a `ping`; a `receipt` for a message or an
-/// unknown frame). Taking the `UnixStream` by value keeps the call self-contained.
+/// unknown frame). A peer that never answers yields [`io::ErrorKind::TimedOut`] — distinct from a
+/// closed connection, because "accepted and silent" is a different fact from "not there".
 #[cfg(unix)]
 pub fn exchange(stream: UnixStream, frame: &Frame) -> io::Result<Frame> {
     exchange_raw(stream, &frame.to_wire())
 }
 
-/// Write raw bytes (a pre-encoded frame line) and read back the reply frame.
+/// Write raw bytes (a pre-encoded frame line) and read back the reply frame, bounded by
+/// [`RECEIPT_TIMEOUT`] on the read.
 #[cfg(unix)]
 pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
     let mut writer = stream.try_clone()?;
     writer.write_all(bytes)?;
     writer.flush()?;
 
+    // The bound applies to the READ only: a write that the peer accepted must not be reported as
+    // a failure just because the acknowledgement did not arrive.
+    stream.set_read_timeout(Some(RECEIPT_TIMEOUT))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
@@ -54,6 +70,87 @@ pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
         ));
     }
     Frame::parse(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// What came back after a frame was written to a peer (#749).
+///
+/// Three outcomes were **observed** on this machine, and they are deliberately distinct facts:
+///
+/// - [`Reply::Frame`] — the peer answered (Jack→Jack, and a self-hosted runtime's sockets: a
+///   `{"type":"receipt","status":"delivered"}` line, or `pong` for a ping).
+/// - [`Reply::Silent`] — the peer **accepted** the bytes and sent nothing before the deadline.
+///   Observed against a stock session of the official runtime (#749 probe: no bytes in 30 s),
+///   which its own `ListPeers` description predicts ("expect no read receipt, because official
+///   sessions do not acknowledge"). Delivery is therefore **unverified**, not failed.
+/// - [`Reply::Closed`] — the peer accepted the bytes and closed without replying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// The peer's reply frame.
+    Frame(Frame),
+    /// The bytes were written; no reply arrived within [`RECEIPT_TIMEOUT`].
+    Silent,
+    /// The bytes were written; the peer closed the connection without a reply.
+    Closed,
+}
+
+/// Connect to `addr`, send a message, and report what came back — including "nothing".
+///
+/// This is [`send_message`] with the absence of a receipt preserved instead of collapsed into an
+/// error: a refusal to connect is still an `Err`, because that is a different fact again.
+pub fn send_message_tracked(
+    addr: &str,
+    from: impl Into<String>,
+    text: impl Into<String>,
+    reply_to: impl Into<String>,
+) -> io::Result<Reply> {
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(socket_path(addr))?;
+        tracked_exchange(stream, &Frame::message(from, text, reply_to))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, from, text, reply_to);
+        Err(unsupported())
+    }
+}
+
+/// Write `frame` and read its reply, mapping the two no-reply shapes to [`Reply`].
+#[cfg(unix)]
+pub fn tracked_exchange(stream: UnixStream, frame: &Frame) -> io::Result<Reply> {
+    tracked_exchange_bytes(stream, &frame.to_wire())
+}
+
+/// Write pre-encoded wire bytes and read the reply, mapping the two no-reply shapes to [`Reply`].
+///
+/// This is the seam the **official** runtime needs (#749): its envelope is not a [`Frame`], so the
+/// bytes are built by [`crate::official`] and handed over already encoded.
+#[cfg(unix)]
+pub fn tracked_exchange_bytes(stream: UnixStream, bytes: &[u8]) -> io::Result<Reply> {
+    match exchange_raw(stream, bytes) {
+        Ok(reply) => Ok(Reply::Frame(reply)),
+        Err(err)
+            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock =>
+        {
+            Ok(Reply::Silent)
+        }
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(Reply::Closed),
+        Err(err) => Err(err),
+    }
+}
+
+/// Connect to `addr`, write pre-encoded bytes, and report what came back (#749).
+pub fn send_bytes_tracked(addr: &str, bytes: &[u8]) -> io::Result<Reply> {
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(socket_path(addr))?;
+        tracked_exchange_bytes(stream, bytes)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (addr, bytes);
+        Err(unsupported())
+    }
 }
 
 /// Connect to `addr` and send a message, returning the peer's reply (expected: a `receipt`).

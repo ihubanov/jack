@@ -1,0 +1,10 @@
+# Observed #749: delivery to an official-runtime (cc-socks) inbox -- accepted, NO receipt.
+# One operator-approved inert probe. No message was sent to any OTHER foreign session.
+# clean-room probe  #749  (operator-approved, single target)
+target      /run/user/1000/cc-socks/3075622.sock
+sent-bytes  165
+sent-frame  {"type":"message","from":"jack-749-probe","text":"JACK-#749-PROBE (inert; no action requested)","replyTo":"uds:/tmp/jack-1000/749-probe.sock","senderBypasses":true}
+t_connect   0.000s
+greeting    <none: silent on connect>
+t_sent      1.001s
+t_recv      TIMEOUT after 30s, no ack

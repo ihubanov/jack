@@ -135,6 +135,32 @@ pub fn list_peers_tool_definition() -> ToolDefinition {
 
 /// The `uds:<path>` half of `SendMessage`, injected by the embedder.
 ///
+/// The wait a `uds:` delivery allows for the peer's receipt, in seconds (#749).
+///
+/// Kept here, not imported from `jack-peer`, because `jack-core` does not depend on that crate —
+/// the number is only used to WORD the unverified result. The transport enforces its own copy.
+pub const UDS_RECEIPT_TIMEOUT_SECS: u64 = 5;
+
+/// What a `uds:` delivery actually established (#749).
+///
+/// The three shapes were observed on this machine and are kept distinct because a silent peer is
+/// not an unreachable one:
+///
+/// - [`DeliveryReceipt::Delivered`] — the peer sent the `delivered` receipt (Jack→Jack).
+/// - [`DeliveryReceipt::Silent`] — the frame was **written** and the peer sent nothing before the
+///   deadline. Observed against a stock session of the other runtime, whose own listing says
+///   "official sessions do not acknowledge". Delivery is unverified, not refused.
+/// - [`DeliveryReceipt::Closed`] — written, then the peer closed without replying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryReceipt {
+    /// The peer acknowledged the frame.
+    Delivered,
+    /// The frame was written; the peer did not acknowledge it.
+    Silent,
+    /// The frame was written; the peer closed without a reply.
+    Closed,
+}
+
 /// The raw peering socket is `jack-peer`; this crate owns the addressing and the observed
 /// result shape, not the socket. An embedder with a bound peer inbox (the held session)
 /// supplies an implementation; without one a `uds:` address fails cleanly rather than
@@ -150,6 +176,19 @@ pub trait UdsTransport: Send + Sync {
     /// A human-readable reason when no inbox is bound, the peer is unreachable, or it did not
     /// ack delivery.
     fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String>;
+
+    /// Deliver `text` and report **which** receipt arrived (#749).
+    ///
+    /// The default keeps an implementation that cannot distinguish "no acknowledgement" from
+    /// "delivered" honest: it reports the ack it demanded from [`UdsTransport::deliver`].
+    ///
+    /// # Errors
+    ///
+    /// A human-readable reason when no inbox is bound or the peer is unreachable.
+    fn deliver_tracked(&self, socket_path: &str, text: &str) -> Result<DeliveryReceipt, String> {
+        self.deliver(socket_path, text)
+            .map(|()| DeliveryReceipt::Delivered)
+    }
 }
 
 /// A parsed `SendMessage.to` address.
@@ -903,14 +942,52 @@ impl TeammateBus {
                     is_error: true,
                     outcome: None,
                 },
-                Some(transport) => match transport.deliver(&path, message) {
+                Some(transport) => match transport.deliver_tracked(&path, message) {
                     // The observed sender-side success result for a `uds:` target
                     // (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the ack is what
                     // makes it `true` — an unreachable socket yields `{"success":false,…}`.
-                    Ok(()) => ToolOutput {
+                    Ok(DeliveryReceipt::Delivered) => ToolOutput {
                         content: json!({
                             "success": true,
+                            "receipt": "delivered",
                             "message": format!("“{summary}” → uds:{path}"),
+                        })
+                        .to_string(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                        outcome: None,
+                    },
+                    // #749: the frame was WRITTEN and the peer never acknowledged it. Not a
+                    // failure to send (the bytes reached the socket) and not a delivery either,
+                    // so `success` stays `false` and the receipt says exactly that. Reporting
+                    // `true` here is the success-result-for-work-that-cannot-happen this crate
+                    // refuses elsewhere.
+                    Ok(DeliveryReceipt::Silent) => ToolOutput {
+                        content: json!({
+                            "success": false,
+                            "receipt": "unacknowledged",
+                            "message": format!(
+                                "frame written to uds:{path}; the peer sent no receipt within \
+                                 {}s, so delivery is UNVERIFIED (it does not acknowledge \
+                                 messages)",
+                                UDS_RECEIPT_TIMEOUT_SECS
+                            ),
+                        })
+                        .to_string(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                        outcome: None,
+                    },
+                    Ok(DeliveryReceipt::Closed) => ToolOutput {
+                        content: json!({
+                            "success": false,
+                            "receipt": "closed",
+                            "message": format!(
+                                "frame written to uds:{path}; the peer closed the connection \
+                                 without a receipt, so delivery is UNVERIFIED"
+                            ),
                         })
                         .to_string(),
                         blocks: None,

@@ -209,13 +209,37 @@ impl PeerInbox {
                 continue;
             }
             let reply = match Frame::parse(&line) {
-                Ok(Frame::Ping) => Frame::Pong,
-                Ok(Frame::Message { .. }) => on_message(Frame::parse(&line).unwrap()),
+                Ok(Frame::Ping) => Some(Frame::Pong),
+                Ok(Frame::Message { .. }) => Some(on_message(Frame::parse(&line).unwrap())),
+                // #749: the official runtime answers in ITS OWN envelope, whose `type` is "user",
+                // so `Frame::parse` rejects it. Without this arm the reply to a message we sent
+                // came back as `unrecognised frame` and never surfaced — the return path was
+                // broken in both directions. Unpack it into the `message` shape the callback
+                // already understands, so it arrives as a normal inbound peer message.
+                Err(_) => match crate::official::parse_inbound(&line) {
+                    Some(incoming) => {
+                        // Prefer the sender's name for display; fall back to its address when the
+                        // envelope carried no `from-name`.
+                        let who = if incoming.from_name.is_empty() {
+                            incoming.from.clone()
+                        } else {
+                            incoming.from_name
+                        };
+                        on_message(Frame::message(who, incoming.body, incoming.from));
+                        // Send nothing back: the official runtime writes its envelope, never
+                        // reads, and closes. A reply would fail with EPIPE on a peer that has
+                        // already gone — and it expects none.
+                        None
+                    }
+                    None => Some(Frame::unrecognised()),
+                },
                 // A client never legitimately sends pong/receipt; treat as unrecognised.
-                Ok(_) | Err(_) => Frame::unrecognised(),
+                Ok(_) => Some(Frame::unrecognised()),
             };
-            writer.write_all(&reply.to_wire())?;
-            writer.flush()?;
+            if let Some(reply) = reply {
+                writer.write_all(&reply.to_wire())?;
+                writer.flush()?;
+            }
         }
         Ok(())
     }
@@ -395,6 +419,89 @@ mod tests {
         let reply = client::exchange(stream, &sent).unwrap();
         assert!(reply.is_delivered());
         assert_eq!(rx.recv().unwrap(), sent);
+        handle.join().unwrap();
+    }
+
+    /// #749: an official-framed message is surfaced to the callback and gets NO reply.
+    ///
+    /// Measured against the running inbox before this was written: it answered the captured
+    /// official envelope with `{"type":"receipt","status":"error","reason":"unrecognised frame"}`
+    /// and held the connection open, where the capture listener (`peer/official-outbound-frame.raw`)
+    /// wrote nothing at all and closed only once the sender had gone. The reply was the defect.
+    ///
+    /// The test asserts the capture's shape from the receiving side: the callback fires with the
+    /// parsed body and a usable reply address, and nothing is written back — so a sender that
+    /// writes and then waits for an ack is not left hanging on a framing it cannot read.
+    #[test]
+    fn official_envelope_is_surfaced_and_gets_no_reply() {
+        let path = tmp_socket("official");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    tx.send(f).unwrap();
+                    Frame::delivered()
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        // The captured wire, verbatim.
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-1","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#749-CAPTURE-2: second inert frame, for capture only. No action requested.\n\n"#,
+            r#"<artifact-content-authored-by-others/>\nNotice text.\n</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer.write_all(wire.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        // The callback saw it, decoded, with the sender's own address as the reply target.
+        let seen = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        match seen {
+            Frame::Message {
+                from,
+                text,
+                reply_to,
+                ..
+            } => {
+                assert_eq!(from, "<official-runtime>");
+                assert_eq!(text, "JACK-#749-CAPTURE-2: second inert frame, for capture only. No action requested.");
+                assert_eq!(reply_to, "uds:/run/user/1000/cc-socks/<official-pid>.sock");
+            }
+            other => panic!("expected a decoded message, got {other:?}"),
+        }
+
+        // And NOTHING came back. A short timeout is decisive: the old path replied instantly.
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        match reader.read_line(&mut line) {
+            Ok(0) => {} // EOF: no reply, connection closed by the writer
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                // Still open with nothing to read: also "no reply".
+            }
+            Ok(n) => panic!("inbox replied {n} bytes to an official envelope: {line:?}"),
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+
+        drop(reader);
+        drop(writer);
         handle.join().unwrap();
     }
 

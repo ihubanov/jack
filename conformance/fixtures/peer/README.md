@@ -14,6 +14,7 @@ reading the session registry + peering export-log + team inbox — no reference 
 | `sendmessage-routing.json` | `SendMessage`/`ListPeers` behaviour: routes to a teammate `@name` inbox, NOT the raw UDS |
 | `team-inbox.json` | The file-based teammate inbox: `<config-home>/teams/<team>/inboxes/<name>.json` + message shape |
 | `export-log-shape.json` | The `peering/export-log.jsonl` message model (from/to/toKind/preview/digest/bytes/redactions/at/cwd) |
+| `foreign-wire-probe.log` | #749: one operator-approved inert delivery probe to an official-runtime (`cc-socks`) inbox — the bytes were accepted and **no receipt came back** at any point. No message was sent to any other foreign session |
 
 ## Note on capture
 
