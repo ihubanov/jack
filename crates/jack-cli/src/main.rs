@@ -623,6 +623,13 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
+    // #780 test surface: several calls over ONE tool set, so a read-then-edit session is
+    // observable end to end. `--invoke-tool` builds a fresh set per process, which makes the
+    // shared session ledger unobservable across two calls.
+    /// Run a JSON script of `[{"name":…,"input":…}]` calls over one tool set.
+    #[arg(long = "invoke-tool-script", value_name = "file", hide = true)]
+    invoke_tool_script: Option<PathBuf>,
+
     // #364: end a `--invoke-tool` run the way a real turn ends — commit what the tool staged.
     // Without this, `--invoke-tool remember_fact` only STAGES (the production config is
     // stage-at-call, commit-at-verified-turn-end), and the record dies with the process, so a
@@ -2111,6 +2118,10 @@ async fn run(cli: Cli) -> ExitCode {
         .await;
     }
 
+    if let Some(script) = cli.invoke_tool_script.clone() {
+        return invoke_tool_script(&script, &cli.add_dir).await;
+    }
+
     // #626: one idle-tick pass, printing what came due — the off-terminal half of the gate. Exit 0
     // whether or not anything fired (an idle pass is not a failure); only a store fault is 1.
     if cli.fire_schedules {
@@ -2809,6 +2820,84 @@ async fn invoke_tool(
     };
     println!("{out}");
     code
+}
+
+/// #780: run several tool calls over ONE tool set and print one JSON array of their outcomes.
+///
+/// The reason this exists at all is the read-before-write ledger: `Read` records into a set that
+/// lives on the tools themselves, and `--invoke-tool` builds a fresh set per process, so a
+/// read-then-edit session is unobservable from a test as two invocations (the second always sees an
+/// empty ledger). Here both calls share the set.
+///
+/// The script is `[{"name": "Read", "input": {...}}, …]`, run in ARRAY ORDER — the order is the
+/// subject (`a read recorded after the edit that checks it is no use`), so it is never reordered.
+/// A call that fails does not stop the script: the point is to see what the next call does.
+async fn invoke_tool_script(script: &std::path::Path, add_dir: &[PathBuf]) -> ExitCode {
+    let raw = match std::fs::read_to_string(script) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!("error: --invoke-tool-script {}: {err}", script.display());
+            return ExitCode::from(2);
+        }
+    };
+    let calls: Vec<Value> = match serde_json::from_str(&raw) {
+        Ok(calls) => calls,
+        Err(err) => {
+            eprintln!("error: --invoke-tool-script is not a JSON array of calls: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let set = jack_tools::default_set();
+    let ctx = ToolContext {
+        workspace_root: cwd.clone(),
+        cwd,
+        call_id: "invoke-tool-script".into(),
+        allowed_roots: add_dir.to_vec(),
+        output: None,
+        background: None,
+        interviewer: None,
+        cancelled: None,
+        scratch_tmpdir: None,
+    };
+    // `run` is ALREADY inside the process runtime (#396 builds it by hand), so this drives the
+    // tools directly instead of nesting a second `block_on` — which panics outright.
+    let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+    for call in &calls {
+        let Some(name) = call.get("name").and_then(Value::as_str) else {
+            eprintln!("error: --invoke-tool-script call without a `name`: {call}");
+            return ExitCode::from(2);
+        };
+        let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
+        let Some(tool) = set.get(name) else {
+            results.push(json!({ "tool": name, "status": "error",
+                                 "content": format!("No such tool available: {name}"),
+                                 "data": Value::Null }));
+            continue;
+        };
+        let (status, content, data) = match tool.call(input, &ctx).await {
+            Outcome::Ok { content, data } => ("ok", content, data),
+            Outcome::Error { message } => (
+                "error",
+                message.clone(),
+                Some(Value::String(format!(
+                    "Error: {}",
+                    unwrap_tool_use_error(&message)
+                ))),
+            ),
+            Outcome::Denied { reason } => (
+                "denied",
+                reason.clone(),
+                Some(Value::String(format!(
+                    "Error: {}",
+                    unwrap_tool_use_error(&reason)
+                ))),
+            ),
+        };
+        results.push(json!({ "tool": name, "status": status, "content": content, "data": data }));
+    }
+    println!("{}", Value::Array(results));
+    ExitCode::SUCCESS
 }
 
 /// Jack's own recall surface (#103): drive a SAGE recall through the SAGE client and print the
