@@ -353,6 +353,39 @@ impl SessionStore {
         }
     }
 
+    /// The one operator-facing sentence for a session this process could not open because someone
+    /// else holds it (#753).
+    ///
+    /// Every open site answers the SAME question — "why can't I get in, and what do I do?" — so the
+    /// wording lives here rather than at each `resume` call. Before this, the launch path
+    /// (`jack --resume <id>`) printed the bare `io::Error` text, which named no pid and offered no
+    /// way out; only the in-session switch had the good message.
+    ///
+    /// Names the session the way a picker row does — its recorded `/rename` title, else the short
+    /// id — because a full uuid is unreadable in a one-line notice. The holder is named when the
+    /// lock file knows it: "in use" with no pid leaves the operator unable to tell their own other
+    /// window from a stranded process. Both actions that actually resolve it are offered, and
+    /// `fork` is among them because continuing in a copy is often what was wanted anyway.
+    #[must_use]
+    pub fn refused_message(&self, id: &str) -> String {
+        let shown = self
+            .read_custom_title(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| id.get(..8).unwrap_or(id).to_string());
+        let detail = self.holder_of(id).map_or_else(
+            || "is open in another process".to_string(),
+            |holder| {
+                format!(
+                    "is open in pid {} (started {})",
+                    holder.pid,
+                    holder.since_hhmm()
+                )
+            },
+        );
+        format!("\"{shown}\" {detail}; attach to that window, or fork to continue in a copy")
+    }
+
     /// `<config-home>/projects/<slug>/<id>.reports.ndjson` — this session's durable
     /// **finished-report log** (#383): one JSON record per background child that completed, so a
     /// report deposited before the process died is still readable when the session resumes.

@@ -2195,6 +2195,9 @@ pub async fn run_interactive(
     // downstream already reads it per turn (`session.as_ref()` at the journal seam below), so the
     // rebinding takes effect on the next turn with no other wiring.
     let mut session: Option<Arc<Mutex<Session>>> = if plan.persist {
+        // The session being opened, which is the one a refusal has to name: the parent on a
+        // resume/fork, the new id on a create.
+        let opening = plan.resume_from.as_deref().unwrap_or(&plan.id);
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
             Some(parent) => store.resume(parent),
@@ -2202,6 +2205,12 @@ pub async fn run_interactive(
         };
         match opened {
             Ok(session) => Some(Arc::new(Mutex::new(session))),
+            // #753: a session open elsewhere is not a generic I/O failure — say who holds it and
+            // what to do, rather than the bare error text.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                eprintln!("error: {}", store.refused_message(opening));
+                return ExitCode::from(1);
+            }
             Err(err) => {
                 eprintln!("error: session: {err}");
                 return ExitCode::from(1);
@@ -4972,32 +4981,13 @@ async fn resume_into<U: Ui>(
 ) -> Option<(Arc<Mutex<Session>>, Vec<Message>)> {
     let opened = match store.resume(id) {
         Ok(session) => session,
-        // #753: the store's per-session lock refused. Name the HOLDER when the lock file knows it,
-        // because "in use" without a pid leaves the operator with nothing to act on — they cannot
-        // tell their own other window from a stranded process. The suggestion is the two actions
-        // that actually resolve it, and `fork` is offered because switching into a copy is often
-        // what they wanted anyway.
+        // #753: the store's per-session lock refused. The wording is the store's, so a launch
+        // refusal and an in-session switch refusal cannot drift apart: it names the holder when
+        // the lock file knows it, and offers both actions that resolve it.
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            let who = store
-                .holder_of(id)
-                .map(|holder| format!("pid {} (started {})", holder.pid, holder.since_hhmm()));
-            // Name the session the way the picker row does: its recorded title, else the short
-            // id. Read straight from the store so a title set by `/rename` is what the operator
-            // recognises, and fall back to the short id when nothing named it.
-            let shown = store
-                .read_custom_title(id)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| short_id(id).to_string());
-            let detail = who.map_or_else(
-                || "is open in another process".to_string(),
-                |who| format!("is open in {who}"),
-            );
             ui.emit(UiEvent::Notice {
                 level: jack_tui::NoticeLevel::Warn,
-                message: format!(
-                    "\"{shown}\" {detail}; attach to that window, or fork to continue in a copy"
-                ),
+                message: store.refused_message(id),
             })
             .await;
             return None;
