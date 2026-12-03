@@ -1311,18 +1311,19 @@ def _judge(
         # arms, judged on the map relieving `malformed`. `baseline` is the ONE arm the name map is
         # measured against -- the plain ON arm with no other treatment on top.
         #
-        # `baseline` exists because #752's `on-og` arm is a plain arming too (`on` plus the rewrite),
-        # so it lands in `plain` and would otherwise be used as a second base for the malformed
-        # comparison. That comparison is one-directional -- the map must make malformed LOWER than
-        # the base -- and the rewrite changes what the lesson writer is told, not how a directive
-        # reply is parsed, so demanding `on-map` also beat `on-og` on `malformed` would red the gate
-        # on a difference this switch cannot cause. Derived from the treatment keys rather than from
+        # `baseline` exists because #752's `on-og` and `on-cf` arms are plain armings too (`on` plus
+        # one switch), so they land in `plain` and would otherwise be used as extra bases for the
+        # malformed comparison. That comparison is one-directional -- the map must make malformed
+        # LOWER than the base -- and neither #752 switch changes how a directive reply is parsed, so
+        # demanding `on-map` also beat `on-og` or `on-cf` on `malformed` would red the gate on a
+        # difference neither switch can cause. Derived from the treatment keys rather than from
         # position or name, so a further arm added later cannot silently become a baseline.
         plain = [a for a in on_arms if arms.NAME_MAP_SWITCH not in arms.ARMS[set_name][a]]
         named = [a for a in on_arms if arms.NAME_MAP_SWITCH in arms.ARMS[set_name][a]]
         baseline = [
             a for a in plain
             if arms.OUTCOME_GROUNDED_SWITCH not in arms.ARMS[set_name][a]
+            and arms.COUNT_FILL_SWITCH not in arms.ARMS[set_name][a]
         ]
         if not baseline and named:
             failures.append(

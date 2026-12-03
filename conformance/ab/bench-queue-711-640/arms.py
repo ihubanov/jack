@@ -213,6 +213,31 @@ NAME_MAP_SWITCH = "JACK_DIRECTIVE_NAME_MAP"
 #: this pair inert twice over.
 OUTCOME_GROUNDED_SWITCH = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"
 
+#: #752 candidate 2: the code-side count fill, off by default
+#: (crates/jack-core/src/reasoning.rs:266 `ENV_REASONING_REWRITE_COUNT_FILL`).
+#:
+#: It varies on top of the armed agent for the SAME structural reason
+#: `OUTCOME_GROUNDED_SWITCH` does, and its pair is `on` vs `on-cf`: the fill is applied inside
+#: `record_task_lessons` to a set the writer has already had accepted, and that function returns
+#: `Skipped(GateOff)` unless the reasoning window is on. With `BASE_ENV` pinning
+#: `JACK_REASONING_AGENT=off`, a standalone `off`/`on` pair differing by this key ALONE would be
+#: inert in BOTH arms -- the "armed but never reachable" failure this directory exists to prevent.
+#:
+#: What witnesses it, and what does NOT. The fill's own debug-sink line is the witness: on,
+#: `apply_count_fill` writes `#752 count fill: <kind>=taken:..,blocked:..,worked:..,rate:../..,
+#: next_failed:.. ... filled=<kinds>|none` (crates/jack-core/src/reasoning.rs, the
+#: `jack_provider::debug::log` at the end of `apply_count_fill`); off, that function is never
+#: reached, so no such line can appear. The adapter already passes
+#: `--debug-file /logs/agent/jack-debug.log` on EVERY arm, so the queue collects it with no extra
+#: flag. A terminal-frame counter cannot see this switch: the fill changes what is STORED, and the
+#: frame counts directives as they are consulted in the same run that writes them.
+#:
+#: The activation proof that the switch reaches the fill in a real process is the shipped-binary
+#: test `crates/jack-cli/tests/reasoning_count_fill_752.rs` (armed: the line appears; off: it does
+#: not). The smoke gate earns its place for this arm by the same different claim as `on-og`'s: it
+#: proves the SHARED agent arm is live (`directives_applied > 0`) on both sides.
+COUNT_FILL_SWITCH = "JACK_REASONING_REWRITE_COUNT_FILL"
+
 #: #592: the deliverable check -- before the final answer, compare the task's EXPLICIT deliverables
 #: against the workspace and re-enter the loop ONCE naming what is missing
 #: (crates/jack-core/src/deliverable_check.rs, `DELIVERABLE_CHECK_ENV`; armed in
@@ -272,11 +297,20 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
     # what the lesson writer is shown. It is a fourth arm of THIS set rather than a set of its own
     # for the reachability reason on `OUTCOME_GROUNDED_SWITCH`: with the agent off this switch is
     # unreachable, so a standalone pair would be inert in both arms.
+    #
+    # `on-cf` adds #752 candidate 2's code-side count fill on top of the SAME plain ON arm, so
+    # `on` vs `on-cf` holds the window, the consult, the pick, the agent AND the writer's own view
+    # fixed and changes only whether code appends a `PREFER` after the writer's accepted set. That
+    # is a different question from `on-og`'s and the two are deliberately NOT folded into one arm:
+    # `on-og` changes what the writer is SHOWN, `on-cf` changes what is STORED afterwards, and an
+    # arm carrying both could not say which produced a movement. It is a fifth arm of this set for
+    # the same reachability reason.
     "640": {
         "off": {},
         "on": {REASONING_AGENT_SWITCH: "1"},
         "on-map": {REASONING_AGENT_SWITCH: "1", NAME_MAP_SWITCH: "1"},
         "on-og": {REASONING_AGENT_SWITCH: "1", OUTCOME_GROUNDED_SWITCH: "1"},
+        "on-cf": {REASONING_AGENT_SWITCH: "1", COUNT_FILL_SWITCH: "1"},
     },
     # #680 step 2, two arms. The capped arm is named `cap`, not `on`, on purpose: in #711 and #640
     # `on` means "the companion / reasoning treatment is armed", and this switch is a byte budget
@@ -382,7 +416,12 @@ PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     # `on-og` is checked against `on`, not against `off`, for the same reason `on-map` is: the
     # rewrite is a treatment ON TOP OF the agent, so comparing it to the control would say nothing
     # about the rewrite and everything about the window. `on` is the base it must be judged against.
-    "640": (("off", "on"), ("on", "on-map"), ("on", "on-og")),
+    #
+    # `on-cf` is checked against `on` for the same reason, and NOT against `on-og`: the fill runs
+    # after the writer's accepted set, so `on` is the arm it must be read against (the shipped
+    # writer, no fill). Comparing the two #752 candidates to each other would measure which
+    # mechanism is stronger, a different question from whether either beats the shipped writer.
+    "640": (("off", "on"), ("on", "on-map"), ("on", "on-og"), ("on", "on-cf")),
     # #680 is one pair and that pair is the whole set: the capped surface against the shipped one.
     # No third arm -- a second budget would answer "which budget", a different question from "did
     # the switch reach the surface", and this queue answers only the second.

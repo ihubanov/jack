@@ -246,6 +246,24 @@ pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
 /// say, so an armed run renders no block rather than inventing an empty one.
 pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED";
 
+/// #752 candidate 2: the **code-side count fill**. Default **off**, and shipped that way.
+///
+/// #752's defect is the writer, not the mechanism. The writer refuses to write a `PREFER` for a kind
+/// that worked only a couple of times, because its own prompt calls that "thin evidence", so a DO
+/// that the counts already support is simply never written. The peer solved this by emitting the
+/// lesson in **code** from counts it already holds. This is that fill for Jack, and it runs AFTER
+/// the writer's accepted output.
+///
+/// Off, the accepted set is stored byte for byte as the writer returned it. On, code appends one
+/// `PREFER <kind>` lesson for each kind that was **taken at least twice** and that **landed at least
+/// half the time**, unless the writer already wrote a `PREFER` naming that kind. Nothing is removed,
+/// reordered or reworded: the fill only ever adds.
+///
+/// The counts are read off [`RewriteInput::choices`] — the window the writer was actually shown —
+/// and are **not** a run total: [`REWRITE_CONTEXT_CHOICES`] keeps only the last sixty choices, so a
+/// longer run's early steps are invisible here. See [`count_fill_tallies`].
+pub const ENV_REASONING_REWRITE_COUNT_FILL: &str = "JACK_REASONING_REWRITE_COUNT_FILL";
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -312,6 +330,12 @@ pub struct ReasoningSettings {
     /// It changes what the writer is **shown**, not when it runs or what is adopted, so it is
     /// independent of every other switch here and can be A/B'd on its own.
     pub outcome_grounded_rewrite: bool,
+    /// #752 candidate 2: append a code-derived `PREFER <kind>` for every kind the counts support
+    /// ([`ENV_REASONING_REWRITE_COUNT_FILL`]). Off by default.
+    ///
+    /// It changes what is **stored**, not what the writer is shown, so it is independent of
+    /// `outcome_grounded_rewrite` above and can be A/B'd on its own.
+    pub count_fill_rewrite: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -327,6 +351,7 @@ impl Default for ReasoningSettings {
             inert_decision_call: false,
             directive_name_map: false,
             outcome_grounded_rewrite: false,
+            count_fill_rewrite: false,
         }
     }
 }
@@ -372,6 +397,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_REWRITE_OUTCOME_GROUNDED) {
             settings.outcome_grounded_rewrite = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_REWRITE_COUNT_FILL) {
+            settings.count_fill_rewrite = truthy(&value);
         }
         settings
     }
@@ -619,6 +647,13 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         // (§7.4.1, S1). Treating `declare-done` as completing would make the most valuable lesson
         // in the done-or-continue domain inexpressible.
         completing_kind: None,
+        // #752 candidate 2's give-up mirror reads this. `None` HERE and set per domain below,
+        // because the word is the domain's own: the recovery ladder's give-up kind is `stop` while
+        // done-or-continue's is `declare-done`, and a shared default would put one domain's word in
+        // the other's set. A domain that leaves it `None` never gets a code-derived give-up
+        // directive, which is also the right answer for the maze, whose four kinds are all ways of
+        // moving.
+        give_up_kind: None,
         decides: Decides::DecisionCall,
         // Jack hands a no-directive choice back to today's path: a short decision call instead
         // would replace a code decision the domain already makes, invalidating the A/B (§8.1, N1).
@@ -728,6 +763,14 @@ pub const RECOVERY_DOMAIN_ID: &str = "recovery";
 /// them without inventing a vocabulary.
 pub const RECOVERY_KINDS: [&str; 4] = ["retry", "narrow", "change-approach", "stop"];
 
+/// The recovery ladder's **give-up** kind (#752): the alternative that abandons the failed step
+/// rather than working it a different way.
+///
+/// Named as its own constant because the code-side count fill's give-up mirror has to know which
+/// kind "give up" is, and the spec's closed list above carries it only as a member. A literal
+/// `"stop"` at the fill's call site would be a second statement of the same word.
+pub const RECOVERY_STOP_KIND: &str = "stop";
+
 /// The option labels, in order. [`Choice::validate`] requires `A`, `B`, `C`, `D` in order, so this is
 /// also the option order the per-option match rule depends on.
 pub const RECOVERY_LABELS: [&str; 4] = ["A", "B", "C", "D"];
@@ -766,7 +809,12 @@ pub const RECOVERY_FAILURE_CHARS: usize = 60;
 /// query prefix come from the one place that already gets them right for every Jack domain.
 #[must_use]
 pub fn recovery_spec() -> DomainSpec {
-    jack_domain_spec(RECOVERY_NOUN, &RECOVERY_KINDS, RECOVERY_DOMAIN_ID)
+    let mut spec = jack_domain_spec(RECOVERY_NOUN, &RECOVERY_KINDS, RECOVERY_DOMAIN_ID);
+    // #752: the recovery ladder's give-up kind, named for the count fill's give-up mirror. Set here
+    // rather than in `jack_domain_spec` because the word is the domain's: done-or-continue's is
+    // `declare-done`, and a shared default would put `stop` in that domain's set.
+    spec.give_up_kind = Some(RECOVERY_STOP_KIND.to_string());
+    spec
 }
 
 /// The recovery domain's [`DomainSpec`] with the two call ceilings supplied by the caller (#640).
@@ -1302,6 +1350,10 @@ pub fn done_or_continue_spec() -> DomainSpec {
     // AND lifts the chosen `stopped-unproven` above `stalled-out`, so no ending reachable merely by
     // refusing to stop outranks a chosen stop; see [`DONE_OR_CONTINUE_OUTCOME_RANK`].
     spec.outcome_rank = DONE_OR_CONTINUE_OUTCOME_RANK.to_vec();
+    // #752: this domain's give-up kind is `declare-done`, NOT the recovery ladder's `stop`. Set
+    // through the field so the code-side fill's give-up mirror names the right word — the whole
+    // reason the field exists rather than a constant.
+    spec.give_up_kind = Some(DONE_OR_CONTINUE_DECLARE_DONE.to_string());
     spec
 }
 
@@ -1827,6 +1879,7 @@ impl ReasoningWindow {
         wasted: String,
         choices: Vec<ChoiceLine>,
         evidence: Option<AttemptEvidence>,
+        progressed: Option<Vec<(u64, bool)>>,
     ) -> LessonWrite {
         if !self.settings.is_on() {
             return LessonWrite::Skipped(LessonSkip::GateOff);
@@ -1843,7 +1896,10 @@ impl ReasoningWindow {
         let input = RewriteInput::new(choices, final_state, ranked, wasted, self.live_lessons())
             // #752 candidate 1: attached only when the caller built one, which it does only with
             // its switch on. A `None` here is a rewrite that sees exactly what it saw before.
-            .with_evidence(evidence);
+            .with_evidence(evidence)
+            // #752 candidate 2: the per-step witnesses the code-side fill totals. Never rendered,
+            // so a `None` here changes no byte of the message the writer is shown.
+            .with_progressed(progressed);
         record_task_lessons(
             self.provider.as_ref(),
             &self.model,
@@ -4548,6 +4604,10 @@ pub fn maze_domain_spec() -> DomainSpec {
             latency: LatencyBound::None,
         },
         completing_kind: Some(MAZE_COMPLETING_KIND.to_string()),
+        // #752: the maze has no give-up kind. Its four kinds are all ways of moving, so a
+        // code-derived "give up here" directive would name an alternative the domain does not have
+        // (§9.8's `stop` is the recovery ladder's, not the maze's).
+        give_up_kind: None,
         decides: Decides::DecisionCall,
         // PROTOCOL.md:100: the tested CONTROL arm was this call with `(none)` as the instructions,
         // so the no-directive case must still make the call.
@@ -9707,6 +9767,275 @@ pub fn lesson_write_permission(
     Ok(())
 }
 
+/// One kind's counts for the #752 code-side fill.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CountFillTally {
+    /// How many times an option of this kind was TAKEN and its outcome witnessed.
+    taken: u64,
+    /// How many of those did not land. [`count_fill_worked`] is `taken - blocked`.
+    blocked: u64,
+    /// How many landed but whose very next step was blocked.
+    ///
+    /// Counted and logged, deliberately **not** in the threshold: the peer harness counts
+    /// `worked = taken - blocked`, so adding this term here would make our rate stricter than
+    /// theirs and fill fewer directives, and the two experiments would stop being comparable. It
+    /// is kept visible so the stricter reading stays available for later analysis.
+    next_failed: u64,
+}
+
+/// The `worked` count for one kind: `taken - blocked`, with **no** `next_failed` term.
+///
+/// This is the operator's count, not [`TrackRecord`]'s: the record keeps `next_failed` beside
+/// `blocked` because it is describing an attempt to the writer, while the fill is deciding whether
+/// to write a directive and has to agree with the peer harness about what "worked" means.
+fn count_fill_worked(tally: &CountFillTally) -> u64 {
+    tally.taken.saturating_sub(tally.blocked)
+}
+
+/// Whether `worked / taken >= 1/2`, in integer arithmetic.
+///
+/// Integer and not a float comparison, so the boundary is exact and the same on every platform: a
+/// rate that is decided by `0.5 >= 0.5` in binary floating point is a write that can flip with the
+/// compiler's rounding.
+fn count_fill_rate_holds(worked: u64, taken: u64) -> bool {
+    taken > 0 && worked.saturating_mul(2) >= taken
+}
+
+/// The tally for `kind`, creating it on first sight so the vector order is first-seen order.
+fn count_fill_tally_for<'a>(
+    tallies: &'a mut Vec<(String, CountFillTally)>,
+    kind: &str,
+) -> &'a mut CountFillTally {
+    let index = match tallies.iter().position(|(seen, _)| seen == kind) {
+        Some(index) => index,
+        None => {
+            tallies.push((kind.to_string(), CountFillTally::default()));
+            tallies.len() - 1
+        }
+    };
+    &mut tallies[index].1
+}
+
+/// Count every witnessed step of the rewrite window, one tally per taken kind (#752 candidate 2).
+///
+/// A step is counted only when **both** halves are known: the kind of the option that was taken
+/// (a join from `pick`, the label, against `options`) and the journal's own verdict for that step
+/// (`progressed`, joined by `seq`). A step missing either half is excluded from the numerator AND
+/// the denominator — an unresolvable kind is not evidence of failure, and counting it as blocked
+/// would let the fill's rate fall on steps it knows nothing about.
+///
+/// The verdict is the `choice_outcome` witness rather than [`ChoiceLine::result`]: the journal
+/// writes one `progressed` bit per resolved choice unconditionally, while `result` is free text the
+/// production path never fills, so reading it would tally nothing at all.
+///
+/// Counts are over the **window** the writer was shown, not the run: [`RewriteInput::new`] keeps
+/// only the last [`REWRITE_CONTEXT_CHOICES`] choices, so a longer run's early steps are invisible
+/// here and a kind's rate is the visible window's.
+fn count_fill_tallies(input: &RewriteInput) -> Vec<(String, CountFillTally)> {
+    let Some(progressed) = input.progressed.as_deref() else {
+        return Vec::new();
+    };
+    // `(kind, was_blocked)` per witnessed step, in window order, so the `next_failed` rule below
+    // can look at the step after each one.
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    for line in &input.choices {
+        let Some(kind) = line.pick.as_deref().and_then(|label| {
+            line.options
+                .iter()
+                .find(|option| option.label == label)
+                .and_then(|option| option.kind.clone())
+        }) else {
+            continue;
+        };
+        let Some((_, ok)) = progressed.iter().find(|(seq, _)| *seq == line.seq) else {
+            continue;
+        };
+        rows.push((kind, !*ok));
+    }
+    let mut tallies: Vec<(String, CountFillTally)> = Vec::new();
+    for (index, (kind, blocked)) in rows.iter().enumerate() {
+        let tally = count_fill_tally_for(&mut tallies, kind);
+        tally.taken += 1;
+        if *blocked {
+            tally.blocked += 1;
+        } else if rows.get(index + 1).is_some_and(|(_, next)| *next) {
+            // A step you GOT THROUGH whose very next action was blocked — the same rule and the
+            // same exclusion as `TrackRecord::add_attempt`, so the two never disagree about it.
+            tally.next_failed += 1;
+        }
+    }
+    tallies
+}
+
+/// Append the code-derived `PREFER` lessons the counts support (#752 candidate 2).
+///
+/// The fill #752 asks for: the writer declines to write a directive for a kind that worked only a
+/// couple of times, because its prompt calls that thin evidence, so code emits it from counts it
+/// already holds. Applied to the set the writer **already had accepted**, and it only ever ADDS:
+/// nothing is dropped, reordered or reworded.
+///
+/// A kind earns a directive when it was **taken at least twice**, it **worked at least twice**, its
+/// [`count_fill_worked`]` / taken` is **at least half**, it is one of the domain's closed kinds, and
+/// the accepted set holds no lesson already declaring `prefer` on it. The set is never grown past
+/// [`DomainSpec::lessons_per_set`], which is the cap the store truncates to anyway.
+///
+/// ## `next_failed` is counted, and deliberately not a floor
+///
+/// [`CountFillTally::next_failed`] is a third kind of failure — a step you got through whose very
+/// next action was blocked — and it is **not** subtracted from `worked`, because the peer's harness
+/// counts `worked = taken - blocked` and a stricter count here would fill fewer directives, so the
+/// two experiments would stop being comparable. It is computed and written to the debug line so the
+/// stricter reading stays available.
+///
+/// ## The give-up mirror
+///
+/// The peer's harness also fills the **give-up** directive, and on a rule of its own: emit it only
+/// when every NON-give-up kind was tried in the window and none of them ever worked. The same rule
+/// is applied here, through [`DomainSpec::give_up_kind`] so the word stays the domain's own
+/// (`stop` in the recovery ladder, `declare-done` in done-or-continue). A domain that names no
+/// give-up kind never gets one — the maze's four kinds are all ways of moving, and a code-derived
+/// "give up" there would name an alternative it does not have.
+///
+/// The mirror ignores the give-up kind's own counts: the claim is "everything else was tried and
+/// failed", which is what makes giving up the only untried-poorly option left.
+fn apply_count_fill(
+    domain: &DomainSpec,
+    input: &RewriteInput,
+    mut lessons: Vec<Lesson>,
+) -> Vec<Lesson> {
+    let tallies = count_fill_tallies(input);
+    let mut filled: Vec<&str> = Vec::new();
+    let mut log = String::from("#752 count fill:");
+    for (kind, tally) in &tallies {
+        let worked = count_fill_worked(tally);
+        // The whole tally is logged whether or not it earns a directive: the debug line is what a
+        // later analysis reads the stricter `next_failed` term out of.
+        log.push_str(&format!(
+            " {kind}=taken:{},blocked:{},worked:{worked},rate:{worked}/{},next_failed:{}",
+            tally.taken, tally.blocked, tally.taken, tally.next_failed
+        ));
+        // Three floors, and the middle one is the one worth arguing about. `taken >= 2` is the
+        // operator's wording ("taken at least twice"); `rate >= 1/2` is theirs too; `worked >= 2`
+        // is what makes "worked once" a NO rather than a 50% rate that passes — the peer's rule
+        // and the measured case, and the reason the two experiments stay comparable. It also makes
+        // `taken >= 2` redundant (worked <= taken), kept explicit so the two floors read as two.
+        if tally.taken < 2 || worked < 2 || !count_fill_rate_holds(worked, tally.taken) {
+            continue;
+        }
+        // A kind the domain does not declare would be loaded as a lesson no check can match; the
+        // producer should never assign one, so this refuses rather than trusting it.
+        if !domain.kinds.iter().any(|known| known == kind) {
+            continue;
+        }
+        // The writer already said this; a second lesson saying it again would spend a slot on it.
+        if lessons
+            .iter()
+            .any(|lesson| lesson.prefer.as_deref() == Some(kind.as_str()))
+        {
+            continue;
+        }
+        if lessons.len() >= domain.lessons_per_set {
+            continue;
+        }
+        let index = lessons.len();
+        // The instruction is deliberately COUNT-FREE. [`Lesson::text_key`] is the instruction
+        // alone, so a wording that quoted the numbers would make "worked 2 of 2" and "worked 3 of
+        // 4" two lessons saying the same thing, and a second failed task would duplicate the
+        // directive instead of collapsing onto it. The counts go to the debug line, not the text.
+        lessons.push(Lesson {
+            id: format!("l{index}"),
+            cue: format!("when {kind} is one of the options"),
+            instruction: format!("PREFER {kind}: it worked at least half the times it was taken"),
+            prefer: Some(kind.clone()),
+            avoid: None,
+            stored_rank: u32::try_from(index).unwrap_or(u32::MAX),
+        });
+        filled.push(kind.as_str());
+    }
+    // The give-up mirror, after the per-kind pass so a kind that earned a normal directive is not
+    // also treated as "never worked" by a rule read in the wrong order.
+    if let Some((give_up, why)) = count_fill_give_up(domain, &tallies) {
+        if lessons.len() < domain.lessons_per_set
+            && !lessons
+                .iter()
+                .any(|lesson| lesson.prefer.as_deref() == Some(give_up))
+        {
+            let index = lessons.len();
+            lessons.push(Lesson {
+                id: format!("l{index}"),
+                cue: format!("when {give_up} is one of the options"),
+                instruction: format!(
+                    "PREFER {give_up}: nothing else in this situation has worked"
+                ),
+                prefer: Some(give_up.to_string()),
+                avoid: None,
+                stored_rank: u32::try_from(index).unwrap_or(u32::MAX),
+            });
+            filled.push(give_up);
+        }
+        log.push_str(&format!(" give_up={give_up}({why})"));
+    }
+    if tallies.is_empty() {
+        log.push_str(" no witnessed steps");
+    }
+    log.push_str(if filled.is_empty() {
+        " filled=none"
+    } else {
+        " filled="
+    });
+    if !filled.is_empty() {
+        log.push_str(&filled.join(","));
+    }
+    jack_provider::debug::log(&log);
+    lessons
+}
+
+/// Whether the **give-up mirror** fires, and why (#752 addendum).
+///
+/// The peer's rule: the give-up directive is filled only when **every non-give-up kind was tried**
+/// in the window and **none of them ever worked**. Returns the domain's give-up kind and a
+/// one-word reason for the debug line.
+///
+/// `None` in three ordinary cases, each of which must NOT produce a give-up directive:
+///
+/// * the domain declares no give-up kind ([`DomainSpec::give_up_kind`] is `None`) — the maze;
+/// * the give-up kind is not one of the domain's closed kinds, which would be a domain bug;
+/// * some non-give-up kind was never taken, so "everything else failed" is not yet known to be
+///   true. An untried kind is not a failed one, which is the whole reason this is a mirror of the
+///   direct rule rather than a second copy of it.
+fn count_fill_give_up<'a>(
+    domain: &'a DomainSpec,
+    tallies: &[(String, CountFillTally)],
+) -> Option<(&'a str, &'static str)> {
+    let give_up = domain.give_up_kind.as_deref()?;
+    if !domain.kinds.iter().any(|known| known == give_up) {
+        return None;
+    }
+    let mut others_tried = 0usize;
+    let mut others_declared = 0usize;
+    for known in &domain.kinds {
+        if known == give_up {
+            continue;
+        }
+        others_declared += 1;
+        match tallies.iter().find(|(kind, _)| kind == known) {
+            // Tried, and it WORKED: the run has a working alternative, so giving up is not the
+            // lesson this attempt teaches.
+            Some((_, tally)) if count_fill_worked(tally) > 0 => return None,
+            Some(_) => others_tried += 1,
+            None => {}
+        }
+    }
+    if others_declared == 0 {
+        // A domain whose only kind is the give-up one proves nothing by contrast.
+        return None;
+    }
+    if others_tried < others_declared {
+        return None;
+    }
+    Some((give_up, "all others tried, none worked"))
+}
+
 /// Write one generation from a **failed task's** own attempt (§5.1, §5.3) — stage 5's whole job.
 ///
 /// ## Where the failure class comes from
@@ -9762,7 +10091,7 @@ pub fn record_task_lessons(
     // `rewrite_layout` is honoured at every rung rather than only the default one.
     let system = domain.prompts.rewrite.clone();
     let run = rewrite_with_ladder(provider, model, &system, domain, input, strictness);
-    let (rung, lessons) = match run.outcome {
+    let (rung, mut lessons) = match run.outcome {
         LadderOutcome::Accepted { rung, lessons } => (rung, lessons),
         // D3: a ladder that yielded no usable set writes NOTHING — no generation is numbered, so a
         // model handed a rewrite it cannot perform leaves the store exactly as it was.
@@ -9772,6 +10101,11 @@ pub fn record_task_lessons(
             };
         }
     };
+    // #752 candidate 2: the code-side fill, applied to the ACCEPTED set and only when its switch is
+    // on. Off, `lessons` is byte for byte what the writer returned — the shipped default.
+    if settings.count_fill_rewrite {
+        lessons = apply_count_fill(domain, input, lessons);
+    }
     let from_failure = Some(outcome.as_str().to_string());
     let cap = domain.lessons_per_set;
     // Counted BEFORE the vec is moved into the store, so the outcome reports the set that was
@@ -10523,6 +10857,14 @@ pub struct RewriteInput {
     /// `None` unless the producer attached one **and** its switch is on, so a default-off run
     /// renders byte for byte what it rendered before.
     pub evidence: Option<AttemptEvidence>,
+    /// #752 candidate 2: `(seq, did_it_progress)` for every RESOLVED choice, or `None` when the
+    /// producer did not supply it.
+    ///
+    /// This is the **count fill's** input and it is deliberately separate from [`Self::evidence`],
+    /// which keeps only the last failure and the first fix: the fill needs every step's verdict to
+    /// total a kind's `taken` / `blocked`. It is not rendered — no layout reads it — so attaching it
+    /// changes no byte of the message the writer is shown.
+    pub progressed: Option<Vec<(u64, bool)>>,
 }
 
 impl RewriteInput {
@@ -10551,6 +10893,7 @@ impl RewriteInput {
             lessons,
             track_record: None,
             evidence: None,
+            progressed: None,
         }
     }
 
@@ -10561,6 +10904,17 @@ impl RewriteInput {
     #[must_use]
     pub fn with_evidence(mut self, evidence: Option<AttemptEvidence>) -> Self {
         self.evidence = evidence;
+        self
+    }
+
+    /// Attach the per-step progress witnesses (#752 candidate 2).
+    ///
+    /// A builder rather than a sixth constructor parameter, for the same reason
+    /// [`Self::with_evidence`] is one: every existing caller builds exactly what it built before,
+    /// and only the producer that holds the witness names it.
+    #[must_use]
+    pub fn with_progressed(mut self, progressed: Option<Vec<(u64, bool)>>) -> Self {
+        self.progressed = progressed;
         self
     }
 }
@@ -20370,5 +20724,233 @@ mod outcome_grounded_752_tests {
             "no step, no failure and no fix is not evidence"
         );
         assert!(AttemptEvidence::default().is_empty());
+    }
+}
+
+/// #752 candidate 2: the code-side count fill, and its give-up mirror.
+///
+/// These test the RULE ([`apply_count_fill`]) over inputs built by hand; the shipped-binary test
+/// (`crates/jack-cli/tests/reasoning_count_fill_752.rs`) proves the switch reaches it in a real run.
+/// Both are needed: a unit test alone would repeat the stage-3/4 failure where a correct rule was
+/// never called, and a binary test alone could not pin the boundary cases cheaply.
+#[cfg(test)]
+mod count_fill_752_tests {
+    use super::*;
+
+    /// One witnessed step: the option `kind` was offered on one label and that label was taken.
+    fn a_step(seq: u64, kind: &str) -> ChoiceLine {
+        ChoiceLine {
+            seq,
+            state: String::new(),
+            options: vec![OptionLine {
+                label: "A".to_string(),
+                kind: Some(kind.to_string()),
+                description: String::new(),
+            }],
+            forced: false,
+            taken: None,
+            memory: Vec::new(),
+            pick: Some("A".to_string()),
+            outcome: None,
+            result: None,
+            cost: None,
+            names_criteria: None,
+        }
+    }
+
+    fn an_input(choices: Vec<ChoiceLine>, progressed: Vec<(u64, bool)>) -> RewriteInput {
+        RewriteInput::new(
+            choices,
+            "gate still red".into(),
+            Outcome::Stuck,
+            "two turns".into(),
+            Vec::new(),
+        )
+        .with_progressed(Some(progressed))
+    }
+
+    /// THE BRIEF'S CASE: `worked=2 / taken=2` and no DO written for it gets the PREFER.
+    ///
+    /// Two retries, both landing, is the boundary the operator named. The writer left `retry` out
+    /// (its set is empty here), so the fill is the only thing that can produce this directive.
+    #[test]
+    fn worked_two_of_two_earns_the_prefer() {
+        let input = an_input(
+            vec![a_step(0, "retry"), a_step(1, "retry")],
+            vec![(0, true), (1, true)],
+        );
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert_eq!(filled.len(), 1, "one kind was supported; got {filled:?}");
+        assert_eq!(filled[0].prefer.as_deref(), Some("retry"));
+        assert_eq!(
+            filled[0].instruction,
+            "PREFER retry: it worked at least half the times it was taken",
+            "the instruction is count-free so two different tallies collapse onto one lesson"
+        );
+    }
+
+    /// THE OTHER BOUNDARY: `worked=1 / taken=2` is a passing RATE and still no PREFER.
+    ///
+    /// This is the case the `worked >= 2` floor exists for. A rate-only rule would fill here, and
+    /// the peer's harness does not — which is exactly why the two experiments would stop being
+    /// comparable if the floor were dropped.
+    #[test]
+    fn worked_once_is_not_enough_however_good_the_rate() {
+        let input = an_input(
+            vec![a_step(0, "retry"), a_step(1, "retry")],
+            vec![(0, true), (1, false)],
+        );
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert!(
+            filled.is_empty(),
+            "one success must not become a directive; got {filled:?}"
+        );
+    }
+
+    /// The wrapper counts `worked = taken - blocked`, with `next_failed` NOT subtracted.
+    ///
+    /// The addendum's whole point: the peer's harness is the reference, and a stricter count here
+    /// would fill fewer directives and make the two results incomparable. The stricter reading stays
+    /// visible in the debug line, which this pins by keeping the field itself.
+    #[test]
+    fn worked_is_taken_minus_blocked_and_ignores_next_failed() {
+        let mut tally = CountFillTally {
+            taken: 5,
+            blocked: 2,
+            // A step that landed whose very next call was blocked. Under the stricter reading this
+            // would take `worked` to 1 and lose the directive; under the peer's it does not.
+            next_failed: 2,
+        };
+        assert_eq!(count_fill_worked(&tally), 3, "5 taken - 2 blocked");
+        tally.blocked = 3;
+        assert_eq!(count_fill_worked(&tally), 2, "the floor is still met at 2");
+    }
+
+    /// A DO the writer already wrote for that kind is never duplicated by the fill.
+    #[test]
+    fn a_kind_the_writer_already_prefers_is_left_alone() {
+        let input = an_input(
+            vec![a_step(0, "retry"), a_step(1, "retry")],
+            vec![(0, true), (1, true)],
+        );
+        let existing = vec![Lesson {
+            id: "l0".into(),
+            cue: "when retry is one of the options".into(),
+            instruction: "PREFER retry: it is the cheap first move".into(),
+            prefer: Some("retry".into()),
+            avoid: None,
+            stored_rank: 0,
+        }];
+        let filled = apply_count_fill(&recovery_spec(), &input, existing);
+        assert_eq!(filled.len(), 1, "the writer's own lesson, not a second one");
+        assert_eq!(filled[0].instruction, "PREFER retry: it is the cheap first move");
+    }
+
+    /// A kind outside the domain's closed list is refused rather than stored un-matchable.
+    #[test]
+    fn a_kind_the_domain_does_not_declare_is_refused() {
+        let input = an_input(
+            vec![a_step(0, "invented-kind"), a_step(1, "invented-kind")],
+            vec![(0, true), (1, true)],
+        );
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert!(filled.is_empty(), "got {filled:?}");
+    }
+
+    /// THE GIVE-UP MIRROR: every non-give-up kind tried, none worked -> prefer `stop`.
+    ///
+    /// This is the peer's rule, and the reason `DomainSpec` needed a `give_up_kind`: the directive
+    /// names the domain's own give-up word rather than a hardcoded one.
+    #[test]
+    fn giving_up_is_filled_when_everything_else_was_tried_and_failed() {
+        let input = an_input(
+            vec![
+                a_step(0, "retry"),
+                a_step(1, "narrow"),
+                a_step(2, "change-approach"),
+            ],
+            vec![(0, false), (1, false), (2, false)],
+        );
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert_eq!(filled.len(), 1, "only the give-up mirror fires here; got {filled:?}");
+        assert_eq!(filled[0].prefer.as_deref(), Some("stop"));
+    }
+
+    /// The mirror does NOT fire while any non-give-up kind has ever worked.
+    ///
+    /// "Everything else failed" is false the moment one alternative succeeded, so the mirror must
+    /// stay silent even though the other kinds are all tried and failing.
+    #[test]
+    fn the_mirror_stays_silent_when_one_alternative_worked() {
+        let input = an_input(
+            vec![
+                a_step(0, "retry"),
+                a_step(1, "narrow"),
+                a_step(2, "change-approach"),
+            ],
+            // `retry` worked once; the other two did not.
+            vec![(0, true), (1, false), (2, false)],
+        );
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert!(filled.is_empty(), "got {filled:?}");
+    }
+
+    /// The mirror also does not fire while a non-give-up kind is simply UNTRIED.
+    ///
+    /// An untried kind is not a failed one. Without this, a run that only ever retried would be
+    /// taught to give up — the worst possible lesson from one narrow attempt.
+    #[test]
+    fn the_mirror_does_not_treat_an_untried_kind_as_a_failure() {
+        let input = an_input(vec![a_step(0, "retry")], vec![(0, false)]);
+        let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
+        assert!(filled.is_empty(), "got {filled:?}");
+    }
+
+    /// A domain with no give-up kind never gets a give-up directive — the maze's case.
+    ///
+    /// Its four kinds are all ways of moving, so "give up" names no alternative it has. This is the
+    /// test that would fail if the word were hardcoded instead of read from the spec.
+    #[test]
+    fn a_domain_with_no_give_up_kind_gets_none() {
+        let spec = maze_domain_spec();
+        // One seq per kind: the witness joins by `seq`, so reusing 0 would make every step resolve
+        // against the first entry and quietly test one kind four times.
+        let choices = MAZE_KINDS
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| a_step(index as u64, kind))
+            .collect::<Vec<_>>();
+        let progressed = MAZE_KINDS
+            .iter()
+            .enumerate()
+            .map(|(index, _)| (index as u64, false))
+            .collect::<Vec<_>>();
+        let input = an_input(choices, progressed);
+        let filled = apply_count_fill(&spec, &input, Vec::new());
+        assert!(
+            filled.iter().all(|lesson| lesson.prefer.as_deref() != Some(MAZE_COMPLETING_KIND)),
+            "the maze must never be told to give up; got {filled:?}"
+        );
+        assert!(filled.is_empty(), "got {filled:?}");
+    }
+
+    /// `worked = taken - blocked` with NO `next_failed` term is what makes the fill's rate agree
+    /// with the peer's — pinned end-to-end, not just on `count_fill_worked`.
+    #[test]
+    fn a_witnessed_step_is_counted_only_when_both_halves_are_known() {
+        // A choice whose pick names no option in the same line has no resolvable kind: it must be
+        // excluded from the tally entirely, not counted as blocked.
+        let unresolved = ChoiceLine {
+            pick: Some("Z".to_string()),
+            ..a_step(1, "retry")
+        };
+        let input = an_input(
+            vec![a_step(0, "retry"), unresolved],
+            vec![(0, false), (1, false)],
+        );
+        let tallies = count_fill_tallies(&input);
+        assert_eq!(tallies.len(), 1, "only the resolvable step is tallied");
+        assert_eq!(tallies[0].0, "retry");
+        assert_eq!(tallies[0].1.taken, 1, "the unresolved step is not in the denominator");
     }
 }

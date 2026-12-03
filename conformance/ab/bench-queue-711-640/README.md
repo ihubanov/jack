@@ -46,6 +46,7 @@ another.
 | `on` | `JACK_REASONING_AGENT=1` |
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
 | `on-og` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED=1` |
+| `on-cf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1` |
 
 `on-og` is #752 candidate 1, the outcome-grounded lesson rewrite. It is a fourth arm of THIS set
 rather than a set of its own, and the reason is reachability rather than taste: the rewrite is
@@ -56,6 +57,23 @@ switch alone would therefore be **inert in both arms** — exactly the failure t
 exists to prevent. It also gives the "same task set and attempts as #640" by construction: it is
 the same cell, the same task list, the same repeat count and the same
 `nvidia/DeepSeek-V4.1-Flash-NVFP4` endpoint, because none of that is restated per arm.
+
+`on-cf` is #752 candidate 2, the code-side count fill, and it is a fifth arm for the same
+reachability reason: `apply_count_fill` runs on the set the writer has already had accepted, inside
+`record_task_lessons`, which is behind the same window gate. Its pair is `on` -> `on-cf`, and it is
+judged against `on` — the shipped writer with no fill — not against `on-og`. The two #752 arms are
+deliberately kept apart rather than folded into one: `on-og` changes what the writer is **shown**,
+`on-cf` changes what is **stored** afterwards, so an arm carrying both could not say which produced
+a movement. Comparing the two candidates to each other would answer "which mechanism is stronger",
+a different question from "does either beat the shipped writer".
+
+`on-cf`'s activation witness is the debug sink and nothing else: armed, `apply_count_fill` writes
+`#752 count fill: <kind>=taken:..,blocked:..,worked:..,rate:../..,next_failed:.. ... filled=..|none`
+and with the switch absent the function is never reached, so no such line exists. The adapter
+already passes `--debug-file /logs/agent/jack-debug.log` on every arm, so the queue collects it
+with no extra flag. No terminal-frame counter can see this switch — it changes what is stored, not
+what a run consults. The shipped-binary test `crates/jack-cli/tests/reasoning_count_fill_752.rs`
+pins both directions against a real `jack --print` run.
 
 Its pair is `on` -> `on-og`, judged against `on` and never against `off`, for the same reason
 `on-map` is: the rewrite is a treatment ON TOP of the armed agent, so an `off`-based comparison

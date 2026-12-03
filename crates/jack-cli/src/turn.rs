@@ -3046,6 +3046,10 @@ fn write_task_end_lessons(
         "not counted".to_string(),
         facts.choices,
         evidence,
+        // #752 candidate 2: the per-step witnesses the code-side count fill totals. Handed over
+        // unconditionally because no layout renders them — with the fill's switch off the message
+        // and the stored set are byte for byte what they were.
+        Some(facts.progressed),
     );
     jack_provider::debug::log(&task_end_summary(
         kind,
