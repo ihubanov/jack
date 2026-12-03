@@ -9964,9 +9964,7 @@ fn apply_count_fill(
             lessons.push(Lesson {
                 id: format!("l{index}"),
                 cue: format!("when {give_up} is one of the options"),
-                instruction: format!(
-                    "PREFER {give_up}: nothing else in this situation has worked"
-                ),
+                instruction: format!("PREFER {give_up}: nothing else in this situation has worked"),
                 prefer: Some(give_up.to_string()),
                 avoid: None,
                 stored_rank: u32::try_from(index).unwrap_or(u32::MAX),
@@ -20783,8 +20781,7 @@ mod count_fill_752_tests {
         assert_eq!(filled.len(), 1, "one kind was supported; got {filled:?}");
         assert_eq!(filled[0].prefer.as_deref(), Some("retry"));
         assert_eq!(
-            filled[0].instruction,
-            "PREFER retry: it worked at least half the times it was taken",
+            filled[0].instruction, "PREFER retry: it worked at least half the times it was taken",
             "the instruction is count-free so two different tallies collapse onto one lesson"
         );
     }
@@ -20843,7 +20840,10 @@ mod count_fill_752_tests {
         }];
         let filled = apply_count_fill(&recovery_spec(), &input, existing);
         assert_eq!(filled.len(), 1, "the writer's own lesson, not a second one");
-        assert_eq!(filled[0].instruction, "PREFER retry: it is the cheap first move");
+        assert_eq!(
+            filled[0].instruction,
+            "PREFER retry: it is the cheap first move"
+        );
     }
 
     /// A kind outside the domain's closed list is refused rather than stored un-matchable.
@@ -20872,7 +20872,11 @@ mod count_fill_752_tests {
             vec![(0, false), (1, false), (2, false)],
         );
         let filled = apply_count_fill(&recovery_spec(), &input, Vec::new());
-        assert_eq!(filled.len(), 1, "only the give-up mirror fires here; got {filled:?}");
+        assert_eq!(
+            filled.len(),
+            1,
+            "only the give-up mirror fires here; got {filled:?}"
+        );
         assert_eq!(filled[0].prefer.as_deref(), Some("stop"));
     }
 
@@ -20928,7 +20932,9 @@ mod count_fill_752_tests {
         let input = an_input(choices, progressed);
         let filled = apply_count_fill(&spec, &input, Vec::new());
         assert!(
-            filled.iter().all(|lesson| lesson.prefer.as_deref() != Some(MAZE_COMPLETING_KIND)),
+            filled
+                .iter()
+                .all(|lesson| lesson.prefer.as_deref() != Some(MAZE_COMPLETING_KIND)),
             "the maze must never be told to give up; got {filled:?}"
         );
         assert!(filled.is_empty(), "got {filled:?}");
@@ -20951,6 +20957,9 @@ mod count_fill_752_tests {
         let tallies = count_fill_tallies(&input);
         assert_eq!(tallies.len(), 1, "only the resolvable step is tallied");
         assert_eq!(tallies[0].0, "retry");
-        assert_eq!(tallies[0].1.taken, 1, "the unresolved step is not in the denominator");
+        assert_eq!(
+            tallies[0].1.taken, 1,
+            "the unresolved step is not in the denominator"
+        );
     }
 }

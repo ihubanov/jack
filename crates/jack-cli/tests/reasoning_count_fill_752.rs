@@ -222,7 +222,10 @@ fn drive_in(home: &Path, fill: Option<&str>) -> (Vec<String>, String, String) {
     // inherited from the shell running the suite, or a local export would silently change what it
     // measures. `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` is removed too — it is #752's OTHER
     // candidate, and leaving it set would make this test measure a different arm.
-    for key in ["JACK_REASONING_REWRITE_COUNT_FILL", "JACK_REASONING_REWRITE_OUTCOME_GROUNDED"] {
+    for key in [
+        "JACK_REASONING_REWRITE_COUNT_FILL",
+        "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
+    ] {
         command.env_remove(key);
     }
     if let Some(value) = fill {
