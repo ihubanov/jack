@@ -1836,7 +1836,7 @@ async fn run(cli: Cli) -> ExitCode {
     // named error) and before the TUI takes the terminal, so the line lands on the ordinary
     // screen. A HELD session (`--input-format stream-json`) has no prompt either, yet it DOES
     // honour `--name`/`--messaging-socket-path`, so it is excluded from the interactive test.
-    if cli.prompt.is_none() && cli.input_format.as_deref() != Some("stream-json") {
+    if runs_interactive(&cli) {
         announce_interactive_ignores(&cli);
     }
 
@@ -2215,7 +2215,9 @@ async fn run(cli: Cli) -> ExitCode {
     // this `false` in that build without leaving a dead `held` behind.
     let serve_stream = cfg!(feature = "live-transport")
         && format == "stream-json"
-        && (cli.input_format.as_deref() == Some("stream-json") || cli.prompt.is_some());
+        && (cli.input_format.as_deref() == Some("stream-json")
+            || cli.print
+            || cli.prompt.is_some());
     let _herdr = herdr_launch::attach(&plan.id, serve_stream);
     // #531: the lifecycle handle. Read here, unconditionally, so the accessor is live on every
     // build; the leading underscore keeps a build without the interactive/held paths warning-free.
@@ -2286,11 +2288,12 @@ async fn run(cli: Cli) -> ExitCode {
         }
     }
 
-    let Some(prompt) = cli.prompt else {
+    if runs_interactive(&cli) {
         // No prompt: start the interactive session (spec cli-surface §1). jack-cli owns the
         // launch wiring (#81): construct `TuiUi` and drive the agent loop through it. The
         // terminal stack is behind the `tui` feature (off by default, like `jack-tui/tui`), so
         // a default build cannot launch; fail loudly rather than exiting silently.
+        //
         #[cfg(feature = "tui")]
         {
             return interactive::run_interactive(
@@ -2337,7 +2340,12 @@ async fn run(cli: Cli) -> ExitCode {
             );
             return ExitCode::from(1);
         }
-    };
+    }
+
+    // #781: `-p` is headless with or without a prompt positional, so there is no `let … else`
+    // left to fall out of here — an absent prompt (the flag-greedy argv shape the issue reports)
+    // runs an EMPTY turn instead of falling back to the TUI.
+    let prompt = cli.prompt.clone().unwrap_or_default();
 
     // #171 S9: slash-command dispatch for the NON-INTERACTIVE surface, resolved before any
     // provider or session work. `-p` has no built-in commands — `/name` is a skill lookup only;
@@ -2489,6 +2497,23 @@ fn announce_interactive_ignores(cli: &Cli) {
     }
 }
 
+/// Whether this invocation is an INTERACTIVE (TUI) session (#781).
+///
+/// The ONE place the mode is decided, read by the trust gate, the "ignored flag" notices and the
+/// launch. Three inputs, and `-p` wins over all of them:
+///
+/// * `-p`/`--print` ANYWHERE in argv is headless. It used to be that only a positional prompt
+///   proved a non-interactive run, so a `-p` with no prompt fell through to the TUI — and, because
+///   `--debug [filter]` and `--allowed-tools <tools...>` take optional/multiple values, they
+///   SWALLOWED the prompt token that followed them and reproduced exactly that (#781): `jack -p
+///   --debug "say ok"` ate `say ok` as the debug filter, leaving no prompt, so the TUI started on
+///   a pipe and died in the input reader. `-p` is the flag's whole meaning, so it decides alone.
+/// * `--input-format stream-json` is the held session — headless too, and it never has a prompt.
+/// * otherwise a positional prompt means a one-shot headless turn; no prompt at all means the TUI.
+fn runs_interactive(cli: &Cli) -> bool {
+    !cli.print && cli.input_format.as_deref() != Some("stream-json") && cli.prompt.is_none()
+}
+
 /// Jack's config home (#188, #153): resolved through `jack-config`, never a path constant here.
 ///
 /// `pub(crate)` since #159/#160: the plugin store writes only inside this home, and it must resolve
@@ -2533,8 +2558,7 @@ fn workspace_trust(cli: &Cli) -> Result<WorkspaceTrust, ExitCode> {
     // resolved before the TUI existed; the dialog now lives where the screen does. A NON-interactive
     // run (no TTY, or `-p`) still FAILS here with the named refusal and never hangs on stdin (#188):
     // the refusal is unchanged, only the interactive surface moved.
-    let interactive = cli.prompt.is_none() && cli.input_format.as_deref() != Some("stream-json");
-    if interactive && std::io::stdin().is_terminal() {
+    if runs_interactive(cli) && std::io::stdin().is_terminal() {
         return Ok(WorkspaceTrust::Untrusted);
     }
     eprintln!("{}", trust::refusal(&cwd));

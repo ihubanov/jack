@@ -34,6 +34,7 @@
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 // #740: the probe message a clipboard/attachment read sends back from its worker.
 use crate::clipboard::ImageProbe;
 use std::path::{Path, PathBuf};
@@ -1191,6 +1192,22 @@ pub async fn run_interactive(
             return ExitCode::from(1);
         }
     };
+
+    // #781: a TUI needs a TERMINAL on both ends. It is checked HERE rather than in `main` so the
+    // #128 provider refusal above still lands on the ordinary screen first (a launch with neither
+    // an endpoint nor a terminal reports the endpoint, which is the thing to fix). Without this
+    // check the launch took the screen anyway — a clear-screen and the splash onto the pipe — and
+    // then died in the input reader, so a driver read escape codes instead of a diagnostic.
+    //
+    // Reached only with no `-p` and no prompt (`runs_interactive` in `main`), so the advice is
+    // exactly the workaround: put a prompt in argv.
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        eprintln!(
+            "error: the interactive TUI needs a terminal, and stdin/stdout is not one: \
+             pass a prompt with -p \"<prompt>\", or put -p anywhere in argv."
+        );
+        return ExitCode::from(1);
+    }
 
     // #561: install the sampling handler HERE, before the MCP servers connect below (line 1157),
     // because a transport resolves its handler once, at spawn — a server connected before this
