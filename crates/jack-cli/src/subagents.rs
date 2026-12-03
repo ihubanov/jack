@@ -29,8 +29,8 @@ use jack_core::{
     ToolRunner,
 };
 use jack_perm::{
-    NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, VerificationBashEngine,
-    WorkspaceTrust,
+    BuiltinRedirectEngine, NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine,
+    VerificationBashEngine, WorkspaceTrust,
 };
 use jack_provider::{
     ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
@@ -826,6 +826,12 @@ impl ChildAgentFactory for ChildFactory {
         } else {
             self.engine.clone()
         };
+        // #778: the built-in-redirect floor travels to children too. A sub-agent that reaches for a
+        // headless browser or a sleep-poll loop is the same wasted work whether the lead or a
+        // worker does it, and a read-only child's fence does not catch either pattern (a browser
+        // invocation and a `for … sleep … grep` loop are both "read-only" shaped). OUTSIDE the
+        // read-only fence so it applies to every child type.
+        let inner: Arc<dyn PermissionEngine> = Arc::new(BuiltinRedirectEngine::new(inner));
         // #394: a worker may not start a nested Jack through the shell. `jack -p` from a worker
         // escapes the session that owns the work — the child is absent from the agent rows,
         // attaches its own node and reports nothing back — so the request is refused with a

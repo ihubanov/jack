@@ -27,8 +27,9 @@ use jack_mcp::{
     TransportConfig,
 };
 use jack_perm::{
-    CredentialStoreEngine, DangerousPattern, Decision, PermissionContext, PermissionEngine,
-    PermissionRequest, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust,
+    redirect_tools_for_reason, BuiltinRedirectEngine, CredentialStoreEngine, DangerousPattern,
+    Decision, PermissionContext, PermissionEngine, PermissionRequest, PermissionRule, RulesEngine,
+    Ruleset, WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
@@ -3651,16 +3652,29 @@ async fn prepare(
     // stored token is refused by policy in every mode — including `bypassPermissions`, matching
     // the unconditional `credential-file-guard.sh` PreToolUse hook it backs up. A leaked secret in
     // the transcript is a security event, not a permission preference.
-    let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(Arc::new(
-        engine_from_env(mode, allowed_tools),
-    )));
+    //
+    // #778: the built-in-redirect floor is immediately UNDER the credential floor. It refuses a
+    // shell stand-in for a built-in tool (a headless browser where the Squire tools exist,
+    // a foreground sleep-poll loop where `Monitor` exists) and is armed by default; the settings
+    // key `policy.builtin_redirect = false` disarms it. Deny-only, so it can never turn
+    // `bypassPermissions` into a prompt.
+    let redirect_enabled = crate::session_facts::builtin_redirect_enabled(&settings_layers);
+    let builtin_redirect: Arc<dyn PermissionEngine> = Arc::new(
+        BuiltinRedirectEngine::new(Arc::new(engine_from_env(mode, allowed_tools)))
+            .enabled(redirect_enabled),
+    );
+    let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(builtin_redirect));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
     let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =
         Arc::new(OnceLock::new());
+    // #778: hand the runner the turn's selector so a built-in-redirect denial can un-defer the
+    // tool it redirects to on the same round (see `PermittedRunner::run`). The selector is armed
+    // just above over the final catalogue.
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec())
-        .with_background(Arc::clone(&shell_jobs));
+        .with_background(Arc::clone(&shell_jobs))
+        .with_selector(Arc::clone(&selector) as Arc<dyn jack_core::deferred::ToolSelector>);
 
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
@@ -5986,6 +6000,11 @@ pub(crate) struct PermittedRunner {
     /// session has no supervision, and a `run_in_background` call is refused rather than run in
     /// the foreground.
     background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
+    /// #778: the turn's deferred selector, when this runner belongs to a session that armed one.
+    /// A built-in-redirect denial un-defers its redirect target through this, so the refusal and
+    /// the capability that answers it arrive in the SAME round. `None` for a runner with no
+    /// selector (a task-less child, a test), where the redirect target is simply not pooled.
+    selector: Option<Arc<dyn jack_core::deferred::ToolSelector>>,
 }
 
 impl PermittedRunner {
@@ -6002,6 +6021,7 @@ impl PermittedRunner {
             cwd,
             allowed_roots,
             background: Arc::new(OnceLock::new()),
+            selector: None,
         }
     }
 
@@ -6012,6 +6032,18 @@ impl PermittedRunner {
         background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
     ) -> Self {
         Self { background, ..self }
+    }
+
+    /// #778: give this runner the session's deferred selector, so a built-in-redirect denial can
+    /// load the tool it redirects to on the same round it refuses.
+    pub(crate) fn with_selector(
+        self,
+        selector: Arc<dyn jack_core::deferred::ToolSelector>,
+    ) -> Self {
+        Self {
+            selector: Some(selector),
+            ..self
+        }
     }
 }
 
@@ -6033,7 +6065,22 @@ impl ToolRunner for PermittedRunner {
             // reads this SAME value, so a sub-agent cannot mint a path under its own session id.
             scratch_tmpdir: jack_core::scratch::session_scratch(),
         };
-        tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
+        let outcome = self.runtime.invoke(tool, input.clone(), &ctx).await;
+        // #778: a built-in-redirect refusal names the tool that replaces what it refused. Loading
+        // that tool HERE is what makes the refusal actionable rather than a dead end: the redirect
+        // target is pooled, so without this the model would need a `find_tools` round-trip before
+        // its retry could succeed. Only this floor's own reasons are recognised (the text is
+        // matched against jack-perm's constants), so no other denial sets the loaded set.
+        if let jack_tools::Outcome::Denied { reason } = &outcome {
+            if let (Some(selector), Some(names)) =
+                (self.selector.as_ref(), redirect_tools_for_reason(reason))
+            {
+                for name in names {
+                    selector.mark_used(name);
+                }
+            }
+        }
+        tool_output(outcome)
     }
 }
 

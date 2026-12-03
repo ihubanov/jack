@@ -143,6 +143,25 @@ pub(crate) fn auto_dispatch_gate(layers: &SettingsLayers) -> Option<bool> {
     }
 }
 
+/// Whether the #778 built-in-redirect floor is armed (default **on**).
+///
+/// The floor refuses a shell stand-in for a built-in tool (a headless browser where the
+/// Squire tools exist, a foreground sleep-poll loop where `Monitor` exists). It is armed unless
+/// `policy.builtin_redirect` says otherwise, so an operator who wants the pre-#778 behaviour opts
+/// out once in settings rather than every session having to opt in. `false`/`"off"`/`"0"`/`"no"`
+/// disable it; any other value — including an absent key — leaves it on, because the refusal is
+/// the safer default and a typo in a settings file must not silently remove a policy floor.
+pub(crate) fn builtin_redirect_enabled(layers: &SettingsLayers) -> bool {
+    match resolved_setting(layers, "policy.builtin_redirect") {
+        Some(Value::Bool(on)) => on,
+        Some(Value::String(raw)) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | "disabled"
+        ),
+        _ => true,
+    }
+}
+
 /// A non-empty trimmed string from a JSON value, or `None`.
 fn value_str(value: &Value) -> Option<String> {
     value
