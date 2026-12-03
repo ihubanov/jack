@@ -2931,6 +2931,12 @@ pub struct Agent {
     /// Leniently locked: it is advanced on `&self` from the turn loop, and a poisoned lock degrades
     /// to "skip", which is the safe direction for a feature that adds an inference.
     plan_gate: Mutex<crate::planner::PlanGate>,
+    /// #774: how long a main-thread stall window runs, or `None` for the shipped
+    /// [`crate::planner_budget::STALL_WINDOW`]. A field rather than a bare const for the same reason
+    /// the planner settings are one: ten minutes cannot be waited out in a test, so without a seam
+    /// the latch could only be proven by its own arithmetic and never where it acts (the loop, with
+    /// real rounds). [`Self::with_planner_stall_window`] sets it.
+    planner_stall_window: Option<Duration>,
     /// #612 observability: how many planner inferences this run actually **committed**, and how
     /// many worker subtask runs the pool performed. These two are the numbers the terminal
     /// `result` frame reports (`planner_inferences=N`, `worker_runs=N`).
@@ -3296,6 +3302,7 @@ impl Agent {
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
                 crate::planner::PlannerSettings::from_env(),
             )),
+            planner_stall_window: None,
             planner_inferences: Arc::new(AtomicU32::new(0)),
             worker_runs: Arc::new(AtomicU32::new(0)),
             max_width_used: Arc::new(AtomicU32::new(0)),
@@ -3534,6 +3541,17 @@ impl Agent {
     #[must_use]
     pub fn with_planner_settings(mut self, settings: crate::planner::PlannerSettings) -> Self {
         self.plan_gate = Mutex::new(crate::planner::PlanGate::new(settings));
+        self
+    }
+
+    /// #774: shorten the main-thread stall window, so a test can reach the latch without waiting
+    /// out the shipped [`crate::planner_budget::STALL_WINDOW`].
+    ///
+    /// The window is a rate over wall clock, so the armed path is otherwise only reachable by
+    /// sleeping ten real minutes. Shipped callers set nothing and keep the const.
+    #[must_use]
+    pub fn with_planner_stall_window(mut self, window: Duration) -> Self {
+        self.planner_stall_window = Some(window);
         self
     }
 
@@ -4970,6 +4988,19 @@ impl Agent {
         // enough to name what is missing; after that the run ends on the model's own answer, which
         // is the honest report of a task it did not finish.
         let mut deliverable_reentered = false;
+        // #774: the re-plan budget, the in-flight refusal and the stall latch for THIS run. It is a
+        // run local rather than an `Agent` field because the count is about one conversation
+        // stretch, and an agent outlives it (an interactive session keeps one agent across
+        // prompts). The budget re-seats itself on the newest live ask, so "run local" still means
+        // "per user task": a queued prompt surfaced mid-run opens a fresh budget for its own work.
+        //
+        // Both injection sites spend from this. Before it the only bound was `PLANNER_TURNS_MAX`,
+        // which is per RUN and counts planner *model calls* — a number an operator never sees and
+        // that a long session reaches without ever interrupting the main thread twice.
+        let mut replan = match self.planner_stall_window {
+            Some(window) => crate::planner_budget::ReplanBudget::with_window(window),
+            None => crate::planner_budget::ReplanBudget::new(),
+        };
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -5049,7 +5080,10 @@ impl Agent {
             // graph and planner are armed, so an unarmed loop is untouched.
             // `turns` is passed so the seam can refuse
             // to fire on a run's FIRST request (see the arming check in `apply_planner_split`).
-            self.apply_planner_split(&mut messages, turns, observer);
+            // #774: `&mut replan` carries the per-user-task budget and the in-flight refusal; the
+            // same budget is handed to the exhausted arm below, so the two steers share one bound
+            // instead of each having its own (or, until #774, one having none at all).
+            self.apply_planner_split(&mut messages, turns, observer, &mut replan);
             // #612 Stage 3: offer the graph's ready subtasks to a worker pool. Returns before
             // touching the pool unless the pilot is on AND the deprecated size parse is above its
             // default of 1, so the single-worker path is the one that ran before this line existed.
@@ -5058,47 +5092,68 @@ impl Agent {
             // turn while the parent's own footer reads as if the parent were working. What the
             // parent needs is the two facts the report carries: how many rows are still open
             // (`pending`) and how many ended `Exhausted` — a failed subtask it must re-plan around.
-            if let Some(report) = self.run_graph_pool() {
-                if report.pending > 0 || report.exhausted > 0 {
-                    if let Some(obs) = observer {
-                        obs.notice(&format!(
-                            "graph subtasks: {} finished, {} failed, {} still open — waiting",
-                            report.done, report.exhausted, report.pending
-                        ));
+            //
+            // #774: and the pool is the thing that gets STOPPED when the main thread has fallen
+            // behind it. `replan.is_stalled()` is latched by the round boundary (see `note_call`),
+            // so this is a plain read on the hot path: while the latch holds, no new subtask is
+            // spawned and the parent's own step is the only thing that can make progress.
+            if !replan.is_stalled() {
+                if let Some(report) = self.run_graph_pool() {
+                    if report.pending > 0 || report.exhausted > 0 {
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "graph subtasks: {} finished, {} failed, {} still open — waiting",
+                                report.done, report.exhausted, report.pending
+                            ));
+                        }
                     }
-                }
-                // A failed row is the parent's to act on: one line in its context, so its next
-                // request sees the failure without the operator having to press ^K and ask.
-                if report.exhausted > 0 {
-                    // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
-                    // nothing it can act on; "todo-x: ended on its read budget" tells it the brief
-                    // asked for more reading than the budget allows, which is what a re-plan needs.
-                    let failed: Vec<String> = report
-                        .tasks
-                        .iter()
-                        .filter(|task| {
-                            task.outcome == Some(jack_graph::workers::Outcome::Exhausted)
-                        })
-                        .map(
-                            |task| match report.reasons.iter().find(|(id, _)| *id == task.id) {
-                                Some((_, why)) => format!("{}: {}", task.id, why.trim()),
-                                None => task.id.clone(),
-                            },
-                        )
-                        .collect();
-                    messages.push(Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::Text {
-                            text: format!(
-                                "{} graph subtask(s) ended without completing: {}. Re-plan: do the \
-                                 work yourself, or decompose it again with a brief that fits the \
-                                 budget.",
-                                failed.len(),
-                                failed.join("; ")
-                            ),
-                        }],
-                        is_meta: true,
-                    });
+                    // A failed row is the parent's to act on: one line in its context, so its next
+                    // request sees the failure without the operator having to press ^K and ask.
+                    //
+                    // #774: and it is a RE-PLAN, so it spends from the same per-ask budget and is
+                    // refused on the same in-flight shape as the branch steer above. This arm had NO
+                    // bound at all before: while one row stayed `Exhausted` it pushed a "Re-plan:"
+                    // directive on EVERY loop iteration, which is the hammer in the #774 session —
+                    // eleven steers in 2.5 hours, most of them reaching a main thread that was
+                    // mid-read and had nothing new to plan from.
+                    if report.exhausted > 0
+                        && replan.may_inject(&messages)
+                        && self.planner_inputs_moved(&mut replan)
+                    {
+                        // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
+                        // nothing it can act on; "todo-x: ended on its read budget" tells it the brief
+                        // asked for more reading than the budget allows, which is what a re-plan needs.
+                        let failed: Vec<String> = report
+                            .tasks
+                            .iter()
+                            .filter(|task| {
+                                task.outcome == Some(jack_graph::workers::Outcome::Exhausted)
+                            })
+                            .map(|task| {
+                                match report.reasons.iter().find(|(id, _)| *id == task.id) {
+                                    Some((_, why)) => format!("{}: {}", task.id, why.trim()),
+                                    None => task.id.clone(),
+                                }
+                            })
+                            .collect();
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: format!(
+                                    "{} graph subtask(s) ended without completing: {}. Re-plan: do the \
+                                     work yourself, or decompose it again with a brief that fits the \
+                                     budget.",
+                                    failed.len(),
+                                    failed.join("; ")
+                                ),
+                            }],
+                            is_meta: true,
+                        });
+                        // #774: charged on the far side of the push, exactly as site 1 charges — this
+                        // directive really reached the transcript, so the count the operator sees and
+                        // the bound both move by one.
+                        replan.spend();
+                    }
                 }
             }
             // Fold any teammate that finished since the last turn back into the lead's context,
@@ -6475,6 +6530,20 @@ impl Agent {
                 // of the push, so the growth this defect shows can be split into "the transcript
                 // grew" and "the window after it allocated".
                 log_rss_step("tool-round:complete", messages.len());
+                // #774 want 3: one main-thread tool call is the unit the stall window counts, and a
+                // completed round is the only place the main thread's OWN progress is observable —
+                // the pool's rounds never reach here. On the transition only, surface the line, so
+                // an operator watching a `Thinking 82m09s` bar learns what happened without pressing
+                // anything. It rides `notice` and the debug sink, never the wire: it is a statement
+                // ABOUT the turn, and folded in as text it would be one more thing to act on.
+                if replan.note_call(Instant::now()) {
+                    let subtasks = self.planner_subtask_count();
+                    let line = replan.line(subtasks);
+                    jack_provider::debug::log(&format!("jack-planner: {line}"));
+                    if let Some(obs) = observer {
+                        obs.notice(&line);
+                    }
+                }
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
                 self.record_cue(&messages);
@@ -8115,6 +8184,52 @@ impl Agent {
         self.planner_inferences.load(Ordering::Relaxed)
     }
 
+    /// #774, the note's item 2, for the pool's failure arm: true when the graph's inputs moved
+    /// since the last re-plan, and the fingerprint recorded when they did.
+    ///
+    /// The same predicate as site 1's, in one place because site 2 is the arm that actually
+    /// hammered: while one row stays `Exhausted`, `report.exhausted > 0` holds every iteration, so
+    /// without this the directive was re-pushed on each one. A failed replay answers `true` — the
+    /// arm has a real failure to report, and declining it on a graph read would hide that.
+    fn planner_inputs_moved(&self, replan: &mut crate::planner_budget::ReplanBudget) -> bool {
+        let Some(graph) = self
+            .graph_journal
+            .as_ref()
+            .and_then(|journal| journal.replay().ok())
+        else {
+            return true;
+        };
+        let fingerprint = crate::planner_budget::inputs_fingerprint(&graph);
+        if !replan.inputs_changed(fingerprint) {
+            return false;
+        }
+        replan.record_inputs(fingerprint);
+        true
+    }
+
+    /// #774: how many subtasks the graph holds that are still open, for the stall status line.
+    ///
+    /// The line's two numbers have to be read together to mean anything — "2 re-plans" alone says
+    /// nothing about whether the pool is outrunning the thread. `0` is the honest answer with no
+    /// graph armed (the single-worker path), which is exactly when no pool can be outrun either.
+    ///
+    /// Counted through [`crate::graph_workers::ready_subtasks`] rather than a second traversal, so
+    /// the number the operator reads is the same set the pool would dispatch: a row already `Done`
+    /// or `Exhausted` is finished work and must not inflate a stall report.
+    ///
+    /// The replay can fail (the journal is a file). A stall report is a courtesy, never load-bearing,
+    /// so a failed replay counts `0` rather than suppressing the line — the latch has already
+    /// tripped by the time this is called, and a missing count must not silently lose the notice.
+    fn planner_subtask_count(&self) -> u32 {
+        let Some(journal) = self.graph_journal.as_ref() else {
+            return 0;
+        };
+        let Ok(graph) = journal.replay() else {
+            return 0;
+        };
+        u32::try_from(crate::graph_workers::ready_subtasks(&graph).len()).unwrap_or(u32::MAX)
+    }
+
     /// #611 Stage 2: the one planner inference the loop may spend at this point in the turn.
     ///
     /// Returns a steer to fold into the turn, or `None` when no inference was spent. Every reason
@@ -8315,6 +8430,7 @@ impl Agent {
         messages: &mut Vec<Message>,
         turns: u32,
         observer: Option<&dyn TurnObserver>,
+        replan: &mut crate::planner_budget::ReplanBudget,
     ) {
         if self.planner_split.is_none() || self.graph_journal.is_none() {
             return;
@@ -8327,6 +8443,32 @@ impl Agent {
         // graph could spend an inference on every loop iteration.
         if self.planner_turns_spent() >= PLANNER_TURNS_MAX {
             return;
+        }
+        // #774: and bounded AGAIN, per user task, and refused while the main thread is mid-step.
+        // `PLANNER_TURNS_MAX` is the run's spend ceiling; this one is the operator's — how many
+        // times the main thread may be told to stop and re-plan. The in-flight refusal is what
+        // makes a steer land where it can be acted on: the model is between steps, not inside one.
+        // Both are answered in one call so no path can consult the budget without the placement
+        // rule, and so a deferral (in-flight) charges nothing.
+        if !replan.may_inject(messages) {
+            return;
+        }
+        // #774, the note's item 2: and refused when nothing has MOVED since the last re-plan. A
+        // trigger firing is not evidence a different plan follows — the measured loop fired
+        // `blocked` four times on an identical `ready=0 stalled=1` and each bought the same plan —
+        // so the comparison is made on the graph's own inputs (new goals, new subtasks, finished
+        // rows) rather than on the trigger or the model's words. The replay is the one the planner
+        // needs anyway; a failed one skips the check rather than refusing, because a planner with
+        // no graph declines a line later regardless.
+        let fingerprint = self
+            .graph_journal
+            .as_ref()
+            .and_then(|journal| journal.replay().ok())
+            .map(|graph| crate::planner_budget::inputs_fingerprint(&graph));
+        if let Some(fingerprint) = fingerprint {
+            if !replan.inputs_changed(fingerprint) {
+                return;
+            }
         }
         // #606: the action ruler, read off the same transcript the progress ledger renders from.
         // Computed here (once per turn, before the gate is consulted) so the observable is the
@@ -8341,6 +8483,23 @@ impl Agent {
                 }],
                 is_meta: true,
             });
+            // #774: charged only HERE, on the far side of the push. A planner that was asked and
+            // declined pushed nothing, so it must charge nothing — the count is of steers that
+            // really reached the transcript, which is what the operator sees and what the notice
+            // line reports.
+            replan.spend();
+            // And the inputs are recorded as of the graph the plan just landed on. Taken AFTER the
+            // push, not before: a decomposition adds its own nodes, so a fingerprint from before it
+            // would always differ on the next iteration and the gate would never refuse the plan it
+            // had just accepted. Reading it now means only work that moved on its own — a worker
+            // finishing a row, a new observation — reopens planning.
+            if let Some(graph) = self
+                .graph_journal
+                .as_ref()
+                .and_then(|journal| journal.replay().ok())
+            {
+                replan.record_inputs(crate::planner_budget::inputs_fingerprint(&graph));
+            }
         }
     }
 
