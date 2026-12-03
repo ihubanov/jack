@@ -227,6 +227,10 @@ impl HeadlessUi {
             // `AgentFinished`.
             | UiEvent::AgentSettled { .. }
             | UiEvent::Notice { .. }
+            // #757: a block notice is the same dimmed-row presentation as `Notice`, differing
+            // only in how many rows it takes. The stream-json vocabulary has no frame for either,
+            // so a `-p` run invents none.
+            | UiEvent::NoticeBlock { .. }
             // #736: a report is a takeover pane's own output; the stream-json vocabulary has no
             // frame for it, so a `-p` run invents none.
             | UiEvent::Report { .. }
@@ -282,6 +286,13 @@ impl HeadlessUi {
             }
             UiEvent::Notice { message, .. } => {
                 writeln!(out, "[note] {message}")?;
+            }
+            // #757: one `[note]` row per source line, the same shape the interactive pane draws.
+            // The plain sink has no theme, so it uses the `[note]` prefix the default theme uses.
+            UiEvent::NoticeBlock { message } => {
+                for line in message.lines() {
+                    writeln!(out, "[note] {line}")?;
+                }
             }
             // #736: the plain-text sink writes a report as-is, one line each -- the same posture
             // the interactive pane takes, so a piped `/takeover` and an on-screen one agree.

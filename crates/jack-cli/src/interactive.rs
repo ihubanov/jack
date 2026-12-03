@@ -128,6 +128,19 @@ const UNATTENDED_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// dialog, exactly as before. A `--name` an operator sets for their own attended session is
 /// treated as unattended too, which is the safe direction — the turn gets a plain-text refusal
 /// rather than parking forever.
+
+/// #757: which surface raised the session picker. The two share one overlay
+/// (`TuiUi::render_session` / `render_resume_session`) and one `SessionChoice`, so this is the
+/// only thing that can tell a dismissal of one from a dismissal of the other.
+#[cfg(feature = "tui")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerSurface {
+    /// `/takeover session` (or a bare `/takeover`) — Enter imports the row.
+    Takeover,
+    /// `/resume` (or `jack --resume`) — Enter resumes into the row.
+    Resume,
+}
+
 fn is_unattended(name: Option<&str>) -> bool {
     name.is_some()
 }
@@ -2703,11 +2716,15 @@ pub async fn run_interactive(
     // rendered; consumed when the key reader resolves it (`ModelResolved`) so a stale resolution
     // can never switch the model of a picker that is no longer on screen.
     let mut model_open: Option<jack_tui::ModelPicker> = None;
-    // #589: whether a `/takeover session` overlay is OPEN. Like `model_open`, consumed on
-    // resolution so a stray keystroke cannot import a session whose picker is gone. A flag rather
-    // than the picker itself because the live one lives in the renderer (`pending_session`), which
-    // owns the cursor — a second copy here would be state that could drift from the one on screen.
-    let mut session_open = false;
+    // #589: whether a session-picker overlay is OPEN. Like `model_open`, consumed on resolution
+    // so a stray keystroke cannot import a session whose picker is gone. A flag rather than the
+    // picker itself because the live one lives in the renderer (`pending_session`), which owns the
+    // cursor — a second copy here would be state that could drift from the one on screen.
+    //
+    // #757: it records WHICH surface raised it. `/takeover session` and `/resume` share one
+    // overlay, so a dismissal used to be labelled with whichever command this arm happened to
+    // name — the operator cancelling `/resume` was told `/takeover session — cancelled`.
+    let mut session_open: Option<PickerSurface> = None;
     // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
     // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
@@ -2785,7 +2802,7 @@ pub async fn run_interactive(
                 .await;
             }
             Ok(rows) => {
-                session_open = true;
+                session_open = Some(PickerSurface::Resume);
                 ui.render_resume_session(rows);
             }
             Err(message) => {
@@ -3140,19 +3157,47 @@ pub async fn run_interactive(
                             "takeover" => {
                                 let rest = cmd.trim_start();
                                 let args = rest[word.len()..].trim();
-                                // #736: a bare `/takeover` ORIENTS. It used to mean `detect`,
-                                // which on a real machine is thousands of session rows, mostly an
-                                // observer plugin's transcripts -- so the least-informed keystroke
-                                // was also the slowest and least readable one. The help is a
-                                // constant, so nothing is scanned and nothing can regrow into a
-                                // dump. Emitted and `continue`d, like `/rewind` above: this arm's
-                                // own rendering path is for a real run, not for a constant.
-                                if args.is_empty() {
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
+                                // #757 item 1: the help is a TABLE, so it renders as a block --
+                                // one row per verb, columns intact. It used to be a `Notice`,
+                                // whose one-row contract welds every newline into a space.
+                                if args.eq_ignore_ascii_case("help") {
+                                    ui.emit(UiEvent::NoticeBlock {
                                         message: crate::slash::TAKEOVER_HELP.to_string(),
                                     })
                                     .await;
+                                    continue;
+                                }
+                                // #757 item 2: a bare `/takeover` OPENS THE PICKER, which is what
+                                // the operator expected of it. #736 had it print the short help
+                                // instead, to stop the least-informed keystroke from costing a
+                                // whole-install listing; the picker solves that better -- it is
+                                // scoped to THIS project, newest first, with `--all-projects`
+                                // still one word away. The help is `/takeover help`.
+                                if args.is_empty() {
+                                    match crate::takeover::picker_rows(None, false, Some(&cwd)) {
+                                        Ok(rows) if rows.is_empty() => {
+                                            // An empty project is a FINDING, and it is not a
+                                            // cancellation: name the project, the root, and the
+                                            // way out (#757 item 3).
+                                            let message = crate::takeover::picker_empty_message(
+                                                None,
+                                                false,
+                                                Some(&cwd),
+                                            );
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message,
+                                            })
+                                            .await;
+                                        }
+                                        Ok(rows) => {
+                                            session_open = Some(PickerSurface::Takeover);
+                                            ui.render_session(rows);
+                                        }
+                                        Err(message) => {
+                                            ui.emit(UiEvent::Error { message }).await;
+                                        }
+                                    }
                                     continue;
                                 }
                                 match crate::slash::parse_takeover(args) {
@@ -3171,19 +3216,35 @@ pub async fn run_interactive(
                                                 }
                                                 _ => None,
                                             };
-                                            match crate::takeover::picker_rows(root.as_deref()) {
+                                            let all = match &parsed.command {
+                                                crate::takeover::TakeoverCommand::Session(s) => {
+                                                    s.all_projects
+                                                }
+                                                _ => false,
+                                            };
+                                            match crate::takeover::picker_rows(
+                                                root.as_deref(),
+                                                all,
+                                                Some(&cwd),
+                                            ) {
                                                 Ok(rows) if rows.is_empty() => {
-                                                    // An empty source is a finding, not a failure.
+                                                    // An empty source is a finding, not a failure --
+                                                    // and it is NOT a cancellation, which is what
+                                                    // the old label claimed (#757 item 3).
+                                                    let message =
+                                                        crate::takeover::picker_empty_message(
+                                                            root.as_deref(),
+                                                            all,
+                                                            Some(&cwd),
+                                                        );
                                                     ui.emit(UiEvent::Notice {
                                                         level: jack_tui::NoticeLevel::Info,
-                                                        message: "no sessions found in the source \
-                                                                  install"
-                                                            .into(),
+                                                        message,
                                                     })
                                                     .await;
                                                 }
                                                 Ok(rows) => {
-                                                    session_open = true;
+                                                    session_open = Some(PickerSurface::Takeover);
                                                     ui.render_session(rows);
                                                 }
                                                 Err(message) => {
@@ -3239,7 +3300,7 @@ pub async fn run_interactive(
                                             .await;
                                         }
                                         Ok(rows) => {
-                                            session_open = true;
+                                            session_open = Some(PickerSurface::Resume);
                                             ui.render_resume_session(rows);
                                         }
                                         Err(message) => {
@@ -4235,7 +4296,9 @@ pub async fn run_interactive(
             InputEvent::SessionResolved { choice } => {
                 // Consume the flag: a resolution for a picker that is no longer open is stray, and
                 // must not import a session (the renderer cleared its own copy on resolution).
-                if std::mem::take(&mut session_open) {
+                // #757: the flag carries WHICH surface opened it, so the two dismissals below are
+                // labelled with the command the operator actually typed.
+                if let Some(surface) = session_open.take() {
                     match choice {
                         jack_tui::SessionChoice::Import { id } => {
                             let args = crate::takeover::TakeoverArgs {
@@ -4296,9 +4359,16 @@ pub async fn run_interactive(
                             }
                         }
                         jack_tui::SessionChoice::Cancel => {
+                            // #757 item 3: named for the surface that raised the picker. This used
+                            // to say `/takeover session — cancelled` unconditionally, so cancelling
+                            // `/resume` reported a command the operator never ran.
+                            let message = match surface {
+                                PickerSurface::Takeover => "/takeover session — cancelled",
+                                PickerSurface::Resume => "/resume — cancelled",
+                            };
                             ui.emit(UiEvent::Notice {
                                 level: jack_tui::NoticeLevel::Info,
-                                message: "/takeover session — cancelled".into(),
+                                message: message.into(),
                             })
                             .await;
                         }

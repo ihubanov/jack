@@ -506,6 +506,23 @@ pub enum UiEvent {
         /// The message.
         message: String,
     },
+    /// A multi-line notice that keeps **one row per source line** (#757).
+    ///
+    /// Deliberately NOT [`Self::Notice`]. `Notice` is one row by contract (#685): several of its
+    /// producers carry newlines on purpose -- a child's `header\nbody`, a monitor's
+    /// `header\noutput` -- and the renderer welds those into single spaces, which is exactly what
+    /// lets `notice::source_key` group them. A *block* producer means the opposite: the `/takeover`
+    /// short help is one verb per row and its columns are its indentation, so welding it into one
+    /// paragraph is the reported defect (a run-on line nobody can read).
+    ///
+    /// So this variant says "these newlines are structure, keep them": each line becomes its own
+    /// dimmed row, carrying the theme's notice prefix, with the source's leading spaces intact.
+    /// Redaction still applies per line, so a block cannot leak a path or a raw uuid that a
+    /// one-row notice would have hidden.
+    NoticeBlock {
+        /// The block, one source line per row.
+        message: String,
+    },
     /// A multi-line, **verbatim** block for output the operator has to act on (#736).
     ///
     /// Deliberately NOT [`Self::Notice`]. A notice is ONE dimmed row, and the renderer runs its

@@ -2984,7 +2984,7 @@ impl<B: Backend> TuiUi<B> {
             // An in-place rewrite adds and removes no rows, so the heights BEFORE this row still
             // hold and only the suffix from it must re-wrap.
             self.bump_transcript_from(row);
-            self.record_notice_detail(row, message);
+            self.record_notice_detail(row, 1, message);
             return;
         }
         let row = t.len();
@@ -3005,23 +3005,53 @@ impl<B: Backend> TuiUi<B> {
         drop(fr);
         drop(t);
         drop(group);
-        self.record_notice_detail(row, message);
+        self.record_notice_detail(row, 1, message);
         self.bump_transcript_append();
     }
 
     /// #685: keep a notice row's FULL message for the full-detail view, replacing any detail
     /// already recorded for that row (a grouped or retried notice rewrites its own row).
-    fn record_notice_detail(&self, row: usize, message: &str) {
+    fn record_notice_detail(&self, row: usize, len: usize, message: &str) {
         let mut notes = self.notice_blocks.lock().unwrap();
         if let Some(block) = notes.iter_mut().find(|b| b.start == row) {
+            block.len = len;
             block.full = message.to_string();
             return;
         }
         notes.push(NoticeBlock {
             start: row,
-            len: 1,
+            len,
             full: message.to_string(),
         });
+    }
+
+    /// #757: append a BLOCK notice -- one row per source line, indentation preserved, no grouping.
+    ///
+    /// The rows are stored exactly as [`crate::notice::shorten_lines`] returns them, so a help
+    /// table's columns survive: the `-!- ` (or `[note] `) prefix is added to every row and the
+    /// source's own leading spaces stay, which is what keeps continuation lines aligned under the
+    /// first. The FULL text is recorded for the detail view keyed to all the rows it occupies, so
+    /// expanding it restores the block rather than one welded paragraph.
+    fn push_notice_block(&self, irc: bool, color: Color, message: &str) {
+        let lines = crate::notice::shorten_lines(message);
+        let mut group = self.notice_group.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        let start = t.len();
+        for line in &lines {
+            t.push(Line::from(Span::styled(
+                note_text(irc, line),
+                Style::default().fg(color),
+            )));
+            fr.push(FoldKind::Line);
+        }
+        // A block ends any live group: its last row is not a row a later notice may rewrite.
+        *group = None;
+        drop(fr);
+        drop(t);
+        drop(group);
+        self.record_notice_detail(start, lines.len().max(1), message);
+        self.bump_transcript_append();
     }
 
     /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
@@ -4828,14 +4858,21 @@ impl<B: Backend> TuiUi<B> {
         for note in notes.iter() {
             // Same dim ink as the live row, so the detail reads as the same notice, unshortened.
             let style = Style::default().fg(theme.resolve(Token::DimDetail));
-            pieces.push((
-                note.start,
-                note.start + note.len,
-                vec![Line::from(Span::styled(
-                    note_text(theme.is_irc(), &note.full.replace(['\n', '\r'], " ")),
+            // #757: a block notice restores ONE ROW PER LINE, the same shape the live rows took.
+            // A one-row notice still restores its single unshortened line, which is what keeps the
+            // path or uuid the default view hid reachable (#685).
+            let mut rows: Vec<Line<'static>> = note
+                .full
+                .lines()
+                .map(|line| Line::from(Span::styled(note_text(theme.is_irc(), line), style)))
+                .collect();
+            if rows.is_empty() {
+                rows.push(Line::from(Span::styled(
+                    note_text(theme.is_irc(), ""),
                     style,
-                ))],
-            ));
+                )));
+            }
+            pieces.push((note.start, note.start + note.len, rows));
         }
         pieces.sort_by_key(|(start, _, _)| *start);
         let mut out: Vec<Line<'static>> = Vec::with_capacity(transcript.len());
@@ -8379,6 +8416,18 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::Notice { message, .. } => {
                 self.seal_thinking_block();
                 self.push_notice(&message);
+                self.seal_assistant_block();
+            }
+            // #757: a BLOCK notice keeps one row per SOURCE line. It is a separate event because
+            // `Notice` is one row BY CONTRACT: several of its producers carry newlines on purpose
+            // (a child's `header\nbody`, a monitor's `header\noutput`), and welding those is what
+            // #685 fixed -- they group by matching their welded text. Only a producer that means
+            // "this is a table" emits this, so the two shapes cannot collide.
+            UiEvent::NoticeBlock { message } => {
+                self.seal_thinking_block();
+                let theme = self.theme.lock().unwrap().clone();
+                let color = theme.resolve(Token::DimDetail);
+                self.push_notice_block(theme.is_irc(), color, &message);
                 self.seal_assistant_block();
             }
             // #736: a report is rendered VERBATIM -- one row per `\n`, no token rewritten. It
