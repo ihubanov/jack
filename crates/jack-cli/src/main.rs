@@ -89,6 +89,9 @@ mod sage_db_snapshot;
 mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
 mod skills;
+// The capped, searchable skill and agent-type catalogs (#762): the inline budget, the
+// `find_skills`/`find_agents` search tools, and the catalog telemetry line.
+mod catalog;
 // Slash-command dispatch (#171, S9): the non-interactive resolver and its locally-answered results.
 mod slash;
 // `/orchestrate <args>` — the exploration-step expansion (#177, slice 2).
@@ -2712,10 +2715,15 @@ async fn invoke_tool(
         // name answers "that is an agent; use the Agent tool" — the same wording a live turn gets,
         // which is what makes the redirect observable without a model.
         let roster = plugin_cmd::plugin_agent_definitions(plugin_dirs);
+        // #762: the same two search tools a live launch registers, armed with the same full set —
+        // `--invoke-tool find_skills` must find what `--invoke-tool Skill` can load.
         set.register(Arc::new(skills::SkillTool::with_agent_names(
-            discovered,
+            Arc::clone(&discovered),
             skills::agent_names(&roster),
+            config_home(),
         )));
+        set.register(Arc::new(catalog::FindSkills::new(Arc::clone(&discovered))));
+        set.register(Arc::new(catalog::FindAgents::new(&roster)));
     }
     // #626: the shipped `Schedule` register (a live launch and the dump both do it), so
     // `--invoke-tool Schedule` drives the real tool and its durable store rather than a copy.

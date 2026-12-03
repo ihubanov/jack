@@ -1600,7 +1600,14 @@ pub async fn run_interactive(
             // catalog the tool resolves against and the names the redirect knows are one set.
             Arc::clone(&discovered),
             crate::skills::agent_names(&roster),
+            config_home.clone(),
         )));
+        // #762: the two search tools, armed with the SAME full discovery the `Skill` tool resolves
+        // against — never the inlined slice — so a name `find_skills` returns is always loadable.
+        set.register(Arc::new(crate::catalog::FindSkills::new(Arc::clone(
+            &discovered,
+        ))));
+        set.register(Arc::new(crate::catalog::FindAgents::new(&roster)));
     }
 
     // #348: one deny decision for this session, shared by the advertised surface, the deferred
@@ -2547,8 +2554,12 @@ pub async fn run_interactive(
     // (it is harness context, not a prior user turn) and only when the transcript does not already
     // carry it, so a `--continue` never shows or sends it twice. #388d: the `--plugin-dir` agents
     // join the same reminder (a stale one is replaced, so a resume still advertises them).
+    // #762 item 3: the reminder is capped like the skill catalogue, and the tail moves behind
+    // `find_agents`. Under the cap the bytes are the pre-#762 ones.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    jack_core::ensure_agent_types_reminder_with(&mut history, &plugin_agents);
+    let agents_cap =
+        crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(&cwd, &config_home));
+    jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the interactive start is byte-identical to the pre-#680 path.

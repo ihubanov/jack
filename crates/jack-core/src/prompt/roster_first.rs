@@ -23,8 +23,9 @@ pub const SPEC_ROSTER_FIRST: &str = r##"# Use the roster first
   over re-deriving it, and wins over delegating the same work to a generalist.
 - **Match the agent to the work.** A read-only agent (`Explore`, `Plan`) cannot edit, write or
   commit; hand it a question, and hand a change to an agent that can make one.
-- **A catalogue that does not obviously fit is still worth a search.** The listed names are what is
-  advertised, not everything an empty-match search would rule out."##;
+- **Search a truncated catalogue.** When the skill or agent list says more exist than it shows,
+  search them with `find_skills` / `find_agents` <query> and load the hit from there. The listed
+  names are only what fit the budget, so an empty match on them is not an answer."##;
 
 /// The section body. Static: always rendered, never conditional on a session fact.
 pub fn render() -> &'static str {
@@ -47,6 +48,16 @@ mod tests {
     #[test]
     fn the_rule_prefers_a_project_skill_over_improvisation() {
         assert!(render().contains("project skill"), "{}", render());
+    }
+
+    /// #762 item 4: the rule must send the model to the search tools when a catalogue is truncated
+    /// — the cap is worthless if the instruction still says the listed names are the whole set.
+    #[test]
+    fn the_rule_names_both_search_tools() {
+        let body = render();
+        assert!(body.contains("find_skills"), "{body}");
+        assert!(body.contains("find_agents"), "{body}");
+        assert!(body.contains("more exist than it shows"), "{body}");
     }
 
     /// The read-only distinction, because that is the half the incident actually broke on.
