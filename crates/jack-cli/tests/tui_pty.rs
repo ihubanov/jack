@@ -1102,7 +1102,15 @@ impl Session {
         rows: u16,
     ) -> Self {
         Self::start_with_cols(
-            base_url, home, extra, guardrails, child_env, record_trust, dir, COLS, rows,
+            base_url,
+            home,
+            extra,
+            guardrails,
+            child_env,
+            record_trust,
+            dir,
+            COLS,
+            rows,
         )
     }
 
@@ -1319,7 +1327,15 @@ impl Session {
         rows: u16,
     ) -> Self {
         Self::start_with_cols(
-            base_url, home, extra, guardrails, child_env, record_trust, dir, cols, rows,
+            base_url,
+            home,
+            extra,
+            guardrails,
+            child_env,
+            record_trust,
+            dir,
+            cols,
+            rows,
         )
     }
 
