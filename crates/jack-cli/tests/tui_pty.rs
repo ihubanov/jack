@@ -18315,6 +18315,13 @@ fn gate146_a_pasted_image_path_attaches_the_file() {
 /// art (the light-shade `░` row the art is drawn from). Either half alone would pass on the old
 /// code (the prompt always replayed) or on a fresh launch (the splash always showed); together
 /// they pin the actual regression.
+///
+/// The defect was REPORTED under `irc`, and that theme draws a different splash from a different
+/// function (`irc_banner_lines`: the five-row block wordmark plus the `-!-` info lines), so the
+/// default leg alone would leave the reported surface untested. Turn 3 repeats the resume under
+/// `JACK_THEME=irc` — via `-c`, the other path the report names — and asserts the BLOCK art
+/// survives the replay. `-c` resolves to the same `resume_from` as `--resume` (`resolve_session`),
+/// so this pins the shared replay hold, not a second mechanism.
 #[test]
 fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     let _serial = pty_lock();
@@ -18366,6 +18373,41 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
         sess.wait_until(|s| s.grid_text().contains('\u{2591}')),
         "the splash was gone once the replay landed (#770) — a resumed session \
          opened on bare history:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+
+    // Turn 3: the REPORTED surface — `irc`, reached by `-c`. The block wordmark is that theme's
+    // own art (`irc_banner_lines`), so this leg fails if only the default mark survived a replay.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["-c"],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    // The `irc` composer is `[<nick>] >`, not the default theme's `❯`, so `composer_row_index`
+    // (which keys on `❯`) would never match here — wait on the nick prompt instead.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] >")),
+        "the irc composer never appeared (turn 3):\n{}",
+        sess.grid_text()
+    );
+    // The `<zoe>` nick line, NOT a bare `SPLASHMARK_770`: the splash's own `-!- session` line
+    // carries the label, so a bare marker would match the splash and prove nothing replayed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("<zoe> SPLASHMARK_770")),
+        "the continued user turn never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}")),
+        "the irc splash was gone once the replay landed (#770) — `-c` opened on bare \
+         history under the theme the bug was reported on:\n{}",
         sess.grid_text()
     );
     sess.quit();
