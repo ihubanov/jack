@@ -14688,6 +14688,240 @@ fn persist_one_turn(home: &std::path::Path, prompt: &str, reply: &str) {
     sess.quit();
 }
 
+/// The id of the session under `home` whose transcript mentions `needle`.
+///
+/// A #761 fixture writes three sessions into one home, so `sole_session_id` cannot name any of
+/// them: this picks the one whose own text says which it is.
+fn session_id_with(home: &std::path::Path, needle: &str) -> String {
+    for proj in std::fs::read_dir(home.join("projects"))
+        .expect("projects dir")
+        .flatten()
+    {
+        for entry in std::fs::read_dir(proj.path())
+            .expect("project dir")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let mentions = std::fs::read_to_string(&path)
+                .map(|body| body.contains(needle))
+                .unwrap_or(false);
+            if mentions {
+                return path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .expect("session id is utf-8")
+                    .to_string();
+            }
+        }
+    }
+    panic!(
+        "no persisted session under {} mentions {needle}",
+        home.join("projects").display()
+    );
+}
+
+/// Persist ONE session in `home`: a completed turn, then — when `title` is given — a `/rename`.
+///
+/// The rename must reach DISK, not just the builder's screen: the witness below is a fresh launch
+/// that resumes these sessions, so a name held only in memory would be a fixture that never was.
+fn persist_titled_turn(home: &std::path::Path, prompt: &str, reply: &str, title: Option<&str>) {
+    let base = serve_sse(reply);
+    let sess = Session::start(&base, home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    type_and_submit(&sess, prompt);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(&format!("{ASSISTANT_LABEL}{reply}"))),
+        "the reply never rendered:\n{}",
+        sess.grid_text()
+    );
+    if let Some(title) = title {
+        type_and_submit(&sess, &format!("/rename {title}"));
+        await_or_block!(
+            wait_persisted(home, title),
+            "`/rename {title}` was never persisted to the session store:\n{}",
+            sess.grid_text()
+        );
+    }
+    // Wait on the OBSERVED on-disk turn, not a sleep: persistence is asynchronous and `Drop`
+    // SIGKILLs the child (#244), so a resumed launch can otherwise read a history without it.
+    await_or_block!(
+        wait_persisted(home, reply),
+        "the completed turn was never persisted to disk (#244):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// The grid row carrying the session HEADER (`jack · <session> · model · cwd · branch`), if drawn.
+///
+/// The header is asserted on its OWN row and never on the whole grid: a `/resume` also writes a
+/// transcript notice that names the session it entered, so `grid.contains(<old title>)` would stay
+/// true for the rest of the process no matter what the header did — the assertion would be about
+/// scrollback, not about the surface #761 reports.
+fn header_row(sess: &Session) -> Option<String> {
+    sess.grid_rows()
+        .into_iter()
+        .find(|l| l.trim_start().starts_with("jack \u{b7}"))
+}
+
+/// GATE 132 (#761) — switching sessions IN PLACE repaints every surface that names the session.
+///
+/// The operator's report: after `/resume`-ing another session from inside Jack, the name at the
+/// bottom (and in the header) still showed the session that was LEFT. `resume_into` read the new
+/// session's title for its own message but nothing ever called `set_session_label`, so the two
+/// identity surfaces froze at launch — every switch path had the bug, not just the picker.
+///
+/// The walk is A→B→C against the SHIPPED binary, with each session's identity made distinct on
+/// purpose:
+///
+///   * A is titled `ALPHA-ONE-761` and is the session the witness LAUNCHES into (`--resume <A>`),
+///     so the pre-switch state is a real name and not `(unnamed)`;
+///   * B is titled differently (`BETA-TWO-761`);
+///   * C is deliberately UNTITLED, so what must appear when it becomes active is C's OWN identity
+///     (its first ask), never the title of the session just left.
+///
+/// Both legs run because the issue names both surfaces and they are drawn from separate state: the
+/// `irc` status bar (`set_session_label`) and the default-theme header (`set_session_display`).
+/// Each assertion is POSITIVE — a name only the switched-TO session can supply — so the un-fixed
+/// tree cannot satisfy it: there the surfaces never repaint, so the wait expires BLOCKED.
+#[test]
+fn gate132_resume_repaints_the_session_name_on_every_surface() {
+    let _serial = pty_lock();
+    const A_TITLE: &str = "ALPHA-ONE-761";
+    const B_TITLE: &str = "BETA-TWO-761";
+    const A_MARK: &str = "ALPHAMARK_761";
+    const B_MARK: &str = "BETAMARK_761";
+    const C_MARK: &str = "GAMMAMARK_761";
+
+    let home = resume_home("gate132");
+    persist_titled_turn(&home, A_MARK, "ALPHAREPLY_761", Some(A_TITLE));
+    persist_titled_turn(&home, B_MARK, "BETAREPLY_761", Some(B_TITLE));
+    persist_titled_turn(&home, C_MARK, "GAMMAREPLY_761", None);
+
+    let a_id = session_id_with(&home, A_MARK);
+    let b_id = session_id_with(&home, B_MARK);
+    let c_id = session_id_with(&home, C_MARK);
+    assert_ne!(b_id, c_id, "the fixture wrote one session twice");
+    assert_ne!(a_id, b_id, "the fixture wrote one session twice");
+
+    // --- leg 1: the status bar, the surface the operator reported ---------------------------
+    let base = serve_sse("UNUSED_ZZZ");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--resume", a_id.as_str()],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    // The irc composer lead is `[zoe] > `, not `❯`, so the default boot wait cannot be used.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the irc prompt never appeared under JACK_THEME=irc; grid:\n{}",
+        sess.grid_text()
+    );
+    // Launched INTO A: the bar must already name A, so the switches below have a baseline. Without
+    // it a bar that named nothing would pass the `!contains(A_TITLE)` assertions for free.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains(A_TITLE)),
+        "the bar never named the session the launch resumed ({A_TITLE}); last row: {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
+    // A → B: the bottom row must show B's title and only B's.
+    type_and_submit(&sess, &format!("/resume {b_id}"));
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains(B_TITLE)),
+        "the bottom row never picked up the resumed session's title ({B_TITLE}) — the #761 \
+         defect: the bar still names the session that was left. grid:\n{}",
+        sess.grid_text()
+    );
+    let row_b = sess.status_row();
+    assert!(
+        !row_b.contains(A_TITLE),
+        "the bar named BOTH sessions after `/resume` — the old name was not replaced: {row_b:?}"
+    );
+
+    // B → C: an untitled session must show its OWN identity, not B's title.
+    type_and_submit(&sess, &format!("/resume {c_id}"));
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains(C_MARK)),
+        "the bottom row never named the untitled session it resumed by its own ask ({C_MARK}):\n{}",
+        sess.grid_text()
+    );
+    let row_c = sess.status_row();
+    assert!(
+        !row_c.contains(B_TITLE),
+        "the bar still showed the session that was LEFT ({B_TITLE}) after resuming C: {row_c:?}"
+    );
+    sess.quit();
+
+    // --- leg 2: the header, the other surface the issue names -------------------------------
+    let base2 = serve_sse("UNUSED_ZZZ");
+    let sess2 = Session::start_full(
+        &base2,
+        &home,
+        &["--resume", a_id.as_str()],
+        true,
+        &[("JACK_THEME", ""), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess2.wait_until(|s| s.composer_row_index().is_some()),
+        "the default composer `❯` never appeared with the theme unset; grid:\n{}",
+        sess2.grid_text()
+    );
+    await_or_block!(
+        sess2.wait_until(|s| header_row(s)
+            .map(|row| row.contains(A_TITLE))
+            .unwrap_or(false)),
+        "the header never named the session the launch resumed ({A_TITLE}); header: {:?}\ngrid:\n{}",
+        header_row(&sess2),
+        sess2.grid_text()
+    );
+    // A → B, on the header row alone: `B_TITLE` is the RENAME title, which lives in the header and
+    // not in the transcript (whose text is `B_MARK`), so seeing it there is the header following.
+    type_and_submit(&sess2, &format!("/resume {b_id}"));
+    await_or_block!(
+        sess2.wait_until(|s| header_row(s)
+            .map(|row| row.contains(B_TITLE))
+            .unwrap_or(false)),
+        "the header never showed the resumed session's title ({B_TITLE}) — the #761 defect: it \
+         still names the session that was left. header: {:?}\ngrid:\n{}",
+        header_row(&sess2),
+        sess2.grid_text()
+    );
+    let header_b = header_row(&sess2).expect("the header row is drawn");
+    assert!(
+        !header_b.contains(A_TITLE),
+        "the header named BOTH sessions after `/resume` — the old name was not replaced: \
+         {header_b:?}"
+    );
+
+    // B → C: the header must now carry C's own identity and must no longer carry B's title. The
+    // absence is only meaningful because the block above OBSERVED B_TITLE there a moment ago.
+    type_and_submit(&sess2, &format!("/resume {c_id}"));
+    await_or_block!(
+        sess2.wait_until(|s| header_row(s)
+            .map(|row| row.contains(C_MARK) && !row.contains(B_TITLE))
+            .unwrap_or(false)),
+        "the header did not move to the untitled session it resumed: header: {:?}\ngrid:\n{}",
+        header_row(&sess2),
+        sess2.grid_text()
+    );
+    sess2.quit();
+}
+
 /// GATE 104 (#693) — `/resume` opens a picker of THIS FOLDER's sessions, newest first, and
 /// typing filters it.
 ///

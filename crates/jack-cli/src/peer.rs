@@ -296,6 +296,41 @@ impl SessionPeer {
         &self.socket_path
     }
 
+    /// #755: republish this session's discovery entry under a new `name`, in place.
+    ///
+    /// The entry is a THIRD identity surface beside the header and the `irc` status bar: it is what
+    /// `ListPeers` and a workspace manager read, and until now it kept whatever `--name` the
+    /// process was launched with. A `/rename`, or a switch to a session whose recorded title
+    /// differs, therefore left the registry saying one thing while the screen said another.
+    ///
+    /// Nothing is invented here. The current entry is READ back and only its `name` changes, so
+    /// every other field stays exactly as `bind` observed it; and an entry that is not there --
+    /// [`SessionPeer::paths`] called without `bind`, or a platform with no inbox -- is left absent
+    /// rather than forged, because a discovery entry with no socket behind it is worse than none.
+    ///
+    /// # Errors
+    ///
+    /// The registry read or write error. The caller reports it and carries on: an identity that is
+    /// right on screen and stale in the registry is a finding, not a reason to fail the operator's
+    /// turn.
+    pub fn set_name(&self, name: Option<&str>) -> io::Result<()> {
+        let mut entry = match jack_peer::registry::read_entry(&self.registry_path) {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let wanted = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if entry.name == wanted {
+            return Ok(());
+        }
+        entry.name = wanted;
+        let body = serde_json::to_string(&entry).map_err(io::Error::other)?;
+        std::fs::write(&self.registry_path, body)
+    }
+
     /// Unlink the socket and the registry entry (the observed exit behavior).
     ///
     /// The socket is unlinked only while the path still names the node this session bound: if
@@ -528,6 +563,70 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&empty);
         let _ = std::fs::remove_dir_all(&unreadable);
+    }
+
+    /// #755: the discovery entry follows the ACTIVE session, and never invents one.
+    ///
+    /// The registry is the third identity surface (with the header and the `irc` bar), and it kept
+    /// whatever `--name` the process launched with. These are the three rules the fix rests on:
+    /// the name is rewritten in place with every OTHER field preserved, the name can be CLEARED
+    /// (an untitled session must not keep the title it left), and a peer that bound nothing is
+    /// left absent rather than given a forged socket-less entry.
+    #[test]
+    fn set_name_rewrites_the_entry_in_place_and_never_forges_one() {
+        let home = scratch_home("set-name");
+        let socket = scratch_socket("set-name");
+        let peer = SessionPeer::paths(&home, Some(&socket))
+            // Launched without `--name`: the entry has no name at all, which is the state a
+            // `/resume` or a first ask has to be able to fill.
+            .bind(&home, "session-755", Path::new("/work"), None, |_f| {})
+            .unwrap();
+        let path = peer.registry_path.clone();
+        assert_eq!(
+            jack_peer::registry::read_entry(&path).unwrap().name,
+            None,
+            "no --name, no name"
+        );
+
+        peer.set_name(Some("ALPHA-755")).unwrap();
+        let after = jack_peer::registry::read_entry(&path).unwrap();
+        assert_eq!(after.name.as_deref(), Some("ALPHA-755"));
+        // Everything else is the entry `bind` wrote -- the rewrite must not disturb it.
+        assert_eq!(after.pid, std::process::id());
+        assert_eq!(after.session_id, "session-755");
+        assert_eq!(after.cwd, "/work");
+        assert_eq!(after.messaging_socket_path, socket.display().to_string());
+
+        // Idempotent: the same name is not a write error.
+        peer.set_name(Some("ALPHA-755")).unwrap();
+        assert_eq!(
+            jack_peer::registry::read_entry(&path)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("ALPHA-755")
+        );
+
+        // Cleared: switching to an untitled session drops the name rather than keeping it.
+        peer.set_name(None).unwrap();
+        assert_eq!(jack_peer::registry::read_entry(&path).unwrap().name, None);
+
+        // An empty/blank name is absence, not a name of spaces.
+        peer.set_name(Some("   ")).unwrap();
+        assert_eq!(jack_peer::registry::read_entry(&path).unwrap().name, None);
+
+        // A peer that never bound has no entry to rewrite, and gets none invented for it.
+        let unbound_home = scratch_home("set-name-unbound");
+        let unbound = SessionPeer::paths(&unbound_home, Some(&scratch_socket("set-name-unbound")));
+        unbound.set_name(Some("GHOST-755")).unwrap();
+        assert!(
+            jack_peer::registry::read_entry(&unbound.registry_path).is_err(),
+            "a peer that bound no socket must not publish a discovery entry"
+        );
+
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&unbound_home);
     }
 
     /// #534: the runner's identity cell excludes this session's own address by default.
