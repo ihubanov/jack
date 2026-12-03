@@ -17724,6 +17724,8 @@ fn gate140_a_normal_exit_prints_the_resume_hint() {
         "the resume hint was emitted BEFORE the alternate screen was given back (hint at \
          {hint_at}, leave at {leave}) — it is wiped on teardown (#765)"
     );
+}
+
 /// The descriptors of `pid` that point at `id`'s transcript — `/proc/<pid>/fd` read as a set.
 ///
 /// Deliberately by file NAME (`<id>.jsonl`), because the id is a uuid: a second session cannot
@@ -17756,7 +17758,7 @@ fn transcript_fds(pid: libc::pid_t, id: &str) -> Vec<std::path::PathBuf> {
 ///
 /// The leak had two holders, and that is why this asserts on the file AND the lock rather than on
 /// the lock alone: the session's own append handle, and the peer-journal writer — which is a `dup`
-/// of that same descriptor *and* a clone of the lock `Arc` (`Session::peer_writer`). Closing one
+/// of that same descriptor *and* its own `Arc` onto the lock (`Session::peer_writer`). Closing one
 /// leaves the fd and the `flock` alive through the other, which is exactly how the bug survived a
 /// fix that only dropped the session.
 ///

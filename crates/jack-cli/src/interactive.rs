@@ -2399,10 +2399,10 @@ pub async fn run_interactive(
     // The transcript writer is a second append handle, because the inbox is served on a
     // background thread while the turn loop owns the session mutex.
     // #763: a SWAPPABLE slot, not a fixed `Option`. This handle is a second `dup` of the
-    // transcript fd AND a clone of the session's lock `Arc`, so it would keep the previous
-    // session's file open and its `flock` held after an in-place switch even once the session
-    // itself had released. A slot lets the switch drop it and install the new session's handle in
-    // the same step.
+    // transcript fd AND holds its own `Arc` onto the session's lock, so it would keep the
+    // previous session's file open and its `flock` held after an in-place switch even once the
+    // session itself had released. A slot lets the switch drop it and install the new session's
+    // handle in the same step.
     let peer_journal: Arc<std::sync::Mutex<Option<Session>>> =
         Arc::new(std::sync::Mutex::new(None));
     match session.as_ref() {
@@ -2431,8 +2431,8 @@ pub async fn run_interactive(
     // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
     crate::turn::spawn_peer_cleanup(peer.clone(), None);
     let peer_queue = Arc::clone(&peer_inbox);
-    // #763: the inbox thread reads the journal through a CLONE of the slot, so the turn loop can
-    // still swap the handle underneath it on a switch.
+    // #763: the inbox thread reads the journal through its own `Arc` onto the slot, so the turn
+    // loop can still swap the handle underneath it on a switch.
     let peer_journal_thread = Arc::clone(&peer_journal);
     let bound = peer.bind(
         &config_home,
@@ -5281,11 +5281,11 @@ async fn resume_into<U: Ui>(
     })
     .await;
     // #763: B's handle and lock are ours now, so the session we came from can let go. The order is
-    // load-bearing: the peer-journal handle is a `dup` of A's transcript fd AND a clone of A's lock
-    // `Arc`, so it is dropped FIRST — releasing the session while that handle lived would close one
-    // reference and leave the descriptor and the `flock` alive, which is precisely the leak #763
-    // reports. Building B's successor before that point keeps the slot from ever being observed
-    // empty-and-then-filled by the inbox thread.
+    // load-bearing: the peer-journal handle is a `dup` of A's transcript fd AND holds its own `Arc`
+    // onto A's lock, so it is dropped FIRST — releasing the session while that handle lived would
+    // close one owner and leave the descriptor and the `flock` alive, which is precisely the leak
+    // #763 reports. Building B's successor before that point keeps the slot from ever being
+    // observed empty-and-then-filled by the inbox thread.
     let successor = opened.peer_writer().ok();
     *peer_journal.lock_ok() = None;
     if let Some(current) = current {
