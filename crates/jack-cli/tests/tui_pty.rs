@@ -17452,3 +17452,276 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
     );
     narrow.quit();
 }
+
+// --- #765: a startup refusal must survive the teardown, and the exit must say how to come back -
+
+/// The session every #765 gate drives. A fixed UUID (not a fresh one) because the lock file the
+/// gate takes and the id the child is told to resume must name the SAME session — a generated id
+/// would be one more thing that could disagree between the harness and the binary.
+const SID_765: &str = "76576576-5765-4765-8765-765765765765";
+/// The session's recorded `/rename` name (#693) — the refusal and the exit hint both show it, and a
+/// bare uuid is exactly the unreadable thing the issue complains about.
+const NAME_765: &str = "kai-agentic-fleet";
+
+/// `<home>/projects/<slug>` for a session started in the test runner's own cwd.
+///
+/// The slug rule is the store's (`cwd` with every `/` replaced by `-`), and it must match what the
+/// CHILD computes: `Session::start_with` leaves the child in this process's cwd, so the child's
+/// project dir is this one. Deriving it rather than hard-coding keeps the gate about the lock and
+/// not about where the harness happens to run.
+fn project_dir_765(home: &std::path::Path) -> std::path::PathBuf {
+    let cwd = std::env::current_dir().expect("current_dir for the project slug");
+    home.join("projects")
+        .join(cwd.to_string_lossy().replace('/', "-"))
+}
+
+/// Write the transcript the gate resumes: one user turn and the `custom-title` record that names
+/// it. Written as JSONL directly — the shape is the store's own contract (`docs/spec/session`), and
+/// a real turn through the mock gateway would cost a provider round-trip to produce a file whose
+/// content is not what is under test.
+fn seed_transcript_765(home: &std::path::Path) {
+    let dir = project_dir_765(home);
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    let records = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "message": { "role": "user", "content": [ { "type": "text", "text": "PRIOR_765" } ] },
+        }),
+        serde_json::json!({ "type": "custom-title", "customTitle": NAME_765 }),
+    ];
+    let body: String = records
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<Vec<String>>()
+        .concat();
+    std::fs::write(dir.join(format!("{SID_765}.jsonl")), body).expect("write the seed transcript");
+}
+
+/// A pid that certainly existed and is certainly gone — for the stale-lock gate.
+fn a_dead_pid_765() -> u32 {
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .expect("spawn the short-lived process whose pid the stale lock records");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+/// Hold `<id>.lock` from THIS process, the way a second jack window would (#753): `flock(LOCK_EX)`
+/// plus the holder record the refusal reads.
+///
+/// The lock is taken by the test process rather than by a second `jack` because the property under
+/// test is what the SESSION's opener prints, not what a second full TUI does. The flock is real and
+/// cross-process — the child sees the same `EWOULDBLOCK` a second window would produce.
+fn hold_lock_765(home: &std::path::Path, holder_pid: u32) -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+    let dir = project_dir_765(home);
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    let path = dir.join(format!("{SID_765}.lock"));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .expect("open the session lock");
+    // SAFETY: `file` owns a valid fd for the duration of the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "the gate could not take the session lock itself");
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    file.write_all(
+        serde_json::json!({ "pid": holder_pid, "since": since })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("write the holder record");
+    file.flush().expect("flush the holder record");
+    file
+}
+
+/// Leave a STALE lock behind: the file and a holder record naming a DEAD pid, with nobody holding
+/// the flock — the shape a `SIGKILL`ed session leaves (#765 item 4).
+fn leave_stale_lock_765(home: &std::path::Path) {
+    std::fs::write(
+        project_dir_765(home).join(format!("{SID_765}.lock")),
+        serde_json::json!({ "pid": a_dead_pid_765(), "since": 1_700_000_000_000u64 }).to_string(),
+    )
+    .expect("write the stale lock");
+}
+
+/// The last index of `needle` in `hay` — the ORDER assertions need the FINAL screen transition,
+/// not the first one (a resumed session can enter and leave the alternate screen more than once).
+fn rfind_bytes_765(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// #765 (1, 2) — a refusal for a HELD session is readable on the terminal after jack exits, and it
+/// names the holder well enough to act on.
+///
+/// The operator's report: `jack --resume <id>` "returned to the shell printing only the vitals
+/// line, with no reason given". The refusal WAS printed — inside the alternate screen, where
+/// teardown wiped it. Two things could hide that, so this gate is explicit about both:
+///
+/// * **Where it is printed.** The ORDER assertion is the load-bearing one: the refusal must precede
+///   the `ESC[?1049h` that takes the screen or follow the `ESC[?1049l` that gives it back. A refusal
+///   between them is on a surface teardown wipes, whatever any byte stream contains.
+/// * **What it says.** The name the operator knows the session by, the holding pid AND its tty (a
+///   pid alone cannot be found among many windows), and the exact fork command — an option has to
+///   be copyable, not described.
+///
+/// The grid is asserted only in the restore case: the harness's emulated screen CLEARS on
+/// `ESC[?1049h`, so a fix that refuses BEFORE taking the screen legitimately leaves nothing in the
+/// grid — and must not be graded as a failure for it.
+#[test]
+fn gate765a_a_held_session_refusal_survives_terminal_teardown() {
+    let _serial = pty_lock();
+    let home = private_home("765held");
+    seed_transcript_765(&home);
+    // The holder is THIS process: alive, so the refusal must name it rather than take over.
+    let held = hold_lock_765(&home, std::process::id());
+
+    let sess = Session::start_with(&serve_sse(REPLY), &home, &["--resume", SID_765]);
+    assert!(
+        sess.wait_exit(30),
+        "`jack --resume` on a held session did not exit; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let raw = sess.raw_bytes();
+    let stream = String::from_utf8_lossy(&raw).into_owned();
+
+    // What it says — asserted on the emitted bytes, so it is "did jack SAY this", not "did the
+    // screen happen to keep it".
+    assert!(
+        stream.contains(NAME_765),
+        "the refusal never named the session (its `/rename` title is how an operator recognises it); \
+         emitted:\n{stream}"
+    );
+    assert!(
+        stream.contains(&format!("pid {}", std::process::id())),
+        "the refusal did not name the holding pid (#765); emitted:\n{stream}"
+    );
+    // The holder is THIS process, and `cargo test` gives it no tty, so demanding `/dev/pts/N`
+    // here would assert the harness's environment rather than jack's message. What the issue
+    // asks for is that the refusal ACCOUNTS for the holder's terminal — a `/dev/...` path when
+    // there is one, an explicit "no tty" when there is not. Silence about the tty is the defect.
+    assert!(
+        stream.contains("/dev/") || stream.contains("no tty"),
+        "the refusal never accounted for the terminal the holder is on — a pid alone cannot be \
+         found among many windows (#765); emitted:\n{stream}"
+    );
+    assert!(
+        stream.contains(&format!("jack --resume {SID_765} --fork-session")),
+        "the refusal did not give the exact fork command — it must be copyable, not described \
+         (#765); emitted:\n{stream}"
+    );
+
+    // Where it is printed: the primary screen, before or after the TUI owned it. This is what
+    // separates the fix from the reported bug.
+    let refusal_at = find_bytes(&raw, NAME_765.as_bytes()).expect("refusal bytes in the stream");
+    let enter = find_bytes(&raw, b"\x1b[?1049h");
+    let leave = rfind_bytes_765(&raw, b"\x1b[?1049l");
+    let before_screen = enter.is_none() || refusal_at < enter.unwrap();
+    let after_screen = leave.is_some() && refusal_at > leave.unwrap();
+    assert!(
+        before_screen || after_screen,
+        "the refusal is written while the TUI owns the alternate screen (refusal at {refusal_at}, \
+         enter at {enter:?}, leave at {leave:?}) — the shape teardown wipes, which read as a silent \
+         exit (#765)"
+    );
+    drop(held);
+}
+
+/// #765 (4) — a lock whose holder is DEAD does not refuse: the next open takes it over.
+///
+/// The blast radius of the refusal is a stranded lock file. `flock(2)` already releases on process
+/// death, so the takeover must be visible as "the session simply opens" — no prompt, no
+/// hand-deleted file, and no human reading a pid table to decide whether it is safe.
+#[test]
+fn gate765b_a_stale_lock_with_a_dead_holder_is_taken_over() {
+    let _serial = pty_lock();
+    let home = private_home("765stale");
+    seed_transcript_765(&home);
+    leave_stale_lock_765(&home);
+
+    let sess = Session::start_with(&serve_sse(REPLY), &home, &["--resume", SID_765]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "a session with a DEAD lock holder was refused instead of taken over (#765); grid:\n{}",
+        sess.grid_text()
+    );
+    // The restored history is there — the takeover resumed the session, it did not start a new one.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("PRIOR_765")),
+        "the taken-over session did not replay its history; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("is open in pid"),
+        "a dead holder's lock produced a refusal (#765); grid:\n{grid}"
+    );
+    sess.quit();
+    let _ = sess.wait_exit(10);
+}
+
+/// #765 (3) — a normal exit says how to come back, on the screen the operator is left with.
+///
+/// The issue's operator request: after the screen is restored, print
+/// `resume this session: jack --resume <id>  (<name>)`. Both halves matter — the id is what a
+/// resume needs, and the name is how a human recognises which session it was. The hint must be on
+/// the FINAL screen and after the alternate screen is given back, or it is the same silent exit
+/// this issue is about.
+#[test]
+fn gate765c_a_normal_exit_prints_the_resume_hint() {
+    let _serial = pty_lock();
+    let home = private_home("765hint");
+    seed_transcript_765(&home);
+
+    let sess = Session::start_with(&serve_sse(REPLY), &home, &["--resume", SID_765]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the session never started; grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+    assert!(
+        sess.wait_exit(15),
+        "the session did not exit on the Ctrl-C double-press; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let raw = sess.raw_bytes();
+    let stream = String::from_utf8_lossy(&raw).into_owned();
+    let want = format!("resume this session: jack --resume {SID_765}");
+
+    // Graded on the BYTES, for the reason the #290 (D) gate gives: the hint must be written after
+    // `ESC[?1049l`, and a line written after the restore is visible on a real terminal. The
+    // harness's emulated grid is not a witness here — it never restores a cursor on leave, so a
+    // long line can wrap or overwrite the frame and read as absent.
+    assert!(
+        stream.contains(&want),
+        "no resume hint after a normal exit (#765) — the operator is left with a silent shell; \
+         emitted:\n{stream}"
+    );
+    assert!(
+        stream.contains(NAME_765),
+        "the resume hint did not show the session's name — an id alone is unreadable; \
+         emitted:\n{stream}"
+    );
+    // ORDER: after the restore, not before it. A hint printed into the alternate screen is wiped,
+    // which is the same silent exit #765 reports for the refusal.
+    let hint_at = find_bytes(&raw, want.as_bytes()).expect("hint bytes in the stream");
+    let leave =
+        rfind_bytes_765(&raw, b"\x1b[?1049l").expect("the session left the alternate screen");
+    assert!(
+        hint_at > leave,
+        "the resume hint was emitted BEFORE the alternate screen was given back (hint at \
+         {hint_at}, leave at {leave}) — it is wiped on teardown (#765)"
+    );
+}
