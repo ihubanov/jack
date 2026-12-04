@@ -40,6 +40,30 @@
 //!
 //! A default build has no live provider transport, so the shipped binary cannot reach a turn; the
 //! behaviour exists only in a live build. Gated the same way its #467, #696 and #306 siblings are.
+
+//! ## Why the judge stub had to be made to answer (#786)
+//!
+//! This witness was the flakiest test on CI: `Found 2 copies` on most runs, ~80 s a run, and a
+//! trace reading `[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 20000 ms`.
+//!
+//! The double copy was NOT a product race. Two faults in this file's own judge stub produced it:
+//!
+//! * it framed the request by reading to EOF, seeing `verify_a`, or hitting a 1 MiB cap — so every
+//!   hunch probe, which never names `verify_a`, blocked the stub until the CLIENT's budget expired;
+//! * it replied `{}`, which parses as `JudgeCall::Unusable`, so the probe failed open even when it
+//!   did get through.
+//!
+//! Those stalls are 20 and 30 s apiece. Each one held the driver inside a judge call, so the
+//! sampler kept depositing windows that nobody drained and the next request took them all at once —
+//! four different windows in one request, which reads exactly like the second wake point 1 is
+//! looking for. The evidence is the byte sizes: the four coalesced deposits were 398, 416, 189 and
+//! 193 bytes, i.e. distinct windows, so the FOLD was working and the request count was not.
+//!
+//! Two things now keep that from being possible: [`judge_reply`] frames and answers every probe, so
+//! no judge call can outlive a request; and [`WATCH_SCRIPT`] prints slower than the sampling
+//! interval, so a window is one fixed line by construction instead of depending on where a boundary
+//! happened to fall. Runtime fell from ~81 s to ~20 s. The assertion itself is untouched: it still
+//! demands at most one copy per request.
 #![cfg(feature = "live-transport")]
 
 use std::io::{Read, Write};
@@ -58,12 +82,19 @@ const TASK: &str = "sweep today's conversations into a digest";
 /// The watch's label, as the relayed report is headed with it.
 const WATCH_DESC: &str = "768-watch";
 
-/// The watch reprints one identical line for fifteen seconds: three sampling windows (#431's
-/// interval is 5 s) whose content is the same, which is precisely the live defect's shape.
+/// The watch reprints one identical line, which is precisely the live defect's shape.
+///
+/// #786: the cadence is deliberately SLOWER than the 5 s sampling interval (#431), not faster.
+/// At `sleep 0.25` a window held ~20 lines and each window's boundary fell between two prints, so
+/// consecutive windows differed by a line (220 bytes, then 209, then 11) and NONE of them was a
+/// repeat — the run then had to be lucky about where a boundary landed to fold anything at all.
+/// At `sleep 7` every window holds exactly one print, so every non-empty window is the same bytes
+/// and the fold is a property of the script rather than of the clock. Eight prints span ~56 s,
+/// inside the 60 s `timeoutSeconds` the turn arms.
 ///
 /// The sentinel is assembled at run time (`$(printf 768)`) so the *command text* — which every
 /// request echoes back inside the `tool_use` block — does not contain it.
-const WATCH_SCRIPT: &str = "for i in $(seq 60); do echo REPEAT-$(printf 768); sleep 0.25; done";
+const WATCH_SCRIPT: &str = "for i in $(seq 8); do echo REPEAT-$(printf 768); sleep 7; done";
 
 /// The model's completion claim, identical every time so a refusal is about the EVIDENCE and never
 /// about two different sentences.
@@ -215,35 +246,58 @@ fn serve_unused_judge() -> (String, Arc<AtomicUsize>) {
             // have failed this witness for the wrong reason — and, worse, would have hidden a real
             // verify-judge hit among the noise. The verify site is identified by its own check id
             // (`verify_a`, `crate::verify::AXIS_A_CHECK`), which only this path sends.
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match sock.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        request.extend_from_slice(&chunk[..n]);
-                        if request.windows(8).any(|w| w == b"verify_a") {
-                            break;
-                        }
-                        // A request that never names `verify_a` is not this stub's concern; stop
-                        // reading once it is clearly not going to name it.
-                        if request.len() > 1 << 20 {
-                            break;
-                        }
-                    }
-                }
-            }
+            // #786: FRAME the request, exactly as `read_full_request` does for the gateway. The
+            // old loop here broke only on EOF, on seeing `verify_a`, or on a 1 MiB cap — so any
+            // judge call that never names `verify_a` blocked in `read` until the CLIENT gave up.
+            // The hunch judge posts several such calls (`0,1,2…`, `pin`, `switch`, `report`), so
+            // every one of them burned the full caller budget before this stub replied, and the
+            // debug trace read `/unreachable judge … after 30000 ms/`. Those stalls are what let
+            // monitor windows pile up undrained and then land coalesced in one later request, so
+            // the #768 witness graded the timing of a stubbed-out judge rather than the fold.
+            let request = read_full_request(&mut sock);
             if request.windows(8).any(|window| window == b"verify_a") {
                 seen.fetch_add(1, Ordering::SeqCst);
             }
+            // #786: ANSWER, and answer every check the request named. A `{}` body parses as
+            // `JudgeCall::Unusable` (an empty `results` map is not a verdict), so the hunch judge
+            // still recorded a FAILED round on every probe and the trace kept reading `unreachable
+            // judge`. Echoing one confident `p_yes` per requested check makes each probe a real
+            // `Answered`, so this stub is instant AND usable.
+            let reply = judge_reply(&request);
             let _ = sock.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
             );
             let _ = sock.flush();
         }
     });
     (format!("http://{addr}"), hits)
+}
+
+/// A `/v1/judge` answer naming a confident YES for every check the request asked about (#786).
+///
+/// The ids come out of the request's own `checks` object, so this answers whatever the caller
+/// probed (`0,1,2…`, `pin`, `switch`, `report`, …) instead of a hardcoded set that would leave the
+/// rest unanswered. The VALUE is arbitrary but fixed — no check on this path is graded on it, and
+/// `0.9` keeps it clear of `is_unsure`'s middle band so hunch never re-asks at max effort.
+fn judge_reply(request: &[u8]) -> String {
+    let text = String::from_utf8_lossy(request);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let checked: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    let mut results = serde_json::Map::new();
+    for id in checked
+        .get("checks")
+        .and_then(|c| c.as_object())
+        .map(|c| c.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        results.insert(id, serde_json::json!({ "p_yes": 0.9 }));
+    }
+    serde_json::json!({ "results": results }).to_string()
 }
 
 fn scratch(home: &Path, name: &str) -> std::path::PathBuf {
@@ -366,6 +420,14 @@ fn a_stuck_watch_does_not_reset_the_goal_list_or_the_refusal_budget() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let window_header = json_escaped(&format!("[monitor \"{WATCH_DESC}\" output"));
+    // #786: write the captured request bodies beside the trace. The `Found N copies` assertion
+    // says a request carried a window twice but not WHICH request or which window, and the failure
+    // is intermittent, so the artefacts have to outlive the run to be read at all.
+    let dump = home.join("bodies");
+    let _ = std::fs::create_dir_all(&dump);
+    for (ix, body) in bodies_snapshot.iter().enumerate() {
+        let _ = std::fs::write(dump.join(format!("{ix:03}.json")), body);
+    }
     let mut requests_with_report = 0;
     for body in &bodies_snapshot {
         let text = String::from_utf8_lossy(body);
