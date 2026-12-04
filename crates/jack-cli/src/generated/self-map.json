@@ -607,6 +607,10 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_REASONING_TRAINING",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_REPEAT_NUDGE",
           "path": "crates/jack-core/src/repeat_nudge.rs"
         },

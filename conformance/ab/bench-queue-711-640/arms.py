@@ -295,6 +295,11 @@ COUNT_FILL_SWITCH = "JACK_REASONING_REWRITE_COUNT_FILL"
 #: can appear.
 EXPLORE_SWITCH = "JACK_REASONING_EXPLORE"
 
+#: #788: exploration runs ONLY in a training run. The run kind's default is `Interactive` now, which
+#: still writes lessons but is never steered, so the treatment arm below has to say training or it
+#: would force nothing and measure an inert null. Never carries exploration by itself.
+TRAINING_SWITCH = "JACK_REASONING_TRAINING"
+
 #: #592: the deliverable check -- before the final answer, compare the task's EXPLICIT deliverables
 #: against the workspace and re-enter the loop ONCE naming what is missing
 #: (crates/jack-core/src/deliverable_check.rs, `DELIVERABLE_CHECK_ENV`; armed in
@@ -373,10 +378,13 @@ ARMS: dict[str, dict[str, dict[str, str]]] = {
         # to count) while exploration PLUS fill moved DS tools 56 -> 78 and recovery 85 -> 102. The
         # pair is therefore `on` vs `on-exf`, whose treatment differs from the shipped writer by both
         # switches; `on-cf` stays in the set so the fill-on-its-own null can still be read here.
+        # `TRAINING_SWITCH` is not a third mechanism (#788): it only opens the run kind exploration
+        # is gated on, so the arm still measures `fill + explore` with it armed.
         "on-exf": {
             REASONING_AGENT_SWITCH: "1",
             COUNT_FILL_SWITCH: "1",
             EXPLORE_SWITCH: "1",
+            TRAINING_SWITCH: "1",
         },
     },
     # #680 step 2, two arms. The capped arm is named `cap`, not `on`, on purpose: in #711 and #640

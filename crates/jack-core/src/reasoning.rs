@@ -198,12 +198,19 @@ pub const ENV_REASONING_DIRECTIVE_MS: &str = "JACK_REASONING_DIRECTIVE_MS";
 
 /// The switch that says this run is a **scored evaluation**, so it must write nothing (§5.1).
 ///
-/// Default off, which means every ordinary launch is a `Training` run and therefore may write when
-/// the gate is on. The default is the safe one in the direction that matters: a measurement arm is
-/// always launched deliberately by a harness, while a normal session is what runs when nobody says
-/// anything. A harness that wants a clean read sets this and gets a run that consults but never
-/// teaches.
+/// Default off. A harness that wants a clean read sets this and gets a run that consults but never
+/// teaches. It outranks [`ENV_REASONING_TRAINING`]: a measurement must leave nothing behind, so an
+/// eval arm that also happens to carry the training flag is still an eval.
 pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
+
+/// The switch that says this run is a genuine **training** run (#788), so exploration may steer it.
+///
+/// Default off, and the reason is the safety half of #788: the default run is
+/// [`RunKind::Interactive`], which still learns but is never steered by code. Leaving
+/// `JACK_REASONING_EXPLORE=1` in an ordinary session therefore no longer hijacks a real task's pick
+/// onto a never-tried option — an arm that WANTS the steering says so here, explicitly. Ignored when
+/// [`ENV_REASONING_EVAL`] is truthy.
+pub const ENV_REASONING_TRAINING: &str = "JACK_REASONING_TRAINING";
 
 /// #640 note 36788: the BEHAVIOUR switch for the inert consult — arm the decision call on a
 /// directive-less choice. Default **off**, and separate from the recording, which is unconditional.
@@ -280,8 +287,11 @@ pub const ENV_REASONING_REWRITE_COUNT_FILL: &str = "JACK_REASONING_REWRITE_COUNT
 ///
 /// Three limits are deliberate and each is a fact the A/B needs:
 ///
-/// * **training only** — a scored evaluation must not be steered by code, or the thing being
-///   measured changes while it is measured ([`RunKind::may_write`] is the same switch);
+/// * **training only** — a scored evaluation must not be steered, and neither must an ordinary
+///   interactive session, or a real task changes itself while it runs. The gate is
+///   [`RunKind::may_explore`], deliberately NARROWER than the [`RunKind::may_write`] the lesson
+///   writer takes: lessons still learn in an interactive run, only the steering waits for an
+///   explicit `JACK_REASONING_TRAINING` (#788);
 /// * **once per `(situation, kind)`** — without the ledger a run would re-take the same kind every
 ///   time it reached the same situation, which is not exploration but a new fixed rule;
 /// * **the give-up kind is excluded** — [`DomainSpec::give_up_kind`] is the one option that must
@@ -364,16 +374,19 @@ pub struct ReasoningSettings {
     /// #752 candidate 3: force one never-taken non-give-up option in a training episode where no
     /// kind has strong evidence ([`ENV_REASONING_EXPLORE`]). Off by default.
     ///
-    /// It changes what a choice **picks**, and only in a training run, so it is independent of both
-    /// rewrite switches above and can be A/B'd with the fill as one treatment.
+    /// It changes what a choice **picks**, and only in a [`RunKind::Training`] run, so it is
+    /// independent of both rewrite switches above and can be A/B'd with the fill as one treatment.
     pub explore: bool,
-    /// What kind of run this is, so a **scored evaluation** is never steered by code (§12.4).
+    /// What kind of run this is: whether it may write at all, and whether it may be steered (§12.4).
     ///
     /// Carried here rather than passed to each consult because exploration is the only behaviour
     /// that reads it mid-run, and it must read the SAME value the write half already takes:
-    /// [`ENV_REASONING_EVAL`] resolved once, in [`Self::from_get`], beside the switches it has to
-    /// agree with. Defaults to [`RunKind::Training`], which is inert on its own — `explore` above is
-    /// the switch, so a run that never arms it cannot explore whether this is training or not.
+    /// [`ENV_REASONING_EVAL`] / [`ENV_REASONING_TRAINING`] resolved once, in [`Self::from_get`],
+    /// beside the switches they have to agree with.
+    ///
+    /// Defaults to [`RunKind::Interactive`] (#788): an ordinary session learns but is NOT steered,
+    /// so a stray `JACK_REASONING_EXPLORE=1` cannot force a never-tried option onto a real task.
+    /// `explore` is still the switch — a run that never arms it cannot explore whatever this says.
     pub run_kind: RunKind,
 }
 
@@ -392,7 +405,7 @@ impl Default for ReasoningSettings {
             outcome_grounded_rewrite: false,
             count_fill_rewrite: false,
             explore: false,
-            run_kind: RunKind::Training,
+            run_kind: RunKind::Interactive,
         }
     }
 }
@@ -8401,8 +8414,9 @@ fn remaining_labels(choice: &Choice, verdict: &Verdict) -> Vec<String> {
 ///
 /// Five conditions, each one a fact the A/B depends on:
 ///
-/// * **armed, and training only** — [`RunKind::may_write`] is the same gate the write half takes,
-///   so a scored evaluation is never steered by code (§12.4);
+/// * **armed, and training only** — [`RunKind::may_explore`], NARROWER than the
+///   [`RunKind::may_write`] the write half takes, so neither a scored evaluation nor an ordinary
+///   interactive session is steered by code (§12.4, #788: a real task must not be steered);
 /// * **nothing already picked** — a proved completion or a single remaining option is CODE's answer
 ///   and stands; exploration fills a vacuum, it does not overrule one;
 /// * **no strong evidence on the table** — a live `PREFER` for any kind still offered means the set
@@ -8421,7 +8435,7 @@ fn exploration_pick(
     settings: ReasoningSettings,
     ledger: &ExplorationLedger,
 ) -> Option<String> {
-    if !settings.explore || !settings.run_kind.may_write() || verdict.pick.is_some() {
+    if !settings.explore || !settings.run_kind.may_explore() || verdict.pick.is_some() {
         return Option::None;
     }
     // An abstention is a decision NOT to pick, and it stands: the ranking failed, the config was
@@ -9713,10 +9727,22 @@ pub fn consult(
 /// A scored **evaluation** run must leave no trace: no rewrite, no adoption, no pointer move. If it
 /// did, the thing being measured would change while it was being measured, which is the whole reason
 /// the dodge is refused rather than noted.
+///
+/// The middle variant is #788's fix. The default used to be [`Self::Training`], which made every
+/// ordinary session training and therefore eligible to steer a real task onto a never-tried option
+/// ([`may_explore`](Self::may_explore) gates that separately from writing). Now an ordinary session
+/// is [`Self::Interactive`]: it still LEARNS, but a run has to say [`Self::Training`] out loud before
+/// exploration may steer its real task.
+///
+/// The three-way rule, in the one place it is resolved ([`run_kind_from_get`]): truthy
+/// [`ENV_REASONING_EVAL`] is [`Self::Evaluation`], truthy [`ENV_REASONING_TRAINING`] is
+/// [`Self::Training`], and otherwise [`Self::Interactive`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RunKind {
-    /// An ordinary run: the agent may rewrite, trial and adopt.
+    /// An ordinary session: the agent may rewrite, trial and adopt, so lessons still learn.
     #[default]
+    Interactive,
+    /// A genuine training run: everything an interactive run writes, and exploration may steer it.
     Training,
     /// A scored evaluation: **nothing** is written.
     Evaluation,
@@ -9727,14 +9753,30 @@ impl RunKind {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Interactive => "interactive",
             Self::Training => "training",
             Self::Evaluation => "evaluation",
         }
     }
 
     /// Whether this run may write at all.
+    ///
+    /// [`Self::Interactive`] deliberately answers `true`: an ordinary session must keep learning.
+    /// Writing is the wide gate; exploration is the narrow one ([`Self::may_explore`]).
     #[must_use]
     pub fn may_write(self) -> bool {
+        matches!(self, Self::Training | Self::Interactive)
+    }
+
+    /// Whether exploration may force an untried option onto this run (#788).
+    ///
+    /// Narrower than [`Self::may_write`] on purpose. Only a genuine [`Self::Training`] run explores:
+    /// forcing a pick changes what the real task actually does, and an interactive task must not be
+    /// steered onto a never-tried option just because `JACK_REASONING_EXPLORE` was left on in the
+    /// environment. Lessons are the quiet half and keep writing in both modes; the steering half
+    /// waits for a run that explicitly said training.
+    #[must_use]
+    pub fn may_explore(self) -> bool {
         matches!(self, Self::Training)
     }
 }
@@ -9743,25 +9785,30 @@ impl RunKind {
 /// which is why this is a constant and not a cap the domain tunes.
 pub const MAX_REWRITES_PER_TASK: u32 = 1;
 
-/// Whether this run may learn, from [`ENV_REASONING_EVAL`].
+/// Whether this run may learn, from [`ENV_REASONING_EVAL`] and [`ENV_REASONING_TRAINING`].
 ///
-/// The in-process default is [`RunKind::Training`], and that is a deliberate choice rather than an
-/// oversight: [`RunKind::Evaluation`] is the **opt-out**, because a run that silently stopped
-/// learning because a variable was absent is the confound this whole project exists to avoid, while
-/// a measurement arm is always launched on purpose and can afford one variable. Resolved here
-/// rather than read at the write site so the CLI and a test resolve it the same way.
+/// The three-way rule: an evaluation is the opt-OUT of writing, an explicit training flag the
+/// opt-IN of steering, and anything else [`RunKind::Interactive`] — it learns but is not steered.
+/// Resolved here rather than read at the write site so the CLI and a test resolve it the same way.
 #[must_use]
 pub fn run_kind_from_env() -> RunKind {
     run_kind_from_get(|key| std::env::var(key).ok())
 }
 
-/// [`Self::run_kind_from_env`] over an injected lookup, so the parsing needs no process
-/// environment and a test can pin both spellings.
+/// [`run_kind_from_env`] over an injected lookup, so the parsing needs no process environment and a
+/// test can pin all three spellings.
+///
+/// `Evaluation` wins over `Training` when both are set: a scored arm must leave nothing behind, so a
+/// launch that armed the training switch out of habit and the eval switch for a measurement is a
+/// measurement.
 #[must_use]
 pub fn run_kind_from_get(get: impl Fn(&str) -> Option<String>) -> RunKind {
     match get(ENV_REASONING_EVAL) {
         Some(value) if truthy(&value) => RunKind::Evaluation,
-        _ => RunKind::Training,
+        _ => match get(ENV_REASONING_TRAINING) {
+            Some(value) if truthy(&value) => RunKind::Training,
+            _ => RunKind::Interactive,
+        },
     }
 }
 
@@ -21417,10 +21464,14 @@ mod exploration_tests {
         }
     }
 
+    /// The armed explore settings, and TRAINING explicitly (#788): the default is now
+    /// [`RunKind::Interactive`], which never explores, so every exploration test has to say training
+    /// or it silently stops exercising the rule.
     fn exploring() -> ReasoningSettings {
         ReasoningSettings {
             gate: true,
             explore: true,
+            run_kind: RunKind::Training,
             ..Default::default()
         }
     }
@@ -21561,6 +21612,95 @@ mod exploration_tests {
             exploration_pick(&choice, &verdict, &[], eval, &ledger),
             None,
             "a run being measured must not change while it is measured"
+        );
+    }
+
+    /// #788 THE SAFETY FIX: an ordinary interactive run is never steered, even with the switch
+    /// armed. Armed `EXPLORE` in a real session used to steer because the default run kind was
+    /// training; a forced pick changes what the task actually does, and a real task must not be
+    /// steered. Same choice and verdict as the positive test below, so only the kind differs.
+    #[test]
+    fn an_interactive_run_never_explores() {
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        let interactive = ReasoningSettings {
+            gate: true,
+            explore: true,
+            run_kind: RunKind::Interactive,
+            ..Default::default()
+        };
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], interactive, &ledger),
+            None,
+            "an ordinary session must be left to run exactly the pick it decided"
+        );
+        assert!(
+            exploration_pick(&choice, &verdict, &[], exploring(), &ledger).is_some(),
+            "and the SAME table under training still explores, so the kind is the only difference"
+        );
+    }
+
+    /// #788: the interactive default and the safety gate agree on BOTH halves — writing stays wide,
+    /// steering narrows. A safety fix that silently stopped lessons learning would be a second bug.
+    #[test]
+    fn an_interactive_run_still_writes_but_does_not_explore() {
+        assert!(
+            RunKind::default().may_write(),
+            "lessons must keep learning in an ordinary session"
+        );
+        assert!(
+            !RunKind::default().may_explore(),
+            "but a never-tried option must not be forced onto a real task"
+        );
+        assert!(
+            !lesson_write_permission(
+                ReasoningSettings {
+                    gate: true,
+                    ..Default::default()
+                },
+                RunKind::Interactive,
+                RewriteTrigger::new(Outcome::Stuck, 0, true),
+            )
+            .is_err(),
+            "the interactive writer is permitted"
+        );
+        assert!(RunKind::Training.may_write() && RunKind::Training.may_explore());
+        assert!(!RunKind::Evaluation.may_write() && !RunKind::Evaluation.may_explore());
+    }
+
+    /// #788: the three-way resolution, pinned on the injected lookup so no process environment is
+    /// needed. Nothing set is interactive; the training flag is the only way to training; eval
+    /// outranks training because a measurement must leave nothing behind.
+    #[test]
+    fn the_run_kind_is_resolved_three_ways() {
+        assert_eq!(run_kind_from_get(|_| None), RunKind::Interactive);
+        assert_eq!(
+            run_kind_from_get(|key| (key == ENV_REASONING_TRAINING).then(|| "1".to_string())),
+            RunKind::Training
+        );
+        assert_eq!(
+            run_kind_from_get(|key| (key == ENV_REASONING_EVAL).then(|| "1".to_string())),
+            RunKind::Evaluation
+        );
+        assert_eq!(
+            run_kind_from_get(|key| {
+                matches!(key, ENV_REASONING_EVAL | ENV_REASONING_TRAINING).then(|| "1".to_string())
+            }),
+            RunKind::Evaluation,
+            "eval wins: the training switch left on by habit must not defeat a measurement"
+        );
+        for falsy in ["0", "false", "no", "off", "disabled", ""] {
+            assert_eq!(
+                run_kind_from_get(|key| (key == ENV_REASONING_TRAINING).then(|| falsy.to_string())),
+                RunKind::Interactive,
+                "{falsy:?} is not an explicit training mode"
+            );
+        }
+        assert_eq!(
+            ReasoningSettings::from_get(|_| None).run_kind,
+            ReasoningSettings::default().run_kind,
+            "from_get and Default must agree, or the two readings diverge"
         );
     }
 
