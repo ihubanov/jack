@@ -131,11 +131,19 @@ impl PlannerSplit for AlwaysDecomposes {
 /// frontier is skipped by the gate before the planner is ever asked.
 fn branchy_journal(dir: &std::path::Path) -> Journal {
     let journal = Journal::new(dir.join("782.graph.jsonl"));
+    // The two trigger rows declare an EMPTY set, so they are readers. An undeclared row collapses
+    // `safe_round` to a single row, and the arms below are about the shape of the BATCH - a frontier
+    // that serialises for its own reasons would decline every plan and measure nothing. The
+    // undeclared case has its own arm (`a_stray_undeclared_row_does_not_veto_but_a_colliding_one_does`
+    // in `graph_workers`) rather than being smuggled into these.
     let node = |id: &str, kind: NodeKind| GraphEvent::Node {
         id: id.to_string(),
         kind,
         ts: 1,
-        fields: json!({ "summary": id }),
+        fields: match kind {
+            NodeKind::Subtask => json!({ "summary": id, "write_set": [] }),
+            _ => json!({ "summary": id }),
+        },
     };
     journal
         .append(&node("goal", NodeKind::Goal))
