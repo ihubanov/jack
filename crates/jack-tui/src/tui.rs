@@ -893,6 +893,12 @@ pub struct TuiUi<B: Backend> {
     /// the renderer cannot know a turn's id or its token count on its own — so this is the one
     /// input that turns the bottom row from a stop label into a live spinner.
     working: Mutex<Option<(u64, TurnMetrics)>>,
+    /// #767: the last turn ENDED and the operator is now the next actor — drawn as `waiting for you`
+    /// on the idle row. Without it a session that stopped too early was indistinguishable from a
+    /// finished one, which is the reported defect: the operator saw "Next is the X" and sat idle
+    /// reading the screen as busy. Set by `TurnFinished`, cleared by `TurnStarted`, so the flag can
+    /// never outlive the state it names.
+    waiting_for_you: Mutex<bool>,
     /// Wall-clock start of the active turn, so the working row's **elapsed** column ticks on every
     /// redraw without a periodic timer task. Paired with [`TuiUi::working`]; cleared when the turn
     /// ends. Elapsed is a *measurement* the renderer owns (it is the clock holder); token counts
@@ -1380,6 +1386,7 @@ impl<B: Backend> TuiUi<B> {
             heights_valid: Mutex::new((0, 0)),
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
+            waiting_for_you: Mutex::new(false),
             turn_started: Mutex::new(None),
             #[cfg(test)]
             elapsed_pin: Mutex::new(None),
@@ -3362,6 +3369,7 @@ impl<B: Backend> TuiUi<B> {
         mode: &str,
         badge_here: bool,
         bar_width: u16,
+        waiting_for_you: bool,
     ) -> Vec<Span<'static>> {
         if theme.is_irc() {
             // #738: the irc bar is a colour block with its own field set; its `status` already
@@ -3446,7 +3454,11 @@ impl<B: Backend> TuiUi<B> {
                     }
                     // #617 rule, kept: build the row carrying the suffix ONCE and measure THAT, so a
                     // reservation can never under-count the labels it is reserving for.
+                    // #767: the `waiting for you` lead is on this row too, so it is part of
+                    // what is measured here — reserving only the counts would push the hint text
+                    // under the lead and clip the hints the row exists to show.
                     let suffix = Row::idle("")
+                        .waiting_for_you(waiting_for_you)
                         .with_monitors(monitors)
                         .with_monitor_labels(monitor_labels.clone())
                         .with_background_tasks(background_tasks);
@@ -3462,7 +3474,7 @@ impl<B: Backend> TuiUi<B> {
                         // separator would otherwise leave orphaned at the row's start.
                         suffix
                     } else {
-                        Row::idle(&fitted)
+                        Row::idle(&fitted).waiting_for_you(waiting_for_you)
                     }
                 }
             };
@@ -5767,6 +5779,9 @@ impl<B: Backend> TuiUi<B> {
         };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
+        // #767: read here, in the same frame snapshot as `working`, so the row and the flag that
+        // qualifies it can never be one frame apart.
+        let waiting_for_you = *self.waiting_for_you.lock().unwrap();
         let theme = self.theme.lock().unwrap().clone();
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
@@ -6652,6 +6667,7 @@ impl<B: Backend> TuiUi<B> {
                 &mode,
                 badge_here,
                 bar_rows[0].width,
+                waiting_for_you,
             );
             // #738: the `irc` bar is a colour block, so the band is painted as the paragraph's
             // own background rather than per span — an unfilled tail stays blue instead of
@@ -9012,6 +9028,8 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // lingering stop label (from the previous turn) so `status` does not out-rank the
                 // working row, and record the wall-clock start so the elapsed column ticks.
                 self.set_status(String::new());
+                // #767: a turn is running again, so the turn is no longer the operator's.
+                *self.waiting_for_you.lock().unwrap() = false;
                 *self.working.lock().unwrap() = Some((turn, TurnMetrics::default()));
                 *self.turn_started.lock().unwrap() = Some(Instant::now());
                 // #437: a new turn starts with no call in flight. A previous turn that ended
@@ -9455,6 +9473,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .or_else(|| stop_reason.footer().map(str::to_string))
                     .unwrap_or_default();
                 self.set_status(label);
+                // #767: the turn is over and nothing is running — say so on the row, so a turn that
+                // ENDED reads as ended. This includes a turn that stopped too early: that is the
+                // case the operator could not tell apart, and the row is how they can.
+                *self.waiting_for_you.lock().unwrap() = true;
             }
             // #433: the core's model loop has stopped. Drop the live row NOW rather than waiting
             // for `TurnFinished`, which cannot arrive until the caller has persisted the reply —

@@ -2046,6 +2046,10 @@ pub async fn run_interactive(
     // answer a malformed tool call the same way. `JACK_MALFORMED_TOOL_CALL_ROUNDS` sets the number
     // of corrective rounds; the loop reads it from `self.config.malformed`.
     agent_config.malformed = jack_core::malformed::MalformedSettings::from_env();
+    // #767: the interactive forward-intent re-prompt. ON by default — a session that announces
+    // "Next is the health check" and stops used to sit idle with open objectives — with
+    // `JACK_FORWARD_INTENT_CONTINUE=0` as the operator's off switch.
+    agent_config.narration = jack_core::narration::NarrationSettings::from_env();
     // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
     // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
     // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
