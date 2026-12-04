@@ -359,11 +359,15 @@ struct WatchSource {
 }
 
 impl WatchSource {
-    fn new(path: PathBuf, realign: bool) -> Self {
+    /// `start_at_end` aligns to the current end on the first look, which is what "watch from now"
+    /// means for a file or a job already running. A command's log is created EMPTY for it, so it
+    /// starts at the beginning instead: aligning would discard whatever the command printed before
+    /// the first look, which for a fast command is its entire output.
+    fn new(path: PathBuf, realign: bool, start_at_end: bool) -> Self {
         Self {
             path,
             read_from: 0,
-            aligned: false,
+            aligned: !start_at_end,
             realign,
         }
     }
@@ -612,8 +616,11 @@ impl Seen {
             if self.reported.len() > 64 {
                 self.reported.remove(0);
             }
+            // Only a fresh report moves the mark. Refreshing it on a repeat would make the grace
+            // renew itself: every identical look is one look after the previous one, so nothing
+            // would ever be dropped.
+            self.last_look = Some(outcome.look);
         }
-        self.last_look = Some(outcome.look);
         Some(outcome)
     }
 }
@@ -736,7 +743,9 @@ fn run_look(
         return WatchOutcome::new(
             Verdict::Ignore,
             "the judge returned no opinion, so this window is left for the next look",
-            String::new(),
+            // The evidence is kept even though nothing was concluded: the caller may be about to
+            // report a command's exit, and the last thing it printed must not be lost with it.
+            evidence,
             look,
         );
     };
@@ -1277,7 +1286,7 @@ impl WatchOutputTool {
         spawn_supervisor(
             Arc::clone(&record),
             registry.clone(),
-            WatchSource::new(path.clone(), realign),
+            WatchSource::new(path.clone(), realign, source != Source::Command),
             judge,
             SpawnSpec::from_ctx(ctx),
         );
@@ -1608,6 +1617,8 @@ fn supervise(
     let mut look: u32 = 0;
     let mut ended: Option<Ending> = None;
 
+    // The last window that actually carried output, kept for the exit report (see below).
+    let mut last_text = String::new();
     let outcome = loop {
         // A stop is honoured before anything else, so it is prompt even mid-stream.
         if watch.is_stopped() {
@@ -1650,6 +1661,13 @@ fn supervise(
             window.text = cap_window(&text);
         }
         window.since_new_output = last_new.elapsed();
+        // The window that will still be on hand if THIS look turns out to be the one the command
+        // dies on. A command's exit is reported after the windows are consumed, so without this the
+        // final report carries whatever the dying look happened to read — usually nothing, its
+        // output having been consumed by the look before.
+        if !window.text.is_empty() {
+            last_text = window.text.clone();
+        }
 
         let request = LookRequest {
             what: describe_source(&watch),
@@ -1680,6 +1698,12 @@ fn supervise(
         // never swallowed by the report that it ended. It outranks whatever was judged: nothing
         // prints again, and the status is certain.
         if let Some(ending) = ended {
+            // Carry the last window that had anything in it: this look consumed the bytes before a
+            // fast command died, so its own window is usually empty and would report the exit with
+            // no evidence at all.
+            if outcome.evidence.is_empty() && !last_text.is_empty() {
+                outcome.evidence = last_text.clone();
+            }
             outcome = command_end(ending, outcome);
         }
         if outcome.verdict.is_terminal() {
@@ -2140,7 +2164,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("j.log");
         std::fs::write(&path, "a".repeat(200)).unwrap();
-        let mut source = WatchSource::new(path.clone(), false);
+        let mut source = WatchSource::new(path.clone(), false, true);
         let (first, _, _) = source.poll().unwrap();
         assert!(first.is_empty(), "an existing file starts at its end");
 
@@ -2153,7 +2177,7 @@ mod tests {
     fn an_absent_log_is_empty_not_an_error() {
         let dir = std::env::temp_dir().join(format!("jack-watch-abs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut source = WatchSource::new(dir.join("not-yet.log"), false);
+        let mut source = WatchSource::new(dir.join("not-yet.log"), false, true);
         let (text, restarted, _) = source.poll().unwrap();
         assert!(text.is_empty() && !restarted);
         assert_eq!(source.pending_lines(), 0);
@@ -2273,9 +2297,13 @@ mod tests {
         assert!(matches!(armed, Outcome::Ok { .. }));
 
         std::fs::write(&log, "x\nstep 1 ok\n").unwrap();
+        // Wait for the JUDGED verdict, not merely for a look: the first look of any watcher aligns
+        // the read position and consumes a window without asking anybody, so it publishes `Ignore`.
         assert!(
-            until(|| registry.all()[0].latest().is_some()),
-            "a look happens"
+            until(|| registry.all()[0]
+                .latest()
+                .is_some_and(|o| o.verdict == Verdict::Progress)),
+            "the judge is asked and answers progress"
         );
         let seen = registry.all()[0].latest().unwrap();
         assert_eq!(seen.verdict, Verdict::Progress);
@@ -2495,7 +2523,10 @@ mod tests {
         );
 
         std::fs::write(dir.join("shell-1.log"), "building\nstep 2 ok\n").unwrap();
-        assert!(until(|| registry.all()[0].latest().is_some()));
+        // As above: the first look only aligns, so wait for the judged verdict.
+        assert!(until(|| registry.all()[0]
+            .latest()
+            .is_some_and(|o| o.verdict == Verdict::Progress)));
         assert_eq!(
             registry.all()[0].latest().unwrap().verdict,
             Verdict::Progress

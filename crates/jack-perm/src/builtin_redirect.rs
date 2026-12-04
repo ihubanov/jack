@@ -73,7 +73,8 @@ pub const POLL_REDIRECT_REASON: &str =
      (#764): state the goal in words (\"the run finishes or fails\") and let the judge read the \
      new output, so a traceback, an OOM or a silent hang wakes you even when the grep never \
      matched. Use Monitor when you want every window as it prints and have no goal to state. \
-     Failing either, wait with ONE bounded until-loop on the real completion signal (exit code / \
+     Failing either, run the job in the background (Bash run_in_background) so it notifies you at \
+     exit, or wait with ONE bounded until-loop on the real completion signal (exit code / \
      result file), and read the full output when it ends.";
 
 /// The tools a refusal wants advertised on the next step: the redirect targets.

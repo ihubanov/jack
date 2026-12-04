@@ -165,20 +165,36 @@ impl WatchJudge for HunchWatchJudge {
         let context = Self::context(request);
         let checks = Self::checks();
         // The live transport `block_on`s its own runtime, so run it on a plain OS thread and wait
-        // with our own bound. A caller that only needs a verdict still gets `None` on any failure.
+        // with our own bound. A judge that cannot be reached is PROGRESS, never a silent `None`:
+        // `None` reads as "no opinion" and the watch must survive an outage either way.
         let transport = Arc::clone(&self.transport);
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("jack-watch-hunch".to_string())
             .spawn(move || {
                 let verdicts =
                     transport.judge(&context, &checks, Some(Effort::Low), LOOK_TIMEOUT_MS);
                 let _ = tx.send(verdicts);
             })
-            .ok()?;
+            .is_err()
+        {
+            return Some(Judged::new(
+                Verdict::Progress,
+                "the judge thread could not be started, so this window is left for the next look"
+                    .to_string(),
+            ));
+        }
         let verdicts = rx
             .recv_timeout(std::time::Duration::from_millis(JOIN_TIMEOUT_MS))
-            .ok()??;
+            .ok()
+            .flatten();
+        let Some(verdicts) = verdicts else {
+            return Some(Judged::new(
+                Verdict::Progress,
+                "the judge could not be reached, so this window is left for the next look"
+                    .to_string(),
+            ));
+        };
         Self::decide(&verdicts)
     }
 }
