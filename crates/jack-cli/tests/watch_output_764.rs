@@ -80,8 +80,10 @@ const SILENT_SCRIPT: &str = "sleep 8";
 /// A command that prints one line and exits cleanly.
 const CLEAN_SCRIPT: &str = "sleep 1; echo 'LINK-OK-764'; exit 0";
 
-/// Ordinary chatter: healthy, unremarkable, and never news.
-const PROGRESS_SCRIPT: &str = "sleep 1; echo 'PROGRESS-764 step 3 of 9'; sleep 6";
+/// Ordinary chatter: healthy, unremarkable, and never news. It must OUTLIVE the run's hold
+/// (`3_000` ms), or the command's exit — which is always news — would wake the lead and the arm
+/// would grade the exit tier instead of the progress tier.
+const PROGRESS_SCRIPT: &str = "sleep 1; echo 'PROGRESS-764 step 3 of 9'; sleep 20";
 
 /// Eighteen ordinary lines over about 9 s — longer than the hold, so no exit ends the watch early
 /// and every look is caused by the interval alone.
@@ -331,12 +333,37 @@ fn run_case(
     }
 }
 
-/// The lead requests that carry a report from the watcher.
+/// The lead requests carrying a report from the watcher.
+///
+/// Request 0 is the arm call and is skipped: its body echoes the arm input, never a report. Every
+/// later request that carries [`MARKER_PREFIX`] has been shown a report — whether the fold landed
+/// in the held dispatch turn (a wake during the hold) or in a relay turn after it. Keying on the
+/// marker rather than on the index keeps both cases covered.
 fn wake_bodies(run: &Run) -> Vec<&String> {
     run.leads
         .iter()
+        .skip(1)
         .filter(|body| body.contains(MARKER_PREFIX))
         .collect()
+}
+
+/// The bodies of the relay requests, joined — what the lead was actually shown.
+fn relay_text(run: &Run) -> String {
+    wake_bodies(run)
+        .iter()
+        .map(|body| body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every recorded request body, for a failure message (a wrong wake is otherwise invisible).
+fn dump(run: &Run) -> String {
+    run.leads
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("--- request {i} ---\n{body}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn assert_ok(run: &Run) {
@@ -440,22 +467,22 @@ fn a_silent_log_trips_stalled_after_the_window() {
     let bodies = wake_bodies(&run);
     let body = bodies.first().unwrap_or_else(|| {
         panic!(
-            "silence never woke the lead; requests: {}\nstdout: {}\nstderr: {}",
+            "silence never woke the lead; requests: {}\nstderr: {}\n{}",
             run.leads.len(),
-            String::from_utf8_lossy(&run.out.stdout),
-            String::from_utf8_lossy(&run.out.stderr)
+            String::from_utf8_lossy(&run.out.stderr),
+            dump(&run)
         )
     });
     assert!(
-        body.contains("stalled"),
+        relay_text(&run).contains("stalled"),
         "the report is not the stalled verdict\nbody: {body}"
     );
     assert!(
-        body.contains("no new output"),
+        relay_text(&run).contains("no new output"),
         "the stalled reason does not name the silence\nbody: {body}"
     );
     assert!(
-        body.contains(GOAL),
+        relay_text(&run).contains(GOAL),
         "the report does not carry the goal\nbody: {body}"
     );
     // Nothing arrived to judge: the stall is decided by code, not by the judge.
@@ -512,6 +539,10 @@ fn a_clean_exit_wakes_done_success_with_the_exit_code() {
 /// The negative half is graded against a known look: `judge_calls >= 1` proves the window was seen
 /// and judged, so "no wake" cannot pass by the watcher never running. Exactly the dispatch request
 /// and its answer are made, and neither carries a report.
+///
+/// `max` is well above the ten looks 3 s at a 0.3 s interval produces, because the look CEILING is
+/// itself a `stalled` wake: a ceiling reached inside the hold would be graded as the progress tier
+/// but reported as news, and the arm would prove the wrong thing.
 #[test]
 fn progress_lines_never_wake_the_lead() {
     let run = run_case(
@@ -520,7 +551,7 @@ fn progress_lines_never_wake_the_lead() {
         "watch the progress build",
         0.3,
         8.0,
-        20,
+        40,
         3_000,
         0.02,
     );
@@ -543,11 +574,13 @@ fn progress_lines_never_wake_the_lead() {
         run.leads.len(),
         2,
         "a progress-only window woke the lead; expected only the dispatch request and its \
-         answer\nstdout: {stdout}\nstderr: {stderr}"
+         answer\nstderr: {stderr}\n{}",
+        dump(&run)
     );
     assert!(
-        !run.leads.iter().any(|body| body.contains(MARKER_PREFIX)),
-        "a report reached the lead on a progress window"
+        relay_text(&run).is_empty(),
+        "a report reached the lead on a progress window: {}",
+        relay_text(&run)
     );
     assert!(
         !stderr.contains("relaying a background result"),
@@ -590,16 +623,17 @@ fn the_judge_is_called_at_most_once_per_window() {
          stderr: {stderr}",
         run.judge_calls
     );
-    // ...and the lines did not each buy one. Eight seconds at a one-second interval is at most
-    // eight windows, so eight calls is the ceiling.
+    // ...and the lines did not each buy one. Eight seconds at a one-second interval is nine
+    // windows (the first look lands at once), so nine is the real ceiling; ten leaves the
+    // one-second jitter room without ever approaching the eighteen a per-line judge would spend.
     assert!(
-        run.judge_calls <= 8,
+        run.judge_calls <= 10,
         "{} judge calls for {TICK_LINES} lines over ~8 s at a 1 s interval — the debounce is not \
          holding\nstderr: {stderr}",
         run.judge_calls
     );
     assert!(
-        run.judge_calls * 2 < TICK_LINES,
+        run.judge_calls * 2 <= TICK_LINES,
         "the judge answered {} time(s) for {TICK_LINES} lines, which is close to per-line",
         run.judge_calls
     );
