@@ -751,6 +751,66 @@ impl ThreadState {
         }
     }
 
+    /// #787: retire every pin this reply **evidences delivered**, inside the turn.
+    ///
+    /// [`Self::observe_turn`] is the only other retirement path and it is guarded by the per-turn
+    /// seen-set, so it runs **once, at the turn's opening**. Everything a turn *finishes* is retired
+    /// only when the turn ends, so a long final turn runs its whole length with every finished
+    /// objective still in [`Self::pins`] — verbatim, under `THREAD_PIN_HEADER`, with nothing marking
+    /// it delivered. The model re-reads its own finished ask as open work on every request,
+    /// re-declares it complete, and buys one more check. Moving it to the done ledger here makes the
+    /// very next request render it under `RESOLVED_HEADER` as *delivered, not pending*.
+    ///
+    /// A bare shared token is too loose on its own: the model names the objective's own nouns while
+    /// **still working on it** ("now checking the widget-table parser"), so token overlap alone
+    /// would retire a live objective mid-turn and forget the ask. A pin therefore moves only on
+    /// **both** of:
+    ///
+    /// 1. **coverage** — at least six in ten of the pin's [`content_tokens`] are matched by the
+    ///    reply, where a token matches itself or a shared 4+ character stem (`build`/`built`);
+    /// 2. a **completion signal** — the reply states the work is finished (`is done`, `are
+    ///    completed`, `all built` …), read grammatically by [`is_completion_state`] so that an
+    ///    objective's own imperative verb is not mistaken for its completion.
+    ///
+    /// This is deterministic and judge-free, and it reads the **reply** rather than "did a tool
+    /// run": an inspected-but-unfinished objective shares vocabulary with the work but states no
+    /// completion, which is the harmless direction. Only pins already in [`Self::pins`] can move, so
+    /// a second call over the same text is a quiet no-op. Retired is not deleted: it goes to the
+    /// done ledger through the same [`Self::record_resolved`] the supersede path uses, and the open
+    /// file drops it.
+    ///
+    /// Returns the pins that actually moved, so a caller can log which ones it retired.
+    pub fn retire_evidenced(&mut self, replies: &[String]) -> Vec<Pin> {
+        if self.pins.is_empty() {
+            return Vec::new();
+        }
+        let joined = replies.join(" ");
+        // The signal runs on the RAW tokens: the lead that makes a participle a statement (`is`,
+        // `was`, `all`) is a glue word, so it is gone from `content_tokens` by the time coverage asks
+        // its question.
+        if !has_completion_signal(&tokenize(&joined)) {
+            return Vec::new();
+        }
+        let reply_tokens = content_tokens(&joined);
+        if reply_tokens.is_empty() {
+            return Vec::new();
+        }
+        let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
+            .into_iter()
+            .partition(|p| is_evidenced(&p.text, &reply_tokens));
+        self.pins = live;
+        if dead.is_empty() {
+            return Vec::new();
+        }
+        // #556: a retired pin is no longer open work; the open file stays a set of unfinished work.
+        if let Some(log) = &self.open_log {
+            let gone: Vec<String> = dead.iter().map(|p| p.id.clone()).collect();
+            let _ = log.remove(&gone);
+        }
+        self.record_resolved(dead.clone());
+        dead
+    }
+
     /// Remove and return the pin to drop at the cap: the **oldest untouched** one, ranking the
     /// newest and the most cue-relevant pins first. The pin just inserted this turn is never the
     /// victim. Returns `None` only if every pin is the just-inserted one.
@@ -772,6 +832,119 @@ impl ThreadState {
         }
         victim.map(|i| self.pins.remove(i))
     }
+}
+
+/// Glue words, removed before an evidence match: without this a single shared "the" would evidence
+/// every pin on every reply. Deliberately short — a missing entry costs nothing here, because the
+/// match is a one-way allowance (`#787`), not a relevance score.
+const GLUE: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "do", "does", "for", "from",
+    "had", "has", "have", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no",
+    "not", "now", "of", "on", "or", "so", "that", "the", "their", "them", "then", "there", "these",
+    "they", "this", "to", "up", "was", "we", "were", "what", "when", "which", "will", "with",
+    "you", "your",
+];
+
+/// Words that are a **state** on their own: seeing one is a completion signal with no further
+/// evidence needed (`#787`).
+const STATE_WORDS: &[&str] = &[
+    "done",
+    "complete",
+    "completed",
+    "completes",
+    "green",
+    "passing",
+];
+
+/// Irregular past participles — participles whose form is not recognisable from their ending.
+const PARTICIPLES: &[&str] = &["built", "written", "made", "red"];
+
+/// Particles that may precede a participle or a state word and make it a statement about the work
+/// rather than a mention of it (`is`, `all`, `now` …).
+const PARTICIPLE_LEAD: &[&str] = &[
+    "all",
+    "already",
+    "are",
+    "be",
+    "been",
+    "everything",
+    "fully",
+    "is",
+    "it",
+    "now",
+    "s",
+    "that",
+    "was",
+    "were",
+];
+
+/// The longest common prefix of two tokens, capped at 8 characters — enough to tie `build` to
+/// `built` without tying unrelated words together.
+fn shared_stem(a: &str, b: &str) -> usize {
+    a.chars()
+        .take(8)
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Whether a reply token covers a pin token: identical, or sharing a stem of 4+ characters.
+fn covers(reply_token: &str, pin_token: &str) -> bool {
+    reply_token == pin_token || shared_stem(reply_token, pin_token) >= 4
+}
+
+/// Whether `token` reads as the completion state of the work, given the token before it.
+///
+/// Grammar, not vocabulary: an objective's own imperative verb must not count as its own completion.
+/// "build the widget table" is still open when the reply says "looking at the build script", but
+/// closed by "the widget table is built" or "…is done". An `-ed`/`-en` participle or a bare state
+/// word therefore counts only after a [`PARTICIPLE_LEAD`] (`is`, `all`, `now` …), and a state word
+/// counts anywhere. Deliberately not `-ing`: "now checking" is exactly the progress to stay open on.
+fn is_completion_state(token: &str, lead: Option<&str>) -> bool {
+    if STATE_WORDS.contains(&token) {
+        return true;
+    }
+    let inflected = PARTICIPLES.contains(&token)
+        || ((token.len() >= 5) && (token.ends_with("ed") || token.ends_with("en")));
+    inflected && lead.is_some_and(|l| PARTICIPLE_LEAD.contains(&l))
+}
+
+/// Whether the reply carries a completion signal. Scans the whole reply: the statements that matter
+/// ("all six points are done") are rarely its last sentence.
+fn has_completion_signal(reply_tokens: &[String]) -> bool {
+    reply_tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| is_completion_state(t, i.checked_sub(1).map(|j| reply_tokens[j].as_str())))
+}
+
+/// The coverage a reply must reach before a pin may retire: **60%** of its content tokens.
+const COVERAGE_NUM: usize = 6;
+/// The coverage denominator (`/10`).
+const COVERAGE_DEN: usize = 10;
+
+/// Whether this reply evidences `pin_text` delivered: **60% coverage** of the pin's content tokens.
+/// The caller has already established a completion signal, so this is the "is it about THIS
+/// objective" half — a reply about a different, finished objective must not take the pin with it,
+/// and neither may one that merely brushes past the objective's nouns.
+fn is_evidenced(pin_text: &str, reply_tokens: &[String]) -> bool {
+    let pin_tokens = content_tokens(pin_text);
+    if pin_tokens.is_empty() {
+        return false;
+    }
+    let covered = pin_tokens
+        .iter()
+        .filter(|p| reply_tokens.iter().any(|r| covers(r, p)))
+        .count();
+    covered * COVERAGE_DEN >= pin_tokens.len() * COVERAGE_NUM
+}
+
+/// `text`'s tokens with [`GLUE`] removed — the vocabulary an evidence match is allowed to run on.
+fn content_tokens(text: &str) -> Vec<String> {
+    tokenize(text)
+        .into_iter()
+        .filter(|t| !GLUE.contains(&t.as_str()))
+        .collect()
 }
 
 /// How many of `tokens` appear in `text` (the relevance count used for eviction and touching).
@@ -1148,6 +1321,127 @@ mod tests {
         );
         assert_eq!(st.pins().len(), 1);
         assert_eq!(st.pins()[0].id, "t2");
+    }
+
+    /// #787: the defect this fixes. A long turn's pin was retired only by `observe_turn`, which the
+    /// seen-guard allows to run once — at the turn's opening — so a finished objective stayed live
+    /// for the whole turn and the model re-declared it done on every request. Retiring on the reply's
+    /// own evidence must move it to the done ledger with the turn still open.
+    #[test]
+    fn a_reply_that_evidences_delivery_retires_the_pin_inside_the_turn() {
+        let judge = Scripted::new(&[("build the widget table", "widget table", false)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "build the widget table", &judge);
+        assert_eq!(st.pins().len(), 1, "live at the turn's opening");
+        // The same turn id is only ever judged once — this is the mid-turn seam, not a re-judge.
+        let retired = st.retire_evidenced(&["the widget table is built and posted".to_string()]);
+        assert_eq!(
+            retired.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["t1"],
+            "the evidenced pin moves"
+        );
+        assert!(st.pins().is_empty(), "no longer rendered as open work");
+        assert_eq!(
+            st.resolved().len(),
+            1,
+            "retired is not deleted: it is on the done ledger"
+        );
+        assert_eq!(st.resolved()[0].text, "build the widget table", "verbatim");
+    }
+
+    /// The supervisor's negative case, and the reason coverage alone is not enough: the model names
+    /// the objective's own nouns while it is still WORKING on it. Every content token here matches,
+    /// yet "now checking …" is progress, so the pin must stay live — otherwise Jack forgets the ask
+    /// mid-turn and stops working on it.
+    #[test]
+    fn a_progress_reply_naming_the_objective_does_not_retire_it() {
+        let judge = Scripted::new(&[("build the widget table", "widget table", false)]);
+        for progress in [
+            "now checking the widget table parser",
+            "the widget table is next; looking at the build script",
+            "reading the widget table code before the build",
+        ] {
+            let mut st = ThreadState::new(true);
+            st.observe_turn("t1", "build the widget table", &judge);
+            let retired = st.retire_evidenced(&[progress.to_string()]);
+            assert!(
+                retired.is_empty(),
+                "progress, not delivery: {progress:?} must not retire the pin"
+            );
+            assert_eq!(st.pins().len(), 1, "the objective is still open work");
+            assert!(st.resolved().is_empty());
+        }
+    }
+
+    /// A completion signal alone is not enough either: a finished objective the reply does not talk
+    /// about must not be taken along by another one's "done".
+    #[test]
+    fn a_completion_about_another_objective_leaves_the_pin_live() {
+        let judge = Scripted::new(&[("build the widget table", "widget table", false)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "build the widget table", &judge);
+        assert!(st
+            .retire_evidenced(&["the parser rename is done".to_string()])
+            .is_empty());
+        assert_eq!(st.pins().len(), 1);
+    }
+
+    /// The coverage floor is 60%, measured on the pin's own content tokens: a reply naming HALF of
+    /// them is not delivery even with a completion word, and a reply naming all of them is.
+    #[test]
+    fn coverage_below_the_floor_does_not_retire_and_full_coverage_does() {
+        let judge = Scripted::new(&[("build the widget table parser now", "widget parser", false)]);
+        // The pin's content tokens here are: build, widget, table, parser.
+        // Half of them (widget, parser) is below the 60% floor.
+        let mut half = ThreadState::new(true);
+        half.observe_turn("t1", "build the widget table parser now", &judge);
+        let reply = "widget parser is done".to_string();
+        assert!(
+            half.retire_evidenced(&[reply.clone()]).is_empty(),
+            "2 of 4 content tokens is below the floor"
+        );
+        assert_eq!(half.pins().len(), 1, "still open work");
+
+        // Every content token is present, so the same completion word now retires.
+        let mut full = ThreadState::new(true);
+        full.observe_turn("t1", "build the widget table parser now", &judge);
+        assert_eq!(
+            full.retire_evidenced(&["the widget table parser is built and done".to_string()])
+                .len(),
+            1
+        );
+        assert!(full.pins().is_empty());
+    }
+
+    /// Coverage is a floor, not "any token": a passing mention inside a longer unrelated objective
+    /// reply stays live.
+    #[test]
+    fn a_reply_that_does_not_evidence_the_pin_leaves_it_live() {
+        let judge = Scripted::new(&[("build the widget table", "widget table", false)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "build the widget table", &judge);
+        assert!(st
+            .retire_evidenced(&["let me look at the parser first".to_string()])
+            .is_empty());
+        assert_eq!(st.pins().len(), 1);
+        assert!(st.resolved().is_empty());
+    }
+
+    #[test]
+    fn retiring_evidenced_is_idempotent_and_fails_open() {
+        let judge = Scripted::new(&[("build the widget table", "widget table", false)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "build the widget table", &judge);
+        let done = "the widget table is built and done".to_string();
+        assert_eq!(st.retire_evidenced(&[done.clone()]).len(), 1);
+        // A replayed reply retires nothing more, and does not duplicate the done-ledger entry.
+        assert!(st.retire_evidenced(&[done]).is_empty());
+        assert_eq!(st.resolved().len(), 1);
+        // No reply text at all is a quiet no-op.
+        let mut empty = ThreadState::new(true);
+        empty.observe_turn("t1", "build the widget table", &judge);
+        assert!(empty.retire_evidenced(&[String::new()]).is_empty());
+        assert_eq!(empty.pins().len(), 1);
     }
 
     #[test]

@@ -6177,7 +6177,7 @@ impl Agent {
             self.record_cue(&messages);
             // #221 end-of-iteration seam: judge the user's objective turn and update the pin set, so
             // the NEXT request's attachment anchors it (main thread only, fully fail-open).
-            self.record_tier(&messages);
+            self.record_tier(&messages, &turn_text(&turn.blocks));
 
             let calls = tool_calls(&turn.blocks);
             // #711 S4's bound: a reply that carries a tool call is followed by another model call,
@@ -11350,11 +11350,15 @@ impl Agent {
     /// The tier is judged **at most once per turn** (the state's own seen-set is the guard), so the
     /// `turn` counter that drives abandonment advances once per user turn, not once per round.
     ///
+    /// #787: although the *judge* runs once per turn, a pin the reply evidences delivered is
+    /// retired on **every** round (outside the seen-guard), so a finished objective stops being
+    /// rendered as open work before the turn ends. Fail-open and judge-free: no reply text, no move.
+    ///
     /// The update is **fire-and-forget off the turn path** (the #221 contract): the live judge
     /// `block_on`s its own runtime, which would panic inside the session's async runtime, so the
     /// work runs on a dedicated OS thread. jack-core is runtime-agnostic (no `tokio` in its
     /// dependencies), so the primitive is [`std::thread`], not `spawn_blocking`.
-    fn record_tier(&self, messages: &[Message]) {
+    fn record_tier(&self, messages: &[Message], reply: &str) {
         let Some(state) = self.thread_state.clone() else {
             return;
         };
@@ -11378,6 +11382,22 @@ impl Agent {
             return;
         };
         let session = thread.session_id().to_string();
+        // #787: a reply that evidences a pin's delivery retires it NOW, not at the turn boundary.
+        // `observe_turn` below is guarded by the per-turn seen-set, so inside a turn nothing else
+        // moves a pin — a long final turn therefore ran its whole length with every finished
+        // objective still rendered as open work, and the model re-declared it complete on every
+        // request. This must sit OUTSIDE that guard: a turn already judged still retires.
+        // The tier's own rule decides: majority coverage of the pin's content tokens AND a
+        // completion signal, so a "now checking X" progress reply keeps the objective live.
+        let retired = state.lock_ok().retire_evidenced(&[reply.to_string()]);
+        if !retired.is_empty() {
+            let ids: Vec<&str> = retired.iter().map(|p| p.id.as_str()).collect();
+            jack_provider::debug::log(&format!(
+                "jack-thread: retire-evidenced sid={session} n={} ids={}",
+                retired.len(),
+                ids.join(",")
+            ));
+        }
         let turn_id = format!("{session}:u{index}");
         // #225: the tier's pin record goes to the resolved FILE sink (never stderr).
         let sink = self.dynmem_debug.clone();
@@ -27614,13 +27634,16 @@ mod tests {
         )
         .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
 
-        agent.record_tier(&[Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "rename the crate".into(),
+        agent.record_tier(
+            &[Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "rename the crate".into(),
+                }],
+                is_meta: false,
             }],
-            is_meta: false,
-        }]);
+            "",
+        );
 
         let state = agent.thread_state.clone().expect("tier armed");
         for _ in 0..200 {
@@ -27632,6 +27655,56 @@ mod tests {
         let pins = state.lock_ok().pins().to_vec();
         assert_eq!(pins.len(), 1, "the objective turn must be pinned");
         assert_eq!(pins[0].text, "rename the crate", "the pin is VERBATIM");
+    }
+
+    /// #787, at the wiring seam. The seen-guard lets `observe_turn` run once per turn, so a second
+    /// round of the SAME turn must still be able to retire a pin its reply evidences — that path has
+    /// to sit outside the guard, or a long final turn re-declares its own finished work forever.
+    #[tokio::test]
+    async fn a_second_round_of_the_same_turn_still_retires_an_evidenced_pin() {
+        use jack_dynmem::ThreadState;
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-787".into()),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
+        let state = agent.thread_state.clone().expect("tier armed");
+        let user_turn = [Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "rename the crate".into(),
+            }],
+            is_meta: false,
+        }];
+
+        // Round 1: the objective is pinned and the reply does not yet evidence it.
+        agent.record_tier(&user_turn, "reading the manifest");
+        for _ in 0..200 {
+            if !state.lock_ok().pins().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.lock_ok().pins().len(), 1, "pinned on round 1");
+
+        // Round 2 of the SAME turn: a re-delivered objective turn is a seen-guard no-op, but the
+        // reply evidences delivery, so the pin must still move.
+        agent.record_tier(&user_turn, "the crate rename is done");
+        let pins = state.lock_ok().pins().to_vec();
+        assert!(
+            pins.is_empty(),
+            "an evidenced pin is retired inside the turn, not left as open work: {pins:?}"
+        );
+        assert_eq!(
+            state.lock_ok().resolved().len(),
+            1,
+            "retired is not deleted: it moved to the done ledger"
+        );
     }
 
     /// Invariant 1 on the tier: a **sub-agent** thread (a session id AND an agent id) never pins its
@@ -27651,13 +27724,16 @@ mod tests {
         )
         .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
 
-        agent.record_tier(&[Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "sub-agent task prompt".into(),
+        agent.record_tier(
+            &[Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "sub-agent task prompt".into(),
+                }],
+                is_meta: false,
             }],
-            is_meta: false,
-        }]);
+            "",
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             agent
