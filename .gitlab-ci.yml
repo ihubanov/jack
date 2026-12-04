@@ -2692,7 +2692,13 @@ feature-tui:
   rules:
     # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
     # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
-    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
+    #
+    # `jack-core` and `jack-dynmem` are here because these gates assert the SHAPE of records those
+    # crates define, so a change wholly inside them can red this job while touching no file below
+    # `jack-cli`. !1961 (#789) added a field to the shadow pin record — `jack-core` + `jack-dynmem`
+    # only — and this job never ran on it or on main, so a main-redding break went unfound until
+    # every later TUI MR failed on it. A gate must run on the files whose change it can catch.
+    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", "crates/jack-core/**/*", "crates/jack-dynmem/**/*", "crates/jack-sage-testkit/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then

@@ -6946,13 +6946,24 @@ fn assert_shadow_shape(record: &serde_json::Value) {
     }
 }
 
-/// One pin: `{id, text, topic, kind, turn, touched}`. `turn` and `touched` are both u64 (core,
-/// 2026-10-24) — the type is asserted, not just the key's presence.
+/// One pin: `{id, text, topic, kind, turn, touched, acknowledged}`. `turn` and `touched` are both
+/// u64 (core, 2026-10-24) — the type is asserted, not just the key's presence. `acknowledged` is a
+/// bool (#789): it selects the render, verbatim before the model has answered and a compact
+/// reference after, so its TYPE is pinned for the same reason the counters' are.
 fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
     assert_eq!(
         sorted_keys(pin),
-        ["id", "kind", "text", "topic", "touched", "turn"],
-        "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched}}: {pin:?}"
+        [
+            "acknowledged",
+            "id",
+            "kind",
+            "text",
+            "topic",
+            "touched",
+            "turn"
+        ],
+        "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched, acknowledged}}: \
+         {pin:?}"
     );
     assert!(
         shadow_str(pin, "id").is_some_and(|id| !id.is_empty()),
@@ -6983,6 +6994,13 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
         shadow_u64(pin, "touched").is_some(),
         "a `{array}` pin's touched is not a u64 (core pinned the type): {:?}",
         pin.get("touched")
+    );
+    assert!(
+        pin.get("acknowledged")
+            .and_then(serde_json::Value::as_bool)
+            .is_some(),
+        "a `{array}` pin's acknowledged is not a bool (#789 pinned the type): {:?}",
+        pin.get("acknowledged")
     );
 }
 
