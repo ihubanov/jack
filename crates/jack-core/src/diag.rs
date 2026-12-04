@@ -122,7 +122,10 @@ mod tests {
         // The write goes to the real stderr; the assertion is that the sink was ASKED and the call
         // completed rather than dropping the line.
         dispatch(Some(&sink), "jack-791: fallback");
-        assert_eq!(*asked.lock().unwrap(), vec!["jack-791: fallback".to_string()]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec!["jack-791: fallback".to_string()]
+        );
     }
 
     /// The absent case every headless path relies on: with no sink, stderr and return — the exact

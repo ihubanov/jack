@@ -108,11 +108,7 @@ pub(crate) fn install<B: Backend + Send + 'static>(ui: Arc<jack_tui::TuiUi<B>>) 
             let mut line: Vec<u8> = Vec::new();
             loop {
                 let got = unsafe {
-                    libc::read(
-                        read_fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
+                    libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
                 };
                 // 0 is EOF — the pipe has no writer left, so the capture was restored. Any error
                 // is also a reason to stop rather than spin on a dead fd.
