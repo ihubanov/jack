@@ -110,6 +110,33 @@ pub const DEFAULT_BUDGET: u32 = 40;
 /// does not creep in.
 pub const MAX_HINTS: usize = 8;
 
+/// The default ceiling on live watchers per session.
+///
+/// Each watcher owns a supervisor thread and spends judge budget, so a runaway `arm` loop has to hit
+/// a wall the model can read and clear rather than starving the session.
+pub const DEFAULT_MAX_WATCHERS: usize = 8;
+
+/// The switch that raises or lowers [`DEFAULT_MAX_WATCHERS`].
+pub const MAX_WATCHERS_ENV: &str = "JACK_WATCH_MAX";
+
+/// The watcher cap over any value of [`MAX_WATCHERS_ENV`].
+///
+/// Trimmed and parsed; `0`, an unparseable value, or an unset value fall back to the default, so a
+/// typo can never close the tool.
+#[must_use]
+pub fn max_watchers_from_value(value: Option<&str>) -> usize {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|cap| *cap > 0)
+        .unwrap_or(DEFAULT_MAX_WATCHERS)
+}
+
+/// Read [`MAX_WATCHERS_ENV`] once at construction.
+fn max_watchers_from_env() -> usize {
+    max_watchers_from_value(std::env::var(MAX_WATCHERS_ENV).ok().as_deref())
+}
+
 /// How long the judge has for one look before the look reports "no opinion".
 const JUDGE_SLACK: Duration = Duration::from_secs(10);
 
@@ -1018,6 +1045,7 @@ pub struct WatchOutputTool {
     line_trigger: usize,
     stall: Duration,
     budget: u32,
+    max_watchers: usize,
 }
 
 impl std::fmt::Debug for WatchOutputTool {
@@ -1040,6 +1068,7 @@ impl WatchOutputTool {
             line_trigger: DEFAULT_LINE_TRIGGER,
             stall: DEFAULT_STALL,
             budget: DEFAULT_BUDGET,
+            max_watchers: max_watchers_from_env(),
         }
     }
 
@@ -1053,6 +1082,7 @@ impl WatchOutputTool {
             line_trigger: DEFAULT_LINE_TRIGGER,
             stall: DEFAULT_STALL,
             budget: DEFAULT_BUDGET,
+            max_watchers: max_watchers_from_env(),
         }
     }
 
@@ -1081,6 +1111,13 @@ impl WatchOutputTool {
     #[must_use]
     pub fn with_budget(mut self, budget: u32) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Override the live-watcher cap.
+    #[must_use]
+    pub fn with_max_watchers(mut self, cap: usize) -> Self {
+        self.max_watchers = cap.max(1);
         self
     }
 
@@ -1211,6 +1248,17 @@ impl WatchOutputTool {
             max_looks,
             budget: Mutex::new(Budget::new(self.budget)),
         });
+        // Only a LIVE watcher holds a slot: a finished one keeps its row for `status` but frees the
+        // cap, which is exactly how the model clears a refusal.
+        if registry.live_count() >= self.max_watchers {
+            return Outcome::error(format!(
+                "WatchOutput: {} watchers are already live and the cap is {} — stop one you no longer \
+                 need (`action: stop`, or wait for a terminal verdict) or raise {}",
+                self.max_watchers,
+                self.max_watchers,
+                MAX_WATCHERS_ENV
+            ));
+        }
         registry.lock().push(Arc::clone(&record));
         let judge = self.judge.as_ref().and_then(JudgeSlot::get);
         spawn_supervisor(
