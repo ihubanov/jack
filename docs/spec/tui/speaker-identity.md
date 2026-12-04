@@ -158,7 +158,7 @@ shapes as **literals** (`:78`) because a wrong glyph is the defect's whole point
 | `gate30_a_read_result_gutter_is_stripped` | the *read* result is stripped — the two gutters are distinguished, not merged |
 | `gate28_a_long_tool_result_never_swamps_the_chat_pane` | reshaped by #319: the folded badge names the whole line count |
 
-The spinner lives in the same voice: `SPINNER_FRAMES` is `▖▘▝▗`
+The spinner lives in the same voice: `SPINNER_FRAMES` is the ASCII `.oOo.` wave (#766)
 (`crates/jack-tui/src/status.rs:288`), indexed by `elapsed_ms / 120`, with `SPINNER_VERBS` beside it
 (`:275`). A capture harness pins the elapsed origin through `JACK_TUI_ELAPSED_MS`
 (`crates/jack-tui/src/tui.rs:72-73`) so the frame is reproducible.

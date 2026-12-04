@@ -20,8 +20,10 @@ the accent wordmark `jack ▸ `, then the spinner frame and the turn's verb
 (`crates/jack-tui/src/status.rs:515-521`).
 
 The verb is chosen **once per turn** — `SPINNER_VERBS` is four words, selected by turn id
-(`status.rs:275`, `:280`) — so the verb does not flicker mid-turn (T-32). The scanline frame is
-`spinner_frame(elapsed_ms)`, the elapsed time over a 120 ms cadence (`:292`).
+(`status.rs:275`, `:280`) — so the verb does not flicker mid-turn (T-32). The frame is the
+operator-approved `.oOo.` dot wave (#766): `spinner_frame(elapsed_ms)` walks the five frames of
+`SPINNER_FRAMES` one cell per 120 ms, each frame a constant five cells wide so the row never jitters
+(`:292`).
 
 ## 2. The numbers arrive only after 30 s
 

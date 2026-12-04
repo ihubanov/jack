@@ -280,14 +280,27 @@ pub fn spinner_verb(turn: u64) -> &'static str {
     SPINNER_VERBS[(turn as usize) % SPINNER_VERBS.len()]
 }
 
-/// The scanline spinner (#319): four quadrant cells that read as a blink running around the
-/// block. Jack's own mark, not a braille wheel borrowed from another CLI. The frame comes from
-/// the turn's elapsed clock rather than a tick counter: the renderer owns no timer, so the blink
-/// steps on whichever redraw the runner delivers (a streamed delta, a key, a tool event, or the
-/// driver's in-turn tick — #437) instead of pinning a thread to animate a row between events.
-pub const SPINNER_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
+/// The breathing-dot spinner (#766, operator-approved 2026-12-03): a five-cell `.oOo.` wave that
+/// scrolls one cell per frame, so the bright `O` walks back and forth like a breath. Jack's own
+/// mark, not a braille wheel borrowed from another CLI.
+///
+/// The five frames are `SPINNER_FRAMES`, indexed by `elapsed_ms / 120` — the wave slides by one
+/// cell per 120 ms step, so at eight steps a second the peak visibly travels. Every frame is the
+/// SAME cell width (five), so the row cannot jitter as the wave cycles. The frames are one cyclic
+/// period of the string `.oOo..` (a breath either side of a gap) windowed to five cells, so the
+/// bright `O` walks left and wraps: `.oOo.`, `oOo..`, `Oo..o`, `o..oO`, `..oOo`, and back to
+/// `.oOo.`. The frame comes from the turn's elapsed clock rather than a tick counter:
+/// the renderer owns no timer, so the wave steps on whichever redraw the runner delivers (a
+/// streamed delta, a key, a tool event, or the driver's in-turn tick — #437) instead of pinning a
+/// thread to animate a row between events. Being ASCII, it needs no glyph fallback (a dumb
+/// terminal or a non-UTF-8 locale renders it unchanged).
+pub const SPINNER_FRAMES: [&str; 5] = [".oOo.", "oOo..", "Oo..o", "o..oO", "..oOo"];
 
 /// The spinner frame for a turn that has been running `elapsed_ms` — one step per 120 ms.
+///
+/// Pure in `elapsed_ms` (a capture harness pins the clock, so a pinned frame is reproducible byte
+/// for byte). Because every frame is one constant five-cell block, consecutive frames differ in
+/// their CONTENT but never in their width — the row does not shift as the wave scrolls.
 #[must_use]
 pub fn spinner_frame(elapsed_ms: u64) -> &'static str {
     SPINNER_FRAMES[((elapsed_ms / 120) % SPINNER_FRAMES.len() as u64) as usize]
@@ -953,6 +966,26 @@ mod tests {
         assert_eq!(SPINNER_VERBS.len(), 4);
     }
 
+    /// #766: the spinner is the operator-approved `.oOo.` wave — one step per 120 ms through a
+    /// five-frame cycle, and every frame is the SAME five-cell width so the row cannot jitter.
+    #[test]
+    fn spinner_frame_steps_through_the_dot_wave_at_a_constant_width() {
+        // The sequence, one 120 ms step apart, pinned in order.
+        let pinned: Vec<&str> = (0..SPINNER_FRAMES.len() as u64)
+            .map(|step| spinner_frame(step * 120))
+            .collect();
+        assert_eq!(pinned, SPINNER_FRAMES, "the wave steps in frame order");
+        // Every frame is a distinct five-cell ASCII block — the whole reason it cannot shift.
+        for frame in SPINNER_FRAMES {
+            assert_eq!(frame.chars().count(), 5, "a frame changed width: {frame:?}");
+            assert!(frame.is_ascii(), "the wave must be ASCII: {frame:?}");
+        }
+        // The cycle wraps: the 6th step equals the 1st, so a long turn keeps breathing.
+        assert_eq!(spinner_frame(0), spinner_frame(5 * 120));
+        // Still pure in `elapsed_ms`: the same millisecond always yields the same frame.
+        assert_eq!(spinner_frame(2_400), spinner_frame(2_400));
+    }
+
     /// T-09: tok/s is `None` before there is elapsed time, not a false `0.0`.
     #[test]
     fn tokens_per_sec_is_none_until_measurable() {
@@ -1042,7 +1075,7 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "jack \u{25b8} \u{2598} Working…",
+            joined, "jack \u{25b8} Oo..o Working…",
             "verb-only row under 30 s: {joined}"
         );
     }
@@ -1066,7 +1099,7 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "jack \u{25b8} \u{259d} Working… 31.0s · ↑ 12.1k / ↓ 26.9k tokens",
+            joined, "jack \u{25b8} o..oO Working… 31.0s · ↑ 12.1k / ↓ 26.9k tokens",
             "revealed row: {joined}"
         );
         // #295 U2: the prompt side alone — a turn whose completion count has not arrived still
@@ -1085,7 +1118,7 @@ mod tests {
         .map(|s| s.text.as_str())
         .collect();
         assert_eq!(
-            input_only, "jack \u{25b8} \u{259d} Working… 31.0s · ↑ 8.2k tokens",
+            input_only, "jack \u{25b8} o..oO Working… 31.0s · ↑ 8.2k tokens",
             "input-only row: {input_only}"
         );
         // No completion count reported yet ⇒ no estimate, never a fabricated `↓ 0`.
@@ -1102,7 +1135,7 @@ mod tests {
         .map(|s| s.text.as_str())
         .collect();
         assert_eq!(
-            none, "jack \u{25b8} \u{259d} Working… 31.0s",
+            none, "jack \u{25b8} o..oO Working… 31.0s",
             "no invented estimate: {none}"
         );
     }
@@ -1213,7 +1246,7 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(
-            joined, "jack \u{25b8} \u{2596} Thinking…",
+            joined, "jack \u{25b8} .oOo. Thinking…",
             "verb only: {joined}"
         );
         let late: String = Row::working(

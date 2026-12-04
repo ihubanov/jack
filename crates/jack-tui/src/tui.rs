@@ -5358,7 +5358,9 @@ impl<B: Backend> TuiUi<B> {
             let rule = "\u{2500}".repeat(w.saturating_sub(2));
             let mut block: Vec<Line<'static>> = Vec::with_capacity(CARD_HEIGHT as usize);
             block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
-            let frames = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
+            // #766: the same `.oOo.` wave as the status row, so the card's mark and the row's
+            // agree instead of carrying a second, hand-copied frame set that could drift.
+            let frames = crate::status::SPINNER_FRAMES;
             let step = (card.started.elapsed().as_millis() / 120) as usize % frames.len();
             block.push(row(
                 format!(
