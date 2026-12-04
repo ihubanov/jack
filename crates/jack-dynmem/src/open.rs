@@ -81,7 +81,7 @@ impl OpenRecord {
             turn: 0,
             touched: 0,
         }
-    
+    }
 }
 
 /// The per-project open file a session appends to and restores from.
@@ -256,7 +256,7 @@ mod tests {
             turn: 1,
             touched: 1,
         }
-    
+    }
 
     #[test]
     fn an_open_objective_survives_a_restart_verbatim() {

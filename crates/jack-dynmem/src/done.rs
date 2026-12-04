@@ -69,7 +69,7 @@ impl DoneRecord {
             turn: 0,
             touched: 0,
         }
-    
+    }
 }
 
 /// The per-project done-file a session appends to and restores from. Owns the directory and this
@@ -188,7 +188,7 @@ mod tests {
             turn: 1,
             touched: 1,
         }
-    
+    }
 
     #[test]
     fn a_finished_objective_survives_a_restart_verbatim() {

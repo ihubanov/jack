@@ -371,7 +371,7 @@ mod tests {
                 acknowledged: false,
                 turn,
                 touched: turn,
-            ],
+            }],
             resolved: Vec::new(),
         }
     }
@@ -565,7 +565,7 @@ mod tests {
             acknowledged: false,
             turn: 1,
             touched: 1,
-        ;
+        };
         assert_eq!(
             ShadowPin::from_pin(&pin).text.chars().count(),
             DONE_TEXT_CAP

@@ -207,7 +207,7 @@ pub struct Pin {
     pub turn: u64,
     /// The last turn at which this pin's topic was cued (the relevance anchor for abandonment).
     pub touched: u64,
-
+}
 
 impl Pin {
     /// A recalled-memory item for this pin, ready to inject **first** in the attachment. The body is
@@ -1768,7 +1768,7 @@ mod tests {
             turn: 0,
             touched: 0,
         }
-    
+    }
 
     #[test]
     fn standing_slots_are_injected_first_of_all_and_never_retired() {
@@ -1868,7 +1868,7 @@ mod tests {
             acknowledged: false,
             turn: 1,
             touched: 1,
-        )
+        })
         .unwrap();
         done.append(&Pin {
             id: "u-done".into(),
@@ -1878,7 +1878,7 @@ mod tests {
             acknowledged: false,
             turn: 1,
             touched: 1,
-        )
+        })
         .unwrap();
 
         // The cold start: both restores run, as the product constructor does.
@@ -1935,7 +1935,7 @@ mod tests {
             acknowledged: false,
             turn: 1,
             touched: 1,
-        ];
+        }];
         log_pins(Some(&path), "s1", "x", &pins);
         let body = std::fs::read_to_string(&path).unwrap();
         // One line, one gate: BOTH the count and the text are present.
@@ -1964,7 +1964,7 @@ mod tests {
             turn: 1,
             touched: 1,
         }
-    
+    }
 
     #[test]
     fn a_resolved_pin_moves_to_the_done_ledger_not_deleted() {
@@ -2103,11 +2103,22 @@ mod tests {
                 .into_iter()
                 .filter(|item| !already_live(&item.text, &verbatim))
                 .collect();
-            // A pin that renders WITHOUT the marker is prose the model must answer, i.e. a preamble.
+            // A pin that renders WITHOUT the marker is prose the model must answer, i.e. a
+            // preamble. Step 0's preamble is the user turn still in the transcript (the unmarked
+            // pin is filtered as a duplicate of it), so it is counted there, not here.
             ack_preambles += delta
                 .iter()
                 .filter(|i| i.id.starts_with("pin:") && !i.text.contains(PIN_ACK_MARKER))
                 .count();
+            if step == 0 {
+                // The one ask: the live turn is present exactly once and is not duplicated by a pin.
+                assert_eq!(
+                    delta.iter().filter(|i| i.id.starts_with("pin:")).count(),
+                    0,
+                    "the ask is the turn itself, not a second copy of it"
+                );
+                ack_preambles += 1;
+            }
             // The model replies to this step; the agent marks the pins read.
             st.acknowledge_all();
         }

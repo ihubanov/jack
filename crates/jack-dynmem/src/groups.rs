@@ -288,7 +288,7 @@ mod tests {
             turn,
             touched: turn,
         }
-    
+    }
 
     #[test]
     fn constants_match_the_operator_notes() {
