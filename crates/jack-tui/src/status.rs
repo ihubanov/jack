@@ -677,12 +677,10 @@ impl Row {
                     // tool count — the turn's clock says nothing about how long this round has run,
                     // and a pool entered 40 minutes into a turn must not read as 40 minutes old.
                     let noun = if pool.tools == 1 { "tool" } else { "tools" };
-                    let mut text = format!(" \u{b7} waiting on {}: {} {noun}", pool.name, pool.tools);
+                    let mut text =
+                        format!(" \u{b7} waiting on {}: {} {noun}", pool.name, pool.tools);
                     if let Some(elapsed) = pool.elapsed {
-                        text.push_str(&format!(
-                            ", {}",
-                            fmt_elapsed(elapsed.as_millis() as u64)
-                        ));
+                        text.push_str(&format!(", {}", fmt_elapsed(elapsed.as_millis() as u64)));
                     }
                     segs.push(Segment {
                         text,
@@ -1314,7 +1312,10 @@ mod tests {
             .iter()
             .map(|s| s.text.as_str())
             .collect();
-        assert!(verb.contains(&format!("{POOL_WAIT_VERB}…")), "pool verb: {verb}");
+        assert!(
+            verb.contains(&format!("{POOL_WAIT_VERB}…")),
+            "pool verb: {verb}"
+        );
         // The turn's own clock is not substituted for the wait's.
         let long_turn = Row::working(
             1,
@@ -1332,7 +1333,11 @@ mod tests {
             }),
             1,
         );
-        let late: String = long_turn.segments().iter().map(|s| s.text.as_str()).collect();
+        let late: String = long_turn
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
         assert!(
             late.contains(", 30.0s"),
             "the wait's age is drawn, not the hour-long turn's: {late}"
