@@ -6959,8 +6959,10 @@ fn assert_shadow_shape(record: &serde_json::Value) {
 
 /// One pin: `{id, text, topic, kind, turn, touched, acknowledged}`. `turn` and `touched` are both
 /// u64 (core, 2026-10-24) — the type is asserted, not just the key's presence. `acknowledged` is a
-/// bool (#789): it selects the render, verbatim before the model has answered and a compact
-/// reference after, so its TYPE is pinned for the same reason the counters' are.
+/// bool (#789): the shadow form records whether the pin has been read, so it can render as a
+/// compact reference, and `#[serde(default)]` keeps a record written before the field loadable.
+/// It selects the render — verbatim before the model has answered, a compact reference after — so
+/// its TYPE is pinned for the same reason the counters' are.
 fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
     assert_eq!(
         sorted_keys(pin),
@@ -6975,6 +6977,10 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
         ],
         "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched, acknowledged}}: \
          {pin:?}"
+    );
+    assert!(
+        pin.get("acknowledged").is_some_and(|v| v.is_boolean()),
+        "a `{array}` pin's acknowledged is not a bool: {pin:?}"
     );
     assert!(
         shadow_str(pin, "id").is_some_and(|id| !id.is_empty()),
