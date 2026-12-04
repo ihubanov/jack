@@ -1059,6 +1059,13 @@ _CHIP = re.compile(
 # composer once the hint text is gone (measured: present on the `type` step, absent at `paint` —
 # timing, not TUI). Right-aligned only: a REPLY row starts `● ` at column 0 and is content.
 _STATUSCHIP = re.compile(r"^\s+●\s.*·")
+# #795: the `irc` status BAR (`[00:00] [operator(+jack)] [(unnamed)·0666cb1d] …`). It is the same
+# declared non-comparison class as the hint copy — product status, not transcript — and every field
+# is VOLATILE: the clock ticks, the nick is live, and the session id is per-run. It is anchored to
+# the row's start and to a run of at least TWO bracketed fields, which is what separates it from the
+# transcript row: `[10:42] <zoe> text` opens with the same clock bracket, but then writes the nick
+# OUTSIDE any bracket, so it never satisfies the run and stays content.
+_STATUS_BAR_IRC = re.compile(r"^\s*(?:\[[^\]]*\]\s*){2,}")
 
 
 def _collapse_banner(lines: list[str]) -> list[str]:
@@ -1118,7 +1125,7 @@ def normalise(text: str) -> list[str]:
         chip = _CHIP.match(line)
         if chip:
             line = chip.group(1).rstrip()
-        if _HINTS.search(line) or _STATUSCHIP.match(line):
+        if _HINTS.search(line) or _STATUSCHIP.match(line) or _STATUS_BAR_IRC.match(line):
             in_reply = False
             out.append("<HINTS>")          # declared non-comparison: product hint copy
             continue
