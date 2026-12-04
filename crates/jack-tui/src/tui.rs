@@ -6228,6 +6228,18 @@ impl<B: Backend> TuiUi<B> {
             // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
             // conversation by exactly the line it draws — never more.
             let status_h = self.status_lines();
+            // #792: the `AskUserQuestion` dialog is no longer painted OVER the transcript — it takes
+            // its own region below the status bar, so the assistant text that explains what is
+            // being decided stays readable above it. Its rows come out of the transcript's `Min(1)`
+            // exactly as the #771 second status row does: the conversation shortens by precisely
+            // the lines the dialog draws, and no transcript row is ever hidden behind it.
+            //
+            // The block is the dialog's bordered height plus one separating rule, and it is clamped
+            // to leave the transcript at least one row on a frame too short for both.
+            let question_block = question.as_ref().map_or(0, |dialog| {
+                let need = question_region_height(dialog, f.area().width);
+                (need + 1).min(f.area().height.saturating_sub(1))
+            });
             let chunks = Layout::vertical([
                 Constraint::Length(banner.len() as u16), // #319 ASCII mark
                 Constraint::Length(1),                   // header (#190)
@@ -6237,6 +6249,7 @@ impl<B: Backend> TuiUi<B> {
                 Constraint::Length(composer_line_count), // composer (T-11: grows with the buffer)
                 Constraint::Length(1),                   // rule below the composer (#200)
                 Constraint::Length(status_h as u16),     // status (one row, or two — #771)
+                Constraint::Length(question_block),      // question dialog, below the bar (#792)
             ])
             .split(f.area());
             // The bar's own rows: `[0]` is always the identity line; `[1]` exists only when two
@@ -6789,7 +6802,8 @@ impl<B: Backend> TuiUi<B> {
                 render_session_overlay(f, picker, session_selected);
             }
             if let Some(question) = &question {
-                render_question_overlay(f, question);
+                // #792: the layout already reserved `chunks[8]` for it.
+                render_question_overlay(f, question, chunks[8]);
             }
             if let Some(confirm) = &mode_confirm {
                 render_dialog_overlay(f, confirm, mode_confirm_selected);
@@ -6987,16 +7001,62 @@ fn render_session_overlay(f: &mut ratatui::Frame, picker: &SessionPicker, select
     render_centered_overlay(f, "sessions", picker.lines_with_cursor(selected));
 }
 
-/// Draw the `AskUserQuestion` dialog as a centered overlay (#431). The observed frame carried no
-/// border of its own — the chip row and footer are the frame — so the title is the model's first
-/// header, and the body is the dialog's own rows.
-fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog) {
-    let title = dialog
+/// The `AskUserQuestion` dialog's title — the model's first header. The observed frame carried no
+/// border of its own, and the chip row plus footer are the frame, so the header stands in for one.
+fn question_title(dialog: &QuestionDialog) -> String {
+    dialog
         .questions()
         .first()
         .map(|q| q.header.clone())
-        .unwrap_or_default();
-    render_centered_overlay(f, &title, dialog.lines());
+        .unwrap_or_default()
+}
+
+/// The bordered row count `dialog` needs at `width`, WITHOUT the separating rule (#792).
+///
+/// Measured through the same `Paragraph::wrap` the renderer draws with, against the width the box
+/// will actually have, so a long question or option description that re-wraps is counted as the
+/// rows it will occupy. The dialog is never clipped: it keeps its own height and the transcript
+/// above it is what shrinks.
+fn question_region_height(dialog: &QuestionDialog, width: u16) -> u16 {
+    let inner_width = width.saturating_sub(2).max(1);
+    let rows: usize = dialog
+        .lines()
+        .iter()
+        .map(|line| {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner_width)
+                .max(1)
+        })
+        .sum();
+    // `+ 2` are the border rows; every line occupies at least one row, so a dialog is never 0 high.
+    (rows as u16).saturating_add(2).max(3)
+}
+
+/// Draw the `AskUserQuestion` dialog in the region the layout already reserved below the status
+/// bar (#792), NOT as a centered overlay over the transcript.
+///
+/// The region also carries the rule that separates the dialog from the transcript above. Unlike
+/// [`render_centered_overlay`] this paints only inside its own rect, so no transcript row is ever
+/// covered.
+fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog, area: Rect) {
+    let Some(inner) = area.height.checked_sub(1).filter(|h| *h > 0).map(|h| Rect {
+        y: area.y + 1,
+        height: h,
+        ..area
+    }) else {
+        return;
+    };
+    f.render_widget(
+        Paragraph::new(Line::from("\u{2500}".repeat(area.width as usize))),
+        Rect { height: 1, ..area },
+    );
+    f.render_widget(
+        Paragraph::new(dialog.lines().join("\n"))
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(question_title(dialog))),
+        inner,
+    );
 }
 
 /// #442: the terminal writer, shareable so a whole erase-and-repaint leaves the process in ONE
