@@ -373,6 +373,74 @@ pub(crate) fn roster_line(kind: &str, name: &str, hit: bool) -> String {
     )
 }
 
+/// #794: the routing catalogue — every discovered skill and advertised agent type, reduced to
+/// what the router needs to rank and then to act.
+///
+/// A skill carries its BODY, because a match injects it exactly as the `Skill` tool would. An agent
+/// carries its own `system` prompt as the brief, because code cannot spawn it (only the model
+/// writes a brief) and the model needs something to hand over.
+///
+/// Built from the SAME `discovered` set and the SAME agent list the reminder advertises, so the
+/// router can only ever name something the session really has — the drift #744's roster was built
+/// to avoid, carried over to the code side.
+#[must_use]
+pub(crate) fn route_candidates(
+    skills: &SkillSet,
+    plugin_agents: &[jack_core::PluginAgent],
+) -> Vec<jack_core::route::RouteCandidate> {
+    let mut out: Vec<jack_core::route::RouteCandidate> = skills
+        .skills()
+        .iter()
+        .filter(|skill| !skill.description.trim().is_empty())
+        .map(|skill| jack_core::route::RouteCandidate {
+            kind: jack_core::route::RouteKind::Skill,
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            body: skill.body.clone(),
+        })
+        .collect();
+    // The built-in types first, then the plugin agents, mirroring `agent_names`.
+    out.extend(
+        jack_core::SUBAGENT_TYPES
+            .iter()
+            .map(|name| {
+                let definition = jack_core::subagent_definition(Some(name));
+                jack_core::route::RouteCandidate {
+                    kind: jack_core::route::RouteKind::Agent,
+                    name: (*name).to_string(),
+                    description: definition.when_to_use.to_string(),
+                    body: definition.system.unwrap_or("").to_string(),
+                }
+            })
+            // `general-purpose` is the sink the model already falls back to; routing TO it would
+            // tell the model nothing it does not already do, so the roster row is skipped.
+            .filter(|candidate| candidate.name != "general-purpose"),
+    );
+    out.extend(plugin_agents.iter().map(|agent| jack_core::route::RouteCandidate {
+        kind: jack_core::route::RouteKind::Agent,
+        name: agent.name.clone(),
+        description: agent.description.clone(),
+        body: agent.system.clone(),
+    }));
+    out
+}
+
+/// #794: the resolved router posture for this run: the switch, the catalogue, and the judge.
+///
+/// Returns an EMPTY candidate list when the switch is off, so both the assembly path and a
+/// byte-identity test can assert the off arm adds nothing.
+#[must_use]
+pub(crate) fn route_posture(
+    skills: &SkillSet,
+    plugin_agents: &[jack_core::PluginAgent],
+) -> (jack_core::route::RouteSettings, Vec<jack_core::route::RouteCandidate>) {
+    let settings = jack_core::route::RouteSettings::from_env();
+    if !settings.enforce {
+        return (settings, Vec::new());
+    }
+    (settings, route_candidates(skills, plugin_agents))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2259,6 +2259,11 @@ pub async fn run_interactive(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    // #794: the routing posture over the SAME discovery and roster the tools above resolve
+    // against. Off unless `JACK_ROUTE_ENFORCE`, and an empty catalogue when off — the control
+    // arm's request is then byte-identical to the pre-#794 one.
+    let (route_settings, route_candidates) =
+        crate::skills::route_posture(&discovered, &plugin_agents);
     // #341: the interactive lead advertises `SendMessage`, so this path wires its runner and the
     // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
@@ -2463,6 +2468,11 @@ pub async fn run_interactive(
     if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
         crate::notice_sink::emit(&format!("reasoning agent: {problem}"));
     }
+    // #794: routing travels as LOCALS, not through `AgentConfig` — `agent_config` is moved into
+    // `Agent::new` below and `with_route` runs after it. Armed only when the switch resolved ON.
+    let route_enforce = route_settings.enforce;
+    let route_candidates = if route_enforce { route_candidates } else { Vec::new() };
+    let route_judge = route_enforce.then(|| judges.transport());
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -2507,6 +2517,9 @@ pub async fn run_interactive(
     // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
     // verification gate from the SAME transport the deferred selector above holds, so the session
     // runs one Hunch child rather than one per call site.
+    // #794: routing asks the SAME Hunch child every other judge site uses, and only when the
+    // switch resolved ON — an off session keeps the field `None` and calls nothing.
+    .with_route(route_settings, route_candidates, route_judge)
     .with_session_judges(
         judges,
         &config_home,

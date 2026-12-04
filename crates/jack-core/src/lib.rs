@@ -207,6 +207,13 @@ pub mod diag;
 pub mod repeat_nudge;
 // #680 Lever B: the per-round thinking policy — reasoning ON everywhere but a plain continuation.
 pub mod think_policy;
+// #794: skill/agent routing ENFORCED IN CODE — the model judges, code counts. Code decides WHEN,
+// an embedding ranking plus ONE judge call picks WHICH, and code ACTS: it loads the skill (or
+// states the agent directive) itself, then refuses the first shell call that re-implements a
+// skill already loaded, handing that skill over in the same result (#778's shape). Supersedes
+// #744's prompt rule; default OFF (`JACK_ROUTE_ENFORCE`) because the arm has to be A/B'd against
+// that prompt-only control before it can ship on.
+pub mod route;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
