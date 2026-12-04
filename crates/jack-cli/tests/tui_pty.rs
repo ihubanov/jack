@@ -19093,6 +19093,9 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
         &[
             ("JACK_THEME", "irc"),
             ("NO_COLOR", ""),
+            // `USER` names the nick so the irc composer lead is the fixed `[zoe] > ` below: the
+            // chevron this gate would otherwise wait on is what the irc theme REPLACES.
+            ("USER", "zoe"),
             // `budget` is the policy that READS the effort cap — with the default `adaptive`
             // the bad effort value would simply never be resolved and never warn.
             ("JACK_THINK_POLICY", "budget"),
@@ -19102,22 +19105,24 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
         true,
         None,
     );
-    // A fresh home can still greet the run with the workspace-trust dialog, and that dialog draws
-    // OVER the composer — so waiting on the composer alone times out on a session that is merely
-    // asking. Wait for EITHER, answer it as a user does (Enter takes the pre-selected "Yes", it is
-    // option 1 and `dialog_selected` starts at 1), then wait for the composer it uncovers.
+    // The composer has to be UP before the notice is judged, but two things stand between here
+    // and that: a fresh home can greet the run with the workspace-trust dialog (which draws OVER
+    // the composer), and this gate runs the irc theme, whose lead is `[zoe] > ` rather than `❯`
+    // — so `composer_row_index`, which scans for the chevron, cannot be used at all. Wait for
+    // either "ready" shape, answer the dialog as a user does (Enter takes the pre-selected "Yes";
+    // it is option 1 and `dialog_selected` starts at 1), then wait for the irc prompt.
     assert!(
         sess.wait_until(|s| {
-            s.composer_row_index().is_some() || s.grid_text().contains("Accessing workspace:")
+            s.grid_text().contains("[zoe] > ") || s.grid_text().contains("Accessing workspace:")
         }),
-        "neither the composer nor the trust dialog appeared:\n{}",
+        "neither the irc prompt `[zoe] > ` nor the trust dialog appeared:\n{}",
         sess.grid_text()
     );
     if sess.grid_text().contains("Accessing workspace:") {
         sess.send(b"\r");
     }
     assert!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
+        sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
