@@ -2,6 +2,8 @@
 ;; PROVENANCE: ORIGINAL art for Jack, designed for this issue (seed 2026), brush-script
 ;; lowercase 'jack' in the ANSI/BBS idiom — no existing client's logo was traced or recoloured.
 ;; Half-block pixels, 256-colour. The three renditions share this grid exactly.
+;; The asset is the PICTURE only: the -!- info rows are composed live at render time by
+;; irc::banner_info, so no build, model, session or cwd is baked in here.
 
                                                      [38;5;190m°[0m      [38;5;118mo[0m
 
@@ -30,7 +32,3 @@
        [38;5;22m█[0m
     [38;5;40m▄[0m  [38;5;22m[48;5;40m▀[0m [38;5;40m▄[0m [38;5;40m▄[0m      [38;5;82m▄[0m[38;5;46m▄[0m[38;5;40m▄[0m[38;5;46m▄[0m   [38;5;40m▄[0m [38;5;40m▄[0m   [38;5;82m▄[0m [38;5;40m▄[0m           [38;5;46m▄[0m[38;5;46m▄[0m[38;5;82m▄[0m[38;5;82m▄[0m [38;5;82m▄[0m    [38;5;82m▄[0m  [38;5;40m▄[0m[38;5;40m▄[0m  [38;5;40m▄[0m   [38;5;82m▄[0m[38;5;82m▄[0m
    [38;5;34m▀[0m[38;5;22m▀[0m [38;5;28m▀[0m[38;5;28m[48;5;34m▀[0m[38;5;22m▀[0m[38;5;34m▀[0m [38;5;28m▀[0m[38;5;34m▀[0m[38;5;34m▀[0m  [38;5;22m▀[0m[38;5;22m▀[0m[38;5;22m▀[0m[38;5;22m▀[0m[38;5;22m▀[0m[38;5;28m▀[0m  [38;5;28m▀[0m[38;5;34m▀[0m[38;5;22m▀[0m[38;5;34m▀[0m[38;5;28m▀[0m [38;5;34m▀[0m[38;5;34m▀[0m [38;5;22m▀[0m  [38;5;22m▀[0m[38;5;34m▀[0m[38;5;34m▀[0m[38;5;22m▀[0m  [38;5;28m▀[0m[38;5;34m▀[0m[38;5;28m▀[0m[38;5;28m▀[0m[38;5;34m▀[0m[38;5;22m▀[0m[38;5;28m▀[0m [38;5;28m▀[0m [38;5;22m▀[0m[38;5;22m▀[0m [38;5;22m▀[0m  [38;5;28m▀[0m[38;5;28m▀[0m[38;5;28m▀[0m[38;5;34m▀[0m[38;5;28m▀[0m [38;5;34m▀[0m[38;5;34m▀[0m[38;5;28m▀[0m[38;5;22m▀[0m[38;5;28m▀[0m[38;5;28m▀[0m[38;5;22m▀[0m[38;5;22m▀[0m[38;5;22m▀[0m[38;5;34m▀[0m
-
-[38;5;118m-!-[0m [38;5;190mjack[0m [38;5;244m0.2.x[0m [38;5;240m·[0m [38;5;117mDeepSeek-V4.1[0m [38;5;240m·[0m [38;5;229mpptp-fix[0m[38;5;244m·be749e4c[0m
-[38;5;118m-!-[0m [38;5;244mcwd[0m /media/data/fun-noSync/dwork/KAIv2
-[38;5;118m-!-[0m [38;5;244mtype[0m [38;5;118m/help[0m [38;5;244m· shift+↓ watch agents · ctrl+t tasks[0m[0m
