@@ -5245,17 +5245,6 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
-    /// #782: the pool is about to block the turn thread on `subtasks` rows — arm the row's wait so
-    /// it says `waiting on N subtasks` with a running clock instead of a frozen `Thinking…`.
-    fn pool_wait_started(&self, subtasks: usize) {
-        self.pool_wait.arm(subtasks);
-    }
-
-    /// #782: the pool returned, so the wait is over and the row goes back to naming children.
-    fn pool_wait_cleared(&self) {
-        self.pool_wait.clear();
-    }
-
     /// #515 gap 1: a child's own draft lives in its per-agent transcript (#387), never in main's
     /// conversation — only the child's finished report is folded into main. There is therefore no
     /// draft row on the pane this observer draws, so nothing to un-paint. The `notice` above still
@@ -5329,6 +5318,17 @@ impl LiveObserver {
 }
 
 impl jack_core::TurnObserver for LiveObserver {
+    /// #782: the pool is about to block the turn thread on `subtasks` rows — arm the row's wait so
+    /// it says `waiting on N subtasks` with a running clock instead of a frozen `Thinking…`.
+    fn pool_wait_started(&self, subtasks: usize) {
+        self.pool_wait.arm(subtasks);
+    }
+
+    /// #782: the pool returned, so the wait is over and the row goes back to naming children.
+    fn pool_wait_cleared(&self) {
+        self.pool_wait.clear();
+    }
+
     // #433: the core's loop has stopped. Tell the renderer NOW — it drops the live status row —
     // instead of leaving `Writing…` up until the driver's `TurnFinished`, which the driver can
     // only emit once `run_with` has returned: after the §13 turn-end memory write, a synchronous

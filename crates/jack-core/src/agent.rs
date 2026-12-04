@@ -5237,9 +5237,8 @@ impl Agent {
                     && self.graph_journal.is_some()
                     && self.graph_execute.is_some()
                     && self.graph_claims.is_some();
-                let armed = observer.filter(|_| pooled_ready).map(|obs| {
+                let armed = observer.filter(|_| pooled_ready).inspect(|obs| {
                     obs.pool_wait_started(self.planner_subtask_count() as usize);
-                    obs
                 });
                 let pooled = self.run_graph_pool();
                 if let Some(obs) = armed {
