@@ -8,14 +8,17 @@
 # `-` means "explicitly not ported" and is allowed ONLY with the reason as a trailing comment.
 
 anthropic-trace	anthropic-trace
+bench-queue-gate	bench-queue-gate
 board-sync	board-sync
 build	build
+build-arm64	-	# arm64 needs a cross toolchain this x64 runner does not have; `build` covers the shipped x64 bundle
 build-macos	build-macos
 bundle-install-gate-selftest	bundle-install-gate-selftest
 bundle-sandbox-gate	bundle-sandbox-gate
 bundle-session-smoke	bundle-session-smoke
 bundle-session-smoke-macos	bundle-session-smoke-macos
 bundle-smoke	bundle-smoke
+bundle-smoke-arm64	-	# consumes build-arm64, so it lands with it
 bundle-smoke-macos	bundle-smoke-macos
 ci-freshness	ci-freshness
 clean-room-guard-selftest	clean-room-guard-selftest
@@ -69,9 +72,11 @@ publish	publish
 publish-push-selftest	publish-push-selftest
 publish-route-probe	publish-route-probe
 publish-surface	publish-surface
+release-testkit-gate	release-testkit-gate
 runner-smoke	runner-smoke
 sage-bundle	sage-bundle
 sage-node	sage-node
+sage-node-arm64	-	# the darwin variant (sage-node-darwin) is ported; the arm64/Go build host is not
 sage-node-darwin	sage-node-darwin
 sage-url-ownership	sage-url-ownership
 skills-advertised-gate	skills-advertised-gate
@@ -83,6 +88,7 @@ test	test
 test-macos-census	test-macos-census
 tool-descriptions-gate	tool-descriptions-gate
 tui-parity	tui-parity
+twin-pipeline-live	-	# reads the live GitLab pipelines API for twin evidence
 vendor-voice-gate	vendor-voice-gate
 version-gate	version-gate
 windows-msvc-check	-	# LEFT OUT of internal.yml on purpose: the GitHub port keeps Windows out. .github/workflows/windows.yml is a separate hosted-runner workflow, out of scope.
