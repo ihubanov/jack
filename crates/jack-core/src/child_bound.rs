@@ -91,7 +91,7 @@ pub(crate) const MAX_MODEL_REQUESTS_ENV: &str = "JACK_CHILD_MAX_MODEL_REQUESTS";
 /// every subtask of every graph in every session got the same 600 calls / 45 min, and a graph
 /// planner had no way to say "this step is small". Every field is an `Option`, so a caller can pin
 /// one axis and keep the shipped value on the others, and `None` falls back to the live [`caps`]
-/// rather than disabling the bound — the same rule [`caps_from`] already applies to a bad env
+/// rather than disabling the bound — the same rule [`caps_from_with`] already applies to a bad env
 /// value, because a budget that silently disarms is worse than one that is merely wrong.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SubtaskBudget {
@@ -427,13 +427,9 @@ fn env_caps() -> Caps {
 /// The pure half of [`caps`], so the fallback rules are testable without touching the process
 /// environment. Unset, unparseable and zero all keep the default — a bad override must never disarm
 /// the bound, and a zero cap would stop the child's very first round.
-#[must_use]
-pub(crate) fn caps_from(tool_calls: Option<&str>, wall_secs: Option<&str>) -> Caps {
-    caps_from_with(tool_calls, wall_secs, None)
-}
-
-/// [`caps_from`] with the #782 request axis, so every pre-#782 caller keeps its two-argument call
-/// and only the request cap falls back to its default.
+///
+/// One function for all three axes rather than a two-argument shim plus a request-aware sibling:
+/// only the tests call it, so a shim would be a second name for nothing.
 #[must_use]
 pub(crate) fn caps_from_with(
     tool_calls: Option<&str>,
@@ -587,11 +583,11 @@ mod tests {
             .collect()
     }
 
-    // The override rules are exercised through [`caps_from`], the pure half, not by setting the
+    // The override rules are exercised through [`caps_from_with`], the pure half, not by setting the
     // variables — the same discipline `read_budget::budget_from` follows.
     #[test]
     fn the_caps_default_when_the_variables_are_unset() {
-        assert_eq!(caps_from(None, None), Caps::DEFAULT);
+        assert_eq!(caps_from_with(None, None, None), Caps::DEFAULT);
         assert_eq!(Caps::DEFAULT.max_tool_calls, MAX_TOOL_CALLS);
         assert_eq!(Caps::DEFAULT.max_model_requests, MAX_MODEL_REQUESTS);
         assert_eq!(Caps::DEFAULT.max_wall, Duration::from_secs(MAX_WALL_SECS));
@@ -599,14 +595,14 @@ mod tests {
 
     #[test]
     fn a_positive_override_replaces_each_default() {
-        assert_eq!(caps_from(Some("5"), None).max_tool_calls, 5);
+        assert_eq!(caps_from_with(Some("5"), None, None).max_tool_calls, 5);
         assert_eq!(
-            caps_from(Some(" 120 "), None).max_tool_calls,
+            caps_from_with(Some(" 120 "), None, None).max_tool_calls,
             120,
             "surrounding space is trimmed"
         );
         assert_eq!(
-            caps_from(None, Some("12")).max_wall,
+            caps_from_with(None, Some("12"), None).max_wall,
             Duration::from_secs(12)
         );
         assert_eq!(
@@ -615,7 +611,7 @@ mod tests {
             "the #782 request cap is overrideable on its own"
         );
         assert_eq!(
-            caps_from(Some("1"), Some("1")),
+            caps_from_with(Some("1"), Some("1"), None),
             Caps {
                 max_tool_calls: 1,
                 max_wall: Duration::from_secs(1),
@@ -630,7 +626,7 @@ mod tests {
         // A bad override must never disarm the bound, and zero would stop the child's first round.
         for raw in ["", "  ", "zero", "600x", "-5", "0", "0.5"] {
             assert_eq!(
-                caps_from(Some(raw), Some(raw)),
+                caps_from_with(Some(raw), Some(raw), None),
                 Caps::DEFAULT,
                 "`{raw}` keeps both defaults"
             );
@@ -641,7 +637,7 @@ mod tests {
             );
         }
         // One axis bad must not disturb the other.
-        let caps = caps_from(Some("7"), Some("nope"));
+        let caps = caps_from_with(Some("7"), Some("nope"), None);
         assert_eq!(caps.max_tool_calls, 7);
         assert_eq!(caps.max_wall, Duration::from_secs(MAX_WALL_SECS));
     }

@@ -114,6 +114,13 @@ pub struct AgentConfig {
     /// the lead's while the session-scoped seams — the store write, the pin/done tier and the
     /// mid-turn memo — stay main-only ([`jack_dynmem::ThreadKey::is_main`] is that guard).
     pub agent_id: Option<String>,
+    /// #782: a caller's cap for this child, on top of the process `JACK_CHILD_MAX_*` values.
+    ///
+    /// `None` (the default) bounds the child exactly as every child was bounded before #782, which
+    /// is why it is `Option` rather than a defaulted budget: an empty budget and no budget must
+    /// stay distinguishable, and only the graph pool has a meaningful per-slice figure to give.
+    /// Ignored on the lead, which [`Self::agent_id`] already excludes from the bound.
+    pub subtask_budget: Option<crate::child_bound::SubtaskBudget>,
     /// The **sub-agent type** this run belongs to (`Explore`, `Plan`, `verification`, …) when it is
     /// a child (#390). `None` on the lead and on any child whose type is unknown. The verification
     /// budget keys on this: a verifier's calls are checks, not reads, so the read budget cannot
@@ -250,6 +257,7 @@ impl Default for AgentConfig {
             effort: None,
             session_id: None,
             agent_id: None,
+            subtask_budget: None,
             agent_type: None,
             dynmem_scope: crate::dynmem::ScopeMode::Session,
             fallback_model: None,
@@ -4829,7 +4837,7 @@ impl Agent {
             .config
             .agent_id
             .is_some()
-            .then(crate::child_bound::caps);
+            .then(|| crate::child_bound::caps_for(self.config.subtask_budget));
         let bound_started = Instant::now();
         // #680: the terminating stall arm's ruler is PER RUN — created here and dropped when the
         // run ends. The agent outlives a run (the interactive driver reuses it), so a count kept
