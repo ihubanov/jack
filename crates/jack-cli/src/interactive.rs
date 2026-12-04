@@ -1414,6 +1414,10 @@ pub async fn run_interactive(
                         // then discards — the "silent exit 1" the dogfood report measured.
                         drop(screen);
                         crate::sage_node::set_screen_owned(false);
+                        // #791: `drop(screen)` restores the TERMINAL, but fd 2 is still the
+                        // capture pipe — this guard lives on in the enclosing frame. Give stderr
+                        // back first, or the message goes into a pipe being torn down.
+                        crate::stderr_capture::restore();
                         eprintln!("jack: could not record trust for {}: {err}", cwd.display());
                         return ExitCode::from(1);
                     }
@@ -1424,6 +1428,8 @@ pub async fn run_interactive(
                     // dialog is ever shown — but the grant path must never swallow it either.
                     drop(screen);
                     crate::sage_node::set_screen_owned(false);
+                    // #791: fd 2 goes back BEFORE the message, for the same reason as above.
+                    crate::stderr_capture::restore();
                     eprintln!("jack: could not read the workspace trust record: {err}");
                     return ExitCode::from(1);
                 }
@@ -1432,6 +1438,11 @@ pub async fn run_interactive(
             // #290: the refusal must survive the restore — leave the screen first, then say why.
             drop(screen);
             crate::sage_node::set_screen_owned(false);
+            // #791: and fd 2 BEFORE the eprintln!. `drop(screen)` hands the terminal back, but
+            // the capture pipe is restored by a separate guard still alive in this frame, so
+            // without this the refusal is written into a pipe whose drain is ending — the #290
+            // silent-exit-1 exactly, re-created by the capture.
+            crate::stderr_capture::restore();
             eprintln!("{}", crate::trust::refusal(&cwd));
             return ExitCode::from(1);
         }

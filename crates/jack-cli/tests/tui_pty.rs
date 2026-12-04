@@ -19102,6 +19102,20 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
         true,
         None,
     );
+    // A fresh home can still greet the run with the workspace-trust dialog, and that dialog draws
+    // OVER the composer — so waiting on the composer alone times out on a session that is merely
+    // asking. Wait for EITHER, answer it as a user does (Enter takes the pre-selected "Yes", it is
+    // option 1 and `dialog_selected` starts at 1), then wait for the composer it uncovers.
+    assert!(
+        sess.wait_until(|s| {
+            s.composer_row_index().is_some() || s.grid_text().contains("Accessing workspace:")
+        }),
+        "neither the composer nor the trust dialog appeared:\n{}",
+        sess.grid_text()
+    );
+    if sess.grid_text().contains("Accessing workspace:") {
+        sess.send(b"\r");
+    }
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
