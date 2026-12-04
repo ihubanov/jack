@@ -1,0 +1,32 @@
+{"ask": "put this on the board as an issue and claim it", "corpus": "fleet", "cover": "board", "cover_kind": "skill", "id": "r794-000", "kind": "skill"}
+{"ask": "move the board task to done once the work lands", "corpus": "fleet", "cover": "board", "cover_kind": "skill", "id": "r794-001", "kind": "skill"}
+{"ask": "who else is on the fleet right now", "corpus": "fleet", "cover": "peers", "cover_kind": "skill", "id": "r794-002", "kind": "skill"}
+{"ask": "send the peer session a message asking for its branch", "corpus": "fleet", "cover": "peers", "cover_kind": "skill", "id": "r794-003", "kind": "skill"}
+{"ask": "review this diff and rank the findings by severity", "corpus": "fleet", "cover": "review", "cover_kind": "skill", "id": "r794-004", "kind": "skill"}
+{"ask": "review main...HEAD for correctness before I request a review", "corpus": "fleet", "cover": "review", "cover_kind": "skill", "id": "r794-005", "kind": "skill"}
+{"ask": "audit the change for a security hole before it ships", "corpus": "fleet", "cover": "security-review", "cover_kind": "skill", "id": "r794-006", "kind": "skill"}
+{"ask": "check this branch for secrets and injection", "corpus": "fleet", "cover": "security-review", "cover_kind": "skill", "id": "r794-007", "kind": "skill"}
+{"ask": "send a message to the teammate and have it report back", "corpus": "fleet", "cover": "team", "cover_kind": "skill", "id": "r794-008", "kind": "skill"}
+{"ask": "we are a team on one task, how do I address the other session", "corpus": "fleet", "cover": "team", "cover_kind": "skill", "id": "r794-009", "kind": "skill"}
+{"ask": "audit the diff for clean-room violations", "corpus": "plugin", "cover": "clean-room-check", "cover_kind": "skill", "id": "r794-010", "kind": "skill"}
+{"ask": "does this MR cite the source tree anywhere", "corpus": "plugin", "cover": "clean-room-check", "cover_kind": "skill", "id": "r794-011", "kind": "skill"}
+{"ask": "write a docs/spec page for the new flag", "corpus": "plugin", "cover": "write-spec", "cover_kind": "skill", "id": "r794-012", "kind": "skill"}
+{"ask": "pin down this behaviour by probing the binary", "corpus": "plugin", "cover": "write-spec", "cover_kind": "skill", "id": "r794-013", "kind": "skill"}
+{"ask": "run the work loop on this claimed issue", "corpus": "plugin", "cover": "work-issue", "cover_kind": "skill", "id": "r794-014", "kind": "skill"}
+{"ask": "implement this issue from the spec and open an MR", "corpus": "plugin", "cover": "work-issue", "cover_kind": "skill", "id": "r794-015", "kind": "skill"}
+{"ask": "verify the milestone's acceptance criteria and close it", "corpus": "plugin", "cover": "milestone-gate", "cover_kind": "skill", "id": "r794-016", "kind": "skill"}
+{"ask": "is this milestone ready to accept", "corpus": "plugin", "cover": "milestone-gate", "cover_kind": "skill", "id": "r794-017", "kind": "skill"}
+{"ask": "how do we keep the team moving in parallel here", "corpus": "plugin", "cover": "parallel-work", "cover_kind": "skill", "id": "r794-018", "kind": "skill"}
+{"ask": "stop blocking on that other session and get on with it", "corpus": "plugin", "cover": "parallel-work", "cover_kind": "skill", "id": "r794-019", "kind": "skill"}
+{"ask": "record this behaviour as a conformance fixture", "corpus": "plugin", "cover": "capture-fixture", "cover_kind": "skill", "id": "r794-020", "kind": "skill"}
+{"ask": "capture the binary's socket frames as a golden fixture", "corpus": "plugin", "cover": "capture-fixture", "cover_kind": "skill", "id": "r794-021", "kind": "skill"}
+{"ask": "assign the board work and run the review", "corpus": "plugin", "cover": "jack-architect", "cover_kind": "agent", "id": "r794-022", "kind": "agent"}
+{"ask": "turn observed behaviour into a spec page", "corpus": "plugin", "cover": "jack-spec", "cover_kind": "agent", "id": "r794-023", "kind": "agent"}
+{"ask": "build the tools and sandbox layer", "corpus": "plugin", "cover": "jack-tools", "cover_kind": "agent", "id": "r794-024", "kind": "agent"}
+{"ask": "build the streaming client that speaks the wire format", "corpus": "plugin", "cover": "jack-core", "cover_kind": "agent", "id": "r794-025", "kind": "agent"}
+{"ask": "rework this part of the terminal interface", "corpus": "plugin", "cover": "jack-tui", "cover_kind": "agent", "id": "r794-026", "kind": "agent"}
+{"ask": "thanks", "corpus": "fleet", "cover": null, "cover_kind": null, "id": "r794-027", "kind": "direct"}
+{"ask": "carry on", "corpus": "fleet", "cover": null, "cover_kind": null, "id": "r794-028", "kind": "direct"}
+{"ask": "looks good to me", "corpus": "fleet", "cover": null, "cover_kind": null, "id": "r794-029", "kind": "direct"}
+{"ask": "what is today's date", "corpus": "fleet", "cover": null, "cover_kind": null, "id": "r794-030", "kind": "direct"}
+{"ask": "summarise where we are in one sentence", "corpus": "fleet", "cover": null, "cover_kind": null, "id": "r794-031", "kind": "direct"}

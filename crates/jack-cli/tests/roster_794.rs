@@ -225,7 +225,11 @@ fn embed_reply(body: &str, floor: bool) -> String {
         .map(|(i, text)| {
             let text = text.as_str().unwrap_or_default();
             let vector = if floor {
-                if ask_only { "[0.0,1.0]" } else { "[1.0,0.0]" }
+                if ask_only {
+                    "[0.0,1.0]"
+                } else {
+                    "[1.0,0.0]"
+                }
             } else if text.contains(FIXTURE_MARKER) {
                 "[1.0,0.0]"
             } else {
@@ -379,11 +383,22 @@ fn debug_log(home: &Path) -> String {
 }
 
 /// Drive one run to completion, returning the bodies the model was handed plus the run output.
-fn routed(label: &str, enforce: Option<&str>, judge: Judge, floor: bool, asks: Vec<Turn>) -> (Arc<Seen>, std::process::Output, Scratch) {
+fn routed(
+    label: &str,
+    enforce: Option<&str>,
+    judge: Judge,
+    floor: bool,
+    asks: Vec<Turn>,
+) -> (Arc<Seen>, std::process::Output, Scratch) {
     let home = scratch(label);
     let seen = Arc::new(Seen::default());
     let base = serve(Arc::clone(&seen), asks, judge, floor);
-    let out = run(&home.path, &base, enforce, "79400000-7940-4794-8794-794794794794");
+    let out = run(
+        &home.path,
+        &base,
+        enforce,
+        "79400000-7940-4794-8794-794794794794",
+    );
     (seen, out, home)
 }
 
@@ -440,8 +455,14 @@ fn off_sends_no_payload_and_the_same_bytes_as_never_having_the_feature() {
         String::from_utf8_lossy(&out_b.stderr)
     );
     for body in &unset_bodies {
-        assert!(!body.contains("Routed skill"), "off carries no payload: {body}");
-        assert!(!body.contains("jack-route"), "off carries no routing line: {body}");
+        assert!(
+            !body.contains("Routed skill"),
+            "off carries no payload: {body}"
+        );
+        assert!(
+            !body.contains("jack-route"),
+            "off carries no routing line: {body}"
+        );
     }
     // NOT "no embeds": the #305 tool selector embeds this session's tool set with or without the
     // switch, so an embed count cannot say whether ROUTING ran. The judge count can — nothing else in
