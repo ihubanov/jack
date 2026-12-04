@@ -351,23 +351,26 @@ impl Window {
 struct WatchSource {
     path: PathBuf,
     read_from: u64,
-    /// An existing file starts at its END — the model asked to watch *from now*. A file we created
-    /// for a command starts empty and simply grows.
-    aligned: bool,
     /// Job logs realign to the tail when they outrun the looks; scanned sources read in order.
     realign: bool,
 }
 
 impl WatchSource {
-    /// `start_at_end` aligns to the current end on the first look, which is what "watch from now"
-    /// means for a file or a job already running. A command's log is created EMPTY for it, so it
-    /// starts at the beginning instead: aligning would discard whatever the command printed before
-    /// the first look, which for a fast command is its entire output.
+    /// `start_at_end` aligns to the current end NOW, which is what "watch from now" means for a file
+    /// or a running job. A command's log is created EMPTY for it, so it starts at the beginning:
+    /// aligning would discard whatever the command printed, which for a fast one is everything.
+    ///
+    /// The align happens HERE, not on the first `poll`: aligning at the first look skips everything
+    /// written between arming and that look, which is exactly the window a caller arms to catch.
     fn new(path: PathBuf, realign: bool, start_at_end: bool) -> Self {
+        let read_from = if start_at_end {
+            std::fs::metadata(&path).map_or(0, |meta| meta.len())
+        } else {
+            0
+        };
         Self {
             path,
-            read_from: 0,
-            aligned: !start_at_end,
+            read_from,
             realign,
         }
     }
@@ -398,13 +401,6 @@ impl WatchSource {
         let restarted = len < self.read_from;
         if restarted {
             self.read_from = 0;
-        }
-        if !self.aligned {
-            if len > 0 {
-                self.read_from = len;
-            }
-            self.aligned = true;
-            return Ok((String::new(), false, false));
         }
         let mut skipped = false;
         let start = if self.realign && len.saturating_sub(self.read_from) > MAX_LAG {
