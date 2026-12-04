@@ -1526,8 +1526,15 @@ def child_env(parent: dict, overrides: dict) -> dict:
 
 def _composer_visible(grid_text: str) -> bool:
     """The composer is on screen. It is in the CONSTRUCTION frame (`TuiUi::crossterm` draws once
-    before `run_interactive` does any setup), so it is the earliest possible "rendered" signal."""
-    return "❯" in grid_text or "? for shortcuts" in grid_text
+    before `run_interactive` does any setup), so it is the earliest possible "rendered" signal.
+
+    Both composer SPELLINGS count. The reference and the dark theme open the row with the bare `❯`
+    chevron, but the `toxic` DEFAULT draw (and `irc`) replaces it with the classic client's nick
+    prompt (`[zoe] > `), so a chevron-only test never matches the default theme: every `paint` wait
+    then burned its whole 25s `ready` cap and expired `!TOLERATED`, and `--record` refused the
+    baseline outright ("a unit that never rendered") even though the frame had painted in 0.15s."""
+    return ("❯" in grid_text or "? for shortcuts" in grid_text
+            or any(_COMPOSER_TOXIC.match(ln) for ln in grid_text.splitlines()))
 
 
 def _banner_visible(grid_text: str) -> bool:
