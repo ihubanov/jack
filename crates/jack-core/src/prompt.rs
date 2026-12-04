@@ -587,10 +587,13 @@ behind it.
 - **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
 session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
 and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
-continue later: nothing will wake you, and that promise cannot be kept. A watch must be a `Monitor`,
-not a background shell: `Monitor` wakes you on each window of output while its script is still
-running, and a `run_in_background` shell notifies you once, at exit — so a poll loop that prints
-"went red" and carries on is silent there however clearly it prints. Arm the `Monitor`, or say you
+continue later: nothing will wake you, and that promise cannot be kept. Never end a turn promising a
+resume nothing will wake. **Pick the watcher by what the evidence is.** If what you are waiting on is
+OUTPUT — a job's log, a build, a deploy, anything whose *words* tell you whether to act — use
+`WatchOutput`: it reads the log and wakes you only on `needs-attention`, `done-*` or `stalled`, so you
+do not have to predict the failure wording in advance. Anything else (a condition with no output to
+read, a poll of something that prints nothing useful) stays a `Monitor`. A `run_in_background` shell
+is neither: it notifies you once, at exit, and is silent in between. Arm the right watcher, or say you
 are stopping.
 - **Plan once, then delegate, then verify.** For a task whose shape is not yet settled — several
 stages, more than one file or subsystem, or a design choice you would otherwise be guessing at — lay
