@@ -19306,13 +19306,24 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
     let grid = sess.grid_text();
     // ONE ROW PER AGENT: each name sits on a row of its own, beside its own description. The blob
     // defect put several names on one row, so "a row mentions two agents" is the discriminator.
+    //
+    // The notice MARK is theme-dependent — `[note] ` under the harness's pinned `dark`, `-!- `
+    // under `toxic` — so it is stripped before the shape is judged, and every row assertion below
+    // goes through the same `body` helper rather than a literal prefix. The summary line and the
+    // two heading rows name the plugin or the source, not an agent, so they are excluded.
+    let body = |line: &str| -> String {
+        line.trim_start()
+            .strip_prefix("[note] ")
+            .or_else(|| line.trim_start().strip_prefix("-!- "))
+            .unwrap_or_else(|| line.trim_start())
+            .to_string()
+    };
     let agent_rows: Vec<&str> = grid
         .lines()
         .filter(|line| line.contains("kai-"))
         .filter(|line| {
-            // The summary line and the group heading name the plugin, not an agent.
-            let t = line.trim_start();
-            !t.starts_with("-!- agents:") && !t.starts_with("plugin")
+            let t = body(line);
+            !t.starts_with("agents:") && !t.starts_with("built-in (") && !t.contains("(22):")
         })
         .collect();
     assert!(
@@ -19331,7 +19342,7 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
     }
 
     // #796: the names are SHORT — the group heading carries the plugin, so `kai-project:` must not
-    // be repeated on all 21 rows.
+    // be repeated on all 22 rows.
     assert!(
         !agent_rows.iter().any(|row| row.contains("kai-project:")),
         "an agent row still prints its plugin-qualified name:\n{grid}"
@@ -19340,7 +19351,7 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
     // The group header is on a row of its own, above its members.
     assert!(
         grid.lines()
-            .any(|line| line.trim_start().starts_with("plugin:kai-project (22):")),
+            .any(|line| body(line).starts_with("plugin:kai-project (22):")),
         "the plugin group has no heading row of its own:\n{grid}"
     );
 

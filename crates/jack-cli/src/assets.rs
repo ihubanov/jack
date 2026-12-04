@@ -659,8 +659,11 @@ mod tests {
     }
 
     /// The text form carries the per-source counts and every row's real path.
+    /// The text form counts per source and names every asset. #796 dropped the file path from the
+    /// row — the source heading locates it and `--json` still carries it — so the count line is
+    /// what identifies the layer here, not a path.
     #[test]
-    fn the_text_form_counts_per_source_and_names_each_path() {
+    fn the_text_form_counts_per_source_and_names_each_asset() {
         let home = scratch("text-home");
         let cwd = scratch("text-cwd");
         write_skill(&home.join("skills"), "solo", "solo");
@@ -668,9 +671,10 @@ mod tests {
         let text = render(Kind::Skills, &rows, 100);
         assert!(text.contains("user 1"), "per-source count: {text}");
         assert!(text.contains("solo"), "the skill must be named: {text}");
+        // The layer is identified by its own heading row; #796 removed the path from the asset row.
         assert!(
-            text.contains(&home.join("skills").join("solo").display().to_string()),
-            "the file path must be printed: {text}"
+            text.lines().any(|line| line.trim() == "user (1):"),
+            "the source is never headed:\n{text}"
         );
         assert!(
             text.contains("built-in"),
