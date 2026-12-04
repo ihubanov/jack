@@ -143,6 +143,13 @@ mod monitor_relay;
 // ungated module would be dead code in the default build under `-D warnings`.
 #[cfg(feature = "live-transport")]
 mod notice_sink;
+// #791 layer 2: while the renderer owns the tty, fd 2 is a pipe drained into notices, so ANY stray
+// `eprintln!` becomes an `-!-` row instead of bytes painted under the frame that ratatui never
+// repaints (the operator needed Ctrl+L). Gated on `tui`, matching its only caller (`interactive`),
+// not on `unix`: the module itself carries a no-op `#[cfg(not(unix))]` arm, so the Windows `tui`
+// build compiles it and simply never captures.
+#[cfg(feature = "tui")]
+mod stderr_capture;
 // The `mcp` subcommand (#170, S8). Gated with `turn` because `mcp list` spawns stdio servers and
 // runs the real handshake through the MCP client, which is a `live-transport` dependency.
 #[cfg(feature = "live-transport")]

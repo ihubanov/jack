@@ -195,6 +195,11 @@ pub mod lesson_embed;
 pub mod transcript_dense;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
+// #791: the diagnostic-line seam. Raw `eprintln!` from a layer below the renderer paints over the
+// TUI's alternate screen and needs Ctrl+L, because ratatui never repaints cells its buffer did not
+// change. `diag::emit` debug-logs the line and then routes it to a session notice when a TUI is
+// live, falling back to stderr where stderr is a real log (headless `-p`, tests).
+pub mod diag;
 // #680 W1: the repeat nudge — a call re-issued identically with no edit or write since its last
 // run is annotated with what it answered the first time. Never blocks the call. Default OFF
 // (`JACK_REPEAT_NUDGE`), because the arm measured 46 of 50 such repeats SUCCEEDING, which is

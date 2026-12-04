@@ -4902,7 +4902,7 @@ impl Agent {
         if let Some(pre) = pre_bytes {
             let line = crate::dynmem::resident_stats_line(stats_kib, pre, stats.after_bytes);
             if let Some(line) = line {
-                eprintln!("{line}");
+                crate::diag::emit(&line);
             }
         }
         // #253: a resumed lead must learn its in-process teammates ended with the restart — folded

@@ -2212,10 +2212,10 @@ impl ReasoningWindow {
             // live generation is the ordinary cold start and stays silent.
             Ok(live) => live?,
             Err(error) => {
-                eprintln!(
-                    "{}",
-                    store_problem_line(&self.scope.lesson_domain(), &error.to_string())
-                );
+                crate::diag::emit(&store_problem_line(
+                    &self.scope.lesson_domain(),
+                    &error.to_string(),
+                ));
                 // #704 gap 1: counted and logged as well as printed, so the tally the summary
                 // renders agrees with the line this arm produced.
                 self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
@@ -9291,7 +9291,7 @@ pub fn consult(
                 Err(error) => {
                     directive_unanswered = true;
                     let cause = format!("could not be started: {error}");
-                    eprintln!("{}", directive_problem_line(seq, &report_id, &cause));
+                    crate::diag::emit(&directive_problem_line(seq, &report_id, &cause));
                 }
             }
         }
@@ -9403,7 +9403,7 @@ pub fn consult(
                 Err(reason) => {
                     directive_unanswered = true;
                     let cause = format!("failed: {reason}");
-                    eprintln!("{}", directive_problem_line(seq, &lesson_id, &cause));
+                    crate::diag::emit(&directive_problem_line(seq, &lesson_id, &cause));
                     reported.push(lesson_id);
                 }
             }
@@ -9434,7 +9434,7 @@ pub fn consult(
             } else {
                 "ended without reporting an answer or a failure".to_string()
             };
-            eprintln!("{}", directive_problem_line(seq, &record.lesson_id, &cause));
+            crate::diag::emit(&directive_problem_line(seq, &record.lesson_id, &cause));
         }
     }
 
