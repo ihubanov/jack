@@ -174,6 +174,29 @@ pub(crate) struct ReplanBudget {
     /// one is recorded, which is the bootstrap shape: nothing has been planned yet, so there is
     /// nothing for a repeat to be redundant against.
     seen_inputs: Option<u64>,
+    /// The exhausted set the last **citing** re-plan named, with each row's reason, sorted by id.
+    ///
+    /// The ladder's memory (#782 item 3), and the reason the `spent` count alone cannot carry it: a
+    /// citing re-plan has already told the main thread which rows failed and why, so when the same
+    /// set is still `Exhausted` on a later round, that re-plan bought nothing and another would only
+    /// re-word the same list. Holding the reasons here also lets the end-of-turn report name what
+    /// each row tried without needing a later pool report to re-list it: the pool only reports rows
+    /// it CLAIMED, and an `Exhausted` row is never handed out again.
+    ///
+    /// Reseated with the ask, beside the count: a new user task gets a fresh ladder, and a row left
+    /// `Exhausted` by the previous ask cannot short-circuit the new one's first re-plan.
+    cited: Option<Vec<(String, String)>>,
+    /// The turn [`Self::cited`] was recorded at. Escalating in the SAME turn the citing steer was
+    /// pushed would be premature — the model has not read it yet — so the ladder waits for the next
+    /// model round before judging the re-plan spent.
+    cited_at: u32,
+    /// #782 item 3: the latch that makes the escalation fire ONCE per failure set.
+    ///
+    /// Without it a run that escalated and still had another row ready would escalate again on
+    /// every following iteration and re-emit the report — the same hammer as an unbounded steer.
+    /// Cleared with the ask, and by [`Self::record_cited`]: a set the ladder has not informed a
+    /// re-plan about yet is a new failure, not a repeat of the one already escalated.
+    escalated: bool,
 }
 
 impl Default for ReplanBudget {
@@ -185,6 +208,9 @@ impl Default for ReplanBudget {
             window: None,
             window_len: STALL_WINDOW,
             seen_inputs: None,
+            cited: None,
+            cited_at: 0,
+            escalated: false,
         }
     }
 }
@@ -230,6 +256,11 @@ impl ReplanBudget {
             // And the fingerprint: a new ask is new input, so the first re-plan for it is never
             // redundant against the previous ask's graph.
             self.seen_inputs = None;
+            // And the ladder: a new ask's failures are its own, so nothing is cited, escalated or
+            // waiting on the previous ask's round count.
+            self.cited = None;
+            self.cited_at = 0;
+            self.escalated = false;
         } else if ask.is_some() {
             self.ask = ask;
         }
@@ -243,6 +274,19 @@ impl ReplanBudget {
     /// How many injections this ask has already spent.
     pub(crate) fn spent(&self) -> u32 {
         self.spent
+    }
+
+    /// Whether the ask may still be steered at all, ignoring placement.
+    ///
+    /// Split out from [`Self::may_inject`] because the ladder (#782) needs the same answer at a
+    /// place that is not a re-plan: the end-of-turn escalation must not fire while a citing steer is
+    /// still pending, or it would report a failure the model has not been given a chance to act on.
+    ///
+    /// The shapes that refuse: the budget is spent (the branch arm's outer bound), or the ask has
+    /// already escalated — at which point every further steer would be the same hammer #774
+    /// removed. Placement (an unfinished step) is [`Self::may_inject`]'s, not this.
+    pub(crate) fn injection_allowed(&self) -> bool {
+        self.remaining() > 0 && !self.escalated
     }
 
     /// Whether a re-plan injection may land **now**: the ask's budget is not spent, and the main
@@ -259,7 +303,7 @@ impl ReplanBudget {
         // No ask yet is the bootstrap shape: the run has no user turn to be between steps of, so
         // nothing may fire whatever the count says. A fresh budget's count is zero, which would
         // otherwise read as a full allowance.
-        self.ask.is_some() && self.remaining() > 0 && !progress_ledger::step_in_flight(messages)
+        self.ask.is_some() && self.injection_allowed() && !progress_ledger::step_in_flight(messages)
     }
 
     /// Record one injection. Called only where a directive actually reached the transcript — a
@@ -292,6 +336,109 @@ impl ReplanBudget {
         self.seen_inputs != Some(fingerprint)
     }
 
+    /// Record the exhausted set an informed (citing) re-plan was just pushed for, and the turn it
+    /// went out on.
+    ///
+    /// Called beside [`Self::spend`] at the citing arm, exactly when that directive reached the
+    /// transcript. The turn is kept because the ladder may not judge the re-plan spent in the same
+    /// round: the model has not read the steer yet, and escalating immediately would name a failure
+    /// it never got the chance to act on.
+    pub(crate) fn record_cited(&mut self, rows: Vec<(String, String)>, turn: u32) {
+        let mut rows = rows;
+        rows.sort();
+        self.cited = Some(rows);
+        self.cited_at = turn;
+        // A set the ladder has not yet informed a re-plan about is a NEW failure: whatever was
+        // escalated before cannot also stand for this one.
+        self.escalated = false;
+    }
+
+    /// The reason recorded for `id` by the last citing re-plan, when it named that row.
+    ///
+    /// The report needs it after the fact, and the pool cannot supply it: a report only carries the
+    /// rows the pool CLAIMED, and an `Exhausted` row is never handed out again.
+    pub(crate) fn reason_for(&self, id: &str) -> Option<&str> {
+        self.cited
+            .as_ref()?
+            .iter()
+            .find(|(row, _)| row == id)
+            .map(|(_, why)| why.as_str())
+    }
+
+    /// Whether the ladder has spent its informed re-plan on a set that is STILL failing, so the
+    /// next thing is an escalation rather than a third steer (#782 item 3).
+    ///
+    /// The conditions are the whole ladder, and each rules out a different premature escalation: no
+    /// citation means no informed re-plan has been tried yet; a row that is no longer exhausted
+    /// means the steer WORKED; and the turn guard means the citing steer is still in the same round
+    /// and unread.
+    ///
+    /// Deliberately NOT keyed on [`Self::escalated`], and that is the difference from a plain
+    /// latch: escalation is per-ROW, not an abort. A turn that escalates with another row still
+    /// ready runs that row to completion and must then be free to END — so the predicate keeps
+    /// answering `true` while the cited rows stand, and [`Self::escalated`] separately holds the
+    /// REPORT to one. Keying this on the latch too would let the turn run on after the last row
+    /// finished with no steer and no way to end, which is the indefinite stall the issue forbids.
+    ///
+    /// Also deliberately not keyed on `remaining()`: on the pool arm the citing steer IS the
+    /// ladder's one rung, so `2` re-plans left with a citing steer already spent must still
+    /// escalate rather than re-cite the same rows. [`REPLANS_PER_ASK`] stays the outer bound for
+    /// the branch arm.
+    pub(crate) fn may_escalate(&self, turn: u32, exhausted_now: &[String]) -> bool {
+        if turn <= self.cited_at {
+            return false;
+        }
+        let Some(cited) = self.cited.as_ref() else {
+            return false;
+        };
+        // Every row the citing steer named must STILL be exhausted. A row that recovered means the
+        // steer worked and the ladder stops there; a NEW failing row is not this ladder's, it is
+        // what [`Self::record_cited`] re-arms.
+        cited
+            .iter()
+            .all(|(id, _)| exhausted_now.iter().any(|row| row == id))
+    }
+
+    /// Whether the citing steer is still owed for this ask, so the `Re-plan:` directive goes out at
+    /// most once per failure set (#782's "exactly one re-plan that cites the failure").
+    pub(crate) fn may_cite(&self, exhausted_now: &[String]) -> bool {
+        match self.cited.as_ref() {
+            None => true,
+            // A DIFFERENT failure set is a new rung: the previous cite named other rows (or was
+            // answered) and the ladder starts again for these. Compared as sets, so a row failing
+            // in a different order is the same set and does not re-arm.
+            Some(cited) => {
+                cited.len() != exhausted_now.len()
+                    || !cited
+                        .iter()
+                        .all(|(id, _)| exhausted_now.iter().any(|row| row == id))
+            }
+        }
+    }
+
+    /// Whether the ladder has been entered at all, i.e. a steer has cited a failure.
+    ///
+    /// The cheap gate for the end-of-turn escalation: below this, the graph need not be replayed
+    /// on every iteration just to learn there is nothing to escalate.
+    pub(crate) fn is_laddered(&self) -> bool {
+        self.cited.is_some()
+    }
+
+    /// Whether the BRANCH steer (site 1, the planner split) may still land.
+    ///
+    /// Refused once a citing steer has gone out: the acceptance is exactly ONE re-plan after the
+    /// failure, and a branch steer landing beside the citing one would read as two — the main thread
+    /// would get a plan with no failure in it and the citing line at almost the same moment. The
+    /// branch steer is the rung BELOW the citing one, so it yields to it.
+    pub(crate) fn may_branch_steer(&self) -> bool {
+        self.cited.is_none()
+    }
+
+    /// Latch the escalation, so the report goes out once for this failure set.
+    pub(crate) fn escalate(&mut self) {
+        self.escalated = true;
+    }
+
     /// The one-line operator status: `planner: 2 re-plans, 12 subtasks`.
     ///
     /// It rides [`crate::agent::TurnObserver::notice`] (and the debug sink), never the message
@@ -318,7 +465,9 @@ impl ReplanBudget {
     /// Returns `true` only on the transition, so the caller pushes ONE notice line and not one per
     /// round thereafter.
     pub(crate) fn note_call(&mut self, now: Instant) -> bool {
-        if self.stalled {
+        // An escalated ask is over (#782): the report has named the failure, and a stall notice now
+        // would be a second, redundant way of saying the same thing.
+        if self.stalled || self.escalated {
             return false;
         }
         let (start, count) = match self.window {
@@ -595,5 +744,109 @@ mod tests {
         let messages = vec![ask("first"), ask("second")];
         budget.may_inject(&messages);
         assert!(budget.inputs_changed(5));
+    }
+
+    /// The citing steer is owed once per failure set, and a set is compared as a SET: the same rows
+    /// failing in a different order is the same failure and must not re-arm the rung.
+    #[test]
+    fn the_citing_steer_is_owed_once_per_failure_set() {
+        let mut budget = ReplanBudget::new();
+        assert!(budget.may_cite(&["a".into()]), "the first failure cites");
+        budget.record_cited(
+            vec![("a".into(), "why a".into()), ("b".into(), "why b".into())],
+            3,
+        );
+        assert!(
+            !budget.may_cite(&["b".into(), "a".into()]),
+            "the same two rows in the other order are the same set — already cited"
+        );
+        assert!(
+            budget.may_cite(&["a".into(), "b".into(), "c".into()]),
+            "a row that has newly failed is a different set and re-arms the rung"
+        );
+    }
+
+    /// The escalation needs the citing steer to be both READ (a later turn) and SPENT IN VAIN (every
+    /// cited row still exhausted). Each half rules out a different premature escalation.
+    #[test]
+    fn the_escalation_waits_for_the_next_turn_and_a_still_failing_set() {
+        let mut budget = ReplanBudget::new();
+        let failed = ["a".to_string()];
+        assert!(
+            !budget.may_escalate(4, &failed),
+            "no citation yet: nothing has informed a re-plan, so there is nothing to escalate past"
+        );
+
+        budget.record_cited(vec![("a".into(), "why".into())], 4);
+        assert!(
+            !budget.may_escalate(4, &failed),
+            "same turn as the cite: the model has not read the steer yet"
+        );
+        assert!(
+            budget.may_escalate(5, &failed),
+            "next turn, row still exhausted: the steer was spent and did not work"
+        );
+        assert!(
+            !budget.may_escalate(5, &["b".to_string()]),
+            "a cited row that is no longer exhausted means the steer WORKED"
+        );
+        assert!(
+            !budget.may_escalate(5, &[]),
+            "an empty frontier has not demonstrated the cited set is still failing"
+        );
+    }
+
+    /// The report is held to one per failure set by the latch, while the predicate keeps answering:
+    /// that split is what lets a turn escalate with another row still running and then END when it
+    /// finishes. A new set clears the latch, or the second failure would never report.
+    #[test]
+    fn the_latch_holds_the_report_to_one_and_a_new_set_clears_it() {
+        let mut budget = ReplanBudget::new();
+        budget.record_cited(vec![("a".into(), "why".into())], 1);
+        budget.escalate();
+
+        assert!(budget.is_laddered(), "a citation enters the ladder");
+        assert!(
+            budget.may_escalate(2, &["a".into()]),
+            "the latch does not gate the predicate, only the report"
+        );
+        assert!(
+            !budget.injection_allowed(),
+            "and while escalated no further re-plan may land"
+        );
+
+        budget.record_cited(vec![("b".into(), "why b".into())], 7);
+        assert!(
+            budget.injection_allowed(),
+            "a NEW failure set clears the latch, so its own report can go out"
+        );
+        assert!(
+            !budget.is_laddered() || budget.reason_for("b").is_some(),
+            "and the set is the new one"
+        );
+    }
+
+    /// The branch steer is the rung BELOW the citing one, so it yields once a citation exists: the
+    /// main thread must not receive a plan with no failure in it beside the citing line.
+    #[test]
+    fn the_branch_steer_yields_to_a_citation() {
+        let mut budget = ReplanBudget::new();
+        assert!(budget.may_branch_steer(), "free before anything is cited");
+        budget.record_cited(vec![("a".into(), "why".into())], 1);
+        assert!(!budget.may_branch_steer(), "the citing rung is taken");
+    }
+
+    /// The report reads the reason back after the fact, because the pool holds only the rows it
+    /// CLAIMED and an exhausted row is never handed out again.
+    #[test]
+    fn a_cited_reason_is_readable_afterwards() {
+        let mut budget = ReplanBudget::new();
+        budget.record_cited(vec![("a".into(), "the child ran out of reads".into())], 2);
+        assert_eq!(
+            budget.reason_for("a"),
+            Some("the child ran out of reads"),
+            "the reason survives for the report"
+        );
+        assert_eq!(budget.reason_for("zzz"), None, "an uncited row has none");
     }
 }

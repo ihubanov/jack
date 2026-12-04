@@ -286,7 +286,7 @@ impl ModelPlanner {
         }
         text.push_str(&format!(
             "- stalled subtasks (blocked or exhausted): {}\n\nWhat should the worker do next?",
-            frontier.stalled
+            frontier.stalled()
         ));
         text
     }

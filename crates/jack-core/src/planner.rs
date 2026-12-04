@@ -450,15 +450,20 @@ impl CheapGuards {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frontier {
     /// For each goal that is **not** [`NodeState::Done`], the number of its spawned subtasks that
-    /// are still work to do (neither `done` nor `exhausted`).
+    /// are **in flight** ([`NodeState::Running`]).
     pub ready_by_goal: BTreeMap<String, usize>,
-    /// Subtasks that came back [`NodeState::Blocked`] or [`NodeState::Exhausted`].
+    /// Every subtask the graph has committed to a phase other than "waiting": `running`,
+    /// `blocked` and `exhausted`, across the whole graph.
     ///
-    /// These are counted separately because they are **not** ready work: a blocked subtask cannot
-    /// be executed, but it also will not go away on its own, so it is precisely the case that
-    /// needs a planner to re-plan around it (§3). Counting it as ready would collapse the frontier
-    /// to the worker inference and silently retry work that already failed.
-    pub stalled: usize,
+    /// The pool writes one of these at the two moments a row's fate changes (#782): `running` when
+    /// it wins the claim, and `blocked`/`exhausted` when the run settles. So this is "rows with
+    /// something to say", and [`Self::stalled`] subtracts the in-flight ones back out of it.
+    ///
+    /// It is a field rather than a computed answer for one reason only: `blocked`/`exhausted` are
+    /// what §3 counts, but a row that is *`running`* can also be settled-with for ever — a run
+    /// killed mid-execution, or the wedged `todo-*` row in #782 note 34431 — and subtracting the
+    /// two needs them both.
+    pub settled: usize,
 }
 
 impl Frontier {
@@ -488,19 +493,23 @@ impl Frontier {
     /// planner inference only on a choice. Backlog is deliberately not reported here: this struct
     /// answers "what can be decided now", not "how much is left".
     ///
-    /// **Known limit, not hidden:** `TodoWrite` is today's only production writer of `running`, so
-    /// on the current binary no graph reaches `>1` ready and the branch trigger cannot fire. That is
-    /// the correct outcome for a serial plan, and it is the one the A/B asked for (0 inferences on a
-    /// linear task). A concurrent writer — the Stage 3 pool claims several subtasks at once but
-    /// records only `done`/`blocked`/`exhausted`, never `running` — would need to write `running` for
-    /// its claims before parallel work could reach this trigger. Until it does, this correctly
-    /// reports no branch rather than inventing one from queue depth.
+    /// ## #782: `running` finally has a writer on the dispatch path
+    ///
+    /// The paragraph above describes what the frontier is *for*, and it was unimplementable as
+    /// shipped: `TodoWrite`'s `in_progress` was the only writer of `running` in the tree, and only
+    /// for `todo-*` rows, so a **planner-minted** `plan-*` node was never `running`. `ready_total()`
+    /// could therefore not leave 0 on a decomposed plan, and `branches()`'s `> 1` arm was
+    /// unreachable by construction: one stalled node bought a planner round **every turn, for ever**.
+    /// `ready=0 stalled=1` was a fixed point, not a transient.
+    ///
+    /// The pool now records `Running` when it wins the claim and the settle state when the run ends
+    /// (`jack-graph`'s `workers::Pool::run`), so a row that is genuinely in flight says so. That is
+    /// what makes `> 1` reachable and the frontier able to move at all.
     #[must_use]
     pub fn of(graph: &store::Graph) -> Self {
-        // Ids of subtasks in progress: `running` is the "being worked" state. An absent state
-        // reads as `open` (matching `Graph::state`), which is queued, not ready.
-        // `blocked`/`exhausted` are excluded here and counted as `stalled`: they are not
-        // executable, but only a planner can dispose of them.
+        // Rows in flight: `running` is the "being worked" state. An absent state reads as `open`
+        // (matching `Graph::state`), which is queued, not ready. `blocked`/`exhausted` are counted
+        // into `settled` below instead — they are not executable, so they are not ready.
         let ready: Vec<&str> = graph
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
@@ -508,13 +517,17 @@ impl Frontier {
             .map(|n| n.id.as_str())
             .collect();
 
-        let stalled = graph
+        // `running` is here as well as in `ready`, so that [`Self::stalled`] is a subtraction and
+        // not a second guess: see the field's doc.
+        let settled = graph
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
             .filter(|n| {
                 matches!(
                     graph.state(&n.id),
-                    Some(store::NodeState::Blocked) | Some(store::NodeState::Exhausted)
+                    Some(store::NodeState::Running)
+                        | Some(store::NodeState::Blocked)
+                        | Some(store::NodeState::Exhausted)
                 )
             })
             .count();
@@ -534,7 +547,7 @@ impl Frontier {
         }
         Self {
             ready_by_goal,
-            stalled,
+            settled,
         }
     }
 
@@ -548,21 +561,43 @@ impl Frontier {
         self.ready_by_goal.values().sum()
     }
 
+    /// Subtasks that are **settled but not in flight** — `blocked`/`exhausted` — which is §3's
+    /// re-plan case.
+    ///
+    /// The subtraction is the whole point (#782). `ready` counts a `todo-*` row made `running` by
+    /// `TodoWrite`; a row wedged in that state — the `todo-e9ac9188d7baff75-0` of the report —
+    /// stays `ready` for ever and used to be invisible to the stall counter, so it held the
+    /// frontier at "not collapsed" without ever being counted as stuck. Counting `running` on both
+    /// sides and letting them cancel is what makes one definition serve both: a wedged row is
+    /// `ready` (it *is* in flight) and **not** `stalled`, and the turn that finds it still reports
+    /// `ready=1 stalled=0`. Only a genuine `blocked`/`exhausted` raises the stall count.
+    ///
+    /// Saturating because the two are counted from the same graph but the guard is cheap insurance:
+    /// `ready` is filtered per unsatisfied goal and `settled` is not, and it must never wrap.
+    #[must_use]
+    pub fn stalled(&self) -> usize {
+        self.settled.saturating_sub(self.ready_total())
+    }
+
     /// Whether the frontier branches, which is the split trigger.
     ///
     /// This is §3's rule verbatim: more than one **ready** subtask, or one left
     /// `blocked`/`exhausted` that only a planner can dispose of. What changed is what "ready"
-    /// means — see [`Self::of`]. A serial chain is one ready subtask and collapses; several
-    /// subtasks written `running` at once would branch.
+    /// means — see [`Self::of`]. A serial chain is one ready subtask and collapses; two subtasks
+    /// in flight at once branch.
     ///
     /// The open-goal-with-no-ready-subtask case used to count as a branch. That was both contrary
     /// to §3's "≤1 ready subtask → do NOT spin a separate planner" and the cause of an unbounded
     /// loop: the gate said `Planner` while [`crate::planner_spend::ModelPlanner`] declined for free
     /// without a model call, so the spend bound never advanced and the reported count grew every
     /// turn (#611 note 33216: 13–45 "inferences" on a linear task, far past `PLANNER_TURNS_MAX`).
+    ///
+    /// The `> 1` arm is the one #782 makes reachable: with `running` written by the pool, two rows
+    /// in flight is a real choice, and it is the state a plan has to leave before the stall arm can
+    /// be the only thing left firing.
     #[must_use]
     pub fn branches(&self) -> bool {
-        self.ready_total() > 1 || self.stalled > 0
+        self.ready_total() > 1 || self.stalled() > 0
     }
 }
 
@@ -711,7 +746,8 @@ pub struct Evaluation {
     pub trigger: Option<Trigger>,
     /// Ready subtasks across every unsatisfied goal — [`Frontier::ready_total`].
     pub ready: usize,
-    /// `blocked`/`exhausted` subtasks — [`Frontier::stalled`].
+    /// Subtasks settled but not in flight (`blocked`/`exhausted`, plus any `running` row no
+    /// unsatisfied goal owns) — [`Frontier::stalled`].
     pub stalled: usize,
     /// Whether *this* evaluation is the one that raised [`Stagnation::Repeating`] — the transition,
     /// not the steady state. A run can sit stagnating across many evaluations without new
@@ -749,7 +785,7 @@ fn trigger_for(frontier: &Frontier, stagnation: Stagnation) -> Option<Trigger> {
     if !frontier.branches() {
         return None;
     }
-    if frontier.stalled > 0 {
+    if frontier.stalled() > 0 {
         Some(Trigger::Blocked)
     } else {
         Some(Trigger::FrontierBranch)
@@ -1269,7 +1305,7 @@ impl PlanGate {
                 .then(|| trigger_for(&frontier, signal))
                 .flatten(),
             ready: frontier.ready_total(),
-            stalled: frontier.stalled,
+            stalled: frontier.stalled(),
             stagnation_raised,
         }
     }
@@ -1816,7 +1852,7 @@ mod tests {
     fn a_guard_short_circuits_the_evaluation() {
         let frontier = Frontier {
             ready_by_goal: [("g".to_string(), 5)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert!(CheapGuards {
             paused_or_terminal: true,
@@ -1872,7 +1908,7 @@ mod tests {
     fn the_split_fires_iff_the_frontier_branches() {
         let single = Frontier {
             ready_by_goal: [("g".to_string(), 1)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(
             Split::of(&single),
@@ -1882,7 +1918,7 @@ mod tests {
 
         let two_subtasks = Frontier {
             ready_by_goal: [("g".to_string(), 2)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(Split::of(&two_subtasks), Split::Planner);
 
@@ -1890,7 +1926,7 @@ mod tests {
             ready_by_goal: [("g1".to_string(), 1), ("g2".to_string(), 1)]
                 .into_iter()
                 .collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(Split::of(&two_goals), Split::Planner);
 
@@ -1900,7 +1936,7 @@ mod tests {
         // the spend bound never advanced. Pinned here so the loop cannot come back.
         let undecomposed = Frontier {
             ready_by_goal: [("g".to_string(), 0)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(
             Split::of(&undecomposed),
@@ -2094,7 +2130,7 @@ mod tests {
     fn a_disabled_planner_always_skips() {
         let branchy = Frontier {
             ready_by_goal: [("g".to_string(), 9)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(
             decide(
@@ -2130,7 +2166,7 @@ mod tests {
             state("s1", store::NodeState::Blocked),
         ]);
         let frontier = Frontier::of(&graph);
-        assert_eq!(frontier.stalled, 1, "blocked is stalled, not ready");
+        assert_eq!(frontier.stalled(), 1, "blocked is stalled, not ready");
         assert_eq!(
             frontier.ready_by_goal.get("g"),
             Some(&0),
@@ -2145,7 +2181,7 @@ mod tests {
     fn stagnation_forces_a_planner_turn_on_a_collapsed_frontier() {
         let collapsed = Frontier {
             ready_by_goal: [("g".to_string(), 1)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         assert_eq!(
             decide(
@@ -2177,11 +2213,11 @@ mod tests {
     fn every_trigger_fires_only_with_the_switch_on() {
         let single_branch = Frontier {
             ready_by_goal: [("g".to_string(), 2)].into_iter().collect(),
-            stalled: 0,
+            settled: 0,
         };
         let stalled = Frontier {
             ready_by_goal: BTreeMap::new(),
-            stalled: 1,
+            settled: 1,
         };
         let flat = Frontier::default();
         for (frontier, stagnation, expected) in [

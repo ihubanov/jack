@@ -2858,8 +2858,10 @@ mod tests {
             }],
             outcome: jack_core::TurnOutcome::ChildBound(jack_core::ChildBoundNote {
                 tag: "child-bound:tool-calls",
+                budget: "tool-call",
                 reason: "the child reached its tool-call cap".into(),
                 calls: 600,
+                requests: 0,
                 elapsed_secs: 42,
                 limit: "600".into(),
             }),

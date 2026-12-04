@@ -114,6 +114,13 @@ pub struct AgentConfig {
     /// the lead's while the session-scoped seams — the store write, the pin/done tier and the
     /// mid-turn memo — stay main-only ([`jack_dynmem::ThreadKey::is_main`] is that guard).
     pub agent_id: Option<String>,
+    /// #782: a caller's cap for this child, on top of the process `JACK_CHILD_MAX_*` values.
+    ///
+    /// `None` (the default) bounds the child exactly as every child was bounded before #782, which
+    /// is why it is `Option` rather than a defaulted budget: an empty budget and no budget must
+    /// stay distinguishable, and only the graph pool has a meaningful per-slice figure to give.
+    /// Ignored on the lead, which [`Self::agent_id`] already excludes from the bound.
+    pub subtask_budget: Option<crate::child_bound::SubtaskBudget>,
     /// The **sub-agent type** this run belongs to (`Explore`, `Plan`, `verification`, …) when it is
     /// a child (#390). `None` on the lead and on any child whose type is unknown. The verification
     /// budget keys on this: a verifier's calls are checks, not reads, so the read budget cannot
@@ -250,6 +257,7 @@ impl Default for AgentConfig {
             effort: None,
             session_id: None,
             agent_id: None,
+            subtask_budget: None,
             agent_type: None,
             dynmem_scope: crate::dynmem::ScopeMode::Session,
             fallback_model: None,
@@ -4829,7 +4837,7 @@ impl Agent {
             .config
             .agent_id
             .is_some()
-            .then(crate::child_bound::caps);
+            .then(|| crate::child_bound::caps_for(self.config.subtask_budget));
         let bound_started = Instant::now();
         // #680: the terminating stall arm's ruler is PER RUN — created here and dropped when the
         // run ends. The agent outlives a run (the interactive driver reuses it), so a count kept
@@ -5221,8 +5229,12 @@ impl Agent {
                     // directive on EVERY loop iteration, which is the hammer in the #774 session —
                     // eleven steers in 2.5 hours, most of them reaching a main thread that was
                     // mid-read and had nothing new to plan from.
+                    // #782: the CITING steer happens at most once per failure set. #774's budget
+                    // already bounded the count, but it let a second and third steer re-word the
+                    // same rows; the ladder below turns the second one into a report instead.
                     if report.exhausted > 0
                         && replan.may_inject(&messages)
+                        && replan.may_cite(&Self::failed_ids(&report))
                         && self.planner_inputs_moved(&mut replan)
                     {
                         // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
@@ -5258,6 +5270,69 @@ impl Agent {
                         // directive really reached the transcript, so the count the operator sees and
                         // the bound both move by one.
                         replan.spend();
+                        // #782: and remember the set and the TURN it was named on. The record is what
+                        // the ladder compares against later ("are these rows still failing?") and the
+                        // turn is what keeps the escalation out of the same round as the steer,
+                        // which the model has not read yet.
+                        replan.record_cited(Self::failed_rows(&report), turns);
+                    }
+                }
+            }
+            // #782 item 3, the rung above the citing steer: the informed re-plan has been spent and
+            // the same rows are still `Exhausted`, so another plan would only re-word the list. The
+            // row is failed already (the pool put it in `Exhausted` through
+            // `claims::retry_state_for`, which is the "never hand it out again" state), so the two
+            // honest answers are: run whatever else is ready, or — when nothing is — say so and end.
+            // Checked AFTER the pool block so a turn that spawned work first gets the chance to
+            // finish it, and outside it so a stalled pool (which skips the block entirely) can still
+            // escalate.
+            //
+            // The `is_laddered` gate comes first and is the cheap one: below it no steer has cited
+            // a failure yet, so there is provably nothing to escalate and the journal need not be
+            // replayed at all. `may_escalate` is what carries the meaning (every cited row still
+            // exhausted) — this does not replace it, it only skips the replay when it cannot pass.
+            if replan.is_laddered() {
+                if let Some((ready_now, exhausted_now)) = self.graph_frontier_state() {
+                    if replan.may_escalate(turns, &exhausted_now) && ready_now == 0 {
+                        // Fail the ROWS, not just the report: re-assert `Exhausted` on each one so the
+                        // journal carries the verdict itself (a later replay sees failed rows, not a
+                        // turn that merely stopped talking), and so nothing can hand one out again.
+                        // `Exhausted` is `retry_state_for(&Failure::Hard)`'s state — the "never retried
+                        // unchanged" one — so this reuses the two-class rule rather than inventing a
+                        // third state beside it.
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                        if let Some(journal) = self.graph_journal.as_ref() {
+                            for id in &exhausted_now {
+                                let _ = journal.append(&jack_graph::GraphEvent::State {
+                                    id: id.clone(),
+                                    state: jack_graph::NodeState::Exhausted,
+                                    ts,
+                                });
+                            }
+                        }
+                        // The report goes out ONCE for a failure set, and this arm ENDS the turn, so
+                        // it cannot run twice for the same set — no dedupe read is needed here.
+                        let report = self.subtask_failure_report(&replan, &exhausted_now);
+                        if let Some(obs) = observer {
+                            obs.notice(&report);
+                        }
+                        jack_provider::debug::log(&format!(
+                            "jack-subtask-escalate: turns={turns} failed={}",
+                            exhausted_now.len()
+                        ));
+                        replan.escalate();
+                        return Ok(RunResult {
+                            messages,
+                            outcome: TurnOutcome::StopCondition(StopCondition::SubtaskExhausted),
+                            turns,
+                            verified: false,
+                            verified_reason: None,
+                            last_turn,
+                            nudge_error: None,
+                            usage,
+                        });
                     }
                 }
             }
@@ -6729,9 +6804,12 @@ impl Agent {
                 // once (a later boundary must not move the numbers the lead is shown).
                 if let Some(caps) = bound_caps {
                     if child_bound.is_none() {
+                        // `turns` is the request axis: it is incremented once per completed model
+                        // request and by nothing else, which is exactly what #782 axis C counts.
                         if let Some(trip) = crate::child_bound::trip_with(
                             caps,
                             &messages,
+                            turns,
                             bound_started,
                             Instant::now(),
                         ) {
@@ -8351,6 +8429,84 @@ impl Agent {
     /// The replay can fail (the journal is a file). A stall report is a courtesy, never load-bearing,
     /// so a failed replay counts `0` rather than suppressing the line — the latch has already
     /// tripped by the time this is called, and a missing count must not silently lose the notice.
+    /// #782: the exhausted rows of `report`, each with the reason the executor gave.
+    ///
+    /// The citing steer's payload and the escalation report's memory both need exactly this, so it is
+    /// derived once here rather than twice at the two sites. A row with no recorded reason is still
+    /// named — dropping it would make the count and the list disagree.
+    fn failed_rows(report: &jack_graph::workers::RunReport) -> Vec<(String, String)> {
+        report
+            .tasks
+            .iter()
+            .filter(|task| task.outcome == Some(jack_graph::workers::Outcome::Exhausted))
+            .map(|task| {
+                let why = report
+                    .reasons
+                    .iter()
+                    .find(|(id, _)| *id == task.id)
+                    .map_or_else(String::new, |(_, why)| why.trim().to_string());
+                (task.id.clone(), why)
+            })
+            .collect()
+    }
+
+    /// #782: the ids of `report`'s exhausted rows, for the `may_cite` gate.
+    fn failed_ids(report: &jack_graph::workers::RunReport) -> Vec<String> {
+        report
+            .tasks
+            .iter()
+            .filter(|task| task.outcome == Some(jack_graph::workers::Outcome::Exhausted))
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    /// #782: the graph's live frontier as `(rows the pool could still dispatch, rows that failed)`.
+    ///
+    /// `None` with no graph armed (the single-worker path, where the ladder has nothing to ladder).
+    /// Ready is counted through [`crate::graph_workers::ready_subtasks`] so it is the same set the
+    /// pool would hand out: a `Done` row is not ready and an `Exhausted` one never will be again.
+    fn graph_frontier_state(&self) -> Option<(usize, Vec<String>)> {
+        let graph = self.graph_journal.as_ref()?.replay().ok()?;
+        let exhausted: Vec<String> = graph
+            .nodes()
+            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
+            .filter(|node| graph.state(&node.id) == Some(jack_graph::NodeState::Exhausted))
+            .map(|node| node.id.clone())
+            .collect();
+        let ready = crate::graph_workers::ready_subtasks(&graph).len();
+        Some((ready, exhausted))
+    }
+
+    /// #782 item 3: the one report the user gets when the ladder tops out.
+    ///
+    /// Names each failed subtask, the reason it gave, and the verdict: nothing else is ready, so the
+    /// turn is ending. Plain English and no wire spelling (#145) — a user must be able to read it as
+    /// a summary of a turn that is over, not as a crash.
+    ///
+    /// The reasons come from [`crate::planner_budget::ReplanBudget::reason_for`] rather than a live
+    /// report: the pool only reports rows it CLAIMED and an `Exhausted` row is never handed out
+    /// again, so the last report that did carry it is the only copy there is.
+    fn subtask_failure_report(
+        &self,
+        replan: &crate::planner_budget::ReplanBudget,
+        failed: &[String],
+    ) -> String {
+        let lines: Vec<String> = failed
+            .iter()
+            .map(|id| match replan.reason_for(id) {
+                Some(why) if !why.is_empty() => format!("- {id}: {why}"),
+                _ => format!("- {id}: no reason recorded"),
+            })
+            .collect();
+        format!(
+            "graph subtasks: {} failed and nothing else is ready — ending the turn.\n{}\n\
+             Each was re-planned once with its reason and failed again, so the rows are left failed \
+             (not re-run unchanged). Unfinished work on them is what is left for you.",
+            failed.len(),
+            lines.join("\n")
+        )
+    }
+
     fn planner_subtask_count(&self) -> u32 {
         let Some(journal) = self.graph_journal.as_ref() else {
             return 0;
@@ -8582,6 +8738,12 @@ impl Agent {
         // Both are answered in one call so no path can consult the budget without the placement
         // rule, and so a deferral (in-flight) charges nothing.
         if !replan.may_inject(messages) {
+            return;
+        }
+        // #782: the ladder. Once a steer has CITING the failure gone out, the branch steer yields:
+        // the acceptance is exactly ONE re-plan after the failure, and a plan with no failure in it
+        // landing beside the citing line would be two.
+        if !replan.may_branch_steer() {
             return;
         }
         // #774, the note's item 2: and refused when nothing has MOVED since the last re-plan. A
@@ -30209,8 +30371,10 @@ mod tests {
     fn a_bound_note_survives_the_lead_fold() {
         let bound = crate::child_bound::Bound {
             tag: "child-bound:wall-clock",
+            budget: "wall-clock",
             reason: "the child ran past its wall-clock limit".to_string(),
             calls: 412,
+            requests: 40,
             elapsed_secs: 1_800,
             limit: "1800s".to_string(),
         };

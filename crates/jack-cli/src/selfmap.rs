@@ -566,6 +566,11 @@ fn stop_section() -> Value {
             // (#412), so extending the array without regenerating would RED the drift gate. The
             // arm exists so the compiler forces this site; the row follows at the next regen.
             StopCondition::NoProgress => "no_progress",
+            // #782 item 3: the escalation ladder's top rung. Same treatment again — the emitted
+            // `conditions` array is compiled into the binary that produces it and this branch
+            // cannot rebuild one (#412), so the arm exists to satisfy the match and the row follows
+            // at the next regen with `ops/self-map-regen.sh --write`.
+            StopCondition::SubtaskExhausted => "subtask_exhausted",
         }
     }
     let outcomes = [
@@ -577,8 +582,10 @@ fn stop_section() -> Value {
         TurnOutcome::BudgetExhausted,
         TurnOutcome::ChildBound(ChildBoundNote {
             tag: "child-bound:tool-calls",
+            budget: "tool-call",
             reason: String::new(),
             calls: 0,
+            requests: 0,
             elapsed_secs: 0,
             limit: String::new(),
         }),
