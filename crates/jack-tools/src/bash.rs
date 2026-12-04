@@ -1753,6 +1753,10 @@ fn signal_name(signal: i32) -> Option<&'static str> {
         libc::SIGPROF => "SIGPROF",
         libc::SIGWINCH => "SIGWINCH",
         libc::SIGIO => "SIGIO",
+        // #775: `SIGPWR` is Linux-only — macOS's `libc` has no such constant, so leaving this arm
+        // ungated breaks `build-macos`. It has to be GATED rather than dropped: SIGPWR is signal 30
+        // on Linux, and macOS spends 30 on SIGUSR1, so the number cannot simply be shared.
+        #[cfg(target_os = "linux")]
         libc::SIGPWR => "SIGPWR",
         libc::SIGSYS => "SIGSYS",
         _ => return None,
@@ -3663,6 +3667,10 @@ mod tests {
         assert_eq!(signal_label(libc::SIGKILL), "SIGKILL (signal 9)");
         assert_eq!(signal_label(libc::SIGHUP), "SIGHUP (signal 1)");
         assert_eq!(signal_label(libc::SIGPIPE), "SIGPIPE (signal 13)");
+        // #775: SIGPWR is a Linux-only constant, so the arm is gated and so is its proof — without
+        // this the gate could quietly become a deletion and nothing would notice on Linux.
+        #[cfg(target_os = "linux")]
+        assert_eq!(signal_label(libc::SIGPWR), "SIGPWR (signal 30)");
         assert_eq!(signal_name(12345), None);
         assert_eq!(signal_label(12345), "signal 12345");
     }
