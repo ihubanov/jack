@@ -20,7 +20,10 @@ use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
 use jack_tools::{BackgroundShells, ShellCompletion, ShellJob};
 
 /// The registry entry an agent type gets so a status line can say what kind of work is running.
-const SHELL_AGENT_TYPE: &str = "bash";
+///
+/// `pub(crate)` because the activity view (#772) reads it off a registry entry to tell a background
+/// shell row from an agent row — the two open different live views.
+pub(crate) const SHELL_AGENT_TYPE: &str = "bash";
 
 /// Session-scoped [`BackgroundShells`]: one task registry, one report channel, one job directory.
 ///
@@ -59,6 +62,21 @@ impl BackgroundShells for ShellJobs {
     }
 
     fn started(&self, job: &ShellJob) {
+        // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
+        // in the registry's side tables so `TaskEntry` stays plain data.
+        //
+        // #772: these are written BEFORE `register`, not after. `register` wakes the registry's
+        // observers synchronously, and the activity panel builds its rows from that wake — so a
+        // path set afterwards was missing from the very first row and left the shell's opened view
+        // with nothing to tail.
+        self.tasks
+            .set_output_path(job.id.clone(), job.output_path.clone());
+        if let Some(group) = job.process_group {
+            self.tasks.set_stopper(
+                job.id.clone(),
+                Arc::new(move || jack_tools::stop_shell_group(group)),
+            );
+        }
         self.tasks.register(TaskEntry {
             id: job.id.clone(),
             // The command line is the job's brief — the thing actually run.
@@ -73,16 +91,6 @@ impl BackgroundShells for ShellJobs {
             input_tokens: 0,
             output_tokens: 0,
         });
-        // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
-        // in the registry's side tables so `TaskEntry` stays plain data.
-        self.tasks
-            .set_output_path(job.id.clone(), job.output_path.clone());
-        if let Some(group) = job.process_group {
-            self.tasks.set_stopper(
-                job.id.clone(),
-                Arc::new(move || jack_tools::stop_shell_group(group)),
-            );
-        }
     }
 
     fn finished(&self, completion: ShellCompletion) {

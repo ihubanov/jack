@@ -111,6 +111,8 @@ struct LiveEntry {
     command: String,
     process_group: Option<u32>,
     armed: Instant,
+    /// The job's own output file, so a live row can open a tail of it (#772).
+    output_path: std::path::PathBuf,
 }
 
 /// How many monitors this session is still watching (#467).
@@ -528,6 +530,7 @@ impl MonitorSink for MonitorRelay {
                 command: job.command,
                 process_group: job.process_group,
                 armed: Instant::now(),
+                output_path: job.output_path,
             });
         }
         self.notify_change();
@@ -543,6 +546,7 @@ impl MonitorSink for MonitorRelay {
                         description: entry.description.clone(),
                         command: entry.command.clone(),
                         age_secs: entry.armed.elapsed().as_secs(),
+                        output_path: entry.output_path.clone(),
                     })
                     .collect()
             })

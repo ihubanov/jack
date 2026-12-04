@@ -1588,6 +1588,9 @@ pub async fn run_interactive(
                     status: "running".to_string(),
                     kind: jack_tui::KIND_MONITOR.to_string(),
                     elapsed_secs: Some(watch.age_secs),
+                    // #772 §2: a watch's live view is a tail of the file it already writes, so the
+                    // row carries it rather than the renderer keeping a second buffer.
+                    output_path: Some(watch.output_path.clone()),
                 })
                 .collect();
             let _ = monitor_count_tx.send(UiEvent::MonitorsChanged {
@@ -2104,10 +2107,17 @@ pub async fn run_interactive(
                         agent_type: entry.agent_type.clone(),
                         activity: entry.activity.clone(),
                         status: entry.status.as_str().to_string(),
-                        // #617: this producer's rows are detached children; the monitor panel's
-                        // rows carry `KIND_MONITOR`, and the stop path branches on it.
-                        kind: jack_tui::KIND_CHILD.to_string(),
+                        // #772: name the kind, so the panel can open the right view — a shell
+                        // row is a stdout/stderr tail, an agent row the #387 agent view. The
+                        // mapping is one function, so the stamp and its test cannot drift.
+                        kind: background_row_kind(entry).to_string(),
                         elapsed_secs: entry.elapsed_secs(now),
+                        // #772 §2: a shell row opens as a stdout/stderr tail, so it carries the
+                        // file the job already writes — the registry's own side table, the same
+                        // path `TaskOutput` reads, so the pane and the report cannot diverge. An
+                        // agent row has no such file (its view is the #387 transcript), so the
+                        // lookup comes back `None` for it.
+                        output_path: tasks.output_path(&entry.id),
                     })
                     .collect();
                 let _ = count_tx.send(UiEvent::BackgroundTasksChanged {
@@ -2770,6 +2780,9 @@ pub async fn run_interactive(
     // #617: the panel's own arrows move its selection, and the stop key reads the row it marks.
     let background_move_ui = Arc::clone(&ui);
     let background_selected_query = Arc::clone(&ui);
+    // #772 §2: `enter` opens the selected row live; `esc` leaves that view.
+    let background_open_ui = Arc::clone(&ui);
+    let tail_query = Arc::clone(&ui);
     let block_ui = Arc::clone(&ui);
     // #178: the key reader says so when a herdr envelope arrives with an unrecoverable body.
     let json_ui = Arc::clone(&ui);
@@ -3028,6 +3041,10 @@ pub async fn run_interactive(
         // while the pane was live) cannot survive it. The reader has already re-asserted raw mode
         // by the time this runs, so the operator's next keystroke is interpreted again.
         move || json_redraw.redraw_screen(),
+        // #772 §2: `enter` on an empty composer with the panel up opens the selected row live;
+        // the reader only asks, the renderer resolves the row and the view it opens.
+        move || background_open_ui.open_background_row(),
+        move || tail_query.tail_view_open(),
     );
     // #513: the reader thread now owns the tty. Everything from the first paint to here — the
     // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
@@ -3249,6 +3266,14 @@ pub async fn run_interactive(
                     // rather than adding a second timer: both are "something outside this process
                     // wants a turn", or have identical cost when idle (one read of a small file).
                     fire_due_schedules(&config_home, &queued_prompts);
+                    // #772 §2: an open background row's tail follows a file NO event in this process
+                    // announces — the job writes it from its own process. The tick is the redraw
+                    // that keeps it live, and it rides this poll rather than adding a timer, like
+                    // the schedules above. Asked only while a tail is open, so every other idle
+                    // session paints exactly the frames it did before.
+                    if ui.tail_view_open() {
+                        ui.tick();
+                    }
                     continue;
                 }
             }
@@ -4073,7 +4098,10 @@ pub async fn run_interactive(
                         // may be a second away; the tick is that ceiling, so the streamed text can
                         // never lag its own arrival by more than one step.
                         _ = ticker.tick() => {
-                            if ui.tool_in_flight() || ui.stream_frame_pending() {
+                            // #772 §2: an open background tail also owes a repaint — its file is
+                            // written by another process, so nothing in this loop announces it.
+                            if ui.tool_in_flight() || ui.stream_frame_pending() || ui.tail_view_open()
+                            {
                                 ui.tick();
                             }
                             // #685: a report that lands while this turn is still running is
@@ -5004,6 +5032,35 @@ async fn stop_running_agents(
     .await;
 }
 
+/// Whether a live registry entry is a **background shell** rather than a dispatched child (#772).
+///
+/// The registry does not carry a kind of its own: a `run_in_background` shell registers under
+/// [`crate::shell_jobs::SHELL_AGENT_TYPE`] as its `agent_type`, and every other entry it holds is a
+/// dispatched sub-agent. The activity view needs the split because the two open different live
+/// views — a shell a stdout/stderr tail with scrollback, an agent the #387 agent view (#772 §2).
+///
+/// It is a reading of `agent_type`, deliberately, and not a new registry field: `agent_type` is
+/// already saved and restored with the entry, so a resumed session keeps the distinction.
+fn is_background_shell(entry: &jack_core::tasks::TaskEntry) -> bool {
+    entry.agent_type.as_deref() == Some(crate::shell_jobs::SHELL_AGENT_TYPE)
+}
+
+/// The `kind` a live registry entry is stamped with on its activity row (#772).
+///
+/// The ONE mapping between a registry entry and the row the panel draws, so the stamp and its test
+/// cannot drift apart. [`is_background_shell`] decides it; every other live entry the registry
+/// holds is a dispatched sub-agent, so [`jack_tui::KIND_AGENT`] is the fallback rather than a third
+/// branch — a row whose kind nobody set still opens a live view, and the right one for everything
+/// that is not a shell.
+#[must_use]
+fn background_row_kind(entry: &jack_core::tasks::TaskEntry) -> &'static str {
+    if is_background_shell(entry) {
+        jack_tui::KIND_SHELL
+    } else {
+        jack_tui::KIND_AGENT
+    }
+}
+
 /// Stop ONE row of the background-task list (#617), reporting what happened on the pane.
 ///
 /// This is the panel's instrument, and it is deliberately NOT [`stop_running_agents`]: that one
@@ -5015,10 +5072,12 @@ async fn stop_running_agents(
 ///   [`jack_core::TaskRegistry`] entry (see `monitor_relay`), so it is stopped by its own process
 ///   group through `MonitorRelay::stop_one`. The relay clears the entry itself, so the panel shrinks
 ///   at the key press rather than one sampler tick later.
-/// * anything else (an empty kind from a runner that predates the field, or
-///   [`jack_tui::KIND_CHILD`]) — a detached `run_in_background` shell or subagent, stopped through
-///   the registry's own `cancel`, which runs the stopper the shell registered (a process-group kill
-///   for a shell, a token for an agent).
+/// * anything else — a detached `run_in_background` shell or subagent, stopped through the
+///   registry's own `cancel`, which runs the stopper the shell registered (a process-group kill for
+///   a shell, a token for an agent). That covers [`jack_tui::KIND_AGENT`] and
+///   [`jack_tui::KIND_SHELL`] alike (#772: the kind names the VIEW, it does not move the stop
+///   path), and the umbrella [`jack_tui::KIND_CHILD`] or an empty kind from a runner that predates
+///   the field.
 ///
 /// The notice names the row, so the operator can tell WHICH one ended — a bare "stopped 1" would
 /// leave them unable to check that they stopped the wedged one and not a healthy one. A row that
@@ -6141,7 +6200,35 @@ impl PermissionEngine for UiEngine {
 /// restore path swaps, so a heal can never run after an exit path has taken the terminal back
 /// (#745).
 #[allow(clippy::too_many_arguments)]
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, H, P, N, J, RD>(
+fn spawn_key_reader<
+    F,
+    M,
+    S,
+    K,
+    D,
+    O,
+    G,
+    T,
+    R,
+    U,
+    V,
+    W,
+    C,
+    X,
+    Y,
+    Z,
+    A,
+    B,
+    Q,
+    E,
+    H,
+    P,
+    N,
+    J,
+    RD,
+    OB,
+    TB,
+>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -6179,6 +6266,14 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     // callback from `on_edit`/`on_scroll` because it is not a state change the reader can express as
     // text or a scroll command: it is a request to throw away ratatui's cached buffer.
     on_redraw: RD,
+    // #772 §2: open the row the open background panel has selected. `Enter` on an empty composer
+    // with the panel up is that key; the renderer resolves the row (kind → view) because it holds
+    // both the selection and the view.
+    on_background_open: OB,
+    // #772 §2: a background row's live tail is on screen. `Esc` returns from it to main BEFORE the
+    // turn interrupt, exactly as it does from an agent view — a read-only tail must never swallow
+    // the operator's escape.
+    tail_view_open: TB,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -6205,6 +6300,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     N: Fn() -> Option<jack_tui::BackgroundTaskRow> + Send + 'static,
     J: Fn(&str) + Send + 'static,
     RD: Fn() + Send + 'static,
+    OB: Fn() + Send + 'static,
+    TB: Fn() -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -6449,6 +6546,15 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     match action {
                         // #358: `Enter` on an EMPTY composer belongs to the focused block. With a
                         // text buffer Enter still submits — the focused block never eats a turn.
+                        // #772 §2: `Enter` on an EMPTY composer with the background panel open
+                        // opens the selected row. It sits above the block-focus arm: the panel
+                        // replaces the frame, so a collapsible block behind it cannot be the row
+                        // the operator is aiming at. A row with no live view is a no-op.
+                        Some(ComposerKey::Submit)
+                            if composer.text().is_empty() && background_list_open() =>
+                        {
+                            on_background_open();
+                        }
                         Some(ComposerKey::Submit)
                             if composer.text().is_empty()
                                 && on_block_key(jack_tui::BlockKey::Toggle) => {}
@@ -6656,6 +6762,9 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                         // #387: `esc` returns from ANY agent view to main — BEFORE the pager and
                         // turn-interrupt arms, so a view the operator is reading always closes.
                         Some(ComposerKey::Interrupt) if agent_view_open() => on_agent_main(),
+                        // #772 §2: and from a background row's live tail, for the same reason — a
+                        // read-only tail is a view the operator is reading, not a turn.
+                        Some(ComposerKey::Interrupt) if tail_view_open() => on_agent_main(),
                         // #319: while the card pager is open, `esc` closes it rather than
                         // interrupting a turn the operator cannot see.
                         Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),
@@ -7189,6 +7298,53 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #772: the activity view tells a background shell from a sub-agent by the entry's
+    /// `agent_type` — a `run_in_background` shell registers under `SHELL_AGENT_TYPE`, and an
+    /// `Explore`/`general-purpose` child must NOT be mistaken for one, because the two open
+    /// different live views. The stamp the producer actually writes is checked here too, so a
+    /// reader that matched and a stamp that did not could not pass.
+    #[test]
+    fn only_a_shell_agent_type_reads_as_a_background_shell() {
+        let entry = |agent_type: Option<&str>| jack_core::tasks::TaskEntry {
+            id: "x".into(),
+            brief: "do the thing".into(),
+            description: None,
+            agent_type: agent_type.map(str::to_string),
+            background: true,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        assert!(is_background_shell(&entry(Some(
+            crate::shell_jobs::SHELL_AGENT_TYPE
+        ))));
+        assert!(!is_background_shell(&entry(Some("Explore"))));
+        assert!(!is_background_shell(&entry(Some("general-purpose"))));
+        // An entry with no type is the fallback the registry's own `hold_kind` names `task`;
+        // it is not a shell, so it opens as an agent rather than a tail.
+        assert!(!is_background_shell(&entry(None)));
+
+        // The STAMP follows the same reading, which is what the panel actually branches on: a
+        // shell entry is `KIND_SHELL`, and every other entry is `KIND_AGENT` — including the
+        // typeless one, so a live row always has a view rather than an unroutable kind.
+        assert_eq!(
+            background_row_kind(&entry(Some(crate::shell_jobs::SHELL_AGENT_TYPE))),
+            jack_tui::KIND_SHELL
+        );
+        assert_eq!(
+            background_row_kind(&entry(Some("Explore"))),
+            jack_tui::KIND_AGENT
+        );
+        assert_eq!(
+            background_row_kind(&entry(Some("general-purpose"))),
+            jack_tui::KIND_AGENT
+        );
+        assert_eq!(background_row_kind(&entry(None)), jack_tui::KIND_AGENT);
+    }
 
     /// #737: which name the header shows for this session, in the issue's precedence order.
     ///

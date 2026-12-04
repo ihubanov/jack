@@ -44,7 +44,7 @@ use ratatui::Terminal;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Stdout;
+use std::io::{Read as _, Seek as _, Stdout};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -325,6 +325,17 @@ impl AgentRow {
 /// operator reads first and the full output is still in the session log.
 const AGENT_OUTPUT_CAP: usize = 200;
 
+/// How many bytes of a shell/monitor output file an opened tail reads (#772 §2).
+///
+/// A background shell can write unboundedly; the pane shows the newest lines, which is what the
+/// operator opens the row for. The cap is read from the file's END, so it is a cost ceiling rather
+/// than a slice that could stop before the newest byte.
+const TAIL_BYTES: u64 = 64 * 1024;
+
+/// How many of those bytes' lines the pane keeps. Bounded so a job that prints one enormous
+/// unterminated line cannot hand the renderer a 64 KiB row.
+const TAIL_LINES: usize = 400;
+
 /// Which conversation the transcript pane shows (#387). An **agent id, not an index**: the agent
 /// list is append-only and a row may vanish, so toggling on an index would silently retarget the
 /// view. A vanished id degrades to main.
@@ -334,6 +345,34 @@ enum View {
     Main,
     /// One sub-agent's own transcript, by spawn id.
     Agent(String),
+    /// One background shell's or armed monitor's live output tail (#772 §2).
+    ///
+    /// A BOXED [`TailView`] rather than a bare tuple so the newest element of the enum is not the
+    /// widest. Both kinds are a tail of the file their producer already writes, so one variant
+    /// serves them: only the header word and where the path came from differ.
+    Tail(Box<TailView>),
+}
+
+/// One opened background row's live tail (#772 §2): the file to follow and whose row it is.
+///
+/// The scroll offset is the shared [`TuiUi::scroll_offset`] (`None` follows the live tail), so the
+/// pane's existing scroll, pill and `End`-to-live paths apply to it unchanged and the key reader
+/// needs no second notion of "pinned".
+///
+/// The path is the producer's own output file — the shell job's capture, the watch's
+/// `output_path` — so the view shows the bytes the completion report will quote, not a second
+/// buffer that could disagree with it. A row with no file (`None`) still opens, and the view says
+/// so rather than pretending to be empty output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TailView {
+    /// The row's id, for the "which one" in the header and for the stop key.
+    id: String,
+    /// [`KIND_SHELL`](crate::KIND_SHELL) or [`KIND_MONITOR`](crate::KIND_MONITOR) — the header word.
+    kind: String,
+    /// The row's label, so the header names the job and not only its kind.
+    label: String,
+    /// The file to tail, when the producer gave one.
+    output_path: Option<std::path::PathBuf>,
 }
 
 /// The scroll/follow state that belongs to ONE view (#387): main and each agent have their own, so
@@ -3498,12 +3537,16 @@ impl<B: Backend> TuiUi<B> {
 
     /// #738: the `irc` status bar, as spans.
     ///
-    /// `[hh:mm] [<nick>(+jack)] [<session>·<short id>] [<model>] [Lag N] [Act: N]` — the field set
-    /// the operator's mockup pins. Every field is optional except the clock and the member pair, and
-    /// an absent one is **omitted** rather than drawn empty: a `[]` would read as a broken bar, and
-    /// the `Lag`/`Act` fields specifically must not claim a measurement or an activity that does not
-    /// exist. A set `status` (a stop label, an error) is appended after the fields so the theme can
-    /// never swallow it.
+    /// `[hh:mm] [<nick>(+jack)] [<session>·<short id>] [<model>] [Lag N] [run: by kind]` — the field
+    /// set the operator's mockup pins. Every field is optional except the clock and the member pair,
+    /// and an absent one is **omitted** rather than drawn empty: a `[]` would read as a broken bar,
+    /// and the `Lag`/`Act` fields specifically must not claim a measurement or an activity that does
+    /// not exist. A set `status` (a stop label, an error) is appended after the fields so the theme
+    /// can never swallow it.
+    ///
+    /// #772 §3: `Act` is not a bare total. It breaks down what the activity panel lists — tools in
+    /// flight, sub-agents, background shells, armed monitors — and only names the kinds that are
+    /// actually running, so the bar answers *what* is running and never draws a `0 sh`.
     ///
     /// Called only when the active theme is `irc`; the default row is untouched.
     fn irc_status_spans(
@@ -3583,16 +3626,27 @@ impl<B: Backend> TuiUi<B> {
         if let Some(text) = crate::irc::lag_field(lag) {
             push_field(&mut spans, &text);
         }
-        // Act: everything running right now — tool calls in flight plus live sub-agents.
-        let running = *self.tools_in_flight.lock().unwrap()
-            + self
-                .agent_rows
+        // Act: everything running right now, broken down by kind (#772 §3) — the turn's own calls
+        // in flight, live sub-agents, background shells and armed monitors. Each count is read from
+        // the structure that already holds it, so the bar and the activity panel cannot disagree
+        // about what is running; a kind with nothing live is left out.
+        let acts = (
+            *self.tools_in_flight.lock().unwrap(),
+            self.agent_rows
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|a| a.finished.is_none() && !a.settled)
-                .count();
-        if let Some(text) = crate::irc::act_field(running) {
+                .count(),
+            self.background_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|row| row.kind == crate::KIND_SHELL)
+                .count(),
+            self.monitor_rows.lock().unwrap().len(),
+        );
+        if let Some(text) = crate::irc::act_field(acts.0, acts.1, acts.2, acts.3) {
             push_field(&mut spans, &text);
         }
         if !status.is_empty() {
@@ -4854,34 +4908,48 @@ impl<B: Backend> TuiUi<B> {
     /// Cycle the view through the active-agent ring (#387): `main → agent 1 → … → agent n → main`
     /// for `delta > 0`, the reverse for `delta < 0`. A ring with no agents is a no-op.
     pub fn cycle_agent(&self, delta: isize) {
-        let ids: Vec<String> = self
-            .agent_rows
-            .lock()
-            .unwrap()
+        // #772 §2: the ring is the background PANEL's list, every kind in it — an opened shell or
+        // watch has to be reachable by the same chords that reach an agent, or a tail would be a
+        // view the operator can only leave. Rows that open no view (no live agent, no output file)
+        // are stepped over rather than landing on a blank pane.
+        let mut ring: Vec<View> = self
+            .background_panel_rows()
             .iter()
-            .map(|a| a.agent_id.clone())
+            .filter_map(|row| self.view_for_row(row))
             .collect();
-        if ids.is_empty() {
+        // The panel push is asynchronous, so a child's `AgentStarted` can land before the row that
+        // would list it. The live agents are the authority on which are reachable: append any the
+        // panel has not caught up with, so a spawning child is never briefly unreachable.
+        let listed: std::collections::BTreeSet<String> = ring
+            .iter()
+            .filter_map(|v| match v {
+                View::Agent(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for agent in self.agent_rows.lock().unwrap().iter() {
+            if !listed.contains(&agent.agent_id) {
+                ring.push(View::Agent(agent.agent_id.clone()));
+            }
+        }
+        let n = ring.len() as isize;
+        if n == 0 {
             return;
         }
+        // Where to step FROM: the current view's own place in the ring, or — from main, or from a
+        // view that has gone — just off the near end, so a forward cycle enters at the top and a
+        // backward at the end. Stepping off the far end lands on main.
         let current = self.view.lock().unwrap().clone();
-        let next = match current {
-            View::Main if delta > 0 => View::Agent(ids[0].clone()),
-            View::Main => View::Agent(ids.last().unwrap().clone()),
-            View::Agent(id) => match ids.iter().position(|x| *x == id) {
-                Some(i) => {
-                    let n = ids.len() as isize;
-                    let ni = i as isize + delta;
-                    if (0..n).contains(&ni) {
-                        View::Agent(ids[ni as usize].clone())
-                    } else {
-                        // Wrapping off either end of the ring lands on main.
-                        View::Main
-                    }
-                }
-                // The selected agent vanished: degrade to main.
-                None => View::Main,
-            },
+        let from = ring
+            .iter()
+            .position(|v| *v == current)
+            .map_or_else(|| if delta > 0 { -1 } else { n }, |i| i as isize);
+        let at = from + delta.signum();
+        let next = if (0..n).contains(&at) {
+            ring[at as usize].clone()
+        } else {
+            // Wrapping off either end of the ring lands on main.
+            View::Main
         };
         self.switch_view(next);
     }
@@ -4933,15 +5001,13 @@ impl<B: Backend> TuiUi<B> {
             let loaded = match &*view {
                 View::Main => {
                     *self.main_state.lock().unwrap() = state;
-                    match &next {
-                        View::Main => state,
-                        View::Agent(id) => self
-                            .agent_transcripts
+                    Self::view_state_for(&next, |id| {
+                        self.agent_transcripts
                             .lock()
                             .unwrap()
                             .get(id)
-                            .map_or_else(ViewState::default, |t| t.state),
-                    }
+                            .map_or_else(ViewState::default, |t| t.state)
+                    })
                 }
                 View::Agent(id) => {
                     if let Some(t) = self.agent_transcripts.lock().unwrap().get_mut(id) {
@@ -4949,14 +5015,29 @@ impl<B: Backend> TuiUi<B> {
                     }
                     match &next {
                         View::Main => *self.main_state.lock().unwrap(),
-                        View::Agent(next_id) => self
-                            .agent_transcripts
-                            .lock()
-                            .unwrap()
-                            .get(next_id)
-                            .map_or_else(ViewState::default, |t| t.state),
+                        other => Self::view_state_for(other, |id| {
+                            self.agent_transcripts
+                                .lock()
+                                .unwrap()
+                                .get(id)
+                                .map_or_else(ViewState::default, |t| t.state)
+                        }),
                     }
                 }
+                // #772: a tail has no state of its own to save (its scroll rides the shared
+                // fields, which the tail's own pane keeps), but the view LEFT FOR still restores
+                // its own — otherwise cycling off a tail onto main or an agent would drop that
+                // view's saved scroll back to the top.
+                View::Tail(_) => match &next {
+                    View::Main => *self.main_state.lock().unwrap(),
+                    other => Self::view_state_for(other, |id| {
+                        self.agent_transcripts
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .map_or_else(ViewState::default, |t| t.state)
+                    }),
+                },
             };
             *self.scroll_offset.lock().unwrap() = loaded.scroll;
             *self.unseen.lock().unwrap() = loaded.unseen;
@@ -4967,6 +5048,210 @@ impl<B: Backend> TuiUi<B> {
             *view = next;
         }
         self.draw();
+    }
+
+    /// The saved state a switch INTO `next` restores — an agent view's own, main's, or a tail's
+    /// (which has none, #772). Taking the agent lookup as a closure keeps it out of the caller's
+    /// borrow of `view`.
+    fn view_state_for(next: &View, agent_state: impl Fn(&str) -> ViewState) -> ViewState {
+        match next {
+            View::Main => ViewState::default(),
+            View::Agent(id) => agent_state(id),
+            View::Tail(_) => ViewState::default(),
+        }
+    }
+
+    /// The newest lines of a tail's output file, for the pane, with the version they were drawn
+    /// from (#772 §2).
+    ///
+    /// Read from the END ([`TAIL_BYTES`]) so a long-running job stays cheap, lossily decoded (a
+    /// shell writes arbitrary bytes, and one non-UTF-8 byte must not blank the pane), and cut to
+    /// [`TAIL_LINES`]. A missing file is not an error: a job is spawned before it prints, so the
+    /// view says it is waiting rather than showing nothing at all.
+    ///
+    /// The version is the file's byte count, which is what lets the pane's existing unseen-pill
+    /// bookkeeping notice that output arrived while the view is pinned — the same mechanism an
+    /// agent transcript's own version drives.
+    fn tail_lines(&self, tail: &TailView) -> (Vec<Line<'static>>, u64) {
+        let theme = self.theme.lock().unwrap().clone();
+        let body = Style::default().fg(theme.resolve(Token::StatusText));
+        let dim = Style::default().fg(theme.resolve(Token::DimDetail));
+        let Some(path) = tail.output_path.as_ref() else {
+            return (
+                vec![Line::from(Span::styled(
+                    "(this row has no output file)",
+                    dim,
+                ))],
+                0,
+            );
+        };
+        let read = (|| -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::File::open(path)?;
+            let len = file.metadata()?.len();
+            if len > TAIL_BYTES {
+                file.seek(std::io::SeekFrom::End(-(TAIL_BYTES as i64)))?;
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            Ok(buf)
+        })();
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return (
+                    vec![Line::from(Span::styled("(waiting for output)", dim))],
+                    0,
+                );
+            }
+            Err(err) => {
+                return (
+                    vec![Line::from(Span::styled(
+                        format!("(cannot read output: {err})"),
+                        dim,
+                    ))],
+                    0,
+                );
+            }
+        };
+        let version = bytes.len() as u64;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if lines.len() > TAIL_LINES {
+            lines.drain(..lines.len() - TAIL_LINES);
+        }
+        (
+            lines
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line.to_string(), body)))
+                .collect(),
+            version,
+        )
+    }
+
+    /// Open the row the background panel has selected (#772 §2) — `Enter` on the panel.
+    ///
+    /// The row's kind decides the view: an agent row reuses the #387 transcript, a shell or a
+    /// monitor opens a tail of the file its producer already writes. A bare `child` row — the
+    /// umbrella kind a producer that cannot tell the two apart sends, and what an empty kind reads
+    /// as — falls back on what the row actually has: a live agent id gets its transcript, a row
+    /// with an output file gets a tail, and a row with neither opens nothing rather than an empty
+    /// pane (the dead-key class, #145/T-50). The panel closes on the way out, so `Esc` afterwards
+    /// returns to the transcript and not to a list the operator has already chosen from.
+    pub fn open_background_row(&self) {
+        if !self.background_list_open() {
+            return;
+        }
+        let Some(row) = self.background_selected_row() else {
+            return;
+        };
+        let Some(next) = self.view_for_row(&row) else {
+            return;
+        };
+        *self.background_list_open.lock().unwrap() = false;
+        self.switch_view(next);
+    }
+
+    /// The view a background row opens, by its kind (#772 §2), or `None` when it opens nothing.
+    ///
+    /// The ONE row→view mapping — used by `Enter` and by the cycle chords, so the two cannot
+    /// disagree about what a row is. An agent row is its #387 transcript, a shell or a monitor a
+    /// tail of the file its producer writes, and a bare `child` row falls back on what it actually
+    /// has: a live agent id gets its transcript, a row with an output file gets a tail, and a row
+    /// with neither opens nothing rather than an empty pane (the dead-key class, #145/T-50).
+    fn view_for_row(&self, row: &crate::BackgroundTaskRow) -> Option<View> {
+        let tail = |kind: &str| {
+            View::Tail(Box::new(TailView {
+                id: row.id.clone(),
+                kind: kind.to_string(),
+                label: row.label.clone(),
+                output_path: row.output_path.clone(),
+            }))
+        };
+        let live = || {
+            self.agent_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|agent| agent.agent_id == row.id)
+        };
+        if row.is_agent() {
+            live().then(|| View::Agent(row.id.clone()))
+        } else if row.is_shell() {
+            Some(tail(crate::KIND_SHELL))
+        } else if row.is_monitor() {
+            Some(tail(crate::KIND_MONITOR))
+        } else if live() {
+            Some(View::Agent(row.id.clone()))
+        } else {
+            row.output_path.as_ref().map(|_| tail(crate::KIND_SHELL))
+        }
+    }
+
+    /// Where `view` sits in the background panel's row list (#772 §2), when it is one of those
+    /// rows — the cycle chords step from here, so they walk **every** kind and not only agents.
+    ///
+    /// An agent view is found by its spawn id, a tail by its row id. `None` means the view is not a
+    /// row of the list (main, or a row that has gone); a cycle then enters at one end of it.
+    fn row_position_for_view(&self, view: &View) -> Option<usize> {
+        let id = match view {
+            View::Main => return None,
+            View::Agent(id) => id,
+            View::Tail(tail) => &tail.id,
+        };
+        self.background_panel_rows()
+            .iter()
+            .position(|row| &row.id == id)
+    }
+
+    /// Whether a background row's live tail is on screen (#772 §2) — the key reader routes `Esc`
+    /// through it, and the idle loop keeps repainting while one is open.
+    #[must_use]
+    pub fn tail_view_open(&self) -> bool {
+        matches!(*self.view.lock().unwrap(), View::Tail(_))
+    }
+
+    /// The tail view's header (#772 §2): which kind, its label, and how to get back.
+    ///
+    /// Read from the live keymap like the agent header (T-50), so a rebound `Esc` is named under
+    /// its real key. A row that has since vanished keeps its tail — the file is still the last
+    /// thing the job wrote, which is exactly what an operator opens the row to read — so this
+    /// never falls back to main's chrome.
+    fn tail_header(&self) -> String {
+        let view = self.view.lock().unwrap().clone();
+        let View::Tail(tail) = &view else {
+            return self.header.lock().unwrap().clone();
+        };
+        let esc = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(ComposerKey::Interrupt)
+            .map_or_else(String::new, |k| k.label());
+        // The count of rows in the same list, so the operator knows where this one sits — the
+        // cycle chords walk that list.
+        let total = self.background_row_total();
+        let at = self.row_position_for_view(&view).map_or(0, |i| i + 1);
+        let next = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(ComposerKey::NextAgent)
+            .map_or_else(String::new, |k| k.label());
+        let prev = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(ComposerKey::PrevAgent)
+            .map_or_else(String::new, |k| k.label());
+        let follows = if tail.output_path.is_some() {
+            "tail"
+        } else {
+            "no output file"
+        };
+        format!(
+            "{} {at}/{total} \u{b7} {} \u{b7} {follows} \u{b7} {next}/{prev} cycle \u{b7} {esc} main",
+            tail.kind, tail.label,
+        )
     }
 
     /// The agent view's header (#387): which agent, of how many, what it is doing, and the live
@@ -5457,7 +5742,14 @@ impl<B: Backend> TuiUi<B> {
                 .unwrap()
                 .get(id)
                 .map(|t| (t.lines.clone(), t.version)),
-            View::Main => None,
+            View::Main | View::Tail(_) => None,
+        };
+        // #772 §2: a tail view is not a conversation — it is the newest lines of the file the row's
+        // producer writes, read here so the pane, its scroll and its pill are the SAME machinery
+        // main and an agent use (the offset is absolute rows over the wrapped text).
+        let tail_view = match &view {
+            View::Tail(tail) => Some(self.tail_lines(tail)),
+            _ => None,
         };
         // #692: main's rows come from the version-keyed snapshot, so a frame that changed nothing
         // reuses the previous tables instead of copying the whole history. An agent view keeps its
@@ -5465,10 +5757,13 @@ impl<B: Backend> TuiUi<B> {
         // whichever rows it belongs to.
         let (transcript, fold_rows, agent_version) = match agent_lines {
             Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
-            None => {
-                let (rows, folds) = self.snapshot();
-                (rows, folds, None)
-            }
+            None => match tail_view {
+                Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+                None => {
+                    let (rows, folds) = self.snapshot();
+                    (rows, folds, None)
+                }
+            },
         };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
@@ -5889,6 +6184,7 @@ impl<B: Backend> TuiUi<B> {
             // its brief/state, and the keys to move on), so the operator always knows the pane.
             let header = match &view {
                 View::Agent(id) => self.agent_header(id),
+                View::Tail(_) => self.tail_header(),
                 View::Main => self.header.lock().unwrap().clone(),
             };
             // #295 gap 5: name the history the model is no longer shown. The transcript pane keeps
@@ -5902,7 +6198,7 @@ impl<B: Backend> TuiUi<B> {
             // the lead's count there would attribute one thread's fold to another.
             let folded = match &view {
                 View::Main => *self.folded_history.lock().unwrap(),
-                View::Agent(_) => 0,
+                View::Agent(_) | View::Tail(_) => 0,
             };
             // #737: which session this window is. The operator could not tell one conversation
             // from another -- worst right after `/resume` -- because the header named the model,
@@ -14772,6 +15068,101 @@ mod tests {
         assert_eq!(cursor_pos(&ui).0, 2 + 3);
     }
 
+    /// #772 §3: the `irc` bar answers *what* is running, not only how many.
+    ///
+    /// The defect this fixes: `[Act: N]` folded tools, agents, shells and monitors into one total, so
+    /// a background shell and a running sub-agent looked identical. Here every kind is live at once
+    /// and each is expected by name; then the shell and monitor finish and their counts must leave
+    /// the field while the agent stays, because a kind with nothing running may not keep a `0` slot.
+    #[tokio::test]
+    async fn irc_act_field_names_every_running_kind_and_drops_the_idle_ones() {
+        let ui = TuiUi::new(TestBackend::new(140, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("ivo");
+        // A quiet session draws no `Act` field at all (#738's silence rule).
+        assert!(
+            !frame(&ui).contains("run:"),
+            "an idle irc bar must carry no Act field"
+        );
+
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "t1".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "a1".into(),
+            kind: "general-purpose".into(),
+            label: "audit the gate".into(),
+        })
+        .await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 2,
+            rows: vec![
+                shell_row("s1", "SHELL_ROW_LINT"),
+                shell_row("s2", "SHELL_ROW_BUILD"),
+            ],
+        })
+        .await;
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![monitor_row("m1", "CI_WATCH", 5)],
+        })
+        .await;
+
+        let busy = frame(&ui);
+        let bar = busy
+            .lines()
+            .find(|line| line.contains("ivo(+jack)"))
+            .unwrap_or_else(|| panic!("irc bar missing:\n{busy}"))
+            .to_string();
+        assert!(
+            bar.contains("run: 1 tool, 1 agent, 2 sh, 1 mon"),
+            "the bar must name every running kind (#772 §3):\n{bar:?}"
+        );
+
+        // Both shells and the watch finish: their kinds leave the field, the agent and the tool
+        // call stay. A kind with nothing running must not linger as `0 sh`.
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
+        let quiet = frame(&ui);
+        let bar = quiet
+            .lines()
+            .find(|line| line.contains("ivo(+jack)"))
+            .unwrap_or_else(|| panic!("irc bar missing:\n{quiet}"))
+            .to_string();
+        assert!(
+            bar.contains("run: 1 tool, 1 agent"),
+            "the surviving kinds must still be named:\n{bar:?}"
+        );
+        assert!(
+            !bar.contains(" sh") && !bar.contains(" mon"),
+            "a finished kind must leave the field, not read `0`:\n{bar:?}"
+        );
+    }
+
+    /// #772: one background **shell** row — a `run_in_background` shell, which the bar counts under
+    /// `sh` and the panel opens as a tail.
+    fn shell_row(id: &str, label: &str) -> crate::BackgroundTaskRow {
+        crate::BackgroundTaskRow {
+            id: id.into(),
+            label: label.into(),
+            agent_type: None,
+            activity: "cargo clippy".into(),
+            status: "running".into(),
+            kind: crate::KIND_SHELL.into(),
+            elapsed_secs: Some(3),
+            output_path: Some(std::path::PathBuf::from("/tmp/s.log")),
+        }
+    }
+
     /// #738 regression: under the opt-in `irc` theme the lead is `[<nick>] > `, not `❯ `. The
     /// click hit test and the parked cursor both hard-coded 2 cells, so a click on the first
     /// character landed well past it and the caret blinked two cells into the label's own glyphs.
@@ -15944,6 +16335,7 @@ mod tests {
             // is `monitor_row` below.
             kind: crate::KIND_CHILD.into(),
             elapsed_secs: Some(12),
+            output_path: None,
         }
     }
 
@@ -15958,7 +16350,38 @@ mod tests {
             status: "running".into(),
             kind: crate::KIND_MONITOR.into(),
             elapsed_secs: Some(age_secs),
+            output_path: Some(std::path::PathBuf::from("/tmp/m.log")),
         }
+    }
+
+    /// #772 §2: a row of any kind, optionally carrying a REAL output file — the shape the open
+    /// path reads to decide between the agent transcript and a tail.
+    fn tail_row(
+        id: &str,
+        label: &str,
+        kind: &str,
+        path: Option<std::path::PathBuf>,
+    ) -> crate::BackgroundTaskRow {
+        crate::BackgroundTaskRow {
+            id: id.into(),
+            label: label.into(),
+            agent_type: None,
+            activity: "cargo test".into(),
+            status: "running".into(),
+            kind: kind.into(),
+            elapsed_secs: Some(4),
+            output_path: path,
+        }
+    }
+
+    /// #772 §2: write a real output file under the temp dir and hand back its path, so a tail test
+    /// reads bytes a child would have written rather than a `Vec` the pane was handed.
+    fn tmp_output(tag: &str, body: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-tui-772-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{tag}.log"));
+        std::fs::write(&path, body).unwrap();
+        path
     }
 
     /// #295 gap 2b: the count on the status row now has a list behind it — `ctrl+b` opens the live
@@ -16523,6 +16946,265 @@ mod tests {
         assert_eq!(ClockZone::from_vars(Some("Local".into())), ClockZone::Local);
         assert_eq!(ClockZone::from_name("utc"), Some(ClockZone::Utc));
         assert_eq!(ClockZone::from_name("bogus"), None);
+    }
+
+    /// #772 §2: `Enter` on the panel's open row is how an operator finally SEES a background job's
+    /// output — the row said "running" and nothing else.
+    ///
+    /// A shell row opens a tail of the file its producer already writes: the pane shows the job's
+    /// newest lines, the header says which row this is and how to get back, and the panel shuts on
+    /// the way through so `Esc` can never return to a list already chosen from.
+    #[tokio::test]
+    async fn opening_a_shell_row_tails_its_output_file() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("shell", b"SHELL_TAIL_FIRST\nSHELL_TAIL_NEWEST\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "s1",
+                "SHELL_RUNNING_LINT",
+                crate::KIND_SHELL,
+                Some(path),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        assert!(ui.background_list_open(), "precondition: the panel is up");
+
+        ui.open_background_row();
+
+        assert!(ui.tail_view_open(), "enter did not open the shell's tail");
+        assert!(
+            !ui.background_list_open(),
+            "opening a row must close the panel it was chosen from"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("SHELL_TAIL_FIRST") && text.contains("SHELL_TAIL_NEWEST"),
+            "the pane must show the file's lines:\n{text}"
+        );
+        assert!(
+            !text.contains("background tasks"),
+            "the panel must be gone, not drawn under the tail:\n{text}"
+        );
+        let header = text.lines().next().unwrap_or_default().to_string();
+        assert!(
+            header.contains("shell") && header.contains("SHELL_RUNNING_LINT"),
+            "the header must name the kind and the row:\n{header}"
+        );
+        assert!(
+            header.contains("esc main"),
+            "the header must name the way back:\n{header}"
+        );
+
+        witness(&format!("WITNESS #772-tail: header={header:?}"));
+    }
+
+    /// #772 §2: the tail FOLLOWS the job. A background shell writes its file from its own process,
+    /// so nothing in the renderer is told when it does — the next frame must read the newest bytes
+    /// without an event to prompt it.
+    #[tokio::test]
+    async fn a_tailed_file_shows_lines_written_after_the_view_opened() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("follow", b"TAIL_BEFORE_OPEN\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "s1",
+                "SHELL_RUNNING_LINT",
+                crate::KIND_SHELL,
+                Some(path.clone()),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        assert!(
+            frame(&ui).contains("TAIL_BEFORE_OPEN"),
+            "precondition: the first line must be on screen"
+        );
+
+        std::fs::write(&path, b"TAIL_BEFORE_OPEN\nTAIL_AFTER_OPEN\n").unwrap();
+
+        let text = frame(&ui);
+        assert!(
+            text.contains("TAIL_AFTER_OPEN"),
+            "the pane did not follow the file's new line:\n{text}"
+        );
+    }
+
+    /// #772 §2: an armed `Monitor` watch opens the same way — its row carries the same output file,
+    /// so the operator can read what the poller is watching rather than a description of it.
+    #[tokio::test]
+    async fn opening_a_monitor_row_tails_it_as_a_watch() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("mon", b"MONITOR_TAIL_LINE\n");
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![tail_row("m1", "CI_WATCH", crate::KIND_MONITOR, Some(path))],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+
+        let text = frame(&ui);
+        assert!(ui.tail_view_open(), "enter did not open the watch's tail");
+        assert!(
+            text.contains("MONITOR_TAIL_LINE"),
+            "the watch's file must be on screen:\n{text}"
+        );
+        assert!(
+            text.lines().next().unwrap_or_default().contains("monitor"),
+            "the header must say the row is a watch:\n{text}"
+        );
+    }
+
+    /// #772 §2: an agent row opens the #387 transcript, not a tail — an agent HAS a transcript, and
+    /// its tail file is the tool log, not the conversation. A `child` row whose agent has already
+    /// gone degrades to a tail when it carries an output file, and to nothing when it does not;
+    /// `Esc` from the tail returns to main.
+    #[tokio::test]
+    async fn an_agent_row_opens_its_transcript_and_escaped_rows_fall_back() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "a1".into(),
+            kind: "general-purpose".into(),
+            label: "survey AGENT_ROW_LABEL".into(),
+        })
+        .await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row("a1", "AGENT_ROW_LABEL", crate::KIND_CHILD, None)],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        assert!(
+            ui.agent_view_open() && !ui.tail_view_open(),
+            "a live agent row must open its transcript, not a tail"
+        );
+        ui.to_main();
+        assert!(!ui.agent_view_open(), "precondition: back on main");
+
+        // The same row with the agent gone: a child row falls back on the file it has.
+        let path = tmp_output("orphan", b"ORPHAN_OUTPUT\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "gone",
+                "ORPHAN_ROW",
+                crate::KIND_CHILD,
+                Some(path),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        assert!(
+            ui.tail_view_open(),
+            "a child row with no live agent must fall back to its file"
+        );
+        assert!(
+            frame(&ui).contains("ORPHAN_OUTPUT"),
+            "the fallback tail must show the file"
+        );
+        ui.to_main();
+        assert!(!ui.tail_view_open(), "main must be reachable again");
+
+        // No agent and no file: opening it must not strand an empty pane, so the panel stays up.
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row("nit", "EMPTY_ROW", crate::KIND_CHILD, None)],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        assert!(
+            ui.background_list_open() && !ui.tail_view_open(),
+            "a row with neither a live agent nor a file must open nothing"
+        );
+    }
+
+    /// #772 §2: the reader's edges — a file a job has not written yet says so instead of drawing a
+    /// silent empty pane, a byte that is not UTF-8 does not blank the view, and the read is capped
+    /// from the END so a long-running job cannot cost more than the newest lines.
+    #[tokio::test]
+    async fn a_tail_waits_survives_bad_bytes_and_keeps_the_newest_lines() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row("s1", "WAITING_ROW", crate::KIND_SHELL, None)],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        // No path at all: the row said nothing about where its output goes.
+        assert!(
+            frame(&ui).contains("no output file"),
+            "a row without a path must say so"
+        );
+        ui.to_main();
+
+        // A path that does not exist yet: a job is spawned before it prints.
+        let missing = std::env::temp_dir().join("jack-tui-772-definitely-absent.log");
+        let _ = std::fs::remove_file(&missing);
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "s2",
+                "WAITING_ROW",
+                crate::KIND_SHELL,
+                Some(missing),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        assert!(
+            frame(&ui).contains("waiting for output"),
+            "an unwritten file must read as waiting, not as an empty pane"
+        );
+        ui.to_main();
+
+        // Invalid UTF-8 beside real text: the text must still be drawn.
+        let path = tmp_output("lossy", b"LOSSLESS_BEFORE\n\xff\xfe\nLOSSLESS_AFTER\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row("s3", "LOSSY_ROW", crate::KIND_SHELL, Some(path))],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        let text = frame(&ui);
+        assert!(
+            text.contains("LOSSLESS_BEFORE") && text.contains("LOSSLESS_AFTER"),
+            "a non-UTF-8 byte must not blank the pane:\n{text}"
+        );
+
+        // More lines than the window keeps, and more bytes than the read takes: the NEWEST ones are
+        // what an operator opens a live job for, so they must be the ones that survive.
+        let mut body = String::new();
+        for i in 0..(TAIL_LINES + 50) {
+            body.push_str(&format!("LINE_{i}\n"));
+        }
+        body.push_str("TAIL_LAST_LINE\n");
+        let path = tmp_output("cap", body.as_bytes());
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row("s4", "CAP_ROW", crate::KIND_SHELL, Some(path))],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        let text = frame(&ui);
+        assert!(
+            text.contains("TAIL_LAST_LINE"),
+            "the newest line must survive the cap:\n{text}"
+        );
+        assert!(
+            !text.contains("LINE_0\n"),
+            "the oldest lines must fall outside the window:\n{text}"
+        );
     }
 
     /// #758: the host's own offset comes from the C library, which is the only thing that knows

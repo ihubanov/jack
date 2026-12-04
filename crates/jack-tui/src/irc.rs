@@ -197,11 +197,34 @@ pub fn lag_field(ms: Option<u64>) -> Option<String> {
     ms.map(|ms| format!("Lag {:.1}", ms as f64 / 1000.0))
 }
 
-/// The `[Act: N]` field — how many tools/agents are running right now. `0` draws nothing, so a
-/// quiet session's row stays short.
+/// The `[run: …]` field (#772 §3) — what is running right now, **broken down by kind**.
+///
+/// A bare total told the operator that *something* was running and never what, so a running tool
+/// call, a background shell and a live watch were indistinguishable on the bar. The kinds are the
+/// ones the activity panel lists (#772 §1): this turn's calls in flight, sub-agents, background
+/// shells and armed monitors. Each is named only while its count is non-zero, so a quiet session
+/// draws no field at all and a busy one claims nothing that is not there.
+///
+/// Compact on purpose (`run: 1 agent, 2 sh, 1 mon` — the shape the issue pins): a bar cell is
+/// scarce, so `sh`/`mon` are fixed abbreviations while `agent` keeps its noun and pluralises.
 #[must_use]
-pub fn act_field(running: usize) -> Option<String> {
-    (running > 0).then(|| format!("Act: {running}"))
+pub fn act_field(tools: usize, agents: usize, shells: usize, monitors: usize) -> Option<String> {
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts: Vec<String> = Vec::new();
+    if tools > 0 {
+        parts.push(count(tools, "tool", "tools"));
+    }
+    if agents > 0 {
+        parts.push(count(agents, "agent", "agents"));
+    }
+    if shells > 0 {
+        parts.push(format!("{shells} sh"));
+    }
+    if monitors > 0 {
+        parts.push(format!("{monitors} mon"));
+    }
+    (!parts.is_empty()).then(|| format!("run: {}", parts.join(", ")))
 }
 
 /// The `[<spinner> <Verb> <elapsed> ↑in ↓out]` field (#754) — the live turn state as ONE bar field.
@@ -471,8 +494,31 @@ mod tests {
     fn lag_and_act_fields_are_absent_rather_than_fabricated() {
         assert_eq!(lag_field(Some(400)).as_deref(), Some("Lag 0.4"));
         assert_eq!(lag_field(None), None);
-        assert_eq!(act_field(2).as_deref(), Some("Act: 2"));
-        assert_eq!(act_field(0), None);
+        // Nothing running: no field at all, so a quiet row stays short.
+        assert_eq!(act_field(0, 0, 0, 0), None);
+    }
+
+    /// #772 §3: the field names WHAT is running, in the compact shape the issue pins
+    /// (`run: 1 agent, 2 sh, 1 mon`), and a kind with nothing running is left out rather than drawn
+    /// as `0 sh`. The `agent` count pluralises; the `sh`/`mon` abbreviations never do.
+    #[test]
+    fn act_field_breaks_the_total_down_by_kind() {
+        assert_eq!(act_field(1, 0, 0, 0).as_deref(), Some("run: 1 tool"));
+        assert_eq!(
+            act_field(1, 0, 2, 1).as_deref(),
+            Some("run: 1 tool, 2 sh, 1 mon")
+        );
+        assert_eq!(act_field(0, 1, 0, 0).as_deref(), Some("run: 1 agent"));
+        assert_eq!(
+            act_field(0, 2, 3, 2).as_deref(),
+            Some("run: 2 agents, 3 sh, 2 mon")
+        );
+        assert_eq!(act_field(0, 0, 0, 1).as_deref(), Some("run: 1 mon"));
+        assert_eq!(
+            act_field(0, 0, 1, 0).as_deref(),
+            Some("run: 1 sh"),
+            "a single shell is not `1 shs`"
+        );
     }
 
     /// #754: the bar must carry the live turn state, and it must carry **exactly** what the default

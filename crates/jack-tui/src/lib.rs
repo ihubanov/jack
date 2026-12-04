@@ -222,11 +222,15 @@ pub struct BackgroundTaskRow {
     pub activity: String,
     /// The lifecycle state, in the wire spelling (`running`, `stalled`, `settled`).
     pub status: String,
-    /// What kind of background work this row is (#617): [`KIND_CHILD`] for a detached
-    /// `run_in_background` shell or subagent, [`KIND_MONITOR`] for an armed `Monitor` watch.
+    /// What kind of background work this row is: [`KIND_AGENT`] for a sub-agent, [`KIND_SHELL`]
+    /// for a `run_in_background` shell, [`KIND_MONITOR`] for an armed `Monitor` watch (#617,
+    /// #772). [`KIND_CHILD`] is the umbrella for a producer that knows only "detached child".
     ///
-    /// The panel needs the distinction because the STOP path differs: a child is cancelled
+    /// The panel needs the distinction twice over. The STOP path differs: a child is cancelled
     /// through the task registry, a monitor through its own process group on the monitor sink.
+    /// And the OPENED view differs (#772 §2): an agent row reuses the #387 agent view, a shell row
+    /// shows a stdout/stderr tail with scrollback, a monitor its event stream.
+    ///
     /// Empty reads as `child`, so a payload from a runner that predates this field still renders
     /// every row it sends.
     #[serde(default)]
@@ -234,9 +238,38 @@ pub struct BackgroundTaskRow {
     /// Seconds since the spawn, when the registry recorded a start time.
     #[serde(default)]
     pub elapsed_secs: Option<u64>,
+    /// The file holding this job's combined stdout+stderr, for the two kinds whose live view is a
+    /// **tail** of it ([`KIND_SHELL`], [`KIND_MONITOR`]) (#772 §2).
+    ///
+    /// Both producers already write such a file — the detached shell's output capture and the
+    /// watch's own `output_path` — so an opened view reads the bytes the report does rather than a
+    /// second buffer kept only for the pane. `None` for an agent row (its view is the #387
+    /// transcript) and for any producer with no file, so a payload from a runner that predates this
+    /// field still renders and simply opens no tail.
+    #[serde(default)]
+    pub output_path: Option<std::path::PathBuf>,
 }
 
+/// A row for a **sub-agent** (#772): a dispatched child whose live view is the #387 agent view.
+///
+/// The activity panel groups under `agent` and the status bar counts it by name, so the operator
+/// reads *what* is running rather than only how many (#772 §1, §3).
+pub const KIND_AGENT: &str = "agent";
+
+/// A row for a **background shell** (#772): a `run_in_background` shell whose live view is a tail.
+///
+/// Distinct from [`KIND_AGENT`] because the opened view differs — a shell row is a stdout/stderr
+/// tail with scrollback, an agent row that agent's own transcript (#772 §2). It is also distinct
+/// from [`KIND_CHILD`], which stays the registry's umbrella spelling: a payload from a producer
+/// that cannot tell the two apart keeps sending `child` and still renders.
+pub const KIND_SHELL: &str = "shell";
+
 /// A row for a detached `run_in_background` shell or subagent (#617) — the registry's own kind.
+///
+/// The **umbrella** behind [`KIND_AGENT`] and [`KIND_SHELL`]: the registry names its entry `child`
+/// and does not itself distinguish those two, so a producer that has only an umbrella keeps this
+/// spelling rather than guessing. It stays valid everywhere, which is what lets a pre-#772 payload
+/// render unchanged.
 pub const KIND_CHILD: &str = "child";
 
 /// A row for an armed `Monitor` watch (#617): a detached shell that is not a registry entry.
@@ -251,6 +284,21 @@ impl BackgroundTaskRow {
     #[must_use]
     pub fn is_monitor(&self) -> bool {
         self.kind == KIND_MONITOR
+    }
+
+    /// Whether this row is a sub-agent (#772), which opens in the #387 agent view.
+    ///
+    /// A plain [`KIND_CHILD`] row is deliberately **not** an agent: the umbrella does not promise
+    /// a transcript, and guessing one would open the wrong view for a shell.
+    #[must_use]
+    pub fn is_agent(&self) -> bool {
+        self.kind == KIND_AGENT
+    }
+
+    /// Whether this row is a background shell (#772), which opens as a stdout/stderr tail.
+    #[must_use]
+    pub fn is_shell(&self) -> bool {
+        self.kind == KIND_SHELL
     }
 }
 
@@ -946,6 +994,32 @@ mod tests {
                 reason: "terminal input: EIO".into()
             }
         );
+    }
+
+    /// #772: the activity kinds are distinct, and the umbrella `child` is neither of them — a row
+    /// that predates the split must not open the agent view by accident.
+    #[test]
+    fn activity_kinds_are_distinct_and_the_umbrella_is_neither() {
+        let row = |kind: &str| BackgroundTaskRow {
+            id: "c1".into(),
+            label: "a label".into(),
+            agent_type: None,
+            activity: String::new(),
+            status: "running".into(),
+            kind: kind.into(),
+            elapsed_secs: None,
+            output_path: None,
+        };
+        assert!(row(KIND_AGENT).is_agent() && !row(KIND_AGENT).is_shell());
+        assert!(row(KIND_SHELL).is_shell() && !row(KIND_SHELL).is_agent());
+        assert!(row(KIND_MONITOR).is_monitor());
+        assert!(!row(KIND_CHILD).is_agent() && !row(KIND_CHILD).is_shell());
+        assert!(!row("").is_agent() && !row("").is_shell());
+        // An omitted kind deserialises as the umbrella child, not as an agent or a shell.
+        let json = serde_json::json!({ "id": "c1", "label": "l", "status": "running" });
+        let row: BackgroundTaskRow = serde_json::from_value(json).unwrap();
+        assert_eq!(row.kind, "");
+        assert!(!row.is_agent() && !row.is_shell() && !row.is_monitor());
     }
 
     #[test]
