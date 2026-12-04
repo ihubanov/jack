@@ -1430,7 +1430,9 @@ fn hints(input: &Value) -> Result<Vec<String>, String> {
         .iter()
         .map(|item| match item {
             Value::String(text) => Ok(text.clone()),
-            other => Err(format!("WatchOutput: a hint must be a string (got {other})")),
+            other => Err(format!(
+                "WatchOutput: a hint must be a string (got {other})"
+            )),
         })
         .collect()
 }
@@ -1667,7 +1669,8 @@ fn supervise(
         *watch
             .budget
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Budget::new_at(budget.used, limit);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Budget::new_at(budget.used, limit);
 
         // The exit is applied after the window is built, so the last thing the command printed is
         // never swallowed by the report that it ended. It outranks whatever was judged: nothing
@@ -1926,7 +1929,8 @@ mod tests {
     impl WatchJudge for FakeJudge {
         fn judge(&self, _request: &LookRequest) -> Option<Judged> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.verdict.map(|verdict| Judged::new(verdict, "from the fake judge"))
+            self.verdict
+                .map(|verdict| Judged::new(verdict, "from the fake judge"))
         }
     }
 
@@ -1939,7 +1943,11 @@ mod tests {
         let fake = FakeJudge::new(Some(Verdict::Ignore));
         let mut budget = Budget::new(10);
         let mut seen = Seen::default();
-        let (request, window) = req("ok\nTraceback (most recent call last):\n", Duration::ZERO, 1);
+        let (request, window) = req(
+            "ok\nTraceback (most recent call last):\n",
+            Duration::ZERO,
+            1,
+        );
         let out = run_look(
             &request,
             &window,
@@ -2110,7 +2118,11 @@ mod tests {
     fn the_watcher_cap_reads_a_setting_and_never_closes_on_a_typo() {
         assert_eq!(max_watchers_from_value(None), DEFAULT_MAX_WATCHERS, "unset");
         assert_eq!(max_watchers_from_value(Some("  4  ")), 4, "trimmed");
-        assert_eq!(max_watchers_from_value(Some("0")), DEFAULT_MAX_WATCHERS, "zero");
+        assert_eq!(
+            max_watchers_from_value(Some("0")),
+            DEFAULT_MAX_WATCHERS,
+            "zero"
+        );
         assert_eq!(
             max_watchers_from_value(Some("lots")),
             DEFAULT_MAX_WATCHERS,
@@ -2208,9 +2220,16 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(matches!(armed, Outcome::Ok { .. }), "arm succeeds: {armed:?}");
+        assert!(
+            matches!(armed, Outcome::Ok { .. }),
+            "arm succeeds: {armed:?}"
+        );
 
-        std::fs::write(&log, "starting\nTraceback (most recent call last):\n  boom\n").unwrap();
+        std::fs::write(
+            &log,
+            "starting\nTraceback (most recent call last):\n  boom\n",
+        )
+        .unwrap();
         let (id, latest) = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the traceback wakes the session");
@@ -2256,7 +2275,11 @@ mod tests {
         );
         let seen = registry.all()[0].latest().unwrap();
         assert_eq!(seen.verdict, Verdict::Progress);
-        assert_eq!(judge.calls.load(Ordering::Relaxed), 1, "the judge was asked");
+        assert_eq!(
+            judge.calls.load(Ordering::Relaxed),
+            1,
+            "the judge was asked"
+        );
         assert!(
             rx.recv_timeout(Duration::from_millis(200)).is_err(),
             "progress does not wake the session"
@@ -2462,22 +2485,26 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(matches!(armed, Outcome::Ok { .. }), "a job id arms: {armed:?}");
+        assert!(
+            matches!(armed, Outcome::Ok { .. }),
+            "a job id arms: {armed:?}"
+        );
 
         std::fs::write(dir.join("shell-1.log"), "building\nstep 2 ok\n").unwrap();
         assert!(until(|| registry.all()[0].latest().is_some()));
-        assert_eq!(registry.all()[0].latest().unwrap().verdict, Verdict::Progress);
+        assert_eq!(
+            registry.all()[0].latest().unwrap().verdict,
+            Verdict::Progress
+        );
         assert!(
             rx.recv_timeout(Duration::from_millis(200)).is_err(),
             "progress does not wake"
         );
 
-        std::fs::write(
-            dir.join("shell-1.log"),
-            "building\nstep 2 ok\nKilled\n",
-        )
-        .unwrap();
-        let verdict = rx.recv_timeout(Duration::from_secs(5)).expect("failure wakes");
+        std::fs::write(dir.join("shell-1.log"), "building\nstep 2 ok\nKilled\n").unwrap();
+        let verdict = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failure wakes");
         assert_eq!(verdict, Verdict::NeedsAttention);
     }
 

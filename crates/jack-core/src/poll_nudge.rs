@@ -124,7 +124,12 @@ impl PollNudge {
     /// * `input` — the call's input, whose `command` is what gets judged.
     /// * `refused` — whether the permission floor already DENIED this call, in which case the
     ///   denial result carries the same redirect text and the note would be the second telling.
-    pub fn observe(&mut self, name: &str, input: &serde_json::Value, refused: bool) -> Option<&'static str> {
+    pub fn observe(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+        refused: bool,
+    ) -> Option<&'static str> {
         if !self.armed || self.fired || name != "Bash" || refused {
             return None;
         }
@@ -163,23 +168,33 @@ mod tests {
     #[test]
     fn the_latch_holds_for_the_rest_of_the_run() {
         let mut nudge = armed();
-        assert!(nudge.observe("Bash", &json!({"command": LOOP}), false).is_some());
+        assert!(nudge
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_some());
         // A second and third loop in the same run: silent, the sentence was already made.
-        assert!(nudge.observe("Bash", &json!({"command": LOOP}), false).is_none());
-        assert!(
-            nudge
-                .observe("Bash", &json!({"command": "while true; do sleep 5; cat x; done"}), false)
-                .is_none()
-        );
+        assert!(nudge
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_none());
+        assert!(nudge
+            .observe(
+                "Bash",
+                &json!({"command": "while true; do sleep 5; cat x; done"}),
+                false
+            )
+            .is_none());
     }
 
     #[test]
     fn a_fresh_run_is_told_again() {
         // The bound is per RUN, not per process: the agent is reused between prompts.
         let mut first = armed();
-        assert!(first.observe("Bash", &json!({"command": LOOP}), false).is_some());
+        assert!(first
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_some());
         let mut second = armed();
-        assert!(second.observe("Bash", &json!({"command": LOOP}), false).is_some());
+        assert!(second
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_some());
     }
 
     #[test]
@@ -192,18 +207,24 @@ mod tests {
             "until [ -f out/done ]; do sleep 5; done",
         ] {
             assert!(
-                nudge.observe("Bash", &json!({"command": command}), false).is_none(),
+                nudge
+                    .observe("Bash", &json!({"command": command}), false)
+                    .is_none(),
                 "`{command}` is not a poll loop"
             );
         }
         // ...and the latch is still unspent, so a real loop afterwards is still told.
-        assert!(nudge.observe("Bash", &json!({"command": LOOP}), false).is_some());
+        assert!(nudge
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_some());
     }
 
     #[test]
     fn only_bash_is_judged() {
         let mut nudge = armed();
-        assert!(nudge.observe("Read", &json!({"command": LOOP}), false).is_none());
+        assert!(nudge
+            .observe("Read", &json!({"command": LOOP}), false)
+            .is_none());
         assert!(nudge.observe("Bash", &json!({}), false).is_none());
     }
 
@@ -211,9 +232,13 @@ mod tests {
     fn a_refused_call_is_not_told_twice() {
         // The denial result already names WatchOutput; the note would repeat it.
         let mut nudge = armed();
-        assert!(nudge.observe("Bash", &json!({"command": LOOP}), true).is_none());
+        assert!(nudge
+            .observe("Bash", &json!({"command": LOOP}), true)
+            .is_none());
         // ...but the latch is unspent, so a later UNREFUSED loop is still told.
-        assert!(nudge.observe("Bash", &json!({"command": LOOP}), false).is_some());
+        assert!(nudge
+            .observe("Bash", &json!({"command": LOOP}), false)
+            .is_some());
     }
 
     #[test]
@@ -221,7 +246,9 @@ mod tests {
         // `# jack:allow-shell` is the operator's own exemption, and `refused_rule` honours it —
         // reusing the detector inherits that for free rather than needing a second rule.
         let command = format!("{LOOP} # jack:allow-shell");
-        assert!(armed().observe("Bash", &json!({"command": command}), false).is_none());
+        assert!(armed()
+            .observe("Bash", &json!({"command": command}), false)
+            .is_none());
     }
 
     #[test]

@@ -1,0 +1,604 @@
+//! #764 acceptance: `WatchOutput` wakes on what matters and stays quiet on what does not.
+//!
+//! The defect is the hand-written poll loop (`for i in $(seq 1 19); do sleep 30; grep …; done`).
+//! It is blind to any failure wording the model did not predict, it burns a foreground call for the
+//! whole wait, and it reports only the last line its own pattern matched. The issue's five
+//! behaviours are graded here, through the shipped binary against a stub provider and a stub judge,
+//! because `--invoke-tool` registers the `unwired()` tool (no registry, so every arm refuses) and
+//! the behaviour under test lives in the session wiring: the registry, the judge slot, and the
+//! report channel `-p` holds the run open on.
+//!
+//! **No `hints` are passed anywhere.** A hint is never applied as a pattern — it is only shown to
+//! the judge — so a run that named one could pass a keyword gate instead of the behaviour.
+//!
+//! ## What makes each arm discriminating
+//!
+//! * The wake is graded at the gateway, not in the transcript: a wake is a *relayed report*, so the
+//!   lead request that carries the `[WatchOutput …]` block cannot exist unless the verdict reached
+//!   the session.
+//! * The error line in [`ERROR_SCRIPT`] avoids all eight `FATAL_SIGNATURES`
+//!   (`jack-tools/src/watch_output.rs:152-161`). If it carried one, the cheap tier would answer and
+//!   the stub judge would never run — proving nothing about the judge.
+//! * `progress` is graded on the ABSENCE of a third lead request while the stub judge is *known* to
+//!   have been asked (`judge_calls >= 1`), so "never woke" cannot pass by never looking.
+//! * The debounce is graded by comparing judge calls with lines printed: eighteen lines under a
+//!   one-second interval must not buy eighteen judgements.
+//!
+//! ## Why the second lead request is held open
+//!
+//! `-p`'s end-of-run predicate does not count a watcher (unlike a monitor's, #467), so a run with a
+//! watch and no report exits as soon as the turn settles. The look interval is seconds and the
+//! scripted turn is instant, so the stub provider holds the SECOND request open for the life of the
+//! watch. The park is then reached with the report already deposited.
+//!
+//! `JACK_VERIFY_GATE=0` keeps the verdict attributable to the watcher: the gate judges the answer,
+//! and a stubbed gateway has no gate model. `JACK_GRAPH=0` removes the planner split for the same
+//! reason.
+//!
+//! A default build has no live transport, so the binary refuses before any turn; the whole file is
+//! gated like its `monitor_in_print_467` and `judge_deadline_696` siblings.
+
+#![cfg(feature = "live-transport")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The goal the lead states in words. Every wake report quotes it, so its presence in a request
+/// body is evidence that the watcher's own record reached the session.
+const GOAL: &str = "the build either finishes or fails";
+
+/// The dispatch turn's answer, deliberately different from the relay's.
+const DISPATCH_ANSWER: &str = "WATCHING-764: armed, I will report back.";
+/// The relay turn's answer. `-p` prints the final answer, so seeing it proves the relay ran.
+const RELAY_ANSWER: &str = "RELAYED-764: the watch reported.";
+
+/// The marker inside the error line: assembled at run time (`$(printf …)`) so the *command text* —
+/// which every request echoes back inside the `tool_use` block — does not contain it. Only the
+/// command's real output does, so "the report carries it" can only mean the line was read.
+const ERROR_SENTINEL: &str = "WW764";
+
+/// An error line no cheap tier knows, carrying no hint.
+///
+/// Checked against all eight signatures: no `traceback`, `panicked`, `out of memory`, `oom-kill`,
+/// `segmentation fault`, `permission denied`, `command not found`, `no such file or directory`. The
+/// `sleep` after it keeps the command alive so the exit tier cannot answer first.
+///
+/// The LEADING `sleep 1` matters: a command's log starts empty, and a first look on a file that is
+/// already `aligned` and non-empty only records the offset without reading
+/// (`WatchSource::poll`, `jack-tools/src/watch_output.rs:380`). A line printed before that look
+/// would be skipped, and the arm would prove nothing.
+const ERROR_SCRIPT: &str =
+    "sleep 1; echo \"ERROR worker pool exhausted $(printf 'WW7''64')\"; sleep 6";
+
+/// A command that prints nothing at all — the hang a grep loop cannot see.
+const SILENT_SCRIPT: &str = "sleep 8";
+
+/// A command that prints one line and exits cleanly.
+const CLEAN_SCRIPT: &str = "sleep 1; echo 'LINK-OK-764'; exit 0";
+
+/// Ordinary chatter: healthy, unremarkable, and never news.
+const PROGRESS_SCRIPT: &str = "sleep 1; echo 'PROGRESS-764 step 3 of 9'; sleep 6";
+
+/// Eighteen ordinary lines over about 9 s — longer than the hold, so no exit ends the watch early
+/// and every look is caused by the interval alone.
+const TICK_SCRIPT: &str = "sleep 1; for i in $(seq 1 18); do echo tick-$i; sleep 0.5; done";
+/// How many lines [`TICK_SCRIPT`] prints.
+const TICK_LINES: usize = 18;
+
+/// The wake marker every report block opens with (`report_block`, `watch_output.rs:1846`). The
+/// watcher id is a process-wide counter, so the number is not predictable across tests in one
+/// binary and only the prefix is pinned.
+const MARKER_PREFIX: &str = "[WatchOutput watch-";
+
+fn text_turn(reply: &str) -> String {
+    let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// An SSE turn issuing one `WatchOutput` `arm` call.
+fn watch_turn(input: &serde_json::Value) -> String {
+    let input = input.to_string();
+    let input_json = serde_json::to_string(&input).expect("input is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"watch-a\",\"name\":\"WatchOutput\",\"input\":{{}}}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
+            let need = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= sep + 4 + need {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    buf
+}
+
+/// The recorded lead request bodies, in arrival order.
+type LeadLog = Arc<Mutex<Vec<String>>>;
+
+/// Serve the scripted gateway on loopback, recording each lead request body in order.
+///
+/// Request 0 issues the arm. Request 1 is held for `hold_ms` (so the watch gets a look while a turn
+/// is still open) and then answers [`DISPATCH_ANSWER`]. Every later request is a relay and answers
+/// [`RELAY_ANSWER`]; `-p` prints the LAST answer, so reaching it proves a report was folded.
+fn serve_gateway(input: &serde_json::Value, hold_ms: u64) -> (String, LeadLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let leads: LeadLog = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&leads);
+    let arming = Arc::new(watch_turn(input));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let log = Arc::clone(&log);
+            let arming = Arc::clone(&arming);
+            std::thread::spawn(move || {
+                let raw = read_full_request(&mut sock);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let body = text
+                    .find("\r\n\r\n")
+                    .map(|i| text[i + 4..].to_string())
+                    .unwrap_or_default();
+                let index = {
+                    let mut rows = log.lock().unwrap();
+                    rows.push(body);
+                    rows.len() - 1
+                };
+                let body_sse = match index {
+                    0 => arming.as_str().to_string(),
+                    1 => {
+                        std::thread::sleep(Duration::from_millis(hold_ms));
+                        text_turn(DISPATCH_ANSWER)
+                    }
+                    _ => text_turn(RELAY_ANSWER),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_sse.len(),
+                    body_sse
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        }
+    });
+    (format!("http://{addr}"), leads)
+}
+
+/// A judge stub answering the watcher's three checks, counting the calls it served.
+///
+/// `attention` is the only number that varies by test: above `UNSURE_HIGH` (0.85,
+/// `jack-dynmem/src/judge.rs:102`) `HunchWatchJudge` reads it as news, below it the window is
+/// ordinary progress. `failed` and `done` stay low so neither can outrank it.
+fn serve_judge(attention: f64) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge stub");
+    let addr = listener.local_addr().expect("judge stub addr");
+    let served: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&served);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let counter = Arc::clone(&counter);
+            std::thread::spawn(move || {
+                let _ = read_full_request(&mut sock);
+                counter.fetch_add(1, Ordering::Relaxed);
+                let body = format!(
+                    "{{\"results\":{{\"failed\":{{\"p_yes\":0.02}},\"done\":{{\"p_yes\":0.02}},\
+                     \"attention\":{{\"p_yes\":{attention}}}}}}}"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        }
+    });
+    (format!("http://{addr}"), served)
+}
+
+fn scratch_home(label: &str) -> std::path::PathBuf {
+    let home =
+        std::env::temp_dir().join(format!("jack-watch-764-{}-{label}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home");
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+    home
+}
+
+/// Run one `-p` turn against the scripted gateway, in `home`, with the given prompt.
+fn run_print_stub(base_url: &str, judge_url: &str, home: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "watch the build for me",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-764",
+        ])
+        .env("JACK_BASE_URL", base_url)
+        .env("JACK_JUDGE_URL", judge_url)
+        .env("JACK_JUDGE_MODE", "http")
+        // #445: the gate would judge the answer, and this stub gateway has no gate model.
+        .env("JACK_VERIFY_GATE", "0")
+        // Keep the judge-call count attributable to the watcher alone.
+        .env("JACK_GRAPH", "0")
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run jack --print")
+}
+
+/// Everything one arm produced.
+struct Run {
+    out: std::process::Output,
+    leads: Vec<String>,
+    judge_calls: usize,
+}
+
+/// One arm: arm a watcher on `script` through a `-p` turn and collect what it did.
+///
+/// The timings are arm inputs, not the 30 s / 180 s defaults, so a look happens within the held
+/// second request.
+#[allow(clippy::too_many_arguments)]
+fn run_case(
+    label: &str,
+    script: &str,
+    description: &str,
+    interval: f64,
+    stall: f64,
+    max: u64,
+    hold_ms: u64,
+    attention: f64,
+) -> Run {
+    let input = serde_json::json!({
+        "action": "arm",
+        "goal": GOAL,
+        "source": "command",
+        "target": script,
+        "description": description,
+        "intervalSeconds": interval,
+        "stallSeconds": stall,
+        "max": max,
+    });
+    let (base_url, leads) = serve_gateway(&input, hold_ms);
+    let (judge_url, served) = serve_judge(attention);
+    let home = scratch_home(label);
+
+    let out = run_print_stub(&base_url, &judge_url, &home);
+    Run {
+        out,
+        leads: leads.lock().unwrap().clone(),
+        judge_calls: served.load(Ordering::Relaxed),
+    }
+}
+
+/// The lead requests that carry a report from the watcher.
+fn wake_bodies(run: &Run) -> Vec<&String> {
+    run.leads
+        .iter()
+        .filter(|body| body.contains(MARKER_PREFIX))
+        .collect()
+}
+
+fn assert_ok(run: &Run) {
+    let stdout = String::from_utf8_lossy(&run.out.stdout);
+    let stderr = String::from_utf8_lossy(&run.out.stderr);
+    assert!(
+        run.out.status.success(),
+        "jack exited {:?}\nstdout: {stdout}\nstderr: {stderr}\nleads: {}",
+        run.out.status,
+        run.leads.len()
+    );
+    assert!(
+        stdout.contains(RELAY_ANSWER),
+        "the run did not end on the relay's answer, so no report was folded\n\
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// (a) A log ending in an error nobody predicted wakes `needs-attention`, with no hint given.
+///
+/// This is the whole defect: `grep -E 'START|END|FAILED'` would stay silent on this line, because
+/// the line is not one of the eight signatures code knows either. Only the judge can call it, and
+/// the arm passes no `hints` at all.
+#[test]
+fn an_unpredicted_error_line_wakes_needs_attention_with_no_hint() {
+    // The sentinel must not be readable off the command text, or the echoed `tool_use` input would
+    // satisfy the evidence assertion for the wrong reason.
+    assert!(
+        !ERROR_SCRIPT.contains(ERROR_SENTINEL),
+        "the script must not spell its own sentinel: {ERROR_SCRIPT}"
+    );
+
+    let run = run_case(
+        "unpredicted",
+        ERROR_SCRIPT,
+        "watch the build",
+        0.3,
+        8.0,
+        20,
+        3_500,
+        0.97,
+    );
+    assert_ok(&run);
+
+    // The arm itself names no hint. The input is a nested object in the body, so a `"hints":[` key
+    // appears exactly when a hint array was passed — the tool SCHEMA's own `"hints"` key always
+    // sits in every request and is not followed by a bracket.
+    assert!(
+        !run.leads[0].contains("\"hints\":["),
+        "the arm must pass no hints, or a keyword could stand in for the judge\nbody: {}",
+        run.leads[0]
+    );
+    assert!(
+        run.judge_calls >= 1,
+        "the stub judge was never called, so the cheap tier answered instead of the judge \
+         (leads: {})",
+        run.leads.len()
+    );
+
+    let bodies = wake_bodies(&run);
+    let body = bodies.first().unwrap_or_else(|| {
+        panic!(
+            "no lead request carried a watcher report, so the error line never woke the lead; \
+             requests: {}\nstderr: {}",
+            run.leads.len(),
+            String::from_utf8_lossy(&run.out.stderr)
+        )
+    });
+    assert!(
+        body.contains("needs-attention"),
+        "the report does not carry the needs-attention verdict\nbody: {body}"
+    );
+    assert!(
+        body.contains(GOAL),
+        "the report does not carry the goal, so it is not the watcher's own report\nbody: {body}"
+    );
+    assert!(
+        body.contains(ERROR_SENTINEL),
+        "the report does not quote the evidence line ({ERROR_SENTINEL}), so the judgement cannot \
+         be read back\nbody: {body}"
+    );
+}
+
+/// (b) A log that prints nothing trips `stalled` once the silence passes the window.
+///
+/// The grep loop was blind to this by construction: no line arrives, so no pattern can match.
+#[test]
+fn a_silent_log_trips_stalled_after_the_window() {
+    let run = run_case(
+        "silent",
+        SILENT_SCRIPT,
+        "watch the silent build",
+        0.2,
+        0.6,
+        60,
+        3_500,
+        0.97,
+    );
+    assert_ok(&run);
+
+    let bodies = wake_bodies(&run);
+    let body = bodies.first().unwrap_or_else(|| {
+        panic!(
+            "silence never woke the lead; requests: {}\nstdout: {}\nstderr: {}",
+            run.leads.len(),
+            String::from_utf8_lossy(&run.out.stdout),
+            String::from_utf8_lossy(&run.out.stderr)
+        )
+    });
+    assert!(
+        body.contains("stalled"),
+        "the report is not the stalled verdict\nbody: {body}"
+    );
+    assert!(
+        body.contains("no new output"),
+        "the stalled reason does not name the silence\nbody: {body}"
+    );
+    assert!(
+        body.contains(GOAL),
+        "the report does not carry the goal\nbody: {body}"
+    );
+    // Nothing arrived to judge: the stall is decided by code, not by the judge.
+    assert_eq!(
+        run.judge_calls, 0,
+        "a silent window must not spend a judge call"
+    );
+}
+
+/// (c) A clean exit wakes `done-success` carrying the exit code.
+///
+/// The exit is the cheapest tier of all and outranks any judgement: nothing prints again. The judge
+/// is set NOT to fire here (`attention = 0.02`), so the exit is the only possible cause. That also
+/// removes a race — if the judge were allowed to answer, whether the exit was already detected at
+/// the look would decide between one report and two.
+#[test]
+fn a_clean_exit_wakes_done_success_with_the_exit_code() {
+    let run = run_case(
+        "clean",
+        CLEAN_SCRIPT,
+        "watch the linking build",
+        0.3,
+        8.0,
+        20,
+        2_500,
+        0.02,
+    );
+    assert_ok(&run);
+
+    let bodies = wake_bodies(&run);
+    let body = bodies.first().unwrap_or_else(|| {
+        panic!(
+            "the clean exit never woke the lead; requests: {}\nstderr: {}",
+            run.leads.len(),
+            String::from_utf8_lossy(&run.out.stderr)
+        )
+    });
+    assert!(
+        body.contains("done-success"),
+        "the report is not the done-success verdict\nbody: {body}"
+    );
+    assert!(
+        body.contains("the command ended with exit code 0"),
+        "the report does not carry the exit code\nbody: {body}"
+    );
+    assert!(
+        body.contains(GOAL),
+        "the report does not carry the goal\nbody: {body}"
+    );
+}
+
+/// (d) Ordinary progress never wakes the lead — but is still read.
+///
+/// The negative half is graded against a known look: `judge_calls >= 1` proves the window was seen
+/// and judged, so "no wake" cannot pass by the watcher never running. Exactly the dispatch request
+/// and its answer are made, and neither carries a report.
+#[test]
+fn progress_lines_never_wake_the_lead() {
+    let run = run_case(
+        "progress",
+        PROGRESS_SCRIPT,
+        "watch the progress build",
+        0.3,
+        8.0,
+        20,
+        3_000,
+        0.02,
+    );
+
+    let stdout = String::from_utf8_lossy(&run.out.stdout);
+    let stderr = String::from_utf8_lossy(&run.out.stderr);
+    assert!(
+        run.out.status.success(),
+        "jack exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        run.out.status
+    );
+
+    assert!(
+        run.judge_calls >= 1,
+        "the stub judge was never asked, so nothing was looked at and the quiet proves nothing \
+         (leads: {})",
+        run.leads.len()
+    );
+    assert_eq!(
+        run.leads.len(),
+        2,
+        "a progress-only window woke the lead; expected only the dispatch request and its \
+         answer\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !run.leads.iter().any(|body| body.contains(MARKER_PREFIX)),
+        "a report reached the lead on a progress window"
+    );
+    assert!(
+        !stderr.contains("relaying a background result"),
+        "the run relayed a report for a progress window\nstderr: {stderr}"
+    );
+}
+
+/// (e) The judge is asked at most about once per debounce window, not once per line.
+///
+/// Eighteen lines arrive under a one-second interval while the hold is shorter than the script, so
+/// no exit ends the watch and every look is caused by the interval alone. The 20-line burst trigger
+/// stays out of reach, so a judgement per line would be eighteen calls. The bound is deliberately
+/// loose — an interval under one second of jitter must not flake it — and still well under the
+/// per-line count.
+#[test]
+fn the_judge_is_called_at_most_once_per_window() {
+    let run = run_case(
+        "debounce",
+        TICK_SCRIPT,
+        "watch the ticking build",
+        1.0,
+        30.0,
+        60,
+        8_000,
+        0.02,
+    );
+
+    let stdout = String::from_utf8_lossy(&run.out.stdout);
+    let stderr = String::from_utf8_lossy(&run.out.stderr);
+    assert!(
+        run.out.status.success(),
+        "jack exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        run.out.status
+    );
+
+    // The watch really ran for the whole window: several looks were judged.
+    assert!(
+        run.judge_calls >= 2,
+        "only {} judge call(s) landed in ~8 s of output, so the watcher barely looked\n\
+         stderr: {stderr}",
+        run.judge_calls
+    );
+    // ...and the lines did not each buy one. Eight seconds at a one-second interval is at most
+    // eight windows, so eight calls is the ceiling.
+    assert!(
+        run.judge_calls <= 8,
+        "{} judge calls for {TICK_LINES} lines over ~8 s at a 1 s interval — the debounce is not \
+         holding\nstderr: {stderr}",
+        run.judge_calls
+    );
+    assert!(
+        run.judge_calls * 2 < TICK_LINES,
+        "the judge answered {} time(s) for {TICK_LINES} lines, which is close to per-line",
+        run.judge_calls
+    );
+}

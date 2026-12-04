@@ -171,7 +171,8 @@ impl WatchJudge for HunchWatchJudge {
         std::thread::Builder::new()
             .name("jack-watch-hunch".to_string())
             .spawn(move || {
-                let verdicts = transport.judge(&context, &checks, Some(Effort::Low), LOOK_TIMEOUT_MS);
+                let verdicts =
+                    transport.judge(&context, &checks, Some(Effort::Low), LOOK_TIMEOUT_MS);
                 let _ = tx.send(verdicts);
             })
             .ok()?;

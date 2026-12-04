@@ -4055,9 +4055,9 @@ async fn prepare(
     // `language_judge` — the slot taken at registration was empty, and this is what fills it before
     // any turn runs. A watcher armed after this point is judged; one armed before it is not, which
     // is why registration and this line are both ahead of the first request.
-    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(Arc::clone(
-        &language_judge,
-    ))));
+    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
+        Arc::clone(&language_judge),
+    )));
     // #604 stage 3: the ACTING half's transport, taken from the SAME `Arc` for the same reason —
     // and folded with the flag HERE so the after-turn step carries no second gate. `None` unless
     // `JACK_CWD_JUDGE` is truthy, so a default session makes no judge call and moves nothing.
