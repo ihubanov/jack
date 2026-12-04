@@ -980,6 +980,15 @@ pub struct TuiUi<B: Backend> {
     /// monitor that finished during a long turn looked silent. The turn loop pushes the newest
     /// queued report here from its own tick, and `TurnFinished` clears it.
     live_notice: Mutex<Option<String>>,
+    /// #782: the pool the main thread is blocked on, as `(subtasks still open, their tool calls,
+    /// when the wait started)`. Set when the turn loop is about to block on the round and cleared
+    /// when it returns, so it is present for exactly the wait it describes — a wait with no arm
+    /// draws nothing, and the row never claims one that is over.
+    ///
+    /// These numbers are the CORE's, shared by `Arc` and not pushed as events: the pool blocks the
+    /// turn thread inside one call, so there is no point between the arming and the return at which
+    /// an event could be carried. The ticker reads them live on every repaint.
+    pool_wait: std::sync::Arc<crate::PoolWait>,
     /// #295 gap 2: detached children (a `run_in_background` shell or subagent) still live in this
     /// session, pushed by the runner's `BackgroundTasksChanged`. `0` draws nothing. The count is the
     /// task registry's — the renderer sees a background child's start event and then nothing until
@@ -1396,6 +1405,7 @@ impl<B: Backend> TuiUi<B> {
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
             live_notice: Mutex::new(None),
+            pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
             background_rows: Mutex::new(Vec::new()),
             monitor_rows: Mutex::new(Vec::new()),
@@ -1906,6 +1916,22 @@ impl<B: Backend> TuiUi<B> {
         *self.tools_in_flight.lock().unwrap() > 0
     }
 
+    /// #782: the shared pool-wait cell this renderer draws from, so the turn loop can arm and
+    /// clear the wait it is blocked in. Cloned `Arc`, so the loop holds it across the pool call
+    /// without borrowing the renderer.
+    #[must_use]
+    pub fn pool_wait_handle(&self) -> std::sync::Arc<crate::PoolWait> {
+        self.pool_wait.clone()
+    }
+
+    /// #782: is the main thread blocked on a pool round right now? The turn loop's tick uses this
+    /// so the row repaints during a wait — the pool emits nothing while it runs, so without it the
+    /// row would sit frozen for the whole round, which is the defect this issue is about.
+    #[must_use]
+    pub fn pool_waiting(&self) -> bool {
+        self.pool_wait.snapshot().is_some()
+    }
+
     /// #478: a streamed delta changed state but the budget held its frame, so a frame is owed to
     /// the driver's next [`TuiUi::tick`]. That flush is what keeps the budget from delaying a
     /// streamed line past the next event, which is the bug the pty gate caught.
@@ -2010,6 +2036,23 @@ impl<B: Backend> TuiUi<B> {
     pub fn set_context_window(&self, window: Option<u64>) {
         *self.context_window.lock().unwrap() = window;
         self.draw();
+    }
+
+    /// #782: the pool the main thread is blocked on, if one is running — the open subtask count
+    /// and the tool calls those subtasks have made.
+    ///
+    /// Read from the shared [`crate::PoolWait`] rather than from any rendered row: the pool blocks
+    /// the turn thread inside one call, so nothing is pushed while it runs and the counts are the
+    /// only live source there is.
+    fn pool_wait_on(&self) -> Option<WaitingOn> {
+        let (subtasks, tools, _) = self.pool_wait.snapshot()?;
+        Some(WaitingOn {
+            name: match subtasks {
+                1 => "1 subtask".to_string(),
+                n => format!("{n} subtasks"),
+            },
+            tools,
+        })
     }
 
     /// #373: the sub-agent the lead is waiting on, if any — the most recently spawned child that
@@ -3418,6 +3461,7 @@ impl<B: Backend> TuiUi<B> {
                     let tool_running = *self.tools_in_flight.lock().unwrap() > 0;
                     Row::working(turn, metrics, interrupt.as_deref())
                         .with_tool_running(tool_running)
+                        .with_pool_wait(self.pool_wait_on(), turn)
                         .with_waiting(self.waiting_on())
                 }
                 None if !input_live => Row::starting(),
@@ -9297,6 +9341,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 input,
             } => {
                 let summary = tool_render::card_summary(&name, &input);
+                // #782: a child's call is the pool's progress while the main thread waits on it,
+                // so the row's tool figure moves instead of sitting frozen. Armed-only (the
+                // snapshot is `None` after `clear`), and read as a plain counter bump.
+                self.pool_wait.bump_tool();
                 {
                     let mut agents = self.agent_rows.lock().unwrap();
                     if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {

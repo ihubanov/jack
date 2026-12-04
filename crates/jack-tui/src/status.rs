@@ -302,6 +302,13 @@ pub fn spinner_frame(elapsed_ms: u64) -> &'static str {
 /// one value for the whole call, so it never flickers between words (T-32's stability, kept).
 pub const TOOL_VERB: &str = "Running";
 
+/// The verb the row uses while the main thread is **blocked on a pool round** (#782).
+///
+/// Same rule as [`TOOL_VERB`]: chosen by state, stable for the whole wait. A round of subtasks runs
+/// for the 15-75 minutes the operator froze through while the model is idle for all of it, so the
+/// per-turn verb would assert `Thinking…` over a busy pool.
+pub const POOL_WAIT_VERB: &str = "Waiting";
+
 // ---------------------------------------------------------------------------------------------
 // T-33 / T-32 — the status row model
 // ---------------------------------------------------------------------------------------------
@@ -366,6 +373,12 @@ pub enum Row {
         /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
         /// tool count, both observed by the renderer (never fabricated).
         waiting: Option<WaitingOn>,
+        /// #782: the pool the main thread is blocked on, when one is running - how many of its
+        /// subtasks it is working, and how many tool calls they have made between them. Takes
+        /// precedence over `waiting` in the render: the pool is what the turn is actually blocked
+        /// on, and a row naming one child while the main thread waits on a whole round hides the
+        /// wait the operator needs to see.
+        pool_wait: Option<WaitingOn>,
         /// #471: how many background monitors are live. The count is the session's (the registry
         /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
         monitors: usize,
@@ -438,6 +451,7 @@ impl Row {
             tool_running: false,
             interrupt: interrupt.map(str::to_string),
             waiting: None,
+            pool_wait: None,
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
@@ -469,6 +483,39 @@ impl Row {
     pub fn with_waiting(mut self, waiting: Option<WaitingOn>) -> Self {
         if let Row::Working { waiting: slot, .. } = &mut self {
             *slot = waiting;
+        }
+        self
+    }
+
+    /// #782: name the pool the main thread is blocked on, if one is running, and put the verb into
+    /// [`POOL_WAIT_VERB`] while it is. `name` is the count of subtasks and `tools` the calls they
+    /// have made between them, so a healthy wait reads as progress instead of a frozen `Thinking…`.
+    ///
+    /// The model is idle for the whole wait and the main thread is blocked for the whole wait, so
+    /// the per-turn verb would be the same false claim #437 fixed for a foreground command. `turn`
+    /// is needed to put that verb BACK when the wait clears mid-turn: the row keeps working
+    /// afterwards, and a verb left on `Waiting…` would then be false in the other direction.
+    ///
+    /// A no-op on the idle row - there is no pool to wait on when no turn is in flight.
+    #[must_use]
+    pub fn with_pool_wait(mut self, pool_wait: Option<WaitingOn>, turn: u64) -> Self {
+        if let Row::Working {
+            verb,
+            pool_wait: slot,
+            tool_running,
+            ..
+        } = &mut self
+        {
+            *verb = if pool_wait.is_some() {
+                POOL_WAIT_VERB
+            } else if *tool_running {
+                // A call still in flight outranks the turn's own verb (#437), exactly as it did
+                // before this builder ran.
+                TOOL_VERB
+            } else {
+                spinner_verb(turn)
+            };
+            *slot = pool_wait;
         }
         self
     }
@@ -552,6 +599,7 @@ impl Row {
                 tool_running,
                 interrupt,
                 waiting,
+                pool_wait,
                 monitors,
                 monitor_labels,
                 background_tasks,
@@ -616,11 +664,18 @@ impl Row {
                         token: Token::StatusText,
                     });
                 }
-                // #373: a running sub-agent is named on the live row together with the number of
-                // tool calls it has made, so a healthy wait reads as progress rather than a frozen
-                // line. Both facts are observed (the spawn event and the child's tool events); the
-                // row never draws a count it cannot see.
-                if let Some(waiting) = waiting {
+                // #782: the pool outranks a single named child - when the main thread is waiting on
+                // a whole round, that is what it is blocked on, and naming one child instead hides
+                // the wait the operator needs to see. `waiting` still covers the single-child case
+                // and every other caller.
+                if let Some(pool) = pool_wait {
+                    // `name` is already counted ("3 subtasks"), so the noun is not repeated here.
+                    let noun = if pool.tools == 1 { "tool" } else { "tools" };
+                    segs.push(Segment {
+                        text: format!(" \u{b7} {}: {} {noun}", pool.name, pool.tools),
+                        token: Token::StatusText,
+                    });
+                } else if let Some(waiting) = waiting {
                     segs.push(Segment {
                         text: format!(
                             " \u{b7} waiting on {} \u{b7} {} tools",
@@ -629,6 +684,10 @@ impl Row {
                         token: Token::StatusText,
                     });
                 }
+                // #373: a running sub-agent is named on the live row together with the number of
+                // tool calls it has made, so a healthy wait reads as progress rather than a frozen
+                // line. Both facts are observed (the spawn event and the child's tool events); the
+                // row never draws a count it cannot see. Drawn above, in the `else` of the pool.
                 push_monitors(&mut segs, *monitors, monitor_labels);
                 push_background_tasks(&mut segs, *background_tasks);
                 if let Some(hint) = interrupt {

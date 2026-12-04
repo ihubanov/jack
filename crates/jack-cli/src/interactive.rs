@@ -3996,6 +3996,10 @@ pub async fn run_interactive(
                 // so an abandoned turn's late deltas are discarded rather than leaking into the
                 // next turn.
                 let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+                // #782: the renderer's own pool-wait cell, shared with this turn's observer. The
+                // arm/clear reaches the row through it because the pool blocks the turn thread for
+                // the whole round and no event can be delivered until the wait is already over.
+                let pool_wait = ui.pool_wait_handle();
                 // #319: point the tool runner at THIS turn's channel; the sink it builds tags each
                 // chunk with the call id, so a tool's output streams into its own live card.
                 *live_output.lock_ok() = Some(ui_tx.clone());
@@ -4007,6 +4011,7 @@ pub async fn run_interactive(
                 let abandoned = Arc::new(AtomicBool::new(false));
                 let observer = LiveObserver {
                     turn,
+                    pool_wait: std::sync::Arc::clone(&pool_wait),
                     tx: ui_tx.clone(),
                     journal: session.as_ref().map(|session| {
                         // #520: start each turn with no model; the provider names this turn's.
@@ -4105,7 +4110,10 @@ pub async fn run_interactive(
                         _ = ticker.tick() => {
                             // #772 §2: an open background tail owes a repaint too — its file is
                             // written by another process, so nothing in this loop announces it,
-                            // and #783's unconditional tick below already covers it.
+                            // and #783's unconditional tick already covers it.
+                            // #782: as does a pool wait, which is silent by nature — the pool runs
+                            // on its own threads and emits nothing — so #783's unconditional tick
+                            // carries the clock and the tool count through it as well.
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
                             // shown NOW, on the live row, instead of only after the turn ends.
@@ -5159,6 +5167,10 @@ fn tool_outcome(content: &Value, is_error: bool) -> jack_tui::ToolOutcome {
 /// the next turn.
 struct LiveObserver {
     turn: u64,
+    /// #782: the shared pool-wait cell the renderer draws from. The pool blocks the turn thread
+    /// inside one call and emits nothing while it runs, so the arm/clear reaches the row through
+    /// this `Arc` — an event would only arrive after the wait it describes was over.
+    pool_wait: std::sync::Arc<jack_tui::PoolWait>,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     /// #290: the durable-tool-round seam, when the session is persisted. `None` for a
     /// non-persisting run (and for every observer that does not journal).
@@ -5231,6 +5243,17 @@ impl jack_core::TurnObserver for AgentTreeObserver {
             level: jack_tui::NoticeLevel::Warn,
             message: text.to_string(),
         });
+    }
+
+    /// #782: the pool is about to block the turn thread on `subtasks` rows — arm the row's wait so
+    /// it says `waiting on N subtasks` with a running clock instead of a frozen `Thinking…`.
+    fn pool_wait_started(&self, subtasks: usize) {
+        self.pool_wait.arm(subtasks);
+    }
+
+    /// #782: the pool returned, so the wait is over and the row goes back to naming children.
+    fn pool_wait_cleared(&self) {
+        self.pool_wait.clear();
     }
 
     /// #515 gap 1: a child's own draft lives in its per-agent transcript (#387), never in main's
