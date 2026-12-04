@@ -162,6 +162,7 @@ jobs:
       g48: ${{ steps.diff.outputs.g48 }}
       g49: ${{ steps.diff.outputs.g49 }}
       g50: ${{ steps.diff.outputs.g50 }}
+      g51: ${{ steps.diff.outputs.g51 }}
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
@@ -175,7 +176,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
-          GROUPS: "{\"g1\": [\"licensing/**/*\", \"Cargo.toml\", \"crates/*/Cargo.toml\", \"conformance/gates/licence-coherence/**/*\"], \"g2\": [\"crates/jack-tools/src/descriptions/**/*\", \"crates/jack-core/src/descriptions/**/*\", \"crates/jack-cli/src/descriptions/**/*\", \"crates/jack-core/src/*.rs\", \"crates/jack-cli/src/*.rs\", \"ops/tool-voice-substitutions.json\", \"conformance/fixtures/tools/tools.json\", \"ops/tool-descriptions-gate.py\", \".gitlab-ci.yml\"], \"g3\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/**/*\", \"ops/jack-plugin-freshness.py\", \"ops/jack-plugin.stamp\", \".gitlab-ci.yml\"], \"g4\": [\".github/workflows/**/*\", \".gitlab-ci.yml\"], \"g5\": [\"crates/jack-tasks/**/*\", \"crates/jack-cli/src/sage.rs\", \"conformance/gates/task-board/**/*\", \".gitlab-ci.yml\"], \"g6\": [\"crates/jack-sage/src/wire.rs\", \"crates/jack-sage/src/write_audit.rs\", \"crates/jack-cli/src/sage.rs\", \"crates/jack-core/src/memory.rs\", \"crates/jack-core/src/agent.rs\", \"conformance/gates/memory-receipt/**/*\", \".gitlab-ci.yml\"], \"g7\": [\"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g8\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g9\": [\"conformance/ab/fact-promotion/**/*\", \"ops/publish-exclude.txt\", \"bench/judge-qualify/pairs/**/*\", \".gitlab-ci.yml\"], \"g10\": [\"conformance/ab/flag-gated/**/*\", \"crates/jack-tui/src/stream_json.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-core/src/companion.rs\", \"crates/jack-core/src/companion_steer.rs\", \"crates/jack-core/src/agent.rs\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g11\": [\"docs/provenance/**/*\", \"ops/provenance-build.sh\"], \"g12\": [\"README.md\", \"JACK_REWRITE_PLAN.md\", \"ops/docs-gate.sh\", \".gitlab-ci.yml\"], \"g13\": [\"Cargo.toml\", \"crates/*/Cargo.toml\", \"Cargo.lock\", \"scripts/release.sh\", \"ops/version-gate.sh\", \"CHANGELOG.md\", \"docs/release/versioning.md\", \".gitlab-ci.yml\"], \"g14\": [\"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"install.sh\", \"*.md\", \".gitlab-ci.yml\"], \"g15\": [\"bench/**/*\", \"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"*.md\", \"install.sh\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g16\": [\"crates/**/*.rs\", \"ops/anthropic-trace-gate.sh\", \"docs/anthropic-trace-triage.md\", \".gitlab-ci.yml\"], \"g17\": [\"ops/publish-push.sh\", \"ops/publish-export.sh\", \"ops/publish-gate.sh\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g18\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\"], \"g19\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\", \"docs/provenance-corpus-audit.md\"], \"g20\": [\"docs/evidence/**/*\", \"conformance/tools/side_by_side.py\", \"conformance/tools/m5_checklist.py\"], \"g21\": [\"docs/evidence/**/*\", \"conformance/gates/m7-crown-jewels/**/*\"], \"g22\": [\"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-peer/**/*\", \"conformance/fixtures/peer/**/*\"], \"g23\": [\"crates/jack-graph/**/*\", \"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-peer/**/*\", \"crates/jack-core/src/session.rs\", \"crates/jack-core/src/team.rs\", \"docs/gates/m6-peer-gate.md\", \".gitlab-ci.yml\"], \"g24\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\", \"run-jack-session.sh\"], \"g25\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\"], \"g26\": [\"scripts/bundle-install-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"install.sh\", \"bundle.lock\"], \"g27\": [\"ops/m8-clean-container-gate.sh\", \"ops/m8_clean_container_gate.py\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\"], \"g28\": [\"conformance/gates/m7-crown-jewels/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-hooks/**/*\"], \"g29\": [\"conformance/gates/system-prompt/**/*\", \"conformance/fixtures/provider/129-jack-*.json\", \".gitlab-ci.yml\"], \"g30\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \"rustfmt.toml\", \".rustfmt.toml\", \"clippy.toml\", \".clippy.toml\"], \"g31\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"conformance/fixtures/**/*\", \"conformance/tools/mcp_probe_server.py\", \"docs/HARNESS_AGENT_PROMPTS.md\", \"docs/spec/core/cli-surface.md\", \".gitlab-ci.yml\"], \"g32\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"ops/publish-exclude.txt\", \"ops/publish-export.sh\", \".gitlab-ci.yml\"], \"g33\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g34\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/*/Cargo.toml\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g35\": [\"crates/jack-graph/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-dynmem/**/*\", \"crates/jack-core/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g36\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-mcp/**/*\", \"conformance/tools/squire_stub_server.py\", \".gitlab-ci.yml\"], \"g37\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g38\": [\"crates/jack-graph/**/*\", \"crates/jack-config/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"ops/first-set-gate.sh\", \".gitlab-ci.yml\"], \"g39\": [\"crates/jack-mcp/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g40\": [\"crates/jack-sandbox/**/*\", \"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g41\": [\"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g42\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g43\": [\"crates/jack-tui/**/*\", \"crates/jack-herdr/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g44\": [\"conformance/**/*\", \"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"mcp-servers.lock\", \"ops/self-map-regen.sh\", \".gitlab-ci.yml\"], \"g45\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-core/**/*\", \"crates/jack-provider/**/*\", \"conformance/tools/tui_parity_gate.py\", \"conformance/tools/tui_parity_slice_check.sh\", \"conformance/tools/tui_parity_script.txt\", \"conformance/tools/tui_parity_tool_result_script.txt\", \"conformance/tools/tui_parity_tool_fold_script.txt\", \"conformance/tools/tui_parity_reasoning_script.txt\", \"conformance/tools/tui_parity_long_reply_script.txt\", \"conformance/tools/tui_parity_newline_reply_script.txt\", \"conformance/tools/tui_parity_markdown_reply_script.txt\", \"conformance/tools/tui_parity_fence_reply_script.txt\", \"conformance/tools/tui_parity_para_reply_script.txt\", \"conformance/tools/tui_parity_words_reply_script.txt\", \"conformance/tools/tui_parity_fault_script.txt\", \"conformance/tools/capture_tui.py\", \"conformance/tools/tui_screenshot.py\", \"conformance/fixtures/tui/parity/**/*\", \"conformance/fixtures/tui/capture-160x40/**/*\", \"conformance/fixtures/tui/capture-160x40-u6/**/*\", \"conformance/fixtures/tui/capture-160x40-u6-fold/**/*\", \"conformance/fixtures/tui/capture-160x40-u1/**/*\", \"conformance/fixtures/tui/capture-160x40-u8/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-lines/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-marked/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-fence/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-quote/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-para/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-80x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \"conformance/fixtures/tui/capture-160x40-u7/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \".gitlab-ci.yml\", \"Cargo.toml\", \"Cargo.lock\"], \"g46\": [\"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"scripts/sage-vendor.sh\", \"scripts/sage-pin-check.sh\", \"ops/sage-bundle-gate.sh\", \"scripts/install-smoke-bootstrap.sh\", \"ops/sage-url-ownership-gate.sh\", \"ops/plugin-confinement-gate.sh\", \"ops/plugin-payload-kinds-gate.sh\", \"ops/fresh-node-activation-gate.sh\", \"ops/ci-freshness.sh\", \"ops/workspace-trust-gate.sh\", \"ops/skills-advertised-gate.sh\", \"ops/openai-adapter-gate.sh\", \"ops/surface-coverage-gate.sh\", \"ops/vendor-voice-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"scripts/bundle-smoke.sh\", \"scripts/bundle-sandbox-gate.sh\", \"scripts/bundle-session-smoke.sh\", \"ops/classify-smoke-token.sh\", \"scripts/bundle-smoke-darwin.sh\", \"scripts/bundle-darwin-session-smoke.sh\", \"ops/dynmem-resident-budget.sh\", \"ops/dynmem_resident_budget.py\", \"scripts/build-hunch-zipapp.sh\", \"ops/hunch-child-contract-test.py\", \"ops/hunch-http-selftest.py\", \"scripts/hunch-zipapp-main.py\", \"scripts/python-import-trace.py\", \"sage-version.lock\", \"bundle.lock\", \"licensing/**/*\", \"NOTICE\", \"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"bench/**/*\", \".gitlab-ci.yml\", \"conformance/gates/kanban-e2e/**/*\", \"conformance/surface-gaps.txt\", \"conformance/fixtures/core/**/*\", \"conformance/fixtures/provider/**/*\", \"conformance/fixtures/plugins/**/*\"], \"g47\": [\"crates/jack-peer/**/*\", \"crates/jack-cli/src/sage_node.rs\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/herdr_launch.rs\", \"crates/jack-cli/tests/sage_later_agent.rs\", \"crates/jack-cli/tests/sage_node_signal.rs\", \"crates/jack-cli/tests/sage_setup.rs\", \"crates/jack-cli/tests/sage_wipe_empties.rs\", \"crates/jack-core/src/dynmem.rs\", \"crates/jack-graph/**/*\", \".gitlab-ci.yml\"], \"g48\": [\"crates/jack-cli/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-core/src/**/*\", \"crates/jack-tools/src/**/*\", \"ops/fresh-node-activation-gate.sh\", \"sage-version.lock\", \"bundle.lock\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \".gitlab-ci.yml\"], \"g49\": [\"docs/gates/m8-clean-container-gate.evidence\", \"ops/m8-evidence-generate.py\", \"ops/m8_clean_container_gate.py\", \"ops/m8-clean-container-gate.sh\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \"crates/**/*\", \".gitlab-ci.yml\"], \"g50\": [\"conformance/tools/openai_observe.py\", \"ci/openai-obs.yml\"]}"
+          GROUPS: "{\"g1\": [\"licensing/**/*\", \"Cargo.toml\", \"crates/*/Cargo.toml\", \"conformance/gates/licence-coherence/**/*\"], \"g2\": [\"crates/jack-tools/src/descriptions/**/*\", \"crates/jack-core/src/descriptions/**/*\", \"crates/jack-cli/src/descriptions/**/*\", \"crates/jack-core/src/*.rs\", \"crates/jack-cli/src/*.rs\", \"ops/tool-voice-substitutions.json\", \"conformance/fixtures/tools/tools.json\", \"ops/tool-descriptions-gate.py\", \".gitlab-ci.yml\"], \"g3\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/**/*\", \"ops/jack-plugin-freshness.py\", \"ops/jack-plugin.stamp\", \".gitlab-ci.yml\"], \"g4\": [\".github/workflows/**/*\", \".gitlab-ci.yml\"], \"g5\": [\"crates/jack-tasks/**/*\", \"crates/jack-cli/src/sage.rs\", \"conformance/gates/task-board/**/*\", \".gitlab-ci.yml\"], \"g6\": [\"crates/jack-sage/src/wire.rs\", \"crates/jack-sage/src/write_audit.rs\", \"crates/jack-cli/src/sage.rs\", \"crates/jack-core/src/memory.rs\", \"crates/jack-core/src/agent.rs\", \"conformance/gates/memory-receipt/**/*\", \".gitlab-ci.yml\"], \"g7\": [\"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g8\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g9\": [\"conformance/ab/fact-promotion/**/*\", \"ops/publish-exclude.txt\", \"bench/judge-qualify/pairs/**/*\", \".gitlab-ci.yml\"], \"g10\": [\"conformance/ab/flag-gated/**/*\", \"crates/jack-tui/src/stream_json.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-core/src/companion.rs\", \"crates/jack-core/src/companion_steer.rs\", \"crates/jack-core/src/agent.rs\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g11\": [\"docs/provenance/**/*\", \"ops/provenance-build.sh\"], \"g12\": [\"README.md\", \"JACK_REWRITE_PLAN.md\", \"ops/docs-gate.sh\", \".gitlab-ci.yml\"], \"g13\": [\"Cargo.toml\", \"crates/*/Cargo.toml\", \"Cargo.lock\", \"scripts/release.sh\", \"ops/version-gate.sh\", \"CHANGELOG.md\", \"docs/release/versioning.md\", \".gitlab-ci.yml\"], \"g14\": [\"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"install.sh\", \"*.md\", \".gitlab-ci.yml\"], \"g15\": [\"bench/**/*\", \"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"*.md\", \"install.sh\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g16\": [\"crates/**/*.rs\", \"ops/anthropic-trace-gate.sh\", \"docs/anthropic-trace-triage.md\", \".gitlab-ci.yml\"], \"g17\": [\"ops/publish-push.sh\", \"ops/publish-export.sh\", \"ops/publish-gate.sh\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g18\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\"], \"g19\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\", \"docs/provenance-corpus-audit.md\"], \"g20\": [\"docs/evidence/**/*\", \"conformance/tools/side_by_side.py\", \"conformance/tools/m5_checklist.py\"], \"g21\": [\"docs/evidence/**/*\", \"conformance/gates/m7-crown-jewels/**/*\"], \"g22\": [\"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-peer/**/*\", \"conformance/fixtures/peer/**/*\"], \"g23\": [\"crates/jack-graph/**/*\", \"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-peer/**/*\", \"crates/jack-core/src/session.rs\", \"crates/jack-core/src/team.rs\", \"docs/gates/m6-peer-gate.md\", \".gitlab-ci.yml\"], \"g24\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\", \"run-jack-session.sh\"], \"g25\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\"], \"g26\": [\"scripts/bundle-install-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"install.sh\", \"bundle.lock\"], \"g27\": [\"ops/m8-clean-container-gate.sh\", \"ops/m8_clean_container_gate.py\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\"], \"g28\": [\"conformance/gates/m7-crown-jewels/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-hooks/**/*\"], \"g29\": [\"conformance/gates/system-prompt/**/*\", \"conformance/fixtures/provider/129-jack-*.json\", \".gitlab-ci.yml\"], \"g30\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \"rustfmt.toml\", \".rustfmt.toml\", \"clippy.toml\", \".clippy.toml\"], \"g31\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"conformance/fixtures/**/*\", \"conformance/tools/mcp_probe_server.py\", \"docs/HARNESS_AGENT_PROMPTS.md\", \"docs/spec/core/cli-surface.md\", \".gitlab-ci.yml\"], \"g32\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"ops/publish-exclude.txt\", \"ops/publish-export.sh\", \".gitlab-ci.yml\"], \"g33\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g34\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/*/Cargo.toml\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g35\": [\"crates/jack-graph/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-dynmem/**/*\", \"crates/jack-core/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g36\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-mcp/**/*\", \"conformance/tools/squire_stub_server.py\", \".gitlab-ci.yml\"], \"g37\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g38\": [\"crates/jack-graph/**/*\", \"crates/jack-config/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"ops/first-set-gate.sh\", \".gitlab-ci.yml\"], \"g39\": [\"crates/jack-mcp/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g40\": [\"crates/jack-sandbox/**/*\", \"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g41\": [\"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g42\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g43\": [\"crates/jack-tui/**/*\", \"crates/jack-herdr/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g44\": [\"conformance/**/*\", \"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"mcp-servers.lock\", \"ops/self-map-regen.sh\", \".gitlab-ci.yml\"], \"g45\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-core/**/*\", \"crates/jack-provider/**/*\", \"conformance/tools/tui_parity_gate.py\", \"conformance/tools/tui_parity_slice_check.sh\", \"conformance/tools/tui_parity_script.txt\", \"conformance/tools/tui_parity_tool_result_script.txt\", \"conformance/tools/tui_parity_tool_fold_script.txt\", \"conformance/tools/tui_parity_reasoning_script.txt\", \"conformance/tools/tui_parity_long_reply_script.txt\", \"conformance/tools/tui_parity_newline_reply_script.txt\", \"conformance/tools/tui_parity_markdown_reply_script.txt\", \"conformance/tools/tui_parity_fence_reply_script.txt\", \"conformance/tools/tui_parity_para_reply_script.txt\", \"conformance/tools/tui_parity_words_reply_script.txt\", \"conformance/tools/tui_parity_fault_script.txt\", \"conformance/tools/capture_tui.py\", \"conformance/tools/tui_screenshot.py\", \"conformance/fixtures/tui/parity/**/*\", \"conformance/fixtures/tui/capture-160x40/**/*\", \"conformance/fixtures/tui/capture-160x40-u6/**/*\", \"conformance/fixtures/tui/capture-160x40-u6-fold/**/*\", \"conformance/fixtures/tui/capture-160x40-u1/**/*\", \"conformance/fixtures/tui/capture-160x40-u8/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-lines/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-marked/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-fence/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-quote/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-para/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-80x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \"conformance/fixtures/tui/capture-160x40-u7/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \".gitlab-ci.yml\", \"Cargo.toml\", \"Cargo.lock\"], \"g46\": [\"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"scripts/sage-vendor.sh\", \"scripts/sage-pin-check.sh\", \"ops/sage-bundle-gate.sh\", \"scripts/install-smoke-bootstrap.sh\", \"ops/sage-url-ownership-gate.sh\", \"ops/plugin-confinement-gate.sh\", \"ops/plugin-payload-kinds-gate.sh\", \"ops/fresh-node-activation-gate.sh\", \"ops/ci-freshness.sh\", \"ops/workspace-trust-gate.sh\", \"ops/skills-advertised-gate.sh\", \"ops/openai-adapter-gate.sh\", \"ops/surface-coverage-gate.sh\", \"ops/vendor-voice-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"scripts/bundle-smoke.sh\", \"scripts/bundle-sandbox-gate.sh\", \"scripts/bundle-session-smoke.sh\", \"ops/classify-smoke-token.sh\", \"scripts/bundle-smoke-darwin.sh\", \"scripts/bundle-darwin-session-smoke.sh\", \"ops/dynmem-resident-budget.sh\", \"ops/dynmem_resident_budget.py\", \"scripts/build-hunch-zipapp.sh\", \"ops/hunch-child-contract-test.py\", \"ops/hunch-http-selftest.py\", \"scripts/hunch-zipapp-main.py\", \"scripts/python-import-trace.py\", \"sage-version.lock\", \"bundle.lock\", \"licensing/**/*\", \"NOTICE\", \"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"bench/**/*\", \".gitlab-ci.yml\", \"conformance/gates/kanban-e2e/**/*\", \"conformance/surface-gaps.txt\", \"conformance/fixtures/core/**/*\", \"conformance/fixtures/provider/**/*\", \"conformance/fixtures/plugins/**/*\"], \"g47\": [\"crates/jack-peer/**/*\", \"crates/jack-cli/src/sage_node.rs\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/herdr_launch.rs\", \"crates/jack-cli/tests/sage_later_agent.rs\", \"crates/jack-cli/tests/sage_node_signal.rs\", \"crates/jack-cli/tests/sage_setup.rs\", \"crates/jack-cli/tests/sage_wipe_empties.rs\", \"crates/jack-core/src/dynmem.rs\", \"crates/jack-graph/**/*\", \".gitlab-ci.yml\"], \"g48\": [\"crates/jack-cli/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-core/src/**/*\", \"crates/jack-tools/src/**/*\", \"ops/fresh-node-activation-gate.sh\", \"sage-version.lock\", \"bundle.lock\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \".gitlab-ci.yml\"], \"g49\": [\"docs/gates/m8-clean-container-gate.evidence\", \"ops/m8-evidence-generate.py\", \"ops/m8_clean_container_gate.py\", \"ops/m8-clean-container-gate.sh\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \"crates/**/*\", \".gitlab-ci.yml\"], \"g50\": [\"conformance/tools/openai_observe.py\", \"ci/openai-obs.yml\"], \"g51\": [\"conformance/ab/bench-queue-711-640/**/*\", \"bench/tbench2-holdout/tasks.txt\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"]}"
         run: |
           set -euo pipefail
           all=0
@@ -2698,6 +2699,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-macos-artifacts
+          path: dist
       # the .macos-job anchor sets `before_script: []`, so this job gets no egress step
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
@@ -2922,10 +2924,17 @@ jobs:
           if ! command -v zig >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zig
           fi
-          if ! cargo zigbuild --version >/dev/null 2>&1; then
+          # #709: probe the BINARY, not a cargo-subcommand spelling. cargo-zigbuild 0.24.1 rejects
+          # `--version` in subcommand position — `cargo zigbuild --version` dies with
+          # `unexpected argument '--version' found` (job 145006674249, exit 2) — while the
+          # executable answers it. The old probe therefore always "failed" and re-`cargo
+          # install`ed on every run even though the host already provides it in
+          # `~/Documents/gh-runner/tools/bin`. `cargo zigbuild` stays the BUILD hook below: that
+          # spelling is the correct one for running a build.
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
             cargo install --locked cargo-zigbuild
           fi
-          cargo zigbuild --version
+          cargo-zigbuild --version
           set -eu
           PY_URL=$(sed -n 's/^PYTHON_RUNTIME_URL=//p' bundle.lock | head -1)
           PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' bundle.lock | head -1)
@@ -2984,6 +2993,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-macos-artifacts
+          path: dist
       # the .macos-job anchor sets `before_script: []`, so this job gets no egress step
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
@@ -3025,6 +3035,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3059,6 +3070,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3129,6 +3141,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3167,6 +3180,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3201,6 +3215,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3272,6 +3287,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3309,6 +3325,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3344,6 +3361,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3378,6 +3396,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3417,6 +3436,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3431,6 +3451,67 @@ jobs:
           D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
           bash ops/surface-coverage-gate.sh --self-test
           bash ops/surface-coverage-gate.sh "$D/jack"
+
+  release-testkit-gate:
+    # GitLab stage `build` (`.artifact-gate`). Needs on the host: python3, tar, the shipped bundle.
+    if: (((((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) || (needs.changes.outputs.g46 == 'true'))) && !(github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'run-build')))
+    runs-on: [self-hosted, linux, ARM64]
+    timeout-minutes: 60
+    concurrency:
+      group: internal-${{ github.ref }}-release-testkit-gate
+      cancel-in-progress: false
+    needs:
+      - changes
+      - build
+    env:
+      CACHE_POLICY: "pull"
+      FF_USE_FASTZIP: "true"
+      CACHE_COMPRESSION_LEVEL: "fastest"
+    steps:
+      - name: Check out the change
+        uses: actions/checkout@v4
+      - name: fetch the build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifacts
+          path: dist
+      # this job REPLACES GitLab's default before_script with its own strict egress
+      # refuser (it exits 1 with no declared route), so no composite action here
+      - name: job start stamp + runner cache env
+        # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
+        # cache dirs, or the dirs without the stamp.
+        run: bash ops/ci-runner-env.sh
+      - name: script
+        run: |
+          set -e
+          ART=$(compgen -G 'dist/jack-*-linux-x64.tar.gz' | head -1)
+          echo "release-testkit-gate artifact $ART"
+          python3 --version
+          D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+          test -x "$D/jack" || { echo "the artifact has no executable ./jack"; exit 1; }
+          bash ops/release-testkit-gate.sh --self-test --artifact "$D/jack"
+
+  bench-queue-gate:
+    # GitLab stage `lint`. Needs on the host: bash, python3. No build, no network — the gate
+    # validates the QUEUE, not an arm (see its own header), so this one needs no artifact.
+    if: (needs.changes.outputs.g51 == 'true')
+    runs-on: [self-hosted, linux, ARM64]
+    timeout-minutes: 15
+    needs:
+      - changes
+    env:
+      CACHE_POLICY: "pull"
+      FF_USE_FASTZIP: "true"
+      CACHE_COMPRESSION_LEVEL: "fastest"
+    steps:
+      - name: Check out the change
+        uses: actions/checkout@v4
+      - name: job start stamp + runner cache env
+        run: bash ops/ci-runner-env.sh
+      - name: script
+        run: |
+          set -e
+          bash conformance/ab/bench-queue-711-640/gate.sh
 
   vendor-voice-gate:
     # GitLab stage `build`. Needs on the host: rustup toolchain + cargo, python3, go, docker, curl, sha256sum, tar.
@@ -3456,6 +3537,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3490,6 +3572,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3527,6 +3610,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env
@@ -3574,6 +3658,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env
@@ -3623,6 +3708,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env
@@ -3662,6 +3748,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3703,6 +3790,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3737,6 +3825,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3772,6 +3861,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
+          path: dist
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -3838,7 +3928,17 @@ jobs:
       - name: script
         run: |
           set -e
-          bash ops/ci-gitlab-inputs.sh "publish-route-probe" CI_API_V4_URL CI_PROJECT_ID CI_JOB_TOKEN
+          # #709 follow-up: `--skip`, not the strict default. This repo has NO GitLab repo
+          # variables or secrets yet (0 vars, 0 secrets), so the strict guard killed the job
+          # before the route handling below ever ran — the failure the run actually showed was
+          # `missing CI_API_V4_URL CI_PROJECT_ID CI_JOB_TOKEN`, not a route problem. Standing
+          # down is still SAID OUT LOUD (never a silent green): the skip names the absent inputs
+          # and the job prints that the probe did not run.
+          eval "$(bash ops/ci-gitlab-inputs.sh --skip "publish-route-probe" CI_API_V4_URL CI_PROJECT_ID CI_JOB_TOKEN)"
+          if [ "${JACK_GITLAB_SKIP:-}" = "1" ]; then
+            echo "publish-route-probe SKIPPED: no GitLab API inputs on this repo — the route is UNMEASURED, not passing."
+            exit 0
+          fi
           if [ "${JACK_CI_DIRECT_EGRESS:-}" = "1" ]; then
             # The runner declares a direct route (see `default: before_script`): no proxy at all.
             unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
@@ -3923,7 +4023,12 @@ jobs:
       - name: script
         run: |
           set -e
-          bash ops/ci-gitlab-inputs.sh "gate-verdict" CI_API_V4_URL CI_PROJECT_ID CI_JOB_TOKEN
+          # #709 follow-up: `--skip`, not the strict default. This repo has NO GitLab repo
+          # variables or secrets yet (0 vars, 0 secrets), so the strict guard killed the job
+          # before ANY of it ran — killing the network-free `--self-test` too, which this job can
+          # always do. With `--skip` the self-test still grades the checker and only the API
+          # reads stand down, said out loud below.
+          eval "$(bash ops/ci-gitlab-inputs.sh --skip "gate-verdict" CI_API_V4_URL CI_PROJECT_ID CI_JOB_TOKEN)"
           # This job's INPUT is the GitLab API, so — unlike every other job in this file — it must
           # NOT bypass the egress proxy for $CI_SERVER_HOST. `default: before_script` publishes
           # NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1", which is right for jobs that only
@@ -3948,6 +4053,14 @@ jobs:
           set +e
           python3 ops/gate-verdict.py --self-test
           st=$?
+          if [ "${JACK_GITLAB_SKIP:-}" = "1" ]; then
+            # The two --gate reads are the API half: with no inputs they cannot answer, and an
+            # ERROR verdict from them would red a job whose own checker is fine. The self-test
+            # above still had to pass; report the reads as UNMEASURED rather than passing.
+            echo "gate-verdict: SKIPPED the per-gate reads (no GitLab API inputs) — self-test only, verdicts UNMEASURED, not passing."
+            if [ "$st" -ne 0 ]; then exit 1; fi
+            exit 0
+          fi
           python3 ops/gate-verdict.py --gate surface-coverage-gate
           sc=$?
           python3 ops/gate-verdict.py --gate vendor-voice-gate
