@@ -19159,6 +19159,8 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
         sess.grid_text()
     );
     sess.quit();
+}
+
 /// #790: a reply may not leave TWO empty rows behind it. The block's own trailing newlines are
 /// trimmed before layout, and the one remaining gap is a theme decision — the irc theme separates a
 /// reply with its `[hh:mm] <jack>` header and paints paragraph breaks as indent-only rows, so it
