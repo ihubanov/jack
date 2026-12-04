@@ -303,8 +303,9 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
 ///   serial chain: one reader + four writers takes four rounds (344 s frozen). The three-reader case
 ///   beside it is parallel - one round - and pays; it was slow, not serial, which is what the wait
 ///   row (the other half of #782) shows instead of a bare `Thinking`.
-/// * an **undeclared** row collapses the round to a single row in [`safe_round`], so any batch
-///   holding one declines - the verdict that row already gets at dispatch.
+/// * an **undeclared** ready row collapses the round to a single row in [`safe_round`], so any plan
+///   beside one declines - the verdict that row already gets at dispatch. This is asked over the
+///   whole frontier, not the batch, so an open undeclared `todo-*` row outside the plan is counted.
 ///
 /// A one-row batch does not pay either: §3's collapse rule advances the graph with the worker
 /// inference instead.
@@ -317,9 +318,35 @@ pub fn pays_to_decompose(graph: &Graph, planned: &[String]) -> bool {
     if planned.len() < 2 {
         return false;
     }
-    // One round that drains the whole batch is the only shape worth a pool: any row left over is
+    // One round that drains the plan is the only shape worth a pool: a row left out of it is
     // another blocking wait the main thread could have walked itself.
-    safe_round(graph, planned).len() == planned.len()
+    //
+    // Asked of the FRONTIER, not of the batch alone: `run_ready` hands `safe_round` every ready
+    // row, so a row outside this plan can shrink the round the plan actually gets. Measuring the
+    // batch would clear a plan that dispatch then serialises anyway - and the collapsing row is not
+    // exotic: `TodoWrite` omits `write_set` outright for an item that declared none
+    // (`jack_tools::todo`), so one open undeclared todo row pins `safe_round` to `ready.first()`.
+    let ready = ready_subtasks(graph);
+    let round = safe_round(graph, &ready);
+    if planned.iter().all(|id| round.contains(id)) {
+        return true;
+    }
+    // A row outside the plan that declares nothing pins the round to one row, and it would veto every
+    // plan that has nothing to do with it - `#611`'s arms write `TodoWrite` items without files and
+    // would never decompose again. So an undeclared stray row is not a veto: the plan is then judged
+    // on its own, which is the work it can actually overlap. Every OTHER disagreement still declines,
+    // and that is the one that matters - a frontier writer over a file this plan declares claims the
+    // single writer slot, and dispatch would give the plan one row per call.
+    let stray_undeclared = ready.iter().filter(|id| !planned.contains(id)).any(|id| {
+        graph
+            .node(id)
+            .is_some_and(|n| write_set_of(&n.fields).is_none())
+    });
+    if !stray_undeclared {
+        return false;
+    }
+    let alone = safe_round(graph, planned);
+    planned.iter().all(|id| alone.contains(id))
 }
 
 /// Whether two declared write sets name any file in common.
@@ -1450,6 +1477,51 @@ mod tests {
             &undeclared,
             &ready_subtasks(&undeclared)
         ));
+    }
+
+    /// The gate must ask about the FRONTIER, because that is what dispatch asks about.
+    ///
+    /// `run_ready` runs `safe_round` over every ready row, not over the plan, so a row outside the
+    /// plan can take the round the plan thought it had. A batch-only measurement cannot see that and
+    /// clears a plan dispatch then refuses to overlap. Both directions are pinned below: a stray
+    /// **undeclared** row does not veto (it would veto half of `#611`), and a stray **declared** row
+    /// that collides does, because it holds the single writer slot the plan's own writer needs.
+    #[test]
+    fn a_stray_undeclared_row_does_not_veto_but_a_colliding_one_does() {
+        // Two readers that would share one round perfectly well on their own.
+        let alone = graph_with_write_sets("g", &[("r1", Some(&[][..])), ("r2", Some(&[][..]))]);
+        assert!(
+            pays_to_decompose(&alone, &["r1".to_string(), "r2".to_string()]),
+            "the control: with nothing beside them the pair is one round"
+        );
+
+        // The same plan beside an undeclared row that was already open. It still pays: the stray row
+        // pins dispatch to one row per call, but it is not this plan's fault, and vetoing on it would
+        // stop `#611`'s undeclared `TodoWrite` rows from ever decomposing again. The plan is judged
+        // on its own two rows, which do overlap.
+        let stray = graph_with_write_sets(
+            "g",
+            &[("r1", Some(&[][..])), ("r2", Some(&[][..])), ("u", None)],
+        );
+        assert!(
+            pays_to_decompose(&stray, &["r1".to_string(), "r2".to_string()]),
+            "an unrelated undeclared row must not veto a plan that fits a round by itself"
+        );
+
+        // A stray row that is DECLARED and collides still declines: it takes the one writer slot
+        // the plan's own writer needs, so dispatch really would run one row per call.
+        let collides = graph_with_write_sets(
+            "g",
+            &[
+                ("r1", Some(&[][..])),
+                ("w", Some(&["a.rs"][..])),
+                ("stray", Some(&["a.rs"][..])),
+            ],
+        );
+        assert!(
+            !pays_to_decompose(&collides, &["r1".to_string(), "w".to_string()]),
+            "a frontier writer over the same file wins the only writer slot, so the plan spills"
+        );
     }
 
     /// A reader beside a writer is two rows in ONE round, so the pair pays - the `#611` decomposition
