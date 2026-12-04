@@ -18508,3 +18508,228 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         sess.quit();
     }
 }
+
+// ---------------------------------------------------------------------------
+// #772 §2 — OPEN a background row live, once per kind.
+//
+// The panel listed what was running and could stop it, but nothing let an operator read a job: a
+// shell row said "running" and the output sat in a file nobody opened, and a watch could only be
+// described. `Enter` on the selected row is the missing verb, and the row's kind decides the view
+// — an agent row opens the #387 transcript, a shell or a monitor a tail of the file its producer
+// already writes. The panel closes on the way through, so `esc` always returns to the transcript
+// rather than to a list already chosen from.
+//
+// All three kinds are live at once, in the panel's own order (registry rows in producer order:
+// agent, then shell; monitors appended), so the DOWN ARROW has to walk to the row of each kind
+// before `Enter` — the same selection the stop key reads, never a hard-coded index. Each kind's
+// marker is printed by the job itself and to its OWN file, so a pane showing the marker is
+// proof the view read that row's output rather than a summary of it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
+    let _serial = pty_lock();
+    let home = private_home("772-row-open");
+    const SHELL_MARK: &str = "SHELL_LIVE_772";
+    const MON_MARK: &str = "MONITOR_LIVE_772";
+    const AGENT_MARK: &str = "AGENT_ROW_772";
+    let monitor_input = serde_json::json!({
+        "command": format!("echo {MON_MARK}; sleep 60"),
+        "description": "poll 772",
+        "timeoutSeconds": 120,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            // 1: a background agent — its own row, opened as the #387 transcript.
+            GatewayReply::now(agent_call(
+                "agent-772open",
+                AGENT_MARK,
+                "Run the long command and stay with it.",
+                "child-772open",
+            )),
+            // 2: a background SHELL — a detached job, opened as a tail of its own output file.
+            GatewayReply::now(tool_use_turn_body(
+                "shell-772open",
+                "Bash",
+                &serde_json::json!({
+                    "command": format!("echo {SHELL_MARK}; sleep 300"),
+                    "description": "the long build",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            // 3: an armed watch — opened as a tail too, of the file the poller writes.
+            GatewayReply::now(tool_use_turn_body("mon-772open", "Monitor", &monitor_input)),
+            GatewayReply::now(text_turn_body("All three are running.")),
+        ],
+        children: vec![(
+            "child-772open".to_string(),
+            vec![GatewayReply::now(tool_use_turn_body(
+                "call-772open",
+                "Bash",
+                &serde_json::json!({ "command": "sleep 300" }).to_string(),
+            ))],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "start the build, watch it, and survey in the background",
+    );
+
+    // Squashed: the pty places glyphs with cursor escapes, so literal spaces are layout, not text.
+    let squashed = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    // Is the PANEL painted? Not `backgroundtasks`: the status row says "2 background tasks"
+    // already, so that substring is true before `ctrl+b` is even processed and a `wait_until` on it
+    // returns vacuously. The panel's own close hint (`^b to close`) is painted by it alone.
+    let panel_open = |s: &Session| squashed(s).contains("toclose");
+    // PRECONDITION, not the assertion: the panel has to hold all three rows before `Enter` can
+    // choose between them, or the walk below would measure a shorter list. The agent's label is
+    // the proof that the REGISTRY rows are in, and the watch's count that the relay's are.
+    let stocked = sess.wait_until(|s| {
+        let row: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        row.contains("monitor") && row.contains("background")
+    });
+    assert!(
+        stocked,
+        "precondition failed: the status row never counted both the detached work and the watch, \
+         so the panel would not hold all three rows.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    // The shell's own file must hold its marker BEFORE the tail is opened, so the assertion later
+    // is about the view and not about the job still warming up.
+    // The job's file lives under `<config home>/jobs/<plan>/` (`interactive.rs` builds the
+    // `ShellJobs` seam with `config_home.join("jobs").join(&plan.id)`), so the walk is one
+    // directory deeper than the session's own tree.
+    let shell_log = || -> Option<String> {
+        let mut text = None;
+        for plan in std::fs::read_dir(home.join("jobs")).ok()?.flatten() {
+            for file in std::fs::read_dir(plan.path()).ok()?.flatten() {
+                if file.path().extension().is_some_and(|ext| ext == "log") {
+                    text.get_or_insert_with(String::new);
+                    text.as_mut()
+                        .unwrap()
+                        .push_str(&std::fs::read_to_string(file.path()).unwrap_or_default());
+                }
+            }
+        }
+        text
+    };
+    let wrote = sess.wait_until(|_| shell_log().is_some_and(|text| text.contains(SHELL_MARK)));
+    assert!(
+        wrote,
+        "the background shell never wrote its marker, so its tail would prove nothing:\n{}",
+        sess.grid_text()
+    );
+
+    // (1) THE AGENT ROW — the selected row at index 0. Its view is the transcript.
+    sess.send(&[0x02]);
+    let opened = sess.wait_until(&panel_open);
+    assert!(
+        opened,
+        "`ctrl+b` did not open the background surface while three rows were live (#772):\n{}",
+        sess.grid_text()
+    );
+    let open = sess.grid_text();
+    assert!(
+        open.contains(AGENT_MARK) && open.contains(SHELL_MARK) || open.contains("the long build"),
+        "the open surface does not list the live work, so there is nothing to open (#772):\n{open}"
+    );
+    sess.send(b"\r");
+    let agent_view = sess.wait_until(|s| s.grid_text().contains("agent 1/1"));
+    assert!(
+        agent_view,
+        "`enter` on the selected agent row did not open its transcript (#772 §2):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !panel_open(&sess),
+        "the panel stayed painted under the opened view (#772 §2):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b");
+    let back = sess.wait_until(|s| !s.grid_text().contains("agent 1/1"));
+    assert!(
+        back,
+        "`esc` from an opened row did not return to main (#772 §2):\n{}",
+        sess.grid_text()
+    );
+
+    // (2) THE SHELL ROW — one row down. Its view is a tail of the file it wrote.
+    sess.send(&[0x02]);
+    sess.wait_until(&panel_open);
+    sess.send(b"\x1b[B");
+    sess.send(b"\r");
+    let shell_tail = sess.wait_until(|s| s.grid_text().contains(SHELL_MARK));
+    assert!(
+        shell_tail,
+        "`enter` on a shell row did not tail its output file (#772 §2) — the row is a detached \
+         job whose only readable artefact is that file:\n{}",
+        sess.grid_text()
+    );
+    let header = sess
+        .grid_text()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        header.contains("shell"),
+        "the tail's header does not say which kind of view this is (#772 §2):\n{header}"
+    );
+    assert!(
+        squashed(&sess).contains("esc") || header.contains("main"),
+        "the tail's header does not name the way back (T-50):\n{header}"
+    );
+    sess.send(b"\x1b");
+    let back = sess.wait_until(|s| !s.grid_text().contains(SHELL_MARK));
+    assert!(
+        back,
+        "`esc` from the shell tail did not return to main (#772 §2):\n{}",
+        sess.grid_text()
+    );
+
+    // (3) THE WATCH — one row down (the monitor rows are appended after the registry's). Same tail,
+    // of the poller's own file. The cursor is NOT reset by a reopen: it stayed on the shell row
+    // after step 2, so a further TWO rows down would walk past the watch and wrap onto the agent.
+    sess.send(&[0x02]);
+    sess.wait_until(&panel_open);
+    sess.send(b"\x1b[B");
+    sess.send(b"\r");
+    // The header, not the MARK: a watch's activity column is its command line, which itself holds
+    // `MON_MARK`, so `wait_until(MON_MARK)` on the grid is already true while the panel is up and
+    // would race the `Enter`. The tail's own first row names the kind.
+    let mon_header = |s: &Session| {
+        s.grid_text()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("monitor")
+    };
+    let mon_tail = sess.wait_until(mon_header);
+    assert!(
+        mon_tail,
+        "`enter` on a monitor row did not tail the watch's output (#772 §2) — its header must name \
+         the kind it opened:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains(MON_MARK),
+        "the watch's tail does not show the poller's output (#772 §2):\n{}",
+        sess.grid_text()
+    );
+    witness(&format!("772-open: kinds=agent,shell,monitor"));
+    sess.quit();
+}

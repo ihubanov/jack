@@ -187,6 +187,11 @@ pub struct LiveWatch {
     pub command: String,
     /// Seconds since the watch was armed.
     pub age_secs: u64,
+    /// The file holding this job's complete combined stdout+stderr.
+    ///
+    /// Carried on the live listing since #772: a watch's opened view is a TAIL of that file, so the
+    /// surface needs the path when the row is built rather than only from a later event.
+    pub output_path: PathBuf,
 }
 
 impl LiveWatch {
@@ -1602,6 +1607,7 @@ mod tests {
                     description: job.description,
                     command: job.command,
                     age_secs: 0,
+                    output_path: job.output_path,
                 });
             }
         }
