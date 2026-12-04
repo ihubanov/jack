@@ -26,6 +26,10 @@ jack-hooks = { path = "../jack-hooks" }
 # dep-light crate so jack-tools and jack-core name the SAME types. Stage 2's planner split reads
 # the frontier and the evidence count off it.
 jack-graph = { path = "../jack-graph" }
+# #764 item 5: the poll-loop nudge. `jack-perm` is a LEAF (async-trait/serde/serde_json and
+# nothing of ours), so this edge is acyclic, and the nudge can ask the SAME `refused_rule`
+# matcher the permission floor uses instead of growing a second one that would drift from it.
+jack-perm = { path = "../jack-perm" }
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

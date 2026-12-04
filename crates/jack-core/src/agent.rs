@@ -3034,6 +3034,12 @@ pub struct Agent {
     /// annotate the next prompt's first call with the previous prompt's result. Armed by
     /// [`Self::with_repeat_nudge`] or by its own switch (`JACK_REPEAT_NUDGE`).
     repeat_nudge: crate::repeat_nudge::RepeatNudgeSettings,
+    /// #764 item 5: the poll-loop nudge's switch. `PollNudgeSettings::install_default()` is OFF, so
+    /// a constructed agent behaves exactly as it did before the arm existed. The LATCH is per run
+    /// and lives as a local of [`Self::run_with_inner`], for the same reason the repeat memory is:
+    /// this agent outlives a run, so a latch kept here would nudge once per SESSION. Armed by
+    /// [`Self::with_poll_nudge`] or by its own switch (`JACK_POLL_NUDGE`).
+    poll_nudge: crate::poll_nudge::PollNudgeSettings,
     /// #611 Stage 2: the persisted graph the split reads its frontier from. `None` keeps every
     /// pre-#611 path byte-identical — a graph is optional because Stage 1's production journal is
     /// still being wired, and a planner over no graph must decide nothing rather than invent a
@@ -3439,6 +3445,9 @@ impl Agent {
             // #680 W1: OFF unless the operator armed it (`JACK_REPEAT_NUDGE`). The arm only
             // annotates a repeat, so the default is the control arm — the run that says nothing.
             repeat_nudge: crate::repeat_nudge::RepeatNudgeSettings::from_env(),
+            // #764 item 5: OFF unless the operator armed it (`JACK_POLL_NUDGE`). The arm only
+            // annotates one call, so the default is the control arm.
+            poll_nudge: crate::poll_nudge::PollNudgeSettings::from_env(),
             graph_journal: None,
             graph_execute: None,
             graph_claims: None,
@@ -3687,6 +3696,15 @@ impl Agent {
     #[must_use]
     pub fn with_repeat_nudge(mut self, settings: crate::repeat_nudge::RepeatNudgeSettings) -> Self {
         self.repeat_nudge = settings;
+        self
+    }
+
+    /// #764 item 5: arm the poll-loop nudge, with the same test rationale as
+    /// [`Self::with_repeat_nudge`]: it lets a test arm the arm without mutating the process
+    /// environment, which is what makes the armed path testable at all.
+    #[must_use]
+    pub fn with_poll_nudge(mut self, settings: crate::poll_nudge::PollNudgeSettings) -> Self {
+        self.poll_nudge = settings;
         self
     }
 
@@ -4976,6 +4994,10 @@ impl Agent {
         // prompt's first call with the previous prompt's result. Disarmed it records nothing and
         // every `observe` answers `None`, so an install that sets nothing is byte-identical.
         let mut repeat_tracker = crate::repeat_nudge::RepeatTracker::new(self.repeat_nudge);
+        // #764 item 5: the poll nudge's latch, PER RUN for the same reason the repeat memory is —
+        // once per run, not once per agent lifetime. Disarmed it answers `None` before touching the
+        // matcher, so an install that sets nothing is byte-identical.
+        let mut poll_nudge = crate::poll_nudge::PollNudge::new(self.poll_nudge);
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -6767,6 +6789,20 @@ impl Agent {
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
+                    // #764 item 5: the SOFT half of the poll-loop floor. The HARD half is
+                    // `jack-perm`'s guard, which refuses the loop outright whenever
+                    // `policy.builtin_redirect` is armed (the default). This is the arm for when the
+                    // loop RUNS anyway — the floor disarmed, or a `# jack:allow-shell` exempted
+                    // command — and it is a note, never a block, so it costs the model one line.
+                    //
+                    // A refused call is skipped on purpose: its own denial result already carries
+                    // the same `WatchOutput` redirect, and saying it a second time in the same
+                    // result is one sentence twice. The reason's own prefix is the test, because
+                    // `is_error` is true for every failure and would also silence the arm on a
+                    // loop that merely exited non-zero.
+                    let refused_here = out
+                        .content
+                        .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
                     let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
                     // #680 W1: the repeat nudge. A call whose identity (name + canonical input)
                     // already ran this turn, with no real change since, is ANNOTATED — never
@@ -6792,6 +6828,15 @@ impl Agent {
                             "repeat-nudge: annotated agent={} tool={name} note_chars={}",
                             self.config.agent_id.as_deref().unwrap_or("main"),
                             note.chars().count(),
+                        ));
+                    }
+                    if let Some(note) = poll_nudge.observe(&name, &input, refused_here) {
+                        crate::repeat_nudge::append_note(&mut content, note);
+                        // The witness: armed, the arm is otherwise invisible in the transcript's
+                        // own record of the run.
+                        jack_provider::debug::log(&format!(
+                            "poll-nudge: annotated agent={} tool={name}",
+                            self.config.agent_id.as_deref().unwrap_or("main"),
                         ));
                     }
                     if let Some(obs) = observer {
