@@ -5274,19 +5274,25 @@ impl Agent {
                 // repaints from that while the call is in flight.
                 //
                 // The count is read from the graph itself rather than from the report, because
-                // the report only exists once the wait is over. A failed replay still arms: the
-                // pool then returns at once and the clear is a no-op on a wait that already ended.
-                // The same gate `run_graph_pool` applies before it touches anything (`pool_workers`
-                // above 1 plus all three seams), so a wait is drawn only when a pool will really run.
-                // An arm and an immediate clear would blink a `0 subtasks` row on every unarmed
-                // request.
-                let pooled_ready = crate::graph_workers::pool_workers() > 1
+                // the report only exists once the wait is over. A failed replay answers `0`, so it
+                // belongs in the gate rather than arming a row that names nothing.
+                //
+                // #782 defect: this gate also required `pool_workers() > 1`, on the argument that a
+                // wait should be drawn only where a pool will really run. That is the wrong
+                // question — the wait is about subtask WORK, not about the pool — and it left a bare
+                // `Thinking 14m20s` standing in for a live subtask wait on every lane with the graph
+                // switch off or the width pinned at 1. The three seams stay because nothing can run
+                // without an executor and its store; the frontier count replaces the width check,
+                // and its `> 0` is what stops an unarmed request blinking a `0 subtasks` row
+                // through an arm and an immediate clear.
+                let frontier = self.planner_subtask_count();
+                let pooled_ready = frontier > 0
                     && self.graph_journal.is_some()
                     && self.graph_execute.is_some()
                     && self.graph_claims.is_some();
-                let armed = observer.filter(|_| pooled_ready).inspect(|obs| {
-                    obs.pool_wait_started(self.planner_subtask_count() as usize);
-                });
+                let armed = observer
+                    .filter(|_| pooled_ready)
+                    .inspect(|obs| obs.pool_wait_started(frontier as usize));
                 let pooled = self.run_graph_pool();
                 if let Some(obs) = armed {
                     obs.pool_wait_cleared();
@@ -8863,15 +8869,18 @@ impl Agent {
                 .collect();
             // `to_events` skips rows the graph already holds, so `planned` is exactly the NEW work:
             // the set whose independence decides whether this plan is worth a graph at all.
-            let width = crate::graph_workers::planned_width(
-                &batch,
-                &planned,
-                crate::graph_workers::max_width(),
-            );
-            if width <= 1 {
+            //
+            // The question is ROUND OVERLAP, not width. `planned_width` returns one round's length,
+            // and for a planner-decomposition batch it can only ever be 1 or 2 (every row declares a
+            // set, so every row is a reader or a shared writer, and `safe_round` admits at most one
+            // writer). One lead-in reader therefore read as "parallel, width 2" in front of a
+            // four-writer serial chain; but only READERS share a round and `run_ready` runs ONE round
+            // per call, so that plan was five rounds of waiting with the main thread frozen behind
+            // it. See `pays_to_decompose` for the rule that replaces the width test.
+            if !crate::graph_workers::pays_to_decompose(&batch, &planned) {
                 jack_provider::debug::log(&format!(
-                    "jack-planner: decomposition of {} node(s) runs at width {width} - leaving it to \
-                     the main thread",
+                    "jack-planner: decomposition of {} node(s) is a serial chain - leaving it to the \
+                     main thread",
                     planned.len()
                 ));
                 return None;
@@ -15187,6 +15196,157 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "no steer on a linear frontier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A journal of `subtasks` READY subtasks that each declare an empty write set, so `safe_round`
+    /// admits all of them and the frontier this test asserts on is the number it asked for (an
+    /// undeclared row would serialise the round down to one).
+    fn journal_with_readers(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
+        let journal = jack_graph::Journal::new(dir.join("readers.graph.jsonl"));
+        let node = |id: &str, kind: jack_graph::NodeKind, fields: serde_json::Value| {
+            jack_graph::GraphEvent::Node {
+                id: id.to_string(),
+                kind,
+                ts: 1,
+                fields,
+            }
+        };
+        journal
+            .append(&node(
+                "goal",
+                jack_graph::NodeKind::Goal,
+                serde_json::json!({ "summary": "goal" }),
+            ))
+            .expect("goal");
+        for index in 0..subtasks {
+            let id = format!("s{index}");
+            journal
+                .append(&node(
+                    &id,
+                    jack_graph::NodeKind::Subtask,
+                    serde_json::json!({ "summary": id, "write_set": [] }),
+                ))
+                .expect("subtask");
+            journal
+                .append(&jack_graph::GraphEvent::Edge {
+                    from: "goal".to_string(),
+                    to: id.clone(),
+                    kind: jack_graph::EdgeKind::Spawns,
+                })
+                .expect("edge");
+            journal
+                .append(&jack_graph::GraphEvent::State {
+                    id,
+                    state: jack_graph::NodeState::Running,
+                    ts: 2,
+                })
+                .expect("state");
+        }
+        journal
+    }
+
+    /// #782 P0: the subtask wait is armed by the SUBTASK WORK, not by the pool's width.
+    ///
+    /// The bug the operator reported is a bare `[run: 1 agent] Thinking 14m20s` standing where a
+    /// `waiting on N subtasks` row belonged, twice, while helpers ran. The arm was keyed to
+    /// `graph_workers::pool_workers() > 1`, so every lane with the graph switch off or the width
+    /// pinned at 1 drew nothing at all — although the mechanism behind the gate
+    /// (`pool_wait_started` → `PoolWait` → the renderer) was complete.
+    ///
+    /// This pins the pool gate OFF in both of the ways it can be off (`JACK_GRAPH=0` and
+    /// `JACK_GRAPH_MAX_WORKERS=1`), with a real executor, a real journal and a two-row frontier,
+    /// and requires the wait anyway. It is not a restatement of the condition: with the old
+    /// `pool_workers() > 1` term restored both variables make it false, so the old arm draws no
+    /// `pool started` line and this test fails.
+    ///
+    /// The count is asserted, not merely that something was armed: the row must name the frontier
+    /// the pool would claim, and `2` is that frontier rather than a constant either side could hard
+    /// code.
+    #[tokio::test]
+    async fn a_subtask_wait_is_armed_with_the_pool_gate_off() {
+        // `pool_workers()` reads the process environment and nothing else in this module writes
+        // these two, so they are set for the duration and put back.
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "0");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-782-wait-off-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_readers(2, &dir);
+
+        let execute: crate::graph_workers::GraphExecute =
+            std::sync::Arc::new(|_id: &str, _brief: &str, _writes: Option<Vec<String>>| {
+                crate::graph_workers::SubtaskRun::done("read it", 5)
+            });
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, dir.join("claims"));
+
+        let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let events = observer.0.lock_ok().clone();
+        assert!(
+            events.iter().any(|event| event == "pool started 2"),
+            "a two-row subtask wait must draw the row with the pool gate off, got {events:?}"
+        );
+        // The bracket stays a bracket: the arm is followed by exactly one clear, so the row cannot
+        // be left up after the call returns.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| *event == "pool cleared")
+                .count(),
+            events
+                .iter()
+                .filter(|event| event.starts_with("pool started"))
+                .count(),
+            "every arm is closed by a clear, got {events:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

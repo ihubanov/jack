@@ -361,3 +361,138 @@ async fn a_wide_read_only_plan_is_still_steered() {
     // Nothing sleeps: the loop is driven entirely by the scripted provider.
     let _ = Duration::from_millis(0);
 }
+
+/// **Test 3 — the two REAL batches from the operator's `be749e4c` journal.**
+///
+/// Both cleared the old `width <= 1` gate; the first froze the main thread for 344 s behind
+/// sequential helpers. Summaries and write sets are copied verbatim from the journal, so this arm
+/// fails on exactly the plans that caused the bug rather than on a shape invented for the test.
+///
+/// The verdicts differ, and the difference is the whole point of replacing a width with a round:
+///
+/// * ts 1796342191737 — one reader + four writers. `safe_round` admits every reader and stops at one
+///   writer, so four of the five rows spill past the round. Five rows over four rounds is a serial
+///   chain: it may NOT be steered and must leave no planner-minted node behind.
+/// * ts 1796370276656 — three readers + one writer. All four rows fit ONE round (the readers are
+///   admitted, the lone writer joins them), so it MUST be steered. It cleared the old width gate at
+///   4 and still felt slow, which is why a bare `Thinking` was not enough to judge it: slow is not
+///   serial, and the wait row (item 2) is what shows the difference.
+#[tokio::test]
+async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
+    // Verbatim from the journal, batches in journal order.
+    let first: [(&str, &[&str]); 5] = [
+        (
+            "Inspect the investigation directory, locate today's conversation store and its format, \
+             and report how to filter conversations by date. This is read-only recon to unblock the \
+             stalled subtasks.",
+            &[],
+        ),
+        (
+            "Inventory the two presentations in investigate/client-02Dec2026/: record exact \
+             filenames, hashes, titles, timestamps, and distinctive content snippets to use as sweep \
+             signatures.",
+            &["investigate/client-02Dec2026/target_presentations.md"],
+        ),
+        (
+            "Enumerate today's conversation records, capture IDs/paths/timestamps/message counts, and \
+             write a machine-readable index for the sweep.",
+            &["investigate/client-02Dec2026/today_conversations_index.json"],
+        ),
+        (
+            "Search today's conversations for presentation filenames, hashes, and content \
+             signatures; record raw candidate hits with message locations and surrounding context.",
+            &[
+                "investigate/client-02Dec2026/sweep_conversations.py",
+                "investigate/client-02Dec2026/sweep_raw_hits.md",
+            ],
+        ),
+        (
+            "For each candidate hit, verify KAI generated the presentation via author metadata, tool \
+             calls, and timestamps, then write the final findings.",
+            &[
+                "investigate/client-02Dec2026/kai_authorship_verification.md",
+                "investigate/client-02Dec2026/final_findings.md",
+            ],
+        ),
+    ];
+    // The reopen batch: three readers, then the one writer they still cannot fence.
+    let second: [(&str, &[&str]); 4] = [
+        (
+            "List everything under investigate/client-02Dec2026/, isolate the two presentation \
+             files, and record their exact filenames, titles, formats and metadata. Write nothing.",
+            &[],
+        ),
+        (
+            "Sweep today's conversation and agent transcripts for mentions of either presentation: \
+             exact filename, slugged title, slide/deck talk, or attachment references. Read-only.",
+            &[],
+        ),
+        (
+            "For each raw hit, determine whether the KAI agent is the author of the deck. Output a \
+             per-conversation verdict with evidence citations. Read-only.",
+            &[],
+        ),
+        (
+            "Synthesize the confirmed mapping of each presentation to the KAI-generated \
+             conversations, with ids, timestamps, evidence quotes, and ruled-out false positives.",
+            &["investigate/client-02Dec2026/findings.md"],
+        ),
+    ];
+
+    // `pays` is the round verdict each batch must get: only the first one overflows.
+    for (tag, batch, expected_readers, pays) in [
+        ("first", &first[..], 1usize, false),
+        ("second", &second[..], 3usize, true),
+    ] {
+        let dir = scratch(tag);
+        let journal = branchy_journal(&dir);
+        let nodes: Vec<PlannedNode> = batch
+            .iter()
+            .map(|(summary, files)| PlannedNode {
+                summary: (*summary).to_string(),
+                files: Some(files.iter().map(|file| (*file).to_string()).collect()),
+            })
+            .collect();
+        // Guard the premise: if the reader/writer split ever drifts from the journal, the arm would
+        // be testing a different plan than the one that caused the bug.
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node.files.as_deref() == Some(&[]))
+                .count(),
+            expected_readers,
+            "{tag}: the batch must keep the journal's reader count"
+        );
+        let planner = AlwaysDecomposes::new(nodes);
+        let provider = SharedStub::new(scripted(StubProvider::new(Quirks::VANILLA)));
+        let agent = armed(provider.clone(), journal.clone(), Arc::clone(&planner));
+
+        let result = agent
+            .run(vec![user("do the investigation")])
+            .await
+            .expect("the turn must not error");
+
+        assert!(
+            planner.spent() > 0,
+            "{tag}: the planner must have been asked — this is not a never-consulted pass"
+        );
+        assert_eq!(
+            steers_sent(&provider),
+            usize::from(pays),
+            "{tag}: a one-round batch must be steered, a spilling one must not; got:\n{:#?}",
+            provider.requests()
+        );
+        // The node count is the same signal on disk: a declined plan is not journaled at all, so no
+        // pool, no claims and no child agents are minted for work one thread would do in order.
+        assert_eq!(
+            planned_nodes(&journal),
+            if pays { batch.len() } else { 0 },
+            "{tag}: the journal must agree with the verdict"
+        );
+        assert_eq!(
+            result.outcome,
+            jack_core::TurnOutcome::EndTurn,
+            "{tag}: the run must still finish"
+        );
+    }
+}

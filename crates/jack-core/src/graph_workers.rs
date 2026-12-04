@@ -279,6 +279,49 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
     round
 }
 
+/// Whether a batch pays to decompose: can the scheduler drain ALL of it in ONE round? (#782)
+///
+/// [`planned_width`] answers a neighbouring question, and answering it was the bug. Its number is
+/// one round's LENGTH - `safe_round` admits every reader plus at most one shared writer, so **adding
+/// writers never raises it**. One lead-in reader therefore made any serial chain report width 2, and
+/// the gate read "width 2" as "parallel". It is not: [`run_ready`] runs ONE round per blocking call,
+/// so a batch of `n` rows over `k` rounds is `k` sequential waits with the main thread frozen behind
+/// them, and a width of 2 under five rows hides three of them. The size of the PLAN and the size of
+/// its ROUND is exactly the gap the width could not express.
+///
+/// So the gate asks the reopen note's question - *do the rows share a round?* - of the scheduler
+/// rather than re-deriving the answer: [`safe_round`] is run over the batch and compared with the
+/// batch length, so this rule and the dispatcher cannot drift apart. Reading that back:
+///
+/// * **two or more readers**, or any number of **`isolation: "worktree"` writers** (#397), all land
+///   in the round and pay.
+/// * **a reader beside a shared-checkout writer** lands in the round too - one writer per round -
+///   and pays, because the main thread waits a single round for both. The first cut of this rule
+///   declined on the mere PRESENCE of a shared writer and so refused the one-reader-one-writer pair
+///   `#611` pins, which the scheduler really does run concurrently.
+/// * **two or more shared-checkout writers** overflow the round and decline. That is the operator's
+///   serial chain: one reader + four writers takes four rounds (344 s frozen). The three-reader case
+///   beside it is parallel - one round - and pays; it was slow, not serial, which is what the wait
+///   row (the other half of #782) shows instead of a bare `Thinking`.
+/// * an **undeclared** row collapses the round to a single row in [`safe_round`], so any batch
+///   holding one declines - the verdict that row already gets at dispatch.
+///
+/// A one-row batch does not pay either: §3's collapse rule advances the graph with the worker
+/// inference instead.
+///
+/// Ids the graph no longer holds are skipped by [`safe_round`], so a stale or partial list is still
+/// answerable.
+#[must_use]
+pub fn pays_to_decompose(graph: &Graph, planned: &[String]) -> bool {
+    // A single row is a serial chain of length one; §3's collapse rule owns that case.
+    if planned.len() < 2 {
+        return false;
+    }
+    // One round that drains the whole batch is the only shape worth a pool: any row left over is
+    // another blocking wait the main thread could have walked itself.
+    safe_round(graph, planned).len() == planned.len()
+}
+
 /// Whether two declared write sets name any file in common.
 fn sets_overlap(
     a: &std::collections::BTreeSet<String>,
@@ -1349,6 +1392,127 @@ mod tests {
             round.contains(&"w3".to_string()),
             "a disjoint isolated writer is unaffected: {round:?}"
         );
+    }
+
+    /// #782: the gate asks whether the batch fits ONE round, not the width `safe_round` returns. The
+    /// width is one round's LENGTH and never exceeds 2 on these orders (every row declares a set, so
+    /// every row is a reader or a shared writer), so a single lead-in reader made a five-round serial
+    /// chain read as "parallel, width 2".
+    ///
+    /// The operator's first REAL batch is pinned below at its journal shape, because it is the plan
+    /// that froze the main thread for 344 s. The second one (three readers + one writer) is here too,
+    /// with the opposite verdict: it is one round, so it pays, and it was slow rather than serial.
+    #[test]
+    fn a_serial_chain_does_not_pay_but_one_round_does() {
+        // Two readers: two rows that genuinely share one round. The control case.
+        let readers = graph_with_write_sets("g", &[("r1", Some(&[][..])), ("r2", Some(&[][..]))]);
+        assert!(pays_to_decompose(&readers, &ready_subtasks(&readers)));
+
+        // One reader alone overlaps nothing.
+        let lone = graph_with_write_sets("g", &[("r1", Some(&[][..]))]);
+        assert!(!pays_to_decompose(&lone, &ready_subtasks(&lone)));
+
+        // The two REAL batches, at their journal shape. The first is one reader + four writers:
+        // `safe_round` stops at one shared writer, so four rows spill past the round and it declines.
+        // It cleared the old width gate at 2 regardless - the 344 s freeze is this case.
+        let first = graph_with_write_sets(
+            "g",
+            &[
+                ("r", Some(&[][..])),
+                ("w1", Some(&["a.rs"][..])),
+                ("w2", Some(&["b.rs"][..])),
+                ("w3", Some(&["c.rs"][..])),
+                ("w4", Some(&["d.rs"][..])),
+            ],
+        );
+        assert!(!pays_to_decompose(&first, &ready_subtasks(&first)));
+
+        // The second REAL batch: three readers + one writer. Every row still fits the ONE round -
+        // the readers are all admitted and a lone shared writer joins them - so it pays. Old width 4,
+        // and one round is exactly the width, which is the case the width got right by accident.
+        let second = graph_with_write_sets(
+            "g",
+            &[
+                ("r1", Some(&[][..])),
+                ("r2", Some(&[][..])),
+                ("r3", Some(&[][..])),
+                ("w", Some(&["findings.md"][..])),
+            ],
+        );
+        assert!(pays_to_decompose(&second, &ready_subtasks(&second)));
+
+        // An undeclared row collapses the round however many readers surround it.
+        let undeclared = graph_with_write_sets(
+            "g",
+            &[("r1", Some(&[][..])), ("r2", Some(&[][..])), ("u", None)],
+        );
+        assert!(!pays_to_decompose(
+            &undeclared,
+            &ready_subtasks(&undeclared)
+        ));
+    }
+
+    /// A reader beside a writer is two rows in ONE round, so the pair pays - the `#611` decomposition
+    /// shape, and the arm the first cut of this rule got wrong by refusing a shared writer outright.
+    /// A worktree writer additionally survives a second writer beside it; a shared one does not,
+    /// because `safe_round` admits only one per round and the third row would spill.
+    #[test]
+    fn a_reader_beside_one_writer_pays_but_two_shared_writers_do_not() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, fields)) in [
+            ("r", json!({ "write_set": [] })),
+            (
+                "w",
+                json!({ "write_set": ["a.rs"], "isolation": "worktree" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields,
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        assert!(
+            pays_to_decompose(&graph, &ready_subtasks(&graph)),
+            "a reader beside an isolated writer are two rows in one round"
+        );
+
+        // Same shape, shared writer: still ONE round, so the pair still pays.
+        let shared =
+            graph_with_write_sets("g", &[("r", Some(&[][..])), ("w", Some(&["a.rs"][..]))]);
+        assert!(pays_to_decompose(&shared, &ready_subtasks(&shared)));
+
+        // Two shared writers beside the reader spill the round (one writer per round), and decline.
+        let two = graph_with_write_sets(
+            "g",
+            &[
+                ("r", Some(&[][..])),
+                ("w1", Some(&["a.rs"][..])),
+                ("w2", Some(&["b.rs"][..])),
+            ],
+        );
+        assert!(!pays_to_decompose(&two, &ready_subtasks(&two)));
     }
 
     /// #655: a subtree declaration covers the files under it, so `dir/**` and `dir/x.rs` are the
