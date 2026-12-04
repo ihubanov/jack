@@ -1460,8 +1460,14 @@ mod tests {
     /// obvious reading — start the watcher with `run_in_background` — was silent by construction: a
     /// background shell reports once, at exit, and a poll loop reports nothing until it finishes.
     /// That is exactly what happened on J2 (`ops/ci-watch.py` as shell-5, EARLY-RED printed, lead
-    /// idle). The gate names BOTH halves: `Monitor` for the wake, and the exit-only limit that makes
-    /// the bare shell the wrong choice for a watch.
+    /// idle).
+    ///
+    /// #764 splits the old one-tool rule in two, because `Monitor` was being asked to do a job it is
+    /// bad at: a wait whose evidence is the output's own WORDS. The arm now makes that a judgement,
+    /// so the gate pins it in BOTH directions — `WatchOutput` for a wait on output, `Monitor` for
+    /// everything else — and still nails the exit-only limit that rules out the bare background
+    /// shell. Each assert carries the failure the phrase exists to prevent, so a reflow that keeps
+    /// the behaviour is free and a reflow that drops one is not.
     #[test]
     fn the_keep_watching_arm_names_a_mechanism_that_can_wake_the_turn() {
         let flat = SPEC_OPERATING_DISCIPLINE
@@ -1469,17 +1475,37 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_lowercase();
+        // The discrimination itself: without it the lead has one fixed default again.
         assert!(
-            flat.contains("a watch must be a `monitor`, not a background shell"),
-            "the keep-watching arm must send a watch to the Monitor tool: {flat}"
+            flat.contains("pick the watcher by what the evidence is"),
+            "the arm must make the watcher a judgement, not a fixed default: {flat}"
+        );
+        // ...and both arms, so neither side of it can be lost.
+        assert!(
+            flat.contains("if what you are waiting on is output")
+                && flat.contains("use `watchoutput`"),
+            "the arm must send a wait on OUTPUT to WatchOutput (#764): {flat}"
         );
         assert!(
-            flat.contains("wakes you on each window of output")
-                && flat.contains("notifies you once, at exit"),
-            "the arm must say WHY a background shell cannot serve as a watcher: {flat}"
+            flat.contains("stays a `monitor`"),
+            "the arm must keep Monitor for a wait with no output to read: {flat}"
+        );
+        // Why the discrimination exists: the wording problem that made a grep the default.
+        assert!(
+            flat.contains("do not have to predict the failure wording"),
+            "the arm must say WHY a wait on output is judged rather than grepped: {flat}"
+        );
+        // The mechanism each tool promises, and the exit-only limit that rules out the shell.
+        assert!(
+            flat.contains("wakes you only on"),
+            "the arm must state what a watch wakes on: {flat}"
         );
         assert!(
-            flat.contains("arm the `monitor`, or say you are stopping"),
+            flat.contains("notifies you once, at exit"),
+            "the arm must keep the exit-only limit that rules out a bare background shell: {flat}"
+        );
+        assert!(
+            flat.contains("arm the right watcher, or say you are stopping"),
             "the arm must keep offering the honest stop as the alternative: {flat}"
         );
     }
