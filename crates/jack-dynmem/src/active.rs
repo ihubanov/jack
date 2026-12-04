@@ -79,6 +79,10 @@ pub struct ShadowPin {
     pub turn: u64,
     /// The last turn the pin's topic was cued at.
     pub touched: u64,
+    /// #789: whether the pin has been read (and so renders as a compact reference). `default` so a
+    /// record written before the field still deserialises.
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 
 impl ShadowPin {
@@ -95,6 +99,7 @@ impl ShadowPin {
             },
             turn: pin.turn,
             touched: pin.touched,
+            acknowledged: pin.acknowledged,
         }
     }
 }
@@ -361,6 +366,7 @@ mod tests {
                 text: "ship the shadow".into(),
                 topic: "shadow".into(),
                 kind: ShadowKind::Objective,
+                acknowledged: false,
                 turn,
                 touched: turn,
             }],
@@ -554,6 +560,7 @@ mod tests {
             text: "x".repeat(DONE_TEXT_CAP + 10),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
         };

@@ -284,6 +284,7 @@ mod tests {
             text: text.to_string(),
             topic: text.to_lowercase(),
             kind,
+            acknowledged: false,
             turn,
             touched: turn,
         }

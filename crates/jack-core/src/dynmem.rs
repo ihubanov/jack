@@ -1992,6 +1992,7 @@ mod tests {
             text: PIN.into(),
             topic: "widget".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
         };

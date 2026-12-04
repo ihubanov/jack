@@ -10802,8 +10802,11 @@ impl Agent {
                 .into_iter()
                 .filter(|item| !prefix_ids.contains(&item.id))
                 // Exact equality on the trimmed text, never a substring test: a recall hit that
-                // merely mentions an earlier turn is genuinely new information.
-                .filter(|item| !verbatim.contains(item.text.trim()))
+                // merely mentions an earlier turn is genuinely new information. #789 adds the
+                // acknowledged-pin leg — a pin that carries `PIN_ACK_MARKER` differs from its source
+                // turn by the marker alone, so equality would re-inject it beside the very turn it
+                // repeats (see `jack_dynmem::already_live`).
+                .filter(|item| !jack_dynmem::already_live(&item.text, &verbatim))
                 .collect();
             if !delta.is_empty() {
                 let ids: Vec<&str> = delta.iter().map(|item| item.id.as_str()).collect();
@@ -11591,6 +11594,17 @@ impl Agent {
         // The tier's own rule decides: majority coverage of the pin's content tokens AND a
         // completion signal, so a "now checking X" progress reply keeps the objective live.
         let retired = state.lock_ok().retire_evidenced(&[reply.to_string()]);
+        // #789: the reply has now been produced AFTER these pins, so the model has read them. From
+        // here they render as a compact acknowledgement-free reference instead of the verbatim ask
+        // it kept answering again on every request. Marking sits beside the retire (not inside it)
+        // because the two are independent: a delivered pin moves to the done ledger, an undelivered
+        // one stays live but stops reading as a fresh message.
+        let acknowledged = state.lock_ok().acknowledge_all();
+        if acknowledged > 0 {
+            jack_provider::debug::log(&format!(
+                "jack-thread: acknowledged sid={session} n={acknowledged}"
+            ));
+        }
         if !retired.is_empty() {
             let ids: Vec<&str> = retired.iter().map(|p| p.id.as_str()).collect();
             jack_provider::debug::log(&format!(
@@ -29240,6 +29254,7 @@ mod tests {
             text: text.into(),
             topic: topic.into(),
             kind: jack_dynmem::PinKind::Objective,
+            acknowledged: false,
             turn,
             touched: turn,
         }

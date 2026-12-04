@@ -65,6 +65,7 @@ impl DoneRecord {
             text: self.text.clone(),
             topic: String::new(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 0,
             touched: 0,
         }
@@ -183,6 +184,7 @@ mod tests {
             text: text.into(),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
         }
