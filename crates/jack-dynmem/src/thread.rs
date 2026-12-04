@@ -1055,12 +1055,7 @@ fn acknowledged_refs(pins: &[&Pin]) -> Option<RecalledItem> {
     ranked.sort_by_key(|p| p.turn);
     let body = ranked
         .iter()
-        .map(|p| {
-            format!(
-                "- {}",
-                crate::groups::head_line(&p.text, PIN_ACK_WIDTH)
-            )
-        })
+        .map(|p| format!("- {}", crate::groups::head_line(&p.text, PIN_ACK_WIDTH)))
         .collect::<Vec<_>>()
         .join("\n");
     Some(RecalledItem {
@@ -1106,9 +1101,11 @@ pub fn already_live(item_text: &str, verbatim: &std::collections::BTreeSet<Strin
     if lines.is_empty() {
         return false;
     }
-    lines
-        .iter()
-        .all(|line| verbatim.iter().any(|v| collapse(v).starts_with(&collapse(line))))
+    lines.iter().all(|line| {
+        verbatim
+            .iter()
+            .any(|v| collapse(v).starts_with(&collapse(line)))
+    })
 }
 
 /// Rank the pins for injection: **most cue-relevant first, then newest first**. This anchors the
@@ -2137,7 +2134,10 @@ mod tests {
     fn the_acknowledged_reference_keeps_the_decisions_and_the_state_marker() {
         let body = pin_body(&Pin {
             acknowledged: true,
-            ..pin("t1", "two calls: the plugin goes under kai-v2-app, and the runner stays")
+            ..pin(
+                "t1",
+                "two calls: the plugin goes under kai-v2-app, and the runner stays",
+            )
         });
         assert!(body.starts_with(PIN_ACK_MARKER), "state-marked: {body}");
         assert!(body.contains("kai-v2-app"), "the decision survives: {body}");
@@ -2177,8 +2177,14 @@ mod tests {
         });
         let present: std::collections::BTreeSet<String> = [turn.to_string()].into();
         let folded = std::collections::BTreeSet::new();
-        assert!(already_live(&item, &present), "suppressed while the turn rides");
-        assert!(!already_live(&item, &folded), "injected once the fold evicts it");
+        assert!(
+            already_live(&item, &present),
+            "suppressed while the turn rides"
+        );
+        assert!(
+            !already_live(&item, &folded),
+            "injected once the fold evicts it"
+        );
         // The plain exact-text rule is unchanged for every other item.
         assert!(already_live(turn, &present));
         assert!(!already_live("something else entirely", &present));
@@ -2207,8 +2213,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(item.id, "thread://acknowledged");
-        let both: std::collections::BTreeSet<String> =
-            [a.to_string(), b.to_string()].into();
+        let both: std::collections::BTreeSet<String> = [a.to_string(), b.to_string()].into();
         let only_a: std::collections::BTreeSet<String> = [a.to_string()].into();
         assert!(already_live(&item.text, &both), "both lines still ride");
         assert!(

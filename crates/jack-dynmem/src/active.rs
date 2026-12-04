@@ -85,7 +85,6 @@ pub struct ShadowPin {
     pub acknowledged: bool,
 }
 
-
 impl ShadowPin {
     /// Project a live [`Pin`] into its serialised shadow form (the verbatim text capped).
     #[must_use]
@@ -104,7 +103,6 @@ impl ShadowPin {
         }
     }
 }
-
 
 /// The serialised form of [`PinKind`] (`"objective"` / `"referent"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
