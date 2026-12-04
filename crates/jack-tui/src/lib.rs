@@ -82,7 +82,62 @@ pub use question_dialog::{
 };
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use session_picker::{SessionChoice, SessionPicker, SessionRow};
-pub use status::{effort_status_token, header_line};
+pub use status::{effort_status_token, header_line, POOL_WAIT_VERB};
+
+/// #782: the pool the main thread is blocked on, shared by `Arc` between the turn loop and the
+/// renderer.
+///
+/// The pool blocks the turn thread INSIDE one call, so there is no point between arming and return
+/// at which an event could be carried: a pushed event would be delivered after the wait was over.
+/// These are the numbers the row needs, read live by the ticker, in one atomic struct so a frame
+/// never mixes the counts of two different waits.
+///
+/// `subtasks` is the frontier the pool was handed and `tools` the pooled children's own call count
+/// — both observed, never estimated. `started` is the wait's clock, so the row can draw the elapsed
+/// figure the operator actually wants; it is `None` when nothing is being waited on.
+#[derive(Debug, Default)]
+pub struct PoolWait {
+    /// How many subtasks the pool is working through. `0` with `started: Some(_)` is still a wait.
+    pub subtasks: std::sync::atomic::AtomicUsize,
+    /// Tool calls the pooled subtasks have made since the wait began.
+    pub tools: std::sync::atomic::AtomicUsize,
+    /// When the wait began, or `None` when no pool is running.
+    pub started: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl PoolWait {
+    /// Arm the wait for `subtasks` rows: counts reset, clock starts, tool total zero.
+    pub fn arm(&self, subtasks: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.subtasks.store(subtasks, Relaxed);
+        self.tools.store(0, Relaxed);
+        *self.started.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// Count one more tool call from a pooled subtask.
+    pub fn bump_tool(&self) {
+        self.tools
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// End the wait. A late bump after this changes nothing, because `started` is what gates the
+    /// row — the counts are only read while it is `Some`.
+    pub fn clear(&self) {
+        *self.started.lock().unwrap() = None;
+    }
+
+    /// `(subtasks, tools, elapsed)` while a wait is running, else `None`.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<(usize, usize, std::time::Duration)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let started = (*self.started.lock().unwrap())?;
+        Some((
+            self.subtasks.load(Relaxed),
+            self.tools.load(Relaxed),
+            started.elapsed(),
+        ))
+    }
+}
 pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};

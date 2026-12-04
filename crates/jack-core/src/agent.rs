@@ -459,6 +459,15 @@ pub trait TurnObserver: Send + Sync {
     /// no-op.
     fn notice(&self, _text: &str) {}
 
+    /// #782 (COST, item 2): the pool is about to block the turn thread on `subtasks` open rows.
+    /// Sent immediately before the pool call, so the renderer can say what the main thread is
+    /// waiting on and how long for — the pool emits nothing until it returns, so a live row would
+    /// otherwise freeze for the whole round. Paired with [`Self::pool_wait_cleared`]. Defaulted to
+    /// a no-op.
+    fn pool_wait_started(&self, _subtasks: usize) {}
+    /// #782: the pool returned, so the wait is over. Defaulted to a no-op.
+    fn pool_wait_cleared(&self) {}
+
     /// #515 gap 1: the turn's reply was **already streamed to the renderer** and is now being
     /// discarded, so the renderer must take it back off the screen. `cause` is a short phrase for
     /// the marker row (`wrong language`).
@@ -5211,7 +5220,31 @@ impl Agent {
             // so this is a plain read on the hot path: while the latch holds, no new subtask is
             // spawned and the parent's own step is the only thing that can make progress.
             if !replan.is_stalled() {
-                if let Some(report) = self.run_graph_pool() {
+                // #782 (COST, item 2): the pool BLOCKS this thread for the whole round and emits
+                // nothing while it runs, so the row would read as a frozen `Thinking…` — the very
+                // thing the operator froze behind for 15-75 minutes. Arm the wait with the
+                // frontier's size just before blocking and clear it on the way out; the ticker
+                // repaints from that while the call is in flight.
+                //
+                // The count is read from the graph itself rather than from the report, because
+                // the report only exists once the wait is over. A failed replay still arms: the
+                // pool then returns at once and the clear is a no-op on a wait that already ended.
+                // The same gate `run_graph_pool` applies before it touches anything (`pool_workers`
+                // above 1 plus all three seams), so a wait is drawn only when a pool will really run.
+                // An arm and an immediate clear would blink a `0 subtasks` row on every unarmed
+                // request.
+                let pooled_ready = crate::graph_workers::pool_workers() > 1
+                    && self.graph_journal.is_some()
+                    && self.graph_execute.is_some()
+                    && self.graph_claims.is_some();
+                let armed = observer.filter(|_| pooled_ready).inspect(|obs| {
+                    obs.pool_wait_started(self.planner_subtask_count() as usize);
+                });
+                let pooled = self.run_graph_pool();
+                if let Some(obs) = armed {
+                    obs.pool_wait_cleared();
+                }
+                if let Some(report) = pooled {
                     if report.pending > 0 || report.exhausted > 0 {
                         if let Some(obs) = observer {
                             obs.notice(&format!(
@@ -8514,7 +8547,12 @@ impl Agent {
         let Ok(graph) = journal.replay() else {
             return 0;
         };
-        u32::try_from(crate::graph_workers::ready_subtasks(&graph).len()).unwrap_or(u32::MAX)
+        // #782: the FRONTIER the pool would actually claim, not every un-finished subtask. The wider
+        // set already excludes `Done`/`Exhausted`, but not a `todo-*` row that `TodoWrite` simply
+        // made `running` — the pool never claims those, so counting them would make the wait row
+        // name rows nothing is working on.
+        let ready = crate::graph_workers::ready_subtasks(&graph);
+        u32::try_from(crate::graph_workers::safe_round(&graph, &ready).len()).unwrap_or(u32::MAX)
     }
 
     /// #611 Stage 2: the one planner inference the loop may spend at this point in the turn.
@@ -8673,6 +8711,46 @@ impl Agent {
             // spawn's grounding exists before its edge is checked.
             let mut batch = (*graph).clone();
             if batch.apply_batch(&events).is_err() {
+                return None;
+            }
+            // #782 (COST, item 1): decompose only when it PAYS. A plan whose rows can only ever run
+            // one round at a time is a serial chain - the main thread would do it step by step
+            // anyway, so minting it as subtasks adds a pool, a claim store, child agents and a wait
+            // for the same order of work. This is the operator's "edit a file, then run a script"
+            // (note 41559): two writers, and `safe_round`'s one-writer-per-round rule makes them
+            // width 1 however independently they were declared.
+            //
+            // The measurement is the SCHEDULER's own, not a proxy for it: `planned_width` is what
+            // the pool would actually dispatch, read off the applied batch so the verdict is about
+            // the plan as it would really run. Declining here is `None`, exactly as for an
+            // unparseable reply - the inference was spent, and the main thread carries on with the
+            // work itself instead of handing it to a pool that could not overlap it.
+            //
+            // Checked BEFORE the journal append, or a declined plan would already be written.
+            let planned: Vec<String> = events
+                .iter()
+                .filter_map(|event| match event {
+                    jack_graph::GraphEvent::Node {
+                        id,
+                        kind: jack_graph::NodeKind::Subtask,
+                        ..
+                    } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            // `to_events` skips rows the graph already holds, so `planned` is exactly the NEW work:
+            // the set whose independence decides whether this plan is worth a graph at all.
+            let width = crate::graph_workers::planned_width(
+                &batch,
+                &planned,
+                crate::graph_workers::max_width(),
+            );
+            if width <= 1 {
+                jack_provider::debug::log(&format!(
+                    "jack-planner: decomposition of {} node(s) runs at width {width} - leaving it to \
+                     the main thread",
+                    planned.len()
+                ));
                 return None;
             }
             for event in &events {
@@ -20847,6 +20925,13 @@ mod tests {
         }
         fn notice(&self, text: &str) {
             self.0.lock_ok().push(text.to_string());
+        }
+
+        fn pool_wait_started(&self, subtasks: usize) {
+            self.0.lock_ok().push(format!("pool started {subtasks}"));
+        }
+        fn pool_wait_cleared(&self) {
+            self.0.lock_ok().push("pool cleared".to_string());
         }
     }
 
