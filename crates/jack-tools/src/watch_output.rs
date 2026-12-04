@@ -2107,6 +2107,18 @@ mod tests {
     }
 
     #[test]
+    fn the_watcher_cap_reads_a_setting_and_never_closes_on_a_typo() {
+        assert_eq!(max_watchers_from_value(None), DEFAULT_MAX_WATCHERS, "unset");
+        assert_eq!(max_watchers_from_value(Some("  4  ")), 4, "trimmed");
+        assert_eq!(max_watchers_from_value(Some("0")), DEFAULT_MAX_WATCHERS, "zero");
+        assert_eq!(
+            max_watchers_from_value(Some("lots")),
+            DEFAULT_MAX_WATCHERS,
+            "unparseable"
+        );
+    }
+
+    #[test]
     fn rotation_is_detected_and_reread_from_the_start() {
         let dir = std::env::temp_dir().join(format!("jack-watch-rot-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
