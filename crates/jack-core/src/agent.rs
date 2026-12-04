@@ -11789,7 +11789,7 @@ impl Agent {
         //
         // The empty log is the whole condition, not the turn's own calls: `used` is the run's log,
         // so a run that called a tool at any point has something to cite and keeps the gate exactly
-        // as it was. The reply half is [`narration::is_conversational_reply`], which answers "no"
+        // as it was. The reply half is [`crate::narration::is_conversational_reply`], which answers "no"
         // on every doubt. Its own arm in the emitted reason keeps a SKIPPED gate distinguishable
         // from one that looked and passed, as the three arms above do.
         if used.is_empty()
