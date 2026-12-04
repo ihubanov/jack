@@ -85,7 +85,9 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    /// Whether this row lost to another layer's copy — the marker the text form prints.
+    /// Whether this row lost to another layer's copy. Only the tests ask the yes/no question —
+    /// `listing_row` needs the winner's NAME, so it reads `shadowed_by` directly.
+    #[cfg(test)]
     #[must_use]
     fn is_shadowed(&self) -> bool {
         self.shadowed_by.is_some()
@@ -171,7 +173,9 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             shadowed_by: None,
             // The registered definition's `when_to_use` is the same sentence the agent-type
             // reminder sends, so the listing and the model's roster describe a type the same way.
-            description: first_line(&jack_core::subagent_definition(Some(name)).when_to_use),
+            // `when_to_use` is `&'static str`, so the borrow of it is needless even though the
+            // definition itself is a temporary.
+            description: first_line(jack_core::subagent_definition(Some(name)).when_to_use),
         })
         .collect();
     for def in crate::plugin_cmd::plugin_agent_definitions(plugin_dirs) {
