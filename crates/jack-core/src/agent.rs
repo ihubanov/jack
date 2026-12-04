@@ -11782,6 +11782,27 @@ impl Agent {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
         }
+        // #800: a **conversational** turn — nothing was called and the reply claims nothing about
+        // the world — has nothing for the gate to check. `hi, just reply ok` / `ok` would otherwise
+        // be refused for citing no call, and the correction turn costs a model call to be told to
+        // show a command that was never run (#787: the loop "eating my youth").
+        //
+        // The empty log is the whole condition, not the turn's own calls: `used` is the run's log,
+        // so a run that called a tool at any point has something to cite and keeps the gate exactly
+        // as it was. The reply half is [`narration::is_conversational_reply`], which answers "no".
+        // on every doubt. Its own arm in the emitted reason keeps a SKIPPED gate distinguishable
+        // from one that looked and passed, as the two arms above do.
+        if used.is_empty()
+            && crate::narration::is_conversational_reply(&self.last_assistant_text(messages))
+        {
+            emit(
+                "-",
+                "skipped",
+                None,
+                "conversational turn: no work tool used and no claim about the world",
+            );
+            return None;
+        }
         // #659: from here the gate genuinely LOOKS at the turn, so this is where one evaluation
         // starts counting. It deliberately sits after both skip arms: a hand-off turn and a pre-gate
         // skip are decisions the gate recorded without evaluating anything, and counting them would
