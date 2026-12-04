@@ -38,8 +38,6 @@ feature-live-transport jack-tui
 feature-mcp-remote jack-tools
 feature-tui jack-config
 feature-tui jack-context
-feature-tui jack-core
-feature-tui jack-dynmem
 feature-tui jack-herdr
 feature-tui jack-hooks
 feature-tui jack-mcp
