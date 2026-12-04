@@ -4090,7 +4090,11 @@ async fn prepare(
     // into `Agent::new` on the next statement and `with_route` runs after it. Armed only when the
     // switch resolved ON, so an off run keeps the judge `None` and the candidate list empty.
     let route_enforce = route_settings.enforce;
-    let route_candidates = if route_enforce { route_candidates } else { Vec::new() };
+    let route_candidates = if route_enforce {
+        route_candidates
+    } else {
+        Vec::new()
+    };
     let route_judge = route_enforce.then(|| judges.transport());
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),

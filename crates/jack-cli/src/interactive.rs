@@ -2471,7 +2471,11 @@ pub async fn run_interactive(
     // #794: routing travels as LOCALS, not through `AgentConfig` — `agent_config` is moved into
     // `Agent::new` below and `with_route` runs after it. Armed only when the switch resolved ON.
     let route_enforce = route_settings.enforce;
-    let route_candidates = if route_enforce { route_candidates } else { Vec::new() };
+    let route_candidates = if route_enforce {
+        route_candidates
+    } else {
+        Vec::new()
+    };
     let route_judge = route_enforce.then(|| judges.transport());
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),

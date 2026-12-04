@@ -366,8 +366,11 @@ impl<'a> Router<'a> {
         let candidates = match self.state.cached_vectors() {
             Some(vectors) => vectors,
             None => {
-                let texts: Vec<String> =
-                    self.candidates.iter().map(RouteCandidate::embed_text).collect();
+                let texts: Vec<String> = self
+                    .candidates
+                    .iter()
+                    .map(RouteCandidate::embed_text)
+                    .collect();
                 let vectors = jack_dynmem::embed_texts(&texts, &cfg).await?;
                 if vectors.len() != texts.len() {
                     return None;
@@ -456,7 +459,11 @@ impl<'a> Router<'a> {
 /// 4). `None` when the guard does not apply: not armed, no skill routed, already spoken, or a
 /// command carrying the #778 escape marker.
 #[must_use]
-pub fn should_guard(route: Option<&Route>, tool: &str, input: &serde_json::Value) -> Option<String> {
+pub fn should_guard(
+    route: Option<&Route>,
+    tool: &str,
+    input: &serde_json::Value,
+) -> Option<String> {
     // Only a routed SKILL is guarded: an agent route hands over a brief, not executable code.
     if route?.candidate.kind != RouteKind::Skill {
         return None;
@@ -518,14 +525,17 @@ mod tests {
     fn ranking_is_best_first_floored_and_capped() {
         let query = [1.0f32, 0.0];
         let mut vectors: Vec<Vec<f32>> = vec![
-            vec![1.0, 0.0],  // 1.0
-            vec![0.0, 1.0],  // 0.0 — under the floor
-            vec![0.9, 0.1],  // high
-            vec![0.5, 0.5],  // middling
+            vec![1.0, 0.0], // 1.0
+            vec![0.0, 1.0], // 0.0 — under the floor
+            vec![0.9, 0.1], // high
+            vec![0.5, 0.5], // middling
         ];
         let ranked = rank(&query, &vectors);
         assert_eq!(ranked[0].0, 0);
-        assert!(!ranked.iter().any(|(index, _)| *index == 1), "0.0 is floored out");
+        assert!(
+            !ranked.iter().any(|(index, _)| *index == 1),
+            "0.0 is floored out"
+        );
         // A tie keeps the lower index first, so the order does not flap between runs.
         vectors.push(vec![1.0, 0.0]);
         let tied = rank(&query, &vectors);
@@ -569,7 +579,10 @@ mod tests {
         let text = payload(&agent);
         assert!(text.contains("Routed agent"), "{text}");
         assert!(text.contains("hand this turn to that agent"), "{text}");
-        assert!(text.contains("deploy body"), "the brief rides along: {text}");
+        assert!(
+            text.contains("deploy body"),
+            "the brief rides along: {text}"
+        );
     }
 
     /// The miss guard applies to a routed SKILL and a Bash call, once, and respects the marker.

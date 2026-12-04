@@ -7795,10 +7795,7 @@ impl Agent {
                         ));
                         return (
                             ToolOutput {
-                                content: crate::route::miss_refusal(
-                                    &skill,
-                                    &route.candidate.body,
-                                ),
+                                content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
                                 is_error: true,

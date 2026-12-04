@@ -417,12 +417,16 @@ pub(crate) fn route_candidates(
             // tell the model nothing it does not already do, so the roster row is skipped.
             .filter(|candidate| candidate.name != "general-purpose"),
     );
-    out.extend(plugin_agents.iter().map(|agent| jack_core::route::RouteCandidate {
-        kind: jack_core::route::RouteKind::Agent,
-        name: agent.name.clone(),
-        description: agent.description.clone(),
-        body: agent.system.clone(),
-    }));
+    out.extend(
+        plugin_agents
+            .iter()
+            .map(|agent| jack_core::route::RouteCandidate {
+                kind: jack_core::route::RouteKind::Agent,
+                name: agent.name.clone(),
+                description: agent.description.clone(),
+                body: agent.system.clone(),
+            }),
+    );
     out
 }
 
@@ -435,7 +439,10 @@ pub(crate) fn route_candidates(
 pub(crate) fn route_posture(
     skills: &SkillSet,
     plugin_agents: &[jack_core::PluginAgent],
-) -> (jack_core::route::RouteSettings, Vec<jack_core::route::RouteCandidate>) {
+) -> (
+    jack_core::route::RouteSettings,
+    Vec<jack_core::route::RouteCandidate>,
+) {
     let settings = jack_core::route::RouteSettings::from_env();
     if !settings.enforce {
         return (settings, Vec::new());
