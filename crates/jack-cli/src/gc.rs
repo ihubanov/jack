@@ -702,11 +702,19 @@ fn decide_scratch(
     live: &Live,
     summary: &mut Summary,
 ) {
-    let session = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
+    // #777: the leaf is an 8-character hash of (project, session), so the owner is read from the
+    // record the resolver wrote. A tree from before #777 has no record and its leaf IS the session
+    // id, so the leaf name is the fallback rather than an error — both shapes must be sweepable.
+    let session = std::fs::read_to_string(dir.join(jack_core::scratch::OWNER_FILE))
+        .ok()
+        .map(|owner| owner.trim().to_string())
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string()
+        });
 
     let why = if !dir.is_dir() {
         Some("not a directory".to_string())
@@ -1185,6 +1193,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
+    /// #777: the leaf is a hash, so the OWNER RECORD decides — and a pre-#777 tree whose leaf is
+    /// the session id must still be sweepable through the fallback.
+    ///
+    /// Both shapes are asserted in one test on purpose: a sweep that only understood the record
+    /// would leave every old tree on disk forever, and a sweep that only understood the leaf would
+    /// reclaim a live session whose hash happens to look like a name.
+    #[test]
+    fn the_owner_record_identifies_a_hashed_leaf_and_the_leaf_name_is_the_fallback() {
+        let temp_root = std::env::temp_dir().join(format!("jack-777-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let project = temp_root.join("jack-4242").join("s");
+        // The short shape: a hash leaf that names nothing on its own.
+        let live = project.join("0badc0de");
+        let dead = project.join("1badc0de");
+        // The pre-#777 shape, still on disk from an older build: the leaf IS the session id.
+        let legacy = project.join(DEAD_SESSION);
+        for dir in [&live, &dead, &legacy] {
+            std::fs::create_dir_all(dir).expect("a scratch leaf");
+        }
+        std::fs::write(live.join(jack_core::scratch::OWNER_FILE), LIVE_SESSION)
+            .expect("live owner");
+        std::fs::write(dead.join(jack_core::scratch::OWNER_FILE), DEAD_SESSION)
+            .expect("dead owner");
+
+        let mut sessions = BTreeSet::new();
+        sessions.insert(LIVE_SESSION.to_string());
+        let live_view = Live {
+            cwds: vec![PathBuf::from("/nonexistent-jack-test-cwd")],
+            sessions,
+            unknown: false,
+        };
+        let roots = Roots {
+            repo: PathBuf::from("/nonexistent-jack-test-repo"),
+            temp_root: temp_root.clone(),
+        };
+        let mut summary = Summary::default();
+        let plan = Plan {
+            delete: true,
+            verbose: true,
+            quiet: false,
+            min_age: None,
+        };
+        scratch(&roots, &plan, &live_view, &mut summary);
+
+        assert!(
+            live.is_dir(),
+            "the hash leaf whose RECORD names a live session must survive"
+        );
+        assert!(
+            !dead.exists(),
+            "the hash leaf whose record names a dead session goes"
+        );
+        assert!(
+            !legacy.exists(),
+            "a pre-#777 leaf must still be swept by its own name"
+        );
+        assert_eq!(summary.removed, 2, "both dead shapes are reclaimed");
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
     // ---- requirement: a killed session's leftovers are swept on the NEXT START ----
 
     /// #671 — the case no in-process cleanup can reach. A `SIGKILL` runs no destructor, so the
@@ -1462,7 +1530,7 @@ mod tests {
     #[test]
     fn a_repointed_tmpdir_steps_back_out_to_the_temp_root() {
         let root = Path::new("/tmp");
-        let scratch = root.join("jack-1000").join("-work-proj").join(DEAD_SESSION);
+        let scratch = root.join("jack-1000").join("s").join("0badc0de");
         assert_eq!(
             real_temp_root(scratch.clone()),
             root,
@@ -1476,8 +1544,8 @@ mod tests {
             "one segment short of the shape is not a scratch dir"
         );
         assert_eq!(
-            real_temp_root(root.join("jack-1000").join("-work-proj")),
-            root.join("jack-1000").join("-work-proj"),
+            real_temp_root(root.join("jack-1000").join("s")),
+            root.join("jack-1000").join("s"),
             "two segments short is not a scratch dir"
         );
     }

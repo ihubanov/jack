@@ -87,6 +87,24 @@ pub const TMPDIR_VARS: [&str; 2] = ["TMPDIR", "TMP"];
 const NO_SESSION: &str = "no-session";
 /// The numeric segment used when the uid cannot be determined at all.
 const UNKNOWN_UID: &str = "unknown";
+
+/// The file, inside a session leaf, recording which session owns it (#777).
+///
+/// The leaf is an 8-character hash, so the session id is no longer readable off the path. `gc` reads
+/// this file (and falls back to the leaf name for trees written before #777).
+pub const OWNER_FILE: &str = "owner";
+
+/// The `s` segment the shortened layout hangs every session leaf under.
+const SESSIONS_SEGMENT: &str = "s";
+
+/// `sun_path` is 108 bytes including the NUL on Linux, so a path must stay under this (#777).
+const SUN_PATH_MAX: usize = 108;
+
+/// What a leaf must still fit AFTER the scratch path: a socket file inside it, plus margin (#777).
+///
+/// Chrome's `ProcessSingleton` names its socket with a uuid, so the reservation is the 37-character
+/// name plus room. A path that leaves less than this is not usable by the tools this exists for.
+const SOCKET_RESERVE: usize = 40;
 /// The `0700` mode the scratch tree is created with on unix.
 #[cfg(unix)]
 const SCRATCH_MODE: u32 = 0o700;
@@ -204,16 +222,78 @@ impl ScratchDir {
 #[must_use]
 pub fn resolve(temp_root: &Path, uid: &str, project_cwd: &Path, session: &str) -> PathBuf {
     let uid = safe_segment(uid, UNKNOWN_UID);
+    let leaf = leaf_name(project_cwd, session);
+    // #777: the short layout. A project slug is arbitrarily long (a deep worktree path is common)
+    // and a uuid adds 36 more, which pushed any socket a tool opened under TMPDIR past `sun_path`
+    // — Chrome's ProcessSingleton, tmux, an ssh ControlPath. The leaf is a hash of exactly the pair
+    // that used to be spelled out, so two sessions still never collide.
+    let mut dir = temp_root
+        .join(format!("jack-{uid}"))
+        .join(SESSIONS_SEGMENT)
+        .join(&leaf);
+    if dir.as_os_str().len() + SOCKET_RESERVE < SUN_PATH_MAX {
+        return dir;
+    }
+    // The temp root itself is long (a `TMPDIR` under a deep home). Fall back to the shortest root
+    // there is, and only then to dropping the uid segment, rather than handing back a path that
+    // cannot hold a socket. The session keeps its own hash leaf either way.
+    eprintln!(
+        "warning: #777: scratch path {} is too long for a unix socket; shortening it",
+        dir.display()
+    );
+    // The fallback leaf carries a token for the root it replaced. Without one, two sessions under
+    // DIFFERENT long roots (a test tree, a second workspace) would hash to the same `/tmp` leaf and
+    // share — then delete — one directory.
+    let leaf = format!("{}{leaf}", root_token(temp_root));
+    dir = Path::new("/tmp")
+        .join(format!("jack-{uid}"))
+        .join(SESSIONS_SEGMENT)
+        .join(&leaf);
+    if dir.as_os_str().len() + SOCKET_RESERVE < SUN_PATH_MAX {
+        return dir;
+    }
+    Path::new("/tmp").join(format!("j{uid}")).join(&leaf)
+}
+
+/// A 4-hex token naming a temp root, for the shortened fallback's leaf.
+///
+/// Only ever used by the fallback: it is what keeps two long-but-different roots from colliding in
+/// `/tmp` once their own segment is gone. Four characters is 16 bits, and the leaf beside it is
+/// already 32 more.
+fn root_token(temp_root: &Path) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in temp_root.as_os_str().as_encoded_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", hash & 0xffff)
+}
+
+/// The 8-character leaf name for one `(project, session)` pair — the short layout's only variable.
+///
+/// FNV-1a over `<slug>\0<session>`, the same construction `companion_steer` uses for a call
+/// signature: stable across runs and rebuilds, unlike `DefaultHasher`, whose seed is unspecified.
+/// Eight hex characters give 32 bits, which is far more than the handful of live sessions on one
+/// machine. The session id is still validated first, so an invalid one is hashed in its fallback
+/// spelling (and [`OWNER_FILE`] records it, for `gc`).
+fn leaf_name(project_cwd: &Path, session: &str) -> String {
     let project = safe_project_segment(project_cwd);
     let session = if crate::session::is_valid_session_id(session) {
         session.to_string()
     } else {
         safe_segment(session, NO_SESSION)
     };
-    temp_root
-        .join(format!("jack-{uid}"))
-        .join(project)
-        .join(session)
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in project
+        .as_bytes()
+        .iter()
+        .chain(b"\0")
+        .chain(session.as_bytes())
+    {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 /// Create `dir` with mode `0700` on unix, on demand.
@@ -654,6 +734,10 @@ where
     let dir = resolve(&temp_root, &uid, project_cwd, session);
     if setting.is_on() {
         create(&dir)?;
+        // #777: the leaf is a hash now, so `gc` cannot read the owning session off the path.
+        // Best effort: the session-end removal works without it, so a write failure must not cost
+        // the session.
+        let _ = std::fs::write(dir.join(OWNER_FILE), safe_segment(session, NO_SESSION));
         mutate(&dir);
     }
     Ok(ScratchDir::new(dir, temp_root))
@@ -800,38 +884,63 @@ mod tests {
 
     // ---- the path shape ----
 
-    /// The literal segments of the ruling's layout, with the project slug transformation applied.
+    /// The literal segments of the layout (#777 shortened the tail to an 8-char hash leaf).
     #[test]
-    fn the_scratch_path_has_the_ruled_shape_and_a_slugged_project() {
+    fn the_scratch_path_has_the_ruled_shape_and_a_hashed_leaf() {
         let root = Path::new("/tmp/jack-604");
         let cwd = Path::new("/work/alpha/beta");
         let dir = resolve(root, "1000", cwd, SESSION);
-        assert_eq!(
-            dir,
-            Path::new("/tmp/jack-604/jack-1000/-work-alpha-beta").join(SESSION),
-            "layout must be <root>/jack-<uid>/<project-slug>/<session>"
-        );
-        // The slug is the session store's own rule, applied rather than restated here.
-        assert_eq!(
-            dir.components()
-                .rev()
-                .nth(1)
-                .map(|c| c.as_os_str().to_owned()),
-            Some(std::ffi::OsString::from(crate::session::project_slug(cwd))),
-            "the project segment must be `session::project_slug`'s output"
-        );
-        // Every segment of the ruling is present, literally.
-        assert!(dir.starts_with(Path::new("/tmp/jack-604/jack-1000")));
-        assert!(dir.ends_with(SESSION));
-        // Four segments under the root: uid root, slug, session.
+        assert!(dir.starts_with(Path::new("/tmp/jack-604/jack-1000/s")));
+        // The leaf is the hash and the uid root is the ruling's segment: still three under the root,
+        // so this never nests a scratch dir inside one.
         assert_eq!(
             dir.strip_prefix(root)
                 .expect("under the root")
                 .components()
                 .count(),
             3,
-            "exactly <uid-root>/<slug>/<session>, never a nested scratch dir"
+            "exactly <uid-root>/s/<hash>, never a nested scratch dir"
         );
+        let leaf = dir.file_name().and_then(|n| n.to_str()).expect("a leaf");
+        assert_eq!(leaf.len(), 8, "the leaf is an 8-char hash, got `{leaf}`");
+        assert!(
+            leaf.bytes().all(|b| b.is_ascii_hexdigit()),
+            "the leaf is hex, got `{leaf}`"
+        );
+        assert_eq!(dir, resolve(root, "1000", cwd, SESSION), "and stable");
+    }
+
+    /// The issue's acceptance: a 120-character project path still leaves room for a socket.
+    ///
+    /// The budget is `SUN_PATH_MAX` minus what a socket file inside the leaf needs, so this asserts
+    /// the path a real deep worktree actually produces rather than a round number.
+    #[test]
+    fn a_120_char_project_path_stays_under_the_socket_budget() {
+        let root = Path::new("/tmp/jack-1000");
+        let deep = format!("/work/{}", "d".repeat(112));
+        assert_eq!(deep.len(), 118, "the fixture is a ~120-char path");
+        let dir = resolve(root, "1000", Path::new(&deep), SESSION);
+        assert!(
+            dir.as_os_str().len() + SOCKET_RESERVE < SUN_PATH_MAX,
+            "a 120-char project must still fit a socket: {} is {} bytes",
+            dir.display(),
+            dir.as_os_str().len()
+        );
+    }
+
+    /// A socket really can be bound under the resolved path — the defect is concrete, not a length.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_can_be_bound_under_the_scratch_path() {
+        let root = scratch_root("socket");
+        let deep = format!("/work/{}", "d".repeat(112));
+        let dir = resolve(&root, "1000", Path::new(&deep), SESSION);
+        create(&dir).expect("the deep tree");
+        // A uuid-named socket, the shape Chrome's ProcessSingleton uses.
+        let sock = dir.join(format!("{SESSION}.sock"));
+        std::os::unix::net::UnixListener::bind(&sock)
+            .unwrap_or_else(|err| panic!("bind under {} failed: {err}", dir.display()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Neither the uid nor the session id is trusted to be a single safe segment: a separator, a
@@ -850,10 +959,23 @@ mod tests {
         assert!(
             resolve(root, "", Path::new("/work"), SESSION).starts_with(root.join("jack-unknown"))
         );
-        // An invalid session id falls back rather than producing a separator.
+        // An invalid session id falls back rather than producing a separator: it is hashed into
+        // the leaf like any other, and the leaf stays one segment.
+        let fallback = resolve(root, "1000", Path::new("/work"), "");
         assert_eq!(
-            resolve(root, "1000", Path::new("/work"), ""),
-            root.join("jack-1000").join("-work").join(NO_SESSION)
+            fallback,
+            root.join("jack-1000")
+                .join("s")
+                .join(leaf_name(Path::new("/work"), ""))
+        );
+        assert_eq!(
+            fallback
+                .strip_prefix(root)
+                .expect("under the root")
+                .components()
+                .count(),
+            3,
+            "no separator from the id"
         );
     }
 
@@ -926,7 +1048,19 @@ mod tests {
             expected,
             "no nesting: four segments, not eight"
         );
-        assert!(scratch.path().starts_with(&root));
+        // Under the captured root, unless that root is itself too long for a socket — then the
+        // documented /tmp fallback is correct and the only requirement is that it fits.
+        assert!(
+            scratch.path().starts_with(&root) || scratch.path().starts_with("/tmp"),
+            "the path is either under the root or the fallback: {}",
+            scratch.path().display()
+        );
+        assert!(
+            scratch.path().as_os_str().len() + SOCKET_RESERVE < SUN_PATH_MAX,
+            "a socket must fit under the scratch path: {} is {} bytes",
+            scratch.path().display(),
+            scratch.path().as_os_str().len()
+        );
         // The dir really exists, with the ruling's leaf name.
         assert!(
             scratch.path().is_dir(),

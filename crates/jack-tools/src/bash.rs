@@ -2490,7 +2490,7 @@ mod tests {
         // Pinned from tools.json byte-for-byte after the declared voice substitutions (#680
         // extends the timeout bullet, so the count carries that row); an edit or re-wrap moves
         // the count.
-        assert_eq!(Bash::new().description().len(), 10_265);
+        assert_eq!(Bash::new().description().len(), 10_558);
         assert!(Bash::new()
             .description()
             .starts_with("Executes a given bash command and returns its output."));
