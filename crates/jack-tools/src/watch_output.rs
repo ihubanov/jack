@@ -1871,7 +1871,7 @@ pub fn report_block(watch: &Watch) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn ctx(dir: &Path) -> ToolContext {
         ToolContext {
@@ -2503,6 +2503,7 @@ mod tests {
             source: Source::Job,
             goal: "the run finishes".into(),
             hints: Vec::new(),
+            path: PathBuf::from("/tmp/watched.log"),
             armed_at: epoch_secs(),
             outcomes: Mutex::new(vec![WatchOutcome::new(
                 Verdict::DoneFailure,
