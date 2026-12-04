@@ -18412,3 +18412,99 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     );
     sess.quit();
 }
+
+/// GATE 148 (#771) — the `irc` bar never draws past the frame; the identity fields survive.
+///
+/// The reported defect: the bar appends `[clock] [nick] [session] [model] [Lag] [Act]` and then the
+/// free-text status with nothing truncating, so one long notice pushed the later fields off the
+/// edge — `[Act]` is the one the operator noticed. The fix is a fixed-priority fit: the fields are
+/// built first and the status is last, so the cut lands at the tail (the status ends in `…`) and
+/// the fields stay.
+///
+/// Two widths, because the issue names one of them: 80 and 60. The tracing transport (a `/v1/fail`
+/// reply) puts a long transport message into the status, so the leg drives the same shape the
+/// transcript note has rather than a string invented for the test.
+#[test]
+fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
+    let _serial = pty_lock();
+    // The tail of this sentence is the `…` verdict; 62 chars overflowing a 60-column frame with
+    // every field up is exactly the report.
+    const LONG: &str =
+        "a budget this run needed was spent, so anything it did not check is unverified";
+    for cols in [80u16, 60u16] {
+        let home = private_home(&format!("771-{cols}"));
+        let base = serve_http_status("502 Bad Gateway", LONG);
+        let sess = Session::start_with_cols(
+            &base,
+            &home,
+            &[],
+            true,
+            &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+            true,
+            None,
+            cols,
+            ROWS,
+        );
+        // The irc composer lead is `[zoe] > `, not `❯`.
+        assert!(
+            sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+            "the irc prompt never appeared at {cols} cols; grid:\n{}",
+            sess.grid_text()
+        );
+        sess.send(b"hi");
+        std::thread::sleep(Duration::from_millis(150));
+        sess.send(b"\r");
+        // Settle on the failure's own long status rather than a fixed sleep.
+        await_or_block!(
+            sess.wait_until(|s| s.grid_text().contains("model call failed")),
+            "the failure status never reached the bar at {cols} cols:\n{}",
+            sess.grid_text()
+        );
+        // Give the retry notices (which ALSO ride the bar) time to land, so the frame under test is
+        // the busy one the issue describes and not the first quiet frame.
+        std::thread::sleep(Duration::from_millis(400));
+
+        let rows = sess.grid_rows();
+        // (1) Nothing on screen may exceed the frame. The old bar was clipped by the terminal, so
+        // its row could be longer than the pane; this is the whole report in one assertion.
+        if let Some(over) = rows.iter().find(|r| r.chars().count() > cols as usize) {
+            assert!(
+                over.chars().count() <= cols as usize,
+                "a row is {} cols wide in a {cols}-col frame: {over:?}\n{}",
+                over.chars().count(),
+                sess.grid_text()
+            );
+        }
+        // (2) The bar itself: the fields that identify and date the session survive the cut.
+        let bar = rows
+            .iter()
+            .find(|r| r.contains("[zoe(+") && r.contains("] "))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the irc bar is not on screen at {cols} cols:\n{}",
+                    sess.grid_text()
+                )
+            });
+        let clock = bar.trim_start().starts_with('[');
+        assert!(
+            clock,
+            "the bar lost its leading clock field at {cols} cols: {bar:?}"
+        );
+        // A footprint cut would drop the nick before the status arrives; the nick is the identity
+        // anchor the issue's rule protects.
+        assert!(
+            bar.contains("[zoe(+"),
+            "the nick field did not survive a long status at {cols} cols: {bar:?}"
+        );
+        // (3) The status was CUT, and marked as cut — the `…` is the shape the fix promises.
+        assert!(
+            bar.contains('\u{2026}'),
+            "a long status was not marked as truncated at {cols} cols: {bar:?}"
+        );
+        assert!(
+            bar.contains("model cal"),
+            "the status itself was dropped rather than truncated at {cols} cols: {bar:?}"
+        );
+        sess.quit();
+    }
+}

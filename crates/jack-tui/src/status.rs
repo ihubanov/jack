@@ -763,6 +763,61 @@ pub fn header_line(model: &str, cwd: &str, branch: Option<(&str, bool)>) -> Stri
     parts.join(" \u{b7} ")
 }
 
+/// #771: the one-time feature tips the second status line may show, in reveal order.
+///
+/// Each ships with a **stable id** so "already shown" is recorded against the id and never the
+/// rendered words — rewording a tip later must not re-show it to an operator who has read it. The
+/// ids are the file's own contract (a persisted list of them) and must not change once shipped.
+/// Order is the deliberate first-run sequence: the full-screen view, the shift+tab chord somebody
+/// presses by accident, the abrupt exit keys, the multiline key, completion, then the two views a
+/// busy session earns.
+pub const TIPS: &[(&str, &str)] = &[
+    ("ctrl-o", "ctrl+o opens the full transcript"),
+    ("shift-tab", "shift+tab cycles the permission mode"),
+    ("ctrl-c", "ctrl+c twice exits; esc interrupts"),
+    ("ctrl-j", "ctrl+j adds a newline"),
+    ("tab", "tab completes the composer"),
+    ("ctrl-t", "ctrl+t shows the plan once there is one"),
+    ("ctrl-b", "ctrl+b lists detached work"),
+];
+
+/// #771: the single tip to show this frame, if any.
+///
+/// At most ONE tip at a time, on the first watched frame whose id is not in `shown`, so a fresh
+/// session sees one tip per frame rather than a wall of them; the operator acknowledges each by
+/// simply letting the next frame arrive. `None` once every tip has been shown — the line then
+/// carries only notices and hints. A frame is expected on every keystroke, so the whole list is
+/// consumed quickly without any press specifically for it.
+///
+/// `shown` is the ids already persisted; this function does not mutate it (the caller writes the
+/// one it returns, because only the caller owns the store's lock).
+#[must_use]
+pub fn next_tip(shown: &[String]) -> Option<(&'static str, &'static str)> {
+    TIPS.iter()
+        .find(|(id, _)| !shown.iter().any(|seen| seen == id))
+        .copied()
+}
+
+/// #771: one entries list for the context line — the keymap's `hints` as the line's backbone, a
+/// pending tip ahead of it, then every notice.
+///
+/// The hints lead (they are the standing answer to "what can I press"), the tip sits immediately
+/// after them so a burst of notices cannot bury the one-time copy, and notices trail as the
+/// transient tail. Pure, so the assembly a test pins is the one the renderer draws; an empty
+/// result means there is neither a hint, a tip, nor a notice and the row is not painted at all.
+#[must_use]
+pub fn context_entries(hints: &str, tip: Option<&str>, notices: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(notices.len() + 2);
+    if !hints.is_empty() {
+        out.push(hints.to_string());
+    }
+    if let Some(tip) = tip {
+        out.push(tip.to_string());
+    }
+    out.extend(notices.iter().cloned());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,6 +854,39 @@ mod tests {
             agent: None,
             worktree: None,
         }
+    }
+
+    /// #771: the tip cursor walks the list once and then stops.
+    #[test]
+    fn next_tip_hands_out_each_tip_once_then_none() {
+        let mut shown: Vec<String> = Vec::new();
+        for expected in TIPS {
+            let (id, text) = next_tip(&shown).expect("a tip is due while any is unshown");
+            assert_eq!((id, text), *expected, "tips are handed out in pinned order");
+            shown.push(id.to_string());
+        }
+        assert_eq!(next_tip(&shown), None, "every tip shown ⇒ nothing left");
+        // Matching is on the ID, so a rewording cannot re-show a tip the id already covers.
+        assert_eq!(next_tip(&["ctrl-o".to_string()]), TIPS.get(1).copied());
+    }
+
+    /// #771: the hints are the backbone, the tip rides right behind them (ahead of every notice so
+    /// a burst cannot bury it), and notices trail.
+    #[test]
+    fn context_entries_lead_with_the_hints_and_keep_the_tip_ahead_of_notices() {
+        assert_eq!(
+            context_entries(
+                "k1 a \u{b7} k2 b",
+                Some("a tip"),
+                &["n1".into(), "n2".into()]
+            ),
+            vec!["k1 a \u{b7} k2 b", "a tip", "n1", "n2"]
+        );
+        // A bar with no hints still shows its tip and notices (the hints can be empty only when
+        // the keymap switch is off, which a two-line bar never leaves off — but the shape holds).
+        assert_eq!(context_entries("", Some("a tip"), &[]), vec!["a tip"]);
+        assert_eq!(context_entries("hints", None, &[]), vec!["hints"]);
+        assert!(context_entries("", None, &[]).is_empty());
     }
 
     /// T-34: the emitted JSON has **exactly** the reconciled field list, and the two fields §7.2

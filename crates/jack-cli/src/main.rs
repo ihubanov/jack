@@ -114,10 +114,14 @@ mod interactive;
 // User keybinding overrides merged over the pinned key table (T-49).
 #[cfg(feature = "tui")]
 mod keybindings;
+// The one-time status-bar tips the two-line bar (#771) shows each once — the ledger that
+// remembers which an operator has already read.
 #[cfg(feature = "live-transport")]
 mod outcome_wiring;
 #[cfg(feature = "live-transport")]
 mod peer;
+#[cfg(feature = "tui")]
+mod tips;
 #[cfg(feature = "live-transport")]
 mod turn;
 // #306 S2: the production stall watcher — the runtime caller of the two-clock predicate. Gated
