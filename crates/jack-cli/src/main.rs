@@ -224,6 +224,11 @@ mod observe_hunch;
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
 mod shell_jobs;
+// #764: the production `WatchJudge` — Hunch reads each window of watched output and says
+// whether it is news. The same reason as `observe_hunch`: this crate is the only one that
+// can reach the judge, so `jack-tools` owns the trait and this fills the slot.
+#[cfg(feature = "live-transport")]
+mod watch_hunch;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays

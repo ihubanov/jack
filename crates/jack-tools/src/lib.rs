@@ -628,6 +628,11 @@ pub mod schedule_store;
 // bounded preview, so a cut result can never be read as a complete one.
 mod spill;
 mod todo;
+// #764: watch a log, a job, or a command and be woken when something matters — the goal stated in
+// words and judged (Hunch in a session), instead of a `sleep`+`grep` loop that only sees the
+// failures it predicted and holds a tool call for the whole run. Public because a session owns the
+// registry, the judge and the wake, exactly as it owns `observe`'s observer and `monitor`'s sink.
+pub mod watch_output;
 mod webfetch;
 mod websearch;
 mod write;
@@ -683,6 +688,9 @@ pub use runtime::ToolRuntime;
 pub use schedule::ScheduleTool;
 pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};
 pub use todo::TodoWrite;
+pub use watch_output::{
+    report_block, JudgeSlot, Watch, WatchJudge, WatchOutputTool, WatchRegistry,
+};
 pub use webfetch::WebFetch;
 pub use websearch::WebSearch;
 pub use write::Write;
@@ -785,6 +793,11 @@ pub fn default_set_with_history_in(
     // #491, every spawned child replace it with the session's real sink; only `--dump-tools`
     // (which never calls a tool) and `--invoke-tool` (no session) keep this form.
     set.register(Arc::new(MonitorTool::unwired()));
+    // #764: `WatchOutput` ships in the same UNWIRED form and for the same reason — its registry,
+    // judge and wake belong to a session, which registers the wired tool by name (a `register` is a
+    // replace). Unwired, a call refuses with a message rather than arming a watcher whose verdicts
+    // nobody would read.
+    set.register(Arc::new(WatchOutputTool::unwired()));
     // #431: the interactive question producer. Its call refuses unless the caller installed an
     // `Asker` on the context, so registering it is safe on every path — and necessary, because
     // `jack-core`'s prompt copy and `ExitPlanMode`'s description both tell the model to use it.
