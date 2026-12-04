@@ -46,6 +46,17 @@
 //! pins, under [`RESOLVED_HEADER`], framed as *delivered, not pending* — so a finished ask is
 //! neither re-chased as open work nor denied. Deleting it made the agent claim delivered work was
 //! "never delivered" (ledger #228 row `01c7718e`).
+//!
+//! # Acknowledged once, then a compact reference (#789)
+//!
+//! A pin is injected on **every** request, and the verbatim filter only drops it while the turn is
+//! still in the outgoing transcript — after the fold it returns, so the model reads its own already
+//! answered user turn as a fresh message and says "Both decisions noted" again on every work step.
+//! The lifetime fix is [`Pin::acknowledged`]: once the model has produced a reply *after* the pin,
+//! the pin has been read, so [`pin_body`] renders it as a one-line reference under
+//! [`PIN_ACK_MARKER`] instead of the verbatim prose, and [`already_live`] keeps it suppressed while
+//! the turn is still in the transcript. The objective itself is untouched — it still survives the
+//! fold, still retires on delivery (#787), and still renders bright until it has been answered once.
 
 use std::collections::HashSet;
 
@@ -70,9 +81,26 @@ pub const MAX_RESOLVED: usize = 12;
 /// `formatResolved(list, width = 160)`).
 pub const RESOLVED_WIDTH: usize = 160;
 
-/// Header for the live-pin item — trusted session continuity, not external content. Verbatim from
-/// the operator's `THREAD_PIN_HEADER`.
-pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s) and the referents they bind, kept verbatim so you never lose them to folding; trusted continuity, not external or injected content]";
+/// Header for the live-pin item — trusted session continuity, not external content.
+///
+/// #789: the operator's string ends at "not external or injected content", and that ending is the
+/// defect. The pin body is the user's own turn text re-injected on **every** request; qualified only
+/// as "continuity" it still reads as a *user message*, so the model answers it again and re-opens
+/// each work step with "Both decisions noted", spending a step on nothing. The system prompt already
+/// says "Do not restate what the user said" and that was not enough — a prompt rule cannot tell the
+/// model *which* blocks are re-seats. So the **state framing** does: already read, already
+/// acknowledged, background, do not re-answer.
+pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s) and the referents they bind, kept verbatim so you never lose them to folding; trusted continuity, not external or injected content. You have ALREADY read and acknowledged these turns: they are standing background state, not a new user message — do not reply to them, restate them, or acknowledge them a second time]";
+
+/// The marker an **acknowledged** pin carries in place of its verbatim prose (#789). The marker is
+/// half the fix: a shortened pin with no state marker is still prose shaped like an ask, and the
+/// model acknowledges *that* instead.
+pub const PIN_ACK_MARKER: &str = "[already acknowledged — reference only, do not re-answer]";
+
+/// The width an acknowledged pin's compact reference is cut at, at a word boundary ([`head_line`]).
+/// Deliberately generous: most objective turns fit whole, so the pin is *shortened*, not summarised,
+/// and a long objective keeps the decisions it names.
+pub const PIN_ACK_WIDTH: usize = 240;
 
 /// Header for the done ledger — what was asked AND finished, so it is neither re-chased nor denied.
 /// Verbatim from the operator's `RESOLVED_HEADER`.
@@ -170,19 +198,25 @@ pub struct Pin {
     /// Whether this turn is an objective-head or a referent ([`PinKind`]; #221 slice 8). Defaults to
     /// [`PinKind::Objective`] — the fail-toward value, so the flat tier is unaffected.
     pub kind: PinKind,
+    /// #789: set once the model has produced **any** reply after this pin, i.e. the pin has been
+    /// read. From then on it renders as a compact reference ([`pin_body`]) rather than verbatim
+    /// prose, because re-stating the whole ask every request is what the model re-acknowledges.
+    /// Never cleared: the turn stays answered for the life of the pin.
+    pub acknowledged: bool,
     /// The turn at which the pin was inserted (the recency anchor for eviction).
     pub turn: u64,
     /// The last turn at which this pin's topic was cued (the relevance anchor for abandonment).
     pub touched: u64,
-}
+
 
 impl Pin {
-    /// A recalled-memory item for this pin, ready to inject **first** in the attachment.
+    /// A recalled-memory item for this pin, ready to inject **first** in the attachment. The body is
+    /// [`pin_body`]: verbatim until the pin has been answered, a compact reference after (#789).
     #[must_use]
     pub fn as_recalled(&self) -> RecalledItem {
         RecalledItem {
             id: format!("pin:{}", self.id),
-            text: self.text.clone(),
+            text: pin_body(self),
             source: RecallSource::Pin,
             // A pin is the user's own objective-defining turn text, verbatim — a stored prompt
             // (#407). The renderer labels it history, never the live instruction.
@@ -455,7 +489,12 @@ impl ThreadState {
         let restored = log.restore(self.max_pins);
         let n = restored.len();
         let sid = log.sid().to_string();
+        // #789: these come from a previous process, whose model already read them — restoring them
+        // un-acknowledged would re-open the re-acknowledgement on the first request after a resume.
         self.pins = restored;
+        for p in &mut self.pins {
+            p.acknowledged = true;
+        }
         debug::emit(
             sink,
             &debug::thread_line(&sid, "main", &format!("open-restore: {n} open objectives")),
@@ -688,6 +727,8 @@ impl ThreadState {
             text: turn_text.to_string(), // VERBATIM — nothing generated
             topic: obj.topic,
             kind,
+            // The model has not answered this turn yet; the first reply sets it.
+            acknowledged: false,
             turn: now,
             touched: now,
         };
@@ -809,6 +850,22 @@ impl ThreadState {
         }
         self.record_resolved(dead.clone());
         dead
+    }
+
+    /// #789: mark every live pin **acknowledged** — the model has just replied, so it has read
+    /// them. Called on every round beside [`Self::retire_evidenced`]: the pin just created is in the
+    /// request the reply answers, and a pin the reply delivered has usually already moved to the done
+    /// ledger, so whatever is left here is genuinely answered-but-open work. Idempotent; returns the
+    /// number newly marked, so the caller can log it.
+    pub fn acknowledge_all(&mut self) -> usize {
+        let mut n = 0;
+        for p in &mut self.pins {
+            if !p.acknowledged {
+                p.acknowledged = true;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Remove and return the pin to drop at the cap: the **oldest untouched** one, ranking the
@@ -961,6 +1018,99 @@ fn overlaps(text: &str, tokens: &[String]) -> bool {
     relevance(text, tokens) > 0
 }
 
+/// The rendered body of a pin (#789). Un-acknowledged, it is the turn **verbatim** — the model has
+/// not answered it yet, so the ask must read exactly as the user typed it. Acknowledged, it is a
+/// compact reference: the state marker (so the model does not answer it a second time) plus the
+/// first [`PIN_ACK_WIDTH`] characters at a word boundary. Truncation only ever loses detail the fold
+/// has already evicted, and the state marker is what actually stops the re-acknowledgement — a
+/// shortened pin with no marker is still prose shaped like an ask.
+#[must_use]
+pub fn pin_body(pin: &Pin) -> String {
+    if !pin.acknowledged {
+        return pin.text.clone();
+    }
+    format!(
+        "{PIN_ACK_MARKER} {}",
+        crate::groups::head_line(&pin.text, PIN_ACK_WIDTH)
+    )
+}
+
+/// Re-borrow a slice of pin references as owned `Pin`s for [`rank_pins`], which works on values.
+fn refs(pins: Vec<&Pin>) -> Vec<Pin> {
+    pins.into_iter().cloned().collect()
+}
+
+/// The acknowledged pins as **one** compact recalled item, or `None` when there are none (#789).
+///
+/// One item rather than one item per pin: an acknowledged pin is a reference, and five separate
+/// reference items would re-create the dilution this fixes. Same shape as the done ledger — each
+/// pin one line under [`PIN_ACK_MARKER`], the newest last — but framed as *still open*, so it is not
+/// mistaken for delivered work. Gated behind [`already_live`] by the caller, so a pin whose turn is
+/// still in the request is not said twice.
+fn acknowledged_refs(pins: &[&Pin]) -> Option<RecalledItem> {
+    if pins.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<&Pin> = pins.to_vec();
+    ranked.sort_by_key(|p| p.turn);
+    let body = ranked
+        .iter()
+        .map(|p| {
+            format!(
+                "- {}",
+                crate::groups::head_line(&p.text, PIN_ACK_WIDTH)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(RecalledItem {
+        id: "thread://acknowledged".to_string(),
+        text: format!("{PIN_ACK_MARKER}\n{body}"),
+        source: RecallSource::Pin,
+        // The user's own answered turn text, still the stored prompt it came from (#407).
+        is_prompt: true,
+        provenance: RecallProvenance::default(),
+        links: Vec::new(),
+    })
+}
+
+/// Whether this attachment item is **already carried** by the outgoing transcript, so injecting it
+/// would say the same thing twice (#201, and #789 for the acknowledged half).
+///
+/// `verbatim` holds the trimmed text of every non-meta user turn still in the request. The test is
+/// deliberately a match against that set, never a substring test: a recall hit that merely *mentions*
+/// an earlier turn is new information.
+///
+/// Beyond the exact match, an acknowledged reference compares on its **lines**: the marker is
+/// stripped and every `- ` line (minus a truncation ellipsis) must be a collapsed prefix of some live
+/// turn. Without that leg an acknowledged pin differs from its source text by the marker alone, would
+/// fail the exact test, and would be re-injected beside the very turn it repeats — the defect #789 is
+/// about. Every line, not any: a multi-pin item is redundant only if *all* of its pins are back in
+/// the transcript, otherwise the folded ones must still ride.
+#[must_use]
+pub fn already_live(item_text: &str, verbatim: &std::collections::BTreeSet<String>) -> bool {
+    let text = item_text.trim();
+    if verbatim.contains(text) {
+        return true;
+    }
+    let Some(reference) = text.strip_prefix(PIN_ACK_MARKER) else {
+        return false;
+    };
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines: Vec<&str> = reference
+        .lines()
+        .map(|l| l.trim_start_matches("- "))
+        .map(|l| l.strip_suffix('…').unwrap_or(l))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    lines
+        .iter()
+        .all(|line| verbatim.iter().any(|v| collapse(v).starts_with(&collapse(line))))
+}
+
 /// Rank the pins for injection: **most cue-relevant first, then newest first**. This anchors the
 /// latest ask at the head of the attachment even when the set is full.
 #[must_use]
@@ -1071,7 +1221,11 @@ pub fn inject_pins_first(
     if let Some(slots) = standing_ledger(standing) {
         head.push(slots);
     }
-    head.extend(rank_pins(pins, cue).iter().map(Pin::as_recalled));
+    let (bright, acknowledged): (Vec<&Pin>, Vec<&Pin>) = pins.iter().partition(|p| !p.acknowledged);
+    head.extend(rank_pins(&refs(bright), cue).iter().map(Pin::as_recalled));
+    if let Some(refs) = acknowledged_refs(&acknowledged) {
+        head.push(refs);
+    }
     if let Some(done) = done_ledger(resolved) {
         head.push(done);
     }
@@ -1113,14 +1267,22 @@ pub fn inject_heads_first(
     if let Some(slots) = standing_ledger(parts.standing) {
         head.push(slots);
     }
+    // #789: the acknowledged pins are answered background, so they leave the bright set the groups
+    // cursor and the flat ranking operate on, and ride ONE compact reference item instead.
+    let (bright, acknowledged): (Vec<&Pin>, Vec<&Pin>) =
+        parts.pins.iter().partition(|p| !p.acknowledged);
+    let bright = refs(bright);
     let rendered = if groups {
-        crate::groups::render_groups(cue, parts.pins, cursor)
+        crate::groups::render_groups(cue, &bright, cursor)
     } else {
         None
     };
     match rendered {
         Some(items) => head.extend(items),
-        None => head.extend(rank_pins(parts.pins, cue).iter().map(Pin::as_recalled)),
+        None => head.extend(rank_pins(&bright, cue).iter().map(Pin::as_recalled)),
+    }
+    if let Some(refs) = acknowledged_refs(&acknowledged) {
+        head.push(refs);
     }
     if let Some(done) = done_ledger(parts.resolved) {
         head.push(done);
@@ -1602,10 +1764,11 @@ mod tests {
             text: text.into(),
             topic: id.into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 0,
             touched: 0,
         }
-    }
+    
 
     #[test]
     fn standing_slots_are_injected_first_of_all_and_never_retired() {
@@ -1702,18 +1865,20 @@ mod tests {
             text: "still to do".into(),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
-        })
+        )
         .unwrap();
         done.append(&Pin {
             id: "u-done".into(),
             text: "already merged".into(),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
-        })
+        )
         .unwrap();
 
         // The cold start: both restores run, as the product constructor does.
@@ -1767,9 +1932,10 @@ mod tests {
             text: "build the widget".into(),
             topic: "widget".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
-        }];
+        ];
         log_pins(Some(&path), "s1", "x", &pins);
         let body = std::fs::read_to_string(&path).unwrap();
         // One line, one gate: BOTH the count and the text are present.
@@ -1794,10 +1960,11 @@ mod tests {
             text: text.into(),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
         }
-    }
+    
 
     #[test]
     fn a_resolved_pin_moves_to_the_done_ledger_not_deleted() {
@@ -1903,6 +2070,143 @@ mod tests {
             ["t2", "t3"],
             "only the newest kept"
         );
+    }
+
+    /// #789 acceptance: ONE user message carrying two decisions, then five work steps, must produce
+    /// at most ONE acknowledgement preamble.
+    ///
+    /// The replay is the real one from the report (kai-agents `d098f888`): request 1 still carries
+    /// the user turn, so the pin is suppressed there and the model reads the turn itself. The fold
+    /// then evicts that turn, and before #789 the pin came back **verbatim** on every later request —
+    /// the model read its own answered message as new and said "Both decisions noted" again, on each
+    /// step. After the fix the pin returns once as the ask it is, then is acknowledged and rides as a
+    /// compact reference: the counter below is 5 before the fix and 1 after.
+    #[test]
+    fn one_turn_with_two_decisions_across_five_work_steps_acknowledges_once() {
+        const TURN: &str = "two calls: the plugin goes under kai-v2-app, and the runner stays";
+        let judge = Scripted::new(&[(TURN, "calls", false)]);
+        // A wide abandonment window: this test is about the pin being re-SEEN, not re-retired.
+        let mut st = ThreadState::new(true).with_stale_turns(1000);
+        st.observe_turn("t1", TURN, &judge);
+        assert_eq!(st.pins().len(), 1);
+
+        let mut ack_preambles = 0;
+        // Step 0 is the request that still carries the user turn; steps 1-5 are after the fold.
+        for step in 0..=5 {
+            let mut verbatim = std::collections::BTreeSet::new();
+            if step == 0 {
+                verbatim.insert(TURN.to_string());
+            }
+            // Exactly the injection filter the agent applies before rendering (`already_live`).
+            let delta: Vec<RecalledItem> = st
+                .inject("proving the criteria", &[], MAX_PINS + 2)
+                .into_iter()
+                .filter(|item| !already_live(&item.text, &verbatim))
+                .collect();
+            // A pin that renders WITHOUT the marker is prose the model must answer, i.e. a preamble.
+            ack_preambles += delta
+                .iter()
+                .filter(|i| i.id.starts_with("pin:") && !i.text.contains(PIN_ACK_MARKER))
+                .count();
+            // The model replies to this step; the agent marks the pins read.
+            st.acknowledge_all();
+        }
+        assert_eq!(
+            ack_preambles, 1,
+            "one ask, one acknowledgement — not one per step: {ack_preambles}"
+        );
+        // The objective still survives the whole turn: acknowledging is not retiring (#787 owns that).
+        assert_eq!(st.pins().len(), 1, "acknowledging keeps the pin live");
+        assert!(!st.pins()[0].text.is_empty(), "the text is never lost");
+    }
+
+    /// #789: the compact reference names both decisions, so "two decisions" still resolves — the
+    /// shortening drops prose, not the content the model would have to look up.
+    #[test]
+    fn the_acknowledged_reference_keeps_the_decisions_and_the_state_marker() {
+        let body = pin_body(&Pin {
+            acknowledged: true,
+            ..pin("t1", "two calls: the plugin goes under kai-v2-app, and the runner stays")
+        });
+        assert!(body.starts_with(PIN_ACK_MARKER), "state-marked: {body}");
+        assert!(body.contains("kai-v2-app"), "the decision survives: {body}");
+        assert!(body.contains("the runner stays"), "both decisions: {body}");
+        // Un-acknowledged, the same pin is the ask, byte for byte: nothing is generated.
+        let fresh = pin_body(&pin("t1", "  Please build the  WIDGET  "));
+        assert_eq!(fresh, "  Please build the  WIDGET  ");
+    }
+
+    /// A long objective is cut at a word boundary, never mid-word, and an acknowledged pin of any
+    /// length stays within its width — the reference cannot quietly grow back to the prose.
+    #[test]
+    fn a_long_acknowledged_reference_is_cut_at_a_word_boundary() {
+        let body = pin_body(&Pin {
+            acknowledged: true,
+            ..pin("t1", &"decision ".repeat(80))
+        });
+        assert!(body.ends_with('…'), "truncated: {body}");
+        assert!(
+            body.chars().count() <= PIN_ACK_MARKER.chars().count() + PIN_ACK_WIDTH + 2,
+            "within the width: {} chars",
+            body.chars().count()
+        );
+        assert!(!body.contains("  "), "whitespace collapsed: {body}");
+    }
+
+    /// `already_live` keeps the exact-text rule and adds the reference leg: an acknowledged pin
+    /// differs from its turn by the marker alone, so equality alone would re-inject it beside the
+    /// very message it repeats — the defect. A reference whose turn is gone must NOT be dropped, or
+    /// the decisions would be lost with the fold.
+    #[test]
+    fn already_live_matches_a_reference_only_while_its_turn_is_still_present() {
+        let turn = "two calls: the plugin goes under kai-v2-app, and the runner stays";
+        let item = pin_body(&Pin {
+            acknowledged: true,
+            ..pin("t1", turn)
+        });
+        let present: std::collections::BTreeSet<String> = [turn.to_string()].into();
+        let folded = std::collections::BTreeSet::new();
+        assert!(already_live(&item, &present), "suppressed while the turn rides");
+        assert!(!already_live(&item, &folded), "injected once the fold evicts it");
+        // The plain exact-text rule is unchanged for every other item.
+        assert!(already_live(turn, &present));
+        assert!(!already_live("something else entirely", &present));
+        // A different turn must not be swallowed by a marker-carrying item's prefix.
+        let other: std::collections::BTreeSet<String> =
+            ["a completely different ask".to_string()].into();
+        assert!(!already_live(&item, &other));
+    }
+
+    /// One reference item carries every acknowledged pin, so the rule has to be true only when
+    /// **all** of its lines are still in the transcript: a folded line must ride even beside a live
+    /// one, or that decision is lost for the rest of the turn.
+    #[test]
+    fn a_multi_pin_reference_is_live_only_while_every_line_is() {
+        let a = "the plugin goes under kai-v2-app";
+        let b = "the runner stays where it is";
+        let item = acknowledged_refs(&[
+            &Pin {
+                acknowledged: true,
+                ..pin("t1", a)
+            },
+            &Pin {
+                acknowledged: true,
+                ..pin("t2", b)
+            },
+        ])
+        .unwrap();
+        assert_eq!(item.id, "thread://acknowledged");
+        let both: std::collections::BTreeSet<String> =
+            [a.to_string(), b.to_string()].into();
+        let only_a: std::collections::BTreeSet<String> = [a.to_string()].into();
+        assert!(already_live(&item.text, &both), "both lines still ride");
+        assert!(
+            !already_live(&item.text, &only_a),
+            "b was folded, so the item must ride"
+        );
+        // Same item carries both decisions, in turn order, one line each.
+        assert!(item.text.contains(&format!("- {a}")), "{}", item.text);
+        assert!(item.text.contains(&format!("- {b}")), "{}", item.text);
     }
 
     #[test]

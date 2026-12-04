@@ -189,10 +189,10 @@ pub use resident::{
 };
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
-    inject_pins_first, log_pins, rank_pins, standing_ledger, thread_enabled, thread_enabled_from,
-    Objective, Pin, PinKind, ThreadJudge, ThreadParts, ThreadState, ThreadUpdate, UnreachableJudge,
-    DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH, STANDING_HEADER,
-    THREAD_PIN_HEADER,
+    already_live, inject_pins_first, log_pins, pin_body, rank_pins, standing_ledger, thread_enabled,
+    thread_enabled_from, Objective, Pin, PinKind, ThreadJudge, ThreadParts, ThreadState,
+    ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, PIN_ACK_MARKER,
+    PIN_ACK_WIDTH, RESOLVED_HEADER, RESOLVED_WIDTH, STANDING_HEADER, THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
     did_recall_suffice, did_report_back, head_check, live_judge_transport,

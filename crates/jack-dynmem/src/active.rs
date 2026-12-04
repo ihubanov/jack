@@ -79,7 +79,12 @@ pub struct ShadowPin {
     pub turn: u64,
     /// The last turn the pin's topic was cued at.
     pub touched: u64,
+    /// #789: whether the pin has been read (and so renders as a compact reference). `default` so a
+    /// record written before the field still deserialises.
+    #[serde(default)]
+    pub acknowledged: bool,
 }
+
 
 impl ShadowPin {
     /// Project a live [`Pin`] into its serialised shadow form (the verbatim text capped).
@@ -95,9 +100,11 @@ impl ShadowPin {
             },
             turn: pin.turn,
             touched: pin.touched,
+            acknowledged: pin.acknowledged,
         }
     }
 }
+
 
 /// The serialised form of [`PinKind`] (`"objective"` / `"referent"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,9 +368,10 @@ mod tests {
                 text: "ship the shadow".into(),
                 topic: "shadow".into(),
                 kind: ShadowKind::Objective,
+                acknowledged: false,
                 turn,
                 touched: turn,
-            }],
+            ],
             resolved: Vec::new(),
         }
     }
@@ -554,9 +562,10 @@ mod tests {
             text: "x".repeat(DONE_TEXT_CAP + 10),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
-        };
+        ;
         assert_eq!(
             ShadowPin::from_pin(&pin).text.chars().count(),
             DONE_TEXT_CAP

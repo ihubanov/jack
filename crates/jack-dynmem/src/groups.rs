@@ -284,10 +284,11 @@ mod tests {
             text: text.to_string(),
             topic: text.to_lowercase(),
             kind,
+            acknowledged: false,
             turn,
             touched: turn,
         }
-    }
+    
 
     #[test]
     fn constants_match_the_operator_notes() {

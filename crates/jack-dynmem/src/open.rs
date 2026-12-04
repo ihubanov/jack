@@ -77,10 +77,11 @@ impl OpenRecord {
             text: self.text.clone(),
             topic: self.topic.clone(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 0,
             touched: 0,
         }
-    }
+    
 }
 
 /// The per-project open file a session appends to and restores from.
@@ -251,10 +252,11 @@ mod tests {
             text: text.into(),
             topic: "t".into(),
             kind: PinKind::Objective,
+            acknowledged: false,
             turn: 1,
             touched: 1,
         }
-    }
+    
 
     #[test]
     fn an_open_objective_survives_a_restart_verbatim() {
