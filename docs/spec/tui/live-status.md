@@ -17,7 +17,7 @@ reported on #295 (note 14874, 2026-10-23); the reference CLI was not launched to
 
 While a turn is in flight the bottom row is a single line, and it opens in Jack's own voice (#319):
 the accent wordmark `jack ▸ `, then the spinner frame and the turn's verb
-(`crates/jack-tui/src/status.rs:515-531`).
+(`crates/jack-tui/src/status.rs:515-521`).
 
 The verb is chosen **once per turn** — `SPINNER_VERBS` is four words, selected by turn id
 (`status.rs:275`, `:280`) — so the verb does not flicker mid-turn (T-32). The scanline frame is
@@ -33,13 +33,13 @@ Past the threshold the row grows, and each piece is conditional on having someth
 
 | segment | drawn when |
 |---|---|
-| ` {elapsed}` | always past the threshold (`:531`, `fmt_elapsed` at `:655`) |
+| ` {elapsed}` | always past the threshold (`:537-541`, `fmt_elapsed` at `:655`) |
 | ` · ↑ {in} / ↓ {out} tokens` | both sides reported |
 | ` · ↑ {in} tokens` | only the prompt side reported |
 | ` · ↓ {out} tokens` | only the completion side reported |
 | ` · {interrupt hint}` | an interrupt key is bound (`:590-595`) |
 
-**A count never reported is omitted, never drawn as `0`** (`:539-541`). This is the same rule that
+**A count never reported is omitted, never drawn as `0`** (`:546-564`). This is the same rule that
 keeps `↓ 0` off the row, and the reason the match is on `> 0` rather than on `Option`: a zero is
 indistinguishable from "not yet known" and would be a fabricated number.
 
@@ -51,9 +51,9 @@ new token for the stall cue below.
 ## 3. The stall cue is a colour, not a word
 
 The verb and the frame turn **red** together after `STALL_AFTER_MS` of silence
-(`status.rs:229`, `is_stalled` at `:267`). Before the first token the silence is measured from the
+(`status.rs:229`, `is_stalled` at `:265`). Before the first token the silence is measured from the
 turn's start (`last_token_at_ms.unwrap_or(0)`), so a turn that never streams goes red on the same
-clock (`:518-522`).
+clock (`:266`).
 
 One documented exception: **a running tool call is a reason for silence** (#437), so while a tool is
 in flight the row stays live for that call's whole duration rather than reddening mid-call.
