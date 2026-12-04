@@ -13772,13 +13772,15 @@ mod tests {
             assert_eq!(a[i].content, b[i].content);
             // …and each span is drawn in the colour its token resolves to — unless #766 gave the
             // segment a literal shade, which is a position on the spinner's ramp and so the same
-            // indexed colour under BOTH themes.
-            let want = match seg.shade {
+            // indexed colour under BOTH themes. A shade therefore resolves to itself on both
+            // sides; anything else resolves through the theme being rendered, which is the whole
+            // point of the leg: an overridden token must differ, and only an overridden token may.
+            let want = |theme: &Theme| match seg.shade {
                 Some(shade) => ratatui::style::Color::Indexed(shade),
-                None => dark.resolve(seg.token),
+                None => theme.resolve(seg.token),
             };
-            assert_eq!(a[i].style.fg, Some(want));
-            assert_eq!(b[i].style.fg, Some(want));
+            assert_eq!(a[i].style.fg, Some(want(&dark)));
+            assert_eq!(b[i].style.fg, Some(want(&alt)));
             // The two renders differ on a span **iff** that segment's token was overridden, and
             // never on a shaded one (the shade outranks the theme by design).
             let changed = a[i].style.fg != b[i].style.fg;
