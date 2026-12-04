@@ -3935,6 +3935,14 @@ impl<B: Backend> TuiUi<B> {
         *self.draft_span.lock().unwrap() = (start < end).then_some((start, end));
     }
 
+    /// #790: whether the block-end spacer row is owed at all — one theme decision, in one place,
+    /// so the gap after a reply cannot drift per call site. The irc theme already separates a
+    /// reply with its `[hh:mm] <jack>` header and paints its paragraphs as indent-only rows, so a
+    /// spacer there is a second empty row; every other theme keeps exactly one.
+    fn seal_assistant_spacer(&self) -> bool {
+        !self.theme.lock().unwrap().is_irc()
+    }
+
     /// #515 gap 1: take a rejected draft's rows back off the screen and leave ONE marker row.
     ///
     /// The draft is already painted twice over when the guard rejects it: it streamed out in
@@ -8081,12 +8089,45 @@ fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
 /// prose is, and it has to know the width to fit itself. It is in the table's cache key, so a
 /// RESIZE re-renders the block (a table cached at 160 and reused at 60 would keep overflowing) while
 /// every non-table block — which the width cannot change — still hits.
+/// #790: prepare one assistant/thought text block for layout.
+///
+/// Trailing whitespace-only rows are dropped (they are the message's terminator, not content) and
+/// runs of blank rows INSIDE the block collapse to exactly one, so a paragraph break still reads as
+/// a break while a triple newline no longer costs three rows. Line content is otherwise untouched —
+/// in particular this must not `trim()` each line, or an indented block would lose its shape.
+fn normalise_block_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            for _ in 0..blank_run.min(1) {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        blank_run = 0;
+        out.push_str(line.trim_end());
+    }
+    out
+}
+
 fn render_markdown_cached(
     text: &str,
     theme: &Theme,
     available: usize,
     cache: &mut MarkdownCache,
 ) -> Vec<Line<'static>> {
+    // #790: a text block's own trailing newlines are not layout. `str::lines()` yields the empty
+    // line before a final terminator, so `"…\n\n"` rendered a gutter-only row at the foot of every
+    // reply, and the block-end spacer (below) added a second one — two empty rows per message.
+    // Normalising here rather than at the `AssistantTextDone` caller is what also covers the
+    // STREAMING frame, because `clip_streaming_tail` keeps the trailing newline (#478): without
+    // this the blank row would flicker in on every delta and vanish at commit.
+    let text = &normalise_block_text(text);
     // T-28 (spec §6.1 `hasMarkdownSyntax`): a fast path that skips the block lexer and the inline
     // scanner entirely for plain text — no heading/list/quote/fence/table marker and no inline
     // `**`/`` ` ``/link. The output is byte-identical to the general path over `inline_spans`
@@ -8450,7 +8491,10 @@ fn thinking_lines(
             style,
         ))];
     }
-    text.lines()
+    // #790: same rule as a reply — a trailing newline must not leave a bare `⋯` row, and a
+    // paragraph break inside the block keeps exactly one.
+    normalise_block_text(text)
+        .lines()
         .flat_map(|line| {
             let row = format!("{THINKING_PREFIX}{line}");
             tool_render::thought_rows(&row, THINKING_CONT)
@@ -9299,7 +9343,14 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // the committed transcript carries every line. Sealing ends this message block, so
                 // the next one (e.g. the answer after a tool call) starts fresh (#186).
                 self.render_assistant(false);
-                self.push_line(String::new());
+                // #790: the block's own trailing newlines are already stripped in the renderer,
+                // so this row is the ENTIRE inter-block gap and it is a theme decision — the irc
+                // theme hangs a reply under its own `[hh:mm] <jack>` header, which separates on
+                // its own, while the default themes keep one blank row. This is the only blank
+                // push of its kind in the file.
+                if self.seal_assistant_spacer() {
+                    self.push_line(String::new());
+                }
                 self.seal_assistant_block();
             }
             UiEvent::AssistantDiscarded { cause, .. } => {
