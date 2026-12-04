@@ -337,7 +337,16 @@ case "$TRIPLE" in
         # which musl-tools does not ship, so ring's C/asm fails to compile for no obvious reason.
         # `musl-gcc` targets the HOST arch — that is what makes the native arm64 job cheap, and
         # it is exactly why the x86_64 job cannot use it: on an arm64 host `musl-gcc -m64` is
-        # rejected, which is why `build` pins the amd64 image and runs under emulation.
+        # rejected, which is why `build` crosses from arm64 instead of building natively.
+        #
+        # #709: `cargo zigbuild` supplies its OWN C compiler (zig's `cc`, which already knows
+        # every triple) and sets the CC_* variables itself. Exporting `musl-gcc` on top would
+        # override it and put the host-arch compiler back in charge of a foreign target, which is
+        # the exact x86_64 failure this job moved to zigbuild to escape. So the musl-gcc wiring
+        # below applies only to a PLAIN cargo build.
+        if printf '%s' "${CARGO:-cargo}" | grep -q zigbuild; then
+            echo "release: musl target via cargo-zigbuild — zig supplies the C compiler"
+        else
         case "$TRIPLE" in
             aarch64-*-linux-musl)
                 if ! command -v aarch64-linux-musl-gcc >/dev/null 2>&1 \
@@ -354,6 +363,7 @@ case "$TRIPLE" in
                 fi
                 ;;
         esac
+        fi
         ;;
     *-apple-darwin)
         # Apple's toolchain does not produce a static Mach-O against libSystem, and macOS REFUSES
