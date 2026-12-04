@@ -331,6 +331,10 @@ pub struct WaitingOn {
     pub name: String,
     /// How many tool calls the child has made since it was spawned.
     pub tools: usize,
+    /// #782: how long this wait has run, when the caller knows it. Only a pool wait supplies it —
+    /// it is the wait's own span, not the turn's, so a pool entered late in a long turn still reads
+    /// its true age. `None` draws no elapsed at all (the single-child row supplies none).
+    pub elapsed: Option<std::time::Duration>,
 }
 
 /// What the status row is showing.
@@ -669,10 +673,19 @@ impl Row {
                 // the wait the operator needs to see. `waiting` still covers the single-child case
                 // and every other caller.
                 if let Some(pool) = pool_wait {
-                    // `name` is already counted ("3 subtasks"), so the noun is not repeated here.
+                    // `name` is already counted ("3 subtasks"). The wait's OWN elapsed follows the
+                    // tool count — the turn's clock says nothing about how long this round has run,
+                    // and a pool entered 40 minutes into a turn must not read as 40 minutes old.
                     let noun = if pool.tools == 1 { "tool" } else { "tools" };
+                    let mut text = format!(" \u{b7} waiting on {}: {} {noun}", pool.name, pool.tools);
+                    if let Some(elapsed) = pool.elapsed {
+                        text.push_str(&format!(
+                            ", {}",
+                            fmt_elapsed(elapsed.as_millis() as u64)
+                        ));
+                    }
                     segs.push(Segment {
-                        text: format!(" \u{b7} {}: {} {noun}", pool.name, pool.tools),
+                        text,
                         token: Token::StatusText,
                     });
                 } else if let Some(waiting) = waiting {
@@ -1240,6 +1253,7 @@ mod tests {
             let waiting = WaitingOn {
                 name: "Explore".into(),
                 tools,
+                elapsed: None,
             };
             Row::working(1, TurnMetrics::default(), None).with_waiting(Some(waiting))
         };
@@ -1260,6 +1274,69 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert!(!none.contains("waiting on"), "no invented wait: {none}");
+    }
+
+    /// #782: a pool wait is drawn as `waiting on N subtasks: T tools, <wait's own age>`. The age is
+    /// the WAIT's, not the turn's: a pool entered late in a long turn must not read as hours old,
+    /// which is the same false claim #373 fixed for a frozen count.
+    #[test]
+    fn working_row_names_the_pool_wait_with_its_own_elapsed() {
+        let row = |subtasks: usize, tools: usize, secs: u64| {
+            let pool = WaitingOn {
+                name: format!("{subtasks} subtasks"),
+                tools,
+                elapsed: Some(std::time::Duration::from_secs(secs)),
+            };
+            Row::working(1, TurnMetrics::default(), None).with_pool_wait(Some(pool), 1)
+        };
+        let joined: String = row(2, 3, 12)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            joined.contains("waiting on 2 subtasks: 3 tools, 12.0s"),
+            "the row names the pool, its tool count and the wait's own age: {joined}"
+        );
+        // One tool is not `1 tools`.
+        let one: String = row(1, 1, 64)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            one.contains("waiting on 1 subtasks: 1 tool, 1m04s"),
+            "a single tool stays singular past a minute: {one}"
+        );
+        // The pool verb, so the row does not read `Thinking…` over a busy pool.
+        let verb: String = row(3, 0, 5)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(verb.contains(&format!("{POOL_WAIT_VERB}…")), "pool verb: {verb}");
+        // The turn's own clock is not substituted for the wait's.
+        let long_turn = Row::working(
+            1,
+            TurnMetrics {
+                elapsed_ms: 3_600_000,
+                ..TurnMetrics::default()
+            },
+            None,
+        )
+        .with_pool_wait(
+            Some(WaitingOn {
+                name: "4 subtasks".into(),
+                tools: 2,
+                elapsed: Some(std::time::Duration::from_secs(30)),
+            }),
+            1,
+        );
+        let late: String = long_turn.segments().iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            late.contains(", 30.0s"),
+            "the wait's age is drawn, not the hour-long turn's: {late}"
+        );
     }
 
     /// #295-U2: before the provider reports, no token claim is drawn at all (never a false `0`) —

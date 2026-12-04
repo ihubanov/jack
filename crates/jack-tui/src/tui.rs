@@ -2045,13 +2045,14 @@ impl<B: Backend> TuiUi<B> {
     /// the turn thread inside one call, so nothing is pushed while it runs and the counts are the
     /// only live source there is.
     fn pool_wait_on(&self) -> Option<WaitingOn> {
-        let (subtasks, tools, _) = self.pool_wait.snapshot()?;
+        let (subtasks, tools, elapsed) = self.pool_wait.snapshot()?;
         Some(WaitingOn {
             name: match subtasks {
                 1 => "1 subtask".to_string(),
                 n => format!("{n} subtasks"),
             },
             tools,
+            elapsed: Some(elapsed),
         })
     }
 
@@ -2072,6 +2073,8 @@ impl<B: Backend> TuiUi<B> {
             .map(|agent| WaitingOn {
                 name: agent.kind.clone(),
                 tools: agent.tools,
+                // The row shows this child's tool count; its own age is not drawn today.
+                elapsed: None,
             })
     }
 
