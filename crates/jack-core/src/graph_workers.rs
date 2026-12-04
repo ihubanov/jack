@@ -279,6 +279,66 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
     round
 }
 
+/// Whether a planned batch can genuinely overlap - the round-overlap question the decomposition
+/// gate must ask (#782).
+///
+/// [`planned_width`] answers a different one, and answering it was the bug. Its number is one
+/// round's length: every reader is admitted, and the shared-writer loop admits at most one and
+/// `break`s. **Adding writers never raises the count**, so a single lead-in reader makes any serial
+/// chain report width 2 - while [`run_ready`] runs one round per blocking call, so one reader + N
+/// shared writers is N+1 rounds of waiting. The width says two; the pool does five.
+///
+/// A batch therefore pays only when it has **at least two rows that share one round**, and only
+/// readers and worktree-isolated writers can:
+///
+/// * **readers** (an empty declared set) overlap each other and every peer. Two of them is the floor,
+///   and is the existing control arm.
+/// * **`isolation: "worktree"` writers** are fenced by their own checkout (#397), so they really do
+///   overlap theirs. Taken in plan order and judged against those already taken, exactly as
+///   [`safe_round`] admits them, so two such writers over one file count once. The judgement call
+///   this rule encodes: one reader beside one *isolated* writer is two genuinely overlapping rows
+///   and pays; the same pair with a shared writer does not.
+///
+/// A **shared-checkout writer** declines the whole batch, whatever the reader count. [`safe_round`]
+/// would run one in the readers' round, but `Bash` can write anywhere and no code can fence it, so
+/// every further writer is another round and the batch is a serial chain the main thread walks
+/// itself for less than minting a pool, a claim store and child agents to wait on it. Both real
+/// plans in the be749e4c journal are this case - one reader + four writers (width 2, 344 s) and
+/// three readers + one writer (width 4, 445 s). The second is why a reader count alone is not the
+/// test: three readers in front of one writer still leave that writer as a serial step.
+///
+/// An **undeclared** row declares nothing, so [`safe_round`] collapses the round to a single row for
+/// it. It declines too, keeping exactly the verdict that row already gets at dispatch.
+///
+/// Ids the graph no longer holds are skipped, so a stale or partial list is answerable.
+#[must_use]
+pub fn pays_to_decompose(graph: &Graph, planned: &[String]) -> bool {
+    let mut readers = 0usize;
+    let mut isolated: Vec<std::collections::BTreeSet<String>> = Vec::new();
+    for id in planned {
+        let Some(node) = graph.node(id) else { continue };
+        let Some(files) = write_set_of(&node.fields) else {
+            // Undeclared: it could write anything, so the round is one row and nothing overlaps it.
+            return false;
+        };
+        if files.is_empty() {
+            readers += 1;
+            continue;
+        }
+        if !declares_worktree(&node.fields) {
+            // A shared-checkout writer: a serial step, whatever it declares or whatever runs beside.
+            return false;
+        }
+        if isolated.iter().any(|taken| sets_overlap(taken, &files)) {
+            continue;
+        }
+        isolated.push(files);
+    }
+    // Two rows in one round is the smallest batch that overlaps at all - the same floor
+    // `planned_width` uses, now on rows known to share that round.
+    readers + isolated.len() >= 2
+}
+
 /// Whether two declared write sets name any file in common.
 fn sets_overlap(
     a: &std::collections::BTreeSet<String>,
@@ -1349,6 +1409,110 @@ mod tests {
             round.contains(&"w3".to_string()),
             "a disjoint isolated writer is unaffected: {round:?}"
         );
+    }
+
+    /// #782: the gate asks ROUND OVERLAP, not the width `safe_round` returns. The width cannot exceed
+    /// 2 here (every row declares a set, so every row is a reader or a shared writer), so a single
+    /// lead-in reader made a five-round serial chain read as "parallel, width 2".
+    ///
+    /// Both REAL batches from the operator's journal are pinned below, at their journal reader
+    /// counts, because they are the plans that froze the main thread for 344 s and 445 s.
+    #[test]
+    fn a_serial_chain_does_not_pay_but_two_readers_do() {
+        // Two readers: two rows that genuinely share one round. The control case.
+        let readers = graph_with_write_sets("g", &[("r1", Some(&[][..])), ("r2", Some(&[][..]))]);
+        assert!(pays_to_decompose(&readers, &ready_subtasks(&readers)));
+
+        // One reader alone overlaps nothing.
+        let lone = graph_with_write_sets("g", &[("r1", Some(&[][..]))]);
+        assert!(!pays_to_decompose(&lone, &ready_subtasks(&lone)));
+
+        // The two REAL batches, at their journal shape: one reader + four writers, and three readers
+        // + one writer. Both cleared the old width gate at 2 and 4 respectively.
+        let first = graph_with_write_sets(
+            "g",
+            &[
+                ("r", Some(&[][..])),
+                ("w1", Some(&["a.rs"][..])),
+                ("w2", Some(&["b.rs"][..])),
+                ("w3", Some(&["c.rs"][..])),
+                ("w4", Some(&["d.rs"][..])),
+            ],
+        );
+        assert!(!pays_to_decompose(&first, &ready_subtasks(&first)));
+
+        let second = graph_with_write_sets(
+            "g",
+            &[
+                ("r1", Some(&[][..])),
+                ("r2", Some(&[][..])),
+                ("r3", Some(&[][..])),
+                ("w", Some(&["findings.md"][..])),
+            ],
+        );
+        assert!(!pays_to_decompose(&second, &ready_subtasks(&second)));
+
+        // An undeclared row collapses the round however many readers surround it.
+        let undeclared = graph_with_write_sets(
+            "g",
+            &[("r1", Some(&[][..])), ("r2", Some(&[][..])), ("u", None)],
+        );
+        assert!(!pays_to_decompose(
+            &undeclared,
+            &ready_subtasks(&undeclared)
+        ));
+    }
+
+    /// The judgement call in #782: an `isolation: "worktree"` writer is fenced by its own checkout
+    /// (#397), so a reader beside it really does overlap and the pair pays. The same pair with a
+    /// shared-checkout writer does not, which is what keeps the real one-reader-one-writer batches
+    /// declining — none of them declare isolation.
+    #[test]
+    fn an_isolated_writer_pays_beside_a_reader_but_a_shared_one_does_not() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, fields)) in [
+            ("r", json!({ "write_set": [] })),
+            (
+                "w",
+                json!({ "write_set": ["a.rs"], "isolation": "worktree" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields,
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        assert!(
+            pays_to_decompose(&graph, &ready_subtasks(&graph)),
+            "a reader beside an isolated writer are two rows in one round"
+        );
+
+        // Same shape, shared writer: now it is two rounds and declines.
+        let shared =
+            graph_with_write_sets("g", &[("r", Some(&[][..])), ("w", Some(&["a.rs"][..]))]);
+        assert!(!pays_to_decompose(&shared, &ready_subtasks(&shared)));
     }
 
     /// #655: a subtree declaration covers the files under it, so `dir/**` and `dir/x.rs` are the

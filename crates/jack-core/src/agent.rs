@@ -8863,15 +8863,18 @@ impl Agent {
                 .collect();
             // `to_events` skips rows the graph already holds, so `planned` is exactly the NEW work:
             // the set whose independence decides whether this plan is worth a graph at all.
-            let width = crate::graph_workers::planned_width(
-                &batch,
-                &planned,
-                crate::graph_workers::max_width(),
-            );
-            if width <= 1 {
+            //
+            // The question is ROUND OVERLAP, not width. `planned_width` returns one round's length,
+            // and for a planner-decomposition batch it can only ever be 1 or 2 (every row declares a
+            // set, so every row is a reader or a shared writer, and `safe_round` admits at most one
+            // writer). One lead-in reader therefore read as "parallel, width 2" in front of a
+            // four-writer serial chain; but only READERS share a round and `run_ready` runs ONE round
+            // per call, so that plan was five rounds of waiting with the main thread frozen behind
+            // it. See `pays_to_decompose` for the rule that replaces the width test.
+            if !crate::graph_workers::pays_to_decompose(&batch, &planned) {
                 jack_provider::debug::log(&format!(
-                    "jack-planner: decomposition of {} node(s) runs at width {width} - leaving it to \
-                     the main thread",
+                    "jack-planner: decomposition of {} node(s) is a serial chain - leaving it to the \
+                     main thread",
                     planned.len()
                 ));
                 return None;
