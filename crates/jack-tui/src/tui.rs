@@ -3462,11 +3462,20 @@ impl<B: Backend> TuiUi<B> {
                         .with_monitors(monitors)
                         .with_monitor_labels(monitor_labels.clone())
                         .with_background_tasks(background_tasks);
-                    let reserved: usize = suffix
+                    let mut reserved: usize = suffix
                         .segments()
                         .iter()
                         .map(|s| s.text.chars().count())
                         .sum();
+                    // #767: the row above is built with EMPTY hints, so it draws the lead alone;
+                    // the row actually rendered carries hints and therefore also the ` · ` joiner
+                    // between them — three columns the sum above never sees. That shortfall
+                    // clipped the row's last characters (`1 background tas`). Reserved whether or
+                    // not the hints end up drawn: when the footer fits to nothing the joiner is
+                    // not drawn and the three columns are simply spare.
+                    if waiting_for_you {
+                        reserved += " · ".chars().count();
+                    }
                     let width = (bar_width as usize).saturating_sub(reserved);
                     let fitted = fit_footer(&base, &chips, width);
                     if fitted.is_empty() && !suffix.segments().is_empty() {
