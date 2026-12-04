@@ -350,6 +350,11 @@ pub struct WaitingOn {
     pub elapsed: Option<std::time::Duration>,
 }
 
+/// #767: the idle row's lead when the last turn ended and nothing is running. Drawn instead of a
+/// bare key-hint line so "the turn is over, the next move is yours" is visible at a glance, which a
+/// row identical to a busy session's could not be.
+pub const WAITING_FOR_YOU: &str = "waiting for you";
+
 /// What the status row is showing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -357,6 +362,13 @@ pub enum Row {
     Idle {
         /// Key hints, **derived from the keymap**, not written here.
         hints: Vec<Segment>,
+        /// #767: the last turn ended and nothing is running — the operator is the next actor.
+        ///
+        /// Before this the idle row was byte-identical whether the turn finished its work or
+        /// stopped too early, so a session that sat idle *by mistake* looked exactly like one that
+        /// was done. On, the row leads with `waiting for you`; the flag is cleared the instant a
+        /// turn starts, so it can never outlive the state it describes.
+        waiting_for_you: bool,
         /// #471: how many background monitors are live. `0` draws nothing, so a session with no
         /// monitors renders exactly as before.
         monitors: usize,
@@ -425,6 +437,7 @@ impl Row {
         if hints.is_empty() {
             return Row::Idle {
                 hints: Vec::new(),
+                waiting_for_you: false,
                 monitors: 0,
                 monitor_labels: Vec::new(),
                 background_tasks: 0,
@@ -435,6 +448,7 @@ impl Row {
                 text: hints.to_string(),
                 token: Token::Hint,
             }],
+            waiting_for_you: false,
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
@@ -452,10 +466,27 @@ impl Row {
                 text: "starting…".to_string(),
                 token: Token::Hint,
             }],
+            waiting_for_you: false,
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
         }
+    }
+
+    /// #767: mark the idle row as **waiting for the operator** — the last turn ended and nothing is
+    /// running. A no-op on the working row (there is nothing to wait for while a turn runs).
+    ///
+    /// This is the whole of #767's status requirement: "idle" and "idle because a turn stopped too
+    /// early" drew the same row, so the operator could not tell done from hung mid-plan.
+    #[must_use]
+    pub fn waiting_for_you(mut self, waiting: bool) -> Self {
+        if let Row::Idle {
+            waiting_for_you, ..
+        } = &mut self
+        {
+            *waiting_for_you = waiting;
+        }
+        self
     }
 
     /// The working row: the verb is fixed by `turn`, the numbers come from `metrics`, and the
@@ -601,11 +632,28 @@ impl Row {
         match self {
             Row::Idle {
                 hints,
+                waiting_for_you,
                 monitors,
                 monitor_labels,
                 background_tasks,
             } => {
-                let mut segs = hints.clone();
+                // #767: the operator is the next actor, so the row says so before the key hints.
+                // Drawn ahead of them because it is state, not optional copy — the hints are what
+                // the sentence is ABOUT once the operator knows the turn ended.
+                let mut segs = Vec::new();
+                if *waiting_for_you {
+                    segs.push(Segment {
+                        text: WAITING_FOR_YOU.to_string(),
+                        token: Token::Success,
+                    });
+                    if !hints.is_empty() {
+                        segs.push(Segment {
+                            text: " · ".to_string(),
+                            token: Token::DimDetail,
+                        });
+                    }
+                }
+                segs.extend(hints.clone());
                 push_monitors(&mut segs, *monitors, monitor_labels);
                 push_background_tasks(&mut segs, *background_tasks);
                 segs
@@ -904,6 +952,12 @@ pub fn context_entries(hints: &str, tip: Option<&str>, notices: &[String]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row as the operator reads it. Segment text already carries its own ` · `
+    /// separator (see `Row::segments`), so this is a plain concatenation, not a re-join.
+    fn joined(row: Row) -> String {
+        row.segments().into_iter().map(|s| s.text).collect()
+    }
 
     fn sample_payload() -> StatuslinePayload {
         StatuslinePayload {
@@ -1537,6 +1591,42 @@ mod tests {
             .map(|s| s.text)
             .collect();
         assert!(after.contains("Thinking\u{2026}"), "verb restored: {after}");
+    }
+
+    /// #767: the idle row must SAY a turn ended. Before this the idle row was byte-identical
+    /// whether the last turn finished its work or stopped too early, so a session sitting idle by
+    /// mistake looked exactly like a finished one — the reported defect.
+    #[test]
+    fn an_idle_row_leads_with_waiting_when_the_turn_ended() {
+        let plain = joined(Row::idle("enter submits"));
+        assert!(
+            !plain.contains(WAITING_FOR_YOU),
+            "an unqualified idle row must be unchanged: {plain}"
+        );
+
+        let waiting = joined(Row::idle("enter submits").waiting_for_you(true));
+        assert!(
+            waiting.starts_with(WAITING_FOR_YOU),
+            "the state leads the row, ahead of the optional hint copy: {waiting}"
+        );
+        assert!(
+            waiting.contains("enter submits"),
+            "the hints still follow it: {waiting}"
+        );
+
+        // With no hints at all the flag still draws — "waiting for you" with nothing after it, never
+        // a dangling separator.
+        let bare = joined(Row::idle("").waiting_for_you(true));
+        assert_eq!(bare, WAITING_FOR_YOU);
+
+        // The builder is a no-op on the working row: there is nothing to wait for mid-turn.
+        let working: String = Row::working(1, TurnMetrics::default(), None)
+            .waiting_for_you(true)
+            .segments()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert!(!working.contains(WAITING_FOR_YOU), "working row: {working}");
     }
 
     /// #437: a tool's silence is explained, so it is not the stall cue. The same 10 s of no token

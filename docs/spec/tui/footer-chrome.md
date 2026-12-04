@@ -1,6 +1,6 @@
 # Spec: the bottom chrome names the mode and the interrupt key (#295/U4)
 
-**Area:** `area::tui` · **Issue:** #295 (row U4) · **Status:** Jack design, witnessed by a renderer
+**Area:** `area::tui` · **Issue:** #295 (row U4), #767 (the settled-turn lead) · **Status:** Jack design, witnessed by a renderer
 test, a CI footer check over a committed 160×40 grid, and five executed pty gates
 **Observed build:** — none. The reference CLI was not launched for this row; every claim is an
 observation of Jack's own renderer, its tests, or a recorded grid.
@@ -40,7 +40,28 @@ Three companion hints follow the same rule and each is suppressed when it would 
 A session with an empty task list and nothing detached renders **exactly** the footer it rendered
 before, which is what keeps every pinned idle frame byte-identical.
 
-## 3. The footer carries the mode when the composer cannot
+## 3. The idle row says the turn ended
+
+A settled turn whose last words were *"Next is the health check"* left the idle row **byte-identical**
+to one that had finished its work, so an operator reading the screen saw a session that looked done
+when it had stopped mid-plan (#767). The idle row now **leads** with `waiting for you`
+(`status.rs:332`, drawn in `Row::segments` at `:580`), ahead of the key hints — it is state, and the
+hints are what the sentence is *about* once the operator knows the turn ended.
+
+The flag is `Row::waiting_for_you` (`:452`), set from the renderer's `waiting_for_you` mutex: `true`
+when `TurnFinished` settles a turn (`tui.rs:8723`), cleared the instant `TurnStarted` runs (`:8279`) —
+so it can never outlive the state it names. It is read in the same frame snapshot as the working row
+(`:5080`), so the row and the flag that qualifies it are never one frame apart.
+
+Because the lead is drawn on the row that also carries the counts and hints, it is part of the width
+the hint match reserves (`:6031`), on both the measured and the drawn row — reserving only the counts
+would push the hint text under the lead and clip exactly the hints the row exists to show.
+
+Two narrowings keep every pinned idle frame honest: the lead draws **only** on a settled idle row, so
+an ordinary session's footer is unchanged, and the builder is a no-op on the working row, where there
+is nothing to wait for.
+
+## 4. The footer carries the mode when the composer cannot
 
 When the composer had no room to draw its badge, the footer names the mode instead — the one row that
 can always spare the words. It is pushed as a **chip** rather than appended as copy, so `fit_footer`
@@ -52,14 +73,14 @@ hints must leave room for them. Their width is measured from the row that actual
 built with empty hints — rather than re-spelled at the call site, so the two can never drift
 (`:4982-4993`).
 
-## 4. The busy row names the interrupt key
+## 5. The busy row names the interrupt key
 
 While a turn is in flight the status row appends the **live interrupt key** (`esc to interrupt`),
 derived from the same keymap table (`status.rs:590-595`). The hint sits **outside** the
 `live`/`is_stalled` branch, so a hung turn keeps advertising the key: the wait is a wait for
 **arrival**, not for speed.
 
-## 5. The two counts are drawn now, and the clauses that said otherwise are withdrawn
+## 6. The two counts are drawn now, and the clauses that said otherwise are withdrawn
 
 `MonitorsChanged` carries the live monitor count (`crates/jack-cli/src/interactive.rs:1011`, consumed
 at `tui.rs:7020`) and `BackgroundTasksChanged` the detached-child count (`:1394`, consumed at `:7025`).
@@ -67,7 +88,7 @@ at `tui.rs:7020`) and `BackgroundTasksChanged` the detached-child count (`:1394`
 ` · N monitor(s)` and ` · N background task(s)` via `Row::with_monitors` / `with_background_tasks`
 (`:465`, `:476`) — and **`0` draws nothing**, so an ordinary session's row stays byte-identical.
 
-## 6. What is graded, and where
+## 7. What is graded, and where
 
 **Renderer seam:**
 `crates/jack-tui/src/tui.rs::tests::footer_names_the_mode_and_the_interrupt_key` asserts all three
@@ -94,7 +115,7 @@ would send a reader to different places. `--self-test` exercises all three arms.
 | `accept_371_ctrl_k_stops_a_running_background_agents_shell` | ` · 1 background task` while a real detached child's shell is provably alive |
 | `gate102_ctrl_b_opens_and_esc_closes_the_background_task_list` | `^B bg` on the idle row while that child is still alive — one needle proving both that a child is detached **and** that the turn settled |
 
-## 7. Non-coverage
+## 8. Non-coverage
 
 1. **The busy row is witnessed for the interrupt hint only via a hung turn.** No committed grid can
    carry an in-flight row, because every capture settles before snapshotting.

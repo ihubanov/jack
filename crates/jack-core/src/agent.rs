@@ -206,6 +206,16 @@ pub struct AgentConfig {
     /// run may cost is a deployment's decision, and the count is the RUN's, not a constant.
     /// [`crate::malformed::MalformedSettings::default`] keeps the shipped value.
     pub malformed: crate::malformed::MalformedSettings,
+    /// #767: the **interactive forward-intent re-prompt**. In a session with a reader, a turn that
+    /// announces its next step and then stops used to end in silence: the operator read "Next is
+    /// the UAT fleet health check" as *still working* and sat idle with three objectives open.
+    /// With this armed the loop answers such a turn once or twice per user turn
+    /// ([`crate::narration::INTERACTIVE_MAX_CONTINUATIONS`]) instead of ending.
+    ///
+    /// `JACK_FORWARD_INTENT_CONTINUE=0` switches it off through
+    /// [`crate::narration::NarrationSettings::from_env`], the same env-first shape
+    /// `JACK_VERIFY_GATE` uses. Default ON: it is a fix, not an experiment.
+    pub narration: crate::narration::NarrationSettings,
     /// The per-round thinking policy (#680 Lever B, #661), from `JACK_THINK_POLICY`.
     ///
     /// Default [`crate::think_policy::ThinkPolicy::Off`]: the loop states no per-round thinking
@@ -268,6 +278,7 @@ impl Default for AgentConfig {
             language_anchor: None,
             response_language: None,
             malformed: crate::malformed::MalformedSettings::default(),
+            narration: crate::narration::NarrationSettings::default(),
             think_policy: crate::think_policy::ThinkPolicy::default(),
         }
     }
@@ -5095,6 +5106,42 @@ impl Agent {
         // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
         // the run instead of spinning; a turn that calls a tool resets it.
         let mut narration_continues: u32 = 0;
+        // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
+        // budget from `narration_continues` above, and deliberately not reset by a tool call: that
+        // counter is the RUN's and is spent by any work at all, while this one bounds how often one
+        // prompt may be re-asked and so must survive the tools the first re-prompt produces. An
+        // interactive run IS one user turn — the driver appends the prompt and calls the loop for
+        // it — so a fresh prompt starts at zero without any reset seam.
+        let mut forward_continues: u32 = 0;
+        // #767: an error RESULT anywhere in this user turn is a blocking condition — the model owes
+        // a reaction to it (a fix, a re-plan, or a question) and a next-step announcement beside one
+        // is already explained. A refusal before execution (#378 read budget, §11.5 dispatch guard)
+        // is `is_error` too and counted the same way: the turn was still not clean.
+        //
+        // Declared HERE, not beside `ran_command` in the loop: `ran_command` is per model call
+        // because it means "a command ran in THIS model call", but the forward-intent check fires on
+        // a LATER iteration than the calls that set these — declaring them in the loop reset them
+        // one iteration too early and every assignment was dead. That is what the compiler's
+        // `value assigned is never read` on both flagged, and it would have made clause (v) vacuous
+        // silently.
+        let mut failed_call = false;
+        // #767: and a permission refusal specifically: the engine stopped the call and the model must
+        // react to that (re-plan, or ask the user to grant it), so a next-step announcement beside
+        // one is already accounted for. Classified by the same `tool_failure` rule the reasoning
+        // window uses, so "permission" means here what it means everywhere else in the loop. A
+        // permission DIALOG cannot be open at this point — an interactive ask blocks the turn until
+        // it is answered — so the refusal in the log is the observable form of "permission awaited".
+        let mut permission_refused = false;
+        // #767: the objectives the thread still has open, read ONCE before the loop. Read here
+        // rather than per round because it only gates the final turn, and a `request_messages` fold
+        // can take the same tier lock in between. Main thread only: a sub-agent's own prompt is not
+        // a thread objective, so a child would continue against its parent's pins. `0` for an
+        // unarmed tier, which is every deployment without `JACK_DYN_MEM_THREAD`.
+        let open_objectives = self
+            .thread_state
+            .as_ref()
+            .filter(|_| self.config.agent_id.is_none())
+            .map_or(0, |state| state.lock_ok().pins().len());
         // #650 (A.4): how many `end_turn` claims this headless run has refused because nothing
         // proved the task's goal while budget remained. Bounded by the same
         // `narration::MAX_CONTINUATIONS`, so a model that never produces anything still ends the
@@ -5372,7 +5419,13 @@ impl Agent {
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
+            // #767: a report folded on THIS turn is background work the turn is answering, so it
+            // is outstanding at the end-of-turn carve-out below. Without this the drain made the
+            // channel look empty by the time that check ran and the arm continued over a reply that
+            // was already a status — the very report the #596 re-land wants delivered by the relay.
+            let mut report_folded = false;
             if let Some(text) = self.fold_background_reports(&mut messages) {
+                report_folded = true;
                 pending_report = Some(match pending_report.take() {
                     Some(prev) => format!("{prev}\n\n{text}"),
                     None => text,
@@ -6447,6 +6500,12 @@ impl Agent {
                     // `is_error` is required: a call refused before execution (#378 read budget,
                     // §11.5 dispatch guard) is not a command that ran, and counting it would let a
                     // run that executed nothing clear check (2)/(3) on a refusal it was handed.
+                    if out.is_error {
+                        failed_call = true;
+                        if crate::tool_failure::classify(&out.content).tag() == "permission" {
+                            permission_refused = true;
+                        }
+                    }
                     if !out.is_error
                         && crate::verify::COMMAND_TOOLS
                             .iter()
@@ -7026,8 +7085,11 @@ impl Agent {
             // report back" is exactly the announcement this detector matches, and it is a truthful
             // one when a child is live — so a live child makes the sentence a status, not a
             // truncated task.
-            let background_outstanding =
-                self.tasks.running() > 0 || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
+            // #767: `report_folded` is in this list because the drain above empties the channel, so
+            // `!ch.is_empty()` alone is false by now for exactly the report that makes ending right.
+            let background_outstanding = self.tasks.running() > 0
+                || report_folded
+                || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
             if self.config.dispatch.headless
                 && !background_outstanding
                 && narration_continues < crate::narration::MAX_CONTINUATIONS
@@ -7050,6 +7112,67 @@ impl Agent {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
                         text: crate::narration::NARRATION_CONTINUE.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #767: the same narration, on the INTERACTIVE path, where #596 said the reader would
+            // recover it. The operator's session ended on "Next is the UAT fleet health check, then
+            // the two fleet-lane tests." and sat idle; he read that as still working, asked nothing,
+            // and three objectives were still open. A reader only recovers the sentence if the
+            // reader NOTICES it, and "announce the plan, then stop" is exactly the shape they do not.
+            //
+            // Ordered after the headless arm and before the deliverable check: the two narration
+            // arms are disjoint by the `headless` clause, so a `-p` run is byte-identical, and this
+            // sits ahead of the gates that would otherwise spend their own budget on the same turn.
+            //
+            // Every clause is the narrow direction, and each is a condition #767 names:
+            //  (i) `!headless` — #596's arm owns the print path;
+            //  (ii) the switch, ON by default, `JACK_FORWARD_INTENT_CONTINUE=0` to disable;
+            //  (iii) a last-sentence question ends the turn — the USER is the next actor;
+            //  (iv) no open objective ends it — nothing is tracking the announced step;
+            //  (v) a blocking condition ends it: an errored call on this turn, or a permission ask
+            //      the turn left open;
+            //  (vi) `forward_continues` is the USER TURN's budget, so a model that only narrates
+            //      still ends;
+            //  (vii) `background_outstanding` is the #596 re-land carve-out, reused rather than
+            //      recomputed — with a child live, ending is RIGHT and the relay turn carries the
+            //      report, so continuing here would hold the run inside the loop and lose it.
+            let forward_intent = !self.config.dispatch.headless
+                && self.config.narration.forward_intent
+                && open_objectives > 0
+                && !failed_call
+                && !permission_refused
+                && !background_outstanding
+                && forward_continues < crate::narration::INTERACTIVE_MAX_CONTINUATIONS
+                && crate::narration::decide_interactive(
+                    &turn_text(&turn.blocks),
+                    open_objectives > 0,
+                ) == crate::narration::Decision::Continue;
+            if forward_intent {
+                forward_continues += 1;
+                // The re-prompt IS a fresh chance: the model is told to carry on, so a fault that
+                // held the arm back once must not also refuse it the chance it just asked for.
+                failed_call = false;
+                permission_refused = false;
+                jack_provider::debug::log(&format!(
+                    "forward-intent-tool-free-turn round={turns} \
+                     continues={forward_continues} open_objectives={open_objectives} \
+                     action=continue"
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the reply announced a next step and stopped — re-prompting \
+                         ({forward_continues}/{})",
+                        crate::narration::INTERACTIVE_MAX_CONTINUATIONS
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: crate::narration::FORWARD_INTENT_CONTINUE.to_string(),
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
@@ -20314,6 +20437,286 @@ mod tests {
                 _ => None,
             });
         assert_eq!(last, Some("The task is complete: a.rs has one line."));
+    }
+
+    /// The objective every #767 arm is owed to. One constant so the five arms cannot drift into
+    /// testing different sentences.
+    const OBJECTIVE: &str = "UAT the fleet health check";
+
+    /// An **interactive** agent: `headless` false and the forward-intent switch at its shipped
+    /// default (ON), so these arms exercise the path #767 actually lives on. `objective` arms the
+    /// thread tier with one open pin — the condition that makes the announcement owed.
+    fn interactive_agent(provider: SharedStub, objective: Option<(&str, &str)>) -> Agent {
+        let agent = Agent::new(Box::new(provider), interactive_config());
+        match objective {
+            Some((session, text)) => arm_objective(agent, session, text),
+            None => agent.with_thread_tier(jack_dynmem::ThreadState::new(true), None),
+        }
+    }
+
+    /// The interactive config the arms share. `Default` already has `headless: false` and the
+    /// switch ON; naming them keeps a future default change from silently rewriting the arms.
+    fn interactive_config() -> AgentConfig {
+        AgentConfig {
+            model: "stub-model".into(),
+            narration: crate::narration::NarrationSettings::install_default(),
+            ..Default::default()
+        }
+    }
+
+    /// Arm the tier with one open objective, so the announced step has something tracking it.
+    fn arm_objective(agent: Agent, session: &str, text: &str) -> Agent {
+        let agent = agent.with_thread_tier(jack_dynmem::ThreadState::new(true), None);
+        agent
+            .thread_state
+            .clone()
+            .expect("the tier is armed")
+            .lock_ok()
+            .observe_turn(session, text, &ObjectiveJudge);
+        assert_eq!(
+            agent
+                .thread_state
+                .as_ref()
+                .expect("the tier is armed")
+                .lock_ok()
+                .pins()
+                .len(),
+            1,
+            "the arm is only meaningful with the objective open"
+        );
+        agent
+    }
+
+    /// A channel holding ONE undrained report — the `background_outstanding` condition without
+    /// needing a real child: `!ch.is_empty()` is exactly what the loop's carve-out reads.
+    fn channel_with_report() -> NotificationChannel {
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-767", "fleet probe"),
+            report: "still probing".into(),
+            bound_note: None,
+            brief: None,
+            is_error: false,
+            terminal: false,
+        });
+        channel
+    }
+
+    /// #767: an interactive run must not END on a turn that only announces the next step.
+    ///
+    /// The operator's live session ended on "Next is the UAT fleet health check, then the two
+    /// fleet-lane tests." and sat idle; he read it as still working. #596 fixed this for `--print`
+    /// only, on the theory that a reader recovers by typing "go on" — this is the arm that hands the
+    /// sentence back to the model instead.
+    ///
+    /// Three arms in one test because the ORDER is the point: the pre-fix run ended on turn 1, so a
+    /// green assertion on the completion text alone could be met by a run that never continued.
+    #[tokio::test]
+    async fn an_interactive_run_continues_past_a_narration_only_turn() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Turn 1: the #767 witness, verbatim, ending with no tool call.
+                .with_script(end_turn_script(
+                    "Next is the UAT fleet health check, then the two fleet-lane tests.",
+                ))
+                // Turn 2: the work the announcement promised.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"docs/fleet.md\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // Turn 3: a completion statement, which must end the run.
+                .with_script(end_turn_script(
+                    "The task is complete: both fleet lanes are green.",
+                )),
+        );
+        // A thread objective is what the announced step is OWED to; without one the arm is
+        // correctly silent (the `no_open_objective` arm below).
+        let agent = interactive_agent(provider.clone(), Some(("sess-767:u1", OBJECTIVE)))
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning("line 1")),
+            );
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the run must finish on the completion turn, not the announcement"
+        );
+        assert_eq!(
+            result.turns, 3,
+            "announcement, the call it promised, then completion"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            3,
+            "the narrated turn must not be the last request the model sees"
+        );
+        // The continuation is harness feedback: a META user turn carrying #767's wording, so the
+        // re-prompt can never be mistaken for a cue or pinned as an objective (#228).
+        let nudged = result.messages.iter().any(|message| {
+            message.is_meta
+                && matches!(
+                    message.content.first(),
+                    Some(ContentBlock::Text { text })
+                        if text.as_str() == crate::narration::FORWARD_INTENT_CONTINUE
+                )
+        });
+        assert!(
+            nudged,
+            "the forward-intent re-prompt must be in the transcript"
+        );
+        // And what the operator is left looking at is the completion, never the announcement.
+        let last = result
+            .messages
+            .last()
+            .and_then(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            });
+        assert_eq!(
+            last,
+            Some("The task is complete: both fleet lanes are green.")
+        );
+    }
+
+    /// #767: a reply that ends by ASKING the user does not continue — the user is the next actor,
+    /// so a re-prompt would race the operator's own answer.
+    #[tokio::test]
+    async fn an_interactive_turn_ending_in_a_question_ends() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
+            end_turn_script(
+                "Next is the UAT fleet health check. Want me to also run the fleet-lane tests?",
+            ),
+        ));
+        let agent = interactive_agent(provider.clone(), Some(("sess-767:u2", OBJECTIVE)));
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(provider.requests().len(), 1, "the question ends the turn");
+        assert!(
+            !result.messages.iter().any(|m| m.is_meta),
+            "no re-prompt may reach a turn that asked something"
+        );
+    }
+
+    /// #767: with NO open objective the announcement is only a status line — nothing is tracking
+    /// the step it names, so ending is right and the arm stays silent.
+    #[tokio::test]
+    async fn an_interactive_turn_with_no_open_objective_ends() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("Next is the UAT fleet health check.")),
+        );
+        // The tier is armed but holds no pins.
+        let agent = interactive_agent(provider.clone(), None);
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(provider.requests().len(), 1, "no pin, no continuation");
+    }
+
+    /// #767: the switch OFF leaves the interactive path exactly as it was before the fix — the
+    /// same narration, the same open objective, and the run still ends on it.
+    #[tokio::test]
+    async fn the_switch_off_disables_the_forward_intent_arm() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("Next is the UAT fleet health check.")),
+        );
+        let mut config = interactive_config();
+        config.narration = crate::narration::NarrationSettings {
+            forward_intent: false,
+        };
+        let agent = Agent::new(Box::new(provider.clone()), config);
+        let agent = arm_objective(agent, "sess-767:u3", OBJECTIVE);
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "switched off, the announcement ends the run"
+        );
+    }
+
+    /// #767: the budget is the USER TURN's and it holds — a model that only ever narrates is
+    /// re-prompted exactly [`crate::narration::INTERACTIVE_MAX_CONTINUATIONS`] times and then ends,
+    /// rather than spinning inside one prompt.
+    ///
+    /// `max_turns` is left unset on purpose: a run that needed the cap to stop would not prove the
+    /// budget, it would prove the cap.
+    #[tokio::test]
+    async fn the_forward_intent_budget_holds_across_a_narrating_run() {
+        let narration = "Next is the UAT fleet health check.";
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for _ in 0..8 {
+            provider = provider.with_script(end_turn_script(narration));
+        }
+        let provider = SharedStub::new(provider);
+
+        let agent = interactive_agent(provider.clone(), Some(("sess-767:u4", OBJECTIVE)));
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            provider.requests().len(),
+            1 + crate::narration::INTERACTIVE_MAX_CONTINUATIONS as usize,
+            "one narrated turn, the budget's re-prompts, then the end"
+        );
+    }
+
+    /// #767 × #596 re-land: a **live child** still ends the turn. Ending is RIGHT while background
+    /// work runs — the driver settles it and the relay turn carries the report — so continuing here
+    /// would hold the run inside the loop and lose the report. This is the carve-out the issue says
+    /// must survive, asserted on the interactive path the fix newly reaches.
+    #[tokio::test]
+    async fn a_live_background_child_still_ends_an_interactive_turn() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("Next is the UAT fleet health check.")),
+        );
+        let agent = interactive_agent(provider.clone(), Some(("sess-767:u5", OBJECTIVE)))
+            // An undrained report IS "background outstanding": the relay turn is still owed.
+            .with_background_reports(channel_with_report());
+
+        let result = agent
+            .run(vec![s4_user("UAT the fleet health check")])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "a live child makes the announcement a truthful status, not a truncation"
+        );
     }
 
     #[tokio::test]

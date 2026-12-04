@@ -371,6 +371,10 @@
           "path": "crates/jack-cli/src/sampling_host.rs"
         },
         {
+          "name": "JACK_FORWARD_INTENT_CONTINUE",
+          "path": "crates/jack-core/src/narration.rs"
+        },
+        {
           "name": "JACK_FUNCTION_RESULT_CLEARING",
           "path": "crates/jack-cli/src/session_facts.rs"
         },

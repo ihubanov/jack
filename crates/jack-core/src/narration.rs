@@ -5,12 +5,21 @@
 //! simulator and the example gates file.", and it stopped after four turns; Terminus 2 kept working
 //! for 53 minutes on the same model and solved the task.
 //!
-//! ## Why a detector here, and only in headless
+//! ## Why a detector here
 //!
-//! The interactive TUI already recovers: the user reads the sentence, sees the turn end, and types
-//! "go on". `--print` has no such reader, so the same sentence is a silent truncation of the task.
-//! The interactive path is therefore untouched by construction — [`decide`] is only consulted when
-//! the run is headless.
+//! `--print` has no reader, so the same sentence is a silent truncation of the task, and
+//! [`decide`] is consulted unconditionally there. An interactive session has a reader, but #767
+//! measured that the reader does not recover it reliably: the operator read "Next is the UAT fleet
+//! health check, then the two fleet-lane tests." as *still working* and sat idle, with three
+//! objectives still open. So the interactive path now asks a **narrower** question —
+//! [`decide_interactive`] — behind three conditions the headless arm does not need (the user asked
+//! nothing, the thread has open objectives, nothing is blocking), and answers it at most
+//! [`INTERACTIVE_MAX_CONTINUATIONS`] times per **user turn**.
+//!
+//! The two arms stay SEPARATE rather than one widened `decide`: `--print` runs must not gain the
+//! open-objective condition (a headless run has no tier on most deployments, so requiring open
+//! objectives there would disarm #596's fix), and an interactive turn must not gain the headless
+//! arm's unconditional answer to a bare "I'll…" with no objective behind it.
 //!
 //! This is deliberately a **deterministic, judge-free** detector over the turn's own final
 //! sentence, in the house style of [`crate::promised_resume`]: the phrasing the loop must not
@@ -151,6 +160,132 @@ pub fn decide(text: &str) -> Decision {
     }
 }
 
+/// How many forward-intent re-prompts one **user turn** may be answered with.
+///
+/// Two, matching [`MAX_CONTINUATIONS`]: the observed shape ("announce the plan, then stop") is
+/// recovered by the first, and a model that only ever narrates still ends on the third narrated
+/// turn instead of spinning. This budget is the USER TURN's, not the run's: it is a run local, and
+/// an interactive run *is* one user turn — the driver appends the prompt and calls the loop for it
+/// — so a fresh prompt starts a fresh budget while the headless `narration_continues` keeps its own.
+pub const INTERACTIVE_MAX_CONTINUATIONS: u32 = 2;
+
+/// The re-prompt handed to an interactive model whose turn announced a next step and stopped.
+///
+/// #767's wording, kept exactly: it names the fault and gives the model the two honest exits — do
+/// the work, or ask the user.
+pub const FORWARD_INTENT_CONTINUE: &str = "You announced the next step but stopped; do it now or \
+     ask the user explicitly.";
+
+/// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
+/// plan the model owes.
+///
+/// The structural test is the trailing `?`, but a model writing prose often ends "Want me to also
+/// do X." with a full stop, so the last sentence is scanned for these openers too. Every entry is
+/// addressed *at* the reader — "should I", "want me to", "shall I" — so a self-action ("I should
+/// run the tests") is not a question.
+const QUESTION_PHRASES: &[&str] = &[
+    "want me to",
+    "would you like",
+    "do you want",
+    "should i",
+    "shall i",
+    "may i",
+    "can i",
+    "which would you",
+    "any preference",
+    "your call",
+    "let me know",
+    "confirm",
+];
+
+/// Whether the reply **asks the user something** in its last sentence.
+///
+/// A question wins over a trailing look-ahead: "I've read both files. Want me to also run the
+/// suite?" ends the turn correctly — the user is the next actor.
+#[must_use]
+pub fn asks_the_user(text: &str) -> bool {
+    // The closing `?` is the reliable structural signal and is tested on the whole text, because
+    // [`last_sentence`] splits *on* the `?` and would strip it.
+    if text.trim_end().ends_with('?') {
+        return true;
+    }
+    let tail = last_sentence(text).to_ascii_lowercase();
+    !tail.is_empty() && QUESTION_PHRASES.iter().any(|phrase| tail.contains(phrase))
+}
+
+/// Decide whether an **interactive** turn that would otherwise end must be re-prompted (#767).
+///
+/// Narrower than [`decide`] in both directions that matter to a session with a reader:
+///
+/// - **A question ends the turn.** The user is the next actor, so re-prompting would race the
+///   operator's own reply.
+/// - **No open objective ends the turn.** "Next I'll…" with an empty thread is a status line about
+///   a task nobody is tracking; there is nothing the continuation could be owed to.
+///
+/// Everything else is [`decide`]'s own rule, unchanged: the completion veto still holds (a stated
+/// completion is a finished task even when its last clause looks ahead), and the narration scan is
+/// still the **tail** only.
+#[must_use]
+pub fn decide_interactive(text: &str, open_objectives: bool) -> Decision {
+    if !open_objectives || asks_the_user(text) {
+        return Decision::End;
+    }
+    decide(text)
+}
+
+/// The switch that arms [`decide_interactive`], following the house shape of the neighbouring
+/// gates (`JACK_VERIFY_GATE`): **default ON** — this is a fix, not an experiment — with any falsy
+/// spelling of `JACK_FORWARD_INTENT_CONTINUE` as the operator's off switch.
+///
+/// A run switches it off and the interactive arm is not reached at all, so a session that turns it
+/// off is byte-identical to the one before #767.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NarrationSettings {
+    /// Whether an interactive forward-intent turn is re-prompted.
+    pub forward_intent: bool,
+}
+
+impl Default for NarrationSettings {
+    fn default() -> Self {
+        Self::install_default()
+    }
+}
+
+impl NarrationSettings {
+    /// The install policy: ON.
+    #[must_use]
+    pub fn install_default() -> Self {
+        Self {
+            forward_intent: true,
+        }
+    }
+
+    /// Resolve the switch from the environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_get(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::from_env`] over an injected lookup, so the parsing is testable without the process
+    /// environment.
+    #[must_use]
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut settings = Self::install_default();
+        if let Some(value) = get("JACK_FORWARD_INTENT_CONTINUE") {
+            settings.forward_intent = truthy(&value);
+        }
+        settings
+    }
+}
+
+/// Is `value` truthy? Unset never reaches here; any falsy spelling is the off switch.
+fn truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off" | "disabled"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +338,83 @@ mod tests {
             decide("You will need to run the tests yourself."),
             Decision::End
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // #767 — the interactive arm. Every case here is the DECISION TABLE the issue names, so the
+    // conditions are pinned where they are cheap rather than only end-to-end.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn the_767_witness_is_forward_intent() {
+        // The exact sentence the operator read as "still working".
+        assert_eq!(
+            decide_interactive(
+                "Next is the UAT fleet health check, then the two fleet-lane tests.",
+                true
+            ),
+            Decision::Continue
+        );
+    }
+
+    #[test]
+    fn a_trailing_question_ends_the_turn() {
+        // The structural signal: the reply ends in `?`. The user is the next actor.
+        for text in [
+            "I have read both files. Should I run the suite?",
+            "Want me to also update the changelog?",
+        ] {
+            assert_eq!(decide_interactive(text, true), Decision::End, "{text}");
+        }
+        // Prose that asks without the `?`.
+        assert_eq!(
+            decide_interactive(
+                "Next is the health check. Let me know if you would like it.",
+                true
+            ),
+            Decision::End
+        );
+    }
+
+    #[test]
+    fn no_open_objective_ends_the_turn() {
+        // Nothing is tracking the announced step, so there is nothing to be owed.
+        assert_eq!(
+            decide_interactive("Next is the UAT fleet health check.", false),
+            Decision::End
+        );
+    }
+
+    #[test]
+    fn the_completion_veto_survives_the_interactive_arm() {
+        // A finished task whose last clause looks ahead still ends, exactly as in [`decide`].
+        assert_eq!(
+            decide_interactive("The task is complete. I'll summarize what changed.", true),
+            Decision::End
+        );
+    }
+
+    #[test]
+    fn the_question_tests_do_not_fire_on_a_self_action() {
+        // "I should run the tests" is the model's own step, not a question to the user.
+        assert!(!asks_the_user(
+            "I've read the config. I should run the tests."
+        ));
+        assert!(asks_the_user(
+            "I've read the config. Should I run the tests?"
+        ));
+        assert!(asks_the_user("That is done. Want me to also tag it."));
+    }
+
+    #[test]
+    fn the_switch_defaults_on_and_a_falsy_spelling_switches_it_off() {
+        assert!(NarrationSettings::from_get(|_| None).forward_intent);
+        for off in ["0", "false", "off", "no", "disabled", ""] {
+            assert!(
+                !NarrationSettings::from_get(|_| Some(off.to_string())).forward_intent,
+                "{off:?} must switch the arm off"
+            );
+        }
+        assert!(NarrationSettings::from_get(|_| Some("1".to_string())).forward_intent);
     }
 }
