@@ -1,51 +1,86 @@
-//! The startup splash (#773): the committed ANSI artwork, parsed into renderable rows.
+//! The startup splash: committed ANSI artwork, parsed into renderable rows.
 //!
 //! ## Why the art is a data asset
 //!
-//! The mark used to be a `&'static str` array inside the renderer, so its shading, palette and
-//! letterforms were welded to Rust syntax and could only be edited by hand — and a hand-edited
-//! rendition could silently disagree with the other two. The art here is a committed `.ans` file
-//! produced by a generator script that also ships beside it (`assets/banner-jack.gen.sh`), which is
-//! the documented, reproducible source: `--check` re-renders and fails on any difference. The
-//! provenance note travels in each file's own header, so the citation cannot be separated from the
-//! art it describes.
+//! Each mark is a committed `.ans` file produced by the generator that ships beside it, which is the
+//! documented, reproducible source. The provenance note travels in each file's own header, so the
+//! citation cannot be separated from the art it describes.
 //!
-//! ## The three renditions
+//! ## Two marks, two families
 //!
-//! `banner-jack.ans` is the 256-colour primary, `banner-jack.16.ans` its 16-colour fallback and
-//! `banner-jack.mono.ans` a no-colour fallback. All three share one grid — a fallback that spelled
-//! the wordmark differently would be a different logo — so the choice is a *rendition* pick, never
-//! a *shape* pick. [`Rendition::from_env`] makes that choice once, at the launch seam, from the
-//! same terminal facts the theme already honours.
+//! The default theme greets with its own shadow wordmark (`banner-jack.*`); the `irc` theme greets
+//! with the operator-approved v3 brush-script `jack` (#773, `toxic.*`). They are separate families
+//! because they are separate pictures at different sizes — the default mark is 9 rows, the `irc` art
+//! is 28 — so folding them into one grid would change a pinned default frame for no reason. #773 was
+//! reopened because the second splash was invented rather than the approved one; the `toxic.*` files
+//! are that approved art (seed 2026) embedded verbatim, and this module never re-letters them.
 //!
-//! ## Legend
+//! ## The three renditions per family
 //!
-//! Each non-space glyph is one legend letter, and the letter names a [`Token`] the caller's theme
-//! resolves, so no colour literal reaches this module. `s`/`f` (stem/body) share one glyph and one
-//! token; `l` (lit edge) and `x` (cast shadow) are distinct glyphs precisely so the mono rendition,
-//! which has no colour at all, still reads. Token resolution therefore goes by the *colour index*
-//! in the rendition's own escapes, which is also what proves the palette: a cell's meaning and its
-//! hue are the same fact.
+//! `…ans` is the 256-colour primary, `….16.ans` its 16-colour fallback and `….mono.ans` a no-colour
+//! fallback. All three share one grid — a fallback that spelled the wordmark differently would be a
+//! different logo — so the choice is a *rendition* pick, never a *shape* pick. [`Rendition::from_env`]
+//! makes that choice once, at the launch seam.
+//!
+//! ## Palette
+//!
+//! Token resolution goes by the *colour index* in each rendition's escapes, so a cell's meaning and
+//! its hue are the same fact. The mono renditions carry attributes (`ESC[2m` dim, `ESC[1m` bold)
+//! instead of colour, which is parsed here too so a mono frame keeps its lit/shaded separation.
 
 use crate::theme::Token;
 
-/// The 256-colour primary rendition — the committed art.
+/// The default theme's 256-colour primary rendition.
 const PRIMARY: &str = include_str!("../assets/banner-jack.ans");
-/// The 16-colour ANSI fallback.
+/// The default theme's 16-colour ANSI fallback.
 const FALLBACK16: &str = include_str!("../assets/banner-jack.16.ans");
-/// The mono fallback, attributes only.
+/// The default theme's mono fallback, attributes only.
 const MONO: &str = include_str!("../assets/banner-jack.mono.ans");
 
-/// The mark's width in cells as drawn. A frame narrower than this clips it rather than reflowing:
-/// the art is a picture, and a reflowed picture is a different picture.
+/// The `irc` theme's 256-colour primary rendition — the approved #773 art.
+const IRC_PRIMARY: &str = include_str!("../assets/toxic.ans");
+/// The `irc` theme's 16-colour ANSI fallback.
+const IRC_FALLBACK16: &str = include_str!("../assets/toxic.16.ans");
+/// The `irc` theme's mono fallback, attributes only.
+const IRC_MONO: &str = include_str!("../assets/toxic.mono.ans");
+
+/// The default mark's width in cells as drawn. A frame narrower than this clips it rather than
+/// reflowing: the art is a picture, and a reflowed picture is a different picture.
 pub const ART_WIDTH: usize = 76;
 
-/// A row narrower than this gets the one-row compact mark instead of the art, which at that size
-/// would be unreadable. The boundary is INCLUSIVE — see the renderer's own note on the `<=` slip.
+/// A row narrower than this gets the one-row compact mark instead of the default art, which at that
+/// size would be unreadable. The boundary is INCLUSIVE — see the renderer's own note on the `<=` slip.
 pub const ART_MIN_WIDTH: u16 = 46;
 
-/// How many rows the art occupies.
+/// How many rows the default art occupies.
 pub const ART_HEIGHT: usize = 9;
+
+/// The `irc` art's width in cells as drawn.
+pub const IRC_ART_WIDTH: usize = 74;
+
+/// A row narrower than this gets the `irc` compact mark instead of the art. Between here and
+/// [`IRC_ART_WIDTH`] the picture is clipped.
+pub const IRC_ART_MIN_WIDTH: u16 = 60;
+
+/// How many rows the `irc` art occupies — the blank top spacer plus the wordmark's 27 ink rows.
+pub const IRC_ART_HEIGHT: usize = 28;
+
+/// Chrome rows (header, rules, composer, status) an `irc` frame must still have room for on top of
+/// the art. Below `IRC_ART_HEIGHT + this` the splash falls back to the compact mark: 28 rows of
+/// picture on a 30-row terminal would leave the conversation a single row.
+pub const IRC_ART_CHROME: u16 = 8;
+
+/// Blank columns between the `irc` art's right edge and the info column.
+pub const INFO_GAP: u16 = 2;
+
+/// Columns reserved to the right of the `irc` art for the `-!-` info column when the frame is wide
+/// enough to put it BESIDE the art (#773 note 3). Below `IRC_ART_WIDTH + INFO_GAP + this` the info
+/// falls back to below the art, which costs rows but never crowds the picture. The column then takes
+/// whatever the frame leaves past the indent, so this is a reservation and not a fixed width.
+pub const INFO_COLUMN: u16 = 40;
+
+/// The narrowest frame that still fits the art and an info column side by side.
+pub const SIDE_BY_SIDE_MIN_WIDTH: u16 = IRC_ART_WIDTH as u16 + INFO_GAP + INFO_COLUMN;
 
 /// Which rendition to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,19 +113,11 @@ impl Rendition {
             Ok(_) => Rendition::Fallback16,
         }
     }
-
-    /// The rendition's committed text.
-    fn text(self) -> &'static str {
-        match self {
-            Rendition::Primary => PRIMARY,
-            Rendition::Fallback16 => FALLBACK16,
-            Rendition::Mono => MONO,
-        }
-    }
 }
 
-/// The token a 256-colour legend index names. `s` and `f` share `SpeakerJack`; the two edge roles
-/// stay distinct from the shadow so a mono frame keeps its lit/shaded/cast separation.
+/// The token a 256-colour legend index names for the DEFAULT mark. `s` and `f` (stem/body) share
+/// `SpeakerJack`; the two edge roles stay distinct from the shadow so a mono frame keeps its
+/// lit/shaded/cast separation.
 fn token_for_index(index: u8) -> Option<Token> {
     Some(match index {
         253 => Token::StatusText,      // lit edge
@@ -105,7 +132,8 @@ fn token_for_index(index: u8) -> Option<Token> {
     })
 }
 
-/// The token a 16-colour legend index names — the same roles, collapsed onto the ANSI base set.
+/// The token a 16-colour index names for the DEFAULT mark — the same roles, collapsed onto the ANSI
+/// base set.
 fn token_for_index16(index: u8) -> Option<Token> {
     Some(match index {
         15 => Token::StatusText,
@@ -114,6 +142,44 @@ fn token_for_index16(index: u8) -> Option<Token> {
         8 => Token::Rule,
         14 => Token::NickUser,
         11 => Token::Spinner,
+        _ => return None,
+    })
+}
+
+/// The token a 256-colour index names for the `irc` art (#773).
+///
+/// The acid palette ramps dark-green shadow → toxic body → lit yellow edge, so the mapping walks the
+/// same ramp: the deepest indices are the cast shadow and haze, the mid greens are the slime body,
+/// the bright greens and yellows are the lit crowns, drips and fizz specks.
+fn irc_token_for_index(index: u8) -> Option<Token> {
+    Some(match index {
+        // Shadow and haze.
+        233 | 22 | 235 => Token::Rule,
+        // Dim body / backdrop wash.
+        240 | 244 | 236 => Token::SpeakerJackDim,
+        // Body greens.
+        28 | 34 | 40 | 155 => Token::SpeakerJack,
+        // Brighter slime.
+        46 | 82 | 118 | 154 => Token::Success,
+        // Lit crowns, drip beads and fizz.
+        190 | 191 | 226 | 229 | 230 => Token::Spinner,
+        // Cool glints and bubbles.
+        117 | 111 => Token::NickUser,
+        // White highlight.
+        231 | 255 => Token::StatusText,
+        _ => return None,
+    })
+}
+
+/// The token a 16-colour index names for the `irc` art — the same roles, collapsed.
+fn irc_token_for_index16(index: u8) -> Option<Token> {
+    Some(match index {
+        0 | 8 => Token::Rule,
+        2 => Token::SpeakerJackDim,
+        10 => Token::SpeakerJack,
+        14 => Token::NickUser,
+        11 | 3 => Token::Spinner,
+        15 | 7 => Token::StatusText,
         _ => return None,
     })
 }
@@ -127,26 +193,6 @@ pub struct Attr {
     pub dim: bool,
 }
 
-/// Keyed on the GLYPH, not on the legend letter: [`parse`] has already resolved a cell to the
-/// character it will draw, so matching `l`/`d`/`s` here would never fire — those letters live only
-/// in the generator, never in a `.ans`. The table mirrors `GLYPH` in `assets/banner-jack.gen.sh`,
-/// where each role picks its character, so a glyph that changes there must change here.
-fn attr_for(glyph: char) -> Attr {
-    match glyph {
-        // Lit edge and the three accent motifs: lit shapes read brighter than the body.
-        '\u{2591}' | '\u{2584}' | '\u{2580}' | '\u{258c}' => Attr {
-            bold: true,
-            dim: false,
-        },
-        // Shaded edge, dither texture and the colon cast shadow.
-        '\u{2593}' | '\u{2592}' | ':' => Attr {
-            bold: false,
-            dim: true,
-        },
-        _ => Attr::default(),
-    }
-}
-
 /// One drawn cell: the glyph, the token its escape named, and the mono attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
@@ -158,9 +204,21 @@ pub struct Cell {
     pub attr: Attr,
 }
 
+/// Which family's palette an escape index is read against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// The default shadow wordmark.
+    Default,
+    /// The `irc` toxic brush-script art.
+    Irc,
+}
+
 /// Parse a rendition into rows of cells. Header lines (`;;`) are skipped; a blank row is kept as an
 /// empty row so the art keeps its vertical rhythm. A space is a transparent cell.
-fn parse(text: &'static str, sixteen: bool) -> Vec<Vec<Option<Cell>>> {
+///
+/// Attributes come from the escapes themselves (`2` = dim, `1` = bold) because the mono renditions
+/// carry no colour to infer them from, and the half-block glyphs are shared by every rendition.
+fn parse(text: &'static str, sixteen: bool, family: Family) -> Vec<Vec<Option<Cell>>> {
     let mut rows = Vec::new();
     for line in text.lines() {
         if line.starts_with(";;") {
@@ -168,10 +226,11 @@ fn parse(text: &'static str, sixteen: bool) -> Vec<Vec<Option<Cell>>> {
         }
         let mut row = Vec::new();
         let mut token = None;
+        let mut attr = Attr::default();
         let mut it = line.chars().peekable();
         while let Some(c) = it.next() {
             if c == '\u{1b}' {
-                // `\u{1b}[38;5;NNNm` or `\u{1b}[0m`.
+                // `\u{1b}[38;5;NNNm`, `\u{1b}[0m` or an attribute like `\u{1b}[2m`.
                 let mut seq = String::new();
                 for d in it.by_ref() {
                     seq.push(d);
@@ -182,15 +241,32 @@ fn parse(text: &'static str, sixteen: bool) -> Vec<Vec<Option<Cell>>> {
                 let body = seq.trim_start_matches('[');
                 if body == "0" || body == "0m" {
                     token = None;
+                    attr = Attr::default();
                 } else if let Some(rest) = body.strip_suffix('m') {
-                    let n = rest.rsplit(';').next().and_then(|v| v.parse::<u8>().ok());
-                    token = n.and_then(|n| {
-                        if sixteen {
-                            token_for_index16(n)
-                        } else {
-                            token_for_index(n)
+                    match rest {
+                        "2" => {
+                            attr = Attr {
+                                bold: false,
+                                dim: true,
+                            }
                         }
-                    });
+                        "1" => {
+                            attr = Attr {
+                                bold: true,
+                                dim: false,
+                            }
+                        }
+                        _ => {
+                            let n = rest.rsplit(';').next().and_then(|v| v.parse::<u8>().ok());
+                            token = match (n, sixteen, family) {
+                                (Some(n), true, Family::Default) => token_for_index16(n),
+                                (Some(n), false, Family::Default) => token_for_index(n),
+                                (Some(n), true, Family::Irc) => irc_token_for_index16(n),
+                                (Some(n), false, Family::Irc) => irc_token_for_index(n),
+                                (None, ..) => None,
+                            };
+                        }
+                    }
                 }
                 continue;
             }
@@ -200,7 +276,7 @@ fn parse(text: &'static str, sixteen: bool) -> Vec<Vec<Option<Cell>>> {
                 row.push(Some(Cell {
                     glyph: c,
                     token,
-                    attr: attr_for(c),
+                    attr,
                 }));
             }
         }
@@ -212,22 +288,134 @@ fn parse(text: &'static str, sixteen: bool) -> Vec<Vec<Option<Cell>>> {
     rows
 }
 
-/// The parsed art for `rendition`, at most `width` cells wide.
+/// The parsed default art for `rendition`.
 #[must_use]
 pub fn rows(rendition: Rendition) -> Vec<Vec<Option<Cell>>> {
-    let sixteen = rendition == Rendition::Fallback16;
-    let text = rendition.text();
-    let mut parsed = parse(text, sixteen);
+    let (text, sixteen) = match rendition {
+        Rendition::Primary => (PRIMARY, false),
+        Rendition::Fallback16 => (FALLBACK16, true),
+        Rendition::Mono => (MONO, true),
+    };
+    let mut parsed = parse(text, sixteen, Family::Default);
     parsed.truncate(ART_HEIGHT);
     parsed
 }
 
-/// The compact one-row mark for a frame too narrow for the art.
+/// The parsed `irc` art for `rendition`, exactly [`IRC_ART_HEIGHT`] rows.
+///
+/// The `.ans` files end with the `-!-` info lines, which the splash draws as their own column rather
+/// than as picture rows, so everything past the art height is dropped here.
+#[must_use]
+pub fn irc_rows(rendition: Rendition) -> Vec<Vec<Option<Cell>>> {
+    let (text, sixteen) = match rendition {
+        Rendition::Primary => (IRC_PRIMARY, false),
+        Rendition::Fallback16 => (IRC_FALLBACK16, true),
+        Rendition::Mono => (IRC_MONO, true),
+    };
+    let mut parsed = parse(text, sixteen, Family::Irc);
+    parsed.truncate(IRC_ART_HEIGHT);
+    parsed
+}
+
+/// The compact one-row mark for a frame too narrow for the default art.
 pub const COMPACT: &str = " \u{2591} JACK \u{2591}";
+
+/// The compact one-row mark for a frame too narrow for the `irc` art.
+pub const IRC_COMPACT: &str = " \u{2591} jack \u{2591}";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `irc` grid, checked the same way as the default one: a fallback that changed shape would
+    /// be a different logo.
+    #[test]
+    fn every_irc_rendition_has_the_same_shape() {
+        let a = irc_rows(Rendition::Primary);
+        let b = irc_rows(Rendition::Fallback16);
+        let c = irc_rows(Rendition::Mono);
+        assert_eq!(a.len(), IRC_ART_HEIGHT, "the art is {IRC_ART_HEIGHT} rows");
+        assert_eq!(a.len(), b.len(), "the 16-colour fallback keeps the height");
+        assert_eq!(a.len(), c.len(), "the mono fallback keeps the height");
+        for (i, (ra, rb)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(
+                ra.len(),
+                rb.len(),
+                "row {i} width differs between renditions"
+            );
+        }
+    }
+
+    #[test]
+    fn the_irc_fallbacks_spell_the_same_letters() {
+        let a = irc_rows(Rendition::Primary);
+        for other in [irc_rows(Rendition::Fallback16), irc_rows(Rendition::Mono)] {
+            for (i, (ra, ro)) in a.iter().zip(&other).enumerate() {
+                let ga: Vec<char> = ra.iter().map(|c| c.map_or(' ', |c| c.glyph)).collect();
+                let go: Vec<char> = ro.iter().map(|c| c.map_or(' ', |c| c.glyph)).collect();
+                assert_eq!(ga, go, "row {i} differs in glyphs");
+            }
+        }
+    }
+
+    /// The `irc` art is exactly its advertised width, and no row is wider — a row past the frame
+    /// would be clipped mid-glyph and the mark would look broken.
+    #[test]
+    fn the_irc_art_is_its_advertised_width() {
+        let parsed = irc_rows(Rendition::Primary);
+        assert!(
+            parsed.iter().any(|r| r.len() == IRC_ART_WIDTH),
+            "no row reaches {IRC_ART_WIDTH}"
+        );
+        assert!(
+            parsed.iter().all(|r| r.len() <= IRC_ART_WIDTH),
+            "a row exceeds {IRC_ART_WIDTH}"
+        );
+    }
+
+    /// Every inked `irc` cell resolves to a token: an unrecognised index would leave a cell to draw
+    /// in the default foreground and quietly lose its role.
+    #[test]
+    fn every_irc_primary_cell_has_a_role() {
+        for row in irc_rows(Rendition::Primary) {
+            for cell in row.iter().flatten() {
+                assert!(cell.token.is_some(), "unmapped glyph {:?}", cell.glyph);
+            }
+        }
+    }
+
+    /// The `irc` art carries the acid palette: shadow, body and at least three distinct colour
+    /// roles, which is what the PTY gate checks on the drawn frame.
+    #[test]
+    fn the_irc_art_carries_its_shading_and_accent() {
+        let tokens: Vec<Token> = irc_rows(Rendition::Primary)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|c| c.token)
+            .collect();
+        for want in [Token::Rule, Token::SpeakerJack, Token::Success] {
+            assert!(tokens.contains(&want), "the art never uses {want:?}");
+        }
+        let distinct: std::collections::HashSet<Token> = tokens.iter().copied().collect();
+        assert!(
+            distinct.len() >= 3,
+            "only {} distinct colour roles",
+            distinct.len()
+        );
+    }
+
+    /// The `irc` mono rendition has no colour but must still separate a lit crown from the shadow.
+    #[test]
+    fn the_irc_mono_rendition_keeps_its_contrast() {
+        let cells: Vec<Cell> = irc_rows(Rendition::Mono)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert!(cells.iter().any(|c| c.attr.bold), "nothing is bold");
+        assert!(cells.iter().any(|c| c.attr.dim), "nothing is dim");
+    }
 
     #[test]
     fn every_rendition_has_the_same_shape() {

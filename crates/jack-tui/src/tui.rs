@@ -5427,15 +5427,15 @@ impl<B: Backend> TuiUi<B> {
             let rule = "\u{2500}".repeat(w.saturating_sub(2));
             let mut block: Vec<Line<'static>> = Vec::with_capacity(CARD_HEIGHT as usize);
             block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
-            // #766: the same `.oOo.` wave as the status row, so the card's mark and the row's
-            // agree instead of carrying a second, hand-copied frame set that could drift.
-            let frames = crate::status::SPINNER_FRAMES;
-            let step = (card.started.elapsed().as_millis() / 120) as usize % frames.len();
+            // #766: the same `. o °` breath as the status row, so the card's mark and the row's
+            // agree instead of carrying a second, hand-copied frame set that could drift — and so
+            // reduced motion freezes both from one decision (`spinner_mark`).
+            let elapsed_ms = card.started.elapsed().as_millis() as u64;
             block.push(row(
                 format!(
                     "\u{2502} {}   {} {:.0}s",
                     card.summary,
-                    frames[step],
+                    crate::status::spinner_mark(elapsed_ms),
                     card.started.elapsed().as_secs_f64()
                 ),
                 accent,
@@ -6204,6 +6204,7 @@ impl<B: Backend> TuiUi<B> {
                         f.area().width,
                         f.area().height,
                         &theme,
+                        rendition,
                         crate::build_stamp::version(),
                         &model,
                         &session,
@@ -7080,7 +7081,16 @@ impl TuiUi<CrosstermBackend<SharedWriter>> {
 fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
     row.segments()
         .iter()
-        .map(|s| Span::styled(s.text.clone(), Style::default().fg(theme.resolve(s.token))))
+        .map(|s| {
+            // #766: a literal shade wins over the token. The spinner's fade is a position on a
+            // ramp re-read every frame, not a meaning a theme could hold, so it is carried as the
+            // 256-colour index the operator picked rather than a `Token` variant per shade.
+            let fg = match s.shade {
+                Some(shade) => ratatui::style::Color::Indexed(shade),
+                None => theme.resolve(s.token),
+            };
+            Span::styled(s.text.clone(), Style::default().fg(fg))
+        })
         .collect()
 }
 
@@ -7716,22 +7726,30 @@ fn banner_lines(
         .collect()
 }
 
-/// #760: the `irc` theme's startup splash — a solid block wordmark with a three-colour gradient and
-/// the `-!-` info lines a classic client printed under its banner.
+/// #760 / #773: the `irc` theme's startup splash — the committed toxic brush-script art and the
+/// `-!-` info lines a classic client printed beside its banner.
 ///
-/// Separate from [`banner_lines`] rather than folded into it, because the two marks have different
-/// art and different content: the default theme greets with its shadow wordmark alone, while the
-/// `irc` splash also names the build, the model, the session and the cwd. Keeping them apart is what
-/// lets every existing pinned default frame stay byte-identical.
+/// The art is a DATA ASSET ([`crate::splash`]), not a `&'static str` array welded into this
+/// function: it carries its own shading, palette and provenance and is reproducible from a
+/// generator script. The approved v3 art is embedded verbatim — this never re-letters it.
 ///
-/// Fit rules (the issue's): the six-row wordmark needs the full 23 cells plus its info lines, so a
-/// narrow frame gets the one-row [`crate::irc::BANNER_COMPACT`] mark, and a frame too short or too
-/// narrow for even that draws nothing. Every info line is clipped to the frame width here rather
-/// than relying on the pane to mask it, so "fits the width" is a fact the renderer guarantees.
+/// Fit rules (the issue's): a frame under [`crate::splash::IRC_ART_MIN_WIDTH`] gets the one-row
+/// [`crate::splash::IRC_COMPACT`] mark, and a frame too short or too narrow for even that draws
+/// nothing. The art is 28 rows, so it also needs [`crate::splash::IRC_ART_CHROME`] rows of chrome
+/// left over; a shorter frame takes the compact mark rather than squeezing the conversation out.
+/// From [`crate::splash::SIDE_BY_SIDE_MIN_WIDTH`] up, the info lines sit in a column to the RIGHT of
+/// the art and the splash costs only the art's height in rows; on a narrower frame they fall back
+/// below it. Every line is clipped to the width it is given here rather than relying on the pane to
+/// mask it, so "fits" is a fact the renderer guarantees.
+// The eight arguments are the frame it fits into (width, height), the theme and rendition, and the
+// four facts every info line names (version, model, session, cwd) — a bundling struct for one call
+// site would only move the names, so the arity is allowed rather than restructured.
+#[allow(clippy::too_many_arguments)]
 fn irc_banner_lines(
     width: u16,
     height: u16,
     theme: &Theme,
+    rendition: crate::splash::Rendition,
     version: &str,
     model: &str,
     session: &str,
@@ -7742,36 +7760,82 @@ fn irc_banner_lines(
     }
     let dim = Style::default().fg(theme.resolve(Token::DimDetail));
     let clip = |text: &str| -> String { text.chars().take(width as usize).collect() };
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    if (width as usize) < 60 {
-        // Too narrow for the block art: the one-row mark, in Jack's own green.
-        rows.push(Line::from(Span::styled(
-            clip(crate::irc::BANNER_COMPACT),
+    let info = crate::irc::banner_info(version, model, session, cwd);
+    let art_fits_height =
+        height >= crate::splash::IRC_ART_HEIGHT as u16 + crate::splash::IRC_ART_CHROME;
+    if width < crate::splash::IRC_ART_MIN_WIDTH || !art_fits_height {
+        // Too narrow for the art, or a frame too short to hold 28 rows of picture: the one-row
+        // mark in Jack's own green, then the facts below it.
+        let mut rows: Vec<Line<'static>> = vec![Line::from(Span::styled(
+            clip(crate::splash::IRC_COMPACT),
             Style::default().fg(theme.resolve(Token::SpeakerJack)),
-        )));
-    } else {
-        // A top-to-bottom gradient in the irc palette: the operator's cyan, Jack's green, then the
-        // amber the bar already uses for its spinner — three distinct hues, all from `IRC_TABLE`.
-        let gradient = [
-            Token::NickUser,
-            Token::NickUser,
-            Token::SpeakerJack,
-            Token::SpeakerJack,
-            Token::Spinner,
-        ];
-        for (row, token) in crate::irc::wordmark().iter().zip(gradient) {
-            rows.push(Line::from(Span::styled(
-                clip(row),
-                Style::default().fg(theme.resolve(token)),
-            )));
+        ))];
+        rows.push(Line::from(""));
+        for line in info {
+            rows.push(Line::from(Span::styled(clip(&line), dim)));
         }
+        return rows;
     }
-    // The blank line separates the art from the facts, the way the old clients spaced their splash.
-    rows.push(Line::from(""));
-    for line in crate::irc::banner_info(version, model, session, cwd) {
-        rows.push(Line::from(Span::styled(clip(&line), dim)));
+    // A transparent cell still occupies its column: the art's offsets are part of the picture, so a
+    // space is emitted rather than dropped and the shading stays aligned.
+    let cell_span = |cell: Option<crate::splash::Cell>| -> Span<'static> {
+        match cell {
+            None => Span::raw(" "),
+            Some(cell) => {
+                let mut style = Style::default();
+                if let Some(token) = cell.token {
+                    style = style.fg(theme.resolve(token));
+                }
+                if cell.attr.bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if cell.attr.dim {
+                    style = style.add_modifier(Modifier::DIM);
+                }
+                Span::styled(cell.glyph.to_string(), style)
+            }
+        }
+    };
+    let art = crate::splash::irc_rows(rendition);
+    if width < crate::splash::SIDE_BY_SIDE_MIN_WIDTH {
+        // Not wide enough to sit beside the art: the facts go under it.
+        let mut rows: Vec<Line<'static>> = art
+            .into_iter()
+            .map(|row| Line::from(row.into_iter().map(cell_span).collect::<Vec<_>>()))
+            .collect();
+        rows.push(Line::from(""));
+        for line in info {
+            rows.push(Line::from(Span::styled(clip(&line), dim)));
+        }
+        return rows;
     }
-    rows
+    // Room for both: the info column sits a couple of columns past the art's right edge, and the
+    // splash costs only the art's own height. `indent` is the column the info starts at.
+    //
+    // The art opens with blank spacer rows, so the info is offset to the first INKED row — aligned
+    // to the top of the picture rather than to the top of its padding. Aligning to the padding would
+    // also put every info line beside empty cells, which reads as misalignment.
+    let indent = crate::splash::IRC_ART_WIDTH + crate::splash::INFO_GAP as usize;
+    let info_width = (width as usize).saturating_sub(indent);
+    let first_ink = art.iter().position(|r| !r.is_empty()).unwrap_or(0);
+    art.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let used = row.len();
+            let mut spans: Vec<Span<'static>> = row.into_iter().map(cell_span).collect();
+            // `and_then`, not `unwrap_or(0)`: a spacer row above the first ink must draw NOTHING,
+            // or the first info line would repeat once for every spacer.
+            let line = i.checked_sub(first_ink).and_then(|k| info.get(k));
+            if let Some(line) = line {
+                if used < indent {
+                    spans.push(Span::raw(" ".repeat(indent - used)));
+                }
+                let text: String = line.chars().take(info_width).collect();
+                spans.push(Span::styled(text, dim));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// A pinned elapsed time in milliseconds, or `None` when a capture harness did not set
@@ -13694,7 +13758,7 @@ mod tests {
         let alt = Theme::new(
             "alt",
             &[
-                (Token::Spinner, crate::theme::Rgb::new(1, 2, 3)),
+                (Token::SpinnerGlyph, crate::theme::Rgb::new(1, 2, 3)),
                 (Token::Hint, crate::theme::Rgb::new(4, 5, 6)),
             ],
         );
@@ -13706,16 +13770,25 @@ mod tests {
         for (i, seg) in segs.iter().enumerate() {
             // The text is identical across themes…
             assert_eq!(a[i].content, b[i].content);
-            // …and each span is drawn in the colour its token resolves to.
-            assert_eq!(a[i].style.fg, Some(dark.resolve(seg.token)));
-            assert_eq!(b[i].style.fg, Some(alt.resolve(seg.token)));
-            // The two renders differ on a span **iff** that segment's token was overridden.
+            // …and each span is drawn in the colour its token resolves to — unless #766 gave the
+            // segment a literal shade, which is a position on the spinner's ramp and so the same
+            // indexed colour under BOTH themes.
+            let want = match seg.shade {
+                Some(shade) => ratatui::style::Color::Indexed(shade),
+                None => dark.resolve(seg.token),
+            };
+            assert_eq!(a[i].style.fg, Some(want));
+            assert_eq!(b[i].style.fg, Some(want));
+            // The two renders differ on a span **iff** that segment's token was overridden, and
+            // never on a shaded one (the shade outranks the theme by design).
             let changed = a[i].style.fg != b[i].style.fg;
             assert_eq!(
                 changed,
-                seg.token == Token::Spinner || seg.token == Token::Hint,
-                "span {i} (token {:?}) mismatch",
-                seg.token
+                seg.shade.is_none()
+                    && (seg.token == Token::SpinnerGlyph || seg.token == Token::Hint),
+                "span {i} (token {:?}, shade {:?}) mismatch",
+                seg.token,
+                seg.shade
             );
         }
     }

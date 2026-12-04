@@ -108,6 +108,9 @@ pub enum Token {
     StatusBarBg,
     /// The `[` `]` brackets fencing each `irc` status-bar field (#738).
     StatusBarBracket,
+    /// The spinner's own cells (#766), separate from [`Token::Spinner`] so the busy mark can be
+    /// re-hued (acid green under `irc`) without also re-hueing the splash art that token paints.
+    SpinnerGlyph,
 }
 
 impl Token {
@@ -140,12 +143,13 @@ impl Token {
             Token::NickJack => 21,
             Token::StatusBarBg => 22,
             Token::StatusBarBracket => 23,
+            Token::SpinnerGlyph => 24,
         }
     }
 
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 24] = [
+    pub const ALL: [Token; 25] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -170,6 +174,7 @@ impl Token {
         Token::NickJack,
         Token::StatusBarBg,
         Token::StatusBarBracket,
+        Token::SpinnerGlyph,
     ];
 }
 
@@ -376,6 +381,7 @@ const DARK_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x39, 0xFF, 0x88), // NickJack    — bright green: Jack answers
     Rgb::new(0x12, 0x1C, 0x2E), // StatusBarBg — deep blue, background only
     Rgb::new(0x9F, 0xD3, 0xEA), // StatusBarBracket — pale cyan brackets on the blue bar
+    Rgb::new(0xE0, 0xC0, 0x70), // SpinnerGlyph
 ];
 
 /// The light-terminal values (#319), in [`Token::index`] order.
@@ -407,6 +413,7 @@ const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x0F, 0x7A, 0x3F), // NickJack
     Rgb::new(0xD6, 0xE4, 0xF2), // StatusBarBg — a pale blue wash on white
     Rgb::new(0x1F, 0x5F, 0xA8), // StatusBarBracket
+    Rgb::new(0xB2, 0x6A, 0x00), // SpinnerGlyph
 ];
 
 /// The opt-in `irc` values (#738), in [`Token::index`] order.
@@ -440,6 +447,7 @@ const IRC_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x39, 0xFF, 0x88), // NickJack    — bright green: Jack answers
     Rgb::new(0x12, 0x1C, 0x2E), // StatusBarBg — deep blue, background only
     Rgb::new(0x9F, 0xD3, 0xEA), // StatusBarBracket — pale cyan brackets on the blue bar
+    Rgb::new(0x00, 0xFF, 0x87), // SpinnerGlyph — 256-colour 118, the operator's acid green
 ];
 
 /// No-colour values: every token is the terminal's own foreground. Separation comes from shapes
@@ -546,13 +554,19 @@ mod tests {
     ///
     /// Widened to `tui.rs` by #319, which moved the last fifteen literals there onto tokens. The
     /// list grows as surfaces are converted; a file not on it is unaudited, not exempt.
+    ///
+    /// `Color::Indexed` is the one allowed literal (#766): the spinner's fade is a position on a
+    /// ramp re-read every frame, not a meaning a theme could hold, so it travels as the operator's
+    /// own 256-colour index rather than a `Token` variant per shade.
     #[test]
     fn drawing_surfaces_resolve_colours_through_the_theme() {
         for file in ["status.rs", "tui.rs"] {
             let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
             let src = std::fs::read_to_string(&path).expect("source file");
+            // Drop the sanctioned indexed form, then nothing literal may remain.
+            let bare = src.replace("Color::Indexed", "");
             assert!(
-                !src.contains("Color::"),
+                !bare.contains("Color::"),
                 "T-02: literal `Color::` in {file} — resolve a Token via the theme instead"
             );
         }

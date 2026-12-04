@@ -4088,10 +4088,14 @@ pub async fn run_interactive(
                 // no timer, so the live row's elapsed column froze (`Thinking… 50m36s` for six
                 // minutes over a live child) and the verb described the idle model. This interval
                 // is the one redraw the loop owes an otherwise-silent state. It is a fixed step
-                // because the thing it must show is TIME, not an event: the elapsed cell is
-                // whole seconds and the spinner steps every 120 ms, so a 100 ms tick repaints at
-                // most one visible step while never letting the clock lag the real second.
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+                // because the thing it must show is TIME, not an event.
+                //
+                // #766: the spinner's colour fades continuously between glyph steps, so the tick
+                // runs at 60 fps (~16.7 ms) while the GLYPH step stays 120 ms. Both are read off
+                // the turn's own clock rather than counted from frames, so backpressure can only
+                // drop ease frames — a coalesced tick lands further along the fade, never behind a
+                // glyph step it would have drawn. The row diffs, so only the changed cells repaint.
+                let mut ticker = tokio::time::interval(std::time::Duration::from_micros(16_667));
                 // The first tick of a fresh interval is immediate; consume it so the loop's first
                 // pass does not paint an extra frame the turn's own `TurnStarted` already drew.
                 ticker.tick().await;
