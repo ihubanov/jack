@@ -229,6 +229,9 @@ mod shell_jobs;
 // can reach the judge, so `jack-tools` owns the trait and this fills the slot.
 #[cfg(feature = "live-transport")]
 mod watch_hunch;
+// #764: the session half of a watch's wake — the report deposit and the waker, in that order.
+#[cfg(feature = "live-transport")]
+mod watch_relay;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays

@@ -689,7 +689,8 @@ pub use schedule::ScheduleTool;
 pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};
 pub use todo::TodoWrite;
 pub use watch_output::{
-    report_block, JudgeSlot, Watch, WatchJudge, WatchOutputTool, WatchRegistry,
+    report_block, JudgeSlot, Verdict as WatchVerdict, Watch, WatchJudge, WatchOutputTool,
+    WatchRegistry,
 };
 pub use webfetch::WebFetch;
 pub use websearch::WebSearch;

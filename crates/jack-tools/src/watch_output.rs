@@ -793,6 +793,8 @@ pub struct Watch {
     source: Source,
     goal: String,
     hints: Vec<String>,
+    /// The resolved log path, kept for a session's status surface.
+    path: PathBuf,
     armed_at: u64,
     /// Verdicts ready to be collected, in order.
     outcomes: Mutex<Vec<WatchOutcome>>,
@@ -853,6 +855,12 @@ impl Watch {
     #[must_use]
     pub fn goal(&self) -> &str {
         &self.goal
+    }
+
+    /// The resolved log being read.
+    #[must_use]
+    pub fn output_path(&self) -> &std::path::Path {
+        &self.path
     }
 
     /// Whether the watcher has finished, however it did.
@@ -1235,6 +1243,7 @@ impl WatchOutputTool {
             source,
             goal: goal.clone(),
             hints: hints.clone(),
+            path: path.clone(),
             armed_at: epoch_secs(),
             outcomes: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),

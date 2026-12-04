@@ -1644,6 +1644,57 @@ pub async fn run_interactive(
     // argument, which `&Arc<MonitorRelay>` is not, so clone through the method instead.
     let monitor_sink: Arc<dyn jack_tools::MonitorSink> = monitor_relay.clone();
     set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
+    // #764: `WatchOutput`, wired exactly like the monitor above and for the same reason — the watch
+    // count and its rows are not a `TaskRegistry` concern, so this channel is the only way they
+    // reach the panel. The JUDGE is not resolved yet (it comes off the session transport below), so
+    // the tool takes an EMPTY slot here; the slot is filled once the transport exists.
+    let watch_judge = jack_tools::JudgeSlot::new();
+    let watch_rows_tx = tree_tx.clone();
+    let watch_wake = Arc::clone(&report_wake);
+    let watch_registry = jack_tools::WatchRegistry::new(
+        jack_tools::session_output_dir(&config_home, &plan.id),
+        plan.id.clone(),
+    )
+    .with_notify(crate::watch_relay::notifier(
+        reports_inbox.clone(),
+        Some({
+            // A clone of the registry, so the closure reads whatever is live at the time rather
+            // than a snapshot taken now.
+            let watch_rows = watch_registry.clone();
+            Arc::new(move || {
+                // A watch is deliberately not a `TaskRegistry` row either, so the panel is
+                // repainted from the registry's own rows on every verdict — progress included,
+                // which is what makes the row's status line move without waking anyone.
+                let rows: Vec<jack_tui::BackgroundTaskRow> = watch_rows
+                    .all()
+                    .into_iter()
+                    .map(|watch| jack_tui::BackgroundTaskRow {
+                        id: watch.id().to_string(),
+                        label: watch.description().to_string(),
+                        agent_type: None,
+                        activity: watch.status_line(),
+                        status: if watch.is_finished() {
+                            "finished".to_string()
+                        } else {
+                            "running".to_string()
+                        },
+                        kind: jack_tui::KIND_MONITOR.to_string(),
+                        elapsed_secs: Some(watch.age_secs()),
+                        output_path: Some(watch.output_path().to_path_buf()),
+                    })
+                    .collect();
+                let _ = watch_rows_tx.send(UiEvent::MonitorsChanged {
+                    count: rows.len(),
+                    rows,
+                });
+            }) as Arc<dyn Fn() + Send + Sync>
+        }),
+        Some(Arc::new(move || watch_wake.notify_one())),
+    ));
+    set.register(Arc::new(jack_tools::WatchOutputTool::new(
+        watch_registry,
+        watch_judge.clone(),
+    )));
     // #502: the `Skill` tool — the prompt carries a catalog of names + descriptions only, so the
     // body is loaded on demand. Registered before the `--disallowed-tools` removal below, so a
     // session that removes `Skill` still loses it (#348 ordering rule).
@@ -1896,6 +1947,12 @@ pub async fn run_interactive(
     if let Some(reason) = judges.unavailable_reason() {
         crate::sage_node::hunch_unavailable_notice(reason);
     }
+    // #764: fill the `WatchOutput` judge slot taken at registration (it is empty only until here).
+    // Same transport as every other judge, and one `Arc` clone of it: the slot is what the tool
+    // already holds, so a watcher armed on any later turn is judged.
+    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
+        judges.transport(),
+    )));
     let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
     // #696 item 1: attach the session's output observer to the `Bash` this set already holds — the
     // same wiring as the `-p`/held path, through the shared slot so `Bash` keeps its #680 ledger.
