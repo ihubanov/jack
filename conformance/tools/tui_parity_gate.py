@@ -1017,8 +1017,9 @@ _ART_RAMP = "\u2588\u2593\u2592\u2591"
 _ART_GLYPHS = _ART_RAMP + "\u2550\u2551\u2554\u2557\u255a\u255d"
 # Per-cell texture the art draws INSIDE a row: the `::` scatter, the `▄▀` edge caps and the `▌` edge
 # bar (U+258C; `▐` U+2590 is its mirror, kept for symmetry). The #773 brush-script art also scatters
-# ASCII `°` and `o` between its half-blocks as ink (see `toxic.ans`), so both are in the class.
-_ART_EXTRA = ":|\u2584\u2580\u258c\u2590\u00b0o"
+# ASCII `°`, `o`, `∘` (U+2218) and `·` (U+00B7) between its half-blocks as ink (see `toxic.ans`:
+# the star field and the trailing spark on two rows), so all four are in the class.
+_ART_EXTRA = ":|\u2584\u2580\u258c\u2590\u00b0o\u2218\u00b7"
 _ART_FILL = f" {_ART_GLYPHS}{_ART_EXTRA}"
 # The `-!-` info column the `irc` splash draws BESIDE the art (#773): on any frame wide enough for
 # the side-by-side layout those ASCII rows ride to the right of an art row, so an art row may end
