@@ -2016,15 +2016,15 @@ pub async fn run_interactive(
         //
         // #738: an explicit `--theme <name>` wins over everything, then the `ui.theme` settings
         // key, then the environment. A name nobody knows is refused loudly — silently drawing the
-        // dark theme because the operator typed `--theme rik` would hide their own typo.
-        // #738: `NO_COLOR` outranks every theme choice, `--theme irc` included — the spec says the
+        // default because the operator typed `--theme rik` would hide their own typo.
+        // #738: `NO_COLOR` outranks every theme choice, `--theme toxic` included — the spec says the
         // theme must respect it, and a terminal that asked for no colour must not get a blue bar.
         let chosen_theme = if std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty()) {
             jack_tui::Theme::mono()
         } else {
             match theme_choice {
                 Some(name) => jack_tui::Theme::from_name(name).unwrap_or_else(|| {
-                    eprintln!("error: unknown theme {name:?} (want dark, light, mono or irc)");
+                    eprintln!("error: unknown theme {name:?} (want toxic, dark, light or mono)");
                     std::process::exit(1);
                 }),
                 None => match crate::session_facts::resolved_setting(&settings_layers, "ui.theme")
@@ -3667,7 +3667,28 @@ pub async fn run_interactive(
                                 };
                                 let rows =
                                     crate::assets::rows_for(kind, &config_home, &cwd, plugin_dirs);
-                                Some(crate::assets::render(kind, &rows))
+                                // #796: a listing is a TABLE of one row per asset, so it is a
+                                // block -- the one-row `Notice` reply welds every newline into a
+                                // single wrapped paragraph and the columns are lost. Laid out to
+                                // the pane, so a long description is cut rather than wrapped.
+                                ui.emit(UiEvent::NoticeBlock {
+                                    // `pane_width` is zero before the first frame; fall back to
+                                    // the CLI width rather than laying out to nothing. The
+                                    // renderer prefixes EVERY row with the notice mark
+                                    // (`[note] `, or `-!- ` under the toxic theme), so that
+                                    // prefix is taken off the budget as well — otherwise a row
+                                    // fits `width` and then wraps once it is marked.
+                                    message: crate::assets::render(
+                                        kind,
+                                        &rows,
+                                        match ui.pane_width() as usize {
+                                            0 => crate::assets::cli_width().saturating_sub(7),
+                                            w => w.saturating_sub(7),
+                                        },
+                                    ),
+                                })
+                                .await;
+                                continue;
                             }
                             "takeover" => {
                                 let rest = cmd.trim_start();

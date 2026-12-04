@@ -556,6 +556,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
         crate::plugin_cmd::PluginCommandDef {
             name: name.to_string(),
             body: body.to_string(),
+            description: String::new(),
         }
     }
 

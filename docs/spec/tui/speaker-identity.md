@@ -89,19 +89,30 @@ The user's hue is deliberately **not** a shade of Jack's: a common accent for bo
 defect (1). `CardBg` is darker than chat in dark and lighter than chat in light, in both cases so tool
 output reads as its own layer — the *relationship* is the contract, not the value.
 
-## 5. Dark, light, and no colour
+## 5. Toxic, light, dark, and no colour
 
-`Theme::dark()` is the default (`theme.rs:220`) — the operator's one opinionated default, with no
-setting and no asking. `Theme::light()` (`:227`) is the same vocabulary with every value re-picked so
-the accent, the band and each status word stay legible on white.
+`Theme::toxic()` is the default (#795) — the operator's one opinionated default, with no setting and
+no asking. It is the classic-client look: nick-prefixed composer and turns, the `-!-` notice voice,
+the member bar. `Theme::dark()` and `Theme::light()` are the drawn-gutter vocabulary, the dark one
+being what this spec's token table describes, and `light` re-picks every value so the accent, the band
+and each status word stay legible on white.
+
+`irc` is kept as an **alias** for `toxic` on every path that names a theme (`--theme irc`,
+`ui.theme: "irc"`, `JACK_THEME=irc`), so a config or habit from before the rename keeps the same
+palette. Both spellings resolve to the same theme; only the name differs.
 
 Selection is a pure function, `from_vars` (`:262`), reachable from the process through `from_env`
 (`:249`), in this order:
 
 1. `NO_COLOR` set and **non-empty** ⇒ `mono()`;
-2. `JACK_THEME=light|dark` (case-insensitive) ⇒ that theme;
+2. `JACK_THEME=toxic|irc|light|dark` (case-insensitive) ⇒ that theme;
 3. a `COLORFGBG` whose **last** field parses as `>= 7` ⇒ light (`background_is_light`, `:283`);
-4. otherwise dark.
+4. otherwise **toxic**.
+
+A light terminal is offered to `light` rather than a light variant of `toxic`: the toxic table is
+picked against a dark background (a deep-blue bar, pale brackets, near-black card fills), so the one
+decision step that already works is kept. An operator who wants the classic look on a white terminal
+says `JACK_THEME=toxic` and gets it — an explicit name outranks the detection.
 
 An empty `NO_COLOR` does not disable colour — a set-but-empty variable is a shell artefact, not an
 instruction. In `mono()` every token is `Rgb::DEFAULT_FG`, i.e. `Color::Reset` (`resolve`, `:209`), so
@@ -146,7 +157,8 @@ shapes on one row — the exact ambiguity this page exists to remove.
 
 **At theme resolution** — `crates/jack-tui/src/theme.rs::tests`: `no_color_wins_over_every_other_selector`,
 `an_empty_no_color_does_not_disable_colour`, `a_light_terminal_background_selects_the_light_theme`,
-`the_light_theme_rehues_the_accent_but_keeps_the_vocabulary`.
+`the_light_theme_rehues_the_accent_but_keeps_the_vocabulary`, and the #795 default pair
+`no_env_at_all_leads_to_toxic` + `irc_is_an_alias_for_toxic`.
 
 **Through the shipped binary** — `crates/jack-cli/tests/tui_pty.rs`, which asserts the attribution
 shapes as **literals** (`:78`) because a wrong glyph is the defect's whole point:

@@ -5768,6 +5768,17 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// The transcript pane's inner width as last drawn (#584), for a producer that must fit a row
+    /// to the pane rather than to a constant — the `/agents`-style listings (#796) size their
+    /// description column against it.
+    ///
+    /// Zero before the first frame; a caller treats that as "unknown" and falls back to its own
+    /// default, exactly as [`Self::answer_fold_budget`] does.
+    #[must_use]
+    pub fn pane_width(&self) -> u16 {
+        *self.answer_width.lock().unwrap()
+    }
+
     /// #692: the transcript and fold tables for this frame, shared rather than copied.
     ///
     /// `draw` used to deep-clone both tables on EVERY frame and then paint only the visible

@@ -473,6 +473,10 @@ pub struct PluginCommandDef {
     /// The command body after the frontmatter fence, trimmed. `$ARGUMENTS` is still literal here;
     /// substitution belongs to the dispatch site (`crate::slash`), which knows the arguments.
     pub body: String,
+    /// The frontmatter `description:` — the one-line annotation the `/commands` listing prints
+    /// (#796). Empty when the file declares none; the listing then draws a bare name. `#535`
+    /// modelled the body only, so this is read here rather than left unread.
+    pub description: String,
 }
 
 /// Discover and parse each root's `commands/*.md` for dispatch (#535).
@@ -501,6 +505,7 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
             out.push(PluginCommandDef {
                 name: format!("{plugin}:{stem}"),
                 body,
+                description: md_description(&path),
             });
         }
     }
@@ -777,12 +782,26 @@ fn md_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// A markdown file's frontmatter `name:`, else `fallback`. The same tolerant read the skill loader
 /// uses (§3): no fence means no frontmatter, never an error.
 fn md_name(path: &std::path::Path, fallback: &str) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return fallback.to_string();
-    };
+    md_frontmatter(path, "name").unwrap_or_else(|| fallback.to_string())
+}
+
+/// A markdown file's frontmatter `description:`, or `None` when it declares none.
+///
+/// Empty is reported as absent: a bare `description:` annotates nothing, and the `/commands`
+/// listing draws a bare name rather than a blank column (#796).
+fn md_description(path: &std::path::Path) -> String {
+    md_frontmatter(path, "description").unwrap_or_default()
+}
+
+/// One frontmatter scalar: the first `key: value` before the closing fence, its quotes trimmed.
+///
+/// The tolerant read shared by [`md_name`] and [`md_description`] — no fence, or no such key,
+/// yields `None` rather than an error (§3).
+fn md_frontmatter(path: &std::path::Path, want: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return fallback.to_string();
+        return None;
     }
     for line in lines {
         if line.trim_end() == "---" {
@@ -790,12 +809,12 @@ fn md_name(path: &std::path::Path, fallback: &str) -> String {
         }
         if let Some((key, value)) = line.split_once(':') {
             let value = value.trim().trim_matches('"');
-            if key.trim() == "name" && !value.is_empty() {
-                return value.to_string();
+            if key.trim() == want && !value.is_empty() {
+                return Some(value.to_string());
             }
         }
     }
-    fallback.to_string()
+    None
 }
 
 /// Parse one agent file: frontmatter `name`/`model`/`description`/`tools` and the body after the
