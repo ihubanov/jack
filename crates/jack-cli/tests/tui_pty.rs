@@ -17355,29 +17355,30 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
     sess.quit();
 }
 
-/// GATE 137 (#760) — under `JACK_THEME=irc` the session opens on a classic startup splash.
+/// GATE 137 (#760, art replaced by #773) — under `JACK_THEME=irc` the session opens on a classic
+/// startup splash.
 ///
-/// The operator asked for an original 90s-client-style banner: a solid block wordmark plus the
-/// `-!-` info lines that name the build and tell them what to type. This drives the SHIPPED binary
-/// in a real pty and asserts that splash on the rendered grid — and, because the mark has a
-/// width-dependent shape, that a frame too narrow to hold the art at all falls back to the one-row
-/// mark. The control case (the switch unset) proves the default logo is untouched.
+/// The operator asked for an original 90s-client-style banner: the approved brush-script `jack` art
+/// plus the `-!-` info lines that name the build and tell them what to type. This drives the
+/// SHIPPED binary in a real pty and asserts that splash on the rendered grid — and, because the mark
+/// has a width- and height-dependent shape, that each fallback fires at its own boundary.
 ///
-/// The `irc` splash keeps its OWN five-row block wordmark (`crate::irc::wordmark`) and its own
-/// 60-column fit rule, so the narrow half below drives the DEFAULT theme instead: that is where
-/// `splash::ART_MIN_WIDTH` and `splash::COMPACT` live, and 50 columns there is deliberately ABOVE
-/// the minimum, where #773 clips the picture rather than replacing it.
-/// The art's shading ramp. `░` (U+2591) is deliberately EXCLUDED even though the art uses it: the
-/// one-row COMPACT mark (` ░ JACK ░`) is drawn from `░` alone, so a class containing it would match
-/// the fallback and make "the art was not drawn" untestable.
-const BANNER_RAMP: &str = "\u{2588}\u{2593}\u{2592}";
+/// The three legs are the renderer's three rules, in order: roomy draws the art with the info lines
+/// BESIDE it; a narrow frame CLIPS the picture rather than reflowing it (a reflowed picture is a
+/// different picture) and drops the info below; and a frame below the minimum, or one too short to
+/// leave the conversation any rows, takes the one-row compact mark instead.
+///
+/// The art's half-block fill. `░` (U+2591) is deliberately EXCLUDED: the one-row compact mark
+/// (` ░ jack ░`) is drawn from `░` alone, so a class containing it would match the fallback and make
+/// "the art was not drawn" untestable.
+const BANNER_RAMP: &str = "\u{2588}\u{2580}\u{2584}";
 
 #[test]
-fn gate137_irc_opens_on_the_block_wordmark_splash() {
+fn gate137_irc_opens_on_the_brush_script_splash() {
     let _serial = pty_lock();
     const REPLY_760: &str = "T760_IRC_BANNER";
 
-    // --- a roomy frame: the full five-row block wordmark plus the info lines -----------------
+    // --- a roomy frame: the art, with the info lines in a column BESIDE it --------------------
     let base = serve_sse(REPLY_760);
     let home = temp_home();
     let sess = Session::start_full(
@@ -17389,24 +17390,31 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
         true,
         None,
     );
-    // The splash is drawn before the first turn, so wait on the composer and then read the grid.
+    let ink = |line: &str| BANNER_RAMP.chars().any(|c| line.contains(c));
+    // The splash is drawn before the first turn. The info column is what the operator asked for and
+    // it lands beside the picture, so a wait on the build line alone can return while the art's
+    // lower rows are still being painted — wait until BOTH the facts and the picture are there.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("-!- Jack ")),
-        "the irc splash's build line never appeared; grid:\n{}",
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("-!- Jack ") && g.lines().filter(|l| ink(l)).count() >= 20
+        }),
+        "the irc splash's art never finished painting; grid:\n{}",
         sess.grid_text()
     );
     let grid = sess.grid_text();
-    // Solid block fills, not the default theme's line-drawn shadow font: `█████` is the J's top bar.
+    // The art is 28 rows of half blocks; allow a few blank spacer rows inside it, but far more must
+    // be inked than the old five-row mark, or the approved picture did not land.
+    let art_rows = grid.lines().filter(|l| ink(l)).count();
     assert!(
-        grid.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"),
-        "the solid block wordmark is missing from the splash:\n{grid}"
+        art_rows >= 20,
+        "the art rendered only {art_rows} row(s), not the picture's 28:\n{grid}"
     );
-    // Five art rows, so the mark is the whole letterform rather than a clipped first row.
-    let art_rows: Vec<&str> = grid.lines().filter(|l| l.contains('\u{2588}')).collect();
+    // Side by side: an info line shares a row with art ink. This is the whole point of #773 note 3 —
+    // the facts cost no rows of the conversation.
     assert!(
-        art_rows.len() >= 5,
-        "the wordmark rendered {} row(s), not the five the art defines:\n{grid}",
-        art_rows.len()
+        grid.lines().any(|l| ink(l) && l.contains("-!- ")),
+        "the info lines were not drawn beside the art:\n{grid}"
     );
     assert!(
         grid.contains("-!- type /help for commands"),
@@ -17433,9 +17441,11 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
     sess.quit();
 
     // --- a narrow frame: clip the picture, do not reflow it -----------------------------------
-    // 50 columns is above ART_MIN_WIDTH, so #773 clips the 76-wide art rather than replacing it
-    // with the one-row COMPACT mark: a reflowed picture is a different picture. The one-row mark
-    // is therefore only reached BELOW the minimum, which the next frame tests.
+    // 70 columns is ABOVE `IRC_ART_MIN_WIDTH` but below the art's 74, so the picture is clipped
+    // rather than replaced, and the info lines drop BELOW it because there is no room beside.
+    // Every leg below re-states `JACK_THEME=irc`: the theme is what selects the irc splash, and
+    // the default splash has neither the `-!-` info lines nor the `IRC_COMPACT` mark these legs
+    // assert, so a leg that leaves it out renders the wrong frame and fails on its own subject.
     let base2 = serve_sse(REPLY_760);
     let home2 = temp_home();
     let narrow = Session::start_at(
@@ -17443,30 +17453,38 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
         &home2,
         &[],
         true,
-        &[("NO_COLOR", "")],
+        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
         true,
         None,
-        50,
+        70,
         ROWS,
     );
     assert!(
-        narrow.wait_until(|s| {
-            s.grid_text()
-                .lines()
-                .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c)))
-        }),
+        narrow.wait_until(|s| s.grid_text().lines().any(|l| ink(l))),
         "the narrow irc splash drew no mark at all:\n{}",
+        narrow.grid_text()
+    );
+    // The facts land BELOW the picture here, so waiting on the ink alone reads the grid while the
+    // rows after it are still being painted; wait on the info line the assertion below needs.
+    assert!(
+        narrow.wait_until(|s| s.grid_text().contains("-!- type /help for commands")),
+        "the clipped splash never drew its info lines:\n{}",
         narrow.grid_text()
     );
     let narrow_grid = narrow.grid_text();
     assert!(
-        !narrow_grid.contains(jack_tui::splash::COMPACT),
-        "a 50-column frame fell back to the one-row mark instead of clipping the art:\n{narrow_grid}"
+        !narrow_grid.contains(jack_tui::splash::IRC_COMPACT),
+        "a 70-column frame fell back to the one-row mark instead of clipping the art:\n{narrow_grid}"
+    );
+    // With no column to sit in, the info lines go under the art — and survive the clip.
+    assert!(
+        narrow_grid.contains("-!- type /help for commands"),
+        "the clipped splash lost its info lines:\n{narrow_grid}"
     );
     narrow.quit();
 
     // --- a frame too narrow for the art at all: the one-row mark ------------------------------
-    // Below ART_MIN_WIDTH the picture is worthlessly narrow, so COMPACT replaces it.
+    // Below `IRC_ART_MIN_WIDTH` the picture is worthlessly narrow, so the compact mark replaces it.
     let base3 = serve_sse(REPLY_760);
     let home3 = temp_home();
     let tiny = Session::start_at(
@@ -17474,25 +17492,51 @@ fn gate137_irc_opens_on_the_block_wordmark_splash() {
         &home3,
         &[],
         true,
-        &[("NO_COLOR", "")],
+        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
         true,
         None,
-        jack_tui::splash::ART_MIN_WIDTH - 1,
+        jack_tui::splash::IRC_ART_MIN_WIDTH - 1,
         ROWS,
     );
     assert!(
-        tiny.wait_until(|s| s.grid_text().contains(jack_tui::splash::COMPACT)),
-        "a frame below ART_MIN_WIDTH did not fall back to the one-row mark:\n{}",
+        tiny.wait_until(|s| s.grid_text().contains(jack_tui::splash::IRC_COMPACT)),
+        "a frame below IRC_ART_MIN_WIDTH did not fall back to the one-row mark:\n{}",
         tiny.grid_text()
     );
     let tiny_grid = tiny.grid_text();
     assert!(
-        !tiny_grid
-            .lines()
-            .any(|l| BANNER_RAMP.chars().any(|c| c != ' ' && l.contains(c))),
-        "the art was still drawn in a frame below ART_MIN_WIDTH:\n{tiny_grid}"
+        !tiny_grid.lines().any(|l| ink(l)),
+        "the art was still drawn in a frame below IRC_ART_MIN_WIDTH:\n{tiny_grid}"
     );
     tiny.quit();
+
+    // --- a WIDE but SHORT frame: 28 rows of picture would eat the conversation ---------------
+    // The art needs `IRC_ART_CHROME` rows left over for the chrome; below that the compact mark is
+    // the only shape that still leaves a conversation on screen.
+    let base4 = serve_sse(REPLY_760);
+    let home4 = temp_home();
+    let short = Session::start_at(
+        &base4,
+        &home4,
+        &[],
+        true,
+        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
+        true,
+        None,
+        COLS,
+        jack_tui::splash::IRC_ART_HEIGHT as u16 + jack_tui::splash::IRC_ART_CHROME - 1,
+    );
+    assert!(
+        short.wait_until(|s| s.grid_text().contains(jack_tui::splash::IRC_COMPACT)),
+        "a frame too short for the art did not fall back to the one-row mark:\n{}",
+        short.grid_text()
+    );
+    let short_grid = short.grid_text();
+    assert!(
+        !short_grid.lines().any(|l| ink(l)),
+        "the art was still drawn in a frame too short to hold it:\n{short_grid}"
+    );
+    short.quit();
 }
 
 // --- #765: a startup refusal must survive the teardown, and the exit must say how to come back -
@@ -18413,26 +18457,30 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     sess.quit();
 }
 
-/// GATE 151 (#766) — the busy spinner is the operator-approved `.oOo.` wave: a fixed-width,
-/// ASCII, one-step-per-120 ms breath, and the verb still rides beside it.
+/// GATE 151 (#766 FINAL) — the busy spinner is the operator-approved "without o, 3 cells" breath:
+/// the dot climbs `. ₒ ∘ ᵒ °` and back down, three cells, one step per 120 ms, painted in a green
+/// fade whose brightness follows the glyph's height.
 ///
-/// The defect is the bare quadrant glyph (`▖`/`▗`), which rendered as a glitch. The operator's
-/// approved row (2026-12-03) is a scrolling dot wave at a constant cell width, so this gate pins
-/// three things the replacement must keep: (a) a pinned-elapsed working row draws the wave frame
-/// that `spinner_frame` names for that instant, (b) every frame of the sequence is the SAME width
-/// so the row cannot jitter as it cycles, and (c) the per-turn verb still rides alongside the
-/// frame. It is red on the old tree because the old frame is a quadrant block, not `.`/`o`/`O`.
+/// The defect it replaces is the bare quadrant glyph (`▖`/`▗`). The final spec (2026-12-03) is a
+/// breathing dot at a constant cell width in green, so this gate pins four things: (a) a
+/// pinned-elapsed working row draws the frame `spinner_frame` names for that instant, (b) every
+/// frame is the SAME width so the row cannot jitter, (c) the per-turn verb still rides alongside,
+/// and (d) the mark really is FADED — its cells are painted in greens of differing brightness, not
+/// one flat colour.
 ///
 /// The elapsed clock is pinned through `JACK_TUI_ELAPSED_MS` (the capture-harness seam), so the
-/// frame is deterministic without sleeping past a reveal. The pin is chosen to select the frame at
-/// step 3 (`o..oO`), and the gate then walks the sequence from the same pinned origin to confirm
-/// consecutive frames differ in CONTENT but never in WIDTH.
+/// frame is deterministic without sleeping past a reveal. The pin is deliberately UNDER
+/// [`jack_tui::status::STALL_AFTER_MS`] (3 s): a later pin makes the row stall before it ever
+/// streams a token, and a stalled mark drops its ramp shade for the red cue, so the fade under test
+/// would be absent for a reason that has nothing to do with it. The pin selects step 2 (`∘ᵒ°`), and
+/// the gate then walks the sequence from the same origin to confirm consecutive frames differ in
+/// CONTENT but never in WIDTH.
 #[test]
-fn gate151_the_spinner_is_a_fixed_width_dot_wave_beside_the_verb() {
+fn gate151_the_spinner_is_a_fixed_width_breath_beside_the_verb() {
     let _serial = pty_lock();
     const REPLY_766: &str = "T766_SPINNER_REPLY";
-    // Step 3 of the 5-frame wave: `(151000 / 120) % 5 == 3`.
-    const PINNED_MS: &str = "151000";
+    // Step 2 of the 8-frame breath (`(300 / 120) % 8 == 2`), and inside the 3 s stall window.
+    const PINNED_MS: &str = "300";
 
     // Held well past the read so a loaded runner cannot serve the reply and drop the row first.
     let base = serve_gateway(GatewayScript {
@@ -18444,6 +18492,8 @@ fn gate151_the_spinner_is_a_fixed_width_dot_wave_beside_the_verb() {
     })
     .0;
     let home = private_home("766-spinner");
+    // COLOUR ON: `NO_COLOR` is set blank so the fade's SGR actually reaches the pty. With it armed
+    // the mark draws at the terminal default and nothing below about shades could be observed.
     let sess = Session::start_full(
         &base,
         &home,
@@ -18463,32 +18513,40 @@ fn gate151_the_spinner_is_a_fixed_width_dot_wave_beside_the_verb() {
     std::thread::sleep(Duration::from_millis(150));
     sess.send(b"\r"); // submit
 
-    // --- the live row carries the wave frame the pinned clock selects, beside a verb ----------
-    // The literal is pinned, not merely derived from `spinner_frame`, so the gate reds on the
-    // pre-#766 tree (where that function returns a quadrant block) rather than agreeing with
-    // whatever the function happens to return.
-    let frame = jack_tui::status::spinner_frame(151_000);
+    // --- the live row carries the breath frame the pinned clock selects, beside a verb --------
+    // The literal is pinned, not merely derived from `spinner_frame`, so the gate reds on a tree
+    // that ships a different mark rather than agreeing with whatever the function returns.
+    let frame = jack_tui::status::spinner_frame(300);
     assert_eq!(
-        frame, "o..oO",
-        "the pinned frame is not the `.oOo.` wave step for 151000 ms"
+        frame, "\u{2218}\u{1d52}\u{b0}",
+        "the pinned frame is not the `without o` breath step for 300 ms"
     );
     let live = sess.wait_until(|s| s.status_row().contains(format!("{frame} ").as_str()));
     let row = sess.status_row();
     assert!(
         live,
-        "the working row never drew the dot wave frame {frame:?} — the old quadrant glyph is \
+        "the working row never drew the breath frame {frame:?} — the old quadrant glyph is \
          still on screen.\nlast row: {row:?}\ngrid:\n{}",
         sess.grid_text()
     );
-    // The row really carries the wave, not the old block: its frame cells are `.`/`o`/`O`, and no
-    // quadrant cell (`U+2596..=U+259F`) is left on the row.
+    // The row really carries the breath, not the old block: no quadrant cell (`U+2596..=U+259F`)
+    // is left anywhere on the row.
     assert!(
         row.chars().all(|c| !('\u{2596}'..='\u{259f}').contains(&c)),
         "a quadrant glyph is still on the working row: {row:?}"
     );
+    // No brackets around the mark: the operator's complaint was a mark drawn `[.oOo.]`.
     assert!(
-        row.contains("hello") || row.contains(frame),
-        "the wave is not the row's frame cell: {row:?}"
+        !row.contains('[') && !row.contains(']'),
+        "the mark is still bracketed: {row:?}"
+    );
+    // The default ring uses no bare `o` — the final spec is "without o". Scoped to the mark, which
+    // is everything before the verb: `esc to interrupt` further along the row carries an `o` of its
+    // own, so a whole-row check would test the footer instead of the ring.
+    let before_verb = row.split('\u{2026}').next().unwrap_or("");
+    assert!(
+        !before_verb.contains('o'),
+        "the final spec's ring has no `o`, but the mark does: {row:?}"
     );
     // The per-turn verb still rides alongside — the frame did not displace it.
     assert!(
@@ -18496,6 +18554,53 @@ fn gate151_the_spinner_is_a_fixed_width_dot_wave_beside_the_verb() {
             .iter()
             .any(|v| row.contains(&format!("{v}\u{2026}"))),
         "the spinner frame displaced the verb: {row:?}"
+    );
+
+    // --- the mark is FADED, not one flat colour ----------------------------------------------
+    // The approved design is a green glow that brightens toward the peak, so the mark's cells are
+    // painted at DIFFERING points on `SPINNER_SHADES`. Each cell's SGR precedes its glyph and
+    // adjacent cells landing on one shade share a single SGR, so this walks the window from the
+    // mark and pairs every colour with the text that follows it, keeping the ones that introduce a
+    // ring glyph — that is what separates the mark's colours from the wordmark's and the verb's.
+    let raw = sess.raw_bytes();
+    let text = String::from_utf8_lossy(&raw);
+    let mark_at = text
+        .rfind('\u{2218}')
+        .expect("the mark is not in the raw stream");
+    let window = &text[mark_at.saturating_sub(64)..(mark_at + 400).min(text.len())];
+    let ring = ".\u{2092}\u{2218}\u{1d52}\u{b0}";
+    let mut shades: Vec<u8> = Vec::new();
+    let mut rest = window;
+    while let Some(pos) = rest.find("38;5;") {
+        rest = &rest[pos + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        // The glyph this colour introduces: skip the rest of the SGR (`;49m`) to reach it.
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';' || c == 'm');
+        if let Ok(n) = digits.parse::<u8>() {
+            if after.chars().next().is_some_and(|c| ring.contains(c)) {
+                shades.push(n);
+            }
+        }
+    }
+    assert!(
+        !shades.is_empty(),
+        "the mark's cells carry no indexed SGRs: {window:?}"
+    );
+    let on_ramp = shades
+        .iter()
+        .filter(|n| jack_tui::status::SPINNER_SHADES.contains(n))
+        .count();
+    assert_eq!(
+        on_ramp,
+        shades.len(),
+        "a mark cell took a colour off the ramp {:?}: {shades:?}",
+        jack_tui::status::SPINNER_SHADES
+    );
+    // A fade has to MOVE: the cells do not all land on one shade.
+    let distinct: std::collections::HashSet<u8> = shades.iter().copied().collect();
+    assert!(
+        distinct.len() >= 2,
+        "every mark cell took the same shade, so nothing fades: {distinct:?} from {window:?}"
     );
 
     // --- every frame is ONE constant width: consecutive steps differ in content only ----------

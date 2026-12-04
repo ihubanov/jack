@@ -247,7 +247,7 @@ pub fn activity_field(
     output_tokens: u64,
     stalled: bool,
 ) -> Option<String> {
-    let spinner = crate::status::spinner_frame(elapsed_ms);
+    let spinner = crate::status::spinner_mark(elapsed_ms);
     let mut text = format!("{spinner} {verb}");
     // The clock and the token pair arrive only after `ELAPSED_REVEAL_MS`, on the same rule the
     // default row follows — a short turn would otherwise flicker a `0s` at the operator.
@@ -531,7 +531,7 @@ mod tests {
         let early = activity_field("Thinking", 2_100, 12_100, 40, false).expect("live field");
         assert_eq!(
             early,
-            format!("{} Thinking", crate::status::spinner_frame(2_100)),
+            format!("{} Thinking", crate::status::spinner_mark(2_100)),
             "a short turn must be the spinner and the verb alone: {early:?}"
         );
         // The spinner frame comes from the elapsed clock, so the field MOVES as the turn runs —
@@ -546,7 +546,7 @@ mod tests {
             late,
             format!(
                 "{} Thinking 2m31s ↑73.0k ↓313",
-                crate::status::spinner_frame(151_000)
+                crate::status::spinner_mark(151_000)
             ),
             "the late-turn field does not match the default row's own shapes: {late:?}"
         );

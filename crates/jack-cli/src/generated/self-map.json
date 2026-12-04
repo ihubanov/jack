@@ -763,6 +763,10 @@
           "path": "crates/jack-cli/src/catalog.rs"
         },
         {
+          "name": "JACK_SPINNER",
+          "path": "crates/jack-tui/src/status.rs"
+        },
+        {
           "name": "JACK_SQUIRE_ENDPOINT",
           "path": "crates/jack-tools/src/websearch.rs"
         },

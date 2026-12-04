@@ -34,6 +34,8 @@
 //! still matches its pinned string. The `? for shortcuts` hint stays dropped — there is
 //! still no shortcuts overlay to open.
 
+use std::cmp::min;
+
 use crate::theme::Token;
 use serde::Serialize;
 
@@ -280,30 +282,217 @@ pub fn spinner_verb(turn: u64) -> &'static str {
     SPINNER_VERBS[(turn as usize) % SPINNER_VERBS.len()]
 }
 
-/// The breathing-dot spinner (#766, operator-approved 2026-12-03): a five-cell `.oOo.` wave that
-/// scrolls one cell per frame, so the bright `O` walks back and forth like a breath. Jack's own
-/// mark, not a braille wheel borrowed from another CLI.
+/// The spinner's ring (#766, final operator spec 2026-12-04): a dot climbing through ever-larger
+/// rings — `.` `ₒ` `∘` `ᵒ` `°` — and back down the other side, so the mark reads as one breathing
+/// cell travelling round a small circle. Eight steps, looping.
 ///
-/// The five frames are `SPINNER_FRAMES`, indexed by `elapsed_ms / 120` — the wave slides by one
-/// cell per 120 ms step, so at eight steps a second the peak visibly travels. Every frame is the
-/// SAME cell width (five), so the row cannot jitter as the wave cycles. The frames are one cyclic
-/// period of the string `.oOo..` (a breath either side of a gap) windowed to five cells, so the
-/// bright `O` walks left and wraps: `.oOo.`, `oOo..`, `Oo..o`, `o..oO`, `..oOo`, and back to
-/// `.oOo.`. The frame comes from the turn's elapsed clock rather than a tick counter:
-/// the renderer owns no timer, so the wave steps on whichever redraw the runner delivers (a
-/// streamed delta, a key, a tool event, or the driver's in-turn tick — #437) instead of pinning a
-/// thread to animate a row between events. Being ASCII, it needs no glyph fallback (a dumb
-/// terminal or a non-UTF-8 locale renders it unchanged).
-pub const SPINNER_FRAMES: [&str; 5] = [".oOo.", "oOo..", "Oo..o", "o..oO", "..oOo"];
+/// `ₒ` is U+2092 (subscript o), `∘` U+2218 (ring operator), `ᵒ` U+1D52 (superscript o), `°` U+00B0
+/// (degree). Chosen by the operator watching a live demo of the candidates; the degree sign is NOT
+/// the uppercase `O` of the first draft, which read as a different, heavier mark.
+const CYCLE: [&str; 8] = [
+    ".", "\u{2092}", "\u{2218}", "\u{1d52}", "\u{b0}", "\u{1d52}", "\u{2218}", "\u{2092}",
+];
+
+/// The `wave3o` ring: the same climb with an `o` either side of the peak, for a heavier lit cell.
+const CYCLE_O: [&str; 10] = [
+    ".", "\u{2092}", "\u{2218}", "o", "\u{1d52}", "\u{b0}", "\u{1d52}", "o", "\u{2218}", "\u{2092}",
+];
+
+/// The default `wave3` frames: eight steps of the ring, three cells each, cell `i` carrying
+/// `cycle[(t + i) % 8]` so the wave rolls left as the breath climbs.
+pub const SPINNER_FRAMES: [&str; 8] = [
+    ".\u{2092}\u{2218}",
+    "\u{2092}\u{2218}\u{1d52}",
+    "\u{2218}\u{1d52}\u{b0}",
+    "\u{1d52}\u{b0}\u{1d52}",
+    "\u{b0}\u{1d52}\u{2218}",
+    "\u{1d52}\u{2218}\u{2092}",
+    "\u{2218}\u{2092}.",
+    "\u{2092}.\u{2092}",
+];
+
+/// The `wave1` frames: one cell breathing through the ring.
+const FRAMES_1: [&str; 8] = CYCLE;
+
+/// The `wave5` frames: five cells, cell `i` carrying `cycle[(t + i) % 8]`.
+const FRAMES_5: [&str; 8] = [
+    ".\u{2092}\u{2218}\u{1d52}\u{b0}",
+    "\u{2092}\u{2218}\u{1d52}\u{b0}\u{1d52}",
+    "\u{2218}\u{1d52}\u{b0}\u{1d52}\u{2218}",
+    "\u{1d52}\u{b0}\u{1d52}\u{2218}\u{2092}",
+    "\u{b0}\u{1d52}\u{2218}\u{2092}.",
+    "\u{1d52}\u{2218}\u{2092}.\u{2092}",
+    "\u{2218}\u{2092}.\u{2092}\u{2218}",
+    "\u{2092}.\u{2092}\u{2218}\u{1d52}",
+];
+
+/// The `wave3o` frames: three cells from the heavier ring, one step of it per frame.
+const FRAMES_3O: [&str; 10] = [
+    ".\u{2092}\u{2218}",
+    "\u{2092}\u{2218}o",
+    "\u{2218}o\u{1d52}",
+    "o\u{1d52}\u{b0}",
+    "\u{1d52}\u{b0}\u{1d52}",
+    "\u{b0}\u{1d52}o",
+    "\u{1d52}o\u{2218}",
+    "o\u{2218}\u{2092}",
+    "\u{2218}\u{2092}.",
+    "\u{2092}.\u{2092}",
+];
+
+/// Which wave the session asked for (#766's setting). Every variant shares the 120 ms step and the
+/// same ring; they differ only in width and in whether `o` is used at the peak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spinner {
+    /// One cell breathing through the ring (`wave1`).
+    Wave1,
+    /// Three cells (`wave3`) — the default and the operator's pick.
+    Wave3,
+    /// Three cells with `o` at the peak (`wave3o`).
+    Wave3o,
+    /// Five cells (`wave5`).
+    Wave5,
+    /// Reduced motion: a fixed `.ₒ∘`, never advancing.
+    Static,
+}
+
+/// The environment variable that selects a [`Spinner`] variant (`JACK_SPINNER`). Unset — or any
+/// unrecognised value — is [`Spinner::Wave3`], the operator's default; a bad value therefore costs
+/// the default mark rather than the spinner.
+pub const SPINNER_ENV: &str = "JACK_SPINNER";
+
+/// The green ramp the operator approved with the demo: 256-colour indices, dark at the floor of the
+/// breath rising to acid green at the peak (#766's `SHADES`). Brightness follows the glyph's own
+/// height in the ring, so the mark glows as it climbs and dims as it falls.
+pub const SPINNER_SHADES: [u8; 9] = [22, 28, 34, 40, 46, 82, 118, 154, 190];
+
+/// The shade held for every cell under reduced motion — the ramp's acid green, mid-length so it
+/// reads as the operator's colour rather than either extreme of a fade that is not happening.
+pub const SPINNER_STATIC_SHADE: u8 = 118;
+
+impl Spinner {
+    /// Parse a setting value. Case- and space-insensitive, because it is typed by a person.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wave1" => Spinner::Wave1,
+            "wave3o" => Spinner::Wave3o,
+            "wave5" => Spinner::Wave5,
+            "static" => Spinner::Static,
+            _ => Spinner::Wave3,
+        }
+    }
+
+    /// The session's variant, from [`SPINNER_ENV`]. A blank value is the default, so an inherited
+    /// export can be switched off from the command line the way `NO_COLOR=` disarms `NO_COLOR`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        std::env::var(SPINNER_ENV).map_or(Spinner::Wave3, |v| Spinner::parse(&v))
+    }
+
+    /// Whether this variant holds still.
+    #[must_use]
+    pub fn is_static(self) -> bool {
+        self == Spinner::Static
+    }
+
+    /// The frames this variant cycles, in order.
+    #[must_use]
+    pub fn frames(self) -> &'static [&'static str] {
+        match self {
+            Spinner::Wave1 => &FRAMES_1,
+            Spinner::Wave3o => &FRAMES_3O,
+            Spinner::Wave5 => &FRAMES_5,
+            // `static` shows the first frame of the default and never advances.
+            Spinner::Wave3 | Spinner::Static => &SPINNER_FRAMES,
+        }
+    }
+
+    /// The glyph ring this variant walks, and how many cells wide it is drawn.
+    #[must_use]
+    fn ring(self) -> (&'static [&'static str], usize) {
+        match self {
+            Spinner::Wave1 => (&CYCLE, 1),
+            Spinner::Wave3o => (&CYCLE_O, 3),
+            Spinner::Wave5 => (&CYCLE, 5),
+            // `static` shows the first frame of the default and never advances.
+            Spinner::Wave3 | Spinner::Static => (&CYCLE, 3),
+        }
+    }
+
+    /// The frame for a turn `elapsed_ms` in — one step per 120 ms, frozen when `static`.
+    ///
+    /// Pure in `elapsed_ms`, so a capture harness that pins the clock gets a reproducible frame.
+    /// Every frame of one variant is the same cell width, so the row cannot jitter and the verb
+    /// after it never shifts.
+    #[must_use]
+    pub fn frame(self, elapsed_ms: u64) -> &'static str {
+        let frames = self.frames();
+        if self.is_static() {
+            return frames[0];
+        }
+        frames[(elapsed_ms / 120) as usize % frames.len()]
+    }
+
+    /// The mark as (`glyph`, `shade`) per cell — the smooth form, at any instant.
+    ///
+    /// Two independent clocks run here, which is the whole point of the operator's `0.12 smooth`:
+    /// the GLYPH steps in whole 120 ms units, while the SHADE eases continuously along
+    /// [`SPINNER_SHADES`] on the fractional remainder, so the mark glows up and dims down between
+    /// steps instead of jumping. Brightness follows the glyph's height in the ring: the floor `.`
+    /// is the darkest shade and the peak `°` the brightest.
+    ///
+    /// Both come from `elapsed_ms`, never from a frame counter, so a dropped repaint can never
+    /// lose a glyph step — a late frame simply lands further along, where it already should be.
+    /// `static` returns one shade for every cell, because a fade that never moves reads as noise.
+    #[must_use]
+    pub fn cells(self, elapsed_ms: u64) -> Vec<(&'static str, u8)> {
+        let (ring, width) = self.ring();
+        let n = ring.len();
+        if self.is_static() {
+            return (0..width)
+                .map(|_| (ring[0], SPINNER_STATIC_SHADE))
+                .collect();
+        }
+        let phase = elapsed_ms as f64 / 120.0;
+        let step = phase.floor() as usize;
+        let frac = phase - phase.floor();
+        (0..width)
+            .map(|i| {
+                let k = (step + i) % n;
+                // Distance from the floor of the ring, eased by however far the fade has travelled
+                // toward the next cell — the demo's `h`, and the same ramp index it rounds to.
+                let h = (1.0 - frac) * min(k, n - k) as f64
+                    + frac * min((k + 1) % n, n - (k + 1) % n) as f64;
+                let shade = SPINNER_SHADES[(2.0 + h * 1.6).round().clamp(0.0, 8.0) as usize];
+                (ring[k], shade)
+            })
+            .collect()
+    }
+}
+
+/// The frame a reduced-motion session shows instead of an animation (#766): the whole first frame,
+/// so the mark still reads as the same three-cell breathing dot rather than a lone character.
+pub const SPINNER_STATIC: &str = SPINNER_FRAMES[0];
+
+/// The spinner frame for a turn that has been running `elapsed_ms`, in the session's variant.
+///
+/// Every renderer draws this rather than calling [`Spinner::frame`] itself, so the variant is one
+/// decision here instead of a rule each surface could forget.
+#[must_use]
+pub fn spinner_mark(elapsed_ms: u64) -> &'static str {
+    Spinner::from_env().frame(elapsed_ms)
+}
 
 /// The spinner frame for a turn that has been running `elapsed_ms` — one step per 120 ms.
 ///
 /// Pure in `elapsed_ms` (a capture harness pins the clock, so a pinned frame is reproducible byte
-/// for byte). Because every frame is one constant five-cell block, consecutive frames differ in
-/// their CONTENT but never in their width — the row does not shift as the wave scrolls.
+/// for byte). Because every frame is one constant three-cell block, consecutive frames differ in
+/// their CONTENT but never in their width — the row does not shift as the breath cycles. This is
+/// the DEFAULT variant, unaffected by the environment.
 #[must_use]
 pub fn spinner_frame(elapsed_ms: u64) -> &'static str {
-    SPINNER_FRAMES[((elapsed_ms / 120) % SPINNER_FRAMES.len() as u64) as usize]
+    Spinner::Wave3.frame(elapsed_ms)
 }
 
 /// The verb the row uses while a **tool call is executing** (#437).
@@ -333,6 +522,10 @@ pub struct Segment {
     pub text: String,
     /// How it is coloured.
     pub token: Token,
+    /// #766: an exact 256-colour index that overrides the token, for a value that is not a *meaning*
+    /// but a position on a ramp — the spinner's fade is read off the glyph's height each frame, so
+    /// it cannot be a token. `None` (every other row) resolves through the theme as before.
+    pub shade: Option<u8>,
 }
 
 /// A sub-agent the lead is waiting on (#373): the child's name and how many tool calls it has
@@ -447,6 +640,7 @@ impl Row {
             hints: vec![Segment {
                 text: hints.to_string(),
                 token: Token::Hint,
+                shade: None,
             }],
             waiting_for_you: false,
             monitors: 0,
@@ -465,6 +659,7 @@ impl Row {
             hints: vec![Segment {
                 text: "starting…".to_string(),
                 token: Token::Hint,
+                shade: None,
             }],
             waiting_for_you: false,
             monitors: 0,
@@ -645,11 +840,13 @@ impl Row {
                     segs.push(Segment {
                         text: WAITING_FOR_YOU.to_string(),
                         token: Token::Success,
+                        shade: None,
                     });
                     if !hints.is_empty() {
                         segs.push(Segment {
                             text: " · ".to_string(),
                             token: Token::DimDetail,
+                            shade: None,
                         });
                     }
                 }
@@ -673,21 +870,40 @@ impl Row {
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
                 // cue) once the turn has gone silent for `STALL_AFTER_MS` — but a running tool call
                 // is a reason for silence (#437), so the row stays live for its whole duration.
-                let live = if metrics.is_stalled() && !tool_running {
+                // The verb keeps the ordinary live/red cue; the mark is a separate segment so it
+                // can carry the acid green the operator picked (#766) instead of the verb's hue.
+                // #766: one segment PER CELL, each carrying its own ramp shade, so the fade is
+                // drawn from the model rather than re-derived by the renderer. A stalled turn reds
+                // every cell, so the cue still travels as one even against the green.
+                let stalled = metrics.is_stalled() && !tool_running;
+                let live = if stalled {
                     Token::Error
                 } else {
                     Token::Spinner
                 };
-                let mut segs = vec![
-                    Segment {
-                        text: "jack \u{25b8} ".to_string(),
-                        token: Token::SpeakerJack,
-                    },
-                    Segment {
-                        text: format!("{} {verb}…", spinner_frame(metrics.elapsed_ms)),
-                        token: live,
-                    },
-                ];
+                let variant = Spinner::from_env();
+                let mut segs = vec![Segment {
+                    text: "jack \u{25b8} ".to_string(),
+                    token: Token::SpeakerJack,
+                    shade: None,
+                }];
+                for (glyph, shade) in variant.cells(metrics.elapsed_ms) {
+                    segs.push(Segment {
+                        text: glyph.to_string(),
+                        token: if stalled {
+                            Token::Error
+                        } else {
+                            Token::SpinnerGlyph
+                        },
+                        // The stall cue is a hue, not a ramp: red the cells and drop the fade.
+                        shade: if stalled { None } else { Some(shade) },
+                    });
+                }
+                segs.push(Segment {
+                    text: format!(" {verb}…"),
+                    token: live,
+                    shade: None,
+                });
                 // A short turn's row stays the verb alone; the clock and the token estimate arrive
                 // only after `ELAPSED_REVEAL_MS` (note 14874, U2). The count is the provider's
                 // completion total — never an invented `0` before it is reported.
@@ -695,6 +911,7 @@ impl Row {
                     segs.push(Segment {
                         text: format!(" {}", fmt_elapsed(metrics.elapsed_ms)),
                         token: Token::StatusText,
+                        shade: None,
                     });
                     // #295 U2: the prompt count is drawn too, so the row carries the in/out pair
                     // the U2 done-when asks for. A side the provider has not reported yet stays
@@ -708,14 +925,17 @@ impl Row {
                                 fmt_tokens(metrics.output_tokens)
                             ),
                             token: Token::StatusText,
+                            shade: None,
                         }),
                         (true, false) => segs.push(Segment {
                             text: format!(" · ↑ {} tokens", fmt_tokens(metrics.input_tokens)),
                             token: Token::StatusText,
+                            shade: None,
                         }),
                         (false, true) => segs.push(Segment {
                             text: format!(" · ↓ {} tokens", fmt_tokens(metrics.output_tokens)),
                             token: Token::StatusText,
+                            shade: None,
                         }),
                         (false, false) => {}
                     }
@@ -727,6 +947,7 @@ impl Row {
                     segs.push(Segment {
                         text: format!(" · ctx {}%", fmt_pct(pct)),
                         token: Token::StatusText,
+                        shade: None,
                     });
                 }
                 // #782: the pool outranks a single named child - when the main thread is waiting on
@@ -746,6 +967,7 @@ impl Row {
                     segs.push(Segment {
                         text,
                         token: Token::StatusText,
+                        shade: None,
                     });
                 } else if let Some(waiting) = waiting {
                     segs.push(Segment {
@@ -754,6 +976,7 @@ impl Row {
                             waiting.name, waiting.tools
                         ),
                         token: Token::StatusText,
+                        shade: None,
                     });
                 }
                 // #373: a running sub-agent is named on the live row together with the number of
@@ -766,6 +989,7 @@ impl Row {
                     segs.push(Segment {
                         text: format!(" · {hint}"),
                         token: Token::Hint,
+                        shade: None,
                     });
                 }
                 segs
@@ -795,12 +1019,14 @@ fn push_monitors(segs: &mut Vec<Segment>, monitors: usize, labels: &[String]) {
         segs.push(Segment {
             text: format!(" · {monitors} {noun}"),
             token: Token::StatusText,
+            shade: None,
         });
         return;
     }
     segs.push(Segment {
         text: format!(" · {monitors} {noun} ({})", named.join(", ")),
         token: Token::StatusText,
+        shade: None,
     });
 }
 
@@ -819,6 +1045,7 @@ fn push_background_tasks(segs: &mut Vec<Segment>, background_tasks: usize) {
     segs.push(Segment {
         text: format!(" · {background_tasks} background {noun}"),
         token: Token::StatusText,
+        shade: None,
     });
 }
 
@@ -1090,24 +1317,159 @@ mod tests {
         assert_eq!(SPINNER_VERBS.len(), 4);
     }
 
-    /// #766: the spinner is the operator-approved `.oOo.` wave — one step per 120 ms through a
-    /// five-frame cycle, and every frame is the SAME five-cell width so the row cannot jitter.
+    /// #766 FINAL: the spinner is the operator-approved "without o, 3 cells" breath — a dot climbing
+    /// `. ₒ ∘ ᵒ °` and back down, three cells, stepped every 120 ms, no brackets.
+    ///
+    /// The frames are pinned literally, in order, not derived from the ring: a re-lettered or
+    /// re-ordered set must red here rather than quietly shipping a different mark.
     #[test]
-    fn spinner_frame_steps_through_the_dot_wave_at_a_constant_width() {
-        // The sequence, one 120 ms step apart, pinned in order.
+    fn spinner_frame_steps_through_the_breath_at_a_constant_width() {
+        assert_eq!(
+            SPINNER_FRAMES,
+            [
+                ".\u{2092}\u{2218}",
+                "\u{2092}\u{2218}\u{1d52}",
+                "\u{2218}\u{1d52}\u{b0}",
+                "\u{1d52}\u{b0}\u{1d52}",
+                "\u{b0}\u{1d52}\u{2218}",
+                "\u{1d52}\u{2218}\u{2092}",
+                "\u{2218}\u{2092}.",
+                "\u{2092}.\u{2092}",
+            ],
+            "the operator approved exactly this sequence"
+        );
+        // The sequence, one 120 ms step apart, pinned in order — the ring rolls left as it climbs.
         let pinned: Vec<&str> = (0..SPINNER_FRAMES.len() as u64)
             .map(|step| spinner_frame(step * 120))
             .collect();
-        assert_eq!(pinned, SPINNER_FRAMES, "the wave steps in frame order");
-        // Every frame is a distinct five-cell ASCII block — the whole reason it cannot shift.
+        assert_eq!(pinned, SPINNER_FRAMES, "the breath steps in frame order");
+        // Every frame is three cells wide — the whole reason it cannot shift the verb after it —
+        // and none is bracketed.
         for frame in SPINNER_FRAMES {
-            assert_eq!(frame.chars().count(), 5, "a frame changed width: {frame:?}");
-            assert!(frame.is_ascii(), "the wave must be ASCII: {frame:?}");
+            assert_eq!(frame.chars().count(), 3, "a frame changed width: {frame:?}");
+            assert!(
+                !frame.contains('[') && !frame.contains(']'),
+                "the mark carries no brackets: {frame:?}"
+            );
+            // The default ring never uses a bare `o`: the degree sign is its peak.
+            assert!(
+                !frame.contains('o'),
+                "the default ring has no `o`: {frame:?}"
+            );
         }
-        // The cycle wraps: the 6th step equals the 1st, so a long turn keeps breathing.
-        assert_eq!(spinner_frame(0), spinner_frame(5 * 120));
+        // The glow: brightness follows the glyph's height, so the floor `.` is the DARK end and the
+        // peak `°` the bright end. The demo indexes its ramp `round(2 + h*1.6)`, so its two darkest
+        // shades are an under-floor margin and the floor itself lands on index 2 — mirrored here
+        // rather than re-invented, so the mark matches the approved demo exactly.
+        let cells = Spinner::Wave3.cells(0);
+        assert_eq!(
+            cells[0],
+            (".", SPINNER_SHADES[2]),
+            "the floor is the darkest shade the formula can reach"
+        );
+        // Step 4 draws `°ᵒ∘`, so the peak leads the frame at cell 0.
+        assert_eq!(
+            Spinner::Wave3.cells(4 * 120)[0],
+            ("\u{b0}", SPINNER_SHADES[8]),
+            "the peak `°` is the brightest"
+        );
+        // The floor is strictly darker than the peak, so the fade really is a glow.
+        assert!(cells[0].1 < Spinner::Wave3.cells(4 * 120)[0].1);
+        // The fade moves WITHIN a glyph step without moving the glyph, which is the whole point of
+        // the 60 fps render: 60 ms into a step still draws step 0, at a brighter shade.
+        assert_eq!(Spinner::Wave3.cells(60)[0].0, cells[0].0, "the glyph holds");
+        assert_ne!(Spinner::Wave3.cells(60)[0].1, cells[0].1, "the shade eases");
+        // The cycle wraps: the 9th step equals the 1st, so a long turn keeps breathing.
+        assert_eq!(spinner_frame(0), spinner_frame(8 * 120));
         // Still pure in `elapsed_ms`: the same millisecond always yields the same frame.
         assert_eq!(spinner_frame(2_400), spinner_frame(2_400));
+        // Reduced motion is the whole first frame, not a lone character: the mark keeps its width.
+        assert_eq!(SPINNER_STATIC, SPINNER_FRAMES[0]);
+        assert_eq!(SPINNER_STATIC.chars().count(), 3);
+    }
+
+    /// #766's variants are a setting, and the three non-static ones differ only in width and in
+    /// whether `o` is used at the peak. A bad value costs the default, never the spinner.
+    #[test]
+    fn spinner_variants_are_selected_by_setting_and_keep_the_shared_step() {
+        assert_eq!(Spinner::parse("wave1"), Spinner::Wave1);
+        assert_eq!(Spinner::parse("wave5"), Spinner::Wave5);
+        assert_eq!(Spinner::parse("wave3o"), Spinner::Wave3o);
+        assert_eq!(Spinner::parse("static"), Spinner::Static);
+        // Case and stray space are forgiven; anything unrecognised is the operator's default.
+        assert_eq!(Spinner::parse(" WAVE5 "), Spinner::Wave5);
+        assert_eq!(Spinner::parse("nonsense"), Spinner::Wave3);
+        // Each variant keeps its own constant width, and only `wave3o` carries the bare `o`.
+        for (variant, width) in [
+            (Spinner::Wave1, 1usize),
+            (Spinner::Wave3, 3),
+            (Spinner::Wave3o, 3),
+            (Spinner::Wave5, 5),
+        ] {
+            for frame in variant.frames() {
+                assert_eq!(
+                    frame.chars().count(),
+                    width,
+                    "{variant:?} changed width: {frame:?}"
+                );
+            }
+            assert_eq!(
+                variant.frames().iter().any(|f| f.contains('o')),
+                variant == Spinner::Wave3o,
+                "only wave3o uses `o`: {variant:?}"
+            );
+            // Every variant steps on the same 120 ms clock, so a variant cannot look 1 fps.
+            assert_ne!(
+                variant.frame(0),
+                variant.frame(120),
+                "{variant:?} did not step"
+            );
+        }
+    }
+
+    /// #766's reduced-motion option: the `static` variant never changes the glyph AND does not fade,
+    /// because a shade that eases over a mark that does not move reads as noise. Unset it animates.
+    ///
+    /// The test restores the variable before returning, so a stray export from the shell cannot
+    /// leak into the other tests in this binary; the reads go through `Spinner::from_env`, which is
+    /// where the setting is actually consulted.
+    #[test]
+    fn reduced_motion_freezes_the_breath_at_one_shape() {
+        let saved = std::env::var_os(SPINNER_ENV);
+        std::env::set_var(SPINNER_ENV, "static");
+        assert_eq!(Spinner::from_env(), Spinner::Static);
+        // Four different instants, one cell: the flag beats the clock, and so does the shade.
+        let frozen: Vec<&str> = [0u64, 120, 480, 151_000]
+            .iter()
+            .map(|ms| Spinner::from_env().frame(*ms))
+            .collect();
+        assert!(
+            frozen.iter().all(|f| *f == SPINNER_STATIC),
+            "reduced motion still animated: {frozen:?}"
+        );
+        assert!(
+            Spinner::Static
+                .cells(151_000)
+                .iter()
+                .all(|(_, shade)| *shade == SPINNER_STATIC_SHADE),
+            "reduced motion must hold one shade, not fade"
+        );
+        assert_eq!(
+            SPINNER_STATIC_SHADE, SPINNER_SHADES[6],
+            "the frozen shade is the ramp's acid green, not an arbitrary value"
+        );
+        // A blank value is the default, the way `NO_COLOR=` disarms `NO_COLOR` — so an inherited
+        // export can be switched off from the command line instead of being unset.
+        std::env::set_var(SPINNER_ENV, "");
+        assert_eq!(
+            Spinner::from_env(),
+            Spinner::Wave3,
+            "a blank value must animate"
+        );
+        match saved {
+            Some(v) => std::env::set_var(SPINNER_ENV, v),
+            None => std::env::remove_var(SPINNER_ENV),
+        }
     }
 
     /// T-09: tok/s is `None` before there is elapsed time, not a false `0.0`.
@@ -1199,7 +1561,7 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "jack \u{25b8} Oo..o Working…",
+            joined, "jack \u{25b8} \u{2092}\u{2218}\u{1d52} Working…",
             "verb-only row under 30 s: {joined}"
         );
     }
@@ -1223,7 +1585,8 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "jack \u{25b8} o..oO Working… 31.0s · ↑ 12.1k / ↓ 26.9k tokens",
+            joined,
+            "jack \u{25b8} \u{2218}\u{1d52}\u{b0} Working… 31.0s · ↑ 12.1k / ↓ 26.9k tokens",
             "revealed row: {joined}"
         );
         // #295 U2: the prompt side alone — a turn whose completion count has not arrived still
@@ -1242,7 +1605,7 @@ mod tests {
         .map(|s| s.text.as_str())
         .collect();
         assert_eq!(
-            input_only, "jack \u{25b8} o..oO Working… 31.0s · ↑ 8.2k tokens",
+            input_only, "jack \u{25b8} \u{2218}\u{1d52}\u{b0} Working… 31.0s · ↑ 8.2k tokens",
             "input-only row: {input_only}"
         );
         // No completion count reported yet ⇒ no estimate, never a fabricated `↓ 0`.
@@ -1259,7 +1622,7 @@ mod tests {
         .map(|s| s.text.as_str())
         .collect();
         assert_eq!(
-            none, "jack \u{25b8} o..oO Working… 31.0s",
+            none, "jack \u{25b8} \u{2218}\u{1d52}\u{b0} Working… 31.0s",
             "no invented estimate: {none}"
         );
     }
@@ -1279,7 +1642,9 @@ mod tests {
                 None,
             )
             .segments()
-            .remove(1)
+            // Index 0 is the wordmark, 1..=3 are the spinner's three cells (#766 draws the mark
+            // as one segment per cell so each can carry its own fade shade), so the verb is 4.
+            .remove(4)
             .token
         };
         assert_eq!(
@@ -1441,7 +1806,7 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(
-            joined, "jack \u{25b8} .oOo. Thinking…",
+            joined, "jack \u{25b8} .\u{2092}\u{2218} Thinking…",
             "verb only: {joined}"
         );
         let late: String = Row::working(
@@ -1641,12 +2006,18 @@ mod tests {
         let live: Vec<Segment> = Row::working(1, quiet, None)
             .with_tool_running(true)
             .segments();
-        assert_eq!(live[1].token, Token::Spinner, "a running call is live");
+        assert_eq!(live[1].token, Token::SpinnerGlyph, "a running call is live");
         // Without a running call the same metrics ARE stalled — the cue still works.
         assert_eq!(
             Row::working(1, quiet, None).segments()[1].token,
             Token::Error,
             "the stall cue is unchanged when no tool runs"
+        );
+        // A stalled mark is red, so its ramp shade is dropped rather than fighting the hue.
+        assert_eq!(
+            Row::working(1, quiet, None).segments()[1].shade,
+            None,
+            "a stalled cell takes the red, not a ramp shade"
         );
     }
 }
