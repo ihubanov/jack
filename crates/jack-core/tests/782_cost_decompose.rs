@@ -364,19 +364,21 @@ async fn a_wide_read_only_plan_is_still_steered() {
 
 /// **Test 3 — the two REAL batches from the operator's `be749e4c` journal.**
 ///
-/// Both cleared the old `width <= 1` gate and both froze the main thread behind sequential helpers
-/// for minutes. Summaries and write sets are copied verbatim from the journal, so this arm fails on
-/// exactly the plans that caused the bug rather than on a shape invented for the test.
+/// Both cleared the old `width <= 1` gate; the first froze the main thread for 344 s behind
+/// sequential helpers. Summaries and write sets are copied verbatim from the journal, so this arm
+/// fails on exactly the plans that caused the bug rather than on a shape invented for the test.
+///
+/// The verdicts differ, and the difference is the whole point of replacing a width with a round:
 ///
 /// * ts 1796342191737 — one reader + four writers. `safe_round` admits every reader and stops at one
-///   writer, so the old gate read this as width 2 ("parallel") while the pool needed five rounds.
-/// * ts 1796370276656 — three readers + one writer. Old width 4, still two rounds: the three readers
-///   and the writer cannot all share one, and the writer is a serial step.
-///
-/// Neither has the two rows that genuinely share a round of the control arm above, so neither may be
-/// steered and neither may leave a planner-minted node behind.
+///   writer, so four of the five rows spill past the round. Five rows over four rounds is a serial
+///   chain: it may NOT be steered and must leave no planner-minted node behind.
+/// * ts 1796370276656 — three readers + one writer. All four rows fit ONE round (the readers are
+///   admitted, the lone writer joins them), so it MUST be steered. It cleared the old width gate at
+///   4 and still felt slow, which is why a bare `Thinking` was not enough to judge it: slow is not
+///   serial, and the wait row (item 2) is what shows the difference.
 #[tokio::test]
-async fn the_operators_real_serial_batches_are_not_steered() {
+async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
     // Verbatim from the journal, batches in journal order.
     let first: [(&str, &[&str]); 5] = [
         (
@@ -437,9 +439,10 @@ async fn the_operators_real_serial_batches_are_not_steered() {
         ),
     ];
 
-    for (tag, batch, expected_readers) in [
-        ("first", &first[..], 1usize),
-        ("second", &second[..], 3usize),
+    // `pays` is the round verdict each batch must get: only the first one overflows.
+    for (tag, batch, expected_readers, pays) in [
+        ("first", &first[..], 1usize, false),
+        ("second", &second[..], 3usize, true),
     ] {
         let dir = scratch(tag);
         let journal = branchy_journal(&dir);
@@ -475,14 +478,16 @@ async fn the_operators_real_serial_batches_are_not_steered() {
         );
         assert_eq!(
             steers_sent(&provider),
-            0,
-            "{tag}: a serial batch must be left to the main thread; got:\n{:#?}",
+            usize::from(pays),
+            "{tag}: a one-round batch must be steered, a spilling one must not; got:\n{:#?}",
             provider.requests()
         );
+        // The node count is the same signal on disk: a declined plan is not journaled at all, so no
+        // pool, no claims and no child agents are minted for work one thread would do in order.
         assert_eq!(
             planned_nodes(&journal),
-            0,
-            "{tag}: a declined plan must leave no subtasks behind"
+            if pays { batch.len() } else { 0 },
+            "{tag}: the journal must agree with the verdict"
         );
         assert_eq!(
             result.outcome,
