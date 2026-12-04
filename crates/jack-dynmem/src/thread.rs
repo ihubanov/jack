@@ -1397,7 +1397,8 @@ mod tests {
         half.observe_turn("t1", "build the widget table parser now", &judge);
         let reply = "widget parser is done".to_string();
         assert!(
-            half.retire_evidenced(&[reply.clone()]).is_empty(),
+            half.retire_evidenced(std::slice::from_ref(&reply))
+                .is_empty(),
             "2 of 4 content tokens is below the floor"
         );
         assert_eq!(half.pins().len(), 1, "still open work");
@@ -1433,7 +1434,7 @@ mod tests {
         let mut st = ThreadState::new(true);
         st.observe_turn("t1", "build the widget table", &judge);
         let done = "the widget table is built and done".to_string();
-        assert_eq!(st.retire_evidenced(&[done.clone()]).len(), 1);
+        assert_eq!(st.retire_evidenced(std::slice::from_ref(&done)).len(), 1);
         // A replayed reply retires nothing more, and does not duplicate the done-ledger entry.
         assert!(st.retire_evidenced(&[done]).is_empty());
         assert_eq!(st.resolved().len(), 1);
