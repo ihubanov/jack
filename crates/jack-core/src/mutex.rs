@@ -25,7 +25,7 @@ impl<T> MutexExt<T> for Mutex<T> {
         match self.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
-                eprintln!("jack: recovering from a poisoned shared lock");
+                crate::diag::emit("jack: recovering from a poisoned shared lock");
                 poisoned.into_inner()
             }
         }

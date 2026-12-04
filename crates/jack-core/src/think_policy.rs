@@ -143,7 +143,7 @@ pub fn budget_effort_from_env() -> &'static str {
     let (level, warning) = resolve_budget_effort(raw.as_deref());
     if let Some(warning) = warning {
         static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| eprintln!("{warning}"));
+        WARNED.call_once(|| crate::diag::emit(&warning));
     }
     level
 }
@@ -226,7 +226,7 @@ impl ThinkPolicy {
         let (policy, warning) = Self::resolve(raw.as_deref());
         if let Some(warning) = warning {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| eprintln!("{warning}"));
+            WARNED.call_once(|| crate::diag::emit(&warning));
         }
         // The cap is a deployment's choice, read once per run beside the policy: a cap that changed
         // halfway through a run would make the policy's own account of the spend a lie.

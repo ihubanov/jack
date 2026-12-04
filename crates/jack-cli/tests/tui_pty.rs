@@ -19060,3 +19060,84 @@ fn gate150_the_live_row_keeps_ticking_while_the_turn_waits_on_the_model() {
     );
     sess.quit();
 }
+
+/// Accept #791 — a stray `eprintln!` from a layer below the renderer becomes a transcript notice
+/// instead of bytes painted under the frame.
+///
+/// The defect: the renderer draws the alternate screen from its own buffer, so a raw stderr write
+/// lands outside it. ratatui repaints only cells whose buffer value changed, so the bytes are never
+/// cleared — the operator saw mangled output mid-turn and had to press Ctrl+L. Reported as
+/// "output breaks from time to time... I need Ctrl+L to redraw".
+///
+/// `JACK_THINK_BUDGET_EFFORT` with an unrecognised value is the trigger, and it is a good one: the
+/// warning is raised by `jack_core::think_policy` through a `Once` at run setup — a layer below the
+/// renderer, after the screen is owned, and exactly the `eprintln!` this issue is about.
+///
+/// The discriminator is the ROW PREFIX. Under `JACK_THEME=irc` a notice draws as `-!- <text>`
+/// (the classic client's server-message shape, #738), so the warning must appear there. A raw
+/// stderr write is still in the grid — it just sits at column 0 as `warning: ...` — so the
+/// assertion is on `-!- warning: JACK_THINK_BUDGET_EFFORT`, which the pre-fix binary cannot
+/// produce on the row: that is what makes this gate red before the fix and green after.
+#[test]
+fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame() {
+    let _serial = pty_lock();
+    const REPLY_791: &str = "T791_STDERR_NOTICE";
+
+    let base = serve_sse(REPLY_791);
+    let home = temp_home();
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[
+            ("JACK_THEME", "irc"),
+            ("NO_COLOR", ""),
+            // `budget` is the policy that READS the effort cap — with the default `adaptive`
+            // the bad effort value would simply never be resolved and never warn.
+            ("JACK_THINK_POLICY", "budget"),
+            // An unrecognised effort level: `think_policy` warns once per process about it.
+            ("JACK_THINK_BUDGET_EFFORT", "not-a-level"),
+        ],
+        true,
+        None,
+    );
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // The warning must be ON A ROW, not at column 0 as raw tty bytes.
+    let rowed = sess.wait_until(|s| {
+        s.grid_text()
+            .lines()
+            .any(|line| line.contains("-!- warning: JACK_THINK_BUDGET_EFFORT"))
+    });
+    assert!(
+        rowed,
+        "the setup warning never reached the transcript as a `-!-` notice; it went to the tty \
+         underneath the frame instead (#791).\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // It names the valid set, so the row is the real diagnostic and not a stub: the notice path
+    // must carry the message through unchanged, `-!-` prefix aside.
+    assert!(
+        sess.grid_text().contains("is not a known effort level"),
+        "the notice lost the warning's own text:\n{}",
+        sess.grid_text()
+    );
+
+    // The screen is still usable afterwards: the frame was not left broken. A submitted turn
+    // lands, which repaints through the ordinary path.
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(REPLY_791)),
+        "the turn after the notice never landed:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}

@@ -803,6 +803,10 @@ fn install_panic_restore_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_line_settings();
+        // #791: fd 2 goes back before the panic text is printed, so the message lands on the real
+        // stderr — where a panicking process's output belongs — and not in a pipe whose drain is
+        // about to be torn down with everything else.
+        crate::stderr_capture::restore();
         previous(info);
     }));
 }
@@ -887,6 +891,9 @@ fn write_stdout(bytes: &[u8]) {
 #[cfg(unix)]
 extern "C" fn restore_on_signal(sig: libc::c_int) {
     restore_line_settings();
+    // #791: the third exit path, after the panic hook and `Drop`. `restore` is `dup2`/`close`
+    // only, both on POSIX's async-signal-safe list, so it is valid in this context.
+    crate::stderr_capture::restore();
     crate::sage_node::record_fatal_signal(sig);
 }
 
@@ -1307,11 +1314,33 @@ pub async fn run_interactive(
             sink_ui.push_notice(message);
             true
         }));
+        // #791 layer 1: the same window for jack-core's own diagnostics (`diag::emit` — the
+        // reasoning directive lines). Without a sink those fall back to stderr, which while the
+        // renderer owns the tty is the corruption this issue is about; with it they are notices.
+        //
+        // A separate seam from `notice_sink` because core cannot depend on this crate, and because
+        // `diag::emit` also writes the debug record — the CLI must not double-log a notice it has
+        // just delivered to the pane.
+        let diag_ui = Arc::clone(&ui);
+        jack_core::diag::install(Arc::new(move |message: &str| {
+            diag_ui.push_notice(message);
+            true
+        }));
     }
+    // #791 layer 2: the belt to the sink's braces. The sink only helps a layer that already knows
+    // to call it; this redirects fd 2 itself, so a plain `eprintln!` from ANY crate — or a
+    // dependency, or a `dbg!` left in a hot path — becomes a notice instead of bytes painted under
+    // the frame, which ratatui never repaints and the operator had to clear with Ctrl+L.
+    //
+    // Installed at the same instant as the sink and for the same window, and restored by `Drop`,
+    // the panic hook and the signal handler below. Best-effort: the TUI is already usable if the
+    // pipe cannot be made, so the answer is not tested.
+    crate::stderr_capture::install(Arc::clone(&ui));
     struct ScreenOwned;
     impl Drop for ScreenOwned {
         fn drop(&mut self) {
             crate::sage_node::set_screen_owned(false);
+            crate::stderr_capture::restore();
         }
     }
     let _screen_owned = ScreenOwned;

@@ -973,7 +973,7 @@ impl TurnObserver for HookTurnObserver {
     /// creates fresh nodes. A harness `notice` is user-facing prose, not model text, so stderr is
     /// its channel here.
     fn notice(&self, text: &str) {
-        eprintln!("{text}");
+        crate::diag::emit(text);
     }
 }
 

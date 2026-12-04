@@ -237,10 +237,10 @@ pub fn resolve(temp_root: &Path, uid: &str, project_cwd: &Path, session: &str) -
     // The temp root itself is long (a `TMPDIR` under a deep home). Fall back to the shortest root
     // there is, and only then to dropping the uid segment, rather than handing back a path that
     // cannot hold a socket. The session keeps its own hash leaf either way.
-    eprintln!(
+    crate::diag::emit(&format!(
         "warning: #777: scratch path {} is too long for a unix socket; shortening it",
         dir.display()
-    );
+    ));
     // The fallback leaf carries a token for the root it replaced. Without one, two sessions under
     // DIFFERENT long roots (a test tree, a second workspace) would hash to the same `/tmp` leaf and
     // share — then delete — one directory.
@@ -527,10 +527,10 @@ impl Drop for SessionScratchGuard {
             // stderr, not an error return: there is no caller to return to, and this step is
             // housekeeping. Naming the path is what lets an operator clear it by hand, or name it
             // to `jack gc`.
-            eprintln!(
+            crate::diag::emit(&format!(
                 "warning: #604: could not remove the session scratch dir {}: {err}",
                 dir.display()
-            );
+            ));
         }
     }
 }
@@ -555,10 +555,10 @@ impl Drop for SessionScratchGuard {
 pub fn end_session() -> Option<PathBuf> {
     let dir = session_scratch()?;
     if let Err(err) = discard_path(&dir) {
-        eprintln!(
+        crate::diag::emit(&format!(
             "warning: #604: could not remove the session scratch dir {}: {err}",
             dir.display()
-        );
+        ));
     }
     Some(dir)
 }
