@@ -1924,9 +1924,10 @@ impl<B: Backend> TuiUi<B> {
         self.pool_wait.clone()
     }
 
-    /// #782: is the main thread blocked on a pool round right now? The turn loop's tick uses this
-    /// so the row repaints during a wait — the pool emits nothing while it runs, so without it the
-    /// row would sit frozen for the whole round, which is the defect this issue is about.
+    /// #782: is the main thread blocked on a pool round right now? The pool emits nothing while it
+    /// runs, so a loop that gates its repaint on activity must tick on this too or the row sits
+    /// frozen for the whole round. The turn loop's repaint is unconditional since #783 and no longer
+    /// needs to ask; this stays the predicate for a caller that still gates.
     #[must_use]
     pub fn pool_waiting(&self) -> bool {
         self.pool_wait.snapshot().is_some()
