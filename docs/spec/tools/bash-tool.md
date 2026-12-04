@@ -80,6 +80,44 @@ A **non-zero exit is an error**:
 `{stdout,stderr,interrupted,isImage,noOutputExpected}`) from a **non-zero exit** (error:
 `content` = `"Exit code <N>"`, outcome serialized as the string `"Error: Exit code <N>"`).
 
+### 4.1 Death by signal (#775)
+
+`status.code()` is `None` exactly when the shell was **killed by a signal** — and also when its
+status could not be read at all. Rendering both as `Exit code -1` hid the distinction that matters
+most: a timeout, an OOM kill, a closed pipe and an SSH drop all looked identical, so the model could
+not correct for any of them.
+
+A signal death is therefore its own outcome, not a `-1`:
+
+```
+Bash: command killed by SIGKILL (signal 9) after 0.8s
+Hint: <the cheap likely cause, when one can be named>
+
+--- command output (stdout+stderr) ---
+<whatever was captured before the death>
+```
+
+The signal is named **and** numbered (an unknown number still reads `signal <n>`), the elapsed time
+is one decimal and deliberately coarse, and output captured before the death is returned under the
+banner §3.1 already uses.
+
+Cheap causes are named only where they are cheap and near-certain; no speculation otherwise:
+SIGKILL inside a memory-capped cgroup → the lane memory cap (an OOM kill); SIGKILL elsewhere →
+named as never being the command's own choice; SIGPIPE → a pipe reader exited early; SIGHUP → it lost
+its controlling terminal. Any death whose command line contains a process sweep (`pkill`/`killall`/
+`kill %N`) also says the sweep may have matched the shell itself (the #680 class).
+
+After **two identical** opaque deaths of the same command (a signal death that captured nothing) the
+next step is diagnosis, not a third blind retry: the result carries one line naming `bash -x`, a
+stderr file, or another route. A death that did capture output is not opaque and breaks the run.
+
+**A spawn failure is not a death.** Nothing ran, so it is said apart — `Bash: could not start the
+command shell \`<shell>\` — the command never ran: <err>` — and never worded as one.
+
+The measured limits: `-1` still appears for an unreadable status, and on Windows, where the shell
+path carries no signal. A plain non-zero exit is byte-unchanged (§4), and the §4 fixture still pins
+that shape.
+
 ---
 
 ## 5. Working-directory containment — **partially characterized**

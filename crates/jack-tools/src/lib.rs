@@ -82,8 +82,32 @@ pub struct ShellCompletion {
     pub output_tail: String,
     /// The shell's exit code; `None` when it was killed by a signal.
     pub exit_code: Option<i32>,
+    /// #775: the signal that killed the shell, when one did. `status.code()` is `None` for both a
+    /// signal death and an unreadable status, so the number is carried separately rather than
+    /// inferred — otherwise the report can only say "a signal", never which one.
+    pub signal: Option<i32>,
+    /// #775: how long the job ran before it ended, for the death sentence.
+    pub elapsed: std::time::Duration,
     /// The file holding the job's full output.
     pub output_path: PathBuf,
+}
+
+/// #775: `SIGKILL (signal 9)` — a name when the number is known, a plain number otherwise.
+///
+/// Re-exported from the `bash` module so the background report words a death the same way the
+/// foreground result does; one wording, one place.
+#[cfg(unix)]
+#[must_use]
+pub fn signal_label(signal: i32) -> String {
+    bash::signal_label(signal)
+}
+
+/// #775: Windows carries no signal here (`signal` is always `None` from the shell path), but the
+/// report still has to compile and name the number if one ever arrives.
+#[cfg(not(unix))]
+#[must_use]
+pub fn signal_label(signal: i32) -> String {
+    format!("signal {signal}")
 }
 
 impl ShellCompletion {
@@ -94,11 +118,19 @@ impl ShellCompletion {
     }
 
     /// The report text a session folds to its lead: the exit state, the command, and the tail.
+    ///
+    /// #775: a signal death names the signal and how long the job ran, the same way the foreground
+    /// result does — "killed by a signal" alone left the lead unable to tell a stop from an OOM.
     #[must_use]
     pub fn report(&self) -> String {
-        let status = match self.exit_code {
-            Some(code) => format!("exit code {code}"),
-            None => "killed by a signal".to_string(),
+        let status = match (self.exit_code, self.signal) {
+            (Some(code), _) => format!("exit code {code}"),
+            (None, Some(signal)) => format!(
+                "killed by {} after {:.1}s",
+                signal_label(signal),
+                self.elapsed.as_secs_f64()
+            ),
+            (None, None) => "killed by a signal".to_string(),
         };
         format!(
             "Command {status}: {}\nFull output: {}\n--- output tail ---\n{}",

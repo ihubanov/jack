@@ -123,6 +123,8 @@ mod tests {
             command: "make all".into(),
             output_tail: "compiled ok".into(),
             exit_code: code,
+            signal: None,
+            elapsed: std::time::Duration::ZERO,
             output_path: PathBuf::from("/tmp/jack-jobs/shell-1.log"),
         }
     }
