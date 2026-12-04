@@ -587,8 +587,8 @@ behind it.
 - **Stop, or keep watching.** When the turn depends on an event outside it — a CI pipeline, another
 session, a merge — either keep watching that event inside the turn until it lands or fails, or stop
 and say plainly that you are stopping, naming who must resume it. Never end the turn promising to
-continue later: nothing will wake you, and that promise cannot be kept. Never end a turn promising a
-resume nothing will wake. **Pick the watcher by what the evidence is.** If what you are waiting on is
+continue later: nothing will wake you, and that promise cannot be kept. **Pick the watcher by what the
+evidence is.** If what you are waiting on is
 OUTPUT — a job's log, a build, a deploy, anything whose *words* tell you whether to act — use
 `WatchOutput`: it reads the log and wakes you only on `needs-attention`, `done-*` or `stalled`, so you
 do not have to predict the failure wording in advance. Anything else (a condition with no output to

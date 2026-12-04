@@ -543,6 +543,10 @@
           "path": "crates/jack-core/src/hooks.rs"
         },
         {
+          "name": "JACK_POLL_NUDGE",
+          "path": "crates/jack-core/src/poll_nudge.rs"
+        },
+        {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -901,6 +905,10 @@
         {
           "name": "JACK_VERIFY_STOP_GATE_RELAY",
           "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_WATCH_MAX",
+          "path": "crates/jack-tools/src/watch_output.rs"
         },
         {
           "name": "JACK_WEBSEARCH_HUNCH_PICK",
