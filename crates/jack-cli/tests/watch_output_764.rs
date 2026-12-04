@@ -91,10 +91,25 @@ const TICK_SCRIPT: &str = "sleep 1; for i in $(seq 1 18); do echo tick-$i; sleep
 /// How many lines [`TICK_SCRIPT`] prints.
 const TICK_LINES: usize = 18;
 
+/// The opening of `jack_core::BACKGROUND_RELAY_PROMPT` — carried by a relay request and by no
+/// other, so it separates a relay turn from a dispatch or continuation turn.
+const RELAY_PROMPT: &str = "A background teammate has finished";
+
 /// The wake marker every report block opens with (`report_block`, `watch_output.rs:1846`). The
 /// watcher id is a process-wide counter, so the number is not predictable across tests in one
 /// binary and only the prefix is pinned.
 const MARKER_PREFIX: &str = "[WatchOutput watch-";
+
+/// Whether this request has been handed a report.
+///
+/// Two shapes, and both are real: a wake that lands while a turn is already in flight folds the
+/// report into the CONTINUATION of that turn (the `the reply announced work but made no tool call`
+/// path), so the body carries the report block but not [`RELAY_PROMPT`]; a wake that lands between
+/// turns gets a relay turn, which carries the prompt. The report block itself is the ground truth —
+/// both tests that must NOT wake have no such body at all.
+fn carried_a_report(body: &str) -> bool {
+    body.contains(MARKER_PREFIX) || body.contains(RELAY_PROMPT)
+}
 
 fn text_turn(reply: &str) -> String {
     let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
@@ -164,9 +179,16 @@ type LeadLog = Arc<Mutex<Vec<String>>>;
 
 /// Serve the scripted gateway on loopback, recording each lead request body in order.
 ///
-/// Request 0 issues the arm. Request 1 is held for `hold_ms` (so the watch gets a look while a turn
-/// is still open) and then answers [`DISPATCH_ANSWER`]. Every later request is a relay and answers
-/// [`RELAY_ANSWER`]; `-p` prints the LAST answer, so reaching it proves a report was folded.
+/// Request 0 issues the arm. Every request whose body carries [`RELAY_PROMPT`] is a RELAY turn and
+/// answers [`RELAY_ANSWER`]; `-p` prints the LAST answer, so seeing it proves a report was folded.
+///
+/// Every other request is the dispatch turn — or a CONTINUATION of it. It is held for `hold_ms` (so
+/// the watch gets a look while a turn is still open) and then answers [`DISPATCH_ANSWER`].
+///
+/// Classifying by the relay prompt rather than by request index matters: a reply that announced
+/// work it never started gets a continuation turn ("the reply announced work but made no tool call
+/// — continuing the run"), which is a second dispatch request, NOT a relay. Counting it as one made
+/// `assert_ok` pass on a run where no report ever arrived.
 fn serve_gateway(input: &serde_json::Value, hold_ms: u64) -> (String, LeadLog) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
@@ -187,16 +209,17 @@ fn serve_gateway(input: &serde_json::Value, hold_ms: u64) -> (String, LeadLog) {
                     .unwrap_or_default();
                 let index = {
                     let mut rows = log.lock().unwrap();
-                    rows.push(body);
+                    rows.push(body.clone());
                     rows.len() - 1
                 };
+                let relay = body.contains(RELAY_PROMPT);
                 let body_sse = match index {
                     0 => arming.as_str().to_string(),
-                    1 => {
+                    _ if relay => text_turn(RELAY_ANSWER),
+                    _ => {
                         std::thread::sleep(Duration::from_millis(hold_ms));
                         text_turn(DISPATCH_ANSWER)
                     }
-                    _ => text_turn(RELAY_ANSWER),
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -333,17 +356,11 @@ fn run_case(
     }
 }
 
-/// The lead requests carrying a report from the watcher.
-///
-/// Request 0 is the arm call and is skipped: its body echoes the arm input, never a report. Every
-/// later request that carries [`MARKER_PREFIX`] has been shown a report — whether the fold landed
-/// in the held dispatch turn (a wake during the hold) or in a relay turn after it. Keying on the
-/// marker rather than on the index keeps both cases covered.
+/// The lead requests that were handed a report from the watcher.
 fn wake_bodies(run: &Run) -> Vec<&String> {
     run.leads
         .iter()
-        .skip(1)
-        .filter(|body| body.contains(MARKER_PREFIX))
+        .filter(|body| carried_a_report(body))
         .collect()
 }
 
@@ -374,6 +391,12 @@ fn assert_ok(run: &Run) {
         "jack exited {:?}\nstdout: {stdout}\nstderr: {stderr}\nleads: {}",
         run.out.status,
         run.leads.len()
+    );
+    assert!(
+        !wake_bodies(run).is_empty(),
+        "no relay turn was ever made, so no report reached the lead\n\
+         stderr: {stderr}\n{}",
+        dump(run)
     );
     assert!(
         stdout.contains(RELAY_ANSWER),
@@ -570,17 +593,11 @@ fn progress_lines_never_wake_the_lead() {
          (leads: {})",
         run.leads.len()
     );
-    assert_eq!(
-        run.leads.len(),
-        2,
-        "a progress-only window woke the lead; expected only the dispatch request and its \
-         answer\nstderr: {stderr}\n{}",
-        dump(&run)
-    );
     assert!(
         relay_text(&run).is_empty(),
-        "a report reached the lead on a progress window: {}",
-        relay_text(&run)
+        "a progress-only window woke the lead — a relay was made: {}\n{}",
+        relay_text(&run),
+        dump(&run)
     );
     assert!(
         !stderr.contains("relaying a background result"),
