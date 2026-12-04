@@ -373,6 +373,7 @@ pub(crate) fn roster_line(kind: &str, name: &str, hit: bool) -> String {
     )
 }
 
+#[cfg(feature = "live-transport")]
 /// #794: the routing catalogue — every discovered skill and advertised agent type, reduced to
 /// what the router needs to rank and then to act.
 ///
@@ -425,6 +426,7 @@ pub(crate) fn route_candidates(
     out
 }
 
+#[cfg(feature = "live-transport")]
 /// #794: the resolved router posture for this run: the switch, the catalogue, and the judge.
 ///
 /// Returns an EMPTY candidate list when the switch is off, so both the assembly path and a

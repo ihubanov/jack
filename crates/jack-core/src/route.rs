@@ -362,9 +362,7 @@ impl<'a> Router<'a> {
     /// Embed the ask and this session's candidates, returning the ask's vector and the per-index
     /// candidate vectors. Candidates are cached on the state after the first call.
     async fn embed(&self, ask: &str) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
-        let Some(cfg) = jack_dynmem::embed_config() else {
-            return None;
-        };
+        let cfg = jack_dynmem::embed_config()?;
         let candidates = match self.state.cached_vectors() {
             Some(vectors) => vectors,
             None => {
@@ -433,15 +431,18 @@ impl<'a> Router<'a> {
             return None;
         };
         let taken = verdict >= JUDGE_BAR;
+        // Bound rather than inlined in the argument: the `format!` in the yes arm is a temporary
+        // that would drop at the end of the expression while `decision_line` still borrows it.
+        let rendered = if taken {
+            format!("{verdict:.2}")
+        } else {
+            "no".to_string()
+        };
         log(&decision_line(
             candidate.kind.as_str(),
             &candidate.name,
             Some(score),
-            if taken {
-                &format!("{verdict:.2}")
-            } else {
-                "no"
-            },
+            &rendered,
         ));
         taken.then(|| Route {
             candidate: candidate.clone(),
@@ -456,7 +457,10 @@ impl<'a> Router<'a> {
 /// command carrying the #778 escape marker.
 #[must_use]
 pub fn should_guard(route: Option<&Route>, tool: &str, input: &serde_json::Value) -> Option<String> {
-    let route = route.filter(|route| route.candidate.kind == RouteKind::Skill)?;
+    // Only a routed SKILL is guarded: an agent route hands over a brief, not executable code.
+    if route?.candidate.kind != RouteKind::Skill {
+        return None;
+    }
     if tool != "Bash" {
         return None;
     }
