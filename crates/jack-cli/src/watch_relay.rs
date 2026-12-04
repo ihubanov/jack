@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
-use jack_tools::{report_block, Verdict, Watch};
+use jack_tools::{report_block, Watch, WatchVerdict as Verdict};
 
 /// Build the closure [`jack_tools::WatchRegistry::with_notify`] wants.
 ///

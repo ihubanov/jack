@@ -321,9 +321,12 @@ fn run_case(
     let home = scratch_home(label);
 
     let out = run_print_stub(&base_url, &judge_url, &home);
+    // The guard is dropped before `leads` goes out of scope only if the clone is bound first: as a
+    // struct-literal field the `MutexGuard` temporary outlives the binding it borrows.
+    let seen_leads = leads.lock().unwrap().clone();
     Run {
         out,
-        leads: leads.lock().unwrap().clone(),
+        leads: seen_leads,
         judge_calls: served.load(Ordering::Relaxed),
     }
 }

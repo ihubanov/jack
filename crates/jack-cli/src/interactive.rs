@@ -1654,13 +1654,15 @@ pub async fn run_interactive(
     let watch_registry = jack_tools::WatchRegistry::new(
         jack_tools::session_output_dir(&config_home, &plan.id),
         plan.id.clone(),
-    )
-    .with_notify(crate::watch_relay::notifier(
+    );
+    // A clone of the registry, so the closure reads whatever is live at the time rather than a
+    // snapshot taken now. It must be taken BEFORE `with_notify`, which consumes the registry: the
+    // rows live behind a shared `Arc`, so the early clone still sees every watch armed later.
+    let watch_rows_registry = watch_registry.clone();
+    let watch_registry = watch_registry.with_notify(crate::watch_relay::notifier(
         reports_inbox.clone(),
         Some({
-            // A clone of the registry, so the closure reads whatever is live at the time rather
-            // than a snapshot taken now.
-            let watch_rows = watch_registry.clone();
+            let watch_rows = watch_rows_registry;
             Arc::new(move || {
                 // A watch is deliberately not a `TaskRegistry` row either, so the panel is
                 // repainted from the registry's own rows on every verdict — progress included,

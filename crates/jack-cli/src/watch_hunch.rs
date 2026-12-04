@@ -189,7 +189,7 @@ impl HunchWatchJudge {
     /// `None` means "no opinion" and is returned as [`Verdict::Progress`], never as a terminal one:
     /// the supervisor treats `None` as progress too, so a silent judge and an unsure one agree.
     fn decide(verdicts: &BTreeMap<String, f64>) -> Option<Judged> {
-        let mut said = |key: &str| verdicts.get(key).copied().unwrap_or(0.0);
+        let said = |key: &str| verdicts.get(key).copied().unwrap_or(0.0);
         let failed = said("failed");
         let done = said("done");
         let attention = said("attention");
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn the_three_questions_are_asked_together_with_the_goal() {
         let scripted = Scripted::new(answer(0.1, 0.1, 0.1));
-        let judge = HunchWatchJudge::new(Arc::clone(&scripted));
+        let judge = HunchWatchJudge::new(Arc::clone(&scripted) as Arc<dyn JudgeTransport>);
         let _ = judge.judge(&request("x\n"));
         let asked = scripted.asked.lock().unwrap();
         assert_eq!(asked.len(), 1, "one call, not three");

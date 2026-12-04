@@ -938,6 +938,10 @@ impl Watch {
     }
 }
 
+/// The per-verdict wake a session attaches to its registry: called with the watch that reported,
+/// once per news verdict.
+pub type WatchNotify = Arc<dyn Fn(&Watch) + Send + Sync>;
+
 /// The session's watchers: what arms, lists and stops them.
 ///
 /// Cloneable and shared, because the tool, the status form and the supervisor all hold the same
@@ -949,7 +953,7 @@ pub struct WatchRegistry {
     /// The session id, so a resumed session finds its logs.
     session_id: String,
     live: Arc<Mutex<Vec<Arc<Watch>>>>,
-    notify: Arc<Mutex<Option<Arc<dyn Fn(&Watch) + Send + Sync>>>>,
+    notify: Arc<Mutex<Option<WatchNotify>>>,
 }
 
 impl std::fmt::Debug for WatchRegistry {
@@ -979,7 +983,7 @@ impl WatchRegistry {
     /// Polling alone already works; this is what turns a verdict into a nudge the session delivers
     /// instead of the model having to ask for it.
     #[must_use]
-    pub fn with_notify(self, notify: Arc<dyn Fn(&Watch) + Send + Sync>) -> Self {
+    pub fn with_notify(self, notify: WatchNotify) -> Self {
         *self
             .notify
             .lock()
