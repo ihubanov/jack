@@ -614,6 +614,16 @@ pub enum UiEvent {
         /// The message.
         message: String,
     },
+    /// #798: the **persistent** memory-hold marker for the status row, or `None` to clear it.
+    ///
+    /// Deliberately not a [`Self::Notice`]: the bug was 1,451 held writes over weeks behind a
+    /// once-per-turn line indistinguishable from a blip, and a notice scrolls away. This is
+    /// state — one value, repainted on every frame — so it outlives the transcript row that
+    /// announced it. `None` is the recovery signal and takes the marker down.
+    MemoryHold {
+        /// The marker (`mem: HELD xN`), or `None` for a recovered gate.
+        marker: Option<String>,
+    },
     /// A multi-line notice that keeps **one row per source line** (#757).
     ///
     /// Deliberately NOT [`Self::Notice`]. `Notice` is one row by contract (#685): several of its

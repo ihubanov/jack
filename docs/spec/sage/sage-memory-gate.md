@@ -330,6 +330,45 @@ a_held_warm_up_is_reported_as_still_loading, a_failed_warm_up_is_named_and_is_no
 `judge_single_instance` arms (`a_started_node_warms_the_judge_in_the_background`,
 `a_gate_off_node_is_not_warmed`, `a_failed_warm_up_is_logged_and_does_not_fail_the_session`).
 
+#### 2.3.1 The warm-up hands off to a resident keeper (#798)
+
+A warm-up alone only covers the START of a session. The managed runtime is booted with
+`OLLAMA_KEEP_ALIVE=30m`, so the judge is unloaded again 30 minutes after its last call — and the
+first caller past that point is SAGE's own judged write, on a 30 s deadline that the measured ~62 s
+cold load cannot fit. The write is HELD, and because the reload starts inside the write's own
+deadline the load can be cancelled with it, so the judge never comes back (§4, the 1,451-record
+backlog). The defect therefore reproduces in the MIDDLE of a long idle session, which the one-shot
+warm-up cannot cover.
+
+On a successful warm-up (`JudgeWarm::Warmed`), the same background thread becomes a KEEPER:
+
+* It re-pings the identical route every `JUDGE_KEEP_RESIDENT_INTERVAL` (600 s). Ten minutes against
+  a 30m keep-alive is asserted to sit inside the window and at most half of it, so a ping never
+  fires at the boundary it exists to guard.
+* A ping answering under `JUDGE_RESIDENT_CEILING` (10 s) is `Resident` and SILENT — the keeper runs
+  every ten minutes and a line each time would be noise. Answering slower is `Reloaded`: the ping
+  LOST the race with the unload, and that is reported, because a keeper that keeps killing the
+  resident window otherwise looks identical to a good one. `TimedOut` and `Failed` are reported for
+  the same reason.
+* It runs only on `Warmed`: an engine that never loaded the judge has nothing to keep, and a keeper
+  firing into a broken engine would only repeat its notice. It stops on the process's own fatal
+  signal, so a held session leaves no pinger behind it.
+
+Pinned by `judge_server::tests::{a_keep_ping_is_silent_unless_the_model_had_to_reload,
+a_held_or_failed_keep_ping_is_reported, the_keep_pace_is_inside_the_keep_alive}`.
+
+#### 2.3.2 The judge's round-trip is measured, not only its answer (#798)
+
+`Ready` cannot tell a 1.2 s answer from a 28 s one, and 28 s of a 30 s budget is one judged write
+away from a silent hold. `jack vitals`' judge check therefore times the probe
+(`probe_judge_timed`) and WARNs from 70 % of `JUDGE_GATE_DEADLINE` (30 s), naming both the measured
+round-trip and the deadline it races. `JUDGE_PROBE_TIMEOUT` is 25 s so the 21 s threshold is
+reachable at all — at the previous 20 s the probe could never return slowly enough to warn, and the
+latency half of the check was dead.
+
+Pinned by `judge_server::tests::{a_judge_near_the_gate_deadline_is_reported_with_both_figures,
+a_timed_probe_keeps_the_round_trip_it_measured}`.
+
 ### One judge per device
 
 No launch path may create a second instance. Jack starts exactly one process — the node — and
@@ -449,6 +488,62 @@ quoted, while a row the judge actually scored keeps `pending consensus at read-b
 classification comes from the review queue's per-row `reason`; the startup probe's synthetic
 `judge unavailable: …` is used only when the queue cannot be read, so a hold the judge settled
 later in the same session is never mislabelled as unjudged.
+
+### 4.1 A hold is SESSION state, not a per-turn line (#798)
+
+The receipt above is one transcript row and it scrolls. Measured over weeks, that shape hid a
+1,451-record backlog behind a line reading exactly like a single cold-judge blip. Held state is
+therefore carried on three surfaces instead:
+
+* **The status row.** A `mem: HELD xN` marker, in the warning hue, on BOTH the idle and the live
+  row and leading the idle one — a held session sitting quietly finished is precisely what the
+  bug looked like. It is repainted from session state on every turn outcome and taken down by the
+  first committing write, so recovery needs no separate event.
+* **One escalation notice per episode.** Three consecutive held writes, or one turn that holds more
+  than it commits, escalates once — naming the cause (timeout / unreachable / unusable, from the
+  node's own words) and the fix. A scored hold (`p=…`) names no cause and sends the operator to
+  `/review-queue` instead: the judge answered, so no fault is claimable. Per-turn repetition is what
+  made the old line invisible, so a second episode is silent until the first recovers.
+* **A banner fact at session start.** The judge's startup verdict, derived from the reconciliation
+  the node start already performed (no second probe), on both splash renditions and above the
+  `/help` hint. Absent when the judge is healthy. A gate that is OFF is **not** reported as HELD:
+  with the gate off nothing is held, the writes are stored unjudged, and saying "held" sends the
+  operator looking for a queue that will never fill.
+
+  It is set through `TuiUi::set_memory_health`, a plain setter rather than a `UiEvent`. The verdict
+  is produced *inside* the deferred startup pass (`reconcile_judge` is reached from the
+  `judge_notice` line), and that pass runs on its own thread whenever
+  `JACK_SESSION_SETUP_OVERLAP` is on — so an event emitted from the caller loses the race and reads
+  empty slots. `DeferredNotices::deliver_then` runs the read after the join instead, and on the
+  inline path too, so both switch positions set the fact exactly once the pass has run.
+
+The escalation state is on the **Agent**, not the run: a session whose turns are one prompt each
+would otherwise never reach a streak, which is exactly the shape the backlog was built in.
+
+### 4.2 `rejudge` settles the unjudged backlog (#798)
+
+Rows held while the judge could not answer (§4's unjudged case) have no path back: SAGE does not
+re-ask, and accepting them one at a time through `/review-queue accept <id>` is the whole backlog.
+`rejudge [--dry-run] [--limit N]` sweeps them through that same operator decide path with `accept`
+— the decision a judge would have had to reach for the record to commit, which the node still
+re-checks with its built-in checks before applying.
+
+It is deliberately the decide path and **never a resubmit**: a resubmit re-enters the store's write
+path and mints a second record for a memory that already exists, so the backlog would grow as it was
+drained. Scored holds are left alone — a judge did answer those, so "settle the unjudged" says
+nothing about them.
+
+`--limit` (default 25) bounds what is **acted on**, not what is read: pages are fetched at the
+node's own size, so a long run of scored rows cannot hide the unjudged ones behind the first page.
+The sweep is bounded because each row is a `POST` on the operator route's 3 s deadline and an
+unbounded pass over 1,451 rows would look like a hang while it worked. A row whose own decision
+fails is reported in the summary rather than aborting the sweep, and the reply says the node
+applies decisions on its next voter tick, so a re-list that has not shrunk yet is not a no-op.
+
+Pinned by `sage::tests::{rejudge_parses_its_flags_and_refuses_a_bad_limit,
+review_arguments_parse_into_the_three_shapes}`; the state machine and both render surfaces by
+`memory::tests::*` and `status::tests::the_hold_marker_rides_both_rows_and_never_leads_with_a_separator`,
+and the banner by `vitals`' three `memory_health_line` arms plus `irc`/`tui`'s banner tests.
 
 ## 5. Junk must never be accepted
 

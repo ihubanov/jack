@@ -351,12 +351,24 @@ pub const BANNER_COMPACT: &str = " \u{2591} JACK \u{2591}";
 /// never told the model (the scripted test seam) must not print `-!- model ` with nothing after it.
 /// The caller clips to the frame width; this only decides what each line says.
 #[must_use]
-pub fn banner_info(version: &str, model: &str, session: &str, cwd: &str) -> Vec<String> {
+pub fn banner_info(
+    version: &str,
+    model: &str,
+    session: &str,
+    cwd: &str,
+    health: Option<&str>,
+) -> Vec<String> {
     let mut lines = vec![notice_line(&format!("Jack {version}"))];
     for (label, value) in [("model", model), ("session", session), ("cwd", cwd)] {
         if let Some(v) = Some(value.trim()).filter(|v| !v.is_empty()) {
             lines.push(notice_line(&format!("{label} {v}")));
         }
+    }
+    // #798: the memory verdict rides ABOVE the `/help` hint, because it is a warning and the hint
+    // is the fallback copy. Absent when the judge is healthy, so a good session's banner is
+    // byte-identical to the one before this field existed.
+    if let Some(line) = health.map(str::trim).filter(|l| !l.is_empty()) {
+        lines.push(notice_line(line));
     }
     lines.push(notice_line("type /help for commands"));
     lines
@@ -388,7 +400,7 @@ mod tests {
     /// is omitted rather than printed as a labelled blank.
     #[test]
     fn banner_info_names_the_build_and_drops_values_it_does_not_have() {
-        let all = banner_info("0.2.0", "DeepSeek-V4.1", "lane-760", "/srv/work/jack");
+        let all = banner_info("0.2.0", "DeepSeek-V4.1", "lane-760", "/srv/work/jack", None);
         assert_eq!(all[0], "-!- Jack 0.2.0");
         assert!(all.iter().any(|l| l.contains("model DeepSeek-V4.1")));
         assert!(all.iter().any(|l| l.contains("session lane-760")));
@@ -397,12 +409,50 @@ mod tests {
 
         // No model and no session known: those lines are ABSENT, never blank labels.
         assert_eq!(
-            banner_info("0.2.0", "  ", "", "/tmp"),
+            banner_info("0.2.0", "  ", "", "/tmp", None),
             vec![
                 "-!- Jack 0.2.0".to_string(),
                 "-!- cwd /tmp".to_string(),
                 "-!- type /help for commands".to_string(),
             ]
+        );
+    }
+
+    /// #798: the memory verdict is drawn ABOVE the `/help` hint (a warning outranks fallback copy),
+    /// and a healthy or blank one leaves the banner exactly as it was.
+    ///
+    /// The value arrives UNPREFIXED (`vitals::memory_health_line`'s own shape) and is wrapped in
+    /// the notice prefix here like every other row, so it must not be double-prefixed.
+    #[test]
+    fn the_memory_health_fact_rides_above_the_help_hint() {
+        let warned = banner_info(
+            "0.2.0",
+            "m",
+            "",
+            "/tmp",
+            Some("memory: judge DOWN — writes will be HELD"),
+        );
+        let hint = warned
+            .iter()
+            .position(|l| l.contains("type /help"))
+            .expect("the hint is always drawn");
+        let verdict = warned
+            .iter()
+            .position(|l| l.contains("judge DOWN"))
+            .expect("the verdict is drawn");
+        assert!(
+            verdict + 1 == hint,
+            "the verdict must sit directly above the hint: {warned:?}"
+        );
+        assert_eq!(
+            warned[verdict], "-!- memory: judge DOWN — writes will be HELD",
+            "the row carries exactly one notice prefix"
+        );
+
+        // A blank verdict draws nothing, exactly like a healthy one.
+        assert_eq!(
+            banner_info("0.2.0", "m", "", "/tmp", Some("   ")),
+            banner_info("0.2.0", "m", "", "/tmp", None)
         );
     }
 

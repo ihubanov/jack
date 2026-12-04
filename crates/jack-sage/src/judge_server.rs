@@ -453,7 +453,72 @@ fn first_choice_content(value: &Value) -> Option<&str> {
 /// reported unavailable (the safe direction — the gate holds rather than accepts).
 #[must_use]
 pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealth {
-    let base = base_url.trim().trim_end_matches('/');
+    probe_judge_untimed(base_url.trim().trim_end_matches('/'), model, timeout)
+}
+
+/// [`probe_judge`], keeping the round-trip it measured (#798).
+///
+/// The same call, so the timing is the real thing the gate pays. Split out rather than timed by
+/// the caller so a slow-but-successful judge — the shape that precedes every silent hold — is
+/// observable at all: `JudgeHealth::Ready` alone cannot tell 1 s from 28 s.
+#[must_use]
+pub fn probe_judge_timed(base_url: &str, model: &str, timeout: Duration) -> JudgedCall {
+    let started = std::time::Instant::now();
+    let health = probe_judge_untimed(base_url.trim().trim_end_matches('/'), model, timeout);
+    JudgedCall {
+        health,
+        elapsed: started.elapsed(),
+    }
+}
+
+/// The gate's own budget for one judged write, as the issue measured it (`30 s deadline`, #798).
+///
+/// **Overlap with the residency half:** a sibling session owns the long load deadline that stops
+/// the first post-unload caller cancelling the load. This constant is only the yardstick
+/// [`judge_latency_line`] measures against; if their loader deadline lands first, point it at
+/// that and retire this one rather than keeping the two in parallel.
+pub const JUDGE_GATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How much of the deadline counts as "close": 70 %, so the warning arrives while the gate still
+/// has room rather than only after it has already failed closed.
+const SLOW_FRACTION: f32 = 0.7;
+
+/// One probe with the round-trip it measured (#798).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgedCall {
+    /// What the judge did.
+    pub health: JudgeHealth,
+    /// How long the whole call took.
+    pub elapsed: Duration,
+}
+
+/// The warning for a judge whose round-trip is close to the gate's deadline (#798), else `None`.
+///
+/// Both halves matter and the quiet one is the bug: a write that answers in 28 s of a 30 s budget
+/// is a write racing the deadline, and the measured incident had held writes with no line showing
+/// them approaching it. `deadline` is a parameter so the residency half's own budget can be
+/// passed once it exists. The line names BOTH figures — `73 s` alone says nothing about lateness.
+///
+/// Pure, so the threshold and the wording are a unit test instead of a live slow node.
+#[must_use]
+pub fn judge_latency_line(elapsed: Duration, deadline: Duration, model: &str) -> Option<String> {
+    if deadline.is_zero() {
+        return None;
+    }
+    if elapsed < deadline.mul_f32(SLOW_FRACTION) {
+        return None;
+    }
+    let ratio = elapsed.as_secs_f64() / deadline.as_secs_f64();
+    Some(format!(
+        "judge slow: {:.0} s vs {:.0} s deadline ({:.0}% of the gate's budget, {model}) — a \
+         judged write at this pace can trip the deadline and be held",
+        elapsed.as_secs_f64(),
+        deadline.as_secs_f64(),
+        ratio * 100.0
+    ))
+}
+
+fn probe_judge_untimed(base: &str, model: &str, timeout: Duration) -> JudgeHealth {
     if base.is_empty() {
         return JudgeHealth::Unavailable("the node reported no managed-Ollama URL".to_string());
     }
@@ -677,6 +742,111 @@ pub fn probe_judge_placement(
 /// reported as "still loading" rather than "broken", while a wedged engine cannot hold the
 /// background thread forever. Nothing on the session path ever waits on it.
 pub const JUDGE_WARM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the background keeper re-pings a warmed managed judge (#798).
+///
+/// Ten minutes, against a [`OLLAMA_KEEP_ALIVE`] of 30m: comfortably inside the window, so the
+/// model never expires between calls and a judged write never meets a cold load. It must stay well
+/// under the keep-alive — a keeper that fires at the boundary is racing the unload it exists to
+/// prevent. `JUDGE_KEEP_RESIDENT_INTERVAL` is a plain ping of the same route the gate uses.
+pub const JUDGE_KEEP_RESIDENT_INTERVAL: Duration = Duration::from_secs(600);
+
+/// What one resident keeper ping did (#798).
+///
+/// Distinct from [`JudgeWarm`] on the arm that matters: a ping that answers proves only that the
+/// model is THERE, so "the model was reloaded" is only knowable from the timing, which is why the
+/// slow arm is its own variant rather than a `Warmed` the caller has to eyeball.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeKeep {
+    /// The model answered at resident speed — it was already loaded, as it should be.
+    Resident(Duration),
+    /// The model answered, but so slowly it must have been reloaded: the ping raced the unload
+    /// and LOST, so the interval is too long or something else is evicting the model.
+    Reloaded(Duration),
+    /// The ping did not complete inside its bound (the engine is wedged or loading).
+    TimedOut(Duration),
+    /// The ping failed for any other reason.
+    Failed(String),
+}
+
+/// Whether a keeper ping that took `elapsed` proves the model was still resident (#798).
+///
+/// The warm judge answers a one-token call in ~1.2 s and a cold load takes ~62 s (both measured in
+/// this tree, #525), so the two are three orders of magnitude apart and any line between them
+/// works. [`JudgeKeep::Reloaded`] exists for exactly that: a keeper that keeps KILLING the resident
+/// window looks identical to a good one if all it reports is "answered", which is how a judged
+/// write's cold load can persist while a keeper is nominally running.
+#[must_use]
+pub fn keep_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeKeep {
+    match warm_judge(base_url, model, timeout) {
+        JudgeWarm::Warmed(elapsed) if elapsed < JUDGE_RESIDENT_CEILING => {
+            JudgeKeep::Resident(elapsed)
+        }
+        JudgeWarm::Warmed(elapsed) => JudgeKeep::Reloaded(elapsed),
+        JudgeWarm::TimedOut(elapsed) => JudgeKeep::TimedOut(elapsed),
+        JudgeWarm::Failed(reason) => JudgeKeep::Failed(reason),
+    }
+}
+
+/// Above this a "successful" ping means the model had to LOAD, not that it was already there
+/// (#798). Ten seconds: ~8x the measured warm answer and ~1/6 of the measured cold load, so the
+/// arm is not a hair-trigger on a loaded box.
+pub const JUDGE_RESIDENT_CEILING: Duration = Duration::from_secs(10);
+
+/// The line one keeper ping reports (#798) — only when it says something the warm-up line cannot.
+///
+/// A healthy ping is silent: the keeper runs every ten minutes and a line each time would be noise.
+/// `None` for [`JudgeKeep::Resident`], so the transcript stays quiet while the model behaves.
+#[must_use]
+pub fn judge_keep_line(model: &str, outcome: &JudgeKeep) -> Option<String> {
+    match outcome {
+        JudgeKeep::Resident(_) => None,
+        JudgeKeep::Reloaded(elapsed) => Some(format!(
+            "jack: SAGE's memory judge {model} had to RELOAD ({} ms) — the resident window is \
+             shorter than the keep pace, so judged writes may meet a cold load",
+            elapsed.as_millis()
+        )),
+        JudgeKeep::TimedOut(elapsed) => Some(format!(
+            "jack: SAGE's memory judge {model} did not answer a keep-resident ping in {} ms — it is \
+             loading or wedged, and judged writes may be held",
+            elapsed.as_millis()
+        )),
+        JudgeKeep::Failed(reason) => Some(format!(
+            "jack: SAGE's memory judge {model} keep-resident ping failed ({reason})"
+        )),
+    }
+}
+
+/// Run the resident keeper for as long as the caller keeps it alive (#798).
+///
+/// The bug: `OLLAMA_KEEP_ALIVE=30m` unloads the judge, and the first caller after the unload is
+/// SAGE's own judged write with its 30 s deadline — which the ~62 s cold load cannot fit, so the
+/// write is HELD and the model load may be cancelled with it. A one-shot warm-up at session start
+/// only covers the START of a session; an idle stretch longer than the keep-alive reproduces the
+/// bug in the middle of one.
+///
+/// Pings are `JUDGE_KEEP_RESIDENT_INTERVAL` apart, each with its own generous bound, and the keeper
+/// speaks only when a ping has something to say. Returns when `stop` returns true, so the caller's
+/// shutdown is honoured on the next tick rather than at process exit.
+pub fn keep_judge_resident(
+    base_url: &str,
+    model: &'static str,
+    interval: Duration,
+    stop: impl Fn() -> bool,
+) {
+    loop {
+        std::thread::sleep(interval);
+        if stop() {
+            return;
+        }
+        let outcome = keep_judge(base_url, model, JUDGE_WARM_TIMEOUT);
+        if let Some(line) = judge_keep_line(model, &outcome) {
+            // The caller's `judge_line` is CLI-side and this runs off it, so the keeper logs to the
+            // debug sink under the same `jack-judge` prefix the CLI uses for this subsystem.
+            jack_provider::debug::log(&format!("jack-judge: {line}"));
+        }
+    }
+}
 
 /// The tiny prompt the warm-up sends (#525).
 ///
@@ -2419,6 +2589,130 @@ mod tests {
         assert!(
             line.contains("warm-up failed") && line.contains("may be HELD"),
             "a broken warm-up is named: {line}"
+        );
+    }
+
+    /// #798: a judge answering inside the gate's budget is quiet, one near the deadline is not, and
+    /// the line names BOTH figures — `73 s` alone would say nothing about lateness.
+    #[test]
+    fn a_judge_near_the_gate_deadline_is_reported_with_both_figures() {
+        let deadline = JUDGE_GATE_DEADLINE;
+        // Warm: no line at all, so the healthy transcript gains nothing.
+        assert_eq!(
+            judge_latency_line(Duration::from_millis(1200), deadline, "m"),
+            None
+        );
+
+        // Just inside the threshold is still quiet; at it and beyond, the line appears.
+        assert_eq!(
+            judge_latency_line(Duration::from_secs(20), deadline, "m"),
+            None
+        );
+        let line = judge_latency_line(Duration::from_secs(21), deadline, "m")
+            .expect("at 70 % of the budget the warning must fire");
+        assert!(
+            line.contains("21 s"),
+            "the measured round-trip is named: {line}"
+        );
+        assert!(
+            line.contains("30 s"),
+            "the deadline it races is named: {line}"
+        );
+        assert!(line.contains("70%"), "how close it is, is named: {line}");
+        assert!(line.contains("be held"), "the consequence is named: {line}");
+        assert!(line.contains('m'), "the model is named: {line}");
+
+        // A zero deadline cannot be a ratio of anything.
+        assert_eq!(
+            judge_latency_line(Duration::from_secs(5), Duration::ZERO, "m"),
+            None
+        );
+    }
+
+    /// #798: the probe that keeps the round-trip measures the SAME call the health probe makes, so
+    /// a slow-but-answering judge is distinguishably slow rather than merely `Ready`.
+    #[test]
+    fn a_timed_probe_keeps_the_round_trip_it_measured() {
+        let url = serve_once(http_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+        ));
+        let call = probe_judge_timed(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        assert_eq!(call.health, JudgeHealth::Ready);
+        assert!(
+            call.elapsed <= Duration::from_secs(5),
+            "the measurement is the real round-trip: {:?}",
+            call.elapsed
+        );
+    }
+
+    /// #798: a ping that answers at resident speed is quiet; one that had to RELOAD is a warning,
+    /// because it means the keeper keeps losing the race with the unload it exists to prevent.
+    #[test]
+    fn a_keep_ping_is_silent_unless_the_model_had_to_reload() {
+        let url = serve_once(http_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+        ));
+        let outcome = keep_judge(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        match outcome {
+            JudgeKeep::Resident(elapsed) => assert!(
+                elapsed < JUDGE_RESIDENT_CEILING,
+                "a stub answering at once is resident, not a reload: {elapsed:?}"
+            ),
+            other => panic!("a fast answer must read as resident, got {other:?}"),
+        }
+        // The healthy case is silent: the keeper would otherwise write a line every ten minutes.
+        assert_eq!(judge_keep_line(JUDGE_GPU_MODEL, &outcome), None);
+
+        // The threshold itself: just under is resident, at/over is a reload.
+        let fast = JudgeKeep::Resident(JUDGE_RESIDENT_CEILING - Duration::from_millis(1));
+        assert_eq!(judge_keep_line(JUDGE_GPU_MODEL, &fast), None);
+        let slow = JudgeKeep::Reloaded(JUDGE_RESIDENT_CEILING);
+        let line = judge_keep_line(JUDGE_GPU_MODEL, &slow).expect("a reload is reported");
+        assert!(line.contains("RELOAD"), "the reload is named: {line}");
+        assert!(line.contains(JUDGE_GPU_MODEL), "the model is named: {line}");
+        assert!(
+            line.contains("cold load"),
+            "the consequence is named: {line}"
+        );
+    }
+
+    /// #798: a held or failed ping is reported too — silence would read as a healthy keeper while
+    /// the judge is wedged.
+    #[test]
+    fn a_held_or_failed_keep_ping_is_reported() {
+        for outcome in [
+            JudgeKeep::TimedOut(Duration::from_secs(120)),
+            JudgeKeep::Failed("HTTP 500".to_string()),
+        ] {
+            assert!(
+                judge_keep_line(JUDGE_GPU_MODEL, &outcome).is_some(),
+                "{outcome:?} must not be silent"
+            );
+        }
+    }
+
+    /// #798: the keep pace must stay INSIDE the keep-alive, or the keeper fires at the very edge of
+    /// the window it is meant to guard.
+    #[test]
+    fn the_keep_pace_is_inside_the_keep_alive() {
+        // The constant is Go-duration shaped (`30m`); minutes are its only unit, so the suffix is
+        // asserted rather than parsed generically.
+        let minutes: u64 = OLLAMA_KEEP_ALIVE
+            .strip_suffix('m')
+            .expect("the keep-alive is in minutes")
+            .parse()
+            .expect("the keep-alive is a number of minutes");
+        let keep_alive = Duration::from_secs(minutes * 60);
+        assert!(
+            JUDGE_KEEP_RESIDENT_INTERVAL < keep_alive,
+            "a {JUDGE_KEEP_RESIDENT_INTERVAL:?} pace cannot guard a {keep_alive:?} window"
+        );
+        // With room to spare, not merely under it.
+        assert!(
+            JUDGE_KEEP_RESIDENT_INTERVAL * 2 <= keep_alive,
+            "the pace must be at most half the window"
         );
     }
 

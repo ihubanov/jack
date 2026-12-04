@@ -3151,8 +3151,111 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             memory_id,
             note,
         } => review_decide(decision, &memory_id, &note),
+        ReviewAction::Rejudge { dry_run, limit } => review_rejudge(dry_run, limit),
     }
 }
+
+/// #798 item 4: settle the **unjudged** holds by replaying them through the operator decide path.
+///
+/// A hold whose reason is [`jack_sage::is_unjudged_hold`] was never judged: the judge was loading
+/// or absent when it arrived, and the node does not re-ask by itself. Those rows are the backlog.
+/// The sweep therefore ACCEPTS each one, which is the decision a judge would have had to reach for
+/// the record to commit, and which the node re-checks with its own built-in checks before applying.
+///
+/// Deliberately the decide path and never a resubmit: a resubmit re-enters the store's write path
+/// and would mint a second record for a memory that already exists, so the backlog would grow as it
+/// was drained. Scored holds (`p=…`) are left alone — a judge DID answer those, so "settle the
+/// unjudged" says nothing about them.
+///
+/// # Errors
+///
+/// An unreadable queue, or a first-page read failure. A row whose own decision fails is reported in
+/// the summary rather than aborting the sweep, so one wedged id cannot strand the rest.
+pub(crate) fn review_rejudge(dry_run: bool, limit: usize) -> Result<String, String> {
+    let client = review_client()?;
+    // `limit` bounds what is ACTED ON, not what is read: pages are fetched at the node's own size so
+    // a `--limit 5` over a queue of scored holds still finds five unjudged rows instead of scanning
+    // one page of five and giving up.
+    let mut queue = client
+        .queue(jack_sage::REVIEW_MAX_VISIBLE)
+        .map_err(|err| err.to_string())?;
+    let mut pages = 1;
+    loop {
+        let gathered = queue
+            .items
+            .iter()
+            .filter(|item| jack_sage::is_unjudged_hold(&item.reason))
+            .count();
+        if gathered >= limit || !queue.has_more() || pages >= MAX_REVIEW_QUEUE_PAGES {
+            break;
+        }
+        let Some(cursor) = queue.next_cursor.clone().filter(|c| !c.is_empty()) else {
+            break;
+        };
+        let page = client
+            .queue_page(jack_sage::REVIEW_MAX_VISIBLE, Some(&cursor))
+            .map_err(|err| err.to_string())?;
+        queue.items.extend(page.items);
+        queue.next_cursor = page.next_cursor;
+        pages += 1;
+    }
+    let unjudged: Vec<&jack_sage::HeldItem> = queue
+        .items
+        .iter()
+        .filter(|item| jack_sage::is_unjudged_hold(&item.reason))
+        .take(limit)
+        .collect();
+    if unjudged.is_empty() {
+        return Ok(format!(
+            "review-queue rejudge: nothing to settle — no unjudged hold among the {} held row(s) \
+             read",
+            queue.items.len()
+        ));
+    }
+    if dry_run {
+        let mut out = format!(
+            "review-queue rejudge (dry run): {} unjudged hold(s) would be accepted, {} left alone",
+            unjudged.len(),
+            queue.items.len() - unjudged.len()
+        );
+        for item in &unjudged {
+            out.push_str(&format!("\n  {}  {}", item.memory_id, item.reason.trim()));
+        }
+        out.push_str("\nno decision was written (drop --dry-run to apply)");
+        return Ok(out);
+    }
+    let mut accepted = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for item in &unjudged {
+        match client.decide(
+            &item.memory_id,
+            jack_sage::ReviewDecision::Accept,
+            REJUDGE_NOTE,
+        ) {
+            Ok(_) => accepted += 1,
+            Err(err) => failed.push(format!("{}: {err}", item.memory_id)),
+        }
+    }
+    let mut out = format!(
+        "review-queue rejudge: accepted {accepted} of {} unjudged hold(s)",
+        unjudged.len()
+    );
+    if !failed.is_empty() {
+        out.push_str(&format!(", {} failed:", failed.len()));
+        for line in &failed {
+            out.push_str(&format!("\n  {line}"));
+        }
+    }
+    // The node applies a decision on its next voter tick, so the queue is not expected to shrink
+    // during the sweep; say so rather than letting an unchanged re-list look like a no-op.
+    out.push_str("\nthe node applies these on its next voter tick — re-list shortly to confirm");
+    Ok(out)
+}
+
+/// The note written on every `rejudge` acceptance, so a settled row says why it was settled.
+const REJUDGE_NOTE: &str =
+    "settled by `jack --sage-review rejudge`: held while the judge could not \
+                             answer, never judged";
 
 /// One parsed `/review-queue` invocation, split from the I/O so the wording is testable without a
 /// node.
@@ -3169,6 +3272,13 @@ enum ReviewAction {
         /// The operator's note, forwarded unchanged.
         note: String,
     },
+    /// #798 item 4: settle every UNJUDGED hold through the decide path.
+    Rejudge {
+        /// List what would be settled without writing anything.
+        dry_run: bool,
+        /// How many rows to consider at most.
+        limit: usize,
+    },
 }
 
 /// Parse `/review-queue`'s arguments. Pure: it never reaches the node.
@@ -3176,6 +3286,35 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
     let mut words = args.split_whitespace();
     match words.next() {
         None | Some("list" | "queue") => Ok(ReviewAction::List),
+        // #798 item 4: the settlement sweep. Its own subcommand rather than a flag on `list`,
+        // because it WRITES decisions and `list` is the read-only surface.
+        Some("rejudge") => {
+            let (mut dry_run, mut limit) = (false, REJUDGE_DEFAULT_LIMIT);
+            // Peekable because `--limit` takes its value as the NEXT word, so the flag has to
+            // consume two tokens. Both spellings (`--limit 10` and `--limit=10`) are accepted:
+            // the issue writes the spaced one, and a flag that only worked `=`-joined would look
+            // broken from its own documentation.
+            let mut words = words.peekable();
+            while let Some(word) = words.next() {
+                match word {
+                    "--dry-run" | "dry-run" => dry_run = true,
+                    "--limit" | "-n" => {
+                        let value = words.next().ok_or_else(|| {
+                            "review-queue: use `--limit N` — the value must follow the flag"
+                                .to_string()
+                        })?;
+                        limit = parse_rejudge_limit(value)?;
+                    }
+                    other => match other.strip_prefix("--limit=") {
+                        Some(n) => limit = parse_rejudge_limit(n)?,
+                        None => {
+                            return Err(format!("review-queue: unknown rejudge flag `{other}`"))
+                        }
+                    },
+                }
+            }
+            Ok(ReviewAction::Rejudge { dry_run, limit })
+        }
         Some(word @ ("accept" | "reject")) => {
             let decision = if word == "accept" {
                 jack_sage::ReviewDecision::Accept
@@ -3195,10 +3334,27 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             })
         }
         Some(other) => Err(format!(
-            "review-queue: unknown subcommand `{other}` — use `list`, `accept <id> [note]`, or \
-             `reject <id> [note]`"
+            "review-queue: unknown subcommand `{other}` — use `list`, `accept <id> [note]`, \
+             `reject <id> [note]`, or `rejudge [--dry-run] [--limit N]`"
         )),
     }
+}
+
+/// How many unjudged holds one `rejudge` settles unless `--limit` says otherwise.
+///
+/// Bounded on purpose: each row is a `POST` on the operator route's 3 s deadline, so an unbounded
+/// sweep over the 1,451-row backlog would look like a hang even while it worked.
+const REJUDGE_DEFAULT_LIMIT: usize = 25;
+
+/// Parse `rejudge`'s `--limit`. The node clamps one page to
+/// [`REVIEW_MAX_VISIBLE`](jack_sage::REVIEW_MAX_VISIBLE), so a larger limit is accepted and simply
+/// saturates there rather than being refused.
+fn parse_rejudge_limit(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("review-queue: `--limit` wants a positive number, not `{value}`"))
 }
 
 /// The startup line for held memories (#436 S2): the count when the node answered, and a **loud**
@@ -4698,6 +4854,61 @@ mod tests {
         assert!(err.contains("a memory id is required"), "{err}");
         let err = parse_review_args("frobnicate").unwrap_err();
         assert!(err.contains("unknown subcommand"), "{err}");
+        // The refusal names the new subcommand too, so the operator can find it from the error.
+        assert!(err.contains("rejudge"), "{err}");
+    }
+
+    /// #798 item 4: `rejudge` parses with its two flags, in either order, and refuses a bad limit
+    /// rather than silently defaulting.
+    #[test]
+    fn rejudge_parses_its_flags_and_refuses_a_bad_limit() {
+        assert_eq!(
+            parse_review_args("rejudge").unwrap(),
+            ReviewAction::Rejudge {
+                dry_run: false,
+                limit: REJUDGE_DEFAULT_LIMIT,
+            }
+        );
+        assert_eq!(
+            parse_review_args("rejudge --dry-run --limit=10").unwrap(),
+            ReviewAction::Rejudge {
+                dry_run: true,
+                limit: 10,
+            }
+        );
+        assert_eq!(
+            parse_review_args("rejudge dry-run").unwrap(),
+            ReviewAction::Rejudge {
+                dry_run: true,
+                limit: REJUDGE_DEFAULT_LIMIT,
+            },
+            "the bare spelling is accepted too"
+        );
+        // Both `--limit` spellings: the issue writes the SPACED one, and a flag that only worked
+        // `=`-joined would look broken against its own help text.
+        assert_eq!(
+            parse_review_args("rejudge --limit 10").unwrap(),
+            ReviewAction::Rejudge {
+                dry_run: false,
+                limit: 10,
+            },
+            "the spaced form takes the next word"
+        );
+        assert_eq!(
+            parse_review_args("--limit").ok(),
+            None,
+            "without a subcommand the word is not a limit"
+        );
+
+        let err = parse_review_args("rejudge --limit=0").unwrap_err();
+        assert!(err.contains("positive number"), "{err}");
+        let err = parse_review_args("rejudge --limit=abc").unwrap_err();
+        assert!(err.contains("positive number"), "{err}");
+        // A dangling flag is named, not read as an unknown one.
+        let err = parse_review_args("rejudge --limit").unwrap_err();
+        assert!(err.contains("must follow the flag"), "{err}");
+        let err = parse_review_args("rejudge --wat").unwrap_err();
+        assert!(err.contains("unknown rejudge flag"), "{err}");
     }
 
     /// A held memory is never rendered as an empty queue: the row carries the id to act on, what

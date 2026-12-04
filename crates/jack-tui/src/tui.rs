@@ -1000,6 +1000,15 @@ pub struct TuiUi<B: Backend> {
     /// task registry's — the renderer sees a background child's start event and then nothing until
     /// it reports, so it could not derive a live count from its own rows.
     background_tasks: Mutex<usize>,
+    /// #798: the persistent memory-hold marker (`mem: HELD xN`), pushed by the memory sink while
+    /// the SAGE gate keeps holding writes. `None` clears it on the first commit again. It is state,
+    /// not a notice: the bug was 1,451 writes held over weeks behind a once-per-turn line that
+    /// scrolled away, so the row has to carry it for as long as it is true.
+    memory_hold: Mutex<Option<String>>,
+    /// #798: the session-start memory health fact for the banner, set once when the startup vitals
+    /// pass finds the judge DOWN. Only the banner reads it, and only a `FAIL` ever sets it, so a
+    /// healthy session's banner is unchanged.
+    memory_health: Mutex<Option<String>>,
     /// #295 gap 2b: the live detached children THEMSELVES, pushed alongside the count by the same
     /// `BackgroundTasksChanged` event. The count alone told the operator how many were running and
     /// never what they were; this is the list `ctrl+b` draws. Empty means nothing is detached, which
@@ -1414,6 +1423,8 @@ impl<B: Backend> TuiUi<B> {
             live_notice: Mutex::new(None),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
+            memory_hold: Mutex::new(None),
+            memory_health: Mutex::new(None),
             background_rows: Mutex::new(Vec::new()),
             monitor_rows: Mutex::new(Vec::new()),
             background_list_open: Mutex::new(false),
@@ -3095,6 +3106,26 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #798 item 3: the session-start memory verdict, shown in the banner facts.
+    ///
+    /// A plain setter rather than a [`crate::UiEvent`] variant, for the reason [`Self::set_live_notice`]
+    /// is one: the value is only known once the deferred startup pass has finished, and that pass runs
+    /// on its own thread (`startup_overlap`). The `reconcile_judge` that measures the verdict runs
+    /// INSIDE it, so an event emitted from the caller loses the race and reads empty slots; this is
+    /// called from the thread that finished the pass, after the join.
+    ///
+    /// `None` on a healthy judge, so a good session's banner is byte-identical without it.
+    pub fn set_memory_health(&self, line: Option<String>) {
+        {
+            let mut slot = self.memory_health.lock().unwrap();
+            if *slot == line {
+                return;
+            }
+            *slot = line;
+        }
+        self.draw();
+    }
+
     /// #745: erase the whole terminal and repaint the frame from scratch.
     ///
     /// This is the `ctrl+l` action's renderer half, and the repair path for a screen a foreign
@@ -3452,6 +3483,9 @@ impl<B: Backend> TuiUi<B> {
         } else {
             let monitors = *self.monitors.lock().unwrap();
             let background_tasks = *self.background_tasks.lock().unwrap();
+            // #798: read once per frame and hand to both row arms, so the marker cannot appear on
+            // one row shape and vanish on the other as a turn starts or ends.
+            let memory_hold = self.memory_hold.lock().unwrap().clone();
             let monitor_labels: Vec<String> = self
                 .monitor_rows
                 .lock()
@@ -3475,6 +3509,7 @@ impl<B: Backend> TuiUi<B> {
                         .with_tool_running(tool_running)
                         .with_pool_wait(self.pool_wait_on(), turn)
                         .with_waiting(self.waiting_on())
+                        .with_memory_hold(memory_hold.as_deref())
                 }
                 None if !input_live => Row::starting(),
                 None => {
@@ -3509,7 +3544,11 @@ impl<B: Backend> TuiUi<B> {
                         .waiting_for_you(waiting_for_you)
                         .with_monitors(monitors)
                         .with_monitor_labels(monitor_labels.clone())
-                        .with_background_tasks(background_tasks);
+                        .with_background_tasks(background_tasks)
+                        // #798: the hold marker is measured with the suffix for the same reason
+                        // every other suffix part is — it is drawn on this row, and a reservation
+                        // that skipped it would let the marker eat the hint text.
+                        .with_memory_hold(memory_hold.as_deref());
                     let mut reserved: usize = suffix
                         .segments()
                         .iter()
@@ -3521,7 +3560,12 @@ impl<B: Backend> TuiUi<B> {
                     // clipped the row's last characters (`1 background tas`). Reserved whether or
                     // not the hints end up drawn: when the footer fits to nothing the joiner is
                     // not drawn and the three columns are simply spare.
-                    if waiting_for_you {
+                    //
+                    // #798: the lead is EITHER the hold marker (drawn first, ahead of everything)
+                    // or `waiting for you`, and with the marker the joiner is still drawn whenever
+                    // hints follow — so the three columns are owed in both cases, not only when
+                    // the operator is the next actor.
+                    if waiting_for_you || memory_hold.is_some() {
                         reserved += " · ".chars().count();
                     }
                     let width = (bar_width as usize).saturating_sub(reserved);
@@ -3538,7 +3582,12 @@ impl<B: Backend> TuiUi<B> {
             let mut spans = row_spans(
                 &row.with_monitors(monitors)
                     .with_monitor_labels(monitor_labels)
-                    .with_background_tasks(background_tasks),
+                    .with_background_tasks(background_tasks)
+                    // #798: set on the finished row as well, so the `Row::idle(&fitted)` branch
+                    // (which rebuilds the row from the fitted hints and drops every suffix field)
+                    // still carries the marker. The setter is idempotent, so the rows that already
+                    // carry it are unaffected.
+                    .with_memory_hold(memory_hold.as_deref()),
                 theme,
             );
             // #685, kept: a notice that landed MID-TURN rides the live row, dimmed and ahead of the
@@ -6197,6 +6246,11 @@ impl<B: Backend> TuiUi<B> {
             // exactly like a fresh one and yields at its first REAL turn.
             let rendition = *self.rendition.lock().unwrap();
             let banner = if *self.splash_owed.lock().unwrap() {
+                // #798: the judge's startup verdict, when the launch pass measured one. Read before
+                // the theme split so BOTH renditions carry it — the default splash has no facts row
+                // of its own, so borrowing the `irc` branch's would leave the warning invisible on
+                // the theme most sessions run.
+                let health = self.memory_health.lock().unwrap().clone();
                 if theme.is_irc() {
                     // #760: the `irc` splash names the build, the model, the session and the cwd, so
                     // it needs the facts the default mark does not. Read them under their locks only
@@ -6217,9 +6271,16 @@ impl<B: Backend> TuiUi<B> {
                         &model,
                         &session,
                         &cwd,
+                        health.as_deref(),
                     )
                 } else {
-                    banner_lines(f.area().width, f.area().height, &theme, rendition)
+                    banner_lines(
+                        f.area().width,
+                        f.area().height,
+                        &theme,
+                        rendition,
+                        health.as_deref(),
+                    )
                 }
             } else {
                 Vec::new()
@@ -7757,15 +7818,29 @@ fn banner_lines(
     height: u16,
     theme: &Theme,
     rendition: crate::splash::Rendition,
+    health: Option<&str>,
 ) -> Vec<Line<'static>> {
     if width < 40 || height < 24 {
         return Vec::new();
     }
+    // #798: the memory verdict, in the dim detail token the splashes use for facts. Set BEFORE the
+    // frame is measured so a warning row is never the row the frame squeezes out — the whole point
+    // is that it is read before the first prompt.
+    let health_row = |width: u16| -> Option<Line<'static>> {
+        let line = health.map(str::trim).filter(|l| !l.is_empty())?;
+        let text: String = line.chars().take(width as usize).collect();
+        Some(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.resolve(Token::DimDetail)),
+        )))
+    };
     if width < crate::splash::ART_MIN_WIDTH {
         let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
-        return vec![Line::from(Span::styled(crate::splash::COMPACT, style))];
+        let mut rows = vec![Line::from(Span::styled(crate::splash::COMPACT, style))];
+        rows.extend(health_row(width));
+        return rows;
     }
-    crate::splash::rows(rendition)
+    let mut rows: Vec<Line<'static>> = crate::splash::rows(rendition)
         .into_iter()
         .map(|row| {
             // A transparent cell still occupies its column: the art's offsets are part of the
@@ -7791,7 +7866,9 @@ fn banner_lines(
                 .collect();
             Line::from(spans)
         })
-        .collect()
+        .collect();
+    rows.extend(health_row(width));
+    rows
 }
 
 /// #760 / #773: the `irc` theme's startup splash — the committed toxic brush-script art and the
@@ -7822,13 +7899,14 @@ fn irc_banner_lines(
     model: &str,
     session: &str,
     cwd: &str,
+    health: Option<&str>,
 ) -> Vec<Line<'static>> {
     if width < 40 || height < 24 {
         return Vec::new();
     }
     let dim = Style::default().fg(theme.resolve(Token::DimDetail));
     let clip = |text: &str| -> String { text.chars().take(width as usize).collect() };
-    let info = crate::irc::banner_info(version, model, session, cwd);
+    let info = crate::irc::banner_info(version, model, session, cwd, health);
     let art_fits_height =
         height >= crate::splash::IRC_ART_HEIGHT as u16 + crate::splash::IRC_ART_CHROME;
     if width < crate::splash::IRC_ART_MIN_WIDTH || !art_fits_height {
@@ -9756,6 +9834,15 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // are empty. Closing on the monitors' count alone would shut a panel that still has
                 // live children to show.
                 self.clamp_background_selection();
+            }
+            // #798: the persistent memory-hold marker. State, not a notice — it stays on the row
+            // until a write commits again (`marker: None`), so a session that has been holding for
+            // weeks looks different from one that held a single cold-judge blip.
+            UiEvent::MemoryHold { marker } => {
+                // A push is only a repaint: the marker is carried on every frame while the gate
+                // is holding, so there is no panel or cursor to re-clamp here.
+                *self.memory_hold.lock().unwrap() = marker;
+                self.draw();
             }
             // #295 gap 2: the session's live detached-children count. Same shape as the monitors
             // arm above — the registry owns the number, this only stores what the runner pushed.
@@ -13106,7 +13193,7 @@ mod tests {
     fn the_banner_collapses_and_yields_to_a_small_frame() {
         let theme = Theme::dark();
         let rendition = crate::splash::Rendition::Primary;
-        let roomy = banner_lines(90, 30, &theme, rendition);
+        let roomy = banner_lines(90, 30, &theme, rendition, None);
         assert_eq!(
             roomy.len(),
             crate::splash::ART_HEIGHT,
@@ -13121,16 +13208,66 @@ mod tests {
             bottom.contains('\u{2580}') || bottom.contains('\u{2584}'),
             "the mark must terminate: {bottom:?}"
         );
-        let narrow = banner_lines(crate::splash::ART_MIN_WIDTH - 1, 24, &theme, rendition);
+        let narrow = banner_lines(
+            crate::splash::ART_MIN_WIDTH - 1,
+            24,
+            &theme,
+            rendition,
+            None,
+        );
         assert_eq!(narrow.len(), 1, "one-row wordmark");
         assert_eq!(banner_row_text(&narrow[0]), crate::splash::COMPACT);
         assert!(
-            banner_lines(39, 30, &theme, rendition).is_empty(),
+            banner_lines(39, 30, &theme, rendition, None).is_empty(),
             "too narrow"
         );
         assert!(
-            banner_lines(90, 20, &theme, rendition).is_empty(),
+            banner_lines(90, 20, &theme, rendition, None).is_empty(),
             "too short"
+        );
+    }
+
+    /// #798 item 3: a judge that is down must be readable on the DEFAULT splash, not only under the
+    /// `irc` theme whose facts row the warning was first written for. It is one extra dim row, on
+    /// both the art and the compact wordmark, and it leaves the healthy banner untouched.
+    #[test]
+    fn the_splash_carries_the_memory_health_fact_when_there_is_one() {
+        let theme = Theme::dark();
+        let rendition = crate::splash::Rendition::Primary;
+        let down = Some("memory: judge DOWN — writes will be HELD (read timeout)");
+
+        let roomy = banner_lines(90, 30, &theme, rendition, down);
+        assert_eq!(
+            roomy.len(),
+            crate::splash::ART_HEIGHT + 1,
+            "the art plus exactly one fact row"
+        );
+        let fact = banner_row_text(&roomy[crate::splash::ART_HEIGHT]);
+        assert!(fact.contains("judge DOWN"), "{fact}");
+        assert!(fact.contains("HELD"), "the consequence is named: {fact}");
+
+        // The compact mark keeps its fact row too — a narrow terminal is where the warning matters
+        // most, since the operator cannot widen the frame to see more.
+        let narrow = banner_lines(
+            crate::splash::ART_MIN_WIDTH - 1,
+            24,
+            &theme,
+            rendition,
+            down,
+        );
+        assert_eq!(narrow.len(), 2, "wordmark plus the fact row");
+        assert_eq!(banner_row_text(&narrow[0]), crate::splash::COMPACT);
+        assert!(banner_row_text(&narrow[1]).contains("judge DOWN"));
+
+        // A healthy session's banner is byte-identical: no fact row is added.
+        assert_eq!(
+            banner_lines(90, 30, &theme, rendition, None).len(),
+            crate::splash::ART_HEIGHT
+        );
+        // An empty string is the same as absent, so a caller need not filter.
+        assert_eq!(
+            banner_lines(90, 30, &theme, rendition, Some("  ")).len(),
+            crate::splash::ART_HEIGHT
         );
     }
 

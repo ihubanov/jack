@@ -193,6 +193,201 @@ impl TurnCommit {
     }
 }
 
+/// #798: how many held writes in a row make a hold a session STATE rather than a blip.
+///
+/// Three, not one. The measured bug (2026-12-04) was 1,451 held writes over weeks in which every
+/// turn printed the same transient `-!- the memory judge could not be reached, so this turn's
+/// memory write was held` line — byte-identical whether the judge would be back in a second or
+/// was never coming back. A single hold is normal (a cold judge holds its first writes while the
+/// model loads), so one hold must not paint the row; three in a row is the point where "wait"
+/// stops being a plausible reading.
+pub const HOLD_ESCALATION_STREAK: usize = 3;
+
+/// #798: why the memory judge did not judge, recovered from the node's own words.
+///
+/// The three causes are the operator's three different fixes, which is the whole reason the
+/// escalation names one instead of saying "held": a timeout is a too-short budget, an unreachable
+/// judge is a dead engine, and an unusable one is loaded but answering nonsense. Collapsing them
+/// would leave the notice exactly as unactionable as the line the bug was filed against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldCause {
+    /// The judge took longer than the gate's own deadline (it is loading, or wedged).
+    Timeout,
+    /// The judge's engine did not answer at all — no route, refused, no such host.
+    Unreachable,
+    /// The judge answered, but not with a verdict the gate can read.
+    Unusable,
+}
+
+impl HoldCause {
+    /// Classify a reason string from the node, its log, or the startup probe.
+    ///
+    /// `None` when the reason is a *scored* hold (`lasting-memory uncertain (p=…)`): the judge DID
+    /// answer there, so no cause explains it and the escalation must not name one. Timeout is
+    /// tested before unreachable because a deadline message routinely carries both (`dial tcp …
+    /// context deadline exceeded`), and the timeout is the actionable half.
+    #[must_use]
+    pub fn parse(reason: &str) -> Option<Self> {
+        let reason = reason.to_ascii_lowercase();
+        if reason.contains("timeout")
+            || reason.contains("timed out")
+            || reason.contains("deadline")
+            || reason.contains("still loading")
+        {
+            return Some(Self::Timeout);
+        }
+        if reason.contains("unreachable")
+            || reason.contains("connection refused")
+            || reason.contains("no such host")
+            || reason.contains("dial tcp")
+        {
+            return Some(Self::Unreachable);
+        }
+        if reason.contains("unavailable")
+            || reason.contains("without message content")
+            || reason.contains("not a y/n verdict")
+            || reason.contains("unreadable json")
+        {
+            return Some(Self::Unusable);
+        }
+        None
+    }
+
+    /// The cause in the words the operator sees, matching `jack vitals`' own row names.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "the judge timed out",
+            Self::Unreachable => "the judge is unreachable",
+            Self::Unusable => "the judge answers without a verdict",
+        }
+    }
+
+    /// What the operator does about it. `jack vitals` measures all three, so it is the one command
+    /// that turns the notice into a diagnosis rather than a description.
+    #[must_use]
+    pub fn fix(self) -> &'static str {
+        "run `jack vitals` — it names the judge fault"
+    }
+}
+
+/// What one [`HoldEscalation::observe`] changed, so the caller knows whether to speak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Escalation {
+    /// Still inside the blip window, or already escalated and nothing changed.
+    Unchanged,
+    /// The streak just crossed [`HOLD_ESCALATION_STREAK`] (or the backlog outran acceptance).
+    ///
+    /// Emitted ONCE per episode: the notice is a paragraph, and the bug's own complaint is that
+    /// per-turn repetition is what made it invisible.
+    Escalated {
+        /// Consecutive held writes, for the `mem: HELD xN` marker.
+        streak: usize,
+        /// Why, when anything could be parsed. `None` keeps the notice honest on a scored hold.
+        cause: Option<HoldCause>,
+    },
+    /// A write committed again after an escalation: the marker comes down.
+    Recovered,
+}
+
+/// #798: the per-session hold escalation state — a pure machine, so the whole arm matrix is a
+/// unit test rather than a live node.
+///
+/// Held and clear are the only two inputs, and recovery is sticky-free: any committing turn puts
+/// the streak back to zero, so a judge that flaps holds and escalates again rather than staying
+/// silent under the first episode's marker.
+#[derive(Debug, Clone, Default)]
+pub struct HoldEscalation {
+    streak: usize,
+    escalated: bool,
+}
+
+impl HoldEscalation {
+    /// Record one turn's outcome. `held` is how many records it left held (0 = a clean turn).
+    ///
+    /// The second trigger ([`Self::backlog_outruns`]) is opt-in through [`Self::observe_with`],
+    /// because only the caller sees the turn's commit count as well as its holds.
+    pub fn observe(&mut self, held: usize, cause: Option<HoldCause>) -> Escalation {
+        self.observe_with(held, cause, false)
+    }
+
+    /// [`Self::observe`] with the backlog verdict forced on.
+    pub fn observe_with(
+        &mut self,
+        held: usize,
+        cause: Option<HoldCause>,
+        backlog_outruns: bool,
+    ) -> Escalation {
+        if held == 0 {
+            self.streak = 0;
+            if std::mem::take(&mut self.escalated) {
+                return Escalation::Recovered;
+            }
+            return Escalation::Unchanged;
+        }
+        self.streak = self.streak.saturating_add(held);
+        if self.escalated || (self.streak < HOLD_ESCALATION_STREAK && !backlog_outruns) {
+            return Escalation::Unchanged;
+        }
+        self.escalated = true;
+        Escalation::Escalated {
+            streak: self.streak,
+            cause,
+        }
+    }
+
+    /// Whether this turn's holds outran its commits — the second #798 trigger.
+    ///
+    /// The issue words it as "held > accepted over the last hour", but the node reports no hour
+    /// window (`GET /ready`'s voter block carries a *pending* count and an oldest-age, never a
+    /// rate), so the unit here is the TURN. That is the same comparison at the resolution the turn
+    /// path actually observes: a turn that committed everything it staged cannot be the shape the
+    /// bug was filed against.
+    ///
+    /// Strictly greater: a backlog that merely keeps pace is being drained, and escalating on it
+    /// would cry wolf on a healthy gate. Acceptance of zero with any hold is the dead-judge shape
+    /// and does trigger.
+    #[must_use]
+    pub fn backlog_outruns(held: usize, accepted: usize) -> bool {
+        held > accepted
+    }
+
+    /// The persistent status-row marker, or `None` before an escalation / after a recovery.
+    #[must_use]
+    pub fn marker(&self) -> Option<String> {
+        self.escalated
+            .then(|| format!("mem: HELD x{}", self.streak))
+    }
+
+    /// Whether an escalation is currently standing.
+    #[must_use]
+    pub fn escalated(&self) -> bool {
+        self.escalated
+    }
+}
+
+/// #798: the one notice an escalation emits, naming the cause and the fix.
+///
+/// `cause` is optional because a scored hold has no fault to name; the sentence then says the
+/// judge is holding rather than that it is broken. Both spellings carry the count, so the operator
+/// can size the backlog without opening the queue.
+#[must_use]
+pub fn hold_escalation_notice(streak: usize, cause: Option<HoldCause>) -> String {
+    let what = match cause {
+        Some(cause) => format!("{} ({} held)", cause.as_str(), streak),
+        None => format!("{streak} writes are held and the judge is not the reason"),
+    };
+    // Without a cause there is no fault to fix, only a backlog to read.
+    let fix = match cause {
+        Some(cause) => cause.fix(),
+        None => "run `/review-queue` to read them",
+    };
+    format!(
+        "memory: Held writes are stacking up — {what}. Nothing from these turns is durable until \
+         each is decided. {fix}."
+    )
+}
+
 /// #488: the durable fact the **harness** stages for a completed turn.
 ///
 /// The measured failure was structural: every turn-end pass committed 0 facts because
@@ -1228,5 +1423,123 @@ mod tests {
             user("next task"),
         ];
         assert!(completion_fact(&earlier, 2, "project.d", None).is_none());
+    }
+
+    // ---- #798: the hold escalation machine ------------------------------------------------
+
+    /// The bug this fixes was 1,451 rows over weeks behind a line indistinguishable from a blip.
+    /// So: nothing is said until the streak crosses the threshold, and then it is said ONCE.
+    #[test]
+    fn a_blip_escalates_only_after_the_streak_threshold() {
+        let mut escalation = HoldEscalation::default();
+        for _ in 0..HOLD_ESCALATION_STREAK - 1 {
+            assert_eq!(
+                escalation.observe(1, Some(HoldCause::Timeout)),
+                Escalation::Unchanged
+            );
+            assert!(escalation.marker().is_none());
+        }
+        assert_eq!(
+            escalation.observe(1, Some(HoldCause::Timeout)),
+            Escalation::Escalated {
+                streak: HOLD_ESCALATION_STREAK,
+                cause: Some(HoldCause::Timeout),
+            }
+        );
+        assert_eq!(
+            escalation.marker().as_deref(),
+            Some(format!("mem: HELD x{HOLD_ESCALATION_STREAK}").as_str())
+        );
+
+        // The paragraph is a paragraph: a fourth and fifth hold must not repeat it.
+        for _ in 0..2 {
+            assert_eq!(
+                escalation.observe(1, Some(HoldCause::Timeout)),
+                Escalation::Unchanged
+            );
+        }
+        assert_eq!(
+            escalation.marker().as_deref(),
+            Some(format!("mem: HELD x{}", HOLD_ESCALATION_STREAK + 2).as_str())
+        );
+    }
+
+    /// One committing turn clears the streak AND takes the marker down; a later hold starts a fresh
+    /// episode rather than reusing the first one's count.
+    #[test]
+    fn a_committing_turn_recovers_and_a_new_episode_escalates_again() {
+        let mut escalation = HoldEscalation::default();
+        for _ in 0..HOLD_ESCALATION_STREAK {
+            escalation.observe(1, Some(HoldCause::Unreachable));
+        }
+        assert!(escalation.escalated());
+
+        assert_eq!(escalation.observe(0, None), Escalation::Recovered);
+        assert!(escalation.marker().is_none());
+        // Recovery is not an event to repeat either.
+        assert_eq!(escalation.observe(0, None), Escalation::Unchanged);
+
+        // A fresh episode counts from zero: the threshold still applies.
+        assert_eq!(
+            escalation.observe(1, Some(HoldCause::Unreachable)),
+            Escalation::Unchanged
+        );
+    }
+
+    /// A scored hold carries no cause, so the notice must not invent one — and a backlog verdict
+    /// escalates on its own without waiting for the streak.
+    #[test]
+    fn a_scored_hold_names_no_cause_and_a_backlog_escalates_without_a_streak() {
+        let mut escalation = HoldEscalation::default();
+        let change = escalation.observe_with(1, None, true);
+        assert_eq!(
+            change,
+            Escalation::Escalated {
+                streak: 1,
+                cause: None
+            }
+        );
+        let notice = hold_escalation_notice(1, None);
+        assert!(notice.contains("judge is not the reason"), "{notice}");
+        assert!(
+            notice.contains("/review-queue"),
+            "no fault means a read fix: {notice}"
+        );
+        assert!(
+            !notice.contains("vitals"),
+            "must not claim a vitals diagnosis: {notice}"
+        );
+
+        // The scored-hold sentence never claims a fault, and a caused one always names its fix.
+        assert!(hold_escalation_notice(2, Some(HoldCause::Unusable)).contains("vitals"));
+    }
+
+    /// Strictly greater: a backlog keeping pace is being drained.
+    #[test]
+    fn a_backlog_only_outruns_when_it_exceeds_acceptance() {
+        assert!(HoldEscalation::backlog_outruns(5, 1));
+        assert!(!HoldEscalation::backlog_outruns(5, 5));
+        assert!(!HoldEscalation::backlog_outruns(5, 9));
+        // Zero acceptances with a backlog is the dead-judge shape.
+        assert!(HoldEscalation::backlog_outruns(1, 0));
+        assert!(!HoldEscalation::backlog_outruns(0, 0));
+    }
+
+    /// The three judged causes are classified, and a scored hold is deliberately NOT one.
+    #[test]
+    fn a_cause_is_classified_and_a_scored_hold_is_not() {
+        assert_eq!(
+            HoldCause::parse("judge unavailable: read timeout"),
+            Some(HoldCause::Timeout)
+        );
+        assert_eq!(
+            HoldCause::parse("dial tcp 127.0.0.1:11434: connect: connection refused"),
+            Some(HoldCause::Unreachable)
+        );
+        assert_eq!(
+            HoldCause::parse("judge answered unreadable json"),
+            Some(HoldCause::Unusable)
+        );
+        assert_eq!(HoldCause::parse("lasting-memory uncertain (p=0.66)"), None);
     }
 }

@@ -103,22 +103,48 @@ impl DeferredNotices {
     /// Inline (the switch off) this is exactly the old loop: collect, then write, both before the
     /// caller continues.
     pub(crate) fn deliver(self, sink: impl Fn(String) + Send + 'static) {
+        self.deliver_then(sink, || {});
+    }
+
+    /// [`Self::deliver`], plus `after` run on the SAME thread **after** the collection has joined.
+    ///
+    /// The collection is where a slow tier lands — `startup_notice` starts the node and
+    /// `sage_node::reconcile_judge` (reached from the `judge_notice` line) is what records the judge
+    /// verdict. A caller that wants to READ one of those results cannot do it before this returns,
+    /// and cannot do it from its own thread either when the overlap is on: it would race the very
+    /// pass that fills the value. This is that seam — the callback runs once the values are settled,
+    /// on both the deferred and the inline path.
+    pub(crate) fn deliver_then(
+        self,
+        sink: impl Fn(String) + Send + 'static,
+        after: impl Fn() + Send + Sync + 'static,
+    ) {
         if self.handle.is_none() {
             for line in self.inline {
                 sink(line);
             }
+            after();
             return;
         }
-        std::thread::Builder::new()
+        // Held OUTSIDE the closure so a failed spawn can still run it. The sink's lines are
+        // diagnostics and are allowed to be lost with the thread; the `after` read is the session's
+        // own fact, and losing it silently is precisely the shape the caller exists to fix.
+        let settle = std::sync::Arc::new(after);
+        let in_thread = std::sync::Arc::clone(&settle);
+        let spawned = std::thread::Builder::new()
             .name("jack-startup-notice-sink".to_string())
             .spawn(move || {
                 for line in self.finish() {
                     sink(line);
                 }
-            })
-            // A thread that cannot spawn delivers nothing; the lines are diagnostics, and the run
-            // is already under way by then.
-            .ok();
+                in_thread();
+            });
+        if spawned.is_err() {
+            // The collector thread is by then unjoined and may still be filling the slots, so this
+            // read can lag it; that is strictly better than the total loss it replaces, and the
+            // next turn's state sets the value again.
+            settle();
+        }
     }
 }
 
@@ -165,5 +191,35 @@ mod tests {
     fn a_panicking_collector_is_empty_not_fatal() {
         let notices = DeferredNotices::start(true, || panic!("collector failed"));
         assert!(notices.finish().is_empty());
+    }
+
+    /// #798 item 3: `after` runs AFTER the lines, on BOTH paths. This is the whole point of the
+    /// seam — the banner verdict is only correct if the read that derives it cannot beat the
+    /// collection that produces it.
+    #[test]
+    fn the_then_half_runs_after_the_lines_on_both_paths() {
+        for enabled in [false, true] {
+            let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<String>>();
+            let sink_order = std::sync::Arc::clone(&order);
+            let after_order = std::sync::Arc::clone(&order);
+            DeferredNotices::start(enabled, || vec!["notice".to_string()]).deliver_then(
+                move |line| sink_order.lock().unwrap().push(line),
+                move || {
+                    after_order.lock().unwrap().push("after".to_string());
+                    // Off, `deliver_then` is synchronous, so this fires before the receive below
+                    // returns either; on, it fires from the printer thread after its join.
+                    let _ = done_tx.send(after_order.lock().unwrap().clone());
+                },
+            );
+            let observed = done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the then half runs on both paths");
+            assert_eq!(
+                observed,
+                vec!["notice".to_string(), "after".to_string()],
+                "enabled={enabled}: the verdict must be read after the pass"
+            );
+        }
     }
 }

@@ -697,9 +697,10 @@ struct Cli {
 
     // #436 S2: the same held-memory review surface the TUI's `/review-queue` command drives (the
     // name `/review` belongs to the bundled diff-review skill, #519), exposed
-    // for scripts and for a headless check — `list`, `accept <id> [note]`, `reject <id> [note]`.
+    // for scripts and for a headless check — `list`, `accept <id> [note]`, `reject <id> [note]`,
+    // and #798's `rejudge [--dry-run] [--limit N]` to settle the unjudged backlog.
     // One string so the note's own spaces survive; it is split at the first word.
-    /// List, accept, or reject memories the SAGE gate holds for review.
+    /// List, accept, reject, or rejudge memories the SAGE gate holds for review.
     #[arg(long = "sage-review", value_name = "action", hide = true)]
     sage_review: Option<String>,
 
