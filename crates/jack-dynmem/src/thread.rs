@@ -2148,7 +2148,8 @@ mod tests {
     }
 
     /// A long objective is cut at a word boundary, never mid-word, and an acknowledged pin of any
-    /// length stays within its width — the reference cannot quietly grow back to the prose.
+    /// length stays within its width — the marker plus the cut text cannot quietly grow back to
+    /// the prose.
     #[test]
     fn a_long_acknowledged_reference_is_cut_at_a_word_boundary() {
         let body = pin_body(&Pin {
@@ -2164,9 +2165,9 @@ mod tests {
         assert!(!body.contains("  "), "whitespace collapsed: {body}");
     }
 
-    /// `already_live` keeps the exact-text rule and adds the reference leg: an acknowledged pin
+    /// `already_live` keeps the exact-text rule and adds the acknowledged leg: an acknowledged pin
     /// differs from its turn by the marker alone, so equality alone would re-inject it beside the
-    /// very message it repeats — the defect. A reference whose turn is gone must NOT be dropped, or
+    /// very message it repeats — the defect. An acknowledged pin whose turn is gone must NOT be dropped, or
     /// the decisions would be lost with the fold.
     #[test]
     fn already_live_matches_a_reference_only_while_its_turn_is_still_present() {
