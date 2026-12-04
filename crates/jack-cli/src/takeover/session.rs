@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -164,6 +164,60 @@ pub const SUMMARY_RECORDS: usize = 512;
 /// while the outliers stop early.
 pub const SUMMARY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// How many bytes at a transcript's END a summary read scans for a late title (#769).
+///
+/// `/rename` is an APPEND, so the name that must win is the one nearest the file's end — and the
+/// forward pass above stops at [`SUMMARY_RECORDS`]/[`SUMMARY_BYTES`], far short of an 11 MB
+/// transcript's tail. Only the title keys are wanted from there and title records are small, so a
+/// bounded window answers it without reading a whole file per row.
+pub const TAIL_TITLES_BYTES: u64 = 256 * 1024;
+
+/// The title records nearest a transcript's end, the last occurrence of each kind (#769).
+#[derive(Default)]
+struct TailTitles {
+    custom_title: Option<String>,
+    agent_name: Option<String>,
+    ai_title: Option<String>,
+    summary: Option<String>,
+}
+
+/// Scan the last [`TAIL_TITLES_BYTES`] of `path` for the four title keys, a later record winning.
+///
+/// Reading FORWARD over the window with "a later record of the same kind wins" is what makes a
+/// second rename override the first, the same rule the forward pass uses. Starting mid-file usually
+/// lands inside a record, and that fragment fails to parse — skipped exactly as a malformed line is.
+fn tail_titles(path: &Path) -> std::io::Result<TailTitles> {
+    let mut titles = TailTitles::default();
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_TITLES_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let text_of = |key: &str| value.get(key).and_then(|v| v.as_str()).and_then(trim_name);
+        if let Some(found) = text_of("customTitle") {
+            titles.custom_title = Some(found);
+        }
+        if let Some(found) = text_of("agentName") {
+            titles.agent_name = Some(found);
+        }
+        if let Some(found) = text_of("aiTitle") {
+            titles.ai_title = Some(found);
+        }
+        if let Some(found) = text_of("summary") {
+            titles.summary = Some(found);
+        }
+    }
+    Ok(titles)
+}
+
 /// [`inspect`], reading at most `limit` records when one is given.
 ///
 /// When `limit` is given this is a SUMMARY read and also honours [`SUMMARY_BYTES`]; with `None` it
@@ -177,6 +231,8 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
     let mut cwd_votes: HashMap<String, (usize, usize)> = HashMap::new();
     let mut order = 0usize;
     let mut consumed = 0u64;
+    // #769: did the forward pass stop short of EOF? Only then can a title still sit ahead of us.
+    let mut truncated = false;
     // §589: the four title kinds are independent, and a later record of the same kind wins (a user
     // renaming a session twice must show the name they last chose). The first user message is taken
     // only ONCE — otherwise the session would be named after whichever turn happened to be last in
@@ -188,12 +244,14 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
     let mut first_message: Option<String> = None;
     for line in BufReader::new(file).lines() {
         if limit.is_some_and(|max| entry.records >= max) {
+            truncated = true;
             break;
         }
         let line = line?;
         if limit.is_some() {
             consumed += line.len() as u64 + 1;
             if consumed > SUMMARY_BYTES {
+                truncated = true;
                 break;
             }
         }
@@ -260,6 +318,16 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(cwd, _)| PathBuf::from(cwd));
+    // #769: a summary read that stopped short has not seen the last rename, so the tail is
+    // authoritative for every kind it still names: by definition anything there is later than the
+    // whole prefix. A kind the tail does not name keeps the prefix's value.
+    if truncated {
+        let tail = tail_titles(&entry.path)?;
+        custom_title = tail.custom_title.or(custom_title);
+        agent_name = tail.agent_name.or(agent_name);
+        ai_title = tail.ai_title.or(ai_title);
+        summary = tail.summary.or(summary);
+    }
     // §589: precedence is the operator's own words first — a name the user typed beats a name the
     // model proposed, and both beat a truncated first message.
     if let Some((name, source)) = custom_title
@@ -632,5 +700,113 @@ mod tests {
                 "width {width} overflowed"
             );
         }
+    }
+    /// A unique scratch directory for a title test (#769).
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-769-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    /// Write `records` filler turns, then one `custom-title` record per entry of `titles`, and
+    /// return the un-inspected entry. `pad` lengthens each filler so a test can cross a byte bound.
+    fn write_titled(
+        dir: &Path,
+        id: &str,
+        records: usize,
+        pad: usize,
+        titles: &[&str],
+    ) -> SessionEntry {
+        let path = dir.join(format!("{id}.jsonl"));
+        let filler = "x".repeat(pad);
+        let mut out = String::new();
+        for i in 0..records {
+            out.push_str(&format!(
+                "{{\"type\":\"user\",\"message\":{{\"content\":\"filler {i} {filler}\"}}}}\n"
+            ));
+        }
+        for title in titles {
+            out.push_str(&format!(
+                "{{\"type\":\"custom-title\",\"customTitle\":\"{title}\"}}\n"
+            ));
+        }
+        fs::write(&path, out).expect("write transcript");
+        entry_for(&path, id, "-slug")
+    }
+
+    /// #769: the operator's case. The rename is APPENDED past the record bound of a summary read,
+    /// so the forward pass never sees it and the first prompt used to name the session.
+    #[test]
+    fn a_title_after_the_record_bound_still_names_the_session() {
+        let dir = scratch("tail-record");
+        let mut entry = write_titled(&dir, "aaa", SUMMARY_RECORDS + 100, 8, &["pptp-fix"]);
+        inspect_bounded(&mut entry, Some(SUMMARY_RECORDS)).expect("inspect");
+        assert_eq!(
+            entry.name.as_deref(),
+            Some("pptp-fix"),
+            "a late rename must beat the first prompt; got {:?}",
+            entry.name
+        );
+        assert_eq!(entry.name_source, Some("custom-title"));
+    }
+
+    /// The same for the BYTE bound: few records, each long, so the read stops on size instead.
+    #[test]
+    fn a_title_past_the_byte_bound_still_names_the_session() {
+        let dir = scratch("tail-byte");
+        let mut entry = write_titled(&dir, "bbb", 500, 9_000, &["pptp-fix"]);
+        assert!(
+            entry.size > SUMMARY_BYTES,
+            "the fixture must exceed the byte bound, not the record one: {}",
+            entry.size
+        );
+        inspect_bounded(&mut entry, Some(SUMMARY_RECORDS)).expect("inspect");
+        assert_eq!(entry.name.as_deref(), Some("pptp-fix"));
+    }
+
+    /// Renaming twice leaves two records; the LAST one is the name, exactly as the forward pass
+    /// already rules for two renames inside its prefix.
+    #[test]
+    fn the_last_rename_beats_an_earlier_one() {
+        let dir = scratch("tail-rename");
+        let mut entry = write_titled(
+            &dir,
+            "ccc",
+            SUMMARY_RECORDS + 50,
+            8,
+            &["first-name", "second-name"],
+        );
+        inspect_bounded(&mut entry, Some(SUMMARY_RECORDS)).expect("inspect");
+        assert_eq!(
+            entry.name.as_deref(),
+            Some("second-name"),
+            "the last rename wins"
+        );
+    }
+
+    /// A multi-megabyte transcript is still named, and cheaply: only the prefix and a bounded tail
+    /// are read, never the whole file.
+    #[test]
+    fn a_large_transcript_is_named_without_reading_it_all() {
+        let dir = scratch("tail-big");
+        let mut entry = write_titled(&dir, "ddd", 600, 20_000, &["pptp-fix"]);
+        assert!(
+            entry.size > 8 * 1024 * 1024,
+            "fixture: {} bytes",
+            entry.size
+        );
+        let start = std::time::Instant::now();
+        inspect_bounded(&mut entry, Some(SUMMARY_RECORDS)).expect("inspect");
+        let took = start.elapsed();
+        assert_eq!(entry.name.as_deref(), Some("pptp-fix"));
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "a listing must stay bounded, took {took:?}"
+        );
     }
 }
