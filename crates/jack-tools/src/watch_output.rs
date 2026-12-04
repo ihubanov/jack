@@ -148,11 +148,12 @@ const STOP_SETTLE: Duration = Duration::from_secs(3);
 
 /// Fatal signatures the cheap tier knows without asking anyone. Lower-case; the comparison lowers
 /// the window. Each is fatal in any language and any project, so none is a guess.
-const FATAL_SIGNATURES: [&str; 8] = [
+const FATAL_SIGNATURES: [&str; 9] = [
     "traceback",
     "panicked",
     "out of memory",
     "oom-kill",
+    "killed",
     "segmentation fault",
     "permission denied",
     "command not found",
@@ -2519,7 +2520,8 @@ mod tests {
         );
 
         std::fs::write(dir.join("shell-1.log"), "building\nstep 2 ok\n").unwrap();
-        // As above: the first look only aligns, so wait for the judged verdict.
+        // Wait for the judged verdict: the progress write is not fatal, so only the judge can
+        // produce it.
         assert!(until(|| registry.all()[0]
             .latest()
             .is_some_and(|o| o.verdict == Verdict::Progress)));
