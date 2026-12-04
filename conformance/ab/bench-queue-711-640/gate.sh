@@ -289,9 +289,13 @@ if "JACK_REASONING_REWRITE_OUTCOME_GROUNDED" in on_cf:
 # peer-measured null: exploration supplies the takes the fill counts. So this yaml must carry all
 # three keys and NEITHER sibling's treatment -- the failure this catches is an arm that silently
 # became a copy of `on-cf` (then it measures the null again) or of `on-og`.
+#
+# #788 adds a FOURTH key that is not optional: exploration only runs in a `RunKind::Training` run,
+# and the default is now `Interactive`, which learns but is never steered. Without
+# `JACK_REASONING_TRAINING` this arm would throw no forcing at all and measure an inert null.
 on_exf = env_keys(out / "job-640-on-exf.yaml")
 if not {"JACK_REASONING_AGENT", "JACK_REASONING_REWRITE_COUNT_FILL",
-        "JACK_REASONING_EXPLORE"} <= on_exf:
+        "JACK_REASONING_EXPLORE", "JACK_REASONING_TRAINING"} <= on_exf:
     bad.append(f"640-on-exf is missing a key: {sorted(on_exf)}")
 if "JACK_DIRECTIVE_NAME_MAP" in on_exf:
     bad.append(f"640-on-exf carries the name map: {sorted(on_exf)}")

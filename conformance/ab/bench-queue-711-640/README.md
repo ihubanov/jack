@@ -47,7 +47,7 @@ another.
 | `on-map` | `JACK_REASONING_AGENT=1`, `JACK_DIRECTIVE_NAME_MAP=1` |
 | `on-og` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED=1` |
 | `on-cf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1` |
-| `on-exf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1`, `JACK_REASONING_EXPLORE=1` |
+| `on-exf` | `JACK_REASONING_AGENT=1`, `JACK_REASONING_REWRITE_COUNT_FILL=1`, `JACK_REASONING_EXPLORE=1`, `JACK_REASONING_TRAINING=1` |
 
 `on-og` is #752 candidate 1, the outcome-grounded lesson rewrite. It is a fourth arm of THIS set
 rather than a set of its own, and the reason is reachability rather than taste: the rewrite is
@@ -92,8 +92,13 @@ the shipped writer, and `on-cf` stays in the set so that null remains readable h
 Its activation witness is again the sink: armed, `consult` writes
 `#752 explore: forced=<label> kind=<kind> situation=<match_text>` at the forcing site, and with the
 switch absent `exploration_pick` returns before it can force anything, so no such line can appear.
-Forcing is further bounded to `RunKind::Training`, so a scored evaluation is never steered by code
-(`crates/jack-core/src/reasoning.rs`, `RunKind::may_write`).
+Forcing is further bounded to `RunKind::Training` — and since #788 the run kind does not default to
+training: an ordinary session is `RunKind::Interactive`, which still learns but is never steered, so
+a real task is not hijacked by a stray `JACK_REASONING_EXPLORE`. That is why this arm also sets
+`JACK_REASONING_TRAINING=1`; without it the switch would be armed and force nothing, and the arm
+would silently measure an inert null. The gate is `RunKind::may_explore`
+(`crates/jack-core/src/reasoning.rs`), deliberately narrower than the `may_write` the lesson writer
+takes.
 
 Every arm of both sets also carries the **`#698` r2 base env**, copied key-for-key from the
 reference yamls of the one run that produced a valid result:

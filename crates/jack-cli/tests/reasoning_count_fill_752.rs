@@ -52,6 +52,13 @@ const COUNT_FILL_SWITCH: &str = "JACK_REASONING_REWRITE_COUNT_FILL";
 /// a renamed product constant then fails to match here rather than silently arming the wrong key.
 const EXPLORE_SWITCH: &str = "JACK_REASONING_EXPLORE";
 
+/// #788's explicit training switch (crates/jack-core/src/reasoning.rs, `ENV_REASONING_TRAINING`).
+///
+/// Exploration is gated on it: the default run kind is now `Interactive`, which still writes lessons
+/// but is never steered, so the positive explore arm has to say training and the arm without it is
+/// the #788 safety case. Quoted for the same reason as its sibling above.
+const TRAINING_SWITCH: &str = "JACK_REASONING_TRAINING";
+
 /// The marker exploration writes to the debug sink, quoted verbatim from the forcing site in
 /// `consult` (crates/jack-core/src/reasoning.rs) so a reworded line surfaces as a test that stops
 /// recognising it rather than one that silently passes.
@@ -260,10 +267,14 @@ fn seed_live_generation(home: &Path) {
 /// own activation witness is also a sink line. It is a separate parameter rather than folded into
 /// `fill`: the two switches are distinct arms, and a driver that could only set both would make the
 /// fill's negative twin untestable.
+///
+/// `training` is #788's second half: exploration runs ONLY in a training run, so arming `explore`
+/// without it is now the safety case (an ordinary interactive session) rather than the armed one.
 fn drive_in(
     home: &Path,
     fill: Option<&str>,
     explore: Option<&str>,
+    training: Option<&str>,
 ) -> (Vec<String>, String, String) {
     let (base_url, bodies) = serve();
     let debug_log = home.join("jack-debug.log");
@@ -298,10 +309,12 @@ fn drive_in(
         "JACK_REASONING_REWRITE_COUNT_FILL",
         "JACK_REASONING_REWRITE_OUTCOME_GROUNDED",
         EXPLORE_SWITCH,
-        // Forced to the training default explicitly: evaluation runs never explore, so an
-        // inherited `JACK_REASONING_EVAL=1` would make the positive arm below pass vacuously by
-        // making it impossible for any forcing to happen.
+        // Both run-kind switches are removed, because either inherited would change what the explore
+        // arms mean: `JACK_REASONING_EVAL=1` would make every forcing impossible (nothing writes,
+        // nothing is steered) and `JACK_REASONING_TRAINING=1` would make the #788 negative arm pass
+        // vacuously by supplying the very flag it exists to withhold.
         "JACK_REASONING_EVAL",
+        TRAINING_SWITCH,
     ] {
         command.env_remove(key);
     }
@@ -310,6 +323,9 @@ fn drive_in(
     }
     if let Some(value) = explore {
         command.env(EXPLORE_SWITCH, value);
+    }
+    if let Some(value) = training {
+        command.env(TRAINING_SWITCH, value);
     }
     let out = command
         .output()
@@ -334,7 +350,7 @@ fn has_marker(rows: &[String], marker: &str) -> bool {
 #[test]
 fn the_count_fill_switch_reaches_a_real_run() {
     let home = scratch_home("cf-armed");
-    let (rows, debug, stderr) = drive_in(&home, Some("1"), None);
+    let (rows, debug, stderr) = drive_in(&home, Some("1"), None, None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the run ended unproved with the gate on, so the rewrite must have been attempted. \
@@ -368,7 +384,7 @@ fn the_count_fill_switch_reaches_a_real_run() {
 #[test]
 fn the_count_fill_switch_off_never_reaches_the_fill() {
     let home = scratch_home("cf-off");
-    let (rows, debug, stderr) = drive_in(&home, None, None);
+    let (rows, debug, stderr) = drive_in(&home, None, None, None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the agent gate is still on, so the rewrite must still be spent — the fill is a separate \
@@ -386,19 +402,20 @@ fn the_count_fill_switch_off_never_reaches_the_fill() {
     );
 }
 
-/// #752 candidate 3's activation witness: with the switch on, a live run FORCES a never-taken kind
-/// and says so in the debug sink.
+/// #752 candidate 3's activation witness: with BOTH the explore switch and #788's explicit training
+/// switch on, a live run FORCES a never-taken kind and says so in the debug sink.
 ///
-/// The point is reachability, the same one the fill's positive arm makes: the switch has to survive
-/// `from_env`, the armed window and the `RunKind::Training` bound to be legible here. The scope is
-/// seeded with a LIVE generation whose lesson names no on-table kind — the only state in which a
-/// consultation happens at all and yet nothing has strong evidence, which is exactly the situation
-/// exploration exists for.
+/// The point is reachability, the same one the fill's positive arm makes: the switches have to
+/// survive `from_env`, the armed window and the `RunKind::Training` gate to be legible here. #788
+/// makes the training flag load-bearing — an interactive run is never steered — so arming `explore`
+/// alone is now a different (negative) case, tested below. The scope is seeded with a LIVE generation
+/// whose lesson names no on-table kind — the only state in which a consultation happens at all and
+/// yet nothing has strong evidence, which is exactly the situation exploration exists for.
 #[test]
 fn the_explore_switch_forces_a_pick_in_a_real_run() {
     let home = scratch_home("exf-armed");
     seed_live_generation(&home);
-    let (rows, debug, stderr) = drive_in(&home, None, Some("1"));
+    let (rows, debug, stderr) = drive_in(&home, None, Some("1"), Some("1"));
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the run must end unproved for a recovery choice to open at all. requests made: {}\n\
@@ -417,7 +434,7 @@ fn the_explore_switch_forces_a_pick_in_a_real_run() {
     );
 }
 
-/// THE NEGATIVE TWIN for exploration: the SAME seeded fixture, switch unset, forces nothing.
+/// THE NEGATIVE TWIN for exploration: the SAME seeded fixture, explore switch unset, forces nothing.
 ///
 /// The seed matters here as much as in the positive arm: without it both arms would skip the
 /// consultation, and "no forcing happened" would be true for the wrong reason. With the same live
@@ -428,7 +445,7 @@ fn the_explore_switch_forces_a_pick_in_a_real_run() {
 fn the_explore_switch_off_forces_nothing() {
     let home = scratch_home("exf-off");
     seed_live_generation(&home);
-    let (rows, debug, stderr) = drive_in(&home, None, None);
+    let (rows, debug, stderr) = drive_in(&home, None, None, None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the agent gate is still on, so the same failing run still writes lessons — exploration is \
@@ -439,5 +456,46 @@ fn the_explore_switch_off_forces_nothing() {
         !debug.contains(EXPLORE_MARKER),
         "with the switch absent `exploration_pick` returns before it can force anything. debug \
          sink: {debug}\nstderr: {stderr}"
+    );
+}
+
+/// #788 THE SAFETY CASE, end to end: `JACK_REASONING_EXPLORE=1` in an ordinary interactive session
+/// with NO training flag forces NOTHING.
+///
+/// This is the bug as reported: a real interactive task was being steered onto a never-tried option
+/// because the run kind silently defaulted to training. The arm is byte-identical to the positive
+/// test above except that `JACK_REASONING_TRAINING` is unset, and the seeded set is the same, so the
+/// absent forcing line can only be the run kind's doing. The run must still be REACHABLE — the
+/// rewrite is spent and the store written — or "no forcing" would be true for the wrong reason.
+#[test]
+fn an_interactive_session_with_explore_armed_never_forces() {
+    let home = scratch_home("exf-interactive");
+    seed_live_generation(&home);
+    let (rows, debug, stderr) = drive_in(&home, None, Some("1"), None);
+    assert!(
+        has_marker(&rows, REWRITE_MARKER),
+        "the run must end unproved for a recovery choice to open at all. requests made: {}\n\
+         stderr: {stderr}",
+        rows.len()
+    );
+    assert!(
+        !debug.contains(EXPLORE_MARKER),
+        "explore is armed but this run never said training, so a real task must keep the pick it \
+         decided and `#752 explore: forced=` must not appear. debug sink: {debug}\nstderr: {stderr}"
+    );
+    assert!(
+        !debug.contains("forced="),
+        "and no forcing line at all, for the same reason. sink: {debug}"
+    );
+    // The safety half #788 must not trade away: an interactive run still LEARNS.
+    assert!(
+        store_path(&home).exists(),
+        "an interactive run still writes its lesson set — only the steering waited for training. \
+         stderr: {stderr}"
+    );
+    assert!(
+        debug.contains("kind=interactive"),
+        "the summary must SAY the run was interactive, so the negative read is legible. \
+         sink: {debug}"
     );
 }

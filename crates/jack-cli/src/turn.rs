@@ -3024,8 +3024,10 @@ fn write_task_end_lessons(
         return None;
     }
     let settings = window.settings();
-    // Resolved once so the arm the write used and the arm the line names are the same value.
-    let kind = jack_core::reasoning::run_kind_from_env();
+    // Read off the settings, NOT re-resolved from the environment: `from_env` already resolved it
+    // once, and the exploration gate consulted that same field mid-run. A second env read could
+    // disagree with what already steered the task (#788, one environment, one reading).
+    let kind = settings.run_kind;
     let facts = task_graph_facts(prep.graph_path.as_deref());
     // Counted BEFORE the vec is moved into the rewrite, so the line describes the input it was
     // actually given rather than a second reading of the journal.
