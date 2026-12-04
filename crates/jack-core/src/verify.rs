@@ -1867,6 +1867,14 @@ fn check_citations_inner(
             }
         }
         let Some(id) = criterion.evidence else {
+            // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
+            // evidence cited" is not a fault the turn could repair by looking harder — it is "not
+            // checkable here". Refusing it was pure over-blocking, and it cost the operator a model
+            // call to be told to show a command that was never run. With a log the rule is
+            // unchanged: a criterion the deriver could have cited and did not is still refused.
+            if calls.is_empty() {
+                continue;
+            }
             unverified.push(Unverified::NoEvidence {
                 text: criterion.text.clone(),
             });
@@ -2070,6 +2078,13 @@ fn demanded_literal(text: &str) -> Option<String> {
 /// which keeps the gate inert for every caller that has not started classifying evidence. A
 /// criterion whose claim cites a **different** call than the one it cites as `evidence` is refused
 /// outright, because two ids for one claim means the claim cannot be checked by code at all.
+///
+/// **#800 — an EMPTY log makes a missing citation uncitable.** A criterion with `evidence: null` is
+/// refused by (1) when the log has calls the deriver could have cited. With **no** calls at all
+/// there is nothing the model could ever point at — a derived goal about the reply's own content is
+/// satisfied by the reply itself — so it is "not checkable here" and counts as met. Without this a
+/// text-only answer was blocked forever by a check it had no means to run. A run WITH a log is
+/// unchanged, and a criterion that did cite an id is still checked by (2) as before.
 #[must_use]
 pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
     prove_goal_inner(criteria, calls, None)
