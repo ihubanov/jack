@@ -337,7 +337,9 @@ fn a_stuck_watch_does_not_reset_the_goal_list_or_the_refusal_budget() {
         // ends `BudgetExhausted` and must carry the unverified summary.
         sse_text(DONE_CLAIM),
     ]);
-    let (judge_url, judge_hits) = serve_unused_judge();
+    // The stub still counts, but #800 decides this by POSITION in the trace rather than by a count
+    // (see the judge assertion below), so the number is no longer read here.
+    let (judge_url, _judge_hits) = serve_unused_judge();
     assert!(
         !judge_url.contains(":8791"),
         "the judge pin must not be the operator's live service: {judge_url}"
@@ -506,12 +508,33 @@ fn a_stuck_watch_does_not_reset_the_goal_list_or_the_refusal_budget() {
             .all(|seen| seen == hash),
         "the goal list moved under one task, which is the drift #768 is about: {task_lines:#?}"
     );
-    assert_eq!(
-        judge_hits.load(Ordering::SeqCst),
-        0,
-        "the refusals here are refusals about cited evidence, which happen before the judge; a \
-         judge hit means this witness graded a different path than it describes.\n{context}"
-    );
+    // #800 moved the COUNT, not the ORDER, and the order is the claim.
+    //
+    // `used` is the RUN's call log, and a monitor wake is a fresh run, so a woken turn reaches the
+    // gate with an empty log. #800 makes a criterion with no evidence "not checkable here" rather
+    // than a refusal when the log is empty, so a woken turn now PASSES the done-check instead of
+    // being refused again — and a passing turn is exactly what the B/C judge is then asked about.
+    // Hence judge hits are now expected after the refusals, and a flat `== 0` would fail a run
+    // behaving as designed.
+    //
+    // What must not move is that they come AFTER: a judge hit before any refusal would mean the
+    // refusal was the judge's rather than the code's, which is the different path this witness
+    // says it never grades. The refusal is proven to have happened by (3) and (4) below, so the
+    // position is compared against a refusal that is required to exist, not an optional one.
+    let refusal_at = trace
+        .lines()
+        .position(|line| line.contains("stop-gate-refusal:"))
+        .expect("(3) requires a handed-back refusal, so there is a position to compare against");
+    if let Some(judge_at) = trace
+        .lines()
+        .position(|line| line.contains("site=stop-axis"))
+    {
+        assert!(
+            refusal_at < judge_at,
+            "the judge was consulted before any refusal, so this witness graded a different path \
+             than it describes.\n{context}"
+        );
+    }
 
     // --- (3) the refusal budget rides the TASK ---------------------------------------------------
     //
