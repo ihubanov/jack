@@ -501,6 +501,16 @@ def handle(c):
         respond(c, {"status": "success"})
     elif path == "/api/show":
         respond(c, {"parameters": "num_gpu 99\nnum_ctx 4096\nuse_mmap true\n"})
+    elif path == "/api/ps":
+        # #798: the residency read. A created model is reported loaded; this stand-in does not model
+        # a cold load, so the detached-loader path is only exercised in the unit test.
+        loaded = [{"name": tag, "size": 1, "size_vram": 1}] if os.path.exists(created_marker) else []
+        respond(c, {"models": loaded})
+    elif path == "/api/chat":
+        # #798: the DETACHED load route. It is `/api/chat` and not the judge route below because
+        # `/v1/chat/completions` has no `keep_alive` field to carry. Answers at once, and is
+        # deliberately NOT written to `routes`: the `warm `/`probe ` counts elsewhere are exact.
+        respond(c, {"choices": [{"message": {"role": "assistant", "content": "Y"}}]})
     elif path == "/v1/chat/completions":
         try:
             request = json.loads(body.decode("utf-8", "replace") or "{}")
@@ -1261,8 +1271,8 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     );
     // #474: the CPU judge's cost knobs are on the node, so SAGE's managed child inherits them.
     assert!(
-        node_env.lines().any(|l| l == "OLLAMA_KEEP_ALIVE=30m"),
-        "the managed judge must keep its model resident for 30m; node env:\n{node_env}"
+        node_env.lines().any(|l| l == "OLLAMA_KEEP_ALIVE=-1"),
+        "the managed judge must never be unloaded (-1); node env:\n{node_env}"
     );
     assert!(
         node_env.lines().any(|l| l == "LLAMA_ARG_THREADS=4"),
@@ -1898,7 +1908,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
             .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
             .env("OLLAMA_HOST", &ollama_addr)
             .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
-            .env("OLLAMA_KEEP_ALIVE", "30m")
+            .env("OLLAMA_KEEP_ALIVE", "-1")
             .env("LLAMA_ARG_THREADS", "4")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2087,7 +2097,7 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
             .env("JUDGE_TEST_OLLAMA_SLOT", "orphan")
             .env("OLLAMA_HOST", &ollama_addr)
             .env("OLLAMA_LLM_LIBRARY", "cuda_v12")
-            .env("OLLAMA_KEEP_ALIVE", "30m")
+            .env("OLLAMA_KEEP_ALIVE", "-1")
             .env("LLAMA_ARG_THREADS", "4")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -61,7 +61,7 @@ disables it per device. When it is on, Jack:
 1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL` naming the tag the
    #505 placement chose (§2.2), the placement's runner pin `OLLAMA_LLM_LIBRARY` (a CUDA runner by
    compute capability for a GPU placement, `cpu` when the judge does not fit, or absent when the
-   inventory is unprobeable), and the cost pair `OLLAMA_KEEP_ALIVE=30m` +
+   inventory is unprobeable), and the cost pair `OLLAMA_KEEP_ALIVE=-1` +
    `LLAMA_ARG_THREADS=4` (#474, §2.1), and removes any inherited `SAGE_HUNCH_URL` /
    `SAGE_HUNCH_INCLUDE_DOMAINS` (they would make SAGE prefer a judge *service* over its managed
    judge). The FIRST boot always carries SAGE's stock tag; after the managed Ollama answers, a GPU
@@ -126,12 +126,22 @@ Whether the judge is on the GPU or the CPU, its reloads and its thread fan-out a
 operator sees. Jack tunes the managed Ollama through the node environment only; SAGE still owns the
 engine, the model and every restart.
 
-* `OLLAMA_KEEP_ALIVE=30m` — Ollama's server default is 5m (`envconfig/config.go`,
-  `server/sched.go:518`), and SAGE's judge request (`internal/hunch/local.go`,
+* `OLLAMA_KEEP_ALIVE=-1` — the judge is **never** unloaded. Ollama's server default is 5m
+  (`envconfig/config.go`), and SAGE's judge request (`internal/hunch/local.go`,
   `/v1/chat/completions`) carries no `keep_alive`, so the server default decides. At 5m a judged
-  write more than five minutes after the last one re-reads the ~1 GB model. SAGE's managed child
-  preserves this name (`internal/ollamad.childEnv` scrubs only `SAGE_*` and `OLLAMA_HOST/MODELS/
-  NO_CLOUD`).
+  write more than five minutes after the last one re-reads the ~1 GB model. #474 raised this to
+  `30m`; #798 showed an idle half hour still unloads the judge, and that the reload which followed
+  was paid inside a caller's ~20 s budget, expired (`Load failed … timed out waiting for
+  llama-server to start: context canceled`, HTTP 499 at 20.3 s) and was **aborted with that
+  caller**, so every later caller repeated it. `-1` is the runtime's own "infinite":
+  `envconfig.KeepAlive()` parses it as a negative duration, documents "Negative values are treated
+  as infinite", and returns `math.MaxInt64`; `api.Duration.UnmarshalJSON` maps a negative to the
+  same ceiling. SAGE's managed child preserves this name (`internal/ollamad.childEnv` scrubs only
+  `SAGE_*` and `OLLAMA_HOST/MODELS/NO_CLOUD`). Independently of the env, the detached load request
+  (§2.2.2) sends `keep_alive: -1` too, so an engine started before this pin still releases nothing.
+  It goes on `/api/chat`, not `/v1/chat/completions`, because only `/api/chat` reads it —
+  `openai.ChatCompletionRequest` has no such field and `openai.FromChatRequest` never sets
+  `api.ChatRequest.KeepAlive`.
 * `LLAMA_ARG_THREADS=4` — Ollama v0.31.1 has **no** thread environment variable; the runner is
   llama.cpp, whose argument parser maps `LLAMA_ARG_THREADS` to `--threads`
   (`common/arg.cpp`), and `llm/llama_server.go` starts the runner with `cmd.Env = os.Environ()`.
@@ -298,6 +308,42 @@ stock tag with a loud reason; it never fails session start. The health probe and
 `judge.model` name the tag the node was actually booted with, so a probe never loads a second ~1 GB
 model.
 
+### 2.2.2 A load nobody waits on cannot be cancelled (#798)
+
+Ollama ties a cold load to the request that started it: the runner is inserted into the scheduler
+map before `llama.WaitUntilRunning(req.ctx)`, and when that request's context dies
+`processPending` skips it and tears the half-loaded runner down. A caller whose budget is ~20 s
+cannot own an 11-13 s load plus first inference, so the first caller after an unload expires
+(`timed out waiting for llama-server to start: context canceled`, HTTP 499 at 20.3 s) and **aborts
+the load behind it**; the next caller starts the same doomed load. That is why the judge never came
+back, and it is the mechanism behind the 1,451-record backlog (§4).
+
+So a caller that finds the judge gone does not load it itself. `start_judge_load` spawns a detached
+request carrying `JUDGE_LOAD_TIMEOUT` (180 s, ~3x the measured cold load) and nobody's critical
+path, and returns at once; the caller still answers inside its own budget, and the next one finds
+the model loaded rather than cold. One process-wide latch (`JUDGE_LOAD_IN_FLIGHT`, taken with
+`swap`) makes concurrent callers — the gate and the health check both land here — join one load
+instead of starting one each, and an RAII guard releases it so an unwind cannot wedge it.
+
+Two placement details matter:
+
+* The hand-off is reached from BOTH ends: `probe_judge` starts one on its TIMEOUT arm (the caller's
+  budget died, so the load died with it), and `probe_judge_placement` starts one BEFORE probing when
+  `/api/ps` says the model is positively absent, so the probe below queues behind a load nobody's
+  deadline owns.
+* "Absent" is `judge_absent`, deliberately not `ps_residency(..) == Unknown` — that type folds "not
+  listed" together with "listed but `size_vram` unreadable", and the second is a loaded model.
+  Reading that as absent would detach a load for a judge already in memory. `None` means "cannot
+  tell" and the caller just probes: a needless detach costs one request, a missed one costs the
+  reload this section exists to stop.
+
+The detached request goes to `/api/chat`, not the judge route, because it is the only call in the
+tree that sets `keep_alive` and only `/api/chat` reads it (§2.1).
+
+Pinned by `judge_server::tests::a_short_deadline_on_an_unloaded_judge_leaves_the_load_running`,
+whose stand-in serves `/api/ps` empty until a chat finishes — so a caller blocked behind the load
+cannot mistake an in-flight load for a loaded model.
+
 ### 2.3 The background judge warm-up (#525)
 
 The GPU-first derived judge loads cold in ~62 s on the MX130 (issue #525). That load used to land
@@ -332,22 +378,31 @@ a_held_warm_up_is_reported_as_still_loading, a_failed_warm_up_is_named_and_is_no
 
 #### 2.3.1 The warm-up hands off to a resident keeper (#798)
 
-A warm-up alone only covers the START of a session. The managed runtime is booted with
-`OLLAMA_KEEP_ALIVE=30m`, so the judge is unloaded again 30 minutes after its last call — and the
-first caller past that point is SAGE's own judged write, on a 30 s deadline that the measured ~62 s
-cold load cannot fit. The write is HELD, and because the reload starts inside the write's own
-deadline the load can be cancelled with it, so the judge never comes back (§4, the 1,451-record
-backlog). The defect therefore reproduces in the MIDDLE of a long idle session, which the one-shot
-warm-up cannot cover.
+A warm-up alone only covers the START of a session. Under the #474 `30m` keep-alive the judge was
+unloaded again 30 minutes after its last call, and the first caller past that point is SAGE's own
+judged write, on a 30 s deadline the measured ~62 s cold load cannot fit: the write is HELD (§4, the
+1,451-record backlog). The defect therefore reproduces in the MIDDLE of a long idle session, which
+the one-shot warm-up cannot cover.
 
-On a successful warm-up (`JudgeWarm::Warmed`), the same background thread becomes a KEEPER:
+Two changes close it, and they are deliberately independent — either alone would have made the other
+unnecessary to reach the backlog's real shape, which is why both landed:
 
-* It re-pings the identical route every `JUDGE_KEEP_RESIDENT_INTERVAL` (600 s). Ten minutes against
-  a 30m keep-alive is asserted to sit inside the window and at most half of it, so a ping never
-  fires at the boundary it exists to guard.
+* **The unload no longer happens.** `OLLAMA_KEEP_ALIVE` is `-1` (§2.1), so the resident window is
+  unbounded and there is no boundary for a ping to lose.
+* **A load nobody waits on cannot be cancelled** (§2.2.2): the detached loader owns it, so even a
+  caller that does expire leaves the load running.
+
+The keeper survives the window going infinite because a ping is not only a keep-alive — it is the
+only per-interval evidence the model is present at all, and an engine adopted from a peer may have
+been started before the `-1` pin existed. On a successful warm-up (`JudgeWarm::Warmed`), the same
+background thread becomes a KEEPER:
+
+* It re-pings the identical route every `JUDGE_KEEP_RESIDENT_INTERVAL` (600 s). The pace is asserted
+  to sit inside the window and at most half of it; under `-1` that half is vacuously true, so the
+  test pins the 10-minute pace against the old 30m window as well rather than going vacuous with it.
 * A ping answering under `JUDGE_RESIDENT_CEILING` (10 s) is `Resident` and SILENT — the keeper runs
   every ten minutes and a line each time would be noise. Answering slower is `Reloaded`: the ping
-  LOST the race with the unload, and that is reported, because a keeper that keeps killing the
+  LOST the race with an unload, and that is reported, because a keeper that keeps killing the
   resident window otherwise looks identical to a good one. `TimedOut` and `Failed` are reported for
   the same reason.
 * It runs only on `Warmed`: an engine that never loaded the judge has nothing to keep, and a keeper

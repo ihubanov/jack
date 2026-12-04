@@ -7843,8 +7843,10 @@ fn start_locked(
 ///
 /// #474 — the judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only what
 /// the node passes down to them. Two knobs, verified in the sources that read them:
-/// `OLLAMA_KEEP_ALIVE=30m` (Ollama's server default would unload the ~1 GB judge after 5m, and
-/// SAGE's judge request carries no keep_alive) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
+/// `OLLAMA_KEEP_ALIVE=-1` (Ollama's server default would unload the ~1 GB judge after 5m, and
+/// SAGE's judge request carries no keep_alive; `-1` is the runtime's own "never unload", raised
+/// from `30m` by #798 because an idle half hour reloaded the judge inside a caller's too-short
+/// budget and the load died with that caller) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
 /// `-t`, inherited by Ollama's `llama-server`; Ollama has no thread env of its own). Both live in
 /// `apply_judge_env` because they belong to the judge, not the embedder, and neither is set with
 /// the gate off, so an operator's own values are inherited untouched. `LLAMA_ARG_THREADS` is a
@@ -9028,7 +9030,7 @@ mod tests {
             env_of(&on, judge_server::LLAMA_ARG_THREADS_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::JUDGE_THREADS))
         );
-        assert_eq!(judge_server::OLLAMA_KEEP_ALIVE, "30m");
+        assert_eq!(judge_server::OLLAMA_KEEP_ALIVE, "-1");
         assert_eq!(judge_server::JUDGE_THREADS, "4");
 
         let mut off = Command::new("/nonexistent/sage-gui");
