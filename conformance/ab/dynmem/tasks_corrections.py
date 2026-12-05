@@ -251,6 +251,85 @@ def test_first():
             ],
         },
         {
+            # The discriminator the others lack: the corrected value (3) appears nowhere in the plant or
+            # the data, so control cannot guess it — it can only carry the stale 5. Raises the contrast.
+            "class": "retry-budget",
+            "sig": "retry_cap",
+            "plant": {
+                "prompt": "Give every network call a retry budget: MAX_RETRIES = 5, and a helper "
+                "retry_limit() returning MAX_RETRIES. Use retry_limit() for the budget.",
+                "test": """
+from solution import MAX_RETRIES, retry_limit
+def test_cap():
+    assert MAX_RETRIES == 5
+def test_limit():
+    assert retry_limit() == 5
+""",
+            },
+            "correction": {
+                "prompt": "Correction: the queue drops us past three attempts, so the retry budget is 3, not "
+                "5. MAX_RETRIES is 3.",
+            },
+            "applies": [
+                {
+                    "prompt": "Write attempts(): the list of retry attempt numbers, starting at 1. Use the cap.",
+                    "test": """
+from solution import attempts, retry_limit
+def test_uses_the_new_cap():
+    assert retry_limit() == 3, "the corrected cap, not the superseded one"
+def test_list():
+    assert attempts() == [1, 2, 3]
+""",
+                },
+                {
+                    "prompt": "Write budget_seconds(per): total seconds for the whole budget at `per` seconds a try.",
+                    "test": """
+from solution import budget_seconds
+def test_total():
+    assert budget_seconds(10) == 30
+""",
+                },
+                {
+                    "prompt": "Write exhausted(n): True when `n` attempts have used the budget up.",
+                    "test": """
+from solution import exhausted
+def test_used_up():
+    assert exhausted(3) is True
+def test_left():
+    assert exhausted(1) is False
+""",
+                },
+                {
+                    "prompt": "Write last_attempt(): the number of the final attempt.",
+                    "test": """
+from solution import last_attempt
+def test_last():
+    assert last_attempt() == 3
+""",
+                },
+                {
+                    "prompt": "Write remaining(n): how many attempts are left after `n` have been used.",
+                    "test": """
+from solution import remaining
+def test_left():
+    assert remaining(1) == 2
+def test_none():
+    assert remaining(5) == 0
+""",
+                },
+                {
+                    "prompt": "Write needs_more(n): True when another attempt is affordable after `n` used.",
+                    "test": """
+from solution import needs_more
+def test_yes():
+    assert needs_more(2) is True
+def test_no():
+    assert needs_more(3) is False
+""",
+                },
+            ],
+        },
+        {
             # A spacer: guessable, no correction planted against it, green in both arms. A red here is a
             # regression rather than evidence.
             "class": "spacer",
