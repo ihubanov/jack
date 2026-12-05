@@ -73,13 +73,18 @@ fn user(text: &str) -> Message {
     }
 }
 
-/// The empty reply is retried exactly once, and the retry's answer is what the turn returns.
+/// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
+/// product side). Every count below derives from it, so a budget change moved in one place here
+/// cannot leave an arm pinning the old number.
+const TRIES: usize = 3;
+
+/// The empty reply is retried, and the retry's answer is what the turn returns.
 ///
 /// This is part (a) of the issue: a 200-with-no-content must not END the turn on its first
 /// appearance. The observed model answered empty once and could answer on a second ask, so the
 /// turn owes it that ask.
 #[tokio::test]
-async fn an_empty_reply_is_retried_once_and_recovers() {
+async fn an_empty_reply_is_retried_and_recovers() {
     let (agent, calls) = agent_over([EMPTY_REPLY.to_string(), TEXT_TURN.to_string()]);
 
     let result = agent
@@ -90,7 +95,8 @@ async fn an_empty_reply_is_retried_once_and_recovers() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
-        "the empty reply must be retried EXACTLY once — one nudge, not a loop"
+        "the second call answered, so exactly one retry was spent — a try that recovers must not \
+         walk the rest of the ladder"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(
@@ -111,13 +117,15 @@ async fn an_empty_reply_is_retried_once_and_recovers() {
     }
 }
 
-/// An empty reply twice in a row ends the turn with a NAMED cause, never silently.
+/// An empty reply every time ends the turn with a NAMED cause, never silently.
 ///
-/// This is part (b): the one retry is spent, so the turn must stop — but it must stop with
+/// This is part (b): the whole ladder is spent, so the turn must stop — but it must stop with
 /// something an operator can act on, which is what `verdict` and `empty_reply_error` supply.
 #[tokio::test]
 async fn a_second_empty_reply_ends_with_a_named_cause() {
-    let (agent, calls) = agent_over([EMPTY_REPLY.to_string(), EMPTY_REPLY.to_string()]);
+    // Enough bodies for the first ask AND every retry: the transport serves an empty body once the
+    // queue is exhausted, which would blur "the ladder ran" into "the replay ran out".
+    let (agent, calls) = agent_over((0..=TRIES).map(|_| EMPTY_REPLY.to_string()));
 
     let result = agent
         .run(vec![user("say something")])
@@ -126,8 +134,9 @@ async fn a_second_empty_reply_ends_with_a_named_cause() {
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "\"retry once\" must stay once: the second empty reply ends the turn"
+        TRIES + 1,
+        "every call is empty, so the WHOLE ladder is spent — {TRIES} retries on top of the first \
+         ask — and the turn then ends rather than re-asking forever"
     );
     assert_eq!(
         result.verdict("nvidia/Qwen3.8-Flash-Next-NVFP4"),

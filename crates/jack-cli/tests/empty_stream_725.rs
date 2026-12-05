@@ -1,17 +1,20 @@
 //! #725 acceptance, driven through the SHIPPED binary (`CARGO_BIN_EXE_jack`) over a recorded
 //! provider: an empty stream — no content blocks and **no stop reason** — is discarded and the same
-//! request retried EXACTLY once; only a second empty stream ends the turn, with the visible error.
+//! request retried; once the bounded ladder is spent, the turn ends with the visible error.
 //!
 //! Two arms over one scripted gateway, as the issue's acceptance names them:
 //!
 //! * **arm `recovered`** — first call returns the recorded empty-no-stop-reason stream, second
 //!   returns a normal text answer. The turn must COMPLETE, exit 0, and the exit summary must report
-//!   `retries=1 stranded=0`.
-//! * **arm `stranded`** — both calls return the empty stream. Exactly ONE retry is made, the turn
-//!   ends non-zero with the visible error, and the exit summary reports `retries=1 stranded=1`.
+//!   `retries=1 stranded=0`. (The ladder is longer than one try, but the retry recovers, so only one
+//!   of its tries is spent.)
+//! * **arm `stranded`** — every call returns the empty stream. The WHOLE ladder is spent, the turn
+//!   ends non-zero with the visible error, and the exit summary reports `retries=3 stranded=1`.
 //!
-//! The call COUNT is the primary discriminator: "retry once" is a budget, not a loop, so a fourth
-//! or fifth call would mean the rung regressed into an unbounded re-ask.
+//! The call COUNT is the primary discriminator: the retry is a budget, not a loop, so a call beyond
+//! the ladder would mean the rung regressed into an unbounded re-ask. `#813` made that budget a
+//! ladder of [`TRIES`] rather than a single try — the observed shape is a gateway blip
+//! (`input_tokens=0`) that stayed live through one retry — so the stranded arm now spends three.
 //!
 //! The gateway answers with the recorded empty-no-stop-reason shape: `message_start` then
 //! `message_stop`, no `message_delta`, so no stop reason ever arrives. Both bodies are INLINE
@@ -74,7 +77,7 @@ const TEXT_TURN: &str = concat!(
 const PROMPT: &str = "say something";
 
 /// A provider that answers by call index: `first` on the first request, `later` on every request
-/// after it, and counts the calls so a "retry once" budget can be measured rather than assumed.
+/// after it, and counts the calls so the retry BUDGET can be measured rather than assumed.
 fn scripted_provider(first: String, later: String) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted provider");
     let addr = listener.local_addr().expect("scripted provider addr");
@@ -187,9 +190,14 @@ fn run_once(first: String, later: String, label: &str) -> Run {
     run
 }
 
-/// Acceptance (a): empty stream then a normal reply ⇒ the turn COMPLETES on exactly one retry.
+/// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
+/// product side). The asserts derive every call count from it, so a budget change moved in one
+/// place here cannot leave an arm pinning the old number.
+const TRIES: usize = 3;
+
+/// Acceptance (a): empty stream then a normal reply ⇒ the turn COMPLETES on the first retry.
 #[test]
-fn an_empty_stream_is_retried_once_and_the_turn_completes() {
+fn an_empty_stream_is_retried_and_the_turn_completes() {
     let run = run_once(
         EMPTY_NOREASON.to_string(),
         TEXT_TURN.to_string(),
@@ -198,7 +206,8 @@ fn an_empty_stream_is_retried_once_and_the_turn_completes() {
 
     assert_eq!(
         run.calls, 2,
-        "the empty stream must be retried EXACTLY once — one ask, not a loop. stderr={}\n{}",
+        "the SECOND call answered, so exactly one retry was spent — the ladder must not be walked \
+         to its end when a try recovers. stderr={}\n{}",
         run.stderr, run.debug
     );
     assert_eq!(
@@ -221,7 +230,7 @@ fn an_empty_stream_is_retried_once_and_the_turn_completes() {
     );
 }
 
-/// Acceptance (b): two empty streams ⇒ the visible error after exactly ONE retry.
+/// Acceptance (b): every stream empty ⇒ the visible error once the whole ladder is spent.
 #[test]
 fn a_second_empty_stream_ends_with_the_visible_error() {
     let run = run_once(
@@ -231,10 +240,12 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
     );
 
     assert_eq!(
-        run.calls, 2,
-        "\"retry once\" must stay once: the second empty stream ends the turn rather than re-asking \
-         again. stderr={}\n{}",
-        run.stderr, run.debug
+        run.calls,
+        TRIES + 1,
+        "every call is empty, so the WHOLE ladder is spent — {TRIES} retries on top of the first \
+         ask — and the turn ends rather than re-asking forever. stderr={}\n{}",
+        run.stderr,
+        run.debug
     );
     assert_ne!(
         run.code,
@@ -254,8 +265,9 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
         run.debug
     );
     assert!(
-        run.debug.contains("empty-stream retries=1 stranded=1"),
-        "the exit summary must count one retry and one stranded turn: {}",
+        run.debug
+            .contains(&format!("empty-stream retries={TRIES} stranded=1")),
+        "the exit summary must count every spent try and the stranding: {}",
         run.debug
     );
 }

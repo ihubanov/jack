@@ -1,6 +1,6 @@
 //! #725: an empty stream — no content blocks and **no stop reason** — must be discarded and the
-//! same request retried exactly once (the §4.4 degenerate-output rung, #543), and only a second
-//! empty stream may end the turn, with the visible error.
+//! same request retried (the §4.4 degenerate-output rung, #543); once the bounded ladder is spent
+//! the turn ends with the visible error.
 //!
 //! The reported cell: `stop_reason=none` with zero content, twice in one night, each time stalling a
 //! lane mid-task. #686 owns the empty reply that carries a stop word (`end_turn`); this file is the
@@ -114,12 +114,17 @@ fn user(text: &str) -> Message {
     }
 }
 
+/// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
+/// product side). Every count below is derived from it, so a budget change moved in one place here
+/// cannot leave an arm pinning the old number.
+const TRIES: usize = 3;
+
 /// Acceptance (a): the no-stop empty stream is discarded and the turn completes on the retry.
 ///
-/// The observable is the CALL COUNT — two model calls means exactly one retry, which is the whole
-/// contract ("retry once", not a budget) — plus the retry's text as the turn's answer.
+/// The observable is the CALL COUNT — the second call answered, so exactly one retry was spent and
+/// the ladder was not walked to its end — plus the retry's text as the turn's answer.
 #[tokio::test]
-async fn an_empty_stream_is_retried_once_and_recovers() {
+async fn an_empty_stream_is_retried_and_recovers() {
     let (agent, calls) = agent_over([EMPTY_NOREASON.to_string(), TEXT_TURN.to_string()]);
 
     let result = agent
@@ -130,7 +135,8 @@ async fn an_empty_stream_is_retried_once_and_recovers() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
-        "the empty stream must be retried EXACTLY once — one ask, not a loop"
+        "the second call answered, so exactly one retry was spent — a try that recovers must not \
+         walk the rest of the ladder"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(
@@ -163,10 +169,12 @@ async fn an_empty_stream_is_retried_once_and_recovers() {
     );
 }
 
-/// Acceptance (b): two empty streams end the turn after exactly ONE retry, with the visible error.
+/// Acceptance (b): every stream empty ⇒ the turn ends once the whole ladder is spent, named.
 #[tokio::test]
 async fn a_second_empty_stream_ends_with_the_named_cause() {
-    let (agent, calls) = agent_over([EMPTY_NOREASON.to_string(), EMPTY_NOREASON.to_string()]);
+    // Enough bodies for the first ask AND every retry: the transport serves an empty body once the
+    // queue is exhausted, which would blur "the ladder ran" into "the replay ran out".
+    let (agent, calls) = agent_over((0..=TRIES).map(|_| EMPTY_NOREASON.to_string()));
 
     let result = agent
         .run(vec![user("say something")])
@@ -175,8 +183,9 @@ async fn a_second_empty_stream_ends_with_the_named_cause() {
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "\"retry once\" must stay once: the second empty stream ends the turn"
+        TRIES + 1,
+        "every call is empty, so the WHOLE ladder is spent — {TRIES} retries on top of the first \
+         ask — and the turn then ends rather than re-asking forever"
     );
     assert_eq!(
         result.verdict("nvidia/DeepSeek-V4.1-Flash-NVFP4"),
@@ -200,12 +209,12 @@ async fn a_second_empty_stream_ends_with_the_named_cause() {
         named.contains("before a stop reason"),
         "the error must say the stream ended before a stop reason: {named}"
     );
-    // The counters are the other half of the report: one retry spent, one turn stranded.
+    // The counters are the other half of the report: every try spent, one turn stranded.
     let tally = agent.run_counters().empty_stream();
-    assert_eq!(tally.retries, 1, "exactly one retry, counted");
+    assert_eq!(tally.retries, TRIES as u32, "every spent try is counted");
     assert_eq!(
         tally.stranded, 1,
-        "the retry was empty too, so the turn is counted as stranded"
+        "the last retry was empty too, so the turn is counted as stranded"
     );
 }
 
