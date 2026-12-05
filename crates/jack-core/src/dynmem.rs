@@ -1833,9 +1833,6 @@ mod tests {
     use super::*;
     use jack_provider::ContentBlock;
     use serde_json::json;
-    // Only the write-failure test needs it, but a `use` inside one test fn would be the odder shape
-    // next to the others' top-of-module imports.
-    use std::os::unix::fs::PermissionsExt;
 
     fn chunk(id: &str, session: Option<&str>) -> Chunk {
         Chunk::new(
@@ -3083,26 +3080,33 @@ mod tests {
     ///
     /// The distinction from a failed embed is the whole point of the arm: a failed embed lands
     /// nothing and retries the batch, while a failed write has already spent the request, so the
-    /// cursor stepping past the row would strand it sparse forever. Made real by making the store
-    /// file unwritable — the append in `set_vector` is what fails.
+    /// cursor stepping past the row would strand it sparse forever.
     #[test]
     fn a_failed_write_stops_the_cursor_on_its_own_row() {
         let dir = scratch("bulk-write-fail");
         let store_dir = dir.join("dynmem");
+        // Each text carries a quote. `serde_json` escapes it, so the bytes in the file are not the
+        // bytes of the string and the row is addressed RESIDENT — its text is then readable from
+        // memory with no file access. That is what lets the file be taken away entirely and still
+        // leave the batch able to read its rows and only fail on the WRITE.
         let store = seed(
             &dir,
             &[
-                ("a", "a chunk long enough to be real"),
-                ("b", "another chunk long enough"),
-                ("c", "a third chunk long enough"),
+                ("a", "a \"chunk\" long enough to be real"),
+                ("b", "another \"chunk\" long enough"),
+                ("c", "a third \"chunk\" long enough"),
             ],
         )
         .with_dense(dense());
         // Rows are readable but the file cannot be appended to, so every `set_vector` errors.
+        // A `0444` alone is NOT a failure when the tests run as root (CI, `rust:1-bookworm`): root
+        // appends to a read-only file anyway, which is how this passed locally and redded on the
+        // runner. `open` on a DIRECTORY fails with `EISDIR` for every user. The rows' texts are
+        // resident, so nothing needs the real file back while the stand-in is there.
         let file = store_dir.join("chunks.jsonl");
-        let mut perms = std::fs::metadata(&file).expect("store file").permissions();
-        perms.set_mode(0o444);
-        std::fs::set_permissions(&file, perms).expect("make the store read-only");
+        let saved = std::fs::read(&file).expect("read the store file");
+        std::fs::remove_file(&file).expect("unlink the store file");
+        std::fs::create_dir(&file).expect("stand a directory in its place");
 
         let outcome = store.backfill_batch(3);
         assert_eq!(
@@ -3117,9 +3121,8 @@ mod tests {
         );
 
         // Restore, and the very same batch now covers all three: the retry lands where it stopped.
-        let mut perms = std::fs::metadata(&file).expect("store file").permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&file, perms).expect("make the store writable again");
+        std::fs::remove_dir(&file).expect("remove the stand-in directory");
+        std::fs::write(&file, &saved).expect("restore the store file byte for byte");
         assert_eq!(
             store.backfill_batch(3),
             BatchOutcome::Covered {
