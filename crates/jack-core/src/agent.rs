@@ -3289,6 +3289,13 @@ pub struct Agent {
     /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
     /// must not be able to redefine what "done" means.
     deliverables: Option<crate::deliverable_check::TaskDeliverables>,
+    /// #805: whether this run tags the figures in its final report — armed by
+    /// [`Self::with_evidence_tag`]. `false` on every path that does not opt in, which is what keeps
+    /// an unarmed run's accept return byte-identical.
+    ///
+    /// Unlike [`Self::deliverables`] this carries no extracted state: the extraction reads the
+    /// reply, which does not exist until the run is ending.
+    evidence_tag: bool,
     /// #640 item 1: what this run counted at the done-or-continue seam. Written by the A.4 refusal
     /// site and read by the terminal frame, so the base rate is a measured number rather than an
     /// estimate — and it is counted with the agent OFF, because the A/B's first question is
@@ -3533,6 +3540,7 @@ impl Agent {
             )),
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
+            evidence_tag: false,
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -3670,6 +3678,23 @@ impl Agent {
     pub fn seed_deliverable_check(&mut self, task: &str) {
         self.deliverables = Some(crate::deliverable_check::TaskDeliverables::from_text(task))
             .filter(|extracted| !extracted.items.is_empty());
+    }
+
+    /// Arm #805 — the **evidence tag** on the concluding reply.
+    ///
+    /// The switch is resolved by the CALLER ([`crate::evidence_tag::EvidenceTagSetting`]), so this
+    /// builder carries no env read: an unarmed agent and an armed-but-off one are the same `false`
+    /// here. Same seam as [`Self::seed_deliverable_check`], and for the same reason — the `-p` driver
+    /// resolves the switch long after `prepare` built the agent.
+    pub fn with_evidence_tag(mut self, on: bool) -> Self {
+        self.evidence_tag = on;
+        self
+    }
+
+    /// The `&mut` form of [`Self::with_evidence_tag`], for a driver that already owns the agent and
+    /// cannot move out of it. Same seam as [`Self::seed_deliverable_check`].
+    pub fn set_evidence_tag(&mut self, on: bool) {
+        self.evidence_tag = on;
     }
 
     /// #640 item 1: what this run counted at the done-or-continue seam, `0`/`0` included.
@@ -5337,6 +5362,11 @@ impl Agent {
         // enough to name what is missing; after that the run ends on the model's own answer, which
         // is the honest report of a task it did not finish.
         let mut deliverable_reentered = false;
+        // #805: the evidence tag's two latches for THIS run — the judge has been asked, and the
+        // steer sent. Run locals, not `Agent` fields, for the same reason as the latch above: a
+        // session keeps one agent across prompts and each prompt is its own report. Both are
+        // `true`-only, so the mechanism cannot loop and the judge is asked at most once.
+        let mut evidence_tag_run = crate::evidence_tag::EvidenceTagRun::default();
         // #774: the re-plan budget, the in-flight refusal and the stall latch for THIS run. It is a
         // run local rather than an `Agent` field because the count is about one conversation
         // stretch, and an agent outlives it (an interactive session keeps one agent across
@@ -7908,6 +7938,80 @@ impl Agent {
                     nudge_error: None,
                     usage,
                 });
+            }
+            // #805: evidence tags. Two jobs, both on the report that is about to go out.
+            //
+            // (a) MARK: every figure this run did not measure is written with `~`, so a reader can
+            // see which numbers were read off a tool and which were remembered. The mark goes INTO
+            // the reply rather than a footer under it, because a blanket "unverified" footer
+            // disclaims the whole paragraph and tells a reader nothing about any single figure in
+            // it.
+            //
+            // (b) STEER: when the report states one quantity two incompatible ways, ONE judge call
+            // decides whether the pair really is a contradiction, and a `yes` costs one more turn
+            // so the model reconciles before ending. That is the dangerous defect — two numbers for
+            // one quantity means at most one is right, and the reader is handed the choice.
+            //
+            // `evidence_tag_run` is the run's pair of latches, so the judge is asked at most once
+            // and the steer sent at most once: a model that ignores the steer still ends the run
+            // with its own numbers rather than being spun.
+            //
+            // Both narrow arms below are the module's bounds, applied here because only this site
+            // can see them: a hand-off turn made no claim about the task (#577), and a run that
+            // called no tool has nothing its figures could have been measured against — every
+            // number would be marked and the marking would say nothing. Unarmed, this is one bool.
+            if self.evidence_tag
+                && outcome == TurnOutcome::EndTurn
+                && self.config.dispatch.headless
+                && !used.is_empty()
+                && !crate::verify::is_handoff_turn(&used)
+            {
+                let reply = turn_text(&turn.blocks);
+                // The ONLY evidence a claim may be measured against: this run's own tool results.
+                // Nothing from recall, the system prompt, or an earlier turn.
+                let results = used
+                    .iter()
+                    .map(|call| call.excerpt.clone())
+                    .collect::<Vec<_>>();
+                let claims = crate::evidence_tag::classify(&reply, &results);
+                let contradiction = crate::evidence_tag::first_contradiction(&claims);
+                // `ask` sets its own latch whether or not the answer arrives, so an unreachable
+                // judge cannot be asked twice; only a `yes` spends the steer.
+                let steer = contradiction
+                    .filter(|_| !evidence_tag_run.steered)
+                    .is_some_and(|(a, b)| {
+                        evidence_tag_run.ask(a, b, self.verify_judge.as_deref(), &reply)
+                    });
+                if steer {
+                    let (a, b) = contradiction.expect("`steer` is only set from a pair");
+                    evidence_tag_run.steered = true;
+                    jack_provider::debug::log(&crate::evidence_tag::tag_line(&claims, true));
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::evidence_tag::steer_message(a, b),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as the evidence-refusal arm above: a streamed retry can drop the
+                    // very reconciliation this is asking for.
+                    force_non_stream = true;
+                    continue;
+                }
+                if !claims.is_empty() {
+                    jack_provider::debug::log(&crate::evidence_tag::tag_line(&claims, false));
+                    // Rewritten in place: the reply is what leaves the process, so a mark written
+                    // anywhere else would only exist on the trace.
+                    if let Some(message) = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|message| message.role == Role::Assistant)
+                    {
+                        let text = crate::evidence_tag::mark(&reply, &claims);
+                        message.content = vec![ContentBlock::Text { text }];
+                    }
+                }
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).

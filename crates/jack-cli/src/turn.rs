@@ -1017,6 +1017,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
         prep.agent.seed_deliverable_check(prompt);
     }
+    // #805: arm the evidence tag when its OWN switch is on. Same seam and the same opt-in rule as
+    // the #592 arm above: unset means off, so an ordinary launch reaches the accept site as it was.
+    if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
+        prep.agent.set_evidence_tag(true);
+    }
     let initial_len = messages.len();
 
     // The payload's `permission_mode` is the EFFECTIVE mode when known: `--no-guardrails`
@@ -2305,6 +2310,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // interactive and every unarmed harness run -- leaves this path byte-identical.
         if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
             prep.agent.seed_deliverable_check(&text);
+        }
+        // #805: same arm on the held path — the benchmark takes this one, so an arm only in
+        // `run_turn` would be unreachable from every trial that could measure it (the #592 lesson).
+        if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
+            prep.agent.set_evidence_tag(true);
         }
         messages.push(Message {
             role: Role::User,
