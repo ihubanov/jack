@@ -1462,9 +1462,12 @@ mod tests {
     /// and `abcdefghijklmnopqrstu` (21 chars) is harmless only because it carries no prefix. Joined
     /// the body is 26, clearing the redactor's 20; the full literal is 33.
     ///
-    /// The band to stay out of is a body of **10..19**: it fires the scan and leaves the redactor
-    /// nothing, so it fails the gate and proves nothing. "Under 10" is the test for the prefixed
-    /// fragment alone, not for the fragment's total length.
+    /// The band to stay out of is a body of **10..15**: the two slices are not the same slice — the
+    /// scan cuts after `sk-ant-` (7) and the redactor after the bare `sk-` (3), so the redactor
+    /// reads `ant-` followed by the body. At 10 the scan fires while the redactor still has only
+    /// `4 + n` = 14, under its 20, so the gate reds AND the mask assertion cannot hold. At 16..19
+    /// the redactor would mask, but the gate is already red, so no body of 10 or more can be a
+    /// lone literal. "Under 10" is the test for the prefixed fragment alone, not its total length.
     #[test]
     fn a_bulk_failure_redacts_a_token_in_the_body() {
         let key = ["sk-ant-api03", "abcdefghijklmnopqrstu"].concat();
