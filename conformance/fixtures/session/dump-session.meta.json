@@ -5,6 +5,7 @@
   "source": "jack-internal",
   "captured_against_commit": "n/a (surface smoke)",
   "spec": "docs/spec/session/session-store.md \u00a71",
+  "setup_root": "/tmp",
   "setup": {
     "config_home": {}
   },

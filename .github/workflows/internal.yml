@@ -176,7 +176,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
-          GROUPS: "{\"g1\": [\"licensing/**/*\", \"Cargo.toml\", \"crates/*/Cargo.toml\", \"conformance/gates/licence-coherence/**/*\"], \"g2\": [\"crates/jack-tools/src/descriptions/**/*\", \"crates/jack-core/src/descriptions/**/*\", \"crates/jack-cli/src/descriptions/**/*\", \"crates/jack-core/src/*.rs\", \"crates/jack-cli/src/*.rs\", \"ops/tool-voice-substitutions.json\", \"conformance/fixtures/tools/tools.json\", \"ops/tool-descriptions-gate.py\", \".gitlab-ci.yml\"], \"g3\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/**/*\", \"ops/jack-plugin-freshness.py\", \"ops/jack-plugin.stamp\", \".gitlab-ci.yml\"], \"g4\": [\".github/workflows/**/*\", \".gitlab-ci.yml\"], \"g5\": [\"crates/jack-tasks/**/*\", \"crates/jack-cli/src/sage.rs\", \"conformance/gates/task-board/**/*\", \".gitlab-ci.yml\"], \"g6\": [\"crates/jack-sage/src/wire.rs\", \"crates/jack-sage/src/write_audit.rs\", \"crates/jack-cli/src/sage.rs\", \"crates/jack-core/src/memory.rs\", \"crates/jack-core/src/agent.rs\", \"conformance/gates/memory-receipt/**/*\", \".gitlab-ci.yml\"], \"g7\": [\"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g8\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\"], \"g9\": [\"conformance/ab/fact-promotion/**/*\", \"ops/publish-exclude.txt\", \"bench/judge-qualify/pairs/**/*\", \".gitlab-ci.yml\"], \"g10\": [\"conformance/ab/flag-gated/**/*\", \"crates/jack-tui/src/stream_json.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-core/src/companion.rs\", \"crates/jack-core/src/companion_steer.rs\", \"crates/jack-core/src/agent.rs\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g11\": [\"docs/provenance/**/*\", \"ops/provenance-build.sh\"], \"g12\": [\"README.md\", \"JACK_REWRITE_PLAN.md\", \"ops/docs-gate.sh\", \".gitlab-ci.yml\"], \"g13\": [\"Cargo.toml\", \"crates/*/Cargo.toml\", \"Cargo.lock\", \"scripts/release.sh\", \"ops/version-gate.sh\", \"CHANGELOG.md\", \"docs/release/versioning.md\", \".gitlab-ci.yml\"], \"g14\": [\"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"install.sh\", \"*.md\", \".gitlab-ci.yml\"], \"g15\": [\"bench/**/*\", \"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"*.md\", \"install.sh\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g16\": [\"crates/**/*.rs\", \"ops/anthropic-trace-gate.sh\", \"docs/anthropic-trace-triage.md\", \".gitlab-ci.yml\"], \"g17\": [\"ops/publish-push.sh\", \"ops/publish-export.sh\", \"ops/publish-gate.sh\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"], \"g18\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\"], \"g19\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\", \"docs/provenance-corpus-audit.md\"], \"g20\": [\"docs/evidence/**/*\", \"conformance/tools/side_by_side.py\", \"conformance/tools/m5_checklist.py\"], \"g21\": [\"docs/evidence/**/*\", \"conformance/gates/m7-crown-jewels/**/*\"], \"g22\": [\"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-peer/**/*\", \"conformance/fixtures/peer/**/*\"], \"g23\": [\"crates/jack-graph/**/*\", \"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-peer/**/*\", \"crates/jack-core/src/session.rs\", \"crates/jack-core/src/team.rs\", \"docs/gates/m6-peer-gate.md\", \".gitlab-ci.yml\"], \"g24\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\", \"run-jack-session.sh\"], \"g25\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\"], \"g26\": [\"scripts/bundle-install-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"install.sh\", \"bundle.lock\"], \"g27\": [\"ops/m8-clean-container-gate.sh\", \"ops/m8_clean_container_gate.py\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\"], \"g28\": [\"conformance/gates/m7-crown-jewels/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-hooks/**/*\"], \"g29\": [\"conformance/gates/system-prompt/**/*\", \"conformance/fixtures/provider/129-jack-*.json\", \".gitlab-ci.yml\"], \"g30\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \"rustfmt.toml\", \".rustfmt.toml\", \"clippy.toml\", \".clippy.toml\"], \"g31\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"conformance/fixtures/**/*\", \"conformance/tools/mcp_probe_server.py\", \"docs/HARNESS_AGENT_PROMPTS.md\", \"docs/spec/core/cli-surface.md\", \".gitlab-ci.yml\"], \"g32\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"ops/publish-exclude.txt\", \"ops/publish-export.sh\", \".gitlab-ci.yml\"], \"g33\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g34\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/*/Cargo.toml\", \"xtask/**/*\", \".gitlab-ci.yml\"], \"g35\": [\"crates/jack-graph/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-dynmem/**/*\", \"crates/jack-core/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g36\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-mcp/**/*\", \"conformance/tools/squire_stub_server.py\", \".gitlab-ci.yml\"], \"g37\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g38\": [\"crates/jack-graph/**/*\", \"crates/jack-config/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"ops/first-set-gate.sh\", \".gitlab-ci.yml\"], \"g39\": [\"crates/jack-mcp/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g40\": [\"crates/jack-sandbox/**/*\", \"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g41\": [\"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g42\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g43\": [\"crates/jack-tui/**/*\", \"crates/jack-herdr/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\"], \"g44\": [\"conformance/**/*\", \"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"mcp-servers.lock\", \"ops/self-map-regen.sh\", \".gitlab-ci.yml\"], \"g45\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-core/**/*\", \"crates/jack-provider/**/*\", \"conformance/tools/tui_parity_gate.py\", \"conformance/tools/tui_parity_slice_check.sh\", \"conformance/tools/tui_parity_script.txt\", \"conformance/tools/tui_parity_tool_result_script.txt\", \"conformance/tools/tui_parity_tool_fold_script.txt\", \"conformance/tools/tui_parity_reasoning_script.txt\", \"conformance/tools/tui_parity_long_reply_script.txt\", \"conformance/tools/tui_parity_newline_reply_script.txt\", \"conformance/tools/tui_parity_markdown_reply_script.txt\", \"conformance/tools/tui_parity_fence_reply_script.txt\", \"conformance/tools/tui_parity_para_reply_script.txt\", \"conformance/tools/tui_parity_words_reply_script.txt\", \"conformance/tools/tui_parity_fault_script.txt\", \"conformance/tools/capture_tui.py\", \"conformance/tools/tui_screenshot.py\", \"conformance/fixtures/tui/parity/**/*\", \"conformance/fixtures/tui/capture-160x40/**/*\", \"conformance/fixtures/tui/capture-160x40-u6/**/*\", \"conformance/fixtures/tui/capture-160x40-u6-fold/**/*\", \"conformance/fixtures/tui/capture-160x40-u1/**/*\", \"conformance/fixtures/tui/capture-160x40-u8/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-lines/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-marked/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-fence/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-quote/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-para/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-80x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \"conformance/fixtures/tui/capture-160x40-u7/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \".gitlab-ci.yml\", \"Cargo.toml\", \"Cargo.lock\"], \"g46\": [\"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"scripts/sage-vendor.sh\", \"scripts/sage-pin-check.sh\", \"ops/sage-bundle-gate.sh\", \"scripts/install-smoke-bootstrap.sh\", \"ops/sage-url-ownership-gate.sh\", \"ops/plugin-confinement-gate.sh\", \"ops/plugin-payload-kinds-gate.sh\", \"ops/fresh-node-activation-gate.sh\", \"ops/ci-freshness.sh\", \"ops/workspace-trust-gate.sh\", \"ops/skills-advertised-gate.sh\", \"ops/openai-adapter-gate.sh\", \"ops/surface-coverage-gate.sh\", \"ops/vendor-voice-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"scripts/bundle-smoke.sh\", \"scripts/bundle-sandbox-gate.sh\", \"scripts/bundle-session-smoke.sh\", \"ops/classify-smoke-token.sh\", \"scripts/bundle-smoke-darwin.sh\", \"scripts/bundle-darwin-session-smoke.sh\", \"ops/dynmem-resident-budget.sh\", \"ops/dynmem_resident_budget.py\", \"scripts/build-hunch-zipapp.sh\", \"ops/hunch-child-contract-test.py\", \"ops/hunch-http-selftest.py\", \"scripts/hunch-zipapp-main.py\", \"scripts/python-import-trace.py\", \"sage-version.lock\", \"bundle.lock\", \"licensing/**/*\", \"NOTICE\", \"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"bench/**/*\", \".gitlab-ci.yml\", \"conformance/gates/kanban-e2e/**/*\", \"conformance/surface-gaps.txt\", \"conformance/fixtures/core/**/*\", \"conformance/fixtures/provider/**/*\", \"conformance/fixtures/plugins/**/*\"], \"g47\": [\"crates/jack-peer/**/*\", \"crates/jack-cli/src/sage_node.rs\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/herdr_launch.rs\", \"crates/jack-cli/tests/sage_later_agent.rs\", \"crates/jack-cli/tests/sage_node_signal.rs\", \"crates/jack-cli/tests/sage_setup.rs\", \"crates/jack-cli/tests/sage_wipe_empties.rs\", \"crates/jack-core/src/dynmem.rs\", \"crates/jack-graph/**/*\", \".gitlab-ci.yml\"], \"g48\": [\"crates/jack-cli/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-core/src/**/*\", \"crates/jack-tools/src/**/*\", \"ops/fresh-node-activation-gate.sh\", \"sage-version.lock\", \"bundle.lock\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \".gitlab-ci.yml\"], \"g49\": [\"docs/gates/m8-clean-container-gate.evidence\", \"ops/m8-evidence-generate.py\", \"ops/m8_clean_container_gate.py\", \"ops/m8-clean-container-gate.sh\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \"crates/**/*\", \".gitlab-ci.yml\"], \"g50\": [\"conformance/tools/openai_observe.py\", \"ci/openai-obs.yml\"], \"g51\": [\"conformance/ab/bench-queue-711-640/**/*\", \"bench/tbench2-holdout/tasks.txt\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\"]}"
+          GROUPS: "{\"g1\": [\"licensing/**/*\", \"Cargo.toml\", \"crates/*/Cargo.toml\", \"conformance/gates/licence-coherence/**/*\"], \"g2\": [\"crates/jack-tools/src/descriptions/**/*\", \"crates/jack-core/src/descriptions/**/*\", \"crates/jack-cli/src/descriptions/**/*\", \"crates/jack-core/src/*.rs\", \"crates/jack-cli/src/*.rs\", \"ops/tool-voice-substitutions.json\", \"conformance/fixtures/tools/tools.json\", \"ops/tool-descriptions-gate.py\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g3\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/**/*\", \"ops/jack-plugin-freshness.py\", \"ops/jack-plugin.stamp\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g4\": [\".github/workflows/**/*\", \".gitlab-ci.yml\"], \"g5\": [\"crates/jack-tasks/**/*\", \"crates/jack-cli/src/sage.rs\", \"conformance/gates/task-board/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g6\": [\"crates/jack-sage/src/wire.rs\", \"crates/jack-sage/src/write_audit.rs\", \"crates/jack-cli/src/sage.rs\", \"crates/jack-core/src/memory.rs\", \"crates/jack-core/src/agent.rs\", \"conformance/gates/memory-receipt/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g7\": [\"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g8\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"conformance/gates/worktree-gc/**/*\", \"docs/spec/agents/worktree-gc.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g9\": [\"conformance/ab/fact-promotion/**/*\", \"ops/publish-exclude.txt\", \"bench/judge-qualify/pairs/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g10\": [\"conformance/ab/flag-gated/**/*\", \"crates/jack-tui/src/stream_json.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-core/src/companion.rs\", \"crates/jack-core/src/companion_steer.rs\", \"crates/jack-core/src/agent.rs\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g11\": [\"docs/provenance/**/*\", \"ops/provenance-build.sh\"], \"g12\": [\"README.md\", \"JACK_REWRITE_PLAN.md\", \"ops/docs-gate.sh\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g13\": [\"Cargo.toml\", \"crates/*/Cargo.toml\", \"Cargo.lock\", \"scripts/release.sh\", \"ops/version-gate.sh\", \"CHANGELOG.md\", \"docs/release/versioning.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g14\": [\"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"install.sh\", \"*.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g15\": [\"bench/**/*\", \"conformance/**/*\", \"docs/**/*\", \"ops/**/*\", \"crates/**/*\", \"*.md\", \"install.sh\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g16\": [\"crates/**/*.rs\", \"ops/anthropic-trace-gate.sh\", \"docs/anthropic-trace-triage.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g17\": [\"ops/publish-push.sh\", \"ops/publish-export.sh\", \"ops/publish-gate.sh\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g18\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\"], \"g19\": [\"docs/provenance/**/*\", \"docs/spec/**/*\", \"conformance/gates/ip-provenance/**/*\", \"docs/provenance-corpus-audit.md\"], \"g20\": [\"docs/evidence/**/*\", \"conformance/tools/side_by_side.py\", \"conformance/tools/m5_checklist.py\"], \"g21\": [\"docs/evidence/**/*\", \"conformance/gates/m7-crown-jewels/**/*\"], \"g22\": [\"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-peer/**/*\", \"conformance/fixtures/peer/**/*\"], \"g23\": [\"crates/jack-graph/**/*\", \"ops/m6_peer_gate.py\", \"ops/m6-peer-gate.sh\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/turn.rs\", \"crates/jack-peer/**/*\", \"crates/jack-core/src/session.rs\", \"crates/jack-core/src/team.rs\", \"docs/gates/m6-peer-gate.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g24\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/mr-automerge.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\", \"run-jack-session.sh\"], \"g25\": [\".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh\", \".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json\"], \"g26\": [\"scripts/bundle-install-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"install.sh\", \"bundle.lock\"], \"g27\": [\"ops/m8-clean-container-gate.sh\", \"ops/m8_clean_container_gate.py\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\"], \"g28\": [\"conformance/gates/m7-crown-jewels/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-hooks/**/*\"], \"g29\": [\"conformance/gates/system-prompt/**/*\", \"conformance/fixtures/provider/129-jack-*.json\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g30\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\", \"rustfmt.toml\", \".rustfmt.toml\", \"clippy.toml\", \".clippy.toml\"], \"g31\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"conformance/fixtures/**/*\", \"conformance/tools/mcp_probe_server.py\", \"docs/HARNESS_AGENT_PROMPTS.md\", \"docs/spec/core/cli-surface.md\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g32\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"ops/publish-exclude.txt\", \"ops/publish-export.sh\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g33\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"xtask/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g34\": [\"Cargo.toml\", \"Cargo.lock\", \"crates/*/Cargo.toml\", \"xtask/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g35\": [\"crates/jack-graph/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-dynmem/**/*\", \"crates/jack-core/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g36\": [\"crates/jack-graph/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-mcp/**/*\", \"conformance/tools/squire_stub_server.py\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g37\": [\"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g38\": [\"crates/jack-graph/**/*\", \"crates/jack-config/**/*\", \"crates/jack-provider/**/*\", \"crates/jack-cli/**/*\", \"ops/first-set-gate.sh\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g39\": [\"crates/jack-mcp/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g40\": [\"crates/jack-sandbox/**/*\", \"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g41\": [\"crates/jack-tools/**/*\", \"crates/jack-graph/**/*\", \"Cargo.toml\", \"Cargo.lock\"], \"g42\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g43\": [\"crates/jack-tui/**/*\", \"crates/jack-herdr/**/*\", \"Cargo.toml\", \"Cargo.lock\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g44\": [\"conformance/**/*\", \"crates/**/*\", \"Cargo.toml\", \"Cargo.lock\", \"mcp-servers.lock\", \"ops/self-map-regen.sh\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g45\": [\"crates/jack-graph/**/*\", \"crates/jack-tui/**/*\", \"crates/jack-cli/**/*\", \"crates/jack-core/**/*\", \"crates/jack-provider/**/*\", \"conformance/tools/tui_parity_gate.py\", \"conformance/tools/tui_parity_slice_check.sh\", \"conformance/tools/tui_parity_script.txt\", \"conformance/tools/tui_parity_tool_result_script.txt\", \"conformance/tools/tui_parity_tool_fold_script.txt\", \"conformance/tools/tui_parity_reasoning_script.txt\", \"conformance/tools/tui_parity_long_reply_script.txt\", \"conformance/tools/tui_parity_newline_reply_script.txt\", \"conformance/tools/tui_parity_markdown_reply_script.txt\", \"conformance/tools/tui_parity_fence_reply_script.txt\", \"conformance/tools/tui_parity_para_reply_script.txt\", \"conformance/tools/tui_parity_words_reply_script.txt\", \"conformance/tools/tui_parity_fault_script.txt\", \"conformance/tools/capture_tui.py\", \"conformance/tools/tui_screenshot.py\", \"conformance/fixtures/tui/parity/**/*\", \"conformance/fixtures/tui/capture-160x40/**/*\", \"conformance/fixtures/tui/capture-160x40-u6/**/*\", \"conformance/fixtures/tui/capture-160x40-u6-fold/**/*\", \"conformance/fixtures/tui/capture-160x40-u1/**/*\", \"conformance/fixtures/tui/capture-160x40-u8/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-lines/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-marked/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-fence/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-quote/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-para/**/*\", \"conformance/fixtures/tui/capture-160x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-80x40-u8-words/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \"conformance/fixtures/tui/capture-160x40-u7/**/*\", \"conformance/fixtures/tui/capture-160x40-u3-fault/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\", \"Cargo.toml\", \"Cargo.lock\"], \"g46\": [\"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"scripts/sage-vendor.sh\", \"scripts/sage-pin-check.sh\", \"ops/sage-bundle-gate.sh\", \"scripts/install-smoke-bootstrap.sh\", \"ops/sage-url-ownership-gate.sh\", \"ops/plugin-confinement-gate.sh\", \"ops/plugin-payload-kinds-gate.sh\", \"ops/fresh-node-activation-gate.sh\", \"ops/ci-freshness.sh\", \"ops/workspace-trust-gate.sh\", \"ops/skills-advertised-gate.sh\", \"ops/openai-adapter-gate.sh\", \"ops/surface-coverage-gate.sh\", \"ops/vendor-voice-gate.sh\", \"scripts/bundle-pin-check.sh\", \"scripts/bundle-health-check.sh\", \"scripts/bundle-smoke.sh\", \"scripts/bundle-sandbox-gate.sh\", \"scripts/bundle-session-smoke.sh\", \"ops/classify-smoke-token.sh\", \"scripts/bundle-smoke-darwin.sh\", \"scripts/bundle-darwin-session-smoke.sh\", \"ops/dynmem-resident-budget.sh\", \"ops/dynmem_resident_budget.py\", \"scripts/build-hunch-zipapp.sh\", \"ops/hunch-child-contract-test.py\", \"ops/hunch-http-selftest.py\", \"scripts/hunch-zipapp-main.py\", \"scripts/python-import-trace.py\", \"sage-version.lock\", \"bundle.lock\", \"licensing/**/*\", \"NOTICE\", \"Cargo.toml\", \"Cargo.lock\", \"crates/**/*\", \"bench/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\", \"conformance/gates/kanban-e2e/**/*\", \"conformance/surface-gaps.txt\", \"conformance/fixtures/core/**/*\", \"conformance/fixtures/provider/**/*\", \"conformance/fixtures/plugins/**/*\"], \"g47\": [\"crates/jack-peer/**/*\", \"crates/jack-cli/src/sage_node.rs\", \"crates/jack-cli/src/peer.rs\", \"crates/jack-cli/src/herdr_launch.rs\", \"crates/jack-cli/tests/sage_later_agent.rs\", \"crates/jack-cli/tests/sage_node_signal.rs\", \"crates/jack-cli/tests/sage_setup.rs\", \"crates/jack-cli/tests/sage_wipe_empties.rs\", \"crates/jack-core/src/dynmem.rs\", \"crates/jack-graph/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g48\": [\"crates/jack-cli/**/*\", \"crates/jack-sage/**/*\", \"crates/jack-core/src/**/*\", \"crates/jack-tools/src/**/*\", \"ops/fresh-node-activation-gate.sh\", \"sage-version.lock\", \"bundle.lock\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g49\": [\"docs/gates/m8-clean-container-gate.evidence\", \"ops/m8-evidence-generate.py\", \"ops/m8_clean_container_gate.py\", \"ops/m8-clean-container-gate.sh\", \"install.sh\", \"bootstrap.sh\", \"scripts/release.sh\", \"Cargo.toml\", \"Cargo.lock\", \"licensing/**/*\", \"crates/**/*\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"], \"g50\": [\"conformance/tools/openai_observe.py\", \"ci/openai-obs.yml\"], \"g51\": [\"conformance/ab/bench-queue-711-640/**/*\", \"bench/tbench2-holdout/tasks.txt\", \"ops/publish-exclude.txt\", \".gitlab-ci.yml\", \".github/workflows/internal.yml\"]}"
         run: |
           set -euo pipefail
           all=0
@@ -1305,6 +1305,29 @@ jobs:
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
         # cache dirs, or the dirs without the stamp.
         run: bash ops/ci-runner-env.sh
+      - name: resolve a python that has tomllib (#709)
+        # The integrity gate parses each crate's Cargo.toml to attribute a result line to the crate
+        # whose binary printed it. That scoping NEEDS a TOML parser: without one the gate degrades
+        # to global module-name matching, which is the #591 false red. `tomllib` is stdlib only
+        # from Python 3.11, and this runner host's /usr/bin/python3 is 3.10.12, so a bare `python3`
+        # is not sufficient (shadow run 47529272929 died on exactly that). Resolve by CAPABILITY,
+        # newest first, and fail loudly when nothing qualifies rather than letting the gate go
+        # blind silently.
+        run: |
+          set -eu
+          for candidate in python3.13 python3.12 python3.11 python3; do
+            command -v "$candidate" >/dev/null 2>&1 || continue
+            if "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+              echo "test: TOML parser available via $candidate ($("$candidate" --version 2>&1))"
+              printf 'PY3=%s\n' "$(command -v "$candidate")" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "test: no python3 on PATH can 'import tomllib' — the integrity gate would run blind" >&2
+          for candidate in python3 python3.10 python3.11 python3.12 python3.13; do
+            command -v "$candidate" >/dev/null 2>&1 && echo "  present: $candidate $("$candidate" --version 2>&1)" >&2
+          done
+          exit 1
       - name: script
         run: |
           set -e
@@ -1333,8 +1356,12 @@ jobs:
           # (changed crate never recompiled, new test absent from the trace) and REQUIRES the gate to
           # reject it, then requires a compiled+executed run to be accepted. No compile, ~50 ms, and a
           # guard that can only ever pass is a claim rather than a gate.
-          python3 scripts/ci-test-integrity.py --self-test
-          python3 scripts/ci-test-integrity.py \
+          #
+          # BOTH calls run under $PY3 (resolved above by capability), not a bare `python3`: the
+          # self-test and the gate share `crate_binary_stems`, which needs `tomllib`. The two
+          # shell-outs after them do not parse TOML and stay on `python3`/bash.
+          "$PY3" scripts/ci-test-integrity.py --self-test
+          "$PY3" scripts/ci-test-integrity.py \
             --trace target/test-trace.log \
             --sources crates \
             --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}" \
@@ -1390,6 +1417,22 @@ jobs:
 
   msrv-floor:
     # GitLab stage `test`. Needs on the host: rustup toolchain 1.86 (the MSRV pin).
+    #
+    # #709 TOOLCHAIN SELECTION. On GitLab this job ran in a `rust:1.86-bookworm` CONTAINER, so the
+    # compiler was pinned for free. A self-hosted runner ignores `image:` (header, line 14) and runs
+    # the HOST's default rustc — on the Jetson that is `stable` (1.100.x) — so the gate below
+    # asserted 1.86 against 1.100 and failed on every run. Nothing was wrong with the gate; the
+    # selection it silently relied on was missing. It is now explicit and un-loseable: job-level
+    # `RUSTUP_TOOLCHAIN` (an env var, so it applies to every step and cannot be dropped by a later
+    # step's `cd` or an unset shell), proven by the exact-version assertion below, with a select step
+    # that fails LOUDLY (and installs the pin if the host lacks it) instead of ever falling back to
+    # the default toolchain.
+    # Deliberately NOT a range / `stable` / `rustup default` tweak: the floor number is the point,
+    # and the assertion must keep proving that the pin took effect.
+    #
+    # NOTE ON THE CACHE: the key below is shared with the stable jobs, so this restores a `target/`
+    # built by a different rustc. That is not a correctness problem (a foreign target dir is simply
+    # recompiled — the metadata hashes differ), just less reuse; narrowing it is a separate change.
     if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) || ((github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.changes.outputs.g33 == 'true') || (needs.changes.outputs.g34 == 'true'))
     runs-on: [self-hosted, linux, ARM64]
     timeout-minutes: 60
@@ -1399,11 +1442,55 @@ jobs:
       CACHE_POLICY: "pull"
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
+      RUSTUP_TOOLCHAIN: "1.86"
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
+      - name: select rustc 1.86 (the MSRV pin)
+        # Runs before anything touches cargo/rustc. `RUSTUP_TOOLCHAIN` is already set job-wide; this
+        # step PROVES the pin works rather than trusting that the host has it, so the job fails here,
+        # loudly and legibly, instead of surfacing as a confusing build error — or, worse, silently
+        # passing on the host default.
+        #
+        # The check is a live `rustc --version` under the pin, NOT a grep of `rustup toolchain list`:
+        # a half-installed toolchain still SHOWS in that list but cannot run (`error: missing
+        # manifest`), which a name match would happily accept. Both `1.86` and `1.86.0` can exist as
+        # SEPARATE directories with different health, so each spelling is TRIED and the first that
+        # runs is adopted; if none does, the exact patch version is installed once and retried
+        # (`--profile minimal`: rustc + cargo + rust-std; `--no-update` keeps it a ~1s no-op).
+        # Nothing global is changed: no `rustup default`, no host state beyond that directory.
+        run: |
+          set -e
+          pick=""
+          for cand in 1.86 1.86.0; do
+            if felt="$(RUSTUP_TOOLCHAIN="$cand" rustc --version 2>/dev/null)"; then
+              case "$felt" in
+                "rustc 1.86."*) pick="$cand"; echo "using toolchain '$cand': $felt"; break ;;
+              esac
+              echo "toolchain '$cand' ran but is not 1.86: $felt"
+            else
+              echo "toolchain '$cand' is not usable on this runner"
+            fi
+          done
+          if [ -z "$pick" ]; then
+            echo "msrv-floor: no usable rustc 1.86 on this runner — installing it"
+            rustup toolchain install 1.86.0 --profile minimal --no-update
+            pick=1.86.0
+            felt="$(RUSTUP_TOOLCHAIN="$pick" rustc --version)"
+          fi
+          echo "rustc in this job: $felt"
+          # The pattern carries the `rustc ` prefix: `--version` prints `rustc 1.86.0 (...)`, so a
+          # bare `1.86.*` would never match. `rustc 1.86.` keeps it exact — 1.86.1 passes, 1.99.1
+          # does not.
+          case "$felt" in
+            "rustc 1.86."*) ;;
+            *) echo "msrv-floor: the 1.86 pin did NOT take effect (got '$felt')"; exit 1 ;;
+          esac
+          # Hand the chosen spelling to every LATER step (they inherit the job env, which names the
+          # first candidate and may be the unusable one); this also corrects the job-level value.
+          echo "RUSTUP_TOOLCHAIN=$pick" >> "$GITHUB_ENV"
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
         # cache dirs, or the dirs without the stamp.
@@ -1447,7 +1534,19 @@ jobs:
             cargo-v2-${{ hashFiles('Cargo.lock') }}-
 
   msrv-tightness:
-    # GitLab stage `test`. Needs on the host: rustup toolchain 1.86 (the MSRV pin).
+    # GitLab stage `test`. Needs on the host: rustup toolchain 1.85 (one below the pin, to prove
+    # 1.86 is the MINIMUM). The jetson has no 1.85, so this job INSTALLS it itself idempotently — see
+    # the select step. No host-side action is needed.
+    #
+    # #709 TOOLCHAIN SELECTION, same defect and same remedy as `msrv-floor` (read the note there).
+    # This job ran in a `1.85` container on GitLab; a self-hosted runner has no `image:`, so it ran
+    # the HOST default (1.100.1) while the gate asserted 1.85. Now job-level `RUSTUP_TOOLCHAIN`,
+    # which every step inherits and no step can drop.
+    #
+    # DANGER IF THIS SILENTLY FALLS BACK: 1.86 is SKIPPED when going straight from a modern host
+    # rustc to "does it refuse?", and the job then reports the floor is NOT tight for the wrong
+    # reason. The exact-version assertion below is what prevents that; the install step merely makes
+    # the assertion's precondition true.
     if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) || ((github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.changes.outputs.g33 == 'true') || (needs.changes.outputs.g34 == 'true'))
     runs-on: [self-hosted, linux, ARM64]
     timeout-minutes: 60
@@ -1457,11 +1556,50 @@ jobs:
       CACHE_POLICY: "pull"
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
+      RUSTUP_TOOLCHAIN: "1.85.0"
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
+      - name: select rustc 1.85 (one below the pin)
+        # `RUSTUP_TOOLCHAIN` is already set job-wide. The precondition is checked with a LIVE
+        # `rustc --version` under each candidate spelling, not a grep of `rustup toolchain list` — a
+        # half-installed toolchain still LISTS but cannot run (`error: missing manifest`), and
+        # `1.85`/`1.85.0` can both exist as separate directories in different health. Each spelling
+        # is tried and the first that RUNS the right version is adopted; if neither does, 1.85.0 is
+        # installed once and retried (`--profile minimal` is all a compile needs; `--no-update` keeps
+        # it a ~1s no-op once sound). Nothing global changes (no `rustup default`), so the host is
+        # left as it was apart from that toolchain directory. This is why no host-side install is
+        # needed for the 1.85 this job alone requires.
+        run: |
+          set -e
+          pick=""
+          for cand in 1.85 1.85.0; do
+            if felt="$(RUSTUP_TOOLCHAIN="$cand" rustc --version 2>/dev/null)"; then
+              case "$felt" in
+                "rustc 1.85."*) pick="$cand"; echo "using toolchain '$cand': $felt"; break ;;
+              esac
+              echo "toolchain '$cand' ran but is not 1.85: $felt"
+            else
+              echo "toolchain '$cand' is not usable on this runner"
+            fi
+          done
+          if [ -z "$pick" ]; then
+            echo "msrv-tightness: no usable rustc 1.85 on this runner — installing it"
+            rustup toolchain install 1.85.0 --profile minimal --no-update
+            pick=1.85.0
+            felt="$(RUSTUP_TOOLCHAIN="$pick" rustc --version)"
+          fi
+          echo "rustc in this job: $felt"
+          # `rustc ` prefix required — see the note on the same check in `msrv-floor`.
+          case "$felt" in
+            "rustc 1.85."*) ;;
+            *) echo "msrv-tightness: the 1.85 pin did NOT take effect (got '$felt')"; exit 1 ;;
+          esac
+          # Later steps inherit the job env, which names the first candidate and may be the unusable
+          # one; publish the spelling that actually worked.
+          echo "RUSTUP_TOOLCHAIN=$pick" >> "$GITHUB_ENV"
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
         # cache dirs, or the dirs without the stamp.
@@ -2555,8 +2693,48 @@ jobs:
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
     steps:
-      - name: Check out the change
-        uses: actions/checkout@v4
+      - name: check out the change, recreating the workspace if the host wiped it
+        # #709. This runner installs an ACTIONS_RUNNER_HOOK_JOB_STARTED hook
+        # (`gh-housekeep.sh`, mode `started`) that runs `rm -rf` over the WHOLE work dir whenever
+        # free space is under its 40 GiB soft floor. That hook fires AFTER "Set up job" has already
+        # created the workspace, so in run 47529272929 this job deleted its own just-made checkout
+        # directory and then actions/checkout@v4 could not even be STARTED — node failed with
+        # `working directory .../work/jack-internal/jack-internal. No such file or directory` at
+        # 14:40:18.49, 0.29 s after this job's own started hook ran. The started branch logs only
+        # `ok free ${f}G` and never names the wipe, which is why the missing directory looks
+        # phantom. The host was at 39 GiB (< the 40 GiB soft floor) from 14:36:01, and hunch-zipapp
+        # is the only job in that run with this signature because its own hook was the one that ran
+        # while still under the floor.
+        #
+        # The hook is host-side (not ours to change) and its wipe is indiscriminate (`find` over
+        # every entry of the work dir), so a per-job subdirectory does not help. The durable answer
+        # is to recreate the directory and retry — something actions/checkout cannot do for itself,
+        # because a failed step aborts the job.
+        #
+        # `working-directory: /tmp`, NOT the default: the default IS the workspace, and it may be
+        # the missing directory — bash would fail to start exactly as node did.
+        working-directory: /tmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5; do
+            if mkdir -p "$GITHUB_WORKSPACE" \
+               && git -C "$GITHUB_WORKSPACE" init -q \
+               && { git -C "$GITHUB_WORKSPACE" remote add origin "$remote" 2>/dev/null \
+                    || git -C "$GITHUB_WORKSPACE" remote set-url origin "$remote"; } \
+               && git -C "$GITHUB_WORKSPACE" fetch -q --depth 1 origin "$GITHUB_SHA" \
+               && git -C "$GITHUB_WORKSPACE" checkout -q --detach FETCH_HEAD; then
+              echo "workspace ready at $GITHUB_WORKSPACE on attempt $attempt"
+              exit 0
+            fi
+            echo "attempt $attempt lost the workspace (host disk guard) — retrying in 2 s" >&2
+            sleep 2
+          done
+          echo "still no workspace after 5 attempts; parent contains:" >&2
+          ls -la "$(dirname "$GITHUB_WORKSPACE")" >&2 || true
+          exit 1
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env

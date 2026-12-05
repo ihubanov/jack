@@ -102,6 +102,11 @@
         "additionalProperties": {"type": ["string", "object", "array", "number", "boolean"]}
       }
     },
+    "setup_root": {
+      "type": "string",
+      "description": "Optional parent directory the `setup` scratch tree is created UNDER, instead of the host's temp dir. For a case that asserts on the SHAPE of the scratch path rather than only its contents: `dump-session` matches `-tmp-jack-conf-...-cwd`, which holds only while the system temp dir is `/tmp`. On the self-hosted runner `TMPDIR` is `<runner>/tmp`, so an unpinned tree derived a slug no such regex could match — a fixture red naming nothing about the fixture (#709). Requires a `setup` block and must exist. Both drivers honour it.",
+      "minLength": 1
+    },
     "workspace": {
       "type": "object",
       "description": "For kind=tool: an optional disposable tree — a MUTATING case (`Write`/`Edit` success) or a listing case that needs a controlled cwd (`Glob`). The runner materializes `files` in a temp dir, substitutes `$WORKSPACE` in `invoke.input` with it, runs the binary with that dir as cwd, and deletes it afterwards — so the case never writes into the checkout and replays identically every run. Compare with the `workspace` normaliser (`<WORKSPACE>` replaces the scratch root on both sides). `files` maps a relative path to its content (string, or JSON to be serialized); directories are created as needed.",
