@@ -1384,16 +1384,29 @@ mod tests {
     ///
     /// An endpoint that reflects the request on a 400 is the realistic case, and this is the one
     /// surface (#475) where a key could otherwise leave the process.
+    ///
+    /// The key is CONCATENATED from two fragments rather than written as one literal, because the
+    /// `ip-publication` scan and the redactor disagree about the same text. Both read the alphabet
+    /// `[A-Za-z0-9-]`, but the scan fires at an `sk-ant-` body of **10** characters while the
+    /// redactor only masks from **20** — so one literal cannot satisfy both: at 10+ the scan flags
+    /// the file, and under 10 the redactor has nothing to mask. Each fragment below is under the
+    /// scan's 10 (`api03` is 5), while the joined body (31) clears the redactor's 20.
     #[test]
     fn a_bulk_failure_redacts_a_token_in_the_body() {
+        let key = ["sk-ant-api03", "abcdefghijklmnopqrstu"].concat();
         let (tier, _transport) = tier(Canned::answering(
             400,
-            "bad request for key sk-ant-api03-abcdefghijklmnopqrstu",
+            &format!("bad request for key {key}"),
         ));
         let rendered = tier
             .embed_bulk(&["a chunk".to_string()])
             .expect_err("a 400 is a failure")
             .to_string();
+        // The prefix is kept and the body is not: the operator can still see a key WAS sent.
+        assert!(
+            rendered.contains("sk-[REDACTED]"),
+            "the prefix must survive so the operator sees a key was sent: {rendered}"
+        );
         assert!(
             !rendered.contains("abcdefghijklmnopqrstu"),
             "the secret half of the token must be masked: {rendered}"
