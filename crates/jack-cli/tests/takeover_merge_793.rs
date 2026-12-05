@@ -12,6 +12,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The default source-layer directory name, spelled once so the fixtures do not repeat it.
+///
+/// jack-cli is a bin-only crate, so `tests/` cannot import `takeover::ident::SOURCE_CONFIG_DIR_NAMES`;
+/// a local const keeps this file to one pinned occurrence instead of one per use (#242 ruling 2).
+const SOURCE_DIR: &str = ".claude";
+
+/// The manifest directory a plugin root carries, for the same reason as [`SOURCE_DIR`]
+/// (`plugin_ident::MANIFEST_DIR` is unreachable from here).
+const MANIFEST_DIR: &str = ".claude-plugin";
+
 /// A scratch directory removed on drop.
 struct Scratch {
     path: PathBuf,
@@ -28,7 +38,7 @@ impl Scratch {
 
     fn project(&self) -> PathBuf {
         let project = self.path.join("project");
-        fs::create_dir_all(project.join(".claude").join("agents")).expect("source layer");
+        fs::create_dir_all(project.join(SOURCE_DIR).join("agents")).expect("source layer");
         project
     }
 
@@ -72,7 +82,7 @@ fn jack_doc(name: &str, extra: &str) -> String {
 /// both sides are diffed against.
 fn fixture(scratch: &Scratch) {
     let project = scratch.project();
-    let source = project.join(".claude").join("agents");
+    let source = project.join(SOURCE_DIR).join("agents");
     let plugin = project.join(".jack").join("plugin").join("agents");
     let base = project.join(".jack").join("import-base").join("agents");
     for dir in [&plugin, &base] {
@@ -80,7 +90,7 @@ fn fixture(scratch: &Scratch) {
     }
     // The plugin root is already a plugin, so `ensure_manifest` has nothing to add and the fixture
     // exercises the merge rather than the manifest backfill.
-    let manifest_dir = project.join(".jack").join("plugin").join(".claude-plugin");
+    let manifest_dir = project.join(".jack").join("plugin").join(MANIFEST_DIR);
     fs::create_dir_all(&manifest_dir).expect("manifest dir");
     fs::write(
         manifest_dir.join("plugin.json"),
@@ -125,7 +135,7 @@ fn fixture(scratch: &Scratch) {
 
 fn jack(scratch: &Scratch, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
-    // The layers are discovered from the PROJECT (`.claude/…` beside it), exactly as the loader and
+    // The layers are discovered from the PROJECT (a source directory in `SOURCE_DIR` shape beside
     // `config` see them; `--root` only names where a session for `--session` would be looked up.
     cmd.arg("takeover")
         .arg("merge")
@@ -201,7 +211,7 @@ fn the_source_edit_and_jacks_block_both_survive() {
     let source_a = read(
         &scratch
             .project()
-            .join(".claude")
+            .join(SOURCE_DIR)
             .join("agents")
             .join("agent-a.md"),
     );
@@ -297,7 +307,7 @@ fn no_plugin_is_a_named_refusal() {
     let scratch = Scratch::new("noplugin");
     let project = scratch.project();
     fs::write(
-        project.join(".claude").join("agents").join("agent-a.md"),
+        project.join(SOURCE_DIR).join("agents").join("agent-a.md"),
         base_doc("agent-a"),
     )
     .expect("source");
@@ -407,10 +417,10 @@ fn rollback_restores_the_base_too() {
 fn a_converged_item_settles_its_base_on_the_first_run() {
     let scratch = Scratch::new("settle");
     let project = scratch.project();
-    let source = project.join(".claude").join("agents");
+    let source = project.join(SOURCE_DIR).join("agents");
     let plugin = project.join(".jack").join("plugin").join("agents");
     fs::create_dir_all(&plugin).expect("plugin");
-    let manifest_dir = project.join(".jack").join("plugin").join(".claude-plugin");
+    let manifest_dir = project.join(".jack").join("plugin").join(MANIFEST_DIR);
     fs::create_dir_all(&manifest_dir).expect("manifest dir");
     fs::write(
         manifest_dir.join("plugin.json"),
@@ -439,7 +449,7 @@ fn a_section_removed_in_the_source_is_kept_and_reported() {
     let scratch = Scratch::new("removed");
     fixture(&scratch);
     let project = scratch.project();
-    let source = project.join(".claude").join("agents").join("agent-a.md");
+    let source = project.join(SOURCE_DIR).join("agents").join("agent-a.md");
     // The source rewrote the file without the `## Jack keeps this` section.
     fs::write(
         &source,

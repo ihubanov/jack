@@ -428,7 +428,7 @@ fn units(text: &str) -> Vec<(String, String)> {
 ///
 /// Position, not just the key: a repeated heading is a shape the source itself can have, and a
 /// key-only lookup answers with the FIRST entry every time, so the second `## Keep` would be
-/// compared against the first one's body and rewritten from it.
+/// compared against the first one's body and re-derived from it.
 fn unit_nth<'a>(units: &'a [(String, String)], key: &str, nth: usize) -> Option<&'a str> {
     units
         .iter()
@@ -453,7 +453,7 @@ fn same(a: &str, b: &str) -> bool {
     a.trim_end() == b.trim_end()
 }
 
-/// REPLACE `key`'s body with `text` — the clean port of a section only the source moved.
+/// REPLACE `key`'s body with `text` — the clean carry-over of a section only the source moved.
 ///
 /// Replacing, not appending, is the whole point: the heading line is part of the unit's text, so
 /// appending a ported section onto the one already there would write the heading twice
