@@ -3039,7 +3039,11 @@ mod tests {
         assert_eq!(read_cursor(&store_dir), 3);
         // And once the store is exhausted it says so instead of re-reporting work.
         assert_eq!(store.backfill_batch(2), BatchOutcome::Exhausted);
-        assert_eq!(read_cursor(&store_dir), 3, "an exhausted batch moves nothing");
+        assert_eq!(
+            read_cursor(&store_dir),
+            3,
+            "an exhausted batch moves nothing"
+        );
     }
 
     /// A failed embed lands nothing, so the cursor must not move past rows that never got a vector.

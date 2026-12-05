@@ -217,7 +217,11 @@ fn backfill_cmd(args: &TranscriptBackfillArgs) -> ExitCode {
 ///
 /// Split from [`run`] so the tests drive it with a scratch store and a stub embedder: no config
 /// home, no network and no process environment are consulted here.
-fn backfill(store: &DynmemStore, options: &Options, out: &mut dyn Write) -> Result<Summary, String> {
+fn backfill(
+    store: &DynmemStore,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<Summary, String> {
     let progress = store.backfill_progress();
     let sparse = progress.chunks.saturating_sub(progress.vectors);
     let mut summary = Summary {
@@ -241,13 +245,14 @@ fn backfill(store: &DynmemStore, options: &Options, out: &mut dyn Write) -> Resu
         if options.limit.is_some_and(|limit| summary.covered >= limit) {
             break;
         }
-        let take = options
-            .limit
-            .map_or(jack_core::transcript_dense::MAX_BACKFILL_INPUTS, |limit| {
-                limit
-                    .saturating_sub(summary.covered)
-                    .min(jack_core::transcript_dense::MAX_BACKFILL_INPUTS)
-            });
+        let take =
+            options
+                .limit
+                .map_or(jack_core::transcript_dense::MAX_BACKFILL_INPUTS, |limit| {
+                    limit
+                        .saturating_sub(summary.covered)
+                        .min(jack_core::transcript_dense::MAX_BACKFILL_INPUTS)
+                });
         if sent > 0 {
             pacer.wait();
         }
@@ -349,7 +354,11 @@ mod tests {
 
     /// A scratch config home with a store of `rows` sparse chunks, and the store opened over it
     /// with a stub tier. Never the network, never the process environment.
-    fn seeded(tag: &str, rows: usize, counter: &Arc<Counting>) -> (std::path::PathBuf, DynmemStore) {
+    fn seeded(
+        tag: &str,
+        rows: usize,
+        counter: &Arc<Counting>,
+    ) -> (std::path::PathBuf, DynmemStore) {
         let home =
             std::env::temp_dir().join(format!("jack-transcript-801-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -412,7 +421,10 @@ mod tests {
         let after_first = counter.0.load(Ordering::Relaxed);
         let summary =
             super::backfill(&store, &options(1000.0, None), &mut quiet()).expect("second run");
-        assert_eq!(summary.covered, 6, "only the SIX rows past the cursor are covered");
+        assert_eq!(
+            summary.covered, 6,
+            "only the SIX rows past the cursor are covered"
+        );
         assert_eq!(cursor(&store), 10);
         assert!(
             counter.0.load(Ordering::Relaxed) > after_first,
@@ -433,7 +445,10 @@ mod tests {
         let started = std::time::Instant::now();
         let summary = super::backfill(&store, &options(rate, None), &mut quiet()).expect("the run");
         let elapsed = started.elapsed();
-        assert_eq!(summary.requests, 3, "70 rows at 32 per batch is three requests");
+        assert_eq!(
+            summary.requests, 3,
+            "70 rows at 32 per batch is three requests"
+        );
         let owed = std::time::Duration::from_secs_f64(2.0 / rate);
         assert!(
             elapsed >= owed.mul_f64(0.6),
