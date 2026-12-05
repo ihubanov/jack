@@ -1,0 +1,351 @@
+//! #804 acceptance: a stale task's goals must not survive a new operator ask.
+//!
+//! The defect, measured on one operator session: the done-check re-demanded an old, finished
+//! task's goals (decrypt a GPG archive, read a password out of `info.txt`) for days, while the
+//! operator was asking about something else. 23 refusals and 36 `[empty-reply]` nudges in a single
+//! session, and the old task's checks re-run on almost every turn.
+//!
+//! The cause is a disagreement inside one mechanism. The ledger that owns the goal list is keyed on
+//! the **latest** real user turn, so a new ask resets it — but the statement the goals were DERIVED
+//! from was the `messages`'s **first** user turn. On a long session `messages` is the whole
+//! transcript, so that first turn is the session's first ask, forever. Every new ask therefore
+//! reset the ledger and then immediately re-derived the old task's goals under the new key.
+//!
+//! These rows pin the two halves the issue names: the goals follow the CURRENT ask, and an empty
+//! reply to a verify steer ends the goal as "could not verify" instead of nudging again.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::verify::{
+    CriteriaDeriver, DerivedCriterion, TaskStatement, ToolCall, DEFAULT_MAX_REFUSALS,
+};
+use jack_core::{
+    Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, VerificationSettings,
+};
+use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use serde_json::Value;
+
+/// The finished task whose goals kept being re-demanded. Deliberately carries words the later ask
+/// does not ("gpg", "decrypt", "info.txt"), so a steer citing it is unmistakable.
+const OLD_TASK: &str =
+    "decrypt the gpg archive to a plain tar.bz2 and read the password out of info.txt";
+
+/// The later, unrelated ask — the thing the operator actually wanted.
+const NEW_ASK: &str = "report the download and disk status";
+
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
+    }
+}
+
+fn assistant(text: &str) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
+    }
+}
+
+fn text_turn(text: &str) -> Vec<Event> {
+    vec![
+        Event::TextDelta { text: text.into() },
+        Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        },
+    ]
+}
+
+/// A turn that came back with NOTHING — the shape a model answers a steer it cannot satisfy with.
+fn empty_turn() -> Vec<Event> {
+    vec![Event::MessageStop {
+        stop_reason: StopReason::EndTurn,
+    }]
+}
+
+fn tool_turn(id: &str, name: &str, input: Value) -> Vec<Event> {
+    vec![
+        Event::ToolCallDelta {
+            id: id.into(),
+            name: Some(name.into()),
+            arguments_json: input.to_string(),
+        },
+        Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        },
+    ]
+}
+
+fn tool_definition(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: format!("the {name} tool"),
+        input_schema: serde_json::json!({ "type": "object" }),
+    }
+}
+
+fn bash(command: &str) -> Value {
+    serde_json::json!({ "command": command })
+}
+
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The harness feedback turns inserted into the transcript — never the operator's own words.
+fn meta_feedback(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .map(text_of)
+        .collect()
+}
+
+/// A judge that passes every axis, so a row that steers steered on the goal list and not on a
+/// probability.
+struct PermissiveJudge;
+
+impl JudgeTransport for PermissiveJudge {
+    fn judge(
+        &self,
+        _context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        Some(checks.keys().map(|key| (key.clone(), 0.95)).collect())
+    }
+}
+
+/// A deriver whose goal NAMES the request it was shown, and cites nothing — so the goal can never
+/// be proved from the log and the gate always has something to refuse.
+///
+/// Naming the request is the whole instrument: the row then asserts *which task* the goals describe
+/// by reading the goal text, rather than trusting a counter.
+#[derive(Default)]
+struct NamingDeriver {
+    seen: Mutex<Vec<String>>,
+}
+
+impl NamingDeriver {
+    fn asked(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl CriteriaDeriver for NamingDeriver {
+    fn derive(
+        &self,
+        request: &str,
+        _task: &TaskStatement,
+        _calls: &[ToolCall],
+    ) -> Option<Vec<DerivedCriterion>> {
+        self.seen.lock().unwrap().push(request.to_string());
+        Some(vec![DerivedCriterion::citing(
+            format!("a result for: {request}"),
+            None,
+        )])
+    }
+}
+
+#[derive(Default)]
+struct Recorder {
+    verdicts: Mutex<Vec<(String, String, String)>>,
+}
+
+impl TurnObserver for Recorder {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+    }
+
+    fn stop_gate_verdict(&self, axis: &str, decision: &str, _score: Option<f64>, reason: &str) {
+        self.verdicts.lock().unwrap().push((
+            axis.to_string(),
+            decision.to_string(),
+            reason.to_string(),
+        ));
+    }
+}
+
+fn steers(recorder: &Recorder) -> Vec<String> {
+    recorder
+        .verdicts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, decision, _)| decision == "block")
+        .map(|(_, _, reason)| reason.clone())
+        .collect()
+}
+
+fn settings() -> VerificationSettings {
+    VerificationSettings {
+        gate: true,
+        confirm: true,
+        done_check: true,
+        max_refusals: DEFAULT_MAX_REFUSALS,
+        stop_gate_relay: false,
+        refusal_evidence: false,
+        skip_verified: false,
+        pregate_tools: Vec::new(),
+        maintenance_paths: Vec::new(),
+    }
+}
+
+fn agent(provider: SharedStub, deriver: Arc<NamingDeriver>) -> Agent {
+    let config = AgentConfig {
+        verify: settings(),
+        dispatch: DispatchSettings {
+            mode: DispatchMode::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Agent::new(Box::new(provider), config)
+        .with_tools(
+            vec![tool_definition("Bash")],
+            Box::new(StubToolRunner::returning("ok")),
+        )
+        .with_verify_judge(Some(Arc::new(PermissiveJudge) as Arc<dyn JudgeTransport>))
+        .with_criteria_deriver(Some(deriver as Arc<dyn CriteriaDeriver>))
+}
+
+// --- row 1: the goals follow the CURRENT ask, not the session's first -------------------------
+
+/// The issue's defect in miniature. The transcript carries an older, finished ask, then a new one.
+/// The goals derived at the done-claim must describe the NEW ask.
+///
+/// This is a long folded session compressed to three messages: what matters is only that the
+/// transcript's FIRST user turn is not the one being worked on, which is exactly the state a
+/// 1942-message session reaches.
+#[tokio::test]
+async fn a_new_ask_is_not_refused_for_the_previous_tasks_goals() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Bash", bash("du -sh /var/tmp")))
+            .with_script(text_turn(
+                "The download is 4.1 GiB and the disk has 61 GiB free.",
+            )),
+    );
+    let deriver = Arc::new(NamingDeriver::default());
+    let recorder = Recorder::default();
+
+    // `OLD_TASK` is the transcript's first user turn; `NEW_ASK` is the last. Only the last is being
+    // worked on now.
+    let result = agent(provider.clone(), deriver.clone())
+        .run_with(
+            vec![
+                user(OLD_TASK),
+                assistant("Decrypted and the password is read."),
+                user(NEW_ASK),
+            ],
+            Some(&recorder),
+        )
+        .await
+        .expect("the run completes");
+
+    // The deriver must have been shown the ask being worked on.
+    let asked = deriver.asked();
+    assert!(
+        !asked.is_empty(),
+        "the done-check derived goals for this claim"
+    );
+    assert!(
+        asked[0].contains(NEW_ASK),
+        "the goals are derived from the CURRENT ask, not the session's first: {asked:?}"
+    );
+
+    // And the steer must not cite the old task.
+    let steers = steers(&recorder);
+    assert_eq!(steers.len(), 1, "one bounded steer: {steers:?}");
+    assert!(
+        steers[0].contains(NEW_ASK),
+        "the refusal quotes the new ask's goal: {}",
+        steers[0]
+    );
+    assert!(
+        !steers[0].contains("gpg") && !steers[0].contains("info.txt"),
+        "the finished GPG task's goal is not re-demanded: {}",
+        steers[0]
+    );
+
+    let _ = result;
+}
+
+// --- row 2: an empty reply to a steer ends that goal as "could not verify" --------------------
+
+/// The model answers the steer with nothing. That goal must END — recorded as unverified — instead
+/// of being nudged a second time, which is the `[empty-reply]` half of the issue (36 of them).
+#[tokio::test]
+async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // Real work, then a done-claim the deriver can never satisfy: the goal cites nothing.
+            // TWO commands, because the execution-evidence pre-check refuses a run of a single one
+            // before the criteria are ever consulted — and this row is about the criteria steer.
+            .with_script(tool_turn("c1", "Bash", bash("gpg --decrypt archive.gpg")))
+            .with_script(tool_turn("c2", "Bash", bash("sha256sum archive.tar.bz2")))
+            .with_script(text_turn("Done, the archive is decrypted."))
+            // The reply to the steer: nothing at all.
+            .with_script(empty_turn()),
+    );
+    let deriver = Arc::new(NamingDeriver::default());
+    let recorder = Recorder::default();
+
+    let result = agent(provider.clone(), deriver.clone())
+        .run_with(vec![user(OLD_TASK)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let feedback = meta_feedback(&result.messages);
+    // Exactly ONE harness turn: the steer. A second one would be the `[empty-reply]` nudge, which is
+    // the thing this row is about.
+    assert_eq!(
+        feedback.len(),
+        1,
+        "the steer ends the goal instead of nudging again: {feedback:?}"
+    );
+    assert!(
+        feedback[0].contains("Not verified yet"),
+        "the one harness turn is the steer: {feedback:?}"
+    );
+
+    // The goal is not silently dropped: the run says it could not be verified.
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("the run records why it stopped unverified");
+    assert!(
+        reason.contains("steer"),
+        "the ending names the empty reply to the steer: {reason}"
+    );
+    assert!(
+        !result.verified,
+        "nothing closed the goal, so the turn is not verified"
+    );
+    assert!(
+        !steers(&recorder).is_empty(),
+        "the goal was demanded and then never proved, which is the recorded fact"
+    );
+}
