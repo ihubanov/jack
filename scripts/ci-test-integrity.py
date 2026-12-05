@@ -259,6 +259,30 @@ def ran_modules(trace: str) -> set[str]:
 DEP_BINARY = re.compile(r"target/debug/deps/([A-Za-z0-9_]+)-[0-9a-f]{6,}")
 
 
+def toml_parser():
+    """The TOML reader this gate needs, or `None` when the interpreter has none.
+
+    `tomllib` is stdlib from Python 3.11; `tomli` is the same API as a backport for 3.10. There is
+    deliberately NO hand-rolled fallback: this parse decides which CRATE a test binary belongs to,
+    and a half-parser that quietly returns wrong (or no) stems is worse than a loud refusal to
+    vouch (#709).
+
+    Why it is load-bearing rather than a nicety: without a parser `crate_binary_stems` returns
+    `{}`, `ran_modules_by_crate` cannot attribute anything, and the gate silently reverts to the
+    old GLOBAL module-name matching — which is exactly the #591 false red. That degradation was
+    silent, so on the jetson's `/usr/bin/python3` (3.10.12, no `tomllib`) the self-test went red
+    at fixture K with no hint that the interpreter was the cause (shadow run 47529272929).
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return None
+    return tomllib
+
+
 def crate_binary_stems(root: str) -> dict[str, str]:
     """Map a test-binary stem to its crate DIRECTORY (`jack_cli` → `jack-cli`).
 
@@ -266,13 +290,12 @@ def crate_binary_stems(root: str) -> dict[str, str]:
     declares `[[bin]] name = "jack"`, which is why the binary is `jack-<hash>` and not
     `jack_cli-<hash>`; both spellings map back to the same crate.
 
-    Returns `{}` when `tomllib` is unavailable (Python < 3.11): the caller then falls back to the
-    old global behaviour rather than crashing the gate — a gate that cannot run is not a gate, but
-    a gate that crashes is worse than one that is merely blind in a documented way.
+    Returns `{}` when no TOML parser is importable (see `toml_parser`): the caller then falls back
+    to the old global behaviour rather than crashing the gate. `check()` names the degradation on
+    stderr and the self-test refuses to pass without a parser, so it can never be silent again.
     """
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # pragma: no cover — CI's python is ≥3.11
+    tomllib = toml_parser()
+    if tomllib is None:
         return {}
     stems: dict[str, str] = {}
     for manifest in sorted(Path(root).glob("*/Cargo.toml")):
@@ -417,7 +440,19 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
     # Module names are NOT unique across a workspace: `jack-provider` and `jack-cli` both have a
     # `turn` module. Attribute each result line to the crate whose binary printed it, so one
     # crate's module can never vouch for another's (#591 / pipeline 10471).
-    seen_by_crate, seen_global = ran_modules_by_crate(trace, crate_binary_stems(root))
+    stems = crate_binary_stems(root)
+    if not stems:
+        # Say it out loud. The silent version of this cost a whole shadow run: the only symptom
+        # was fixture K of the self-test failing with a message about crate scoping, while the
+        # real cause was the interpreter (#709, shadow run 47529272929 — jetson python 3.10.12).
+        print(
+            "integrity: NO TOML PARSER (no `tomllib` and no `tomli`; needs Python >= 3.11) — "
+            "falling back to GLOBAL module-name matching, so a same-named module in another crate "
+            "can vouch for a gated one (#591). Run this gate under an interpreter that has "
+            "`tomllib`.",
+            file=sys.stderr,
+        )
+    seen_by_crate, seen_global = ran_modules_by_crate(trace, stems)
     # Test-binary stems this trace PROVED actually executed at least one test.
     live = live_binaries(trace)
     skipped: list[str] = []
@@ -496,6 +531,17 @@ def self_test(quiet: bool = False) -> int:
     tmp = Path(tempfile.mkdtemp())
     cwd = Path.cwd()
     real_stderr = sys.stderr
+    # Refuse to run the fixtures without a TOML parser. Every fixture below would still "pass" the
+    # ones it can and only fixture K would fail — with a message about crate scoping, which points
+    # at the wrong thing. Naming the interpreter here turns a confusing red into a one-line fix
+    # (#709: the jetson's /usr/bin/python3 is 3.10.12 and has no `tomllib`).
+    if toml_parser() is None:
+        print(
+            "SELFTEST FAILED: no TOML parser — `tomllib` (Python >= 3.11) and the `tomli` backport "
+            f"are both missing, so this gate would run blind (interpreter: {sys.version.split()[0]} "
+            f"at {sys.executable}). Run the self-test under python >= 3.11."
+        )
+        return 1
     if quiet:
         # The fixtures call `check()` on purpose, and its `not gated` lines go to stderr. In CI
         # this self-test runs inside the `test` job, so those lines would read as verdicts about
