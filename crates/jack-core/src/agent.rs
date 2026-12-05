@@ -22467,6 +22467,86 @@ mod tests {
         assert_eq!(stats.mismatches, 0);
     }
 
+    /// #806, the half the switch must not cost: with the correction ARMED a correct reply is still
+    /// untouched — no regeneration, no `-!-` notice, and no restatement block, even though the
+    /// restatement machinery is running. The latch is what could go wrong here: it is armed per
+    /// drift, so a session that never drifts must never double a directive.
+    ///
+    /// Over `an_english_reply_costs_no_judge_call` this adds the switch and asserts the request
+    /// BYTES, which is the part the on-path can break and the off-path cannot.
+    #[tokio::test]
+    async fn a_correct_reply_with_the_correction_on_is_untouched() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "The fix is deployed.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let observer = NoticeLog::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "a correct reply is never regenerated"
+        );
+
+        // Exactly the one #615 seat: the latch stayed down, so nothing was restated after it.
+        let texts = last_request_texts(&provider);
+        let directives = texts
+            .iter()
+            .filter(|t| t.starts_with("<response-language>"))
+            .count();
+        assert_eq!(
+            directives, 1,
+            "armed but undrifted: the single seat only, no restatement: {texts:?}"
+        );
+
+        assert!(
+            observer.notices.lock_ok().is_empty(),
+            "nothing drifted, so nothing is said: {:?}",
+            observer.notices.lock_ok()
+        );
+        let shown = result
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(shown, "The fix is deployed.", "the reply ships verbatim");
+        let stats = agent.language_stats();
+        assert_eq!((stats.mismatches, stats.redos, stats.marked), (0, 0, 0));
+    }
+
     /// #515/#710: a judge that cannot answer must never cost the user their reply — fail-open, the
     /// one direction the ruling requires.
     ///
