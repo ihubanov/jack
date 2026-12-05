@@ -66,7 +66,10 @@
 //! # The response is read under a byte cap
 //!
 //! See [`MAX_RESPONSE_BYTES`]: a peer that keeps sending is refused at the cap on all three
-//! framings rather than allowed to grow memory until the deadline passes.
+//! framings rather than allowed to grow memory until the deadline passes. The cap is sized to the
+//! **widest** request this client can send, which is the 32-input backfill batch rather than the
+//! 9-input lesson call (#810) — sizing it to the interactive batch refused full backfill batches
+//! on a body they had answered in time.
 
 use crate::reasoning::{Lesson, Similarity, JACK_LESSONS_PER_SET};
 use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
@@ -162,12 +165,18 @@ pub fn lesson_text(lesson: &Lesson, form: LessonText, envelope: &LessonEnvelope)
     }
 }
 
-/// The deadline for ONE embedding round trip, connect and read together.
+/// The deadline for ONE **interactive** embedding round trip, connect and read together.
 ///
 /// The same 20 s `jack-dynmem`'s live client uses for the same call, so the two paths cannot
 /// disagree about how long an embedder gets before it counts as failed. It is a **total** budget,
 /// not a per-read timeout: `SO_RCVTIMEO` is reset by every byte a peer delivers, so a peer that
 /// dribbles never lets a per-read timeout elapse (the #433 lesson `jack-sage` paid for).
+///
+/// **It is the right budget only for the on-turn-path reader** — the lesson ranking's 9 inputs and
+/// a single cue. The off-path backfill drain sends up to
+/// [`crate::transcript_dense::MAX_BACKFILL_INPUTS`] long chunks per request and took a measured
+/// 71 s for a full batch on gte-Qwen2, so it must not borrow this constant; see
+/// [`crate::transcript_dense::bulk_timeout`] for the scaled budget it uses instead (#810).
 pub const EMBED_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The most inputs one request carries: the query plus one lesson per set member.
@@ -182,17 +191,38 @@ const MAX_VECTOR_DIMENSIONS: usize = 4096;
 /// `f64`-precision decimal such as `-1.1920928955078125e-7,`.
 const JSON_VALUE_BYTES: usize = 24;
 
+/// The widest batch this client can legally **send** in one request.
+///
+/// Two callers share this socket and they batch differently: the lesson ranking sends the query
+/// plus one lesson per set member ([`MAX_INPUTS_PER_REQUEST`] = 9) on the turn path, while the
+/// off-path backfill drain sends up to a whole
+/// [`crate::transcript_dense::MAX_BACKFILL_INPUTS`] (32) rows per request. The cap below has to
+/// describe the **widest** of them, not the interactive one — sizing it to 9 made a full backfill
+/// batch fail on a cap even when it had answered in time (#810).
+const MAX_RESPONSE_INPUTS: usize =
+    if crate::transcript_dense::MAX_BACKFILL_INPUTS > MAX_INPUTS_PER_REQUEST {
+        crate::transcript_dense::MAX_BACKFILL_INPUTS
+    } else {
+        MAX_INPUTS_PER_REQUEST
+    };
+
 /// The most bytes one embedding response may occupy, on every framing.
 ///
-/// The arithmetic, from what this client can actually ask for: one vector per input, and
-/// [`MAX_INPUTS_PER_REQUEST`] is `JACK_LESSONS_PER_SET + 1` = 9 inputs (1 query + 8 lessons), so
-/// `9 × 4096 dimensions × 24 bytes per JSON value` = 884 736 bytes of numbers. The per-vector
+/// The arithmetic, from what this client can actually ask for: one vector per input, and the
+/// widest legal request carries [`MAX_RESPONSE_INPUTS`] inputs, so
+/// `32 × 4096 dimensions × 24 bytes per JSON value` = 3 145 728 bytes of numbers. The per-vector
 /// framing (`{"embedding":[…]}`,) and the `data`/`model`/`usage` envelope add a kilobyte or so,
-/// which the factor of two below covers with room for a peer that pads with whitespace. Anything
-/// past it is not a response to a request this client made, so it is refused rather than buffered:
-/// without a cap a peer that keeps sending grows memory until the 20 s deadline passes.
+/// which the factor of two below covers with room for a peer that pads with whitespace — at
+/// gte-Qwen2's real 3584 dims a full 32-input batch is ~2.75 MB of JSON floats, so the factor of
+/// two is load-bearing, not slack. Anything past the cap is not a response to a request this
+/// client made, so it is refused rather than buffered: without a cap a peer that keeps sending
+/// grows memory until the deadline passes.
+///
+/// Deriving it from [`MAX_RESPONSE_INPUTS`] rather than a literal keeps the nine-input lesson path
+/// guaranteed: its 1 769 472-byte worst case is far under this cap, so widening the cap for the
+/// drain cannot make a lesson call newly refused.
 pub const MAX_RESPONSE_BYTES: usize =
-    MAX_INPUTS_PER_REQUEST * MAX_VECTOR_DIMENSIONS * JSON_VALUE_BYTES * 2;
+    MAX_RESPONSE_INPUTS * MAX_VECTOR_DIMENSIONS * JSON_VALUE_BYTES * 2;
 
 /// The named error for a response that ran past [`MAX_RESPONSE_BYTES`].
 ///
@@ -202,9 +232,8 @@ pub const MAX_RESPONSE_BYTES: usize =
 fn over_cap(url: &str, announced: usize) -> String {
     format!(
         "the embedding call to {url} exceeded the {MAX_RESPONSE_BYTES} byte response cap (the peer \
-         announced or sent {announced} byte(s)): the cap allows {MAX_INPUTS_PER_REQUEST} inputs \
-         (the query plus {JACK_LESSONS_PER_SET} lessons) at up to {MAX_VECTOR_DIMENSIONS} \
-         dimensions each"
+         announced or sent {announced} byte(s)): the cap allows {MAX_RESPONSE_INPUTS} inputs at up \
+         to {MAX_VECTOR_DIMENSIONS} dimensions each"
     )
 }
 
@@ -1472,6 +1501,34 @@ mod tests {
             .rank("an option leads retry", &lessons())
             .expect_err("a close-delimited body over the cap is refused");
         assert!(reason.contains("response cap"), "{reason}");
+    }
+
+    /// **The cap must fit the widest request this client can send (#810).**
+    ///
+    /// The cap exists to bound memory, not to bound the drain: sizing it to the 9-input lesson call
+    /// refused every full backfill batch on a body the endpoint had answered in time. So the cap has
+    /// to describe a whole `MAX_BACKFILL_INPUTS` batch at the model's real width. 3584 dims is
+    /// gte-Qwen2's actual output, which is why the test uses it rather than the 4096 the cap assumes.
+    #[test]
+    fn the_response_cap_accommodates_a_full_backfill_batch() {
+        const REAL_DIMS: usize = 3584;
+        // A JSON float as the endpoint actually writes it, with its separator: this is the byte
+        // count the cap is made of, and it is why the factor of two is not slack.
+        let float = "-1.1920928955078125e-7,";
+        let per_vector = 2 + REAL_DIMS * float.len() + 2 + 1; // `[...]`, + `,` between vectors
+        let numbers = crate::transcript_dense::MAX_BACKFILL_INPUTS * per_vector;
+        assert!(
+            numbers < MAX_RESPONSE_BYTES,
+            "a full {} -input batch at {REAL_DIMS} dims is {numbers} bytes, which the cap \
+             ({MAX_RESPONSE_BYTES}) must clear",
+            crate::transcript_dense::MAX_BACKFILL_INPUTS
+        );
+        // And the lesson path it used to be sized from is still comfortably inside it, so widening
+        // the cap cannot newly refuse a 9-input ranking call.
+        assert!(
+            MAX_INPUTS_PER_REQUEST * REAL_DIMS * float.len() < MAX_RESPONSE_BYTES,
+            "the 9-input lesson call must remain far under the cap"
+        );
     }
 
     /// **The domain parameter, and Jack's default rendering left byte-identical.**

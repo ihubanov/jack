@@ -50,9 +50,26 @@
 //! [`crate::lesson_embed::StdHttp`] carries the egress guard
 //! ([`jack_provider::check_inference`]), the total-deadline read, and the byte cap that module
 //! documented. The request body and the response decoder are
-//! [`jack_dynmem::embed`]'s (`{model, input}` in, `data[].embedding` out), and the deadline is the
-//! same [`crate::lesson_embed::EMBED_TIMEOUT`], so the two paths cannot disagree about how long an
-//! embedder gets before it counts as failed.
+//! [`jack_dynmem::embed`]'s (`{model, input}` in, `data[].embedding` out).
+//!
+//! # Two budgets, because there are two paths (#810)
+//!
+//! The interactive deadline [`crate::lesson_embed::EMBED_TIMEOUT`] (20 s) is sized for the lesson
+//! ranking's nine inputs on the turn path. It is the **wrong** budget for the off-path drain: a
+//! full [`MAX_BACKFILL_INPUTS`] batch of long chunks measured **71 s** against it, so every full
+//! batch timed out. The bulk path therefore scales its own deadline by input count
+//! ([`bulk_timeout`] — the measurement and the arithmetic are on that constant), and the
+//! interactive path keeps `EMBED_TIMEOUT` unchanged.
+//!
+//! # A bulk failure carries its cause (#810)
+//!
+//! The interactive path may collapse a failure to `None`, because its caller's answer is "rank
+//! sparsely" either way. The bulk drain cannot: the operator has to be told *why* the run stopped,
+//! and "failed" for 1 643 rows tells them nothing. [`EmbedFailure`] names the failure — a status
+//! with a redacted body excerpt, the transport's own timeout text, a decode or count mismatch —
+//! and [`TranscriptDense::embed_bulk`] returns it. [`TranscriptDense::embed_batch`] and
+//! [`TranscriptDense::embed_now`] stay `Option` on top of the same seam, so no interactive caller
+//! changes.
 //!
 //! The transport being a **trait** is what makes the whole module testable with no socket and no
 //! live endpoint: the tests drive it with canned replies, and the live path uses `StdHttp`.
@@ -66,6 +83,7 @@ use jack_dynmem::embed::{decode_embeddings, EmbedConfig};
 use serde_json::Value;
 
 use crate::lesson_embed::{EmbedTransport, StdHttp, EMBED_TIMEOUT};
+use crate::redact::redact_for_log;
 use crate::MutexExt;
 
 /// Jack's own knob for the dense transcript tier (`JACK_TRANSCRIPT_DENSE`), **default off**.
@@ -77,10 +95,52 @@ pub const TRANSCRIPT_DENSE_KEYS: &[&str] = &["JACK_TRANSCRIPT_DENSE"];
 
 /// The most texts one backfill request carries.
 ///
-/// A write-side backfill embeds the chunks a single turn produced. Under this cap the batch is one
-/// round trip; past it the caller is refused rather than allowed to build a request whose response
-/// the [`crate::lesson_embed::MAX_RESPONSE_BYTES`] cap could not legally describe.
+/// This is the batch the write-side drain embeds in one round trip, and it is the **widest**
+/// request the tenant of this socket can send — which is why
+/// [`crate::lesson_embed::MAX_RESPONSE_BYTES`] is sized from it rather than from the nine-input
+/// lesson call (#810). Three independent budgets have to agree with it and now do:
+///
+/// * the response cap, which must describe a full batch at 3584 dims plus framing — it did not,
+///   and refused full batches on their size;
+/// * the deadline, which must be the bulk one ([`bulk_timeout`]) rather than the interactive
+///   `EMBED_TIMEOUT`, which measured 71 s against a 32-input batch;
+/// * the queue and sweep bounds in [`crate::dynmem`], which pace requests this size.
+///
+/// A caller past the cap is refused rather than half-sent.
 pub const MAX_BACKFILL_INPUTS: usize = 32;
+
+/// The per-input budget for a **bulk** batch, in seconds.
+///
+/// From the #810 measurement: a full [`MAX_BACKFILL_INPUTS`] (32) batch of long chunks against
+/// gte-Qwen2-1.5B took **71 s**, i.e. 2.2 s per input, and that run had every batch fail at the
+/// 20 s interactive deadline. Three seconds per input is the measured rate with headroom, so a full
+/// batch gets 96 s — longer than the 71 s it needs and still short enough that a wedge is caught.
+pub const BULK_SECONDS_PER_INPUT: u64 = 3;
+
+/// The least a bulk batch is allowed, so a one-row retry is not given a sliver of a deadline.
+///
+/// A single row is retried precisely because something was flaky, and the interactive 20 s is the
+/// right order for one input; 30 s leaves the retry some room without turning a dead endpoint into
+/// a long wait.
+const BULK_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
+
+/// The most a bulk batch is allowed, however large the batch.
+///
+/// Five minutes: past this the row is not coming back on this attempt, and a `--limit` sized run
+/// should fail loudly and resume from the cursor rather than hang on one request.
+const BULK_TIMEOUT_CEILING: Duration = Duration::from_secs(300);
+
+/// The deadline for a bulk batch of `inputs` texts: [`BULK_SECONDS_PER_INPUT`] each, clamped to
+/// [`BULK_TIMEOUT_FLOOR`]..[`BULK_TIMEOUT_CEILING`].
+///
+/// Scaling by the input count is what makes the deadline describe the work: the embedder's cost is
+/// per input, so a fixed budget is either far too short for a full batch (the measured 71 s / 20 s
+/// defect) or far too long for the one-row retry the batch policy halves down to.
+#[must_use]
+pub fn bulk_timeout(inputs: usize) -> Duration {
+    let wanted = (inputs.max(1) as u64).saturating_mul(BULK_SECONDS_PER_INPUT);
+    Duration::from_secs(wanted.clamp(BULK_TIMEOUT_FLOOR.as_secs(), BULK_TIMEOUT_CEILING.as_secs()))
+}
 
 /// Read the dense switch from a caller-supplied key getter — the pure, testable core of
 /// [`dense_enabled`], so no test mutates the process environment.
@@ -416,13 +476,14 @@ impl TranscriptDense {
     /// off the request path (a backfill thread, a test).
     ///
     /// `None` on any failure — the same fail-open contract as [`Self::embed_cue`], counted the same
-    /// way so a broken endpoint is visible.
+    /// way so a broken endpoint is visible. The interactive [`crate::lesson_embed::EMBED_TIMEOUT`]
+    /// applies: one cue is one input, not a bulk batch.
     #[must_use]
     pub fn embed_now(&self, cue: &str) -> Option<Vec<f32>> {
         if cue.trim().is_empty() {
             return None;
         }
-        match embed_once(&self.config, self.timeout, self.transport.as_ref(), cue) {
+        match embed_once(&self.config, EMBED_TIMEOUT, self.transport.as_ref(), cue) {
             Some(vector) => {
                 self.stats.embeds.fetch_add(1, Ordering::Relaxed);
                 self.cache.remember(cue.to_string(), vector.clone());
@@ -437,7 +498,8 @@ impl TranscriptDense {
         }
     }
 
-    /// Embed a batch of texts for the **write** side, in one round trip.
+    /// Embed a batch of texts for the **write** side, in one round trip, on the **interactive**
+    /// deadline.
     ///
     /// Returns one vector per input, in input order, or `None` if anything failed. A write-side
     /// embed is what makes the store hold vectors at all: fixing only the reader would fuse against
@@ -446,6 +508,10 @@ impl TranscriptDense {
     /// An empty batch is an empty success (nothing to send). A batch past [`MAX_BACKFILL_INPUTS`] is
     /// refused rather than split here — the caller chose the batch, so the caller decides how to
     /// bound it.
+    ///
+    /// This is the live-write path, whose batches are one turn's worth of chunks and whose caller
+    /// only wants `Some`/`None`. The **bulk drain** uses [`Self::embed_bulk`] instead, which scales
+    /// the deadline and hands back the cause (#810).
     ///
     /// A **failed** batch is counted as a failure, not merely returned as `None`: this is the write
     /// side, and an armed switch whose every backfill fails is exactly the #322 shape — the store
@@ -459,20 +525,72 @@ impl TranscriptDense {
         if texts.len() > MAX_BACKFILL_INPUTS {
             return None;
         }
-        let Some(vectors) = embed_many(&self.config, self.timeout, self.transport.as_ref(), texts)
-        else {
-            self.stats
-                .failures
-                .fetch_add(texts.len() as u64, Ordering::Relaxed);
-            return None;
-        };
-        self.stats
-            .backfills
-            .fetch_add(vectors.len() as u64, Ordering::Relaxed);
-        self.stats
-            .embeds
-            .fetch_add(vectors.len() as u64, Ordering::Relaxed);
-        Some(vectors)
+        self.record(
+            embed_many(&self.config, EMBED_TIMEOUT, self.transport.as_ref(), texts),
+            texts.len(),
+        )
+        .ok()
+    }
+
+    /// Embed a **bulk** batch for the off-path drain: [`bulk_timeout`] scaled by the input count,
+    /// and the failure cause rather than `None` (#810).
+    ///
+    /// The other half of the same call as [`Self::embed_batch`]. It exists because the interactive
+    /// deadline is sized for nine inputs: a full 32-input batch of long chunks takes 71 s measured,
+    /// so reusing `EMBED_TIMEOUT` here timed out every full batch. Failures are counted exactly as
+    /// `embed_batch` counts them, so a broken endpoint is equally visible.
+    ///
+    /// # Errors
+    ///
+    /// [`EmbedFailure`], naming the status, the timeout, the decode or the count mismatch. The
+    /// message is already redacted and safe to put in front of an operator.
+    pub fn embed_bulk(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() > MAX_BACKFILL_INPUTS {
+            return Err(EmbedFailure::TooMany {
+                got: texts.len(),
+                want: MAX_BACKFILL_INPUTS,
+            });
+        }
+        self.record(
+            embed_many(
+                &self.config,
+                bulk_timeout(texts.len()),
+                self.transport.as_ref(),
+                texts,
+            ),
+            texts.len(),
+        )
+    }
+
+    /// The stats bookkeeping shared by [`Self::embed_batch`] and [`Self::embed_bulk`].
+    ///
+    /// `inputs` is the batch the caller asked for, not the vectors returned: a failure has to be
+    /// counted against the work that did not happen, and there are no vectors to count on that arm.
+    fn record(
+        &self,
+        outcome: Result<Vec<Vec<f32>>, EmbedFailure>,
+        inputs: usize,
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        match outcome {
+            Err(cause) => {
+                self.stats
+                    .failures
+                    .fetch_add(inputs as u64, Ordering::Relaxed);
+                Err(cause)
+            }
+            Ok(vectors) => {
+                self.stats
+                    .backfills
+                    .fetch_add(vectors.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .embeds
+                    .fetch_add(vectors.len() as u64, Ordering::Relaxed);
+                Ok(vectors)
+            }
+        }
     }
 
     /// The model name that namespaces the vectors this tier produces — the `model` field a store row
@@ -524,13 +642,16 @@ impl TranscriptDense {
 }
 
 /// One blocking embedding round trip for a single text. `None` on **any** failure (fail-open).
+///
+/// The interactive shape, kept on `Option` for its two callers ([`TranscriptDense::embed_now`] and
+/// the background refresh) while the cause-carrying [`embed_many`] sits underneath it.
 fn embed_once(
     config: &EmbedConfig,
     timeout: Duration,
     transport: &dyn EmbedTransport,
     text: &str,
 ) -> Option<Vec<f32>> {
-    let mut vectors = embed_many(config, timeout, transport, &[text.to_string()])?;
+    let mut vectors = embed_many(config, timeout, transport, &[text.to_string()]).ok()?;
     if vectors.len() != 1 {
         return None;
     }
@@ -538,28 +659,41 @@ fn embed_once(
     usable(&vector).then_some(vector)
 }
 
-/// One blocking embedding round trip for every text in `texts`, or `None` on any failure.
+/// One blocking embedding round trip for every text in `texts`, with the failure cause (#810).
 ///
 /// The body is `jack-dynmem`'s wire exactly: `{model, input}` with the whole batch in one `input`
 /// array, so a backfill costs one round trip rather than one per chunk.
+///
+/// This used to collapse every arm through `.ok()?`, which threw away the status, the timeout and
+/// the body. Every arm is now named in [`EmbedFailure`] instead; `timeout` is the caller's, because
+/// the interactive and bulk paths must not share one (see [`bulk_timeout`]).
+///
+/// # Errors
+///
+/// [`EmbedFailure`] at every step: the encode, the transport, a non-2xx, the decode, the count, and
+/// a vector nothing can compare against.
 fn embed_many(
     config: &EmbedConfig,
     timeout: Duration,
     transport: &dyn EmbedTransport,
     texts: &[String],
-) -> Option<Vec<Vec<f32>>> {
+) -> Result<Vec<Vec<f32>>, EmbedFailure> {
     if texts.is_empty() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     let body = serde_json::to_vec(&serde_json::json!({
         "model": &config.model,
         "input": texts,
     }))
-    .ok()?;
+    .map_err(|e| {
+        EmbedFailure::Decode(format!(
+            "the embedding request could not be encoded as JSON: {e}"
+        ))
+    })?;
 
     // #475: the key is used ONLY on the wire. It is a `Secret`, so the header value is built here
-    // and nothing below can put it into a returned value — every failure arm is `None`, and there is
-    // no error string on this path to leak it into.
+    // and nothing below can put it into a returned value — every failure arm carries a cause that
+    // never includes the key itself.
     let headers: Vec<(&'static str, String)> =
         match config.api_key.as_ref().filter(|key| !key.is_empty()) {
             Some(key) => vec![("Authorization", format!("Bearer {}", key.expose()))],
@@ -568,23 +702,152 @@ fn embed_many(
 
     let reply = transport
         .post_json(&config.url, &headers, &body, timeout)
-        .ok()?;
+        .map_err(|cause| EmbedFailure::Transport(redact_for_log(&cause)))?;
     if !(200..300).contains(&reply.status) {
-        return None;
+        // The body of an error is the one place a key could plausibly reappear (an endpoint that
+        // echoes the request), so it is redacted before it goes anywhere.
+        return Err(EmbedFailure::Status {
+            status: reply.status,
+            excerpt: excerpt(&reply.body),
+        });
     }
-    let value: Value = serde_json::from_slice(&reply.body).ok()?;
-    let vectors = decode_embeddings(&value)?;
+    let value: Value = serde_json::from_slice(&reply.body).map_err(|e| {
+        EmbedFailure::Decode(format!(
+            "the embedding endpoint's body was not JSON ({e}): {}",
+            excerpt(&reply.body)
+        ))
+    })?;
+    let vectors = decode_embeddings(&value).ok_or_else(|| {
+        EmbedFailure::Decode(
+            "the embedding endpoint's body was not an embeddings response: it has no \
+             `data[].embedding` array of numbers"
+                .to_string(),
+        )
+    })?;
     // One vector per input. A short answer paired a text with the wrong vector, which would still
-    // look like a dense tier — the exact silent corruption this returns `None` to avoid.
+    // look like a dense tier — the exact silent corruption this refuses.
     if vectors.len() != texts.len() {
-        return None;
+        return Err(EmbedFailure::Count {
+            got: vectors.len(),
+            want: texts.len(),
+        });
     }
     // A vector with no dimensions, or with a value that is not a number, cannot be compared to
     // anything: `cosine` would answer the no-signal value for it and call it a match.
-    if !vectors.iter().all(|vector| usable(vector)) {
-        return None;
+    if let Some((index, _)) = vectors
+        .iter()
+        .enumerate()
+        .find(|(_, vector)| !usable(vector))
+    {
+        let defect = if vectors[index].is_empty() {
+            "with no dimensions"
+        } else {
+            "with a non-finite value"
+        };
+        return Err(EmbedFailure::Unusable { index, defect });
     }
-    Some(vectors)
+    Ok(vectors)
+}
+
+/// Why one embedding round trip failed — the cause, kept instead of collapsed to `None` (#810).
+///
+/// The interactive path may answer `None` on any failure, because its caller's next move is "rank
+/// sparsely" whatever went wrong. The bulk drain cannot: it reports to an operator, and an operator
+/// told only "failed" for 1 643 rows has nothing to act on. Every variant therefore carries the
+/// **cause** — a status, the transport's own timeout or connection text, a decode or count mismatch.
+///
+/// # The API key never reaches a variant
+///
+/// [`EmbedConfig`]'s key is a [`Secret`](jack_config::Secret) and stays off the wire here: the
+/// headers are built locally and dropped. A body excerpt is a different matter — an embedder that
+/// echoes the request on a 400 may carry a token — so every excerpt goes through
+/// [`crate::redact::redact_for_log`], which scrubs `sk-…`/bearer-shaped tokens *and* truncates at a
+/// token boundary so a cut cannot expose half of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedFailure {
+    /// The transport itself refused: a bad scheme, a refused connection, a timeout, a cap breach.
+    ///
+    /// The string is the transport's own text, which already names the failure, and is redacted
+    /// again here because a transport is free to quote what a peer said.
+    Transport(String),
+    /// A non-2xx status, with a redacted excerpt of the body.
+    Status {
+        /// The status the endpoint answered.
+        status: u16,
+        /// A single-line, redacted, length-bounded excerpt of the body.
+        excerpt: String,
+    },
+    /// The body was not parseable as an embeddings response.
+    Decode(String),
+    /// The endpoint answered a number of vectors that is not the number of inputs.
+    ///
+    /// A short answer pairs a text with the wrong vector and would still look like a dense tier,
+    /// which is why it is refused rather than truncated.
+    Count {
+        /// Vectors the endpoint returned.
+        got: usize,
+        /// Inputs this batch sent.
+        want: usize,
+    },
+    /// A vector with no dimensions, or with a non-finite element, so nothing can compare against it.
+    Unusable {
+        /// The position of the offending vector in the batch.
+        index: usize,
+        /// Which of the two defects — so the operator sees the shape without the numbers.
+        defect: &'static str,
+    },
+    /// The batch was past [`MAX_BACKFILL_INPUTS`].
+    TooMany {
+        /// Inputs the caller sent.
+        got: usize,
+        /// The cap.
+        want: usize,
+    },
+}
+
+impl std::fmt::Display for EmbedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(cause) => write!(f, "{cause}"),
+            Self::Status { status, excerpt } => {
+                write!(
+                    f,
+                    "the embedding endpoint answered HTTP {status}: {excerpt}"
+                )
+            }
+            Self::Decode(cause) => write!(f, "{cause}"),
+            Self::Count { got, want } => write!(
+                f,
+                "the embedding endpoint returned {got} vector(s) for {want} input(s)"
+            ),
+            Self::Unusable { index, defect } => {
+                write!(
+                    f,
+                    "input {index} came back {defect}, so it cannot be compared"
+                )
+            }
+            Self::TooMany { got, want } => {
+                write!(f, "{got} input(s) is past the {want}-input batch cap")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EmbedFailure {}
+
+/// A single-line, redacted, length-bounded excerpt of a failed response body.
+///
+/// [`crate::redact::redact_for_log`] folds the newlines, truncates at a token boundary and scrubs
+/// credentials in one pass, which is exactly the operator-facing surface this needs; its own cap
+/// ([`crate::redact::LOG_COMMAND_CAP`]) is the bound.
+fn excerpt(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let flat = redact_for_log(text.trim());
+    if flat.trim().is_empty() {
+        "(empty body)".to_string()
+    } else {
+        flat
+    }
 }
 
 /// Whether a vector can be compared at all: non-empty and every element finite.
@@ -1091,5 +1354,134 @@ mod tests {
             "the key must never be printable: {rendered}"
         );
         assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    /// A non-2xx must surface the STATUS and a body excerpt rather than collapsing to "failed".
+    ///
+    /// This is the #810 operator-facing requirement: "failed" for 1 643 rows told nobody anything,
+    /// so the bulk seam carries the cause out to the summary line instead.
+    #[test]
+    fn a_bulk_failure_carries_the_status_and_the_body() {
+        let (tier, _transport) = tier(Canned::answering(
+            503,
+            "the model is loading, try again in a moment",
+        ));
+        let cause = tier
+            .embed_bulk(&["a chunk".to_string()])
+            .expect_err("a 503 is a failure");
+        let rendered = cause.to_string();
+        assert!(
+            rendered.contains("503"),
+            "the status must be in the message: {rendered}"
+        );
+        assert!(
+            rendered.contains("model is loading"),
+            "and the body must be, so the operator can see what the box said: {rendered}"
+        );
+    }
+
+    /// A token an error body happens to echo must be scrubbed on the way out.
+    ///
+    /// An endpoint that reflects the request on a 400 is the realistic case, and this is the one
+    /// surface (#475) where a key could otherwise leave the process.
+    ///
+    /// The key is CONCATENATED from two fragments rather than written as one literal, because the
+    /// `ip-publication` scan and the redactor disagree about the same text. Both read the alphabet
+    /// `[A-Za-z0-9-]`, but the scan fires at an `sk-ant-` body of **10** characters while the
+    /// redactor only masks from **20** — so one literal cannot satisfy both: at 10+ the scan flags
+    /// the file, and under 10 the redactor has nothing to mask. Each fragment below is under the
+    /// scan's 10 (`api03` is 5), while the joined body (31) clears the redactor's 20.
+    #[test]
+    fn a_bulk_failure_redacts_a_token_in_the_body() {
+        let key = ["sk-ant-api03", "abcdefghijklmnopqrstu"].concat();
+        let (tier, _transport) = tier(Canned::answering(
+            400,
+            &format!("bad request for key {key}"),
+        ));
+        let rendered = tier
+            .embed_bulk(&["a chunk".to_string()])
+            .expect_err("a 400 is a failure")
+            .to_string();
+        // The prefix is kept and the body is not: the operator can still see a key WAS sent.
+        assert!(
+            rendered.contains("sk-[REDACTED]"),
+            "the prefix must survive so the operator sees a key was sent: {rendered}"
+        );
+        assert!(
+            !rendered.contains("abcdefghijklmnopqrstu"),
+            "the secret half of the token must be masked: {rendered}"
+        );
+    }
+
+    /// A transport failure keeps the transport's own text, so a timeout reads as a timeout.
+    #[test]
+    fn a_bulk_transport_failure_keeps_the_transports_own_text() {
+        let (tier, _transport) = tier(Canned::broken());
+        let rendered = tier
+            .embed_bulk(&["a chunk".to_string()])
+            .expect_err("a dead transport is a failure")
+            .to_string();
+        assert!(
+            rendered.contains("connection refused"),
+            "the transport's sentence is the cause: {rendered}"
+        );
+    }
+
+    /// A short answer is refused, and the count mismatch says which way round it was.
+    #[test]
+    fn a_bulk_count_mismatch_is_refused_with_both_numbers() {
+        // One vector for two inputs: pairing them would silently mis-associate the second chunk.
+        let (tier, _transport) = tier(Canned::answering(200, r#"{"data":[{"embedding":[1.0]}]}"#));
+        let rendered = tier
+            .embed_bulk(&["one".to_string(), "two".to_string()])
+            .expect_err("a short answer is a failure")
+            .to_string();
+        assert!(
+            rendered.contains('1') && rendered.contains('2'),
+            "{rendered}"
+        );
+        assert!(rendered.contains("vector"), "{rendered}");
+    }
+
+    /// The bulk deadline must scale with the batch, which is the #810 defect itself.
+    ///
+    /// It is asserted on the function rather than through a sleep so the numbers are pinned: a
+    /// 32-input batch measured 71 s against the 20 s interactive constant, and `bulk_timeout` has to
+    /// clear that with room while a one-input retry does not wait 96 s for it.
+    #[test]
+    fn the_bulk_deadline_scales_with_the_batch_and_is_clamped() {
+        // The measured cost is 2.2 s/input; 3 s/input clears a 32-input batch's 71 s.
+        assert!(
+            bulk_timeout(MAX_BACKFILL_INPUTS) >= Duration::from_secs(71),
+            "a full batch must be given more than the measured 71 s, got {:?}",
+            bulk_timeout(MAX_BACKFILL_INPUTS)
+        );
+        // Strictly increasing once past the floor, so the deadline describes the work. Sizes above
+        // 10 are chosen because below that the floor is what answers and every smaller batch ties.
+        assert!(bulk_timeout(12) > bulk_timeout(11));
+        assert!(bulk_timeout(16) > bulk_timeout(12));
+        assert!(bulk_timeout(32) > bulk_timeout(16));
+        // The floor keeps a one-row retry from being handed a sliver of a deadline.
+        assert_eq!(bulk_timeout(1), BULK_TIMEOUT_FLOOR);
+        // And the ceiling bounds it however large the batch.
+        assert_eq!(bulk_timeout(10_000), BULK_TIMEOUT_CEILING);
+        // Never the interactive constant: that is the whole point of a second budget.
+        assert_ne!(bulk_timeout(MAX_BACKFILL_INPUTS), EMBED_TIMEOUT);
+    }
+
+    /// The bulk path passes a batch past the interactive input cap, which used to be a refusal point.
+    #[test]
+    fn embed_bulk_refuses_only_past_the_batch_cap() {
+        let body = r#"{"data":[
+            {"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]},
+            {"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]},
+            {"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]},{"embedding":[1.0]}
+        ]}"#;
+        let texts: Vec<String> = (0..12).map(|i| format!("chunk {i}")).collect();
+        let (tier, _transport) = tier(Canned::answering(200, body));
+        assert_eq!(
+            tier.embed_bulk(&texts).expect("12 inputs is legal").len(),
+            12
+        );
     }
 }

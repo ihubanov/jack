@@ -380,9 +380,13 @@ const PREFIX_RULES: &[PrefixRule] = &[
         allowed: is_upper_digit,
     },
     PrefixRule {
+        // `-` is in the body alphabet because the real shape is hyphenated — `sk-ant-api03-…` —
+        // and `is_alnum` alone stopped at the first inner hyphen, so the body was the 3-character
+        // `ant` and never reached `min_body`. A genuinely `sk-`-prefixed key therefore went out
+        // unmasked, which is what the #810 body-excerpt test found.
         prefix: "sk-",
         min_body: 20,
-        allowed: is_alnum,
+        allowed: is_alnum_dash,
     },
 ];
 

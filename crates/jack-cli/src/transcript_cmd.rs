@@ -25,9 +25,15 @@
 //!
 //! ## Exit codes
 //!
-//! `0` the backlog is drained (or was already) · `1` an embed failed part-way · `2` nothing could be
-//! attempted (an unarmed dense tier, no store, a bad `--rate`). The split matters: a script retries
-//! `1` and fixes the config for `2`.
+//! `0` the backlog is drained (or was already), **including a drain that stepped over poisoned
+//! rows** · `1` a batch could not be landed part-way and the cursor is unmoved there · `2` nothing
+//! could be attempted (an unarmed dense tier, no store, a bad `--rate`). The split matters: a script
+//! retries `1` and fixes the config for `2`.
+//!
+//! A poisoned row is `0` on purpose (#810): one row that fails even alone used to stall the 1 643
+//! rows behind it, so a run that swept past it and drained everything else did the work and must not
+//! report failure. The skip is not hidden though — the row is named at the cursor it sat at, counted
+//! in the summary, and still sparse, so a `1` from a machine script keeps meaning "retry here".
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -86,6 +92,11 @@ struct Summary {
     chunks: usize,
     /// Embed requests made.
     requests: usize,
+    /// Rows stepped over because they failed even alone (#810).
+    ///
+    /// Counted here rather than read back off the store so the total is this RUN's: the store's own
+    /// counter is per-process and would include a trickle's skips.
+    poisoned: usize,
 }
 
 /// A pacer that keeps successive requests at least `1 / rate` apart.
@@ -196,12 +207,32 @@ fn backfill_cmd(args: &TranscriptBackfillArgs) -> ExitCode {
         rate,
         limit: args.limit,
     };
-    match backfill(&store, &options, &mut out) {
+    run_with(&store, &options, &mut out)
+}
+
+/// The drain and the exit-code decision, split from [`backfill_cmd`] so a test can supply its own
+/// store and its own sink.
+///
+/// The tests that care about the exit CODE need this half: `backfill_cmd` builds the store from the
+/// process config home, and a store built that way carries no stub transport of its own.
+fn run_with(store: &DynmemStore, options: &Options, out: &mut dyn Write) -> ExitCode {
+    match backfill(store, options, out) {
         Ok(summary) => {
+            // A skip count is appended only when non-zero, so a clean run's summary is unchanged and
+            // a skipping one cannot have its skips read past: the suffix is the only difference
+            // between the two lines, and it repeats the fact that the row is still sparse.
+            let skipped = if summary.poisoned == 0 {
+                String::new()
+            } else {
+                format!(
+                    ", {} row(s) skipped as poisoned and still sparse",
+                    summary.poisoned
+                )
+            };
             let _ = writeln!(
                 out,
                 "transcript backfill: done — {} row(s) covered this run, {} of {} row(s) sparse \
-                 when it started, {} request(s)",
+                 when it started, {} request(s){skipped}",
                 summary.covered, summary.sparse, summary.chunks, summary.requests
             );
             ExitCode::SUCCESS
@@ -211,6 +242,19 @@ fn backfill_cmd(args: &TranscriptBackfillArgs) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Redact a cause for the operator line.
+///
+/// The cause arrives from jack-core already redacted — `embed_many` scrubs the transport text and
+/// redacts the body excerpt, and [`jack_core::dynmem`] documents the field as redacted — so this is
+/// defence in depth, not the primary pass. It runs anyway because the CLI is the last surface before
+/// a terminal, a log file and a screenshot, and a future transport that forgets to scrub must not be
+/// able to leak an `Authorization` value here. [`jack_core::redact::redact_for_log`] is the right
+/// one of the two: it also folds control characters (a body excerpt can carry newlines and would
+/// otherwise split the one-line diagnosis) and bounds the length of a huge body.
+fn redacted(cause: &str) -> String {
+    jack_core::redact::redact_for_log(cause)
 }
 
 /// Drain the backlog, reporting N/M as it goes.
@@ -280,14 +324,34 @@ fn backfill(
                     summary.covered, sparse
                 );
             }
-            BatchOutcome::Failed { .. } => {
-                // Nothing more is paced after a failure — the loop returns here — so `sent` is not
-                // advanced; the request itself is still counted in the summary's totals.
+            BatchOutcome::Poisoned { cursor, cause } => {
+                // The row failed even ALONE, after the batch was halved down to it, and the store
+                // has already stepped the cursor past it (#810). That is progress, not a stop: the
+                // rest of the backlog is still drainable in this run, so record the skip, tell the
+                // operator where the row was, and carry on rather than returning here.
+                //
+                // The cursor is named because the row is still sparse and a later run can only find
+                // it again by index; without it the skip count would be a number with no locator.
+                summary.poisoned += 1;
+                let _ = writeln!(
+                    out,
+                    "transcript backfill: row at cursor {} skipped as poisoned — stepped over, the \
+                     drain continues; cause: {}",
+                    cursor.saturating_sub(1),
+                    redacted(&cause)
+                );
+            }
+            BatchOutcome::Failed { cursor, cause } => {
+                // The cursor is unmoved at the failed batch and a re-run resumes there, so the
+                // summary's covered/persisted counts stand — but the cause has to LEAD, because it
+                // is the only part an operator can act on. The old line said only "the embedder
+                // failed" and left a 20 s timeout indistinguishable from a 500.
                 summary.requests += 1;
                 return Err(format!(
-                    "transcript backfill: the embedder failed — {} row(s) covered before it, the \
-                     cursor is unmoved at the failed batch and a re-run resumes there",
-                    summary.covered
+                    "transcript backfill: {} row(s) covered before the failure, cursor unmoved at \
+                     row {cursor} and a re-run resumes there — cause: {}",
+                    summary.covered,
+                    redacted(&cause)
                 ));
             }
         }
@@ -297,6 +361,7 @@ fn backfill(
 
 #[cfg(test)]
 mod tests {
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -341,6 +406,81 @@ mod tests {
         Arc::new(Counting::default())
     }
 
+    /// The body one reply's `data` array carries: one unit vector per input.
+    ///
+    /// The same shape [`Counting`] answers with, factored out so a test transport can serve it
+    /// without depending on row ORDER inside a batch — only the count is honoured.
+    fn data_body(inputs: usize) -> Vec<u8> {
+        let data: Vec<serde_json::Value> = (0..inputs)
+            .map(|_| serde_json::json!({ "embedding": [1.0, 0.0, 0.0, 0.0] }))
+            .collect();
+        serde_json::json!({ "data": data }).to_string().into_bytes()
+    }
+
+    /// A 200 reply over `inputs` unit vectors.
+    fn ok(inputs: usize) -> Result<jack_core::lesson_embed::Reply, String> {
+        Ok(jack_core::lesson_embed::Reply {
+            status: 200,
+            body: data_body(inputs),
+        })
+    }
+
+    /// Drive a transport in place of [`stub_dense`]: the store still gets the scratch tier
+    /// shape, only the transport is the test's own.
+    fn serve(
+        transport: Arc<dyn jack_core::lesson_embed::EmbedTransport + Send + Sync>,
+    ) -> Arc<jack_core::transcript_dense::TranscriptDense> {
+        Arc::new(jack_core::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            transport,
+        ))
+    }
+
+    /// A transport that fails whenever its batch CONTAINS `poison`'s text.
+    ///
+    /// Failing while it is anywhere in the batch is what forces the halving: every wider batch keeps
+    /// failing, the rows ahead of the poison land once they are split off, and the poison is only
+    /// ever handed over alone — at which point jack-core steps the cursor past it (#810). A
+    /// transport that failed only on the one-row batch would let the first wide batch succeed and
+    /// never exercise the halving at all.
+    struct Poisons {
+        /// The poisoned row's text.
+        poison: String,
+    }
+
+    impl Poisons {
+        fn new(poison: &str) -> Self {
+            Self {
+                poison: poison.to_string(),
+            }
+        }
+    }
+
+    impl jack_core::lesson_embed::EmbedTransport for Poisons {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<jack_core::lesson_embed::Reply, String> {
+            let request: serde_json::Value =
+                serde_json::from_slice(body).map_err(|err| err.to_string())?;
+            let inputs: Vec<&str> = request["input"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+                .unwrap_or_default();
+            if inputs.contains(&self.poison.as_str()) {
+                return Err("the endpoint answered 500 on this row".to_string());
+            }
+            ok(inputs.len())
+        }
+    }
+
     fn stub_dense(counter: &Arc<Counting>) -> Arc<jack_core::transcript_dense::TranscriptDense> {
         Arc::new(jack_core::transcript_dense::TranscriptDense::new(
             jack_dynmem::embed::EmbedConfig {
@@ -380,12 +520,65 @@ mod tests {
         (home, store)
     }
 
+    /// Like [`seeded`], but each row gets its own text, and no tier is attached.
+    ///
+    /// Distinct texts are what let a transport fail on ONE row; `seeded` gives every row the same
+    /// text, which no per-row transport could tell apart. The caller attaches the tier with
+    /// [`store_over`], because the transport has to exist before the store does.
+    fn seeded_texts(tag: &str, texts: &[String]) -> std::path::PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("jack-transcript-801-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("scratch home");
+        let mut raw = open_vector_store(home.join("dynmem"));
+        for (i, text) in texts.iter().enumerate() {
+            add_chunk(
+                &mut raw,
+                Chunk::new(format!("c{i}"), text.clone(), Vec::new(), None, None, None),
+            )
+            .expect("seed row");
+        }
+        drop(raw);
+        home
+    }
+
+    /// The store over a home seeded by [`seeded_texts`], with `dense` attached.
+    fn store_over(
+        home: &std::path::Path,
+        dense: Arc<jack_core::transcript_dense::TranscriptDense>,
+    ) -> DynmemStore {
+        DynmemStore::open(home).with_dense(dense)
+    }
+
+    /// `rows` distinguishable texts.
+    fn texts(rows: usize) -> Vec<String> {
+        (0..rows)
+            .map(|i| format!("chunk {i}, long enough to be embedded"))
+            .collect()
+    }
+
     fn options(rate: f64, limit: Option<usize>) -> super::Options {
         super::Options { rate, limit }
     }
 
     fn quiet() -> std::io::Sink {
         std::io::sink()
+    }
+
+    /// Arm the two knobs `backfill_cmd` refuses without, and point the config home at `home`.
+    ///
+    /// Only [`super::backfill_cmd`] (not [`super::backfill`]) reads the process environment. The
+    /// exit-code tests drive [`super::run_with`] instead, precisely so they are independent of it —
+    /// but a test that ever reaches the command must arm the tier and the embedder first.
+    #[allow(dead_code)]
+    fn arm(home: &std::path::Path) {
+        // SAFETY: test setup; `set_var` is `unsafe` from the 2024 edition on.
+        unsafe {
+            std::env::set_var("JACK_TRANSCRIPT_DENSE", "1");
+            std::env::set_var("JACK_EMBED_URL", "http://embed.test/v1/embeddings");
+            std::env::set_var("JACK_EMBED_MODEL", "m");
+            std::env::set_var("JACK_CONFIG_DIR", home);
+        }
     }
 
     fn cursor(store: &DynmemStore) -> usize {
@@ -479,6 +672,127 @@ mod tests {
         assert_eq!(
             progress.vectors, progress.chunks,
             "every row ends dense and none is duplicated"
+        );
+    }
+
+    /// A failed batch prints the CAUSE, not just "the embedder failed" (#810, defect 2).
+    ///
+    /// Induced with a real write failure — the store file is moved out and a directory stood in its
+    /// place, so every `set_vector` gets `EISDIR` — rather than a bad status. Since #810 a failing
+    /// ENDPOINT halves down to a single row and comes back `Poisoned` (a skip, exit 0), so `Failed`
+    /// and exit 1 are only reachable when a batch cannot be LANDED. The text carries a quote so the
+    /// row stays readable resident and only the write fails.
+    #[test]
+    fn a_failed_batch_prints_its_cause_and_exits_one() {
+        let counter = counting();
+        let rows = vec![
+            "a \"chunk\" long enough to be a real row".to_string(),
+            "another \"chunk\" long enough too".to_string(),
+        ];
+        let home = seeded_texts("failed", &rows);
+        let store = store_over(&home, stub_dense(&counter));
+        let file = home.join("dynmem/chunks.jsonl");
+        let _saved = std::fs::read(&file).expect("read the store file");
+        std::fs::remove_file(&file).expect("unlink the store file");
+        std::fs::create_dir(&file).expect("stand a directory in its place");
+
+        // Exit FIRST: the write failure is one-way in this scratch store, and the exit path is the
+        // half of the requirement a message assertion alone would miss.
+        assert_eq!(
+            super::run_with(&store, &options(1000.0, None), &mut quiet()),
+            ExitCode::from(1),
+        );
+
+        let Err(message) = super::backfill(&store, &options(1000.0, None), &mut quiet()) else {
+            panic!("a failed write is a failure, not a succession of poisons");
+        };
+        println!("{message}");
+        assert!(
+            message.contains("could not be written"),
+            "the cause must reach the operator, not be replaced by prose: {message:?}"
+        );
+        assert!(
+            !message.contains("the embedder failed"),
+            "the old bare wording must be gone: {message:?}"
+        );
+        assert!(
+            message.contains("cursor unmoved at row 0"),
+            "the resume point must stay on the line: {message:?}"
+        );
+        assert!(
+            message.contains("row(s) covered before the failure"),
+            "the rows covered so far must stay on the line: {message:?}"
+        );
+    }
+
+    /// A row that fails even ALONE is skipped AND counted, and the run continues past it (#810,
+    /// defect 3: one row blocked 1 643 behind it forever).
+    ///
+    /// The batch walk is: 5 rows fails, halves to 2 and lands the two rows ahead; the next batch
+    /// [poison, …] halves to the poison alone, which fails and is stepped over; the rows behind it
+    /// then land in the same run. Without the skip the cursor would stop at row 2 forever.
+    #[test]
+    fn a_poisoned_row_is_skipped_counted_and_the_run_continues() {
+        let mut rows = texts(5);
+        // The poisoned one sits in the middle; the rows behind it are what used to wedge.
+        rows[2] = "the poisoned chunk".to_string();
+        let transport = Poisons::new(&rows[2]);
+        let home = seeded_texts("poison", &rows);
+        let store = store_over(&home, serve(Arc::new(transport) as Arc<_>));
+
+        let mut out = Vec::new();
+        let summary = super::backfill(&store, &options(1000.0, None), &mut out)
+            .expect("a poisoned row is progress, not a stop");
+        let printed = String::from_utf8_lossy(&out);
+        println!("{printed}");
+
+        assert_eq!(summary.poisoned, 1, "exactly the one bad row is skipped");
+        assert_eq!(summary.covered, 4, "every other row is covered");
+        assert_eq!(cursor(&store), 5, "the drain reaches the end of the store");
+        assert_eq!(
+            store.backfill_progress().vectors,
+            4,
+            "only the poisoned row is still sparse"
+        );
+        assert!(
+            printed.contains("row at cursor 2 skipped as poisoned"),
+            "the note names the row at the cursor it sat at, so it can be found again: {printed:?}"
+        );
+        assert!(
+            printed.contains("cause: the endpoint answered 500 on this row"),
+            "the skip carries the cause too: {printed:?}"
+        );
+        // The rows BEHIND the poison were covered after it: the wedge is what this asserts past.
+        assert!(
+            printed.contains("4/5 row(s) covered"),
+            "the drain continued past the poisoned row: {printed:?}"
+        );
+    }
+
+    /// A drain that skipped a row still exits 0, and the skip is on the final line, not buried.
+    #[test]
+    fn a_summary_with_a_skip_is_a_success_that_names_the_skip() {
+        let mut rows = texts(4);
+        rows[1] = "the poisoned chunk".to_string();
+        let transport = Poisons::new(&rows[1]);
+        let home = seeded_texts("poison-exit", &rows);
+        let store = store_over(&home, serve(Arc::new(transport) as Arc<_>));
+
+        let mut out = Vec::new();
+        assert_eq!(
+            super::run_with(&store, &options(1000.0, None), &mut out),
+            ExitCode::SUCCESS,
+            "a drain that covered everything else is a success, skips included"
+        );
+        let finished = String::from_utf8_lossy(&out);
+        println!("{finished}");
+        assert!(
+            finished.contains("1 row(s) skipped as poisoned"),
+            "the final line counts the skip rather than burying it: {finished:?}"
+        );
+        assert!(
+            finished.contains("done — 3 row(s) covered this run"),
+            "the covered total is still stated plainly: {finished:?}"
         );
     }
 }
