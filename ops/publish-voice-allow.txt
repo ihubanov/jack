@@ -102,6 +102,8 @@ crates/jack-cli/tests/tui_pty.rs	        .join(".claude")	Test fixture (#757): t
 crates/jack-cli/src/takeover/ident.rs	pub const SOURCE_ROOT_KEYS: &[&str] = &["CLAUDE_CONFIG_DIR"];	The importer's source-root env override (spec §2), resolved through `jack_config::env_first_set`; a captured identifier so the #558 surface carries it exactly once.
 crates/jack-cli/src/sampling_host.rs	        let provider = Arc::new(jack_provider::AnthropicWire::with_transport(	Test (#561): constructs the `AnthropicWire` adapter to drive a sampling call through the real Messages-API wire path — the wire identifier, not prose (ruling 2)
 crates/jack-dynmem/src/judge_provider.rs	const MESSAGES_API_HOST: &str = "anthropic.com";	The Messages API hostname the provision classifier matches on — a class-4 wire identifier (ruling 2), the same string the egress denylist blocks. Not prose.
+crates/jack-dynmem/src/judge_provider.rs	            "https://api.anthropic.com/v1",	Test (#802): the Messages API base URL a probe fixture reports, so `classify_provision` resolves the `MessagesApi` shape whose `thinking_off_body` is empty — the wire host, not prose (ruling 2), the same reason as the `MESSAGES_API_HOST` row above
+crates/jack-dynmem/src/judge_child.rs	            "https://api.anthropic.com/v1",	Test (#802): the same URLs base as the row above, through `child_env`, proving the flag-off gate stays inert for the `MessagesApi` shape — the wire host, not prose (ruling 2)
 
 # ---------------------------------------------------------------------------------------------
 # crates/jack-cli/tests/plugins_741.rs - the #741 plugin-root fixture: the same class as the

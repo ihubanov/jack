@@ -326,7 +326,7 @@ pub fn managed_config_write_reason(path: &Path, err: &std::io::Error) -> String 
 /// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
 /// managed config names no endpoint/key — after it removes the agent's own provider-discovery
 /// names (#455), so Hunch's own names are the only environment surface left.
-const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
+pub(crate) const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
 
 // ---------------------------------------------------------------------------------------------
@@ -485,10 +485,15 @@ pub(crate) const HUNCH_BACKEND_MODEL_ENV: &str = "HUNCH_BACKEND_MODEL";
 /// applies it.
 ///
 /// Pure and returned whole (rather than handed to a `Command` directly) so the **flag-off ⇒
-/// byte-identical** property is a testable comparison and not an inference: with
-/// `JACK_JUDGE_PROVIDER_AUTO` off, this is exactly [`inherited_backend_env`] and nothing else, and
-/// `the_provider_selection_adds_nothing_when_the_flag_is_off` asserts that vector is identical to
-/// the pre-#562 one.
+/// byte-identical** property is a testable comparison and not an inference: unless the backend is
+/// known to reason, a flag-off session's vector is exactly [`inherited_backend_env`] and nothing
+/// else.
+///
+/// #802 narrows that property deliberately. The thinking-off fragment is no longer tied to the
+/// provider-auto flag: on a backend known to reason, a verdict-shaped call spends its whole
+/// `max_tokens` thinking and returns empty content whether or not the flag is on, so the switch has
+/// to reach the child either way. The flag-off remainder is therefore "the #511 vector, plus the
+/// off-switch on a reasoning backend, and nothing else".
 ///
 /// `HUNCH_MODE` is scrubbed by the caller and is deliberately absent here: it is Hunch's own
 /// judging mode, which the managed config governs (#454). The `HUNCH_*` fragments this adds are
@@ -496,11 +501,24 @@ pub(crate) const HUNCH_BACKEND_MODEL_ENV: &str = "HUNCH_BACKEND_MODEL";
 fn child_env(
     get: impl Fn(&str) -> Option<String>,
     choice: &crate::judge_provider::ProviderChoice,
+    model: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     let mut env = inherited_backend_env(&get);
-    // Flag off (or nothing measured) is inert: no fragment, so the vector above is the whole of it.
     if let Some(plan) = choice.plan() {
+        // A plan already carries its own decision's fragments, thinking-off included
+        // ([`crate::judge_provider::plan_for`]), so the plan-less fallback below must not repeat it.
         env.extend(plan.env.iter().cloned());
+        return env;
+    }
+    // No plan: the flag is off, nothing was measured, or row (e) turned Hunch off. The off-switch
+    // is still owed to a reasoning backend in every one of those cases. The model is the one the
+    // spawn is about to write into the managed config, so the gate reads the name the child runs.
+    if let Some(fragment) = crate::judge_provider::thinking_off_fragment_from_env(&get, model) {
+        // The deployment's own `HUNCH_EXTRA_BODY` is inherited, not in this vector, so ask for it
+        // separately rather than shadowing a deliberate value with ours.
+        if !env.iter().any(|(name, _)| *name == fragment.0) {
+            env.push(fragment);
+        }
     }
     env
 }
@@ -1014,14 +1032,16 @@ impl LibraryTransport {
         //
         // #562 piece B: with `JACK_JUDGE_PROVIDER_AUTO` on, the same vector gains Hunch's provider
         // fragments (`HUNCH_CONSTRAINED` / `_MAX_TOP_LOGPROPS` / `_EXTRA_BODY` / `_CHAT_URL`).
-        // Off, it is exactly the #511 vector — see [`child_env`].
+        // #802: the thinking-off fragment is the exception — a backend known to reason gets it with
+        // the flag on OR off, because a one-token verdict spends its whole budget thinking either
+        // way. Everywhere else a flag-off vector is still exactly the #511 one — see [`child_env`].
         // #562 piece B: the selection is resolved once per transport and cached in a `OnceLock`, so
         // the spawn reads the same decision the gate was sized from — the env and the admission
         // bound can never disagree. A flag-off selection emits no line at all, so a flag-off
         // session's debug file is byte-identical too.
         let selection = self.resolved();
         emit_provider_line(self.debug_sink.as_deref(), selection);
-        for (name, value) in child_env(|key| std::env::var(key).ok(), selection) {
+        for (name, value) in child_env(|key| std::env::var(key).ok(), selection, model) {
             command.env(name, value);
         }
         // #562 row (e): the selection can turn Hunch OFF. That is a clean, visible failure of the
@@ -2199,10 +2219,14 @@ done"#
         );
     }
 
-    /// #562 piece B, the load-bearing property: with `JACK_JUDGE_PROVIDER_AUTO` **off** the
-    /// child's environment vector is exactly the #511 one — no fragment, nothing extra — so the
-    /// spawn is byte-identical. With the flag on *and* a measured probe, the fragments appear; with
-    /// the flag on and no measurement, the inert state still adds nothing.
+    /// #562 piece B, the load-bearing property as #802 narrowed it: with `JACK_JUDGE_PROVIDER_AUTO`
+    /// **off** on a backend that is not known to reason, the child's environment vector is exactly
+    /// the #511 one — no fragment, nothing extra. With the flag on *and* a measured probe, the
+    /// fragments appear; with the flag on and no measurement, the inert state still adds nothing.
+    ///
+    /// The exception #802 introduced is asserted separately
+    /// ([`a_flag_off_reasoning_backend_still_gets_the_off_switch`]): a reasoning backend takes the
+    /// off-switch whether or not the flag is on, so "flag off ⇒ nothing" alone would now be a lie.
     #[test]
     fn the_provider_selection_adds_nothing_when_the_flag_is_off() {
         use crate::judge_provider::{choose_provider, ChatUrlShape, ProviderProbe, Provision};
@@ -2244,14 +2268,14 @@ done"#
         let reference = inherited_backend_env(env_from(&fresh));
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
         assert_eq!(
-            child_env(env_from(&fresh), &disabled),
+            child_env(env_from(&fresh), &disabled, None),
             reference,
             "flag off must leave the environment vector byte-identical (#562)"
         );
 
         // Nothing measured is likewise inert: a mode decided from ignorance would pick `sample`.
         let unmeasured = choose_provider(Provision::OpenRouter, None);
-        assert_eq!(child_env(env_from(&fresh), &unmeasured), reference);
+        assert_eq!(child_env(env_from(&fresh), &unmeasured, None), reference);
 
         // Flag on with a measured OpenRouter probe: row (c) — constraint ignored but logprobs
         // arrive — so the fragments (`constrained=false`, the require_parameters/reasoning-off body)
@@ -2263,7 +2287,7 @@ done"#
                 constraint_honoured: false,
             }),
         );
-        let with_fragments = child_env(get, &measured);
+        let with_fragments = child_env(get, &measured, None);
         assert!(
             with_fragments.len() > reference.len(),
             "row (c) must add its fragments: {with_fragments:?}"
@@ -2284,6 +2308,98 @@ done"#
         assert!(
             with_fragments.iter().all(|(name, _)| *name != "HUNCH_MODE"),
             "the provider selection never sets Hunch's judging mode (#454)"
+        );
+    }
+
+    /// #802: with the flag off, a reasoning backend still gets the off-switch — the defect this
+    /// closes is a one-token verdict spending its whole budget thinking and returning EMPTY content,
+    /// which is just as true with the flag off as on.
+    #[test]
+    fn a_flag_off_reasoning_backend_still_gets_the_off_switch() {
+        let env_pairs = [
+            ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+            ("JACK_API_KEY", "sk-local"),
+            ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+        ];
+        let disabled = crate::judge_provider::ProviderChoice::Disabled;
+        let env = child_env(env_from(&env_pairs), &disabled, None);
+
+        let body = env
+            .iter()
+            .find(|(name, _)| *name == "HUNCH_EXTRA_BODY")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            body,
+            Some(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#),
+            "the measured off-switch reaches the child on a reasoning backend: {env:?}"
+        );
+        // It is added, not swapped in: the #511 names must all still be there.
+        for (name, value) in inherited_backend_env(env_from(&env_pairs)) {
+            assert!(
+                env.iter().any(|(n, v)| *n == name && *v == value),
+                "the #511 mapping {name}={value} survives the off-switch"
+            );
+        }
+        // And nothing else from the flag's own vocabulary appears.
+        assert!(
+            env.iter()
+                .all(|(name, _)| *name != "HUNCH_CONSTRAINED" && *name != "HUNCH_CHAT_URL"),
+            "the flag-off vector is the off-switch, not the decision table: {env:?}"
+        );
+    }
+
+    /// #802: with the flag off and a backend that is NOT known to reason, the vector is exactly
+    /// today's — the fallback must not touch an ordinary local model.
+    #[test]
+    fn an_unknown_flag_off_backend_is_unchanged() {
+        let env_pairs = [
+            ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+            ("JACK_API_KEY", "sk-local"),
+            ("JACK_JUDGE_MODEL", "llama-3.3-70b"),
+        ];
+        let disabled = crate::judge_provider::ProviderChoice::Disabled;
+        assert_eq!(
+            child_env(env_from(&env_pairs), &disabled, None),
+            inherited_backend_env(env_from(&env_pairs)),
+            "an ordinary model keeps today's vector byte-for-byte"
+        );
+    }
+
+    /// #802: the off-switch is inert for shapes with no chat template — Gemini and the Messages API
+    /// carry an empty body, so a reasoning model there must not gain one.
+    #[test]
+    fn a_flag_off_gemini_or_messages_backend_gets_no_off_switch() {
+        let disabled = crate::judge_provider::ProviderChoice::Disabled;
+        for base in [
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://api.anthropic.com/v1",
+        ] {
+            let env_pairs = [
+                ("JACK_BASE_URL", base),
+                ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+            ];
+            let env = child_env(env_from(&env_pairs), &disabled, None);
+            assert!(
+                env.iter().all(|(name, _)| *name != "HUNCH_EXTRA_BODY"),
+                "{base} has no chat template, so no fragment: {env:?}"
+            );
+        }
+    }
+
+    /// #679: the deployment's own inherited `HUNCH_EXTRA_BODY` is never shadowed — the fallback
+    /// adds one only when there is none.
+    #[test]
+    fn an_inherited_extra_body_survives_the_fallback() {
+        let env_pairs = [
+            ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+            ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+            ("HUNCH_EXTRA_BODY", r#"{"top_k":5}"#),
+        ];
+        let disabled = crate::judge_provider::ProviderChoice::Disabled;
+        let env = child_env(env_from(&env_pairs), &disabled, None);
+        assert!(
+            env.iter().all(|(name, _)| *name != "HUNCH_EXTRA_BODY"),
+            "the inherited value is applied by Command::env, so ours must not shadow it: {env:?}"
         );
     }
 
