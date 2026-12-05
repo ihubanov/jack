@@ -6075,34 +6075,67 @@ impl Agent {
             // already identified is the same silent-stop this issue is about, from the other side.
             if turn.blocks.is_empty() && !lost_streamed_call {
                 let cause = last_turn.empty_cause();
-                // **#804**: an empty reply to a VERIFY STEER ends the turn. The steer names goals the
-                // model is asked to prove; a model that answers nothing has already been told once
-                // (the steer itself is the instruction), so nudging it again is what produced 36
-                // `[empty-reply]` turns in one session — each one a full model call that could only
-                // repeat the steer it just failed to answer.
+                // **#804**: an empty reply to a VERIFY STEER ends the run as "could not verify"
+                // instead of being nudged again.
                 //
-                // The goals are not silently dropped: the refusal that issued the steer recorded them
-                // on the task ledger, so ending here reports them as "could not verify" rather than
-                // losing the fact that they were demanded and never proved.
-                if !empty_retried && is_verify_steer(&messages) {
+                // The steer already names the goals and tells the model to prove them, so the
+                // generic `[empty-reply]` nudge re-sends an instruction it just failed to answer —
+                // that is how one session spent 36 empty turns, each a whole model call repeating
+                // itself. The operator's own turn still gets its one nudge; only a harness steer
+                // skips it.
+                //
+                // Gated on the refusal budget being SPENT (`refusals >= budget`), not on the reply
+                // being empty alone. Two reasons, both load-bearing:
+                //
+                // * The evidence pre-check draws on its own larger budget and does not touch
+                //   `refusals`, so a run refused on evidence has plenty of correction turns left.
+                //   Ending on the first empty there would skip the criteria refusal that is the
+                //   whole point of #651 — its `an_invented_criterion_…` row depends on reaching it.
+                // * The judge/criteria arm DOES spend `refusals`, and once it is spent the run can
+                //   only repeat the same steer. That is the state the issue describes.
+                //
+                // The goals are not silently dropped: the refusal that issued the steer recorded
+                // them on the task ledger, so the ending reports them as "could not verify" rather
+                // than losing the fact that they were demanded and never proved.
+                let budget = self.config.verify.max_refusals.max(1);
+                if !empty_retried && refusals >= budget && is_verify_steer(&messages) {
                     jack_provider::debug::log(&format!(
-                        "empty-turn round={turns} stop_reason={} cause={cause} \
-                         action=end-verify-steer",
+                        "empty-turn round={turns} stop_reason={} cause={} \
+                         action=end-verify-steer refusals={refusals} of={budget}",
                         last_turn.stop_word(),
+                        last_turn.empty_cause(),
                     ));
-                    let summary = self.verify_ledger.lock_ok().unverified_summary();
-                    if let Some(summary) = summary {
-                        jack_provider::debug::log(&format!("done-check: cannot-verify {summary}"));
+                    let spent = {
+                        let ledger = self.verify_ledger.lock_ok();
+                        ledger
+                            .unverified_summary()
+                            .map(|summary| (ledger.task_key(), summary))
+                    };
+                    if let Some((task, summary)) = spent {
+                        jack_provider::debug::log(&format!(
+                            "done-check: task={task} cannot-verify {summary}"
+                        ));
                         if let Some(obs) = observer {
                             obs.notice(&format!("could not verify: {summary}"));
                         }
                     }
-                    let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+                    // **#647 (§A.3)**: this IS the spent path arriving one turn early, so it ends
+                    // the same way. On `EndTurn` the run would read as a clean finish, and every
+                    // consumer that treats a normal end as success — the #651 rows, a bench
+                    // result, the operator's pane — would call a refused run done. A child bound
+                    // still wins where it would have on the sibling `empty_capped` path.
+                    let gate_outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+                    let outcome = match (&child_bound, gate_outcome) {
+                        (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
+                        (_, TurnOutcome::EndTurn) => TurnOutcome::BudgetExhausted,
+                        (_, other) => other,
+                    };
                     return Ok(RunResult {
                         messages,
                         outcome,
                         turns,
-                        // Nothing closed the goals and the gate never passed the turn.
+                        // The gate refused every time it was allowed to and the model never
+                        // answered the last steer, so nothing closed the goals.
                         verified: false,
                         verified_reason: Some(
                             "the model answered the verify steer with an empty reply".to_string(),
