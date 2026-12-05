@@ -19160,3 +19160,121 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
     );
     sess.quit();
 }
+
+/// #790: a reply may not leave TWO empty rows behind it. The block's own trailing newlines are
+/// trimmed before layout, and the one remaining gap is a theme decision — the irc theme separates a
+/// reply with its `[hh:mm] <jack>` header and paints paragraph breaks as indent-only rows, so it
+/// takes none, while the default themes keep exactly one.
+///
+/// The same fix must not flatten a paragraph break INSIDE the block: the text here carries a real
+/// blank line between its two paragraphs, which has to survive as exactly one row. That is the half
+/// of the fix a plain `trim()` of every line would quietly break.
+///
+/// Driven for both themes from one served turn: the assistant text, then a `Bash` call, so the
+/// "next row" the gap is measured against is a real tool row rather than another prose row.
+#[test]
+fn gate153_a_reply_leaves_one_theme_spacer_and_keeps_its_inner_blank() {
+    let _serial = pty_lock();
+    const PARA_ONE: &str = "PARA_ONE_Q";
+    const PARA_TWO: &str = "PARA_TWO_W";
+
+    // (theme, rows the INNER paragraph break occupies, blank rows the gap after the reply may hold)
+    //
+    // The inner count differs because the two themes draw a paragraph break differently: dark keeps
+    // one empty gutter row, while irc's body rows are indent-only and its break is a run of blank
+    // indents — two of them. Either way it is exactly ONE break, and the loop below proves every
+    // row it occupies is empty rather than content.
+    for (theme, want_inner, want_gap) in [("dark", 1usize, 1usize), ("irc", 2usize, 0usize)] {
+        // Served PER LEG: `serve_turn_shape` hands the paragraphs to the FIRST connection and only
+        // the closing text to later ones, so a URL built once would leave the second theme with no
+        // paragraphs to measure at all.
+        let base = serve_turn_shape(
+            "PARA_ONE_Q\n\nPARA_TWO_W\n\n",
+            "call_790",
+            "Bash",
+            "{\"command\":\"echo GAP790\"}",
+            "FINAL_790",
+        );
+        let home = temp_home();
+        let sess = Session::start_full(
+            &base,
+            &home,
+            &[],
+            true,
+            &[("JACK_THEME", theme), ("USER", "zoe"), ("NO_COLOR", "")],
+            true,
+            None,
+        );
+        // The composer must be up before a turn can be submitted, and its lead differs by theme:
+        // irc draws `[zoe] > `, every other theme the `❯` chevron — so `composer_row_index`, which
+        // scans only for the chevron, cannot be used here.
+        await_or_block!(
+            sess.wait_until(|s| {
+                let g = s.grid_text();
+                g.contains("[zoe] > ") || g.contains('\u{276f}')
+            }),
+            "the composer never appeared under JACK_THEME={theme}; grid:\n{}",
+            sess.grid_text()
+        );
+        sess.send(b"hi");
+        std::thread::sleep(Duration::from_millis(80));
+        sess.send(b"\r"); // submit
+
+        // Under irc the composer is `[zoe] > `, not `❯`, so wait on the reply itself.
+        await_or_block!(
+            sess.wait_until(|s| s.grid_text().contains(PARA_TWO)),
+            "the second paragraph never rendered under JACK_THEME={theme}; grid:\n{}",
+            sess.grid_text()
+        );
+        // The tool row is the run's own collapsed badge, and it must be there before the gap is
+        // meaningful — otherwise the row after the reply is whatever painted next.
+        await_or_block!(
+            sess.wait_until(|s| s.grid_text().contains("echo GAP790")),
+            "the tool badge never rendered under JACK_THEME={theme}; grid:\n{}",
+            sess.grid_text()
+        );
+
+        let rows = sess.grid_rows();
+        let idx = |needle: &str| rows.iter().position(|r| r.contains(needle));
+        // An EMPTY transcript row still carries the pane's column-0 `│ ` gutter (#319), so
+        // `row_is_blank` — which trims the whole line — reads a perfectly empty row as content.
+        // Strip the gutter before deciding; a gutter-only row is exactly what "blank" means here.
+        let empty = |row: &String| row.trim().trim_start_matches('\u{2502}').trim().is_empty();
+
+        // 1. The paragraph break inside the block survives, and nothing but blank rows carries it.
+        let one = idx(PARA_ONE).expect("the first paragraph is not on screen");
+        let two = idx(PARA_TWO).expect("the second paragraph is not on screen");
+        assert_eq!(
+            two,
+            one + 1 + want_inner,
+            "the inner paragraph break must be exactly {want_inner} row(s) between the two \
+             paragraphs under JACK_THEME={theme}; grid:\n{}",
+            sess.grid_text()
+        );
+        for row in &rows[one + 1..two] {
+            assert!(
+                empty(row),
+                "the row between the paragraphs is not empty under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            );
+        }
+
+        // 2. The gap AFTER the block is the theme's own count — never the block's newlines PLUS a
+        //    spacer. `normalise_block_text` already dropped the trailing `\n\n`.
+        let gap = rows[two + 1..].iter().take_while(|r| empty(r)).count();
+        assert_eq!(
+            gap,
+            want_gap,
+            "a reply left {gap} empty row(s) before the next row under JACK_THEME={theme}, \
+             want {want_gap}; grid:\n{}",
+            sess.grid_text()
+        );
+        assert!(
+            rows.get(two + 1 + gap).is_some_and(|r| !empty(r)),
+            "the frame ended on the trailing blank instead of the next row under \
+             JACK_THEME={theme}; grid:\n{}",
+            sess.grid_text()
+        );
+        sess.quit();
+    }
+}
