@@ -276,7 +276,8 @@ fn backfill(store: &DynmemStore, options: &Options, out: &mut dyn Write) -> Resu
                 );
             }
             BatchOutcome::Failed { .. } => {
-                sent += 1;
+                // Nothing more is paced after a failure — the loop returns here — so `sent` is not
+                // advanced; the request itself is still counted in the summary's totals.
                 summary.requests += 1;
                 return Err(format!(
                     "transcript backfill: the embedder failed — {} row(s) covered before it, the \
