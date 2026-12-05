@@ -234,11 +234,17 @@ fn serve_gateway(input: &serde_json::Value, hold_ms: u64) -> (String, LeadLog) {
     (format!("http://{addr}"), leads)
 }
 
-/// A judge stub answering the watcher's three checks, counting the calls it served.
+/// A judge stub answering the watcher's three checks, counting the WATCHER's calls.
 ///
 /// `attention` is the only number that varies by test: above `UNSURE_HIGH` (0.85,
 /// `jack-dynmem/src/judge.rs:102`) `HunchWatchJudge` reads it as news, below it the window is
 /// ordinary progress. `failed` and `done` stay low so neither can outrank it.
+///
+/// **Only the watcher's calls are counted.** `JACK_JUDGE_URL` points every judge site at this one
+/// address, so the lead turn's own hunch judge also posts here — measured, not assumed: the silent
+/// arm counts 0 watcher calls but reached this stub 3 times, and counting socket accepts reported
+/// those as watcher spend. `livelock_768` hit and documented the same collision. The watcher's
+/// context is the discriminator: its body alone carries `new_output`, which no other site sends.
 fn serve_judge(attention: f64) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge stub");
     let addr = listener.local_addr().expect("judge stub addr");
@@ -249,8 +255,10 @@ fn serve_judge(attention: f64) -> (String, Arc<AtomicUsize>) {
             let Ok(mut sock) = stream else { break };
             let counter = Arc::clone(&counter);
             std::thread::spawn(move || {
-                let _ = read_full_request(&mut sock);
-                counter.fetch_add(1, Ordering::Relaxed);
+                let request = read_full_request(&mut sock);
+                if request.windows(11).any(|window| window == b"new_output\"") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 let body = format!(
                     "{{\"results\":{{\"failed\":{{\"p_yes\":0.02}},\"done\":{{\"p_yes\":0.02}},\
                      \"attention\":{{\"p_yes\":{attention}}}}}}}"
