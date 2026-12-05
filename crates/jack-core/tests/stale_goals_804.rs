@@ -349,3 +349,80 @@ async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
         "the goal was demanded and then never proved, which is the recorded fact"
     );
 }
+
+// --- row 3: a long, folded session still resets on a new ask ---------------------------------
+
+/// The issue's own third row, and the shape the operator actually hit: a **long folded session**.
+///
+/// Row 1 compresses that to three messages. This one is the real thing — many turns, a folded
+/// monitor digest carrying the harness's own `[monitor-digest "` header, and harness meta turns
+/// interleaved — so the row would still catch a regression that only appears once the transcript is
+/// big enough for the first ask to be far away and for folding to have happened.
+///
+/// The digest is load-bearing twice over: it is what a folded session really looks like, and it is
+/// the marker `user_words` cuts at, so the NEW ask is keyed on the operator's own words even though
+/// a digest is appended to it.
+const DIGEST_NEW_ASK: &str = "[monitor-digest \"watch the download\"] window elided to bound the \
+history (only the last 3 windows of this watch stay verbatim); the complete output is in \
+/home/sniffski/.jack/monitor/x/monitor-1.log";
+
+#[tokio::test]
+async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Bash", bash("df -h /var/tmp")))
+            .with_script(text_turn("61 GiB free on /var/tmp.")),
+    );
+    let deriver = Arc::new(NamingDeriver::default());
+    let recorder = Recorder::default();
+
+    // The session's day-one ask, its work, then a long tail of the same task — enough that the
+    // first turn is nowhere near the end.
+    let mut messages = vec![
+        user(OLD_TASK),
+        assistant("Decrypted; the password is in info.txt."),
+    ];
+    for i in 0..20 {
+        messages.push(user(&format!("step {i}: still on the archive")));
+        messages.push(assistant(&format!("step {i} done.")));
+    }
+    // A harness turn the model must not mistake for an ask, then the operator's NEW ask, whose text
+    // carries a folded digest the way a folded session does.
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "The turn continues: address this.".into(),
+        }],
+        is_meta: true,
+    });
+    messages.push(user(&format!("{NEW_ASK}\n\n{DIGEST_NEW_ASK}")));
+
+    let result = agent(provider.clone(), deriver.clone())
+        .run_with(messages, Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let asked = deriver.asked();
+    assert!(!asked.is_empty(), "the done-check derived goals");
+    // The prior meta turn and the digest must not be mistaken for the ask: the derivation is on the
+    // operator's own words.
+    assert!(
+        asked[0].starts_with(NEW_ASK),
+        "a long folded session still derives from the NEW ask, and cuts the digest: {asked:?}"
+    );
+    assert!(
+        !asked[0].contains("monitor-digest"),
+        "the folded digest is not part of the task: {asked:?}"
+    );
+
+    // And the goals are the new ask's, not the day-one task's, however long the tail was.
+    let steers = steers(&recorder);
+    assert_eq!(steers.len(), 1, "one bounded steer: {steers:?}");
+    assert!(
+        !steers[0].contains("gpg") && !steers[0].contains("info.txt"),
+        "20 turns of the old task later, its goals are still not re-demanded: {}",
+        steers[0]
+    );
+
+    let _ = result;
+}
