@@ -72,7 +72,10 @@
 //! on a body they had answered in time.
 
 use crate::reasoning::{Lesson, Similarity, JACK_LESSONS_PER_SET};
-use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
+use jack_config::{
+    env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS,
+    EMBED_URL_KEYS,
+};
 use jack_dynmem::embed::{cosine, decode_embeddings, EmbedConfig};
 use jack_graph::choice::LessonText;
 use jack_provider::check_inference;
@@ -627,6 +630,9 @@ pub fn config_with(get: impl Fn(&[&str]) -> Option<String>) -> Result<EmbedConfi
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty())
             .map(Secret::new),
+        // #811: the window, parsed by the same helper `jack-dynmem` uses so the two readers of this
+        // knob cannot disagree about what a usable value is.
+        max_tokens: jack_dynmem::embed::parse_max_tokens(&get),
     })
 }
 
@@ -1215,6 +1221,17 @@ mod tests {
         assert_eq!(resolved.url, "http://e/v1/embeddings");
         assert_eq!(resolved.model, "gte-Qwen2-1.5B-instruct");
         assert!(resolved.api_key.is_none(), "an empty key is no key");
+        // #811: unset is "learn it from the endpoint", and a real value is taken.
+        assert_eq!(resolved.max_tokens, None);
+
+        let pinned = config_with(|keys| match keys {
+            k if k == EMBED_URL_KEYS => Some("http://e/v1/embeddings".into()),
+            k if k == EMBED_MODEL_KEYS => Some("gte-Qwen2-1.5B-instruct".into()),
+            k if k == EMBED_MAX_TOKENS_KEYS => Some("4096".into()),
+            _ => None,
+        })
+        .expect("both required knobs are present");
+        assert_eq!(pinned.max_tokens, Some(4096));
     }
 
     /// A body served over a real socket is read by the live transport: this pins the framing

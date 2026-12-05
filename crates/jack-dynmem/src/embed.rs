@@ -60,6 +60,19 @@ pub fn embed_config() -> Option<EmbedConfig> {
     embed_config_with(env_first_set)
 }
 
+/// Read the window knob the one way it is read anywhere (#811): unparsable, zero or absurd all mean
+/// "unset", so the window is then learned from the endpoint rather than guessed, and a junk value
+/// cannot cut every chunk to nothing.
+///
+/// Shared rather than copied because `jack-core`'s lesson path resolves an [`EmbedConfig`] of its
+/// own, and two inline parses would be free to disagree about what a usable window is.
+#[must_use]
+pub fn parse_max_tokens(get: impl Fn(&[&str]) -> Option<String>) -> Option<usize> {
+    get(EMBED_MAX_TOKENS_KEYS)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+}
+
 /// Resolve the config through a caller-supplied key getter — the pure, testable core of
 /// [`embed_config`] (same shape as [`jack_config::first_set`]). `None` unless **both** keys resolve.
 pub fn embed_config_with(get: impl Fn(&[&str]) -> Option<String>) -> Option<EmbedConfig> {
@@ -69,11 +82,9 @@ pub fn embed_config_with(get: impl Fn(&[&str]) -> Option<String>) -> Option<Embe
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
         .map(Secret::new);
-    // #811: unparsable, zero or absurd is "unset" — the window is then learned from the endpoint
-    // rather than guessed, and a junk value must not cut every chunk to nothing.
-    let max_tokens = get(EMBED_MAX_TOKENS_KEYS)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0);
+    // #811: one parse for the window, shared with `jack-core`'s lesson path so the two cannot
+    // disagree about what a usable value is.
+    let max_tokens = parse_max_tokens(&get);
     Some(EmbedConfig {
         url,
         model,
