@@ -37,6 +37,75 @@ fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The root every socket path here hangs off, rather than `$TMPDIR`.
+///
+/// `scratch()` is fine for directories and wrong for the path a `bind()` sees: its name carries the
+/// pid, a counter and a nanosecond clock, and it sits under whatever `TMPDIR` the runner set —
+/// `/tmp/jack-1000/s/7d91c0ab` in this session, `/var/folders/…` on macOS. Add `stream.sock` and a
+/// `UnixListener::bind` crosses `sun_path` (108 bytes on Linux, 104 on macOS, the NUL included) and
+/// panics with `path must be shorter than SUN_LEN`. That is a harness failure, not a product one,
+/// and it reds `feature-live-transport` while every short-named test stays green.
+const SHORT_TMP: &str = "/tmp";
+
+/// The socket's file name, split out so [`the_socket_path_fits_the_sun_path_budget`] measures the
+/// real format instead of a copy of it. Keep it short.
+fn sock_name(name: &str, pid: u32, seq: u64) -> String {
+    format!("j{name}-{pid}-{seq}.sock")
+}
+
+/// The root a socket path hangs off: [`SHORT_TMP`] on unix, where the budget applies, and the
+/// system temp dir elsewhere, where there is no `sun_path` for a long root to overrun.
+fn sock_root() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        std::path::PathBuf::from(SHORT_TMP)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// A unix socket path with headroom under `sun_path`, on the shortest root there is.
+///
+/// The counter is process-wide (as in [`scratch`]) so two ports in one test binary never share a
+/// path. The caller removes it — a socket is a file, not a directory.
+fn sock_path(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    sock_root().join(sock_name(name, std::process::id(), seq))
+}
+
+/// The regression guard for [`sock_path`].
+///
+/// Measured against the SHORTER of the two unix budgets (macOS `sun_path` is 104, and `bind` rejects
+/// a path of `sun_path.len()` bytes or more) with the worst plausible numbers, so it does not
+/// quietly pass on today's argv. It also pins the root: the whole point is that a long `TMPDIR`
+/// cannot reach the socket, which pinning this host's `temp_dir()` would not catch. Unscoped, since
+/// the measurement is a pure string check.
+#[test]
+fn the_socket_path_fits_the_sun_path_budget() {
+    const SUN_PATH: usize = 104;
+    for name in ["herdr-sock", "herdr-dead-sock"] {
+        let path = std::path::Path::new(SHORT_TMP).join(sock_name(name, u32::MAX, u64::MAX));
+        let len = path.to_string_lossy().len();
+        assert!(
+            len < SUN_PATH,
+            "a socket path must stay under the {SUN_PATH}-byte sun_path limit, but `{name}` makes \
+             it {len} bytes: {}",
+            path.display()
+        );
+    }
+    let root = sock_root();
+    let sock = sock_path("herdr-sock");
+    assert_eq!(
+        sock.parent(),
+        Some(root.as_path()),
+        "a socket must not hang off `$TMPDIR` on unix, which is what overruns the limit"
+    );
+}
+
 /// `scratch` hands out a distinct directory per call even when many tests ask at once (#715).
 ///
 /// This is the regression guard for the collision above, written so it has teeth on the machine
@@ -1866,8 +1935,7 @@ fn herdr_register_dry_run_is_one_call_with_the_observed_scheme_b_tokens_178() {
 fn herdr_register_dry_run_merges_both_schemes_into_one_call_178() {
     // With a live socket, the SAME call carries scheme A too — the merged token map
     // (pane-registration.md:22, one report_metadata operation).
-    let dir = scratch("herdr-sock");
-    let sock = dir.join("stream.sock");
+    let sock = sock_path("herdr-sock");
     let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
     let sock_arg = sock.to_str().unwrap();
     let (code, stdout, stderr) = run(&[
@@ -1906,15 +1974,14 @@ fn herdr_register_dry_run_merges_both_schemes_into_one_call_178() {
     assert!(stdout.contains("attr_fmt=json1"), "{stdout}");
     assert!(stdout.contains("pane_session=pane-1"), "{stdout}");
     drop(listener);
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_file(&sock).ok();
 }
 
 #[test]
 fn herdr_register_refuses_a_path_that_is_not_a_socket_178() {
     // The token is the contract (pane-protocol.md:241-242): advertising a path that is not an
     // existing socket would send herdr-web into a failed connect instead of its terminal fallback.
-    let dir = scratch("herdr-dead-sock");
-    let not_a_socket = dir.join("plain");
+    let not_a_socket = sock_path("herdr-dead-sock");
     std::fs::write(&not_a_socket, b"").unwrap();
     let (code, stdout, stderr) = run(&[
         "herdr",
@@ -1931,6 +1998,7 @@ fn herdr_register_refuses_a_path_that_is_not_a_socket_178() {
         stderr.contains("refusing to advertise `stream_sock`"),
         "{stderr:?}"
     );
+    std::fs::remove_file(&not_a_socket).ok();
 }
 
 #[test]

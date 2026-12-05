@@ -205,8 +205,14 @@ if [ -z "$VERSION" ]; then
         # labelled `0.2.0` is the exact defect #700 exists to remove. Say why, and fail.
         echo "release: FATAL: cannot derive the version — no reachable 'vX.Y.0' tag (#700)." >&2
         echo "release: 'git describe --tags --match v*.*.0 --long' found nothing." >&2
-        echo "release: fetch the tags AND the full history (GIT_DEPTH=0), then retry. Refusing to" >&2
-        echo "release: fall back to the workspace literal — that is how every build became 0.2.0." >&2
+        echo "release: THIS is a checkout problem, not a code problem: the clone has no tags, no" >&2
+        echo "release: history, or both. On GitHub Actions set BOTH checkout inputs on the job's" >&2
+        echo "release: actions/checkout step — 'fetch-depth: 0' for the history and 'fetch-tags: true'" >&2
+        echo "release: for the tags. Neither alone is enough: tags on a still-shallow clone make the" >&2
+        echo "release: PATCH count answer a plausible wrong number, exit 0, and stay silently wrong." >&2
+        echo "release: Elsewhere, unshallow and fetch tags by hand; 'GIT_DEPTH=0' alone is a GitLab" >&2
+        echo "release: variable and does nothing on GitHub. Refusing to fall back to the workspace" >&2
+        echo "release: literal — that is how every build became 0.2.0." >&2
         exit 1
     else
         VERSION="v$(workspace_version)-g$(git_short_sha)"

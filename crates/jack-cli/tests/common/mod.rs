@@ -40,8 +40,19 @@ pub fn write_executable(path: &Path, body: &str) -> PathBuf {
 
 /// Python source that makes a stand-in exit when the TEST that owns it is gone (#366).
 ///
-/// The anchor is the pid of THIS process — the integration test binary that calls
-/// [`write_executable`] — baked into the script text at install time. It cannot be `os.getppid()`:
+/// The anchor is the pid AND the `ps -o lstart=` start time of THIS process — the integration test
+/// binary that calls [`write_executable`] — baked into the script text at install time. The start
+/// time is what makes the pid an identity: `kill(pid, 0)` succeeds for ANY process holding that
+/// number, so on a busy runner a recycled pid makes the reaper watch a stranger forever and never
+/// fire. Measured at pipeline 12838 job 325313 (main, `4584bf62`): the census reported two
+/// `jack261-` stand-ins SURVIVED that had started 2 s after the wipe binary was already gone and
+/// were still alive 10 s later — with a bare-pid anchor nothing could tell that from a live test.
+///
+/// The anchor can also be dead before the stand-in exists (a detached node started by a `jack`
+/// whose owning test has already exited), so ownership is re-checked before the first sleep rather
+/// than after it, and an anchor that is already gone kills the stand-in at once.
+///
+/// It cannot be `os.getppid()`:
 /// most stand-ins are spawned by `jack` (`crates/jack-cli/src/sage_node.rs`, `spawn_command`), not
 /// by the test, so their immediate parent is jack. Watching that would kill the node when JACK
 /// exits, which is precisely what #218's attacher lease and #260 forbid:
@@ -49,33 +60,77 @@ pub fn write_executable(path: &Path, body: &str) -> PathBuf {
 /// A pid is also used rather than an inherited env var because every spawn here calls
 /// `env_clear()`, so an exported variable would never reach the stand-in.
 ///
+/// `getppid() <= 1` is NOT a disarm condition. It was one — "parented to launchd means no owning
+/// test" — but the ppid is a one-time read, and a stand-in reparented before it arms was therefore
+/// unreapable while the census still (rightly) counts it as this-job's. The pair check answers the
+/// same question continuously and correctly: pid `1` is not the anchor, an anchor that is gone is
+/// gone whoever the parent is.
+///
 /// The reaper is armed on macOS ONLY. That is also the platform without `PR_SET_PDEATHSIG`, so a
 /// stdlib-only poll loop is the one mechanism available there. Linux is skipped outright even
 /// though `PR_SET_PDEATHSIG` exists there: the `census` job in `.gitlab-ci.yml` runs these same
 /// four binaries and measures what the Linux bars depend on, so a reaper firing there would
-/// silently change the measurement. A stand-in started parented to pid 1 (the CI verifier
-/// relaunched by launchd) has no owning test and must not kill itself.
+/// silently change the measurement.
 ///
 /// Nothing here touches `sage/jack-node.json`: the reaper only kills this process. The sentinel
 /// may already exist before a stand-in starts and may linger after a kill, exactly as before.
 ///
 /// Only shebang-python stand-ins are touched; anything else is installed byte for byte.
 pub fn with_test_reaper(body: &str) -> String {
+    with_test_reaper_for(body, std::process::id(), &self_start_time())
+}
+
+/// [`with_test_reaper`] with the anchor named explicitly, so a test can point it at a process that
+/// is provably not itself — an already-dead one, or a recycled number (#366).
+pub fn with_test_reaper_for(body: &str, pid: u32, start: &str) -> String {
     if !body.starts_with("#!/usr/bin/env python3") {
         return body.to_string();
     }
     let split = body.find('\n').map_or(0, |i| i + 1);
     let (shebang, rest) = body.split_at(split);
-    let reaper = TEST_REAPER.replace(TEST_PID_PLACEHOLDER, &std::process::id().to_string());
+    let reaper = TEST_REAPER
+        .replace(TEST_PID_PLACEHOLDER, &pid.to_string())
+        .replace(
+            TEST_START_PLACEHOLDER,
+            &start.replace('\\', "/").replace('"', "'"),
+        );
     format!("{shebang}{reaper}{rest}")
+}
+
+/// This process's `ps -o lstart=` string, whitespace-normalised; empty where nothing can answer.
+///
+/// Only darwin arms the reaper, so only darwin pays for the `ps`. An empty answer degrades the
+/// reaper to the old bare-pid check rather than disarming it — a `ps` that cannot speak must not
+/// turn a leak into a green.
+#[cfg(target_os = "macos")]
+fn self_start_time() -> String {
+    let out = Command::new("ps")
+        .args(["-o", "lstart=", "-p"])
+        .arg(std::process::id().to_string())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn self_start_time() -> String {
+    String::new()
 }
 
 /// Replaced with the installing process's pid; kept as a token so the literal script stays readable.
 const TEST_PID_PLACEHOLDER: &str = "@@JACK_TEST_PID@@";
 
+/// Replaced with the installing process's start time — the other half of the anchor (#366).
+const TEST_START_PLACEHOLDER: &str = "@@JACK_TEST_START@@";
+
 /// The reaper body spliced in by [`with_test_reaper`]. Stdlib only: the runner has plain `python3`.
 const TEST_REAPER: &str = r#"# --- #366: die with the test that owns this stand-in -------------------------
-import os, platform, signal, threading, time
+import os, platform, signal, subprocess, threading, time
 
 def _jack_test_reaper():
     # Never arm on Linux. The `census` job runs these same binaries and measures what the Linux
@@ -83,22 +138,44 @@ def _jack_test_reaper():
     # PR_SET_PDEATHSIG, so this poll loop is the only portable stand-in for it.
     if platform.system() != "Darwin":
         return
-    # Parented to launchd (pid 1): the CI runner starts the verifier this way and there is no
-    # owning test to follow, so killing ourselves here would be wrong.
-    if os.getppid() <= 1:
-        return
     anchor = @@JACK_TEST_PID@@
     if anchor <= 1:
         return
+    # The start time makes the pid an IDENTITY: a bare `kill(pid, 0)` also succeeds for whatever
+    # process got the number recycled to, which is how a stand-in came to outlive its test and
+    # never be reaped (job 325313). Empty when `ps` could not be asked at spawn; then the check
+    # degrades to the pid alone rather than disarming.
+    anchor_start = "@@JACK_TEST_START@@"
+
+    def _owns_anchor():
+        """Is the anchor still the test binary, and still alive?"""
+        try:
+            os.kill(anchor, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        if not anchor_start:
+            return True
+        try:
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(anchor)],
+                                 capture_output=True, timeout=5).stdout
+        except Exception:
+            return True  # a `ps` hiccup must not look like the test exiting
+        seen = " ".join(out.decode("utf-8", "replace").split())
+        return not seen or seen == anchor_start
+
     def _watch():
-        while True:
-            time.sleep(0.5)
-            try:
-                os.kill(anchor, 0)
-            except ProcessLookupError:
-                os.kill(os.getpid(), signal.SIGKILL)
-            except PermissionError:
-                pass
+        while _owns_anchor():
+            # Slower than the bare-pid loop was: every pass now forks a `ps`, and dozens of
+            # stand-ins poll at once. A second of slack costs the census nothing (its first
+            # sample is at `t+0`, and it reports the age of anything it finds either way).
+            time.sleep(1.0)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    # Checked BEFORE the first sleep: a stand-in can be started by a jack whose owning test has
+    # already exited, and waiting half a second first would leave it visible to the very census
+    # sample this exists for.
     threading.Thread(target=_watch, daemon=True).start()
 
 _jack_test_reaper()

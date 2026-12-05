@@ -108,9 +108,15 @@ fn main() {
         // literal, and the issue's rule is that this must not happen QUIETLY: the same binary would
         // call itself `0.2.0` forever. The release path refuses outright (scripts/release.sh under
         // JACK_REQUIRE_DERIVED_VERSION); a plain `cargo build` cannot refuse, so it says so.
+        //
+        // The remedy names the CHECKOUT INPUTS, not `GIT_DEPTH`: that is a GitLab variable and
+        // GitHub Actions never reads it, so telling a CI operator to set it alone changes nothing.
+        // `fetch-depth: 0` brings the history the PATCH count is taken from, `fetch-tags: true`
+        // the tag NAMES, and tags without the history are the silently-wrong case (#700).
         None => println!(
             "cargo:warning=jack: no reachable vX.Y.0 tag — this build reports the manifest \
-             version, not a derived one (#700). Fetch tags and history (GIT_DEPTH=0) to derive."
+             version, not a derived one (#700). On GitHub Actions set BOTH checkout inputs on \
+             the job's actions/checkout step: 'fetch-depth: 0' and 'fetch-tags: true'."
         ),
     }
 

@@ -5067,10 +5067,18 @@ test-macos-census:
         UNMEASURED=$((UNMEASURED+4))
       fi
       # #366 Done-when: this census must FAIL when a stand-in sage-gui survives the run. The reaper
-      # in `crates/jack-cli/tests/common/mod.rs` (TEST_REAPER) is a 0.5 s poll loop armed on darwin
-      # only, so a stand-in may legitimately outlive its test binary by up to one interval — hence a
-      # grace ladder rather than a single sample, which would flake red on a slow runner and, worse,
-      # flake green if the verdict were taken before the reaper had a chance to fire.
+      # in `crates/jack-cli/tests/common/mod.rs` (TEST_REAPER) polls on darwin only, so a stand-in
+      # may legitimately outlive its test binary by up to one interval — hence a grace ladder rather
+      # than a single sample, which would flake red on a slow runner and, worse, flake green if the
+      # verdict were taken before the reaper had a chance to fire.
+      #
+      # That interval is ONE SECOND as of #366's survivor fix, not the 0.5 s it was: the reaper now
+      # compares the anchor's `ps -o lstart=` against the value baked in at install time (a bare
+      # `kill(pid, 0)` also succeeds for a recycled pid), so a pass costs a `ps` fork and dozens of
+      # stand-ins poll together. A slower pass needs a LONGER ladder for the same poll count, so the
+      # rungs go to 20 s: the 10 s this used to stop at was ~20 polls at 0.5 s, and one stand-in
+      # outlived exactly that sample on pipeline 47552374362. Widening the ladder does not weaken
+      # the verdict — it still requires zero survivors — it only stops the red being poll-phase.
       # macOS has no /proc and no `pgrep -a`, so `ps -axo` is the portable enumeration: `-x` is
       # required or a stand-in detached from any controlling terminal is simply not listed, which
       # would make this check pass by measuring nothing. The four `jackNNN-` prefixes are the
@@ -5114,7 +5122,7 @@ test-macos-census:
       }
       SURVIVORS=0
       found=''
-      for grace in 0 2 4 6 8 10; do
+      for grace in 0 2 4 6 8 10 12 14 16 18 20; do
         [ "$grace" -eq 0 ] || sleep 2
         found=$(standins)
         SURVIVORS=$(printf '%s\n' "$found" | grep -cE '^(THIS-RUN|UNKNOWN) pid=' || true)
