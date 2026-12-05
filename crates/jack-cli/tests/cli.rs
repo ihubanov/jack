@@ -2286,14 +2286,27 @@ fn skills_lists_each_layer_and_marks_the_winning_copy_739() {
         "exactly one JSON copy names the layer that beat it: {json_text}"
     );
     // #796: the real file paths live on this form, which is what tells the operator WHERE a row is.
+    // The row path is the SKILL.md itself (`Row.path` is `skill.path`), not the skill's directory:
+    // that is the file the operator opens, and a directory would not say which file was meant.
     assert!(
         items.iter().any(|i| i["name"] == "user-only"
-            && i["path"] == home.join("skills").join("user-only").display().to_string()),
+            && i["path"]
+                == home
+                    .join("skills")
+                    .join("user-only")
+                    .join("SKILL.md")
+                    .display()
+                    .to_string()),
         "the user skill's path: {json_text}"
     );
     assert!(
         items.iter().any(|i| i["name"] == "project-only"
-            && i["path"] == project_dir.join("project-only").display().to_string()),
+            && i["path"]
+                == project_dir
+                    .join("project-only")
+                    .join("SKILL.md")
+                    .display()
+                    .to_string()),
         "the project skill's path: {json_text}"
     );
 

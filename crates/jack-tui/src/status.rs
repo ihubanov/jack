@@ -1527,6 +1527,8 @@ mod tests {
     /// where the setting is actually consulted.
     #[test]
     fn reduced_motion_freezes_the_breath_at_one_shape() {
+        // The writer side of the race the two `working_row_*` tests lose: hold the guard for the
+        // whole mutation so no reader can observe `static` part-way through.
         let _env = spinner_env_guard();
         let saved = std::env::var_os(SPINNER_ENV);
         std::env::set_var(SPINNER_ENV, "static");
