@@ -14,11 +14,15 @@
 # USAGE
 #   ops/judge-alive-smoke.sh <base-url> <model> <api-key>     # e.g. http://127.0.0.1:8080/v1
 #
-# It prints two arms and exits 0 only if the OFF arm returns empty content with
-# `finish_reason=length` AND the ON arm returns non-empty content with `finish_reason=stop` — i.e.
+# It prints two arms and exits 0 only if the OFF arm returns empty content (its whole one-token
+# budget spent reasoning, `finish_reason=length`) AND the ON arm returns non-empty content — i.e.
 # the switch is the thing that makes a verdict possible. Anything else exits 1 and names which arm
 # failed, because "the judge answered" and "the judge answered because of the fix" are different
 # results and only the second one validates #802.
+#
+# The ON arm does NOT require `finish_reason=stop`: at a one-token cap the answer is the last token
+# the budget allows, so a working switch still reports `length`. Requiring `stop` failed Qwen4 on
+# the gateway with content `Y` on the wire.
 set -uo pipefail
 
 base="${1:?base url, e.g. http://127.0.0.1:8080/v1}"
@@ -80,10 +84,15 @@ else
   fi
 fi
 
-if [ -n "$on_content" ] && [ "$on_finish" = "stop" ]; then
-  echo "ok: on arm returned '$on_content' and stopped — the switch is the cure"
+# The cure is CONTENT, not `stop`. At a one-token cap the answer is by definition the last token
+# the budget allows, so the server reports `length` on both arms — measuring Qwen4 on the gateway
+# showed exactly that: content arrives on the switched arm and the cap truncates it anyway. Requiring
+# `stop` here failed a working switch. What separates the arms is that the switched one produces a
+# content token at all, where the unswitched one spends the whole budget reasoning.
+if [ -n "$on_content" ]; then
+  echo "ok: on arm returned '$on_content' — the switch is the cure (finish_reason='$on_finish' is the 1-token cap, not a failure)"
 else
-  echo "SMOKE FAIL: on arm content='$on_content' finish_reason='$on_finish', expected non-empty and 'stop'"
+  echo "SMOKE FAIL: on arm content was empty finish_reason='$on_finish', expected non-empty"
   rc=1
 fi
 
