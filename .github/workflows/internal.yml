@@ -2693,8 +2693,48 @@ jobs:
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
     steps:
-      - name: Check out the change
-        uses: actions/checkout@v4
+      - name: check out the change, recreating the workspace if the host wiped it
+        # #709. This runner installs an ACTIONS_RUNNER_HOOK_JOB_STARTED hook
+        # (`gh-housekeep.sh`, mode `started`) that runs `rm -rf` over the WHOLE work dir whenever
+        # free space is under its 40 GiB soft floor. That hook fires AFTER "Set up job" has already
+        # created the workspace, so in run 47529272929 this job deleted its own just-made checkout
+        # directory and then actions/checkout@v4 could not even be STARTED — node failed with
+        # `working directory .../work/jack-internal/jack-internal. No such file or directory` at
+        # 14:40:18.49, 0.29 s after this job's own started hook ran. The started branch logs only
+        # `ok free ${f}G` and never names the wipe, which is why the missing directory looks
+        # phantom. The host was at 39 GiB (< the 40 GiB soft floor) from 14:36:01, and hunch-zipapp
+        # is the only job in that run with this signature because its own hook was the one that ran
+        # while still under the floor.
+        #
+        # The hook is host-side (not ours to change) and its wipe is indiscriminate (`find` over
+        # every entry of the work dir), so a per-job subdirectory does not help. The durable answer
+        # is to recreate the directory and retry — something actions/checkout cannot do for itself,
+        # because a failed step aborts the job.
+        #
+        # `working-directory: /tmp`, NOT the default: the default IS the workspace, and it may be
+        # the missing directory — bash would fail to start exactly as node did.
+        working-directory: /tmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5; do
+            if mkdir -p "$GITHUB_WORKSPACE" \
+               && git -C "$GITHUB_WORKSPACE" init -q \
+               && { git -C "$GITHUB_WORKSPACE" remote add origin "$remote" 2>/dev/null \
+                    || git -C "$GITHUB_WORKSPACE" remote set-url origin "$remote"; } \
+               && git -C "$GITHUB_WORKSPACE" fetch -q --depth 1 origin "$GITHUB_SHA" \
+               && git -C "$GITHUB_WORKSPACE" checkout -q --detach FETCH_HEAD; then
+              echo "workspace ready at $GITHUB_WORKSPACE on attempt $attempt"
+              exit 0
+            fi
+            echo "attempt $attempt lost the workspace (host disk guard) — retrying in 2 s" >&2
+            sleep 2
+          done
+          echo "still no workspace after 5 attempts; parent contains:" >&2
+          ls -la "$(dirname "$GITHUB_WORKSPACE")" >&2 || true
+          exit 1
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env
