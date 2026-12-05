@@ -20,7 +20,7 @@ use futures_core::Stream;
 use serde_json::{json, Value};
 
 use crate::event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
-use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks};
+use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks, Sampling};
 
 /// The Messages endpoint path, as observed (§1).
 pub const MESSAGES_PATH: &str = "/v1/messages?beta=true";
@@ -172,6 +172,18 @@ pub fn thinking_from_env() -> Option<String> {
     mode.map(str::to_string)
 }
 
+/// [`encode_request`] with this run's sampling overrides applied (#808). `Sampling::NONE` emits
+/// nothing, so the body is the pre-#808 body byte for byte.
+#[must_use]
+pub fn encode_request_knobs_pinned(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+    sampling: &Sampling,
+) -> WireRequest {
+    encode_request_with_knobs(base_url, request, thinking, sampling, None, None)
+}
+
 /// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
 /// without touching process environment. `None` omits the field.
 #[must_use]
@@ -180,7 +192,7 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> WireRequest {
-    encode_request_with_knobs(base_url, request, thinking, None, None)
+    encode_request_with_knobs(base_url, request, thinking, &Sampling::NONE, None, None)
 }
 
 /// The one body builder behind both public encoders: [`encode_request_with_thinking`] plus the
@@ -193,6 +205,7 @@ fn encode_request_with_knobs(
     base_url: &str,
     request: &Request,
     thinking: Option<&str>,
+    sampling: &Sampling,
     temperature: Option<f64>,
     effort: Option<&str>,
 ) -> WireRequest {
@@ -252,6 +265,15 @@ fn encode_request_with_knobs(
     // it was. Nothing else rides with it: no tools, effort or output_config is invented here.
     if let Some(temperature) = temperature {
         body.insert("temperature".into(), json!(temperature));
+    }
+    // #808: the RUN's sampling overrides, last so a run-wide value wins over the per-call
+    // temperature above. Only the portable three are written on this wire; `Sampling::NONE`
+    // emits nothing, so an ordinary launch is byte-for-byte unchanged.
+    if !sampling.is_none() {
+        for (field, value) in sampling.messages_fields() {
+            body.insert(field.into(), value);
+        }
+        crate::debug::log(&sampling.debug_line());
     }
 
     let mut headers = vec![
@@ -940,6 +962,9 @@ pub struct AnthropicWire {
     /// encoder then resolves `JACK_THINKING` exactly as it did before this field existed, so an
     /// ordinary launch is byte-identical.
     thinking: Option<&'static str>,
+    /// #808: this **run's** sampling overrides. `None` emits nothing on this wire, keeping an
+    /// ordinary launch byte-identical.
+    sampling: Option<Sampling>,
 }
 
 impl AnthropicWire {
@@ -950,6 +975,7 @@ impl AnthropicWire {
             quirks: Quirks::VANILLA,
             transport,
             thinking: None,
+            sampling: None,
         }
     }
 
@@ -961,6 +987,17 @@ impl AnthropicWire {
     #[must_use]
     pub fn with_thinking(mut self, thinking: Option<&'static str>) -> Self {
         self.thinking = thinking;
+        self
+    }
+
+    /// Pin this adapter's **run-wide sampling overrides** (#808).
+    ///
+    /// Only the fields this API defines are ever written — [`Sampling::messages_fields`] drops
+    /// `top_k`/`min_p`, which are OpenAI-compatible extensions an unknown field on this path would
+    /// 400. `None` (or `Sampling::NONE`) emits nothing.
+    #[must_use]
+    pub fn with_sampling(mut self, sampling: Option<Sampling>) -> Self {
+        self.sampling = sampling;
         self
     }
 
@@ -1069,17 +1106,24 @@ impl AnthropicWire {
         let wire = if options == CallOptions::NONE {
             // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
             // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
+            let sampling = self.sampling.clone().unwrap_or(Sampling::NONE);
             match self.thinking {
                 Some(thinking) => {
-                    encode_request_with_thinking(&self.base_url, &request, Some(thinking))
+                    encode_request_knobs_pinned(&self.base_url, &request, Some(thinking), &sampling)
                 }
-                None => encode_request(&self.base_url, &request),
+                None => encode_request_knobs_pinned(
+                    &self.base_url,
+                    &request,
+                    thinking_from_env().as_deref(),
+                    &sampling,
+                ),
             }
         } else {
             encode_request_with_knobs(
                 &self.base_url,
                 &request,
                 options.thinking,
+                self.sampling.as_ref().unwrap_or(&Sampling::NONE),
                 options.temperature(),
                 options.effort,
             )
@@ -1302,7 +1346,15 @@ mod tests {
 
         // A per-call effort alone is emitted as the effort.
         let per_call: Value = serde_json::from_str(
-            &encode_request_with_knobs("http://localhost", &request, None, None, Some("low")).body,
+            &encode_request_with_knobs(
+                "http://localhost",
+                &request,
+                None,
+                &Sampling::NONE,
+                None,
+                Some("low"),
+            )
+            .body,
         )
         .unwrap();
         assert_eq!(per_call["output_config"], json!({ "effort": "low" }));
@@ -1312,7 +1364,15 @@ mod tests {
         let mut session = probe_request();
         session.effort = Some("max".into());
         let per_call_over_session: Value = serde_json::from_str(
-            &encode_request_with_knobs("http://localhost", &session, None, None, Some("low")).body,
+            &encode_request_with_knobs(
+                "http://localhost",
+                &session,
+                None,
+                &Sampling::NONE,
+                None,
+                Some("low"),
+            )
+            .body,
         )
         .unwrap();
         assert_eq!(
@@ -1338,6 +1398,7 @@ mod tests {
                 "http://localhost",
                 &request,
                 options.thinking,
+                &Sampling::NONE,
                 options.temperature(),
                 options.effort,
             )
@@ -1976,6 +2037,68 @@ mod tests {
             logprobs: false,
             top_logprobs: None,
             output_format: None,
+        }
+    }
+
+    /// #808: the Messages wire writes only the three fields its API defines — `top_k`/`min_p` are
+    /// vLLM extensions and an unknown field here is a 400.
+    #[test]
+    fn sampling_writes_only_the_portable_fields_on_the_messages_wire() {
+        let sampling = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            min_p: Some(0.05),
+            presence_penalty: Some(0.1),
+            reasoning_effort: Some("high".into()),
+        };
+        let body: Value = serde_json::from_str(
+            &encode_request_with_knobs(
+                "http://localhost",
+                &probe_request(),
+                None,
+                &sampling,
+                None,
+                None,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(body["temperature"], json!(1.0));
+        assert_eq!(body["top_p"], json!(0.95));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert!(body.get("top_k").is_none(), "top_k is not a Messages field");
+        assert!(body.get("min_p").is_none(), "min_p is not a Messages field");
+        assert!(body.get("presence_penalty").is_none());
+    }
+
+    /// #808 acceptance: with no overrides the body is byte-for-byte the pre-#808 body, so an
+    /// ordinary launch cannot change behaviour.
+    #[test]
+    fn absent_sampling_is_byte_identical() {
+        let request = probe_request();
+        let plain = encode_request("http://localhost", &request);
+        let with_none = encode_request_with_knobs(
+            "http://localhost",
+            &request,
+            None,
+            &Sampling::NONE,
+            None,
+            None,
+        );
+        assert_eq!(plain.body, with_none.body);
+        for field in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "presence_penalty",
+            "reasoning_effort",
+        ] {
+            assert!(
+                !plain.body.contains(&format!("\"{field}\"")),
+                "no sampling field may appear: {field}"
+            );
         }
     }
 

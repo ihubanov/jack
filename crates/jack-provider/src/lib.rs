@@ -51,8 +51,8 @@ pub use openai::{
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{
-    base_url_from_env, encode_request, resolve_run_thinking, AnthropicWire, ReplayTransport,
-    SseDecoder, SseStream, Transport, WireRequest, THINKING_KEYS,
+    base_url_from_env, encode_request, encode_request_knobs_pinned, resolve_run_thinking,
+    AnthropicWire, ReplayTransport, SseDecoder, SseStream, Transport, WireRequest, THINKING_KEYS,
 };
 
 /// The stable adapter name for the Messages wire (the default).
@@ -97,13 +97,35 @@ pub fn build_provider_with_thinking(
     transport: Box<dyn Transport>,
     thinking: Option<&'static str>,
 ) -> Result<Box<dyn Provider>, ProviderError> {
+    build_provider_with_knobs(name, base_url, transport, thinking, None)
+}
+
+/// [`build_provider_with_thinking`] with the run's **sampling overrides** pinned as well (#808).
+///
+/// Both adapters receive it, and each writes only what its wire defines, so a caller pins one
+/// [`Sampling`] regardless of the adapter it selects.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] for an unknown adapter name.
+pub fn build_provider_with_knobs(
+    name: &str,
+    base_url: impl Into<String>,
+    transport: Box<dyn Transport>,
+    thinking: Option<&'static str>,
+    sampling: Option<Sampling>,
+) -> Result<Box<dyn Provider>, ProviderError> {
     let base_url = base_url.into();
     match name {
         ADAPTER_ANTHROPIC => Ok(Box::new(
-            AnthropicWire::with_transport(base_url, transport).with_thinking(thinking),
+            AnthropicWire::with_transport(base_url, transport)
+                .with_thinking(thinking)
+                .with_sampling(sampling),
         )),
         ADAPTER_OPENAI => Ok(Box::new(
-            OpenAiCompat::with_transport(base_url, transport).with_thinking(thinking),
+            OpenAiCompat::with_transport(base_url, transport)
+                .with_thinking(thinking)
+                .with_sampling(sampling),
         )),
         other => Err(ProviderError::Unsupported(format!(
             "unknown provider `{other}`; expected one of {ADAPTER_NAMES:?}"
@@ -303,6 +325,210 @@ impl CallOptions {
     }
 }
 
+/// The env names for the **run's** sampling overrides (#808).
+///
+/// These exist so a benchmark A/B can make Jack's arm send the same numbers as the comparison run.
+/// Without them Jack sends none of these fields, so the arms differ in sampling as well as in
+/// harness, and any score difference mixes the two.
+pub const SAMPLING_KEYS: &[&str] = &[
+    "JACK_TEMPERATURE",
+    "JACK_TOP_P",
+    "JACK_TOP_K",
+    "JACK_MIN_P",
+    "JACK_PRESENCE_PENALTY",
+    "JACK_REASONING_EFFORT",
+];
+
+/// The settings key holding the same overrides as one object, under `model.sampling`.
+pub const SAMPLING_SETTINGS_KEY: &str = "sampling";
+
+/// **Run-wide sampling overrides** (#808), pinned on an adapter for the whole run.
+///
+/// Every field is optional and `None` means "send nothing", so a run that sets nothing is
+/// byte-identical to the wire before this type existed. That is the acceptance criterion, and the
+/// reason this is a separate struct rather than more fields on [`CallOptions`]: `CallOptions` is
+/// *per call* and wins for its own call, while this is a property of the run.
+///
+/// The fields are not all portable, so the type knows which wire gets which:
+/// [`Self::openai_fields`] emits all six (a vLLM/OpenAI-compatible gateway accepts them, including
+/// the non-standard `top_k` and `min_p`), and [`Self::messages_fields`] emits only the three the
+/// Messages API defines. Sending `top_k` to the Messages path is an unknown field there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sampling {
+    /// The sampling temperature.
+    pub temperature: Option<f64>,
+    /// Nucleus sampling mass.
+    pub top_p: Option<f64>,
+    /// Top-k cutoff (OpenAI-compatible wires only, not a Messages field).
+    pub top_k: Option<u32>,
+    /// Minimum probability floor (OpenAI-compatible wires only, not a Messages field).
+    pub min_p: Option<f64>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f64>,
+    /// The reasoning-effort level name.
+    pub reasoning_effort: Option<String>,
+}
+
+impl Sampling {
+    /// No overrides at all.
+    pub const NONE: Self = Self {
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        min_p: None,
+        presence_penalty: None,
+        reasoning_effort: None,
+    };
+
+    /// True when no field is set, so the wire must carry nothing.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Resolve the overrides from a value **lookup** (env or settings), returning the sampling to
+    /// use plus the warnings an unparseable value earns.
+    ///
+    /// The lookup is a closure rather than a read so the resolution is testable without mutating
+    /// process state, and so the caller decides the precedence.
+    ///
+    /// A value that does not parse is **dropped with a warning**, never guessed at: a typo'd
+    /// `JACK_TOP_P=0,9` would otherwise be silently absent (an arm that looks configured and is
+    /// not) or, worse, parse as a different number than intended.
+    #[must_use]
+    pub fn resolve(lookup: impl Fn(&str) -> Option<String>) -> (Option<Self>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut sampling = Self::NONE;
+
+        fn number(
+            lookup: &impl Fn(&str) -> Option<String>,
+            key: &str,
+            slot: &mut Option<f64>,
+            warnings: &mut Vec<String>,
+        ) {
+            if let Some(found) = lookup(key) {
+                let trimmed = found.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<f64>() {
+                        Ok(value) => *slot = Some(value),
+                        Err(_) => warnings.push(format!(
+                            "warning: {key}=`{trimmed}` is not a number; that override is IGNORED \
+                             and the field will not be sent."
+                        )),
+                    }
+                }
+            }
+        }
+
+        number(
+            &lookup,
+            "JACK_TEMPERATURE",
+            &mut sampling.temperature,
+            &mut warnings,
+        );
+        number(&lookup, "JACK_TOP_P", &mut sampling.top_p, &mut warnings);
+        number(&lookup, "JACK_MIN_P", &mut sampling.min_p, &mut warnings);
+        number(
+            &lookup,
+            "JACK_PRESENCE_PENALTY",
+            &mut sampling.presence_penalty,
+            &mut warnings,
+        );
+
+        if let Some(found) = lookup("JACK_TOP_K") {
+            let trimmed = found.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u32>() {
+                    Ok(value) => sampling.top_k = Some(value),
+                    Err(_) => warnings.push(
+                        "warning: JACK_TOP_K is not a whole number; that override is IGNORED and \
+                         the field will not be sent."
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+
+        if let Some(found) = lookup("JACK_REASONING_EFFORT") {
+            let trimmed = found.trim();
+            if !trimmed.is_empty() {
+                sampling.reasoning_effort = Some(trimmed.to_string());
+            }
+        }
+
+        ((!sampling.is_none()).then_some(sampling), warnings)
+    }
+
+    /// The fields to put in an **OpenAI-compatible** body: all six, so `top_k` and `min_p` ride the
+    /// wire's top level where vLLM reads them.
+    ///
+    /// `reasoning_effort` goes top-level here, not through `chat_template_kwargs`: that object is
+    /// the per-call *hint* (#640), and a run-wide override has to name the field the comparison
+    /// run's harness sends.
+    #[must_use]
+    pub fn openai_fields(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut out = Vec::new();
+        if let Some(v) = self.temperature {
+            out.push(("temperature", serde_json::json!(v)));
+        }
+        if let Some(v) = self.top_p {
+            out.push(("top_p", serde_json::json!(v)));
+        }
+        if let Some(v) = self.top_k {
+            out.push(("top_k", serde_json::json!(v)));
+        }
+        if let Some(v) = self.min_p {
+            out.push(("min_p", serde_json::json!(v)));
+        }
+        if let Some(v) = self.presence_penalty {
+            out.push(("presence_penalty", serde_json::json!(v)));
+        }
+        if let Some(v) = &self.reasoning_effort {
+            out.push(("reasoning_effort", serde_json::json!(v)));
+        }
+        out
+    }
+
+    /// The fields to put in a **Messages** body: only the three that API defines.
+    ///
+    /// `top_k` and `min_p` are dropped here by design: they are vLLM/OpenAI-compatible extensions,
+    /// and an unknown field on this path is a 400.
+    #[must_use]
+    pub fn messages_fields(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut out = Vec::new();
+        if let Some(v) = self.temperature {
+            out.push(("temperature", serde_json::json!(v)));
+        }
+        if let Some(v) = self.top_p {
+            out.push(("top_p", serde_json::json!(v)));
+        }
+        if let Some(v) = &self.reasoning_effort {
+            out.push(("reasoning_effort", serde_json::json!(v)));
+        }
+        out
+    }
+
+    /// The one-line report `--debug` writes, so a trial can prove what it sent.
+    #[must_use]
+    pub fn debug_line(&self) -> String {
+        fn show<T: std::fmt::Display>(value: &Option<T>) -> String {
+            value
+                .as_ref()
+                .map_or_else(|| "-".into(), ToString::to_string)
+        }
+        format!(
+            "sampling: temperature={} top_p={} top_k={} min_p={} presence_penalty={} \
+             reasoning_effort={}",
+            show(&self.temperature),
+            show(&self.top_p),
+            show(&self.top_k),
+            show(&self.min_p),
+            show(&self.presence_penalty),
+            self.reasoning_effort.as_deref().unwrap_or("-"),
+        )
+    }
+}
+
 /// The seam every wire format is normalized behind (plan §5).
 ///
 /// Object-safe: the core holds an `Arc<dyn Provider>` / `Box<dyn Provider>` and calls
@@ -499,6 +725,107 @@ pub(crate) fn body_preview(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    /// #808: nothing configured means NO sampling, which is what keeps the wire unchanged.
+    #[test]
+    fn sampling_absent_from_both_sources_is_none() {
+        let (sampling, warnings) = Sampling::resolve(lookup(&[]));
+        assert!(sampling.is_none(), "nothing set -> no overrides");
+        assert!(warnings.is_empty());
+    }
+
+    /// #808: every value parses into its own slot.
+    #[test]
+    fn sampling_resolves_every_override() {
+        let pairs = [
+            ("JACK_TEMPERATURE", "1.0"),
+            ("JACK_TOP_P", "0.95"),
+            ("JACK_TOP_K", "20"),
+            ("JACK_MIN_P", "0.05"),
+            ("JACK_PRESENCE_PENALTY", "0.1"),
+            ("JACK_REASONING_EFFORT", "high"),
+        ];
+        let (sampling, warnings) = Sampling::resolve(lookup(&pairs));
+        let sampling = sampling.expect("all six resolved");
+        assert_eq!(sampling.temperature, Some(1.0));
+        assert_eq!(sampling.top_p, Some(0.95));
+        assert_eq!(sampling.top_k, Some(20));
+        assert_eq!(sampling.min_p, Some(0.05));
+        assert_eq!(sampling.presence_penalty, Some(0.1));
+        assert_eq!(sampling.reasoning_effort.as_deref(), Some("high"));
+        assert!(warnings.is_empty(), "clean values warn about nothing");
+    }
+
+    /// #808: a value that does not parse is DROPPED and named, never guessed at — an arm that
+    /// silently loses a knob looks configured and is not.
+    #[test]
+    fn sampling_drops_an_unparseable_value_and_warns() {
+        let pairs = [
+            ("JACK_TOP_P", "0,9"),
+            ("JACK_TOP_K", "twenty"),
+            ("JACK_TEMPERATURE", "0.7"),
+        ];
+        let (sampling, warnings) = Sampling::resolve(lookup(&pairs));
+        let sampling = sampling.expect("the one good value still resolves");
+        assert_eq!(sampling.temperature, Some(0.7));
+        assert_eq!(
+            sampling.top_p, None,
+            "a comma decimal must not be guessed at"
+        );
+        assert_eq!(sampling.top_k, None);
+        assert_eq!(warnings.len(), 2, "each bad value is named: {warnings:?}");
+        assert!(warnings
+            .iter()
+            .all(|warning| warning.starts_with("warning:")));
+    }
+
+    /// #808: whitespace and empty values count as unset, so an `export JACK_TOP_P=` in a harness
+    /// does not become a zero.
+    #[test]
+    fn sampling_ignores_blank_values() {
+        let pairs = [("JACK_TEMPERATURE", "   "), ("JACK_TOP_P", "")];
+        let (sampling, warnings) = Sampling::resolve(lookup(&pairs));
+        assert!(sampling.is_none());
+        assert!(warnings.is_empty());
+    }
+
+    /// #808: a settings value outranks the env, which is the precedence `run_sampling` composes.
+    #[test]
+    fn sampling_prefers_the_settings_value_over_the_env() {
+        // `run_sampling` feeds settings first and only calls the env on a miss, so the composed
+        // lookup is what this pins: the first source wins.
+        // `resolve` asks by ENV name; `run_sampling` translates to the settings key. Mirror that.
+        let settings = [("temperature", "0.2")];
+        let composed = |env_key: &str| {
+            let settings_key = match env_key {
+                "JACK_TEMPERATURE" => "temperature",
+                "JACK_TOP_P" => "top_p",
+                _ => return None,
+            };
+            settings
+                .iter()
+                .find(|(name, _)| *name == settings_key)
+                .map(|(_, value)| (*value).to_string())
+                .or_else(|| (settings_key == "top_p").then(|| "0.9".to_string()))
+        };
+        let (sampling, _) = Sampling::resolve(composed);
+        let sampling = sampling.expect("both fields resolve");
+        assert_eq!(sampling.temperature, Some(0.2));
+        assert_eq!(
+            sampling.top_p,
+            Some(0.9),
+            "the env fills what settings omit"
+        );
+    }
 
     /// The published pairing is positional, so the only safe guarantee is per-name equality plus a
     /// length match. A third adapter without a label fails the `const _` assertion at compile time;

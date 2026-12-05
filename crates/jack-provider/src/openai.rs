@@ -44,7 +44,7 @@ use crate::event::{
     TopLogprob,
 };
 use crate::wire::{Transport, WireRequest};
-use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks};
+use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks, Sampling};
 
 /// The Chat Completions endpoint path, as observed (README; every `.request.json`).
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -238,6 +238,23 @@ pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, 
     )
 }
 
+/// Encode `request` with the run's sampling overrides applied (#808).
+///
+/// `sampling` is the adapter's pinned [`Sampling`]; `Sampling::NONE` emits nothing, which is what
+/// keeps an ordinary launch byte-for-byte unchanged.
+///
+/// # Errors
+///
+/// As [`encode_request`].
+pub fn encode_request_with_sampling(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+    sampling: &Sampling,
+) -> Result<WireRequest, ProviderError> {
+    encode_request_with_knobs(base_url, request, thinking, sampling, None, None)
+}
+
 /// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
 /// without touching process environment (#597).
 ///
@@ -254,7 +271,7 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
-    encode_request_with_knobs(base_url, request, thinking, None, None)
+    encode_request_with_knobs(base_url, request, thinking, &Sampling::NONE, None, None)
 }
 
 /// The numeric reasoning hint this wire's chat template reads for an effort level, or `None` when
@@ -287,6 +304,7 @@ fn encode_request_with_knobs(
     base_url: &str,
     request: &Request,
     thinking: Option<&str>,
+    sampling: &Sampling,
     temperature: Option<f64>,
     effort: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
@@ -367,6 +385,16 @@ fn encode_request_with_knobs(
     // it was. Nothing else rides with it: no tools, effort or output_config is invented here.
     if let Some(temperature) = temperature {
         body.insert("temperature".into(), json!(temperature));
+    }
+    // #808: the RUN's sampling overrides, when the adapter has any pinned. Written last so a
+    // run-wide value wins over the per-call temperature above (a side call's `CallOptions` is
+    // about the side call, and a benchmark arm pinning sampling means it for the whole run).
+    // `Sampling::NONE` emits nothing, so an ordinary launch is byte-for-byte unchanged.
+    if !sampling.is_none() {
+        for (field, value) in sampling.openai_fields() {
+            body.insert(field.into(), value);
+        }
+        crate::debug::log(&sampling.debug_line());
     }
 
     let mut headers = vec![
@@ -1088,6 +1116,8 @@ pub struct OpenAiCompat {
     /// `None` means "not configured for this run" and falls back to `JACK_THINKING`, so an ordinary
     /// launch is byte-identical to the pre-config-field path.
     thinking: Option<&'static str>,
+    /// #808: this **run's** sampling overrides, resolved by the caller from the settings layers.
+    sampling: Option<Sampling>,
 }
 
 impl OpenAiCompat {
@@ -1100,6 +1130,7 @@ impl OpenAiCompat {
             quirks: Quirks::VANILLA,
             transport,
             thinking: None,
+            sampling: None,
         }
     }
 
@@ -1131,6 +1162,17 @@ impl OpenAiCompat {
     #[must_use]
     pub fn with_thinking(mut self, thinking: Option<&'static str>) -> Self {
         self.thinking = thinking;
+        self
+    }
+
+    /// Pin this adapter's **run-wide sampling overrides** (#808).
+    ///
+    /// Separate from [`Self::with_thinking`] and from [`CallOptions`] because it is neither a
+    /// reasoning mode nor a per-call knob: it is what a benchmark harness sets so Jack's arm sends
+    /// the same numbers as the comparison run. `None` (or `Sampling::NONE`) emits nothing.
+    #[must_use]
+    pub fn with_sampling(mut self, sampling: Option<Sampling>) -> Self {
+        self.sampling = sampling;
         self
     }
 }
@@ -1208,16 +1250,25 @@ impl OpenAiCompat {
             // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
             // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
             match self.thinking {
-                Some(thinking) => {
-                    encode_request_with_thinking(&self.base_url, &request, Some(thinking))?
-                }
-                None => encode_request(&self.base_url, &request)?,
+                Some(thinking) => encode_request_with_sampling(
+                    &self.base_url,
+                    &request,
+                    Some(thinking),
+                    self.sampling.as_ref().unwrap_or(&Sampling::NONE),
+                )?,
+                None => encode_request_with_sampling(
+                    &self.base_url,
+                    &request,
+                    crate::wire::thinking_from_env().as_deref(),
+                    self.sampling.as_ref().unwrap_or(&Sampling::NONE),
+                )?,
             }
         } else {
             encode_request_with_knobs(
                 &self.base_url,
                 &request,
                 options.thinking,
+                self.sampling.as_ref().unwrap_or(&Sampling::NONE),
                 options.temperature(),
                 options.effort,
             )?
@@ -1235,6 +1286,84 @@ mod tests {
     use super::*;
     use crate::TurnAssembler;
     use std::io::Cursor;
+
+    fn probe_request() -> Request {
+        Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        }
+    }
+
+    /// #808: the OpenAI-compatible wire writes every override, `top_k`/`min_p` included — this is
+    /// the wire a vLLM gateway serves and the one the benchmark arm sends to.
+    #[test]
+    fn sampling_writes_all_six_fields_on_the_openai_wire() {
+        let sampling = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            min_p: Some(0.05),
+            presence_penalty: Some(0.1),
+            reasoning_effort: Some("high".into()),
+        };
+        let body: Value = serde_json::from_str(
+            &encode_request_with_knobs(
+                "http://localhost",
+                &probe_request(),
+                None,
+                &sampling,
+                None,
+                None,
+            )
+            .unwrap()
+            .body,
+        )
+        .unwrap();
+        assert_eq!(body["temperature"], json!(1.0));
+        assert_eq!(body["top_p"], json!(0.95));
+        assert_eq!(body["top_k"], json!(20));
+        assert_eq!(body["min_p"], json!(0.05));
+        assert_eq!(body["presence_penalty"], json!(0.1));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    /// #808 acceptance: absent sampling adds no field, byte for byte.
+    #[test]
+    fn absent_sampling_is_byte_identical_on_the_openai_wire() {
+        let request = probe_request();
+        let plain = encode_request("http://localhost", &request).unwrap();
+        let with_none = encode_request_with_knobs(
+            "http://localhost",
+            &request,
+            None,
+            &Sampling::NONE,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plain.body, with_none.body);
+        for field in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "presence_penalty",
+            "reasoning_effort",
+        ] {
+            assert!(
+                !plain.body.contains(&format!("\"{field}\"")),
+                "no sampling field may appear: {field}"
+            );
+        }
+    }
 
     /// Read a provider fixture at RUNTIME, not `include_str!`: the publish export prunes
     /// `conformance/` (the captures carry the recorded vendor wire tokens), so a compile-time

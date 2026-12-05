@@ -483,6 +483,14 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_MIN_P",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_MIN_P",
+          "path": "crates/jack-provider/src/lib.rs"
+        },
+        {
           "name": "JACK_MISSING_TOOL_HINT",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -555,6 +563,14 @@
           "path": "crates/jack-core/src/poll_nudge.rs"
         },
         {
+          "name": "JACK_PRESENCE_PENALTY",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_PRESENCE_PENALTY",
+          "path": "crates/jack-provider/src/lib.rs"
+        },
+        {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -585,6 +601,14 @@
         {
           "name": "JACK_REASONING_DIRECTIVE_MS",
           "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_REASONING_EFFORT",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_REASONING_EFFORT",
+          "path": "crates/jack-provider/src/lib.rs"
         },
         {
           "name": "JACK_REASONING_EVAL",
@@ -815,6 +839,14 @@
           "path": "crates/jack-cli/src/takeover/merge.rs"
         },
         {
+          "name": "JACK_TEMPERATURE",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_TEMPERATURE",
+          "path": "crates/jack-provider/src/lib.rs"
+        },
+        {
           "name": "JACK_THEME",
           "path": "crates/jack-tui/src/theme.rs"
         },
@@ -841,6 +873,22 @@
         {
           "name": "JACK_TOOL_DESC_CAP",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_TOP_K",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_TOP_K",
+          "path": "crates/jack-provider/src/lib.rs"
+        },
+        {
+          "name": "JACK_TOP_P",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
+          "name": "JACK_TOP_P",
+          "path": "crates/jack-provider/src/lib.rs"
         },
         {
           "name": "JACK_TRANSCRIPT_DENSE",

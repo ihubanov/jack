@@ -145,11 +145,12 @@ pub struct Launch<'a> {
 pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::ProviderError> {
     let base_url = jack_provider::base_url_from_env()?;
     let transport = Box::new(jack_provider::ReqwestTransport::new()?);
-    let provider: Arc<dyn Provider> = jack_provider::build_provider_with_thinking(
+    let provider: Arc<dyn Provider> = jack_provider::build_provider_with_knobs(
         name,
         base_url.clone(),
         transport,
         run_thinking(),
+        run_sampling(),
     )?
     .into();
     if let Some(line) = jack_provider::preconnect_notice(&base_url) {
@@ -183,6 +184,52 @@ fn run_thinking() -> Option<&'static str> {
         eprintln!("{warning}");
     }
     mode
+}
+
+/// This **run's** sampling overrides (#808), or `None` when nothing is configured.
+///
+/// The settings key `model.sampling` is read as one object (`{"temperature":1.0,"top_p":0.95,…}`)
+/// at the established layer precedence, and `JACK_*` variables fill any field the object leaves
+/// unset — the settings-then-env order [`run_thinking`] uses, so a harness can pass its numbers as
+/// env for one process without writing a config file.
+///
+/// `None` is the whole point of the type: with nothing configured, no sampling field reaches the
+/// wire and an ordinary launch stays byte-identical.
+fn run_sampling() -> Option<jack_provider::Sampling> {
+    let configured = {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let layers = jack_config::SettingsLayers::resolve(&cwd, &crate::config_home());
+        crate::session_facts::resolved_setting(&layers, "model.sampling")
+    };
+    let from_settings = |key: &str| {
+        configured
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .map(|found| {
+                // A JSON string or number both read as text; `Sampling::resolve` validates.
+                found
+                    .as_str()
+                    .map_or_else(|| found.to_string(), ToString::to_string)
+            })
+    };
+    let (sampling, warnings) = jack_provider::Sampling::resolve(|key| {
+        from_settings(key).or_else(|| {
+            let env_key = match key {
+                "temperature" => "JACK_TEMPERATURE",
+                "top_p" => "JACK_TOP_P",
+                "top_k" => "JACK_TOP_K",
+                "min_p" => "JACK_MIN_P",
+                "presence_penalty" => "JACK_PRESENCE_PENALTY",
+                "reasoning_effort" => "JACK_REASONING_EFFORT",
+                _ => return None,
+            };
+            jack_config::env_first_set(&[env_key])
+        })
+    });
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    sampling
 }
 
 /// The lesson store's directory under the config home (#640).
