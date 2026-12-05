@@ -51,6 +51,12 @@
 /// #303 S2b — the **active-turn shadow**: the mid-turn memory-writer record, replaced
 /// atomically per phase and discarded at the turn boundary.
 pub mod active;
+/// #807 — **self-corrections**: deterministic detection of a reply that corrects an earlier
+/// claim, the per-thread correction ledger that rides every fold, and the text-level
+/// suppression of a superseded claim on the recall path. No model call and no store schema
+/// change: a correction carries its own subject in its text, so suppression is a pure pass
+/// over recalled strings.
+pub mod corrections;
 pub mod debug;
 pub mod done;
 /// #303 S4 write side — typed edges on warm-store chunks (§13.7 capture-side classification).
@@ -111,12 +117,6 @@ pub mod resident;
 /// function of a record list or of configuration, which is why §10's claims are testable without a
 /// live Google (§9.1).
 pub mod search_pick;
-/// #807 — **self-corrections**: deterministic detection of a reply that corrects an earlier
-/// claim, the per-thread correction ledger that rides every fold, and the text-level
-/// suppression of a superseded claim on the recall path. No model call and no store schema
-/// change: a correction carries its own subject in its text, so suppression is a pure pass
-/// over recalled strings.
-pub mod corrections;
 pub mod thread;
 pub mod thread_judge;
 pub mod vector;

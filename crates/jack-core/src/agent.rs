@@ -11974,7 +11974,10 @@ impl Agent {
         // subject cannot be picked twice between the read and the write.
         let picked = {
             let cache = self.fold_cache.lock_ok();
-            cache.corrections(&thread).and_then(jack_dynmem::corrections::unsteered).cloned()
+            cache
+                .corrections(&thread)
+                .and_then(jack_dynmem::corrections::unsteered)
+                .cloned()
         };
         let Some(entry) = picked else {
             return false;
@@ -12078,8 +12081,10 @@ impl Agent {
         ];
         if let Some(target) = target {
             record.replaces_memory_id = Some(target.clone());
-            record.replacement_reason =
-                Some(format!("superseded by a self-correction on {}", correction.subject));
+            record.replacement_reason = Some(format!(
+                "superseded by a self-correction on {}",
+                correction.subject
+            ));
         }
         record
     }
@@ -12091,10 +12096,7 @@ impl Agent {
     /// because only that is a SAGE memory id. A recalled transcript chunk has a local id the node
     /// cannot resolve, so naming one would make the node refuse the whole supersession. Best-effort
     /// and fail-open: no recall deps, or an empty tier, means the correction is still staged.
-    fn superseded_id(
-        &self,
-        correction: &jack_dynmem::corrections::Correction,
-    ) -> Option<String> {
+    fn superseded_id(&self, correction: &jack_dynmem::corrections::Correction) -> Option<String> {
         let recall = self.recall.as_ref()?;
         let items = recall.recall_decisions(&correction.sentence, SUPERSEDE_PROBES);
         items.iter().find_map(|item| {
@@ -14542,7 +14544,9 @@ fn with_corrections(mut message: Message, section: &str) -> Message {
 fn corrections_message(section: &str) -> Message {
     Message {
         role: Role::User,
-        content: vec![ContentBlock::Text { text: section.to_string() }],
+        content: vec![ContentBlock::Text {
+            text: section.to_string(),
+        }],
         // Harness memory like the recall block itself, never the user's ask (#228 row a93727b).
         is_meta: true,
     }
@@ -29260,12 +29264,26 @@ mod tests {
         let rendered = message_text(&with_corrections(attachment, &ledger.section_if(true)));
 
         let section_at = rendered.find("<corrections>").expect("a section");
-        let recall_at = rendered.find("<recalled-memory>").expect("the recall block");
+        let recall_at = rendered
+            .find("<recalled-memory>")
+            .expect("the recall block");
         let claim_at = rendered.find("the deploy port is 9090").expect("the claim");
-        assert!(section_at < recall_at, "the section leads the recall block: {rendered}");
-        assert!(recall_at < claim_at, "the superseded claim stays below it: {rendered}");
-        assert!(rendered.contains("the deploy port is 9191"), "the fix is present");
-        assert!(rendered.ends_with("</recalled-memory>"), "the recall block still closes: {rendered}");
+        assert!(
+            section_at < recall_at,
+            "the section leads the recall block: {rendered}"
+        );
+        assert!(
+            recall_at < claim_at,
+            "the superseded claim stays below it: {rendered}"
+        );
+        assert!(
+            rendered.contains("the deploy port is 9191"),
+            "the fix is present"
+        );
+        assert!(
+            rendered.ends_with("</recalled-memory>"),
+            "the recall block still closes: {rendered}"
+        );
     }
 
     /// #807 at the same seam, the property the **continuing**-fold arm depends on: rendering is
@@ -29277,8 +29295,14 @@ mod tests {
         let attachment = attachment_message(&items, "ship it");
         let section = "<corrections>\n* the deploy port is 9191\n</corrections>";
         let once = message_text(&with_corrections(attachment.clone(), section));
-        let twice = message_text(&with_corrections(with_corrections(attachment, section), section));
-        assert_eq!(once, twice, "a re-render replaces the section rather than adding one");
+        let twice = message_text(&with_corrections(
+            with_corrections(attachment, section),
+            section,
+        ));
+        assert_eq!(
+            once, twice,
+            "a re-render replaces the section rather than adding one"
+        );
         assert_eq!(twice.matches("<corrections>").count(), 1);
         assert_eq!(twice.matches("</corrections>").count(), 1);
     }
@@ -29309,18 +29333,27 @@ mod tests {
         agent.self_corrections = crate::self_corrections::SelfCorrections::On;
         agent.dynmem_judge = Some(Arc::new(FixedJudge(1.0)));
         let thread = agent.main_thread().expect("a main thread");
-        agent.fold_cache.lock_ok().corrections_mut(&thread).put(&jack_dynmem::corrections::Correction {
-            subject: "size-query-port".into(),
-            sentence: "size queries use the tunnel ports 1874-1880".into(),
-        });
+        agent.fold_cache.lock_ok().corrections_mut(&thread).put(
+            &jack_dynmem::corrections::Correction {
+                subject: "size-query-port".into(),
+                sentence: "size queries use the tunnel ports 1874-1880".into(),
+            },
+        );
 
         let mut messages: Vec<Message> = Vec::new();
         assert!(
-            agent.steer_restatement(&mut messages, "the size query on port 1879 says 4.2GB", false),
+            agent.steer_restatement(
+                &mut messages,
+                "the size query on port 1879 says 4.2GB",
+                false
+            ),
             "a restating reply is steered"
         );
         assert_eq!(messages.len(), 1, "exactly one steer");
-        assert!(messages[0].is_meta, "harness feedback, never the user's words");
+        assert!(
+            messages[0].is_meta,
+            "harness feedback, never the user's words"
+        );
         let steer = message_text(&messages[0]);
         assert!(
             steer.contains("1874-1880"),
@@ -29336,17 +29369,18 @@ mod tests {
         assert!(again.is_empty());
 
         // A FRESH correction for that subject re-arms it: a new fix is a new thing to steer about.
-        agent
-            .fold_cache
-            .lock_ok()
-            .corrections_mut(&thread)
-            .put(&jack_dynmem::corrections::Correction {
+        agent.fold_cache.lock_ok().corrections_mut(&thread).put(
+            &jack_dynmem::corrections::Correction {
                 subject: "size-query-port".into(),
                 sentence: "size queries use port 1881 since the re-shard".into(),
-            });
+            },
+        );
         let mut third: Vec<Message> = Vec::new();
         assert!(agent.steer_restatement(&mut third, "port 1879 says 4.2GB", false));
-        assert!(message_text(&third[0]).contains("1881"), "the NEW value is quoted");
+        assert!(
+            message_text(&third[0]).contains("1881"),
+            "the NEW value is quoted"
+        );
     }
 
     /// The three inert arms of §4, each on its own: switch off, no judge armed, and nothing live in
@@ -29376,10 +29410,12 @@ mod tests {
         // Off, with the judge and a live correction both present: still nothing.
         let off = agent(false, Some(Arc::new(FixedJudge(1.0))));
         let thread = off.main_thread().expect("a main thread");
-        off.fold_cache.lock_ok().corrections_mut(&thread).put(&jack_dynmem::corrections::Correction {
-            subject: "port".into(),
-            sentence: "tunnels are 1874-1880".into(),
-        });
+        off.fold_cache.lock_ok().corrections_mut(&thread).put(
+            &jack_dynmem::corrections::Correction {
+                subject: "port".into(),
+                sentence: "tunnels are 1874-1880".into(),
+            },
+        );
         assert!(!off.steer_restatement(&mut messages, "port 1879", false));
 
         // On, judge armed, but the ledger empty.
@@ -29389,14 +29425,12 @@ mod tests {
         // On, a live correction, but no judge to ask — fail-open, the reply stands.
         let unarmed = agent(true, None);
         let thread = unarmed.main_thread().expect("a main thread");
-        unarmed
-            .fold_cache
-            .lock_ok()
-            .corrections_mut(&thread)
-            .put(&jack_dynmem::corrections::Correction {
+        unarmed.fold_cache.lock_ok().corrections_mut(&thread).put(
+            &jack_dynmem::corrections::Correction {
                 subject: "port".into(),
                 sentence: "tunnels are 1874-1880".into(),
-            });
+            },
+        );
         assert!(!unarmed.steer_restatement(&mut messages, "port 1879", false));
         assert!(messages.is_empty(), "no arm pushed a message");
     }

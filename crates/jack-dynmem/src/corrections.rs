@@ -42,8 +42,8 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use crate::judge::{Effort, YesNoCheck};
-use crate::thread_judge::JudgeTransport;
 use crate::judge_deadline::JudgeBudget;
+use crate::thread_judge::JudgeTransport;
 
 /// The stable prefix every staged correction carries. The subject key follows it, then `): ` and the
 /// corrected sentence.
@@ -79,11 +79,65 @@ pub const MAX_SENTENCE_CHARS: usize = 300;
 /// Stopwords dropped from a subject key. Short and fixed: a subject is a noun phrase, and the only
 /// words that survive this list are the ones that name something.
 const STOPWORDS: &[&str] = &[
-    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that",
-    "these", "those", "my", "our", "your", "i", "we", "you", "of", "in", "on", "at", "to", "for",
-    "with", "and", "or", "but", "not", "no", "so", "as", "by", "from", "had", "has", "have", "do",
-    "did", "does", "correction", "wrong", "stale", "should", "got", "actually", "now", "earlier",
-    "already", "because", "which", "than", "then", "there", "here",
+    "a",
+    "an",
+    "the",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "it",
+    "its",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "our",
+    "your",
+    "i",
+    "we",
+    "you",
+    "of",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "with",
+    "and",
+    "or",
+    "but",
+    "not",
+    "no",
+    "so",
+    "as",
+    "by",
+    "from",
+    "had",
+    "has",
+    "have",
+    "do",
+    "did",
+    "does",
+    "correction",
+    "wrong",
+    "stale",
+    "should",
+    "got",
+    "actually",
+    "now",
+    "earlier",
+    "already",
+    "because",
+    "which",
+    "than",
+    "then",
+    "there",
+    "here",
 ];
 
 /// One detected correction.
@@ -357,7 +411,8 @@ impl CorrectionLedger {
 /// The section's opening line. It states the supersede rule **in the text the model reads**, because
 /// the section is worth its lines only if it reads as a replacement: a correction that looks like one
 /// more recalled line gets folded back into the claim it fixes.
-pub const SECTION_HEADER: &str = "<corrections>\nThese claims were CORRECTED in this session. They \
+pub const SECTION_HEADER: &str =
+    "<corrections>\nThese claims were CORRECTED in this session. They \
     supersede any earlier statement of the same subject; prefer them over the original:\n";
 
 /// The bullet a correction line carries — see [`CorrectionLedger::section`] for why it is not `- `.
@@ -452,11 +507,7 @@ pub fn restatement_from_verdict(verdict: &BTreeMap<String, f64>) -> Option<f64> 
 /// Ask the one restatement check over a transport (§4). `None` — fail-open — when the judge is
 /// unreachable or does not answer, so an outage never spends a steer.
 #[must_use]
-pub fn did_restate(
-    transport: &dyn JudgeTransport,
-    corrected: &str,
-    reply: &str,
-) -> Option<f64> {
+pub fn did_restate(transport: &dyn JudgeTransport, corrected: &str, reply: &str) -> Option<f64> {
     let mut checks = BTreeMap::new();
     checks.insert("restatement".to_string(), restatement_check(corrected));
     let context = json!({ "corrected": corrected, "reply": reply });
@@ -517,7 +568,10 @@ mod tests {
             got.iter().any(|c| c.sentence.contains("harness monitor")),
             "the worded correction survives: {got:?}"
         );
-        let port = got.iter().find(|c| c.sentence.contains("base port")).expect("the port fix");
+        let port = got
+            .iter()
+            .find(|c| c.sentence.contains("base port"))
+            .expect("the port fix");
         assert!(port.subject.contains("port"), "{port:?}");
     }
 
@@ -540,7 +594,11 @@ mod tests {
             "The done count double counted one pod, so it is 143.",
             "That is not the base port, it is 1873.",
         ];
-        assert_eq!(cases.len(), TRIGGERS.len(), "one case per row, or a row is untested");
+        assert_eq!(
+            cases.len(),
+            TRIGGERS.len(),
+            "one case per row, or a row is untested"
+        );
         for case in cases {
             assert!(!detect(case, 3).is_empty(), "no trigger fired: {case:?}");
         }
@@ -551,7 +609,10 @@ mod tests {
     #[test]
     fn matching_is_case_insensitive_and_still_needs_a_specific() {
         assert_eq!(detect("CORRECTION: THE PORT IS 1875", 3).len(), 1);
-        assert!(detect("CORRECTION: the port moved", 3).is_empty(), "no specific, no stage");
+        assert!(
+            detect("CORRECTION: the port moved", 3).is_empty(),
+            "no specific, no stage"
+        );
     }
 
     /// An unrelated sentence carrying no trigger and no specific stages nothing, and a sentence with
@@ -574,14 +635,18 @@ mod tests {
     #[test]
     fn the_i_got_gap_is_bounded() {
         let long = format!("I got {} wrong.", "x".repeat(80));
-        assert!(detect(&long, 3).is_empty(), "80 chars exceeds the 40-char gap");
+        assert!(
+            detect(&long, 3).is_empty(),
+            "80 chars exceeds the 40-char gap"
+        );
         assert_eq!(detect("I got the count wrong, it was 143.", 3).len(), 1);
     }
 
     /// The cap is enforced and a re-worded restatement de-dupes by subject.
     #[test]
     fn the_cap_and_the_subject_dedupe_hold() {
-        let reply = "Correction: port 1. Correction: port 2. Correction: port 3. Correction: port 4.";
+        let reply =
+            "Correction: port 1. Correction: port 2. Correction: port 3. Correction: port 4.";
         assert_eq!(detect(reply, 3).len(), 3, "capped at the max");
     }
 
@@ -608,7 +673,10 @@ mod tests {
             });
         }
         assert_eq!(ledger.len(), MAX_SUBJECTS);
-        assert_eq!(ledger.entries()[MAX_SUBJECTS - 1].subject, format!("s{}", MAX_SUBJECTS + 2));
+        assert_eq!(
+            ledger.entries()[MAX_SUBJECTS - 1].subject,
+            format!("s{}", MAX_SUBJECTS + 2)
+        );
         // Updating an existing subject does not grow the ledger and lands in place.
         ledger.put(&Correction {
             subject: format!("s{}", MAX_SUBJECTS + 2),
@@ -622,8 +690,14 @@ mod tests {
     #[test]
     fn the_section_is_newest_first_and_bounded() {
         let mut ledger = CorrectionLedger::default();
-        ledger.put(&Correction { subject: "old".into(), sentence: "old claim".into() });
-        ledger.put(&Correction { subject: "new".into(), sentence: "new claim".into() });
+        ledger.put(&Correction {
+            subject: "old".into(),
+            sentence: "old claim".into(),
+        });
+        ledger.put(&Correction {
+            subject: "new".into(),
+            sentence: "new claim".into(),
+        });
         let section = ledger.section();
         assert!(section.starts_with("<corrections>"), "{section}");
         assert!(section.ends_with("</corrections>"), "{section}");
@@ -643,7 +717,10 @@ mod tests {
     #[test]
     fn a_section_line_is_not_a_recalled_bullet() {
         let mut ledger = CorrectionLedger::default();
-        ledger.put(&Correction { subject: "port".into(), sentence: "tunnels are 1874-1880".into() });
+        ledger.put(&Correction {
+            subject: "port".into(),
+            sentence: "tunnels are 1874-1880".into(),
+        });
         let section = ledger.section();
         let body: Vec<&str> = section.lines().filter(|l| !l.starts_with('<')).collect();
         assert_eq!(body.len(), 2, "one header line, one entry: {section}");
@@ -658,21 +735,37 @@ mod tests {
         let mut ledger = CorrectionLedger::default();
         assert_eq!(ledger.section_if(true), "", "an empty ledger adds no block");
         assert_eq!(ledger.section_if(false), "");
-        ledger.put(&Correction { subject: "port".into(), sentence: "tunnels are 1874-1880".into() });
+        ledger.put(&Correction {
+            subject: "port".into(),
+            sentence: "tunnels are 1874-1880".into(),
+        });
         assert_eq!(ledger.section_if(false), "", "off appends nothing");
-        assert_eq!(ledger.section_if(true), ledger.section(), "on is the section, unchanged");
+        assert_eq!(
+            ledger.section_if(true),
+            ledger.section(),
+            "on is the section, unchanged"
+        );
     }
 
     /// A steer is spent once per subject and a fresh correction re-arms it.
     #[test]
     fn steering_is_spent_exactly_once() {
         let mut ledger = CorrectionLedger::default();
-        ledger.put(&Correction { subject: "port".into(), sentence: "port is 1875".into() });
+        ledger.put(&Correction {
+            subject: "port".into(),
+            sentence: "port is 1875".into(),
+        });
         assert!(ledger.mark_steered("port"));
         assert!(!ledger.mark_steered("port"), "cannot steer twice");
         assert!(!ledger.mark_steered("absent"));
-        ledger.put(&Correction { subject: "port".into(), sentence: "port is 1876".into() });
-        assert!(ledger.mark_steered("port"), "a new correction re-arms the steer");
+        ledger.put(&Correction {
+            subject: "port".into(),
+            sentence: "port is 1876".into(),
+        });
+        assert!(
+            ledger.mark_steered("port"),
+            "a new correction re-arms the steer"
+        );
     }
 
     /// The suppression drops the superseded claim and keeps everything else, including the
@@ -729,9 +822,15 @@ mod tests {
             steered: false,
         };
         assert_eq!(restatement_steer(None, &entry), None, "no answer, no steer");
-        assert_eq!(restatement_steer(Some(RESTATEMENT_BAR - 0.01), &entry), None);
+        assert_eq!(
+            restatement_steer(Some(RESTATEMENT_BAR - 0.01), &entry),
+            None
+        );
         let steer = restatement_steer(Some(RESTATEMENT_BAR), &entry).expect("at the bar it steers");
-        assert!(steer.contains("tunnels are 1874-1880"), "quotes the fix: {steer}");
+        assert!(
+            steer.contains("tunnels are 1874-1880"),
+            "quotes the fix: {steer}"
+        );
         assert!(steer.starts_with("[correction]"), "{steer}");
     }
 
@@ -741,13 +840,30 @@ mod tests {
     fn the_pick_skips_a_steered_subject() {
         let mut ledger = CorrectionLedger::default();
         assert!(unsteered(&ledger).is_none());
-        ledger.put(&Correction { subject: "old".into(), sentence: "old is 1".into() });
-        ledger.put(&Correction { subject: "new".into(), sentence: "new is 2".into() });
+        ledger.put(&Correction {
+            subject: "old".into(),
+            sentence: "old is 1".into(),
+        });
+        ledger.put(&Correction {
+            subject: "new".into(),
+            sentence: "new is 2".into(),
+        });
         assert_eq!(unsteered(&ledger).map(|e| e.subject.as_str()), Some("new"));
         assert!(ledger.mark_steered("new"));
-        assert_eq!(unsteered(&ledger).map(|e| e.subject.as_str()), Some("old"), "falls back");
-        ledger.put(&Correction { subject: "new".into(), sentence: "new is 3".into() });
-        assert_eq!(unsteered(&ledger).map(|e| e.subject.as_str()), Some("new"), "re-armed");
+        assert_eq!(
+            unsteered(&ledger).map(|e| e.subject.as_str()),
+            Some("old"),
+            "falls back"
+        );
+        ledger.put(&Correction {
+            subject: "new".into(),
+            sentence: "new is 3".into(),
+        });
+        assert_eq!(
+            unsteered(&ledger).map(|e| e.subject.as_str()),
+            Some("new"),
+            "re-armed"
+        );
     }
 
     /// A malformed marker is kept, and its subject parse fails cleanly rather than guessing.

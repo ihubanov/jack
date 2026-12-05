@@ -86,10 +86,18 @@ mod tests {
     #[test]
     fn truthy_matches_the_established_set() {
         for v in ["1", "true", "TRUE", " True ", "yes", "on", "ON"] {
-            assert_eq!(SelfCorrections::from_value(Some(v)), SelfCorrections::On, "{v:?}");
+            assert_eq!(
+                SelfCorrections::from_value(Some(v)),
+                SelfCorrections::On,
+                "{v:?}"
+            );
         }
         for v in ["0", "false", "no", "off", "", "  ", "x", "2"] {
-            assert_eq!(SelfCorrections::from_value(Some(v)), SelfCorrections::Off, "{v:?}");
+            assert_eq!(
+                SelfCorrections::from_value(Some(v)),
+                SelfCorrections::Off,
+                "{v:?}"
+            );
         }
     }
 
