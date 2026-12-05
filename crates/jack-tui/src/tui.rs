@@ -1156,7 +1156,11 @@ pub struct TuiUi<B: Backend> {
     /// landed?", so a resumed session held the whole 28-row picture over its history until the
     /// operator typed. The question is really "does this screen already carry text?", and once it
     /// does the art has to go: it costs the conversation rows for a mark the operator has seen.
-    splash_collapsed: Mutex<bool>,
+    splash_stage: Mutex<crate::splash::SplashStage>,
+    /// #809: true for the span of a resumed session's replay. A REPLAYED turn must not escalate
+    /// `Compact` to `Gone`: the operator resumed to read history, and the mark they were owed at
+    /// launch stays until their own first live turn (`gate147`).
+    replay_active: AtomicBool,
     /// #809: `false` from `crossterm_quiet` until [`Self::first_frame`], which is deferred past the
     /// theme resolution. The banner is painted from the theme, and drawing it under the default
     /// palette first is exactly the old-logo-then-new-logo flash.
@@ -1526,7 +1530,8 @@ impl<B: Backend> TuiUi<B> {
             theme: Mutex::new(Theme::dark()),
             rendition: Mutex::new(crate::splash::Rendition::from_env()),
             splash_mode: Mutex::new(crate::splash::SplashMode::Full),
-            splash_collapsed: Mutex::new(false),
+            splash_stage: Mutex::new(crate::splash::SplashStage::Art),
+            replay_active: AtomicBool::new(false),
             frame_live: AtomicBool::new(first_frame),
             // Only the real launch animates (`new`/`new_starting` callers are scripted or tests, and
             // a pinned frame must stay pinned). `crossterm_quiet` turns it on with the frame.
@@ -1806,13 +1811,21 @@ impl<B: Backend> TuiUi<B> {
     /// with history, so the very first frame is already collapsed and no 28-row picture covers the
     /// transcript the operator resumed for; the replay's own turns then keep it collapsed.
     pub fn begin_replay(&self) {
-        *self.splash_collapsed.lock().unwrap() = true;
+        self.replay_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut stage = self.splash_stage.lock().unwrap();
+        if *stage == crate::splash::SplashStage::Art {
+            *stage = crate::splash::SplashStage::Compact;
+        }
+        drop(stage);
         self.draw();
     }
 
-    /// #809: a replay finished. The mark stays collapsed — a restored session has text, and the
-    /// first live turn is not what it yields to any more.
+    /// #809: a replay finished. Only the replay marker clears, so the one-row mark the resume was
+    /// given survives until the operator's own turn takes it down.
     pub fn end_replay(&self) {
+        self.replay_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.draw();
     }
 
@@ -1821,9 +1834,17 @@ impl<B: Backend> TuiUi<B> {
     /// Called from the `UserTurn` arm, so a LIVE session collapses at exactly the same moment a
     /// resumed one does: on its first message, never at a later operator turn.
     fn yield_splash(&self) {
-        let mut collapsed = self.splash_collapsed.lock().unwrap();
-        if !*collapsed {
-            *collapsed = true;
+        // A replayed turn is the transcript being restored, not the operator typing, so it leaves
+        // the mark alone; only a live turn takes it the rest of the way down.
+        if self
+            .replay_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut stage = self.splash_stage.lock().unwrap();
+        if *stage != crate::splash::SplashStage::Gone {
+            *stage = crate::splash::SplashStage::Gone;
             // Drawn from the arm's normal repaint, not here: this holds the lock.
         }
     }
@@ -6362,8 +6383,9 @@ impl<B: Backend> TuiUi<B> {
             // up the art costs a conversation 28 rows to repeat a mark the operator has seen, which
             // is the defect; the one-row compact mark is all that is allowed to remain.
             let mode = *self.splash_mode.lock().unwrap();
+            let stage = *self.splash_stage.lock().unwrap();
             let full_art_allowed =
-                mode == crate::splash::SplashMode::Full && !*self.splash_collapsed.lock().unwrap();
+                mode == crate::splash::SplashMode::Full && stage == crate::splash::SplashStage::Art;
             let banner = if mode == crate::splash::SplashMode::Off {
                 Vec::new()
             } else if full_art_allowed {
@@ -6414,10 +6436,13 @@ impl<B: Backend> TuiUi<B> {
                         health.as_deref(),
                     )
                 }
-            } else if mode == crate::splash::SplashMode::Compact {
+            } else if mode == crate::splash::SplashMode::Compact
+                || stage == crate::splash::SplashStage::Compact
+            {
                 // An operator who asked for `compact` gets the one-row mark for the whole session:
                 // the art never draws, and the mark keeps drawing once the session has text —
-                // asking for it means exactly that.
+                // asking for it means exactly that. A RESUMED session reaches here too while its
+                // replay runs: it was given the mark at launch and keeps it until its own turn.
                 let health = self.memory_health.lock().unwrap().clone();
                 compact_banner(f.area().width, f.area().height, &theme, health.as_deref())
             } else {
@@ -6482,6 +6507,12 @@ impl<B: Backend> TuiUi<B> {
             // `irc` `-!- session` row is on screen, and it has to be taken BEFORE the banner is
             // moved into the renderer below.
             let banner_blank = banner.is_empty();
+            // #809: the `irc` banner's own `-!- session` row is drawn by the FULL art only -- the
+            // one-row compact mark carries no facts, so a collapsed frame is blank of the name even
+            // though a mark is on screen. The header's suppression keys on THIS, not on
+            // `banner_blank`, or a resumed `irc` session (compact mark during the replay, #147) would
+            // have the name on neither surface.
+            let irc_session_row_drawn = theme.is_irc() && full_art_allowed;
             if !banner_blank {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
             }
@@ -6529,13 +6560,14 @@ impl<B: Backend> TuiUi<B> {
             // session header alone.
             //
             // #809: the `irc` theme normally shows this in its own `-!- session` banner row, which
-            // is why it is suppressed here. But `Full` now draws NO banner once the session has
-            // text, and on that path the banner row is gone — so the suppression would leave the
-            // irc session with no name anywhere. The rule is therefore "the row is missing, so the
-            // header says it", not "the theme is irc, so stay quiet": an irc session with the art
-            // up still keeps its banner row and no duplicate.
+            // is why it is suppressed here. But that row belongs to the FULL art, and #809 takes the
+            // art away as soon as the screen has text (and on a resumed session replaces it with the
+            // one-row mark), so the row is gone on exactly the frames that matter — and the
+            // suppression would leave the irc session with no name anywhere. The rule is therefore
+            // "the row is missing, so the header says it", not "the theme is irc, so stay quiet": an
+            // irc session with the art up still keeps its banner row and no duplicate.
             let session_field = match &view {
-                View::Main if !theme.is_irc() || banner_blank => {
+                View::Main if !irc_session_row_drawn => {
                     let display = self.session_display.lock().unwrap().clone();
                     if display.is_empty() {
                         self.session_label.lock().unwrap().clone()

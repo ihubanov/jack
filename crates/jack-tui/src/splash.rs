@@ -171,6 +171,25 @@ pub enum SplashMode {
     Off,
 }
 
+/// #809: how far this SESSION has gone in taking the banner down.
+///
+/// Distinct from `SplashMode`, which is the operator's setting: the setting says whether the art
+/// may ever draw, while this records what the screen has already earned. A resumed session steps
+/// `Art` -> `Compact` when its replay starts (the mark stands in for history the operator is
+/// re-reading) and a live turn steps on to `Gone`, because from then the header says the name the
+/// mark carried. Collapsing a resumed session straight to `Gone` is what `gate147` caught: the mark
+/// it was owed at launch vanished without the operator having typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum SplashStage {
+    /// The full art, on a fresh session before its first message.
+    #[default]
+    Art,
+    /// The one-row mark: a resumed session, or an explicit `compact`.
+    Compact,
+    /// Nothing: the session has the operator's own turn in it.
+    Gone,
+}
+
 impl SplashMode {
     /// Parse a `ui.splash` value. An unknown name is refused by the caller rather than guessed, so a
     /// typo is visible instead of silently giving the default.
