@@ -171,6 +171,12 @@ const BACKFILL_QUEUE_CAP: usize = 4 * crate::transcript_dense::MAX_BACKFILL_INPU
 /// monopolise the batch the turn's own new rows need.
 const IDLE_BACKFILL_ROWS: usize = crate::transcript_dense::MAX_BACKFILL_INPUTS / 2;
 
+/// The smallest batch bug #810 pins its measurement on, and the point a retry stops halving.
+///
+/// A retry halves down to this: when a batch of this size still fails, the row is tried alone and,
+/// if it fails alone, it is `Poisoned`.
+const MIN_BACKFILL_RETRY: usize = 1;
+
 /// #801: how many `record` calls pass between idle backlog passes.
 ///
 /// The trigger is a counter rather than a clock: `record` runs on the turn path and already holds
@@ -817,6 +823,12 @@ pub struct DynmemStore {
     sweep_cursor: Arc<AtomicUsize>,
     /// #801: vectors **this process** persisted, for the N/M progress line.
     swept_written: Arc<AtomicUsize>,
+    /// #810: rows a bulk drain stepped over because they failed **alone**.
+    ///
+    /// Counted here rather than left for the caller to infer: the CLI would otherwise have to
+    /// diff the cursor against the rows it asked for, which cannot tell a poisoned row from an
+    /// already-dense one it skipped over.
+    poisoned_skipped: Arc<AtomicUsize>,
     /// #801: `record` calls since the last idle sweep — the trigger, in place of a timer.
     ticks: Arc<AtomicU32>,
     /// At most one backlog sweep in flight.
@@ -846,6 +858,7 @@ impl DynmemStore {
             queued: Arc::new(Mutex::new(Vec::new())),
             sweep_cursor: Arc::new(AtomicUsize::new(sweep_cursor)),
             swept_written: Arc::new(AtomicUsize::new(0)),
+            poisoned_skipped: Arc::new(AtomicUsize::new(0)),
             ticks: Arc::new(AtomicU32::new(0)),
             sweeping: Arc::new(AtomicBool::new(false)),
         }
@@ -1265,6 +1278,16 @@ impl DynmemStore {
         self.sweep_cursor.load(Ordering::Relaxed)
     }
 
+    /// How many rows this process has **poisoned** — stepped over because they failed alone (#810).
+    ///
+    /// A cumulative count for the run's summary, because [`BatchOutcome::Poisoned`] says only that
+    /// *this* batch poisoned one. The alternative is for the caller to diff the cursor against the
+    /// rows it asked for, which cannot tell a skipped poisoned row from a dense one it passed over.
+    #[must_use]
+    pub fn backfill_poisoned(&self) -> usize {
+        self.poisoned_skipped.load(Ordering::Relaxed)
+    }
+
     /// Take ONE bounded batch of the backlog and land it, **on this thread** (#801 follow-up).
     ///
     /// This is the bulk path `jack transcript backfill` drives: unlike [`DynmemStore::maybe_sweep`]
@@ -1281,9 +1304,21 @@ impl DynmemStore {
     ///   instead of stepping over it. [`DynmemStore::drain_pending`] is not reused directly because
     ///   it drains a queue shared with the live write path; the semantics are.
     ///
+    /// # A failed request halves and retries (#810)
+    ///
+    /// A request the endpoint can finish is a request that finishes, but a batch that is too big for
+    /// the box in front of it never will. So a failed request is retried at half the size, from the
+    /// **same start row**, and halving continues down to a single row. The start row is unchanged,
+    /// so a halved retry re-embeds no row a wider attempt had not already failed on — the prefix the
+    /// wider attempt covered is simply the same prefix, and nothing is skipped or paid for twice.
+    ///
+    /// A single row that still fails alone is **poisoned**: it moves the cursor PAST it so the
+    /// backlog does not wedge on it forever (1 643 rows sat behind one such row at cursor 3207 on
+    /// the operator's store). The cause is returned so the run can say what it was.
+    ///
     /// `limit` is clamped to [`crate::transcript_dense::MAX_BACKFILL_INPUTS`], which is what one
-    /// `embed_batch` is: the caller paces **requests**, so a larger `--limit` is a larger loop, not
-    /// a larger request.
+    /// request is: the caller paces **requests**, so a larger `--limit` is a larger loop, not a
+    /// larger request.
     pub fn backfill_batch(&self, limit: usize) -> BatchOutcome {
         let Some(dense) = self.dense.as_ref().map(Arc::clone) else {
             return BatchOutcome::Unarmed;
@@ -1317,18 +1352,68 @@ impl DynmemStore {
             write_cursor(&self.dir, end);
             return BatchOutcome::Skipped { cursor: end };
         }
-        let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
-        let Some(vectors) = dense.embed_batch(&texts) else {
-            // The cursor does not move: nothing landed, so the whole batch is retried next time.
-            return BatchOutcome::Failed { cursor: start };
+
+        // Halve and retry (#810). `take` is the size of the NEXT attempt; it shrinks by half after
+        // every failure and stops at one row, so this loop is at most `log2(batch.len())` wide and
+        // the final attempt is always a single row.
+        let mut take = batch.len();
+        loop {
+            let texts: Vec<String> = batch
+                .iter()
+                .take(take)
+                .map(|(_, _, text)| text.clone())
+                .collect();
+            match dense.embed_bulk(&texts) {
+                Ok(vectors) => {
+                    // A halved batch covers fewer rows, so the cursor stops at the last one it
+                    // actually landed rather than at the full range it asked for.
+                    return self.land(&mut store, &batch[..take], vectors, start);
+                }
+                Err(cause) => {
+                    if take > MIN_BACKFILL_RETRY {
+                        // `(take + 1) / 2` rather than `take / 2` so the halving always makes
+                        // progress on an odd size (7 -> 4 -> 2 -> 1) instead of stalling at 1.
+                        take = take.div_ceil(2);
+                        continue;
+                    }
+                    // One row, alone, and it still failed: skip it so the drain can continue past
+                    // it. The cursor moves one row on and the cause rides back to the caller.
+                    let next = batch[0].0 + 1;
+                    self.sweep_cursor.fetch_max(next, Ordering::Relaxed);
+                    write_cursor(&self.dir, next);
+                    self.poisoned_skipped.fetch_add(1, Ordering::Relaxed);
+                    return BatchOutcome::Poisoned {
+                        cursor: next,
+                        cause: cause.to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Land `vectors` against the first rows of `batch` and move the cursor past what landed.
+    ///
+    /// Split out of [`DynmemStore::backfill_batch`] so the halved-retry loop there stays about the
+    /// retry policy and not about the write. `start` is the cursor the batch began at, which is also
+    /// what a batch that lands nothing reports.
+    fn land(
+        &self,
+        store: &mut VectorStore,
+        batch: &[(usize, String, String)],
+        vectors: Vec<Vec<f32>>,
+        start: usize,
+    ) -> BatchOutcome {
+        let Some(dense) = self.dense.as_ref() else {
+            return BatchOutcome::Unarmed;
         };
         let mut covered = 0usize;
         // Where the cursor may go. Every arm sets it, so it cannot be forgotten: a landed vector
         // and a vanished row are both stepped over, and a failed WRITE stays ON the row so the
         // retry lands there rather than past it.
         let mut next = start;
+        let mut write_error: Option<std::io::Error> = None;
         for ((row, id, _), vector) in batch.iter().zip(vectors) {
-            match set_vector(&mut store, id, &vector, dense.model()) {
+            match set_vector(store, id, &vector, dense.model()) {
                 Ok(true) => {
                     covered += 1;
                     self.swept_written.fetch_add(1, Ordering::Relaxed);
@@ -1340,7 +1425,8 @@ impl DynmemStore {
                 Ok(false) => next = row + 1,
                 // The row exists but could not be written: the drain stops here and the cursor
                 // stays ON it, so the next batch retries it instead of skipping a sparse row.
-                Err(_) => {
+                Err(err) => {
+                    write_error = Some(err);
                     next = *row;
                     break;
                 }
@@ -1348,10 +1434,21 @@ impl DynmemStore {
         }
         self.sweep_cursor.fetch_max(next, Ordering::Relaxed);
         write_cursor(&self.dir, next);
+        if let Some(err) = write_error {
+            // A write failure is a different thing from the request failure `Poisoned` names, and
+            // it must keep the cursor ON the row — but it still carries its cause (#810).
+            return BatchOutcome::Failed {
+                cursor: next,
+                cause: format!("the vector could not be written to the store: {err}"),
+            };
+        }
         if covered == 0 && next == start {
             // Nothing landed and the cursor could not move: reporting this as "covered" would let
             // the caller loop without visible progress.
-            return BatchOutcome::Failed { cursor: start };
+            return BatchOutcome::Failed {
+                cursor: start,
+                cause: "the batch held no row that could be written".to_string(),
+            };
         }
         BatchOutcome::Covered {
             covered,
@@ -1368,11 +1465,15 @@ impl DynmemStore {
 
 /// What one [`DynmemStore::backfill_batch`] did (#801 follow-up).
 ///
-/// Reported rather than collapsed into a count because the caller has to tell four different
-/// outcomes apart to say anything honest: an unarmed tier is a refusal, an exhausted store is a
-/// finished job, a skipped range is progress that covered nothing, and a failure must not read as
-/// progress at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Reported rather than collapsed into a count because the caller has to tell the outcomes apart to
+/// say anything honest: an unarmed tier is a refusal, an exhausted store is a finished job, a
+/// skipped range is progress that covered nothing, a failure must not read as progress at all, and a
+/// poisoned row is progress that also has to be named.
+///
+/// `Clone` but not `Copy`: [`Self::Failed`] and [`Self::Poisoned`] carry the cause as a `String`
+/// (#810), which is the whole point of the arm — a caller that only saw a marker could not tell an
+/// operator anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOutcome {
     /// No dense tier is attached, so no row can be embedded.
     Unarmed,
@@ -1391,9 +1492,29 @@ pub enum BatchOutcome {
         cursor: usize,
     },
     /// The embed failed; no row was written and the cursor did not move.
+    ///
+    /// This arm now carries the **cause** (#810). It used to be a bare marker, which left the CLI
+    /// able to say only that something had failed — no status, no timeout, no body, nothing an
+    /// operator could act on.
     Failed {
         /// The unchanged cursor.
         cursor: usize,
+        /// Why, already redacted.
+        cause: String,
+    },
+    /// One row failed **alone**, after the batch had been halved down to it, so the cursor was
+    /// advanced PAST it (#810).
+    ///
+    /// This is the difference between a poisoned row and a failed one, and it is what unsticks a
+    /// drain: 1 643 rows sat behind a single row that could not be embedded at cursor 3207. The row
+    /// is not retried by this run — the cursor has gone by — but it is still sparse, so a later run
+    /// after the cause is fixed will reach it once the backlog ahead of it is drained and the cursor
+    /// is reset or the store re-swept from the start.
+    Poisoned {
+        /// Where the cursor now stands: one past the skipped row.
+        cursor: usize,
+        /// Why the row failed, already redacted.
+        cause: String,
     },
 }
 
@@ -1833,6 +1954,7 @@ mod tests {
     use super::*;
     use jack_provider::ContentBlock;
     use serde_json::json;
+    use std::time::Duration;
 
     fn chunk(id: &str, session: Option<&str>) -> Chunk {
         Chunk::new(
@@ -3043,9 +3165,231 @@ mod tests {
         );
     }
 
-    /// A failed embed lands nothing, so the cursor must not move past rows that never got a vector.
+    /// A transport that fails on batches wider than `max` and answers below it, recording each
+    /// request's width **and the deadline it was handed**.
+    ///
+    /// This is the #810 shape in one object: the box in front of the endpoint cannot finish a wide
+    /// batch in time, so the batch policy has to halve down to something it can. Recording the
+    /// deadline as well as the width lets one test prove both halves of the defect — that the retry
+    /// halves at all, and that the budget it gets is the bulk one scaled by width rather than the
+    /// interactive constant (#810).
+    struct Shrinking {
+        max: usize,
+        seen: std::sync::Mutex<Vec<(usize, std::time::Duration)>>,
+    }
+
+    impl Shrinking {
+        fn new(max: usize) -> Self {
+            Self {
+                max,
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<(usize, std::time::Duration)> {
+            self.seen
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl crate::lesson_embed::EmbedTransport for Shrinking {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            timeout: Duration,
+        ) -> Result<crate::lesson_embed::Reply, String> {
+            let request: serde_json::Value =
+                serde_json::from_slice(body).map_err(|err| err.to_string())?;
+            let inputs = request["input"].as_array().map_or(0, Vec::len);
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push((inputs, timeout));
+            }
+            if inputs > self.max {
+                // The interactive wording, so the test can tell a timeout from a transport fault.
+                return Err(format!("the request timed out on {inputs} inputs"));
+            }
+            let data: Vec<serde_json::Value> = (0..inputs)
+                .map(|_| serde_json::json!({ "embedding": [1.0, 0.0, 0.0, 0.0] }))
+                .collect();
+            Ok(crate::lesson_embed::Reply {
+                status: 200,
+                body: json!({ "data": data }).to_string().into_bytes(),
+            })
+        }
+    }
+
+    /// A transport that fails whenever one specific text is in the batch.
+    ///
+    /// Every other batch answers, so the only way to make progress is to halve down to the
+    /// poisoned row, fail on it alone, and step over it (#810).
+    struct Poisoned(&'static str);
+
+    impl crate::lesson_embed::EmbedTransport for Poisoned {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<crate::lesson_embed::Reply, String> {
+            let request: serde_json::Value =
+                serde_json::from_slice(body).map_err(|err| err.to_string())?;
+            let inputs: Vec<&str> = request["input"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+                .unwrap_or_default();
+            if inputs.contains(&self.0) {
+                return Err("the endpoint answered 500 on this row".to_string());
+            }
+            let data: Vec<serde_json::Value> = inputs
+                .iter()
+                .map(|_| serde_json::json!({ "embedding": [1.0, 0.0, 0.0, 0.0] }))
+                .collect();
+            Ok(crate::lesson_embed::Reply {
+                status: 200,
+                body: json!({ "data": data }).to_string().into_bytes(),
+            })
+        }
+    }
+
+    /// Build a tier over an arbitrary transport, so a test can drive the batch policy.
+    fn tier_over(
+        transport: Arc<dyn crate::lesson_embed::EmbedTransport + Send + Sync>,
+    ) -> Arc<crate::transcript_dense::TranscriptDense> {
+        Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            transport,
+        ))
+    }
+
+    /// A request too wide for the box is halved until it fits, and the rows that then land are
+    /// covered with a cursor past them (#810).
+    ///
+    /// The measured failure was every 32-row batch timing out at 20 s; halving is what turns that
+    /// from "the drain never moves" into "it moves at whatever width the endpoint can take".
     #[test]
-    fn a_failed_bulk_batch_leaves_the_cursor_where_it_stood() {
+    fn a_batch_the_endpoint_cannot_take_in_one_go_is_halved_until_it_lands() {
+        let dir = scratch("bulk-halve");
+        // `scratch` is a CONFIG HOME; the cursor lives beside the rows, under `dynmem`.
+        let store_dir = dir.join("dynmem");
+        let transport = Arc::new(Shrinking::new(2));
+        let store = seed(
+            &dir,
+            &[
+                ("a", "a chunk long enough to be real"),
+                ("b", "another chunk long enough"),
+                ("c", "a third chunk long enough"),
+                ("d", "a fourth chunk long enough"),
+            ],
+        )
+        .with_dense(tier_over(Arc::clone(&transport) as Arc<_>));
+
+        let outcome = store.backfill_batch(4);
+        let seen = transport.seen();
+        let widths: Vec<usize> = seen.iter().map(|(width, _)| *width).collect();
+        assert_eq!(
+            widths,
+            vec![4, 2],
+            "the batch halves once, from the full width to one the endpoint answers"
+        );
+        // Both halves of the #810 defect, on the same requests: the deadline is the BULK one,
+        // scaled by the width it is handed, and never the 20 s interactive constant that timed out.
+        for (width, timeout) in &seen {
+            assert_eq!(
+                *timeout,
+                crate::transcript_dense::bulk_timeout(*width),
+                "{width} inputs must get the scaled bulk deadline"
+            );
+            assert_ne!(*timeout, crate::lesson_embed::EMBED_TIMEOUT);
+        }
+        assert_eq!(
+            outcome,
+            BatchOutcome::Covered {
+                covered: 2,
+                cursor: 2
+            },
+            "the rows the halved retry could land are covered, cursor past them"
+        );
+        assert_eq!(
+            read_cursor(&store_dir),
+            2,
+            "and the cursor is persisted there"
+        );
+        // The two landed rows really carry vectors, so halving is not just a smaller cursor move.
+        assert_eq!(store.backfill_progress().vectors, 2);
+    }
+
+    /// A row that fails even ALONE is poisoned: the cursor steps past exactly that row and the
+    /// drain continues with the rows behind it (#810, the 1 643-rows-behind-one-row wedge).
+    #[test]
+    fn a_row_that_fails_alone_is_poisoned_and_the_drain_continues() {
+        let dir = scratch("bulk-poison");
+        // `scratch` is a CONFIG HOME; the cursor lives beside the rows, under `dynmem`.
+        let store_dir = dir.join("dynmem");
+        let store = seed(
+            &dir,
+            &[
+                ("a", "a chunk long enough to be real"),
+                ("b", "the poisoned chunk"),
+                ("c", "a third chunk long enough"),
+            ],
+        )
+        .with_dense(tier_over(Arc::new(Poisoned("the poisoned chunk"))));
+
+        // Batch 1: 3 fails (b is in it), 2 fails (b still is), 1 lands "a". Cursor stops at 1.
+        assert_eq!(
+            store.backfill_batch(3),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 1
+            },
+            "the halving reaches the one good row ahead of the poisoned one"
+        );
+        assert_eq!(read_cursor(&store_dir), 1);
+
+        // Batch 2: 2 fails (b is first), 1 fails alone on b ⇒ poisoned, cursor steps PAST b.
+        let BatchOutcome::Poisoned { cursor, cause } = store.backfill_batch(3) else {
+            panic!("a row that fails alone must be reported as poisoned");
+        };
+        assert_eq!(cursor, 2, "the cursor moves exactly one past the bad row");
+        assert!(
+            cause.contains("500"),
+            "the poison carries the cause, got {cause:?}"
+        );
+        assert_eq!(read_cursor(&store_dir), 2, "and it is persisted");
+        assert_eq!(store.backfill_poisoned(), 1, "the skip is counted");
+
+        // Batch 3: the row BEHIND the poisoned one still embeds — this is what used to wedge.
+        assert_eq!(
+            store.backfill_batch(3),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 3
+            },
+            "the drain continues past the poisoned row"
+        );
+        assert_eq!(store.backfill_batch(3), BatchOutcome::Exhausted);
+        assert_eq!(
+            store.backfill_progress().vectors,
+            2,
+            "only the poisoned row is left sparse"
+        );
+    }
+
+    /// A dead endpoint still reports a cause even once every row has been poisoned through.
+    ///
+    /// Every row fails alone in turn, so the store ends exhausted with all rows skipped — the run
+    /// is not wedged and each skip says why.
+    #[test]
+    fn a_dead_endpoint_poisons_every_row_and_still_reports_its_cause() {
         struct Dead;
         impl crate::lesson_embed::EmbedTransport for Dead {
             fn post_json(
@@ -3059,21 +3403,25 @@ mod tests {
             }
         }
         let dir = scratch("bulk-fail");
-        let dead = Arc::new(crate::transcript_dense::TranscriptDense::new(
-            jack_dynmem::embed::EmbedConfig {
-                url: "http://embed.test/v1/embeddings".into(),
-                model: "m".into(),
-                api_key: None,
-            },
-            Arc::new(Dead),
-        ));
-        let store = seed(&dir, &[("a", "a chunk long enough to be real")]).with_dense(dead);
-        assert_eq!(
-            store.backfill_batch(4),
-            BatchOutcome::Failed { cursor: 0 },
-            "a dead embedder is a failure, not a covered batch"
+        let store_dir = dir.join("dynmem");
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")])
+            .with_dense(tier_over(Arc::new(Dead)));
+
+        let BatchOutcome::Poisoned { cursor, cause } = store.backfill_batch(4) else {
+            panic!("a dead embedder poisons the row it cannot embed");
+        };
+        assert_eq!(cursor, 1);
+        assert!(
+            cause.contains("no endpoint"),
+            "the failure must carry the transport's own cause, got {cause:?}"
         );
-        assert_eq!(read_cursor(&dir), 0, "the cursor must not step past it");
+        assert_eq!(
+            read_cursor(&store_dir),
+            1,
+            "the cursor steps past the poisoned row"
+        );
+        assert_eq!(store.backfill_poisoned(), 1, "and the skip is counted");
+        assert_eq!(store.backfill_batch(4), BatchOutcome::Exhausted);
     }
 
     /// A vector that cannot be WRITTEN stops the drain ON its row, so a later pass retries it.
@@ -3109,10 +3457,13 @@ mod tests {
         std::fs::create_dir(&file).expect("stand a directory in its place");
 
         let outcome = store.backfill_batch(3);
-        assert_eq!(
-            outcome,
-            BatchOutcome::Failed { cursor: 0 },
-            "nothing landed, so the batch reports failure at the row it stopped on"
+        let BatchOutcome::Failed { cursor, cause } = outcome else {
+            panic!("nothing landed, so the batch reports failure at the row it stopped on: {outcome:?}");
+        };
+        assert_eq!(cursor, 0);
+        assert!(
+            cause.contains("could not be written"),
+            "a write failure names itself rather than reading as an embed failure, got {cause:?}"
         );
         assert_eq!(
             read_cursor(&store_dir),
@@ -3138,8 +3489,9 @@ mod tests {
     #[test]
     fn an_unarmed_store_reports_unarmed() {
         let dir = scratch("bulk-unarmed");
+        let store_dir = dir.join("dynmem");
         let store = seed(&dir, &[("a", "a chunk long enough to be real")]);
         assert_eq!(store.backfill_batch(4), BatchOutcome::Unarmed);
-        assert_eq!(read_cursor(&dir), 0);
+        assert_eq!(read_cursor(&store_dir), 0);
     }
 }
