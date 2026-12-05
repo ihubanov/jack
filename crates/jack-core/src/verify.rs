@@ -1185,6 +1185,16 @@ impl CriteriaDeriver for SpannedDeriver {
         calls: &[ToolCall],
     ) -> Option<Vec<DerivedCriterion>> {
         let criteria = self.inner.derive(request, task, calls)?;
+        // #803 FIRST, before the span filter: a criterion satisfied by an absence ("no subtasks
+        // were spawned") is dropped here, because no call can ever cite it and the span rule below
+        // would happily keep it (the task's own prose is what the deriver copied it from).
+        //
+        // The order matters twice. It is what makes half 2 work — a derivation whose criteria were
+        // ALL of this shape leaves `spoke` false, so the #651 `None` arm below does not fire and the
+        // answer is `Some(vec![])`, which retires the end-state arm and lets the turn conclude
+        // instead of being refused to empty. And it keeps the #651 rule measuring what it was
+        // written for: real end-state criteria, not prose about execution.
+        let criteria = keep_provable(criteria);
         // A derivation the task's statement says nothing about is **no usable derivation**, not an
         // empty one — and the difference decides the verdict. `Some(vec![])` is "the check ran and
         // found nothing to judge", which retires the end-state arm and lets the judge pass on
@@ -1193,6 +1203,9 @@ impl CriteriaDeriver for SpannedDeriver {
         // stops A.5 becoming an escape: a model cannot conclude a task that states its acceptance by
         // having every invented criterion dropped for it.
         let states_acceptance = !task.is_empty();
+        // `spoke` is the PROVABILITY-filtered list, deliberately: a derivation that said only
+        // "no fan-out" did speak, but it said nothing the log can prove, so the `None` arm must not
+        // take it (see the note above) — that is #803's half 2.
         let spoke = !criteria.is_empty();
         let kept = keep_spanned(criteria, task);
         if states_acceptance && spoke && kept.is_empty() {
@@ -1200,6 +1213,206 @@ impl CriteriaDeriver for SpannedDeriver {
         }
         Some(kept)
     }
+}
+
+// --- #803: a criterion satisfied by an ABSENCE, or by HOW the run was run ----------------------
+//
+// The defect. Four sessions burned their whole refusal budget and ended the turn EMPTY on criteria
+// the deriver wrote from prose about how the *previous* run had executed:
+//
+//   "The work was carried out in a single direct thread, with no graph subtasks spawned"
+//   "No background agents were launched during the run"
+//   "No TodoWrite fan-outs were issued"
+//   "Steps were executed sequentially rather than in parallel fan-out"
+//
+// Every one is a **negative or process** goal — satisfied by NOT doing something, or by the run's
+// shape rather than its result. No tool call can ever cite that a subtask was not spawned: the log
+// of a run that spawned none is indistinguishable, from the call alone, from a log that never
+// looked. The deriver therefore answers `evidence: null` every turn, [`check_citations`] refuses
+// every turn with "no tool call was cited", and the run is refused until the budget is gone.
+//
+// The fix is the #661 (B) shape one level out: a criterion no call can supply is not judged on its
+// citation — but here it is dropped outright, because unlike a reply-form criterion there is
+// nothing else to judge it against. It is §4's own rule (a goal must be *measured*) applied to the
+// criteria themselves: **an unfalsifiable goal cannot be falsified, so it must not be demanded.**
+//
+// Three properties, all load-bearing:
+//
+// * **It is a code filter, never a prompt instruction** (#651's standing rule, :1075). The prompt
+//   is told as well, but a deriver told not to write these still writes them; the drop has to be
+//   applied to the output, where it can be checked rather than trusted.
+// * **Only a criterion with NO citation is dropped.** A negative criterion the deriver did cite is
+//   left exactly as it was, because there the citation is real evidence of something and #600 must
+//   keep grading it — that is what makes this inert on every honest row.
+// * **The keyword test is conservative in the direction of keeping.** Dropping a real criterion
+//   silently switches a check off; keeping a bad one costs one bounded steer. So a criterion
+//   qualifies only on a process-and-nothing-else phrase ("run in a single thread"), or on a process
+//   word AND an absence word, and in both cases only when it names nothing measurable — which is
+//   how "no failing tests", the canonical measurable negative, is protected by a veto rather than
+//   by a special case.
+
+/// Words naming the run's SHAPE — the process by which work happened rather than what it produced.
+///
+/// Matched as substrings of the lowercased criterion, so `spawn` covers `spawned`/`spawning` and
+/// `subtask` covers `subtasks`. A process word is necessary but never sufficient on its own: "the
+/// build runs in parallel" is process prose, while "a background agent was launched and its
+/// output is in `report.md`" is still provable, and only the absence pairing (or a
+/// [`SHAPE_MARKERS`] phrase) separates them.
+const PROCESS_MARKERS: &[&str] = &[
+    "spawn",
+    "launch",
+    "fan-out",
+    "fan out",
+    "fanout",
+    "subtask",
+    "sub-agent",
+    "subagent",
+    "background agent",
+    "background task",
+    "in parallel",
+    "parallel",
+    "single thread",
+    "direct thread",
+    "one thread",
+    "sequential",
+    "sequentially",
+    "delegat",
+    "graph subtask",
+    "how the work was carried out",
+];
+
+/// Phrases that are process-and-nothing-else, so the criterion needs no absence word to qualify.
+///
+/// "The work ran in a single thread" names no `no`/`not` at all, yet it is exactly the same
+/// unfalsifiable shape — the run's own execution style, which the log cannot witness. This list is
+/// the subset of [`PROCESS_MARKERS`] with no other reading; the ambiguity of `parallel`, `spawn` and
+/// `launch` (each can describe a real, loggable action) is why they are NOT here.
+const SHAPE_MARKERS: &[&str] = &[
+    "single thread",
+    "direct thread",
+    "one thread",
+    "sequential",
+    "fan-out",
+    "fan out",
+    "fanout",
+    "graph subtask",
+    "how the work was carried out",
+];
+
+/// Words that make a criterion an ABSENCE claim — true because something did not happen.
+///
+/// `rather than` is here for the fourth reported criterion ("sequentially **rather than** in
+/// parallel fan-out"), which names no "no"/"not" at all and would otherwise slip through. Trailing
+/// spaces are part of the marker so `no` cannot match inside `node` or `not` inside `nothing` in a
+/// way that pulls in the wrong sense.
+const ABSENCE_MARKERS: &[&str] = &[
+    "no ",
+    "not ",
+    "none",
+    "never",
+    "without ",
+    "rather than",
+    "zero ",
+    "did not",
+    "was not",
+    "were not",
+    "is not",
+    "are not",
+    "does not",
+    "do not",
+];
+
+/// Words that make a criterion MEASURABLE — something a call can print, count or open.
+///
+/// This is the veto list: a criterion naming one of these is provable in principle even when it is
+/// phrased negatively, so it is kept. `tests`/`warnings`/`errors` are here for exactly the
+/// "no failing tests" family the issue calls out as the trap.
+const MEASURABLE_MARKERS: &[&str] = &[
+    "test",
+    "error",
+    "warning",
+    "coverage",
+    "exit code",
+    "exit status",
+    "status code",
+    "returned",
+    "prints",
+    "printed",
+    "stdout",
+    "output",
+    "file",
+    "page",
+    "response",
+    "endpoint",
+    "port",
+    "http",
+    "html",
+    "commit",
+    "branch",
+    "diff",
+    "record",
+    "row",
+    "count",
+    "number",
+    "line",
+    "size",
+    "byte",
+];
+
+/// **#803: is this criterion satisfied by an absence or by process prose, so no call can cite it?**
+///
+/// A criterion qualifies on EITHER of two arms, and must in both cases carry no measurable word:
+///
+/// 1. a [`SHAPE_MARKERS`] phrase — process-and-nothing-else ("run in a single thread", "no
+///    fan-out"); or
+/// 2. a [`PROCESS_MARKERS`] word **and** an [`ABSENCE_MARKERS`] word — "no subtasks were spawned",
+///    "no background agents were launched".
+///
+/// The [`MEASURABLE_MARKERS`] veto is what keeps "no failing tests" and "no errors in the build
+/// log" — negatives that are entirely provable — from being dropped. It is applied as a veto rather
+/// than as a third required signal so a criterion naming a count stays even when its wording is
+/// otherwise process-shaped.
+///
+/// **What it can wrongly drop:** a criterion that mixes an unprovable clause with a provable one
+/// ("no subagent was launched"). That is a missed catch, never a false refusal — the same direction
+/// [`is_reply_form`] errs in, and the direction the issue asks for.
+///
+/// **What it never drops:** anything the caller already has a citation for — that rule lives in
+/// [`keep_provable`], not here, so this stays a pure question about text.
+#[must_use]
+pub fn is_self_evident(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if MEASURABLE_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    if SHAPE_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    PROCESS_MARKERS.iter().any(|needle| lower.contains(needle))
+        && ABSENCE_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// **#803**: drop every criterion that is self-evident AND cites nothing.
+///
+/// An uncited self-evident criterion is the unprovable shape; a cited one is left to #600, which
+/// grades the citation it has. Ties the two facts together here rather than in [`is_self_evident`]
+/// because "cites nothing" is a property of the [`DerivedCriterion`], not of its text.
+///
+/// A list that filters down to **nothing** is deliberately still `Some(vec![])` rather than `None`
+/// (unlike [`SpannedDeriver`]'s #651 arm). `None` means "the derivation failed open", which re-arms
+/// the `derived.is_none()` end-state arm; `Some(vec![])` means "the check ran and found nothing to
+/// judge", so that arm is retired. Here the criteria were *checked and found unprovable* — the run
+/// did everything the task asked — so the answer must be "nothing to judge", never "derivation
+/// missing", or a run that did nothing wrong gets refused again by the arm the drop just cleared.
+#[must_use]
+pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
+    criteria
+        .into_iter()
+        .filter(|criterion| criterion.evidence.is_some() || !is_self_evident(&criterion.text))
+        .collect()
 }
 
 /// Why one criterion has no valid evidence. This is the block's reason text, and what the final
@@ -1867,6 +2080,15 @@ fn check_citations_inner(
             }
         }
         let Some(id) = criterion.evidence else {
+            // #803: an absence/process criterion ("no subtasks spawned", "run in a single thread")
+            // is one no call can cite, so an uncited one is not a fault. This is [keep_provable]'s
+            // rule applied a second time, here rather than only at the deriver boundary, so a
+            // caller that hands criteria straight to `prove_goal_in` (a test seam, or a future
+            // path that skipped the filter) still cannot be refused on one. Inert on the shipped
+            // path, where the filter has already dropped these.
+            if is_self_evident(&criterion.text) {
+                continue;
+            }
             // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
             // evidence cited" is not a fault the turn could repair by looking harder — it is "not
             // checkable here". Refusing it was pure over-blocking, and it cost the operator a model
@@ -2151,6 +2373,19 @@ fn prove_goal_inner(
             });
         }
     }
+    // **#803 half 2** — the belt to the deriver filter's braces, and the literal requirement: a
+    // turn is never refused on a structurally unprovable criterion. Whatever arm produced the item
+    // (a citation that failed, a stale one, the surface pass above), an absence/process criterion is
+    // dropped from the refusal so it cannot burn the budget. Done as a FINAL filter rather than at
+    // each push site so no arm can reintroduce one, and after the loop so the evidence-bar pass
+    // still ran against the full list.
+    //
+    // Reached in the shipped path only for a criterion the deriver DID cite on one of these shapes,
+    // since [`keep_provable`] has already dropped the uncited ones — so a cited one is still graded
+    // where it was right, and only its *failure* is forgiven. The turn's answer is what matters:
+    // "no subtasks were spawned (the cited call was stale)" is not a fact the model can fix by
+    // running anything, so it must not block.
+    unverified.retain(|item| !is_self_evident(item.text()));
     unverified
 }
 
@@ -2236,6 +2471,12 @@ fn prove_goal_in_inner(
             });
         }
     }
+    // **#803**: the same final filter as [`prove_goal_inner`]'s, and needed HERE because this pass
+    // re-adds by criterion: an item the inner filter dropped no longer counts as "already refused"
+    // below, so the surface arm would happily put an absence criterion straight back. Kept before
+    // the coherence push — that gap is a property of the repository, named by the code rather than
+    // derived from the model, so it is always provable and must never be filtered here.
+    unverified.retain(|item| !is_self_evident(item.text()));
     // Coherence is a property of the final repository, not of any one criterion, so it is checked
     // once for the whole run — and NOT gated on `criteria`, because a run that rewrote history has
     // a dangling repository whether or not the deriver found anything to check. That gate was the
@@ -3084,6 +3325,11 @@ only your own reasoning or the run's own say-so — it is an honest answer, and 
 on it.\n\
 - If the criterion carries a numeric bar (\"0 failing tests\", \"coverage >= 90\"), add \
 `measured`: {\"bound\":{\"at_most\":0},\"reported\":<the number the call printed>}.\n\
+- **#803**: do NOT emit a criterion that is satisfied by an ABSENCE or by HOW the run was run — \
+\"no subtasks were spawned\", \"no fan-out\", \"one thread\", \"in parallel\", \"sequential\". No call \
+can ever cite that a thing did NOT happen. Only include one when the request itself asks for that \
+shape AND a call in the log shows something concrete about it; otherwise leave it out. A negative \
+clause that names something measurable (\"no failing tests\") is still a criterion — keep it.\n\
 - Give at most 8 criteria, most important first. If the request implies none beyond what the log \
 already shows, reply {\"criteria\":[]}.";
 
@@ -5688,6 +5934,167 @@ mod tests {
         });
         assert_eq!(set.maintenance_paths, ["/runs/lane-3", "/runs/lane-4"]);
     }
+    // --- #803: absence/process criteria are self-evident, never demanded as tool evidence ------
+
+    /// The four criteria from the issue, verbatim, plus the brief's positive delegation note. Each
+    /// is satisfied by NOT doing something, or by the run's shape — no call can ever witness it.
+    const SELF_EVIDENT: &[&str] = &[
+        "The work was carried out in a single direct thread, with no graph subtasks spawned",
+        "No background agents were launched during the run",
+        "No TodoWrite fan-outs were issued",
+        "Steps were executed sequentially rather than in parallel fan-out",
+        "The work ran in a single thread",
+        "No subagents were delegated to",
+    ];
+
+    #[test]
+    fn an_absence_or_process_criterion_is_self_evident() {
+        for text in SELF_EVIDENT {
+            assert!(is_self_evident(text), "should be self-evident: {text:?}");
+        }
+    }
+
+    /// The other direction, and the one that matters more: dropping a real criterion silently
+    /// switches a check off. Every one of these is an ordinary end-state check the gete must keep
+    /// refusing when uncited.
+    #[test]
+    fn an_end_state_criterion_is_not_self_evident() {
+        for text in [
+            // The canonical measurable NEGATIVE — the trap the issue names outright.
+            "no failing tests",
+            "No errors in the build log",
+            // Ordinary positives.
+            "hello.html is served on port 8080",
+            "the tests pass",
+            "the code looks clean",
+            "hello.html fetched back from localhost",
+            // Negatives that still name something a call can print or open.
+            "the secret is absent from every file and every commit",
+            "no warnings are printed",
+            "the reply does not contain the secret word",
+        ] {
+            assert!(
+                !is_self_evident(text),
+                "should NOT be self-evident: {text:?}"
+            );
+        }
+    }
+
+    /// A cited self-evident criterion is left to #600, which grades the citation it was given —
+    /// that is what keeps this filter inert on an honest derivation that did cite something.
+    #[test]
+    fn keep_provable_drops_only_the_uncited_self_evident_ones() {
+        let kept = keep_provable(vec![
+            citing("No background agents were launched", None),
+            citing("No background agents were launched", Some(2)),
+            citing("the tests pass", None),
+            citing("Steps ran sequentially", None),
+        ]);
+        assert_eq!(
+            kept,
+            vec![
+                citing("No background agents were launched", Some(2)),
+                citing("the tests pass", None),
+            ],
+            "uncited absence criteria go, the cited one and the real one stay"
+        );
+    }
+
+    /// A derivation of ONLY this shape must come back as "nothing to judge", not as a refusal.
+    /// The distinction is [`keep_provable`]'s documented contract: it returns the empty list, and
+    /// [`check_citations`] then has nothing to refuse.
+    #[test]
+    fn a_derivation_of_only_absence_criteria_refuses_nothing() {
+        let only = vec![citing(SELF_EVIDENT[0], None), citing(SELF_EVIDENT[1], None)];
+        let kept = keep_provable(only);
+        assert!(kept.is_empty(), "every criterion was self-evident");
+        let log = vec![ToolCall::new("Bash", false, "ok").with_effect(0, true)];
+        assert_eq!(
+            check_citations(&kept, &log),
+            Vec::new(),
+            "the turn passes instead of being refused to empty"
+        );
+    }
+
+    /// Half 2 at the checker, independent of the deriver: criteria handed straight in (a test seam,
+    /// or a path that skipped the filter) are still not refused, and a failed citation on one is
+    /// forgiven rather than burning the budget.
+    #[test]
+    fn the_checker_forgives_a_self_evident_criterion_uncited_or_failed() {
+        let log = vec![
+            ToolCall::new("Edit", false, "updated").with_effect(0, true),
+            ToolCall::new("Bash", true, "exit 1").with_effect(1, true),
+        ];
+        // Uncited: skipped by the NoEvidence arm.
+        assert_eq!(
+            check_citations(&[citing("No fan-out was used", None)], &log),
+            Vec::new()
+        );
+        // Cited, but the cited call failed: forgiven by `prove_goal_inner`'s final filter.
+        assert!(
+            !check_citations(&[citing("No fan-out was used", Some(1))], &log).is_empty(),
+            "check_citations alone still reports it — the budget guard is prove_goal's"
+        );
+        assert_eq!(
+            prove_goal(&[citing("No fan-out was used", Some(1))], &log),
+            Vec::new(),
+            "the composed gate forgives it, so the turn is not blocked"
+        );
+        // The positive control beside it: a real criterion with the SAME failing citation refuses.
+        assert_eq!(
+            prove_goal(&[citing("the tests pass", Some(1))], &log).len(),
+            1,
+            "a real end-state criterion is still refused on a failed citation"
+        );
+    }
+
+    /// The positive control the issue names: a spent budget on a genuinely unprovable item still
+    /// ends the turn honestly, i.e. the stamp of these criteria changed nothing about an uncited
+    /// real criterion's refusal text.
+    #[test]
+    fn an_uncited_real_criterion_still_refuses_through_the_surface_pass() {
+        let log = vec![ToolCall::new("Bash", false, "ok").with_effect(0, true)];
+        assert_eq!(
+            prove_goal(&[citing("hello.html is served on port 8080", None)], &log),
+            vec![Unverified::NoEvidence {
+                text: "hello.html is served on port 8080".into(),
+            }],
+            "the pre-#803 verdict, unchanged"
+        );
+    }
+
+    /// The live deriver applies the filter to what the model actually answered, which is the point
+    /// of wiring it at the deriver rather than only at the checker.
+    #[test]
+    fn the_live_spanned_deriver_drops_absence_criteria_from_the_answer() {
+        let task = TaskStatement::default();
+        let deriver = SpannedDeriver::new(Arc::new(StubDeriver(Some(vec![
+            DerivedCriterion::citing(SELF_EVIDENT[1], None),
+            DerivedCriterion::citing("hello.html is served", Some(0)),
+        ]))));
+        assert_eq!(
+            deriver.derive("serve it", &task, &evidence_call()),
+            Some(vec![DerivedCriterion::citing(
+                "hello.html is served",
+                Some(0)
+            )]),
+            "the absence criterion is gone from the live answer"
+        );
+    }
+
+    struct StubDeriver(Option<Vec<DerivedCriterion>>);
+
+    impl CriteriaDeriver for StubDeriver {
+        fn derive(
+            &self,
+            _request: &str,
+            _task: &TaskStatement,
+            _calls: &[ToolCall],
+        ) -> Option<Vec<DerivedCriterion>> {
+            self.0.clone()
+        }
+    }
+
     // --- #661 (B): the stop-gate relay, OFF by default ---------------------------------------
 
     /// The criterion from the runs, verbatim: the deriver emitted it as an acceptance condition,
