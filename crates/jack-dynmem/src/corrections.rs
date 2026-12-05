@@ -236,7 +236,7 @@ fn bounded(text: &str) -> String {
 /// Split a reply into sentences on `.`/`!`/`?`/newline, collapsed and trimmed, empties dropped.
 fn sentences(reply: &str) -> Vec<String> {
     collapse(reply)
-        .split(|c| matches!(c, '.' | '!' | '?' | '\n'))
+        .split(['.', '!', '?', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(bounded)
