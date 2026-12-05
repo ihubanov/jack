@@ -1810,9 +1810,10 @@ where
 
 /// The root every scratch path in this binary hangs off, rather than `$TMPDIR`.
 ///
-/// `$TMPDIR` is short on a developer box (`/tmp`, ~5 bytes) and long on both CI runners:
-/// `/home/sniffski/Documents/gh-runner/jack-internal/tmp` on the Linux one (~50) and
-/// `/var/folders/2k/9x1q…/T` on the mac mini (~48). Two things here spend that budget:
+/// `$TMPDIR` is short on a developer box (`/tmp`, ~5 bytes) and long on both CI runners: the
+/// Linux one hangs its tmp off the checkout inside a home dir (~50 bytes), the mac mini uses a
+/// per-boot `/var/folders/…` root (~48). No runner's home is named literally, because that is
+/// operator identity and the publish tree must not carry it. Two things here spend that budget:
 ///
 ///  * a unix socket — `private_home` is the parent of `<home>/sock/<tag>-inbox.sock`, and a
 ///    `bind()` over `sun_path` panics "path must be shorter than SUN_LEN". That is how `gate156`
