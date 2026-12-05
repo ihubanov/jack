@@ -14884,15 +14884,23 @@ fn persist_titled_turn(home: &std::path::Path, prompt: &str, reply: &str, title:
 ///
 /// Two shapes, because the gates that use it run with `JACK_THEME` emptied to exercise the SHIPPED
 /// default (#795) and the default is `toxic`: the `dark` header spells the row `jack · <model> · …`
-/// (and carries the session as its second field), while `toxic` prints it as a classic client's
-/// `-!- session <title> · <id>` info line. Both name the session, which is all the callers ask. A
-/// `-!- ` line alone is not enough — the toxic splash also prints `-!- Jack 0.2.0`, `-!- cwd …`
-/// and `-!- type /help for commands` — so the toxic arm matches the `session` label specifically.
+/// with the session as a trailing field, while `toxic` prints the identity on a classic client's
+/// `-!- session <title> · <id>` info line instead. A `-!- ` line alone is not enough — the toxic
+/// splash also prints `-!- Jack 0.2.0`, `-!- cwd …` and `-!- type /help for commands` — hence the
+/// `session` label specifically.
+///
+/// The session row is PREFERRED, not merely accepted: `toxic` also draws a `jack · <model> · <cwd>
+/// · <branch>` chrome row, which carries no session at all. Returning whichever matches first would
+/// hand the callers that row under toxic, so `contains(<title>)` would fail — and, because a cwd and
+/// a branch cannot spell a title, the `!contains(<old title>)` half would pass vacuously. So fall
+/// back to the `jack ·` row only when no `-!- session` line is drawn, which is exactly the `dark`
+/// case.
 fn header_row(sess: &Session) -> Option<String> {
-    sess.grid_rows().into_iter().find(|l| {
-        let row = l.trim_start();
-        row.starts_with("jack \u{b7}") || row.starts_with("-!- session ")
-    })
+    let rows = sess.grid_rows();
+    rows.iter()
+        .find(|l| l.trim_start().starts_with("-!- session "))
+        .or_else(|| rows.iter().find(|l| l.trim_start().starts_with("jack \u{b7}")))
+        .cloned()
 }
 
 /// GATE 132 (#761) — switching sessions IN PLACE repaints every surface that names the session.
