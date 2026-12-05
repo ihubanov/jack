@@ -27,7 +27,11 @@
 
 mod common;
 
-use common::{with_test_reaper, with_test_reaper_for, write_executable_with_guard};
+use common::{with_test_reaper, write_executable_with_guard};
+// Only the reaper arms below splice a foreign anchor, so only they name this — and they are
+// macos-only. Naming it unconditionally is an unused import on every Linux job (clippy -D warnings).
+#[cfg(target_os = "macos")]
+use common::with_test_reaper_for;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -571,6 +575,10 @@ fn the_reaper_fires_on_a_dead_or_recycled_anchor_and_not_on_a_live_one() {
 }
 
 /// Run the probe under `sh` inside the fork/exec window.
+///
+/// Only the reaper arms spawn a bare probe — every other install here goes through
+/// `write_executable` — so this is dead code on any Linux job, where those arms are cfg'd out.
+#[cfg(target_os = "macos")]
 fn spawn_probe(path: &Path) -> Child {
     let _exec = fork_exec();
     Command::new("sh")
