@@ -2206,6 +2206,27 @@ mod lock_tests {
         dir
     }
 
+    /// Wait, bounded, for `id` to read as FREE once its holder was dropped (#784).
+    ///
+    /// Closing the lock fd releases the `flock` inside that same `close(2)`, so the release is
+    /// atomic against THIS process. It is not atomic against the rest of the process tree: `fork`
+    /// dups every descriptor, and opening a session runs `git rev-parse` (see `detect_git_branch`),
+    /// so while a concurrently starting test's child sits between `fork` and `exec` it also holds
+    /// this lock's open file description and the session still reads as held. Asserting FREE
+    /// synchronously therefore races every parallel spawn; on a loaded CI runner that is a real
+    /// flake. Waiting costs microseconds in the ordinary case, and the deadline means a genuinely
+    /// leaked lock still fails instead of being papered over.
+    fn wait_free(store: &SessionStore, id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.holder_of(id).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id} never read as free after its holder was dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// The load-bearing property (#753): a second open of a HELD session fails with `WouldBlock`,
     /// so the driver can tell "in use" from any other I/O error and refuse instead of appending.
     #[test]
@@ -2219,8 +2240,42 @@ mod lock_tests {
         drop(first);
         // Dropping the handle releases the lock, so the session is openable again — the property
         // that makes a crashed process harmless rather than a stranded lock file.
+        wait_free(&store, &id);
         let again = store.resume(&id).expect("re-open after release");
         drop(again);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #784: the release/re-open pair above is the exact one that flaked, so prove it holds
+    /// REPEATEDLY rather than once. One pass passes on a quiet machine and hid the race; fifty make
+    /// an unlucky concurrent spawn land here instead of in an MR pipeline.
+    #[test]
+    fn the_held_refuse_and_reopen_cycle_holds_fifty_times() {
+        let home = scratch("held-loop");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/held-loop-cwd"));
+        for round in 0..50 {
+            let id = new_session_id();
+            let first = store.create(&id).expect("first open");
+            let err = store
+                .resume(&id)
+                .expect_err("a session that is still held must refuse a second open");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::WouldBlock,
+                "round {round}: {err:?}"
+            );
+            // The refusal is only actionable if it can NAME the holder, so the naming read is part
+            // of the cycle this loops: it is the other probe that used to be asserted synchronously
+            // after the drop, and the one CI actually failed on.
+            let holder = store
+                .holder_of(&id)
+                .unwrap_or_else(|| panic!("round {round}: a held session must name its holder"));
+            assert_eq!(holder.pid, std::process::id(), "round {round}");
+            drop(first);
+            wait_free(&store, &id);
+            let again = store.resume(&id).expect("re-open after release");
+            drop(again);
+        }
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -2239,6 +2294,10 @@ mod lock_tests {
         assert_eq!(holder.pid, std::process::id());
         assert!(!holder.since_hhmm().is_empty());
         drop(held);
+        // Not `assert_eq!(... None)` directly: the release is atomic against this process but not
+        // against a child another test forked between `fork` and `exec`, which still holds the open
+        // file description — see `wait_free`.
+        wait_free(&store, &id);
         assert_eq!(store.holder_of(&id), None, "released is not in use");
         std::fs::remove_dir_all(&home).ok();
     }
