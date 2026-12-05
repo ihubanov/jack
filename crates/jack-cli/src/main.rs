@@ -120,6 +120,10 @@ mod keybindings;
 mod outcome_wiring;
 #[cfg(feature = "live-transport")]
 mod peer;
+// #799: the pure wake decision for an inbound peer message, and its guards. Gated with the inbox
+// it serves (`tui` implies `live-transport`).
+#[cfg(feature = "live-transport")]
+mod peer_wake;
 #[cfg(feature = "tui")]
 mod tips;
 #[cfg(feature = "live-transport")]

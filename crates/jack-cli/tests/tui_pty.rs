@@ -19658,3 +19658,136 @@ fn gate153_a_reply_leaves_one_theme_spacer_and_keeps_its_inner_blank() {
         sess.quit();
     }
 }
+
+// ---------------------------------------------------------------------------
+// #799: an inbound peer message to an IDLE session starts a turn (reference-runtime
+// parity), and never perturbs the operator — text in the composer means a ✉
+// marker instead of a wake.
+//
+// The two legs are separate sessions on purpose: after a wake the composer holds
+// the streamed reply, so "composer empty" is not restorable in the same child
+// without clearing state the first leg is still proving.
+// ---------------------------------------------------------------------------
+
+/// Start a named session with a bound inbox, and wait until a peer may reach it.
+fn peer799_ready(
+    tag: &str,
+) -> (
+    String,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Session,
+    Arc<Mutex<Vec<u8>>>,
+) {
+    let home = private_home(tag);
+    let work = trusted_workdir(tag);
+    let sock = home.join("sock").join(format!("{tag}-inbox.sock"));
+    let session_id = format!("dddddddd-dddd-4ddd-8ddd-{:012x}", std::process::id());
+    let (base_url, captured) = serve_capturing(&format!("ACK799_{tag}"));
+    let extra = [
+        "--name",
+        tag,
+        "--session-id",
+        &session_id,
+        "--messaging-socket-path",
+        sock.to_str().expect("utf-8 socket path"),
+    ];
+    let sess = Session::start_full(&base_url, &home, &extra, false, &[], true, Some(&work));
+    await_or_block!(
+        sess.wait_until(|_| peer_ping(&sock)),
+        "the #799 inbox never answered ping with pong"
+    );
+    (session_id, home, sock, sess, captured)
+}
+
+/// Deliver one peer message, and require the `delivered` receipt.
+fn peer799_send(sock: &std::path::Path, from: &str, body: &str) {
+    let addr = format!("uds:{}", sock.display());
+    let receipt = jack_peer::send_message(&addr, from, body, "uds:/tmp/jack-799-reply.sock")
+        .expect("the interactive inbox is reachable");
+    assert!(
+        receipt.is_delivered(),
+        "the inbound message was not acked delivered: {receipt:?}"
+    );
+}
+
+/// The request bytes the mock gateway captured, as text.
+fn peer799_captured(captured: &Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(&captured.lock().unwrap()).to_string()
+}
+
+#[test]
+fn gate156_a_peer_message_wakes_an_idle_session_and_holds_for_a_draft() {
+    let _serial = pty_lock();
+
+    // Leg 1 — IDLE, composer empty: the message alone must open a turn.
+    let (session_id, home, sock, sess, captured) = peer799_ready("gate156-idle");
+    let nonce = "GATE154_IDLE_NONCE";
+    peer799_send(&sock, "gate156-sender", nonce);
+
+    // §1 attribution: the turn renders `<peer:name>`, never as the operator's own words.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("<peer:gate156-sender>")),
+        "no `<peer:gate156-sender>` attribution row appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    // …and the turn really RAN: the peer body reached the model, with no keystroke typed into the
+    // pane since the launch — which is the whole defect #799 measures.
+    let carried = wait_true(60, || peer799_captured(&captured).contains(nonce));
+    assert!(
+        carried,
+        "the woken turn never carried the peer body to the model; captured tail = {:?}",
+        peer799_captured(&captured)
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ACK799_gate156-idle")),
+        "the woken turn never streamed its reply; grid:\n{}",
+        sess.grid_text()
+    );
+    // The inbound body is still journaled as the observed `<peer-message …>` record.
+    let raw = wait_transcript(30, &home, &session_id, &["<peer-message", nonce]);
+    assert!(raw.contains("gate156-sender"), "sender not recorded: {raw}");
+    sess.quit();
+
+    // Leg 2 — a DRAFT in the composer: no wake, and the ✉ marker says why.
+    let (_, _, sock2, sess2, captured2) = peer799_ready("gate156-draft");
+    sess2.send(b"typing799");
+    std::thread::sleep(Duration::from_millis(150));
+    let held_nonce = "GATE154_DRAFT_NONCE";
+    peer799_send(&sock2, "gate156-sender", held_nonce);
+    await_or_block!(
+        sess2.wait_until(|s| s.grid_text().contains("\u{2709} 1 peer msg")),
+        "no `✉ 1 peer msg` marker appeared for a held message; grid:\n{}",
+        sess2.grid_text()
+    );
+    // Held means exactly that: the draft is untouched and no peer turn opened.
+    assert!(
+        sess2.grid_text().contains("typing799"),
+        "the held message clobbered the operator's draft; grid:\n{}",
+        sess2.grid_text()
+    );
+    assert!(
+        !sess2.grid_text().contains("<peer:gate156-sender>"),
+        "a held message opened a turn anyway; grid:\n{}",
+        sess2.grid_text()
+    );
+
+    // §3: submitting the draft runs a turn that carries the held body. That turn is the operator's
+    // own, so it is NOT attributed `<peer:…>` — the message simply folds, which is today's path.
+    sess2.send(b"\r");
+    let folded = wait_true(60, || peer799_captured(&captured2).contains(held_nonce));
+    assert!(
+        folded,
+        "the submitted draft's turn never carried the held peer body; captured tail = {:?}",
+        peer799_captured(&captured2)
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+    );
+    sess2.quit();
+}

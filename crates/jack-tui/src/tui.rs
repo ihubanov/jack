@@ -2736,6 +2736,23 @@ impl<B: Backend> TuiUi<B> {
         self.pending_rewind.lock().unwrap().is_some()
     }
 
+    /// Whether ANY overlay owns the screen right now (#799) — the one question an idle-wake asks.
+    ///
+    /// The per-dialog predicates above are what the key reader needs (each decides how a keystroke
+    /// is routed); a wake only cares that *something* is modal, because every overlay's keystrokes
+    /// belong to the overlay and a turn started underneath one would take the pane by surprise.
+    /// A new overlay must be added here, which is why this reads the slots directly rather than
+    /// OR-ing the named methods whose membership could drift.
+    #[must_use]
+    pub fn modal_open(&self) -> bool {
+        self.pending_dialog.lock().unwrap().is_some()
+            || self.pending_rewind.lock().unwrap().is_some()
+            || self.pending_question.lock().unwrap().is_some()
+            || self.pending_mode_confirm.lock().unwrap().is_some()
+            || self.pending_model.lock().unwrap().is_some()
+            || self.pending_session.lock().unwrap().is_some()
+    }
+
     /// Close the open dialog and redraw (#202/#77).
     pub fn clear_dialog(&self) {
         *self.pending_dialog.lock().unwrap() = None;
@@ -6798,14 +6815,13 @@ impl<B: Backend> TuiUi<B> {
             };
             // #685: a notice that landed MID-TURN rides the live row, dimmed and ahead of the
             // spinner, so a background report is visible while the turn still runs instead of
-            // only after it ends. Gated on the working row, so every idle frame — and every
-            // pinned frame a test asserts byte-identical — is untouched.
-            let live = self
-                .live_notice
-                .lock()
-                .unwrap()
-                .clone()
-                .filter(|_| working.is_some());
+            // only after it ends.
+            //
+            // #799: NOT gated on the working row any more. A held peer message is by definition
+            // an IDLE frame — the turn it is waiting for has not started — so the old gate kept
+            // the `✉ 1 peer msg` marker off exactly the screen it exists for. A `None` notice
+            // still adds no span, so every frame that never sets one is byte-identical.
+            let live = self.live_notice.lock().unwrap().clone();
             // #771: the whole line build lives in `identity_spans` — same precedence, same
             // measure-the-row-you-draw rule (the suffix it reserves for IS the suffix it returns),
             // so the two-line path cannot drift from the one-line one. The mid-turn notice is passed
@@ -9458,6 +9474,30 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     for cont in lines {
                         self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
                     }
+                }
+                self.seal_assistant_block();
+            }
+            // #799: an inbound peer message opened this turn. It is an EXCHANGE (a rule opens it,
+            // like the operator's) but attributed `<peer:name>` in the user speaker's colour, so
+            // the operator sees at a glance that a colleague, not they, asked — the name is
+            // self-asserted, and the two turn shapes must never be confusable (§1).
+            UiEvent::PeerTurn { from, text, .. } => {
+                self.yield_splash();
+                self.seal_thinking_block();
+                self.push_exchange_rule();
+                let theme = self.theme.lock().unwrap().clone();
+                let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+                let mut lines = text.split('\n');
+                if let Some(first) = lines.next() {
+                    self.push_styled(vec![Span::styled(
+                        format!("<peer:{from}> {first}"),
+                        style.add_modifier(Modifier::BOLD),
+                    )]);
+                }
+                // Continuations hang under the body, past the `<peer:>` attribution.
+                let indent = " ".repeat(7 + from.chars().count());
+                for cont in lines {
+                    self.push_styled(vec![Span::styled(format!("{indent}{cont}"), style)]);
                 }
                 self.seal_assistant_block();
             }

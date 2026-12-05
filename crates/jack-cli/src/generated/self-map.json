@@ -523,6 +523,10 @@
           "path": "crates/jack-peer/src/registry.rs"
         },
         {
+          "name": "JACK_PEER_WAKE",
+          "path": "crates/jack-cli/src/peer_wake.rs"
+        },
+        {
           "name": "JACK_PERMISSION_MODE",
           "path": "crates/jack-cli/src/peer.rs"
         },
