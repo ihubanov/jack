@@ -959,6 +959,10 @@
           "path": "crates/jack-tools/src/gate_scope.rs"
         },
         {
+          "name": "JACK_VERIFY_GOAL_KINDS",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_VERIFY_MAINTENANCE_PATHS",
           "path": "crates/jack-core/src/verify.rs"
         },

@@ -12820,11 +12820,23 @@ impl Agent {
             // can ever show such a criterion, so the pre-switch path refused it every turn by
             // construction. The switch OFF keeps the exact call below (`prove_goal_in`), which is
             // the shipped verdict byte for byte.
-            let unverified = if settings.stop_gate_relay {
-                let reply = self.last_assistant_text(messages);
-                crate::verify::prove_goal_in_against_reply(criteria, &task, used, &reply)
-            } else {
-                crate::verify::prove_goal_in(criteria, &task, used)
+            //
+            // #814: with `goal_kinds` armed, the same call also classifies each criterion by the
+            // kind of claim it makes — an EVENT is not refused for a stale citation, and a
+            // COMMUNICATIVE goal is settled against the reply rather than refused as an assertion.
+            // A communicative goal needs the reply in hand, so that arm takes the reply whatever
+            // `stop_gate_relay` says; the other arms keep the shape they had.
+            let unverified = match (settings.goal_kinds, settings.stop_gate_relay) {
+                // Either switch wants the reply for its own reason, and both read it the same way.
+                (true, _) => {
+                    let reply = self.last_assistant_text(messages);
+                    crate::verify::prove_goal_in_kinded_against_reply(criteria, &task, used, &reply)
+                }
+                (false, true) => {
+                    let reply = self.last_assistant_text(messages);
+                    crate::verify::prove_goal_in_against_reply(criteria, &task, used, &reply)
+                }
+                (false, false) => crate::verify::prove_goal_in(criteria, &task, used),
             };
             if !unverified.is_empty() {
                 // Not a probability: the criterion is the request's own, and the call it cites is
@@ -25826,6 +25838,8 @@ mod tests {
                     max_refusals: crate::verify::DEFAULT_MAX_REFUSALS,
                     // #661 (B): the relay switch stays off, so this row measures the shipped path.
                     stop_gate_relay: false,
+                    // #814: likewise off, so this row measures the shipped path.
+                    goal_kinds: false,
                     // #680 lever 2 (1): off, likewise the shipped refusal path.
                     refusal_evidence: false,
                     // #680 lever 2 (2): off, so this row measures the shipped path.

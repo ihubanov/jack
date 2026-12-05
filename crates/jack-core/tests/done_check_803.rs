@@ -214,8 +214,9 @@ fn done_check_settings() -> VerificationSettings {
         done_check: true,
         // #647: the shipped refusal budget, so these rows keep the real escape shape.
         max_refusals: DEFAULT_MAX_REFUSALS,
-        // #661 (B) and #680 off: these rows measure the done-check alone.
+        // #661 (B), #680 and #814 off: these rows measure the #600/#609 done-check alone.
         stop_gate_relay: false,
+        goal_kinds: false,
         refusal_evidence: false,
         skip_verified: false,
         maintenance_paths: Vec::new(),
