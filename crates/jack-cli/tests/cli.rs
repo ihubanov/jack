@@ -2249,15 +2249,8 @@ fn skills_lists_each_layer_and_marks_the_winning_copy_739() {
     assert!(text.contains("built-in"), "the bundled layer: {text:?}");
     assert!(text.contains("user-only"), "the user skill: {text:?}");
     assert!(text.contains("project-only"), "the project skill: {text:?}");
-    // The real file paths, which is what tells the operator WHERE a row lives.
-    assert!(
-        text.contains(&home.join("skills").join("user-only").display().to_string()),
-        "the user skill's path: {text:?}"
-    );
-    assert!(
-        text.contains(&project_dir.join("project-only").display().to_string()),
-        "the project skill's path: {text:?}"
-    );
+    // #796: the text row is the name plus its description, so the PATHS are asserted on the
+    // `--json` form below — that is the document carrying one per row.
     // Both copies of `shared` are listed, and the loser names the winner.
     assert!(
         text.matches("shared").count() >= 2,
@@ -2291,6 +2284,30 @@ fn skills_lists_each_layer_and_marks_the_winning_copy_739() {
             .count()
             == 1,
         "exactly one JSON copy names the layer that beat it: {json_text}"
+    );
+    // #796: the real file paths live on this form, which is what tells the operator WHERE a row is.
+    // The row path is the SKILL.md itself (`Row.path` is `skill.path`), not the skill's directory:
+    // that is the file the operator opens, and a directory would not say which file was meant.
+    assert!(
+        items.iter().any(|i| i["name"] == "user-only"
+            && i["path"]
+                == home
+                    .join("skills")
+                    .join("user-only")
+                    .join("SKILL.md")
+                    .display()
+                    .to_string()),
+        "the user skill's path: {json_text}"
+    );
+    assert!(
+        items.iter().any(|i| i["name"] == "project-only"
+            && i["path"]
+                == project_dir
+                    .join("project-only")
+                    .join("SKILL.md")
+                    .display()
+                    .to_string()),
+        "the project skill's path: {json_text}"
     );
 
     std::fs::remove_dir_all(&home).ok();
@@ -2336,7 +2353,8 @@ fn commands_and_hooks_list_the_builtin_layer_and_serve_json_739() {
     let (code, text) = run_here(&["hooks"]);
     assert_eq!(code, Some(0), "{text:?}");
     assert!(
-        text.contains("hooks: 0 total") && text.contains("no hooks loaded"),
+        // #796 dropped the `total` word: the census reads `hooks: 0 (none)`.
+        text.contains("hooks: 0 (none)") && text.contains("no hooks loaded"),
         "an empty kind says so: {text:?}"
     );
     let (code, json_text) = run_here(&["hooks", "--json"]);

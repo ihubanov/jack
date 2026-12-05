@@ -992,7 +992,10 @@ _TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳�
 # swallowed as a banner.
 _BANNER_REF_START = re.compile(r"^\s*╭")
 _BANNER_REF_END = re.compile(r"^\s*╰")
-_BANNER_JACK = re.compile(r"^jack · ")
+# #795 made `toxic` the DEFAULT theme, and its identity line is the classic client's server-notice
+# shape (`-!- Jack 0.2.0`), not the dark theme's `jack · …`. Both spellings are masked: the
+# reference never carries either, so which one Jack prints is a brand difference, not a regression.
+_BANNER_JACK = re.compile(r"^[ \t]*(?:jack · |-!- )")
 # The #319 launch WORDMARK is brand art, not UI: block-glyph rows above the header, drawn only while
 # the transcript is EMPTY — i.e. on the `paint`/`type` steps, which ARE grid-compared (`banner_lines`
 # in `crates/jack-tui/src/tui.rs`, drawn from `TuiUi::draw`). The reference draws its own framed
@@ -1013,15 +1016,26 @@ _BANNER_JACK = re.compile(r"^jack · ")
 _ART_RAMP = "\u2588\u2593\u2592\u2591"
 _ART_GLYPHS = _ART_RAMP + "\u2550\u2551\u2554\u2557\u255a\u255d"
 # Per-cell texture the art draws INSIDE a row: the `::` scatter, the `▄▀` edge caps and the `▌` edge
-# bar (U+258C; `▐` U+2590 is its mirror, kept for symmetry).
-_ART_EXTRA = ":|\u2584\u2580\u258c\u2590"
+# bar (U+258C; `▐` U+2590 is its mirror, kept for symmetry). The #773 brush-script art also scatters
+# ASCII `°`, `o`, `∘` (U+2218) and `·` (U+00B7) between its half-blocks as ink (see `toxic.ans`:
+# the star field and the trailing spark on two rows), so all four are in the class.
+_ART_EXTRA = ":|\u2584\u2580\u258c\u2590\u00b0o\u2218\u00b7"
 _ART_FILL = f" {_ART_GLYPHS}{_ART_EXTRA}"
-# A START row carries a RAMP glyph (every letterform does). A CONTINUATION row only has to be
-# entirely art ink, because the mark's lowest rows are pure `▄▀` caps, `::` scatter or a closing
-# shadow run with no ramp glyph of their own. Both must be entirely ink, so the `────` rule (whose
-# `─` is in neither class) and a reply row still fall out.
-_ART_START = re.compile(rf"^[{_ART_FILL}]*[{_ART_RAMP}][{_ART_FILL}]*$")
-_ART_ROW = re.compile(rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_GLYPHS}][{_ART_FILL}]*$")
+# The `-!-` info column the `irc` splash draws BESIDE the art (#773): on any frame wide enough for
+# the side-by-side layout those ASCII rows ride to the right of an art row, so an art row may end
+# with one. It never opens a row, so it cannot swallow content that merely mentions `-!-`.
+_ART_INFO = r"(?:\s+-!-[^\n]*)?"
+# A START row carries art ink. The default wordmark's every letterform carries a RAMP glyph, but
+# the #773 mark OPENS on a spacer row that is only `°`/`o` scatter plus its `-!-` info column, so an
+# EXTRA glyph starts a block too. A CONTINUATION row only has to be entirely art ink, because the
+# mark's lowest rows are pure `▄▀` caps, `::` scatter or a closing shadow run. Both must be entirely
+# ink, so the `────` rule (whose `─` is in neither class) and a reply row still fall out.
+_ART_START = re.compile(
+    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}][{_ART_FILL}]*{_ART_INFO}$"
+)
+_ART_ROW = re.compile(
+    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_GLYPHS}][{_ART_FILL}]*{_ART_INFO}$"
+)
 # The one-row COMPACT mark (` ░ JACK ░`), still reached below `ART_MIN_WIDTH`.
 _ART_COMPACT = re.compile(r"^[ \t]*\u2591 JACK \u2591[ \t]*$")
 # The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
@@ -1045,6 +1059,13 @@ _CHIP = re.compile(
 # composer once the hint text is gone (measured: present on the `type` step, absent at `paint` —
 # timing, not TUI). Right-aligned only: a REPLY row starts `● ` at column 0 and is content.
 _STATUSCHIP = re.compile(r"^\s+●\s.*·")
+# #795: the `irc` status BAR (`[00:00] [operator(+jack)] [(unnamed)·0666cb1d] …`). It is the same
+# declared non-comparison class as the hint copy — product status, not transcript — and every field
+# is VOLATILE: the clock ticks, the nick is live, and the session id is per-run. It is anchored to
+# the row's start and to a run of at least TWO bracketed fields, which is what separates it from the
+# transcript row: `[10:42] <zoe> text` opens with the same clock bracket, but then writes the nick
+# OUTSIDE any bracket, so it never satisfies the run and stays content.
+_STATUS_BAR_IRC = re.compile(r"^\s*(?:\[[^\]]*\]\s*){2,}")
 
 
 def _collapse_banner(lines: list[str]) -> list[str]:
@@ -1094,10 +1115,17 @@ def normalise(text: str) -> list[str]:
             in_reply = False
             continue                       # process noise: drop, so row counts stay aligned
         line = line.replace("\u00a0", " ").rstrip()  # cursor parking: NBSP pad and trailing pad
+        # #795: the composer's prompt GLYPH is product copy — the reference draws a bare `❯`, the
+        # toxic default draws the classic nick banner `[zoe] > `. Both are one marker row, so
+        # canonicalise to the reference's own `❯` before the chip strip (which matches on it) to
+        # keep a default-theme frame comparable. The nick is live (`joe`, `zoe`, …), so it is
+        # consumed whole; only the row that IS the composer is touched — the transcript row
+        # `[hh:mm] <nick> …` closes its bracket with `<`, never `>`.
+        line = _COMPOSER_TOXIC.sub(lambda m: m.group(1) + "\u276f", line)
         chip = _CHIP.match(line)
         if chip:
             line = chip.group(1).rstrip()
-        if _HINTS.search(line) or _STATUSCHIP.match(line):
+        if _HINTS.search(line) or _STATUSCHIP.match(line) or _STATUS_BAR_IRC.match(line):
             in_reply = False
             out.append("<HINTS>")          # declared non-comparison: product hint copy
             continue
@@ -1498,8 +1526,15 @@ def child_env(parent: dict, overrides: dict) -> dict:
 
 def _composer_visible(grid_text: str) -> bool:
     """The composer is on screen. It is in the CONSTRUCTION frame (`TuiUi::crossterm` draws once
-    before `run_interactive` does any setup), so it is the earliest possible "rendered" signal."""
-    return "❯" in grid_text or "? for shortcuts" in grid_text
+    before `run_interactive` does any setup), so it is the earliest possible "rendered" signal.
+
+    Both composer SPELLINGS count. The reference and the dark theme open the row with the bare `❯`
+    chevron, but the `toxic` DEFAULT draw (and `irc`) replaces it with the classic client's nick
+    prompt (`[zoe] > `), so a chevron-only test never matches the default theme: every `paint` wait
+    then burned its whole 25s `ready` cap and expired `!TOLERATED`, and `--record` refused the
+    baseline outright ("a unit that never rendered") even though the frame had painted in 0.15s."""
+    return ("❯" in grid_text or "? for shortcuts" in grid_text
+            or any(_COMPOSER_TOXIC.match(ln) for ln in grid_text.splitlines()))
 
 
 def _banner_visible(grid_text: str) -> bool:
@@ -3584,13 +3619,27 @@ def run_capture_diff(before_dir, after_dir):
 # (`jack ▸ …`, `│ …`) cannot satisfy it.
 #
 # The #319 arm is a WIDENING, not a replacement: the old `you ▸ ` and the reference `❯ ` shapes
-# stay live so this gate is green on the tree BEFORE #319 and after it.
-_USER_ROW = re.compile(r"^[ \t]*(?:\u276f\s|operator@jack\s*\u276f\s|.*\byou\s*\u25b8)")
+# stay live so this gate is green on the tree BEFORE #319 and after it. The toxic shape (#795's
+# default) is a WIDENING too, on the same rule: `[hh:mm] <nick> text`, the classic client's
+# transcript line. It cannot be confused with the composer — `[zoe] > ` closes its bracket with a
+# `>` where the transcript row puts the speaker — so quoting the prompt still cannot satisfy it.
+_USER_ROW = re.compile(
+    r"^[ \t]*(?:\u276f\s|operator@jack\s*\u276f\s|.*\byou\s*\u25b8|\[\d{1,2}:\d{2}\]\s<)"
+)
 # The composer row: a BARE chevron, with the live buffer after it (#132). The `#319` typed-command
 # transcript row (`operator@jack ❯ …`) deliberately does NOT qualify — if the composer row were
 # itself unrecognisable, treating a transcript row as the composer would compare the typed text
 # against the wrong row.
-_COMPOSER = re.compile(r"^[ \t]*\u276f(?:\s|$)")
+#
+# The toxic prompt `[zoe] > ` is the same bare-row shape behind a nick banner, so it joins on the
+# identical terms: the nick bracket is consumed, then the `>` must stand BARE (end of row or a
+# space and the buffer). The toxic TRANSCRIPT row `[hh:mm] <nick> …` has `<` after the bracket, so
+# it still does not qualify and the two cannot be swapped.
+_COMPOSER = re.compile(r"^[ \t]*(?:\u276f(?:\s|$)|\[[^\]\s]*\]\s?>(?:\s|$))")
+# The same row under the toxic default, rewritten to the reference's bare `❯` so a default-theme
+# frame stays grid-comparable to the reference baselines (#795). Anchored, so only a row that IS
+# the composer is touched, and the `>` must stand bare exactly as `_COMPOSER` requires.
+_COMPOSER_TOXIC = re.compile(r"^([ \t]*)\[[^\]\s]*\]\s?>(?=\s|$)")
 
 
 def _is_user_row(line, typed):
@@ -3923,6 +3972,34 @@ def self_test():
         ok("<ART> is lead-anchored (a reply quoting block glyphs survives)")
     else:
         bad(f"<ART> swallowed reply content: {_drop_declared(normalise(reply_art))}")
+    # #795: `toxic` is the DEFAULT theme and spells every one of these rows differently. Each arm
+    # below is the same assertion as the dark one above it, on the shape that actually ships.
+    toxic_frame = ("                     °      o           -!- Jack 0.2.0\n"
+                   "  ▄  ▀   ▀▀███▀ ▄ ▄▀ ▀▀ ▀ \n"
+                   "   ▀ ▀ ▀                  ▀     ▀\n"
+                   "                    -!- cwd /work/demo\n"
+                   "────────\n[zoe] > \n────────\n? for shortcuts")
+    if _drop_declared(normalise(toxic_frame)) == ["────────", "❯", "────────", "<HINTS>"]:
+        ok("#795: the toxic art, its -!- info column and its nick banner all mask to one <ART>")
+    else:
+        bad(f"toxic splash mask: {_drop_declared(normalise(toxic_frame))}")
+    # The nick is LIVE, so it is consumed whole rather than matched by a literal `zoe`.
+    if normalise("[someone-else] > hi") == ["❯ hi"]:
+        ok("#795: any nick canonicalises to the reference's bare composer glyph")
+    else:
+        bad(f"nick canonicalisation: {normalise('[someone-else] > hi')}")
+    # ...and the toxic TRANSCRIPT row must NOT be taken for the composer (it closes with `<`).
+    if normalise("[09:41] <zoe> hello world") == ["[09:41] <zoe> hello world"]:
+        ok("#795: the toxic transcript row is content, not a canonicalised composer")
+    else:
+        bad(f"transcript row canonicalised: {normalise('[09:41] <zoe> hello world')}")
+    # Both post-turn legs depend on the two matchers agreeing on that split.
+    toxic_after = ("────────\n[09:41] <zoe> hello world\n────────\n[zoe] > \n────────")
+    if project_post_turn(normalise(toxic_after), "hello world") == [
+            "prompt_in_transcript=True", "composer_cleared=True"]:
+        ok("#795: the toxic post-turn projection sees the prompt and the cleared composer")
+    else:
+        bad(f"toxic post-turn: {project_post_turn(normalise(toxic_after), 'hello world')}")
 
     # An empty grid on one side is a divergence, not a skip.
     empty = [("paint", ""), ("type hello world", "❯ hello world")]

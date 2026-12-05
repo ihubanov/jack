@@ -5768,6 +5768,17 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// The transcript pane's inner width as last drawn (#584), for a producer that must fit a row
+    /// to the pane rather than to a constant — the `/agents`-style listings (#796) size their
+    /// description column against it.
+    ///
+    /// Zero before the first frame; a caller treats that as "unknown" and falls back to its own
+    /// default, exactly as [`Self::answer_fold_budget`] does.
+    #[must_use]
+    pub fn pane_width(&self) -> u16 {
+        *self.answer_width.lock().unwrap()
+    }
+
     /// #692: the transcript and fold tables for this frame, shared rather than copied.
     ///
     /// `draw` used to deep-clone both tables on EVERY frame and then paint only the visible
@@ -7757,6 +7768,27 @@ impl MarkdownCache {
     }
 }
 
+/// Whether a transcript row is a **user** row in the classic-client (`toxic`/`irc`) shape (#795).
+///
+/// The default theme names its user turn with the `operator@jack ❯ ` wordmark, which is a literal
+/// [`USER_PROMPT`] and so is matched above. The classic theme names it differently — `[hh:mm]
+/// <nick> text` for the turn, an indent-only row for each continued line (#738) — and neither is
+/// that constant, so the band would have been dropped on every user turn under the SHIPPED
+/// default. That is the hue half of #319 (`check_speaker_colour` grades it on the settled frame),
+/// so the recognition has to follow the theme rather than the theme's absence.
+///
+/// The body is the tell: [`Token::SpeakerUser`] is used for the operator's words and nothing else
+/// — the composer lead, and every line of a user turn in both shapes — so no row of Jack's reply
+/// can be caught. A continuation line is drawn with the same style and so is caught too, however
+/// many lines the turn spans.
+fn is_nick_user_row(line: &Line<'static>, theme: &Theme) -> bool {
+    if !theme.is_irc() {
+        return false;
+    }
+    let user = theme.resolve(Token::SpeakerUser);
+    line.spans.iter().any(|s| s.style.fg == Some(user))
+}
+
 /// #319: expand a stored transcript row into its drawn form.
 ///
 /// Two shapes are width-dependent and are therefore stored as markers: the exchange rule (one
@@ -7775,7 +7807,9 @@ fn decorate_row(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static>
             Style::default().fg(theme.resolve(Token::Rule)),
         ));
     }
-    let is_user = first.content.starts_with(USER_PROMPT) || first.content == USER_CONT;
+    let is_user = first.content.starts_with(USER_PROMPT)
+        || first.content == USER_CONT
+        || is_nick_user_row(&line, theme);
     // NO_COLOR: the glyphs alone already separate the speakers (the prompt wordmark for the user,
     // the gutter bar for Jack); a reverse-video wash would fight the terminal's own palette.
     if !is_user || theme.is_mono() {
@@ -12998,6 +13032,41 @@ mod tests {
             buf[(59, user as u16)].bg,
             band,
             "the band reaches the pane edge: \n{screen}"
+        );
+    }
+
+    /// #795: the band must survive the SHIPPED default. `toxic` names the operator's turn
+    /// `[hh:mm] <nick> text` instead of the `operator@jack ❯ ` wordmark, and `decorate_row` used
+    /// to recognise only that wordmark — so on the default theme every user turn painted bare,
+    /// which is the exact regression `check_speaker_colour` reds in the `tui-parity` job.
+    #[tokio::test]
+    async fn a_toxic_user_turn_keeps_its_band() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("ivo");
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "fix the failing test".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let user = rows
+            .iter()
+            .position(|r| r.contains("<@ivo>") || r.contains("<ivo>"))
+            .unwrap_or_else(|| panic!("the nick row is missing: \n{screen}"));
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let band = Theme::irc().resolve(Token::UserBand);
+        assert_eq!(
+            buf[(0, user as u16)].bg,
+            band,
+            "the toxic turn starts on the band: \n{screen}"
+        );
+        assert_eq!(
+            buf[(59, user as u16)].bg,
+            band,
+            "the toxic band reaches the pane edge: \n{screen}"
         );
     }
 

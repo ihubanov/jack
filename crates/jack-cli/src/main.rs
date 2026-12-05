@@ -613,7 +613,7 @@ struct Cli {
     // `JACK_THEME` in the environment. The renderer draws the shell with the operator's chosen
     // theme. An unknown name is a loud error, not a silent fall back to dark: the operator asked
     // for a theme and got a different one would be the same defect class as a dead key.
-    /// TUI colour theme: dark, light, mono or irc.
+    /// TUI colour theme: toxic (the default), dark, light or mono. `irc` is an alias for `toxic`.
     #[arg(long = "theme", value_name = "theme")]
     theme: Option<String>,
 
@@ -1516,7 +1516,7 @@ async fn run(cli: Cli) -> ExitCode {
         if json {
             println!("{}", assets::json_document(kind, &rows));
         } else {
-            print!("{}", assets::render(kind, &rows));
+            print!("{}", assets::render(kind, &rows, assets::cli_width()));
         }
         return ExitCode::SUCCESS;
     }

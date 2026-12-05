@@ -79,10 +79,15 @@ pub(crate) struct Row {
     /// When a same-name asset exists in another layer, the source that WINS. `None` when this row
     /// is the winner (or the only one of its name).
     pub shadowed_by: Option<String>,
+    /// The one-line description the asset's own frontmatter carries — the column that turns a bare
+    /// name into a decision (#796). Empty when the source has none, which draws a bare name.
+    pub description: String,
 }
 
 impl Row {
-    /// Whether this row lost to another layer's copy — the marker the text form prints.
+    /// Whether this row lost to another layer's copy. Only the tests ask the yes/no question —
+    /// `listing_row` needs the winner's NAME, so it reads `shadowed_by` directly.
+    #[cfg(test)]
     #[must_use]
     fn is_shadowed(&self) -> bool {
         self.shadowed_by.is_some()
@@ -144,6 +149,7 @@ pub(crate) fn skills_rows(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf
             source: skill_source_label(skill.source, &skill.name),
             path: skill.path.clone(),
             shadowed_by: None,
+            description: first_line(&skill.description),
         })
         .collect();
     mark_duplicates(&mut rows);
@@ -165,15 +171,21 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             source: "built-in".to_string(),
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
+            // The registered definition's `when_to_use` is the same sentence the agent-type
+            // reminder sends, so the listing and the model's roster describe a type the same way.
+            // `when_to_use` is `&'static str`, so the borrow of it is needless even though the
+            // definition itself is a temporary.
+            description: first_line(jack_core::subagent_definition(Some(name)).when_to_use),
         })
         .collect();
-    for (name, _model) in crate::plugin_cmd::plugin_agents(plugin_dirs) {
-        let (plugin, bare) = split_plugin_name(&name);
+    for def in crate::plugin_cmd::plugin_agent_definitions(plugin_dirs) {
+        let (plugin, bare) = split_plugin_name(&def.name);
         rows.push(Row {
-            name,
+            name: def.name,
             source: plugin_label(plugin.as_deref()),
             path: plugin_path(plugin_dirs, plugin.as_deref(), "agents", &bare, ".md"),
             shadowed_by: None,
+            description: first_line(&def.description),
         });
     }
     mark_duplicates(&mut rows);
@@ -191,6 +203,7 @@ pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             source: "built-in".to_string(),
             path: PathBuf::from("<built-in>").join(command.name.trim_start_matches('/')),
             shadowed_by: None,
+            description: first_line(command.description),
         })
         .collect();
     for def in crate::plugin_cmd::plugin_commands(plugin_dirs) {
@@ -200,6 +213,7 @@ pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             source: plugin_label(plugin.as_deref()),
             path: plugin_path(plugin_dirs, plugin.as_deref(), "commands", &bare, ".md"),
             shadowed_by: None,
+            description: first_line(&def.description),
         });
     }
     mark_duplicates(&mut rows);
@@ -272,10 +286,20 @@ fn push_hook_events(
                     source: source.to_string(),
                     path: path.to_path_buf(),
                     shadowed_by: None,
+                    // The row name already carries the event, matcher and command, which IS what
+                    // an operator audits a hook by — there is no fourth thing to annotate.
+                    description: String::new(),
                 });
             }
         }
     }
+}
+
+/// The first line of a description, trimmed — a frontmatter value is one line by convention, but a
+/// folded `>` block or a stray newline would otherwise break the listing's one-row-per-asset shape.
+#[must_use]
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
 }
 
 /// `plugin:bare` → (`Some(plugin)`, `bare`).
@@ -362,9 +386,11 @@ pub(crate) fn counts_by_source(rows: &[Row]) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The one-line per-source count summary, e.g. `skills: 5 total (built-in 4, user 1)`.
+/// The one-line per-source count summary, e.g. `skills: 5 total (built-in 4 · user 1)`.
 ///
-/// This is the tail `/takeover config` prints so the operator sees what landed where.
+/// This is the tail `/takeover config` prints so the operator sees what landed where. #796 picked
+/// the `·` separator and dropped the `total` word at the operator's own request, so the line reads
+/// as a census rather than a sentence.
 #[must_use]
 pub(crate) fn summary_line(kind: Kind, rows: &[Row]) -> String {
     let counts = counts_by_source(rows);
@@ -375,29 +401,135 @@ pub(crate) fn summary_line(kind: Kind, rows: &[Row]) -> String {
             .iter()
             .map(|(source, n)| format!("{source} {n}"))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(" \u{00b7} ")
     };
-    format!("{}: {} total ({detail})", kind.heading(), rows.len())
+    format!("{}: {} ({detail})", kind.heading(), rows.len())
 }
 
-/// The text listing: a per-source count line, then each source's rows with their real paths and a
-/// marker on any row that another layer shadows.
+/// `text`, cut to `width` characters with a trailing ellipsis when it does not fit.
+///
+/// Counted in `chars`, not bytes, so a description carrying a non-ASCII dash cannot be split
+/// mid-codepoint.
 #[must_use]
-pub(crate) fn render(kind: Kind, rows: &[Row]) -> String {
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width <= 1 {
+        return "\u{2026}".repeat(width);
+    }
+    let kept: String = text.chars().take(width - 1).collect();
+    format!("{}\u{2026}", kept.trim_end())
+}
+
+/// The width a NON-TUI listing lays out to: `COLUMNS` when the shell exports a sane one, else 100.
+///
+/// The session passes its live pane width instead (`TuiUi::pane_width`), so this is the CLI-only
+/// fallback. A too-small value (a bare `COLUMNS=0`) is ignored rather than laying out to nothing.
+#[must_use]
+pub(crate) fn cli_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|w| *w > 20)
+        .unwrap_or(100)
+}
+
+/// The widest the name column is allowed to grow; a long plugin-qualified name is truncated rather
+/// than pushing every description off the row.
+const NAME_COLUMN_MAX: usize = 28;
+
+/// The label the row prints for its NAME column (#796).
+///
+/// The *short* name — the bare `<agent>` of a `plugin:<agent>` pair — because the group heading
+/// already names the plugin and repeating it on all 21 rows is the noise the issue reports. The
+/// qualified name is used only where it disambiguates: the same bare name loaded from more than one
+/// source would otherwise put two identical rows under two headings.
+fn display_name(row: &Row, clashing: &std::collections::HashSet<String>) -> String {
+    let bare = split_plugin_name(&row.name).1;
+    if clashing.contains(&bare) {
+        row.name.clone()
+    } else {
+        bare
+    }
+}
+
+/// One listing row: the name column padded, then the description.
+///
+/// #796: the path is gone from the row — `.md` filenames were a third of the noise and the source
+/// heading already locates the asset — so the description is the only content and is truncated to
+/// whatever the width leaves. A shadow marker rides the row when another layer wins the name.
+#[must_use]
+fn listing_row(row: &Row, name: String, name_col: usize, width: usize) -> String {
+    // `width` is a budget for the ROW, and the caller indents it by two.
+    let budget = width.saturating_sub(2);
+    let shadow = row
+        .shadowed_by
+        .as_deref()
+        .map(|winner| format!(" (shadowed by {winner})"))
+        .unwrap_or_default();
+
+    let mut line = truncate(&name, name_col);
+    let pad = name_col.saturating_sub(line.chars().count());
+    line.push_str(&" ".repeat(pad));
+    line.push_str("  ");
+
+    let fixed = name_col + 2 + shadow.chars().count();
+    let desc_budget = budget.saturating_sub(fixed);
+    if desc_budget > 0 && !row.description.is_empty() {
+        line.push_str(&truncate(&row.description, desc_budget));
+    }
+    line.push_str(&shadow);
+    line
+}
+
+/// The text listing: a per-source count line, then **one row per asset** carrying its description,
+/// under a heading per source.
+///
+/// #796: the row used to be the name, with the path indented beneath it, and no description at all
+/// — two junk lines per entry that said nothing about which one to pick. It is now one row per
+/// asset: the short name, padded, then the first line of its description cut to the width. Rows
+/// sort by name inside each group so a 27-agent roster can be scanned.
+#[must_use]
+pub(crate) fn render(kind: Kind, rows: &[Row], width: usize) -> String {
     let mut out = summary_line(kind, rows);
     out.push('\n');
     if rows.is_empty() {
         out.push_str(&format!("\nno {} loaded\n", kind.heading()));
         return out;
     }
+    // A bare name carried by more than one source falls back to its qualified spelling.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows {
+        *seen.entry(split_plugin_name(&row.name).1).or_insert(0) += 1;
+    }
+    let clashing: std::collections::HashSet<String> = seen
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(bare, _)| bare)
+        .collect();
+
+    // One column width for the whole listing, so descriptions line up; at least one cell, so a
+    // single-letter name still gets its separator.
+    let name_col = rows
+        .iter()
+        .map(|row| display_name(row, &clashing).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(1, NAME_COLUMN_MAX);
     for (source, count) in counts_by_source(rows) {
         out.push_str(&format!("\n{source} ({count}):\n"));
-        for row in rows.iter().filter(|row| row.source == source) {
-            out.push_str(&format!("  {}\n    {}\n", row.name, row.path.display()));
-            if row.is_shadowed() {
-                let winner = row.shadowed_by.as_deref().unwrap_or("another layer");
-                out.push_str(&format!("    shadowed by {winner}\n"));
-            }
+        let mut group: Vec<&Row> = rows.iter().filter(|row| row.source == source).collect();
+        group.sort_by_key(|row| row.name.to_lowercase());
+        for row in group {
+            out.push_str("  ");
+            out.push_str(&listing_row(
+                row,
+                display_name(row, &clashing),
+                name_col,
+                width,
+            ));
+            out.push('\n');
         }
     }
     out
@@ -531,18 +663,22 @@ mod tests {
     }
 
     /// The text form carries the per-source counts and every row's real path.
+    /// The text form counts per source and names every asset. #796 dropped the file path from the
+    /// row — the source heading locates it and `--json` still carries it — so the count line is
+    /// what identifies the layer here, not a path.
     #[test]
-    fn the_text_form_counts_per_source_and_names_each_path() {
+    fn the_text_form_counts_per_source_and_names_each_asset() {
         let home = scratch("text-home");
         let cwd = scratch("text-cwd");
         write_skill(&home.join("skills"), "solo", "solo");
         let rows = skills_rows(&home, &cwd, &[]);
-        let text = render(Kind::Skills, &rows);
+        let text = render(Kind::Skills, &rows, 100);
         assert!(text.contains("user 1"), "per-source count: {text}");
         assert!(text.contains("solo"), "the skill must be named: {text}");
+        // The layer is identified by its own heading row; #796 removed the path from the asset row.
         assert!(
-            text.contains(&home.join("skills").join("solo").display().to_string()),
-            "the file path must be printed: {text}"
+            text.lines().any(|line| line.trim() == "user (1):"),
+            "the source is never headed:\n{text}"
         );
         assert!(
             text.contains("built-in"),
@@ -574,8 +710,150 @@ mod tests {
     /// An empty set is reported as empty, never as a bare zero with no heading.
     #[test]
     fn an_empty_kind_says_so_rather_than_printing_a_bare_zero() {
-        let text = render(Kind::Hooks, &[]);
-        assert!(text.contains("hooks: 0 total"), "{text}");
+        let text = render(Kind::Hooks, &[], 100);
+        assert!(text.contains("hooks: 0 (none)"), "{text}");
         assert!(text.contains("no hooks loaded"), "{text}");
+    }
+
+    /// #796: one row per asset — the name and what it does on the SAME line, so a listing is
+    /// scannable instead of two junk lines per entry. The `.md` path is GONE from the row.
+    #[test]
+    fn a_row_carries_the_name_and_its_description_on_one_line() {
+        let home = scratch("one-row-home");
+        let cwd = scratch("one-row-cwd");
+        write_skill(&home.join("skills"), "solo", "solo");
+        let rows = skills_rows(&home, &cwd, &[]);
+        let text = render(Kind::Skills, &rows, 120);
+        let row = text
+            .lines()
+            .find(|line| line.contains("solo"))
+            .unwrap_or_else(|| panic!("the skill must have a row:\n{text}"));
+        // The description the fixture wrote (`solo skill`) rides the name's row.
+        assert!(
+            row.contains("solo skill"),
+            "the description shares the row: {row}"
+        );
+        // #796: the `.md` filename is noise — the source heading already locates it.
+        assert!(
+            !row.contains(".md") && !row.contains("SKILL.md"),
+            "the row still prints a filename: {row}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim().starts_with('/')),
+            "no row is a bare path:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// #796: the groups are sorted and given their own heading rows, so a large roster can be
+    /// scanned rather than read top-to-bottom in load order.
+    #[test]
+    fn groups_are_headed_and_rows_sort_within_them() {
+        let mk = |name: &str| Row {
+            name: name.to_string(),
+            source: "plugin:kai".to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+            description: "d".to_string(),
+        };
+        let rows = vec![mk("kai-zulu"), mk("kai-alpha"), mk("kai-mike")];
+        let text = render(Kind::Agents, &rows, 80);
+        assert!(
+            text.contains("plugin:kai (3):"),
+            "the group is headed:\n{text}"
+        );
+        let order: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("kai-"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(order.len(), 3, "one row per agent:\n{text}");
+        assert!(order[0].starts_with("kai-alpha"), "sorted:\n{text}");
+        assert!(order[2].starts_with("kai-zulu"), "sorted:\n{text}");
+    }
+
+    /// #796: two sources carrying the same bare name is the ONE case the qualified name is used,
+    /// so the two rows cannot read as a duplicate; a unique name prints short.
+    #[test]
+    fn a_clashing_bare_name_falls_back_to_the_qualified_form() {
+        let mk = |name: &str, source: &str| Row {
+            name: name.to_string(),
+            source: source.to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+            description: "d".to_string(),
+        };
+        let rows = vec![
+            mk("kai:reviewer", "plugin:kai"),
+            mk("other:reviewer", "plugin:other"),
+            mk("kai:solo-one", "plugin:kai"),
+        ];
+        let text = render(Kind::Agents, &rows, 100);
+        assert!(
+            text.contains("kai:reviewer") && text.contains("other:reviewer"),
+            "a clashing bare name is qualified:\n{text}"
+        );
+        assert!(
+            text.contains("solo-one") && !text.contains("kai:solo-one"),
+            "a unique name stays short:\n{text}"
+        );
+    }
+
+    /// #796: a narrow pane truncates the DESCRIPTION; the row never exceeds the width.
+    #[test]
+    fn a_narrow_pane_truncates_the_description() {
+        let long = "x".repeat(200);
+        let rows = vec![Row {
+            name: "solo".to_string(),
+            source: "user".to_string(),
+            path: PathBuf::from("/tmp/skills/solo/SKILL.md"),
+            shadowed_by: None,
+            description: long,
+        }];
+        let text = render(Kind::Skills, &rows, 60);
+        let row = text
+            .lines()
+            .find(|line| line.contains("solo"))
+            .unwrap_or_else(|| panic!("the row is rendered:\n{text}"));
+        assert!(row.contains('\u{2026}'), "the description is cut: {row}");
+        assert!(
+            row.chars().count() <= 60,
+            "the row fits the pane ({} > 60): {row}",
+            row.chars().count()
+        );
+    }
+
+    /// #796: the shadow marker rides the row, naming the layer that wins.
+    ///
+    /// The winner is the FIRST row of the name in discovery order, and the layers load
+    /// bundled → managed → user → project (spec `agents/skills-subagents-teams.md` §1.1, which
+    /// lists them in exactly that order of precedence). So the `user` copy beats the `project` one
+    /// and it is the PROJECT row that carries the marker.
+    #[test]
+    fn a_shadowed_row_carries_the_winner_on_its_own_line() {
+        let home = scratch("shadow-home");
+        let cwd = scratch("shadow-cwd");
+        write_skill(&home.join("skills"), "shared", "shared");
+        write_skill(
+            &cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("skills"),
+            "shared",
+            "shared",
+        );
+        let rows = skills_rows(&home, &cwd, &[]);
+        let text = render(Kind::Skills, &rows, 120);
+        let loser = text
+            .lines()
+            .find(|line| line.contains("shared") && line.contains("shadowed by"))
+            .unwrap_or_else(|| panic!("the loser's row names its winner:\n{text}"));
+        assert!(loser.contains("shadowed by user"), "{loser}");
+        // The winner keeps its own row unmarked, so exactly one of the two carries a marker.
+        assert_eq!(
+            text.matches("shadowed by").count(),
+            1,
+            "only the beaten copy is marked:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

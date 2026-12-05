@@ -253,12 +253,21 @@ impl Theme {
         Self::from_table("light", &LIGHT_TABLE, &[])
     }
 
-    /// The opt-in `irc` theme (#738): the classic terminal IRC-client look — grey timestamps,
-    /// bright distinct nicks, a deep-blue status bar. Opt-in only (`ui.theme = "irc"` or
-    /// `--theme irc`); the dark default is untouched, so every existing PTY gate stays valid.
+    /// The `toxic` theme (#738, renamed and made the DEFAULT by #795): the classic terminal
+    /// IRC-client look — grey timestamps, bright distinct nicks, a deep-blue status bar.
+    ///
+    /// It was opt-in under the name `irc` from #738 until #795. The old name is still accepted as
+    /// an alias ([`Theme::from_name`], [`Theme::from_vars`]), so a config or a gate that says
+    /// `irc` keeps working; only the displayed name changed.
+    #[must_use]
+    pub fn toxic() -> Self {
+        Self::from_table("toxic", &IRC_TABLE, &[])
+    }
+
+    /// The `toxic` theme by its former name, for a caller that has the old spelling to hand.
     #[must_use]
     pub fn irc() -> Self {
-        Self::from_table("irc", &IRC_TABLE, &[])
+        Self::toxic()
     }
 
     /// No-colour mode (#319, `NO_COLOR`): every token is the terminal's own foreground.
@@ -277,24 +286,27 @@ impl Theme {
         self.name == "mono"
     }
 
-    /// True for the opt-in `irc` theme (#738). The transcript and status bar branch on this: the
-    /// classic-client shapes are that theme's whole point, and the default look must stay
-    /// byte-identical, so every `irc` shape is gated here rather than painted unconditionally.
+    /// True for the classic-client theme, now named `toxic` (#738, #795). The transcript and
+    /// status bar branch on this: the classic-client shapes are that theme's whole point, and the
+    /// other themes' look must stay byte-identical, so every such shape is gated here rather than
+    /// painted unconditionally.
     #[must_use]
     pub fn is_irc(&self) -> bool {
-        self.name == "irc"
+        self.name == "toxic"
     }
 
-    /// #738: a theme by name — `dark`, `light`, `mono` or `irc`. `None` for anything else, so a
+    /// #738: a theme by name — `toxic`, `dark`, `light` or `mono`. `None` for anything else, so a
     /// caller can tell "the operator named a theme" from "fall back to the environment" without
     /// this function inventing a default of its own.
+    ///
+    /// `irc` is #795's backwards-compatible alias for `toxic`, accepted but not advertised.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "dark" => Some(Self::dark()),
             "light" => Some(Self::light()),
             "mono" => Some(Self::mono()),
-            "irc" => Some(Self::irc()),
+            "toxic" | "irc" => Some(Self::toxic()),
             _ => None,
         }
     }
@@ -311,8 +323,15 @@ impl Theme {
 
     /// The decision, as a pure function so it is testable without mutating the environment.
     ///
-    /// Order: `NO_COLOR` (set and non-empty) ⇒ mono; `JACK_THEME=light|dark` ⇒ that theme;
-    /// a `COLORFGBG` whose *background* index is 7 or higher ⇒ light; otherwise dark.
+    /// Order: `NO_COLOR` (set and non-empty) ⇒ mono; `JACK_THEME=toxic|irc|light|dark` ⇒ that
+    /// theme; a `COLORFGBG` whose *background* index is 7 or higher ⇒ light; otherwise **toxic**.
+    ///
+    /// `toxic` is the default (#795). A `COLORFGBG`-light terminal still gets `light`: the toxic
+    /// table is picked against a dark background (a deep-blue status bar, pale brackets, near-black
+    /// card fills), so rather than ship a second `toxic` variant #795 keeps the one decision step
+    /// that already works — a light terminal is offered to `light`, which is tuned for white. An
+    /// operator who wants the classic look on a white terminal asks for it and gets it: an explicit
+    /// `JACK_THEME=toxic` outranks the detection, as every explicit name does.
     #[must_use]
     pub fn from_vars(
         no_color: Option<String>,
@@ -325,13 +344,14 @@ impl Theme {
         match jack_theme.map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("light") => return Self::light(),
             Some("dark") => return Self::dark(),
-            Some("irc") => return Self::irc(),
+            // `irc` is the #795 alias for the renamed default.
+            Some("toxic" | "irc") => return Self::toxic(),
             _ => {}
         }
         if colorfgbg.as_deref().is_some_and(background_is_light) {
             return Self::light();
         }
-        Self::dark()
+        Self::toxic()
     }
 }
 
@@ -346,7 +366,7 @@ fn background_is_light(value: &str) -> bool {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme::dark()
+        Theme::toxic()
     }
 }
 
@@ -416,7 +436,7 @@ const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0xB2, 0x6A, 0x00), // SpinnerGlyph
 ];
 
-/// The opt-in `irc` values (#738), in [`Token::index`] order.
+/// The `toxic` values (#738, the default since #795), in [`Token::index`] order.
 ///
 /// The classic terminal-client palette: a grey clock that never competes with the words, two
 /// bright and clearly different nicks, green `ok` and red `err` tags, and a deep-blue status bar
@@ -515,7 +535,57 @@ mod tests {
         // The convention: presence with a NON-EMPTY value disables colour.
         assert_eq!(
             Theme::from_vars(Some(String::new()), None, None).name(),
-            "dark"
+            "toxic"
+        );
+    }
+
+    /// #795: `toxic` is the default — no `JACK_THEME`, no `ui.theme`, no `COLORFGBG`.
+    #[test]
+    fn no_env_at_all_leads_to_toxic() {
+        let t = Theme::from_vars(None, None, None);
+        assert_eq!(t.name(), "toxic");
+        assert!(t.is_irc(), "the classic-client shapes are this theme's own");
+        assert_eq!(Theme::default().name(), "toxic");
+    }
+
+    /// #795: `irc` is an accepted alias for the renamed theme, on both the name and the env path,
+    /// so an existing config or gate that still says `irc` keeps the same palette.
+    #[test]
+    fn irc_is_an_alias_for_toxic() {
+        for alias in ["irc", "IRC", " irc "] {
+            assert_eq!(
+                Theme::from_name(alias).map(|t| t.name().to_string()),
+                Some("toxic".to_string()),
+                "`{alias}` must resolve to toxic"
+            );
+        }
+        assert_eq!(
+            Theme::from_vars(None, Some("irc".into()), None).name(),
+            "toxic"
+        );
+        // The alias is the SAME theme, token for token — not a second table that could drift.
+        assert_eq!(
+            Theme::irc().get(Token::StatusBarBg),
+            Theme::toxic().get(Token::StatusBarBg)
+        );
+        assert_eq!(Theme::toxic().name(), "toxic");
+    }
+
+    /// #795 decision: a `COLORFGBG`-light terminal falls back to `light` rather than to `toxic`,
+    /// and an explicit `JACK_THEME=toxic` still outranks that detection.
+    #[test]
+    fn a_light_terminal_falls_back_to_light_but_an_explicit_toxic_wins() {
+        assert_eq!(
+            Theme::from_vars(None, None, Some("0;15".into())).name(),
+            "light"
+        );
+        assert_eq!(
+            Theme::from_vars(None, Some("toxic".into()), Some("0;15".into())).name(),
+            "toxic"
+        );
+        assert_eq!(
+            Theme::from_vars(None, Some("irc".into()), Some("0;15".into())).name(),
+            "toxic"
         );
     }
 
@@ -539,14 +609,14 @@ mod tests {
         );
         assert_eq!(
             Theme::from_vars(None, None, Some("15;0".into())).name(),
-            "dark"
+            "toxic"
         );
-        // Unparseable or absent: the dark default, never a panic.
+        // Unparseable or absent: the default, never a panic.
         assert_eq!(
             Theme::from_vars(None, None, Some("garbage".into())).name(),
-            "dark"
+            "toxic"
         );
-        assert_eq!(Theme::from_vars(None, None, None).name(), "dark");
+        assert_eq!(Theme::from_vars(None, None, None).name(), "toxic");
     }
 
     /// T-02's guard: the drawing surfaces that were converted must resolve colours through the

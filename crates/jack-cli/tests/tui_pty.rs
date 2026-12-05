@@ -88,6 +88,24 @@ const TOOL_CALL: &str = "\u{00bb} ";
 /// it as a literal — the wrong shape *is* the defect.
 const JACK_LABEL: &str = "[jack]";
 
+/// Whether a grid row IS the live composer (#795). Two shipped shapes: the default theme's bare
+/// `❯ ` chevron, and the classic theme's `[<nick>] > ` label — which the harness's own
+/// `JACK_THEME=dark` pin does not reach, because the theme gates state `toxic` explicitly.
+///
+/// The echo of a submitted turn is `[hh:mm] <nick> text`, so a bare `[` is not enough: the label's
+/// first `]` must be followed by ` > `. On the echo it is followed by ` <nick>`, which is what
+/// keeps the two apart.
+fn is_composer_row(line: &str) -> bool {
+    let rest = line.trim_start();
+    if rest.starts_with('\u{276f}') {
+        return true;
+    }
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    rest.starts_with('[') && rest[close + 1..].starts_with(" > ")
+}
+
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
 
@@ -844,7 +862,7 @@ impl Grid {
         self.text()
             .lines()
             .rev()
-            .find(|l| l.trim_start().starts_with('\u{276f}'))
+            .find(|l| is_composer_row(l))
             .unwrap_or("")
             .to_string()
     }
@@ -1181,6 +1199,17 @@ impl Session {
             // submitted prompt. Opt out here; a gate that MEASURES verification arms a judge and
             // overrides this through `child_env`.
             ("JACK_VERIFY_GATE".into(), "0".into()),
+            // #795: `toxic` is the SHIPPED default, so a gate that says nothing would boot into it
+            // — the nick-prefixed composer (`[zoe] > ` instead of `❯`), the classic transcript
+            // shapes, the blue bar. Every gate here that only uses the composer as a boot wait
+            // (`composer_row_index` scans for the chevron) would have to be re-measured against a
+            // look it is not about. So the harness pins the old default and a gate states `toxic`
+            // explicitly when the theme IS its subject.
+            //
+            // The cost is that no gate exercises the shipped default by accident; gate125's second
+            // leg is the one that does, and it is why this line can stay. `child_env` still
+            // overrides, so a theme gate pins its own value and wins.
+            ("JACK_THEME".into(), "dark".into()),
         ];
         overrides.extend(child_env.iter().map(|&(k, v)| (k.into(), v.into())));
         // Last writer wins, exactly as the `set_var` loop did: an `envp` carrying the same key
@@ -1505,15 +1534,14 @@ impl Session {
         self.grid.lock().unwrap().reversed_rows()
     }
 
-    /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn — the BOTTOM-most row
-    /// whose own first cell is the prompt, so the #319 speaker-prefixed echo of a submitted turn
-    /// (`operator@jack ❯ hi`) is never mistaken for the input line (see `Grid::composer_row`).
+    /// The 0-based grid row carrying the composer prompt, if drawn — the BOTTOM-most row whose own
+    /// first cell is the prompt ([`is_composer_row`] states the shipped shapes), so the #319
+    /// speaker-prefixed echo of a submitted turn (`operator@jack ❯ hi`) is never mistaken for the
+    /// input line (see `Grid::composer_row`).
     fn composer_row_index(&self) -> Option<usize> {
         // `Lines` is a DoubleEndedIterator but NOT ExactSizeIterator, and `rposition` requires
         // the latter. `grid_rows` already materialises the rows, so search that slice instead.
-        self.grid_rows()
-            .iter()
-            .rposition(|l| l.trim_start().starts_with('\u{276f}'))
+        self.grid_rows().iter().rposition(|l| is_composer_row(l))
     }
 
     /// True iff some grid row, trailing-space trimmed, is exactly `want` (the transcript pane is
@@ -2994,7 +3022,7 @@ fn composer_row_in(grid: &str) -> Option<usize> {
     grid.lines()
         .collect::<Vec<_>>()
         .into_iter()
-        .rposition(|line| line.trim_start().starts_with('\u{276f}'))
+        .rposition(is_composer_row)
 }
 
 /// True iff grid row `row` is blank.
@@ -6948,8 +6976,10 @@ fn assert_shadow_shape(record: &serde_json::Value) {
 
 /// One pin: `{id, text, topic, kind, turn, touched, acknowledged}`. `turn` and `touched` are both
 /// u64 (core, 2026-10-24) — the type is asserted, not just the key's presence. `acknowledged` is a
-/// bool (#789): it selects the render, verbatim before the model has answered and a compact
-/// reference after, so its TYPE is pinned for the same reason the counters' are.
+/// bool (#789): the shadow form records whether the pin has been read, so it can render as a
+/// compact reference, and `#[serde(default)]` keeps a record written before the field loadable.
+/// It selects the render — verbatim before the model has answered, a compact reference after — so
+/// its TYPE is pinned for the same reason the counters' are.
 fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
     assert_eq!(
         sorted_keys(pin),
@@ -6964,6 +6994,10 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
         ],
         "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched, acknowledged}}: \
          {pin:?}"
+    );
+    assert!(
+        pin.get("acknowledged").is_some_and(|v| v.is_boolean()),
+        "a `{array}` pin's acknowledged is not a bool: {pin:?}"
     );
     assert!(
         shadow_str(pin, "id").is_some_and(|id| !id.is_empty()),
@@ -14847,10 +14881,29 @@ fn persist_titled_turn(home: &std::path::Path, prompt: &str, reply: &str, title:
 /// transcript notice that names the session it entered, so `grid.contains(<old title>)` would stay
 /// true for the rest of the process no matter what the header did — the assertion would be about
 /// scrollback, not about the surface #761 reports.
+///
+/// Two shapes, because the gates that use it run with `JACK_THEME` emptied to exercise the SHIPPED
+/// default (#795) and the default is `toxic`: the `dark` header spells the row `jack · <model> · …`
+/// with the session as a trailing field, while `toxic` prints the identity on a classic client's
+/// `-!- session <title> · <id>` info line instead. A `-!- ` line alone is not enough — the toxic
+/// splash also prints `-!- Jack 0.2.0`, `-!- cwd …` and `-!- type /help for commands` — hence the
+/// `session` label specifically.
+///
+/// The session row is PREFERRED, not merely accepted: `toxic` also draws a `jack · <model> · <cwd>
+/// · <branch>` chrome row, which carries no session at all. Returning whichever matches first would
+/// hand the callers that row under toxic, so `contains(<title>)` would fail — and, because a cwd and
+/// a branch cannot spell a title, the `!contains(<old title>)` half would pass vacuously. So fall
+/// back to the `jack ·` row only when no `-!- session` line is drawn, which is exactly the `dark`
+/// case.
 fn header_row(sess: &Session) -> Option<String> {
-    sess.grid_rows()
-        .into_iter()
-        .find(|l| l.trim_start().starts_with("jack \u{b7}"))
+    let rows = sess.grid_rows();
+    rows.iter()
+        .find(|l| l.trim_start().starts_with("-!- session "))
+        .or_else(|| {
+            rows.iter()
+                .find(|l| l.trim_start().starts_with("jack \u{b7}"))
+        })
+        .cloned()
 }
 
 /// GATE 132 (#761) — switching sessions IN PLACE repaints every surface that names the session.
@@ -14900,7 +14953,7 @@ fn gate132_resume_repaints_the_session_name_on_every_surface() {
         &home,
         &["--resume", a_id.as_str()],
         true,
-        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
         true,
         None,
     );
@@ -16553,19 +16606,23 @@ fn gate135_cancelling_resume_does_not_mention_takeover() {
     sess.quit();
 }
 
-/// GATE 125 (#738) — the `irc` theme is reachable from the SHIPPED binary through its switch.
+/// GATE 125 (#738, #795) — the classic-client theme is reachable from the SHIPPED binary, is its
+/// DEFAULT, and keeps its old name as an alias.
 ///
 /// MR 1904 review: the change added a switch (`JACK_THEME` / `ui.theme=irc`) with no test that
 /// drives the real binary. This forks `CARGO_BIN_EXE_jack` in a pty against a scripted stub model
 /// and asserts the theme's own shapes on the rendered grid — a nick-prefixed prompt, a
-/// nick-prefixed transcript line, and the classic status bar. The control case runs with the
-/// switch UNSET and pins the default theme, so the opt-in cannot become the default unnoticed.
+/// nick-prefixed transcript line, and the classic status bar.
+///
+/// #795 re-points the gate: the theme is now named `toxic` AND is the default, so the switch-ON leg
+/// names it, the old control leg becomes the default leg (nothing set at all must still draw this
+/// theme), and a third leg proves the old name `irc` is the same theme rather than a second one.
 #[test]
 fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
     let _serial = pty_lock();
     const REPLY_738: &str = "T738_IRC_REPLY";
 
-    // --- the switch ON ---------------------------------------------------------------------
+    // --- the switch ON, by the theme's NEW name --------------------------------------------
     let base = serve_sse(REPLY_738);
     let home = temp_home();
     // `USER` names the nick: `ui.nick` is unset in this fresh home, so the launch falls back to
@@ -16577,7 +16634,7 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
         &home,
         &[],
         true,
-        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
         true,
         None,
     );
@@ -16585,13 +16642,13 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
     // scans for the chevron) cannot be used here.
     assert!(
         sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
-        "the irc prompt `[zoe] > ` never appeared under JACK_THEME=irc; grid:\n{}",
+        "the toxic prompt `[zoe] > ` never appeared under JACK_THEME=toxic; grid:\n{}",
         sess.grid_text()
     );
     // The switch must actually change the theme, not merely add a bar: the default chevron is gone.
     assert!(
         !sess.grid_text().contains('\u{276f}'),
-        "the default `❯` composer prompt was still drawn under JACK_THEME=irc; grid:\n{}",
+        "the default `❯` composer prompt was still drawn under JACK_THEME=toxic; grid:\n{}",
         sess.grid_text()
     );
 
@@ -16627,7 +16684,15 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
         "the member pair is not bracketed as the bar's fields are: {status:?}"
     );
 
-    // --- the switch UNSET (the control) ----------------------------------------------------
+    // --- nothing set at all: the DEFAULT, which as of #795 IS this theme --------------------
+    //
+    // The leg used to be a control proving the theme was opt-in, and its assertions were the dark
+    // gutter shapes. #795 made `toxic` the shipped default, so the same leg now proves the
+    // opposite: with no switch at all the SESSION DRAWS THIS THEME. `JACK_THEME` is emptied rather
+    // than inherited so a developer's own setting cannot mask the default.
+    //
+    // The harness pins `JACK_THEME=dark` by default (#795) for every other gate, so this is also
+    // the one place the shipped default is genuinely exercised rather than the harness's pin.
     let base2 = serve_sse(REPLY_738);
     let home2 = temp_home();
     let sess2 = Session::start_full(
@@ -16635,36 +16700,84 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
         &home2,
         &[],
         true,
-        &[("JACK_THEME", ""), ("NO_COLOR", "")],
+        &[("JACK_THEME", ""), ("USER", "zoe"), ("NO_COLOR", "")],
         true,
         None,
     );
     assert!(
-        sess2.wait_until(|s| s.composer_row_index().is_some()),
-        "the default composer `❯` never appeared with the switch unset; grid:\n{}",
+        sess2.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "the default theme is not the toxic one — no `[zoe] > ` composer without any switch; \
+         grid:\n{}",
+        sess2.grid_text()
+    );
+    assert!(
+        !sess2.grid_text().contains('\u{276f}'),
+        "the dark `❯` composer was still drawn with no switch — the default did not change; \
+         grid:\n{}",
         sess2.grid_text()
     );
     sess2.send(b"hi");
     std::thread::sleep(Duration::from_millis(150));
     sess2.send(b"\r");
     let default_ok = sess2.wait_until(|s| {
-        s.grid_text()
-            .contains(&format!("{ASSISTANT_LABEL}{REPLY_738}"))
+        let g = s.grid_text();
+        g.contains("<jack>") && g.contains(REPLY_738)
     });
     assert!(
         default_ok,
-        "the unset run did not render the default gutter-shaped reply; grid:\n{}",
+        "the unset run did not render the reply under the toxic `<jack> ` nick line; grid:\n{}",
         sess2.grid_text()
     );
     let grid2 = sess2.grid_text();
     assert!(
-        grid2.contains(&format!("{USER_LABEL}hi")),
-        "the unset run did not keep the `operator@jack ❯ hi` user line; grid:\n{grid2}"
+        grid2.contains("<zoe> hi"),
+        "the unset run did not draw the submitted turn as `[hh:mm] <zoe> hi`; grid:\n{grid2}"
     );
     assert!(
-        !grid2.contains("(+jack)") && !grid2.contains("[zoe] > "),
-        "the irc shapes leaked into the unset run — the theme is not opt-in; grid:\n{grid2}"
+        !grid2.contains(USER_LABEL) && !grid2.contains(ASSISTANT_LABEL),
+        "the dark `operator@jack ❯ ` / `│ ` shapes survived into the default run; grid:\n{grid2}"
     );
+    let status2 = sess2.status_row();
+    assert!(
+        status2.contains("[zoe(+jack)]"),
+        "the default run's bar is not the toxic member pair — the theme is not the default: \
+         {status2:?}\ngrid:\n{grid2}"
+    );
+    sess2.quit();
+
+    // --- the OLD name still works: `irc` is an alias, not a second theme ---------------------
+    //
+    // #795 renames the theme to `toxic` but keeps `irc` accepted, so a config, a muscle memory or
+    // a fleet feature-defaults file written before the rename keeps the same palette. This leg is
+    // the one place `JACK_THEME=irc` survives: it must draw the SAME shapes as the `toxic` leg
+    // above, which is what makes it an alias rather than a coincidentally similar theme.
+    let base3 = serve_sse(REPLY_738);
+    let home3 = temp_home();
+    let sess3 = Session::start_full(
+        &base3,
+        &home3,
+        &[],
+        true,
+        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+    assert!(
+        sess3.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+        "`JACK_THEME=irc` no longer resolves — the alias is gone; grid:\n{}",
+        sess3.grid_text()
+    );
+    assert!(
+        !sess3.grid_text().contains('\u{276f}'),
+        "`JACK_THEME=irc` fell back to the dark `❯` composer; grid:\n{}",
+        sess3.grid_text()
+    );
+    assert!(
+        sess3.status_row().contains("[zoe(+jack)]"),
+        "`JACK_THEME=irc` did not draw the toxic member bar: {:?}",
+        sess3.status_row()
+    );
+    sess3.quit();
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -16952,9 +17065,15 @@ fn gate129_in_session_skills_lists_each_row_with_its_source_and_path() {
         "the row must carry its source layer (`user`):\n{}",
         sess.grid_text()
     );
+    // #796: the row is no longer name-under-path junk lines — it is the name plus the skill's own
+    // description, so this asserts the DESCRIPTION (the fixture's is `d`) rather than `SKILL.md`.
+    // Read the RAW grid: `flat` is every word joined into one line, so it cannot show a row.
     assert!(
-        flat.contains("SKILL.md"),
-        "the row must carry the file path, not just a name:\n{}",
+        sess.grid_text().lines().any(|l| {
+            let t = l.trim_end();
+            t.contains("probe-skill") && t.ends_with('d')
+        }),
+        "the row must carry the skill's description beside its name:\n{}",
         sess.grid_text()
     );
     // THE discriminator: the command was SERVED, not refused as unknown.
@@ -17115,7 +17234,7 @@ fn gate131_irc_bar_keeps_a_live_activity_field_while_the_turn_runs() {
         &[],
         true,
         &[
-            ("JACK_THEME", "irc"),
+            ("JACK_THEME", "toxic"),
             ("USER", "zoe"),
             ("NO_COLOR", ""),
             ("JACK_TUI_ELAPSED_MS", PINNED_MS),
@@ -17239,7 +17358,7 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
         &[],
         true,
         &[
-            ("JACK_THEME", "irc"),
+            ("JACK_THEME", "toxic"),
             ("USER", "zoe"),
             ("NO_COLOR", ""),
             ("TZ", "Europe/Sofia"),
@@ -17291,7 +17410,7 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
         &[],
         true,
         &[
-            ("JACK_THEME", "irc"),
+            ("JACK_THEME", "toxic"),
             ("USER", "zoe"),
             ("NO_COLOR", ""),
             ("TZ", "Europe/Sofia"),
@@ -17404,7 +17523,7 @@ fn gate137_irc_opens_on_the_brush_script_splash() {
         &home,
         &[],
         true,
-        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
         true,
         None,
     );
@@ -17471,7 +17590,7 @@ fn gate137_irc_opens_on_the_brush_script_splash() {
         &home2,
         &[],
         true,
-        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("NO_COLOR", "")],
         true,
         None,
         70,
@@ -17510,7 +17629,7 @@ fn gate137_irc_opens_on_the_brush_script_splash() {
         &home3,
         &[],
         true,
-        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("NO_COLOR", "")],
         true,
         None,
         jack_tui::splash::IRC_ART_MIN_WIDTH - 1,
@@ -17538,7 +17657,7 @@ fn gate137_irc_opens_on_the_brush_script_splash() {
         &home4,
         &[],
         true,
-        &[("JACK_THEME", "irc"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("NO_COLOR", "")],
         true,
         None,
         COLS,
@@ -18446,7 +18565,7 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
         &home,
         &["-c"],
         true,
-        &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+        &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
         true,
         None,
     );
@@ -18670,7 +18789,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             &home,
             &[],
             true,
-            &[("JACK_THEME", "irc"), ("USER", "zoe"), ("NO_COLOR", "")],
+            &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
             true,
             None,
             cols,
@@ -19158,6 +19277,153 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
         "the turn after the notice never landed:\n{}",
         sess.grid_text()
     );
+}
+
+/// GATE 155 (#796) — a listing is a TABLE: one row per agent, a description on each, nothing wider
+/// than the pane.
+///
+/// The operator's screenshot showed `/agents` collapsed into ONE wrapped `-!-` notice: the group
+/// headers ran inline, and every agent appeared three times (`kai-project:kai-ops`, `kai-ops.md`,
+/// plus the qualified name) across the width. At 27 agents it was unreadable.
+///
+/// The cause was the one-row `Notice` reply, which welds `\n` into spaces, plus a renderer that put
+/// the path on its own line and printed no description at all. This drives the SHIPPED binary over
+/// a plugin root holding more agents than fit a screen and asserts the three properties the issue
+/// asks for: every agent occupies its OWN row, the `.md` filename is gone from the row, and no row
+/// runs past the pane.
+#[test]
+fn gate155_agents_is_a_table_of_one_row_per_agent_fitting_the_pane() {
+    let _serial = pty_lock();
+    let home = private_home("agents-796");
+
+    // A plugin root with 22 agents, more than fit one screen: the issue's own scale.
+    let root = std::env::temp_dir().join(format!("jack-tui-pty-796-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let manifest = root.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
+    std::fs::write(
+        manifest.join("plugin.json"),
+        "{\"name\":\"kai-project\",\"version\":\"0.0.1\"}",
+    )
+    .expect("plugin.json");
+    let agents = root.join("agents");
+    std::fs::create_dir_all(&agents).expect("agents dir");
+    for i in 0..22 {
+        // A description long enough to need truncation on a narrow pane.
+        std::fs::write(
+            agents.join(format!("kai-{i:02}.md")),
+            format!(
+                "---\nname: kai-{i:02}\ndescription: the kai project's number {i} helper, which \
+does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
+            ),
+        )
+        .expect("agent file");
+    }
+    let root_arg = root.to_str().expect("root path").to_string();
+
+    // A deliberately NARROW pane, so the width budget is genuinely exercised rather than assumed.
+    let base = serve_sse("unused");
+    let sess = Session::start_with_cols(
+        &base,
+        &home,
+        &["--plugin-dir", &root_arg],
+        true,
+        &[],
+        true,
+        None,
+        80,
+        ROWS,
+    );
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked("the composer never appeared");
+    }
+
+    submit(&sess, "/agents");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("kai-00")),
+        "`/agents` never rendered the plugin's roster:\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    // ONE ROW PER AGENT: each name sits on a row of its own, beside its own description. The blob
+    // defect put several names on one row, so "a row mentions two agents" is the discriminator.
+    //
+    // The notice MARK is theme-dependent — `[note] ` under the harness's pinned `dark`, `-!- `
+    // under `toxic` — so it is stripped before the shape is judged, and every row assertion below
+    // goes through the same `body` helper rather than a literal prefix. The summary line and the
+    // two heading rows name the plugin or the source, not an agent, so they are excluded.
+    let body = |line: &str| -> String {
+        line.trim_start()
+            .strip_prefix("[note] ")
+            .or_else(|| line.trim_start().strip_prefix("-!- "))
+            .unwrap_or_else(|| line.trim_start())
+            .to_string()
+    };
+    let agent_rows: Vec<&str> = grid
+        .lines()
+        .filter(|line| line.contains("kai-"))
+        .filter(|line| {
+            let t = body(line);
+            !t.starts_with("agents:") && !t.starts_with("built-in (") && !t.contains("(22):")
+        })
+        .collect();
+    assert!(
+        agent_rows.len() >= 20,
+        "the roster did not render one row per agent ({} rows, want >= 20) — it is still a \
+         wrapped blob:\n{grid}",
+        agent_rows.len()
+    );
+    for row in &agent_rows {
+        // The bare name appears once. Counting `kai-` (not `kai-0`) is what covers the whole
+        // roster: `kai-10`..`kai-21` carry no `kai-0` at all. The description says "kai project's"
+        // — no dash — so it cannot be counted as a second name.
+        let names = row.matches("kai-").count();
+        assert!(
+            names == 1,
+            "row carries {names} agent names — rows are running together: {row:?}"
+        );
+    }
+
+    // #796: the names are SHORT — the group heading carries the plugin, so `kai-project:` must not
+    // be repeated on all 22 rows.
+    assert!(
+        !agent_rows.iter().any(|row| row.contains("kai-project:")),
+        "an agent row still prints its plugin-qualified name:\n{grid}"
+    );
+
+    // The group header is on a row of its own, above its members.
+    assert!(
+        grid.lines()
+            .any(|line| body(line).starts_with("plugin:kai-project (22):")),
+        "the plugin group has no heading row of its own:\n{grid}"
+    );
+
+    // The `.md` FILENAME is gone from the row (it was the whole of a junk line before).
+    assert!(
+        !agent_rows.iter().any(|row| row.contains(".md")),
+        "an agent row still prints its `.md` filename:\n{grid}"
+    );
+
+    // THE BLOB SIGNATURE: the description shares the agent's row rather than hanging below it.
+    assert!(
+        agent_rows.iter().any(|row| row.contains("helper")),
+        "no row carries a description — the listing is still name-only:\n{grid}"
+    );
+
+    // No row overruns the pane. The harness grid is `cols` wide and pads, so measure the TRIMMED
+    // row against the narrow width we asked for.
+    let too_wide: Vec<&str> = grid
+        .lines()
+        .filter(|line| line.trim_end().chars().count() > 80)
+        .collect();
+    assert!(
+        too_wide.is_empty(),
+        "{} row(s) overrun the 80-column pane, first: {:?}\n{grid}",
+        too_wide.len(),
+        too_wide.first()
+    );
+
     sess.quit();
 }
 
