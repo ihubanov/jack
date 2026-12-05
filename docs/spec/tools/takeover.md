@@ -107,6 +107,7 @@ jack takeover session                [--root DIR]
 jack takeover session <uuid|latest>  [--dry-run] [--force] [--root DIR]
 jack takeover session list           [--limit N] [--all-projects] [--root DIR]
 jack takeover session info <uuid>    [--root DIR]
+jack takeover merge     [--dry-run] [--accept all|none|NAMES] [--session <uuid|latest>] [--root DIR] [--rollback]
 ```
 
 A bare `session` is the interactive picker when stdout is a TTY, and otherwise the same listing
@@ -358,6 +359,59 @@ So `takeover session` reads `projects/` and **never** `sessions/`. This is not a
 exclusion — it is the sharpest reading of "nothing live transfers", and a test should assert that no
 `<pid>.json` is ever written into Jack's home by this command.
 
+### 5.5 `merge` — the RE-takeover, and why a second pass needs its own rules
+
+`config` adopts an item once. The source install is a live tool the operator keeps using, so a later
+`config` finds the destination `exists` and keeps it, while the source item has moved on — every newer
+source edit is silently left behind. `--force` is no answer either: it replaces the whole file, so the
+runtime preamble, the branch rules and every local fix Jack added go with it. One drops the operator's
+work, the other drops Jack's.
+
+`merge` is a **3-way merge** against a pristine base the previous import stored, so both sides move
+without either being lost. The rules that fall out, and each is a ruling:
+
+1. **Content, not names or bytes.** The delta is per markdown SECTION, compared against the base. An
+   identical filename carrying new content is new content; a filename match is never "already
+   current".
+2. **The source session is evidence.** `--session` hands that session's recent turns to the resolver
+   as the statement of intent behind a delta. It is evidence for a PLACEMENT question; the files it
+   describes are still the authority.
+3. **Every source layer.** Both config directory names under the project, and a skill from `skills/`
+   as well as from `libraries/<name>/SKILL.md` — all landing at their plugin path.
+4. **Additive by default.** A clean hunk ports; a section Jack alone has stays; a section the source
+   DROPPED is reported for approval and never removed. Nothing Jack-side is lost without the operator
+   saying so.
+5. **Never a parallel copy.** The run edits the project's `.jack/plugin/` when it has one and
+   otherwise REFUSES, naming `config` — a second set of files under `.jack/agents/` would answer to
+   the same names and nothing would read it.
+
+**A clean hunk never reaches a model.** Only a section BOTH sides rewrote is a conflict, and only a
+conflict reaches the resolver — it answers which section, what text, and why, and is told to preserve
+Jack-only blocks. A section it declines stays unapplied and is reported; additivity over guessing.
+
+**`--accept`** is `all` (default), `none`, or a comma-separated name list. It is a flag rather than an
+interactive prompt because the pipeline has to run headless; the in-session surface passes the same
+value from its picker, so the two cannot disagree.
+
+**The base is what makes a re-run cheap.** After a run the base becomes a faithful copy of what the
+SOURCE now says — a section the source dropped leaves the base, a section only Jack owns never enters
+it, and an unresolved conflict keeps the OLD base text. Without that, a fresh run re-reports itself
+for ever, or a conflict silently overwrites the very text the report promised to keep.
+
+**Adoption is a stage, not a side effect.** Every merged and new item is adopted and then VALIDATED:
+the frontmatter parses, every `tools:` name exists, no source-only path survives. The review prints
+the adoption diff beside the merge diff, so the operator sees what Jack's own rules changed before
+agreeing to it — a failed validation HELDs the item and does not advance its base.
+
+**Order.** The merge, the adoption, the review, then a snapshot, then the writes, then the named
+session last (so the conversation lands on the merged items), then the new base. `--rollback` restores
+the last real run's snapshot — plugin AND base together, since restoring the plugin alone would leave
+a base advanced past the files.
+
+**The gate.** `JACK_TAKEOVER_AGENTIC` gates the WRITE, never the analysis: off, the verb still plans,
+`--dry-run` prints the whole report and exits `0`, and a real run refuses by naming the flag so a
+merge never becomes a silent replacement for `config`.
+
 ---
 
 ## 6. The path rewrite
@@ -566,6 +620,24 @@ Each is an assertion about behaviour, not about an implementation:
 10. An unsuccessful action exits `1` with **empty stdout**; `0` includes "nothing to import".
 11. A malformed `session` verb is a parse error, and a bad `--resume` id afterwards still exits `1`
     with Jack's existing `No conversation found with session ID: <id>` text.
+
+For `merge` (§5.5), the operator's acceptance case in their own words — one source-edited item, one
+Jack-edited item, one edited on both sides:
+
+12. The source's edit is imported, Jack's own block survives, the both-sides item merges cleanly, and
+    `--force` is never needed. **No data loss:** every section either side had is still on disk.
+13. A second run over an untouched tree changes nothing and reports `0 create, 0 update` — the base
+    converges, so the verb cannot re-report itself for ever.
+14. `--dry-run` writes nothing yet still names the work and shows the diff; `--accept none` applies
+    nothing yet still LISTS every item (the plan is what the operator chooses from).
+15. A project with no adopted plugin is refused by name, naming `takeover config`, with empty stdout.
+16. With the flag off the plan still prints and names `JACK_TAKEOVER_AGENTIC`.
+17. `--rollback` restores the plugin byte-for-byte, and the base with it, so the next run is honest.
+18. A section the source deleted is kept in the file, reported as `removed in the source`, and stops
+    being reported on the following run.
+19. In the pure stages: presence outranks content (`DeletedInJack` before any content question), a
+    Jack-only section is never a removal and never enters the base, and settling a base makes the
+    NEXT run classify the item `Current`.
 
 ### 11.2 Needs a real install, and a real resume (acceptance — #558 done-when (8))
 

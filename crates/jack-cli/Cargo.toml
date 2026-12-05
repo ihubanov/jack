@@ -93,6 +93,10 @@ async-trait.workspace = true
 # executor is involved — and `block_on` is forbidden here (the MCP transport owns its own runtime
 # by design, #392, and nesting one inside it would panic). Same pin jack-provider itself uses.
 futures-core.workspace = true
+# The takeover merge's live resolver drives a provider `EventStream` to its end inside its own
+# current-thread runtime (`takeover/merge.rs`), which needs `StreamExt::next`. jack-provider uses
+# the same qualified trait for exactly this.
+futures-util.workspace = true
 # `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
 # the observed exit behavior (the M6 gate teardown asserts the socket is gone).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
