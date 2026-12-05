@@ -3161,7 +3161,7 @@ mod tests {
             for sock in listener.incoming() {
                 let Ok(mut sock) = sock else { return };
                 let recorded = std::sync::Arc::clone(&recorded);
-                let counted = std::sync::Arc::clone(&chats);
+                let counted = std::sync::Arc::clone(&counted);
                 let loaded = std::sync::Arc::clone(&loaded);
                 std::thread::spawn(move || {
                     let mut raw = Vec::new();
