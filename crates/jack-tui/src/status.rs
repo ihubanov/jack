@@ -574,6 +574,11 @@ pub enum Row {
         /// still live. The registry is the source, pushed here by
         /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
         background_tasks: usize,
+        /// #798: the persistent memory-hold marker, `mem: HELD xN`, while the gate is holding
+        /// writes. Sticky across turns on purpose: the bug was 1,451 writes held over weeks behind
+        /// a one-line-per-turn notice, so the row — not the transcript — has to carry the state.
+        /// `None` draws nothing, so a healthy session's row is byte-identical to before.
+        memory_hold: Option<String>,
     },
     /// T-09 / T-32 — a turn is in flight.
     Working {
@@ -612,6 +617,10 @@ pub enum Row {
         /// still live. The registry is the source, pushed here by
         /// [`crate::UiEvent::BackgroundTasksChanged`]; `0` draws nothing.
         background_tasks: usize,
+        /// #798: the persistent memory-hold marker (`mem: HELD xN`), carried on the live row too —
+        /// a turn that happens to be running does not make a holding gate look healthy. `None`
+        /// draws nothing, so a healthy session's row is byte-identical to before.
+        memory_hold: Option<String>,
     },
 }
 
@@ -634,6 +643,7 @@ impl Row {
                 monitors: 0,
                 monitor_labels: Vec::new(),
                 background_tasks: 0,
+                memory_hold: None,
             };
         }
         Row::Idle {
@@ -646,6 +656,7 @@ impl Row {
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
+            memory_hold: None,
         }
     }
 
@@ -665,6 +676,7 @@ impl Row {
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
+            memory_hold: None,
         }
     }
 
@@ -698,6 +710,7 @@ impl Row {
             monitors: 0,
             monitor_labels: Vec::new(),
             background_tasks: 0,
+            memory_hold: None,
         }
     }
 
@@ -821,6 +834,23 @@ impl Row {
         self
     }
 
+    /// #798: the persistent memory-hold marker (`mem: HELD xN`), drawn on either row. `None`
+    /// clears it — which is what a committing write does, so recovery takes the marker down.
+    #[must_use]
+    pub fn with_memory_hold(mut self, marker: Option<&str>) -> Self {
+        match &mut self {
+            Row::Idle {
+                memory_hold: slot, ..
+            }
+            | Row::Working {
+                memory_hold: slot, ..
+            } => {
+                *slot = marker.map(str::to_string);
+            }
+        }
+        self
+    }
+
     /// Render to segments. Pure — the caller draws, resolving each [`Token`] through the theme.
     #[must_use]
     pub fn segments(&self) -> Vec<Segment> {
@@ -831,12 +861,24 @@ impl Row {
                 monitors,
                 monitor_labels,
                 background_tasks,
+                memory_hold,
             } => {
                 // #767: the operator is the next actor, so the row says so before the key hints.
                 // Drawn ahead of them because it is state, not optional copy — the hints are what
                 // the sentence is ABOUT once the operator knows the turn ended.
                 let mut segs = Vec::new();
+                // #798: the hold marker leads the idle row too. A held session that is sitting
+                // idle is exactly the case the bug's weeks-long silence looked like, so the row
+                // must not read as quietly finished while writes are stacked up.
+                push_memory_hold(&mut segs, memory_hold.as_deref());
                 if *waiting_for_you {
+                    if !segs.is_empty() {
+                        segs.push(Segment {
+                            text: " · ".to_string(),
+                            token: Token::DimDetail,
+                            shade: None,
+                        });
+                    }
                     segs.push(Segment {
                         text: WAITING_FOR_YOU.to_string(),
                         token: Token::Success,
@@ -849,6 +891,12 @@ impl Row {
                             shade: None,
                         });
                     }
+                } else if !segs.is_empty() && !hints.is_empty() {
+                    segs.push(Segment {
+                        text: " · ".to_string(),
+                        token: Token::DimDetail,
+                        shade: None,
+                    });
                 }
                 segs.extend(hints.clone());
                 push_monitors(&mut segs, *monitors, monitor_labels);
@@ -865,6 +913,7 @@ impl Row {
                 monitors,
                 monitor_labels,
                 background_tasks,
+                memory_hold,
             } => {
                 // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
                 // scanline frame with the turn's verb. The verb/frame turn red together (the stall
@@ -985,6 +1034,9 @@ impl Row {
                 // row never draws a count it cannot see. Drawn above, in the `else` of the pool.
                 push_monitors(&mut segs, *monitors, monitor_labels);
                 push_background_tasks(&mut segs, *background_tasks);
+                // #798: the hold marker rides the live row as well, so a session that is holding
+                // writes does not look healthy merely because a turn happens to be running.
+                push_memory_hold(&mut segs, memory_hold.as_deref());
                 if let Some(hint) = interrupt {
                     segs.push(Segment {
                         text: format!(" · {hint}"),
@@ -1045,6 +1097,29 @@ fn push_background_tasks(segs: &mut Vec<Segment>, background_tasks: usize) {
     segs.push(Segment {
         text: format!(" · {background_tasks} background {noun}"),
         token: Token::StatusText,
+        shade: None,
+    });
+}
+
+/// #798: append the persistent memory-hold marker to a row. `None` draws nothing, so a healthy
+/// session's row is byte-identical to the one before this field existed.
+///
+/// Leading ` · ` only when something is already on the row — the marker is pushed FIRST on the
+/// idle row, where a leading separator would otherwise be orphaned at the row's start.
+fn push_memory_hold(segs: &mut Vec<Segment>, marker: Option<&str>) {
+    let Some(marker) = marker.map(str::trim).filter(|m| !m.is_empty()) else {
+        return;
+    };
+    let text = if segs.is_empty() {
+        marker.to_string()
+    } else {
+        format!(" · {marker}")
+    };
+    // `Warning`, not `Error`: a hold is not a lost write — the records are still there to accept.
+    // It must still out-rank the ordinary status text, which is why the row carries it at all.
+    segs.push(Segment {
+        text,
+        token: Token::Warning,
         shade: None,
     });
 }
@@ -1184,6 +1259,23 @@ mod tests {
     /// separator (see `Row::segments`), so this is a plain concatenation, not a re-join.
     fn joined(row: Row) -> String {
         row.segments().into_iter().map(|s| s.text).collect()
+    }
+
+    /// Serialises the tests that read `SPINNER_ENV`.
+    ///
+    /// `Row::segments()` resolves the spinner through `Spinner::from_env()`, so the variable is
+    /// process-global state that libtest's threads share: `reduced_motion_freezes_the_breath_at_one_shape`
+    /// sets it to `static` and restores it afterwards, and any test pinning a frame's GLYPHS literally
+    /// that happens to run inside that window sees `...` instead of the ring and fails (#798, observed
+    /// as job 332973). The writer and every glyph-pinning reader take this first.
+    static SPINNER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hold [`SPINNER_ENV_LOCK`] for the rest of the test. A poisoned lock is recovered: the guarded
+    /// state is only the environment, and restoring it is the last thing each holder does.
+    fn spinner_env_guard() -> std::sync::MutexGuard<'static, ()> {
+        SPINNER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn sample_payload() -> StatuslinePayload {
@@ -1435,6 +1527,7 @@ mod tests {
     /// where the setting is actually consulted.
     #[test]
     fn reduced_motion_freezes_the_breath_at_one_shape() {
+        let _env = spinner_env_guard();
         let saved = std::env::var_os(SPINNER_ENV);
         std::env::set_var(SPINNER_ENV, "static");
         assert_eq!(Spinner::from_env(), Spinner::Static);
@@ -1546,6 +1639,7 @@ mod tests {
     /// numbers.
     #[test]
     fn working_row_is_the_verb_alone_before_thirty_seconds() {
+        let _env = spinner_env_guard();
         let segs = Row::working(
             0,
             TurnMetrics {
@@ -1570,6 +1664,7 @@ mod tests {
     /// A side never reported stays absent.
     #[test]
     fn working_row_adds_elapsed_and_tokens_after_thirty_seconds() {
+        let _env = spinner_env_guard();
         let segs = Row::working(
             0,
             TurnMetrics {
@@ -1800,6 +1895,7 @@ mod tests {
     /// and that holds after the 30 s reveal too, when only the clock appears.
     #[test]
     fn working_row_draws_no_token_count_before_usage() {
+        let _env = spinner_env_guard();
         let joined: String = Row::working(1, TurnMetrics::default(), None)
             .segments()
             .iter()
@@ -2018,6 +2114,56 @@ mod tests {
             Row::working(1, quiet, None).segments()[1].shade,
             None,
             "a stalled cell takes the red, not a ramp shade"
+        );
+    }
+
+    // ---- #798: the persistent memory-hold marker ------------------------------------------
+
+    /// The marker is STATE: it must appear on both row shapes, survive the idle row's rebuild, and
+    /// be drawn in the warning hue so it out-ranks the ordinary status text.
+    #[test]
+    fn the_hold_marker_rides_both_rows_and_never_leads_with_a_separator() {
+        let quiet = |ms: u64| TurnMetrics {
+            elapsed_ms: ms,
+            ..TurnMetrics::default()
+        };
+        let working =
+            joined(Row::working(1, quiet(0), None).with_memory_hold(Some("mem: HELD x3")));
+        assert!(working.contains("mem: HELD x3"), "{working}");
+        // Never a doubled or orphaned separator around it.
+        assert!(!working.contains("· ·"), "{working}");
+        assert!(!working.ends_with("· "), "{working}");
+
+        // The marker must carry the warning hue wherever it lands.
+        let marker = Row::idle("· phrase")
+            .with_memory_hold(Some("mem: HELD x3"))
+            .segments()
+            .into_iter()
+            .find(|s| s.text.contains("mem: HELD"))
+            .expect("the marker is drawn");
+        assert_eq!(
+            marker.token,
+            Token::Warning,
+            "a hold is a warning, not noise"
+        );
+
+        // Pushed FIRST on the idle row, because the bug's failure mode was a row that looked
+        // quietly finished; it must not be trailing copy the fitter drops first.
+        let idle = joined(Row::idle("mid hint").with_memory_hold(Some("mem: HELD x3")));
+        assert!(
+            idle.starts_with("mem: HELD"),
+            "the marker leads the idle row: {idle}"
+        );
+
+        // `None` — the recovered state — leaves the row exactly as it was.
+        assert_eq!(
+            joined(Row::idle("mid hint").with_memory_hold(None)),
+            joined(Row::idle("mid hint"))
+        );
+        // And a blank marker is not drawn as an empty segment.
+        assert_eq!(
+            joined(Row::idle("mid hint").with_memory_hold(Some("  "))),
+            joined(Row::idle("mid hint"))
         );
     }
 }

@@ -5209,12 +5209,19 @@ fn judge_warm_target(
     }
 }
 
-/// #525: send ONE background judge warm-up per process.
+/// #525: send ONE background judge warm-up per process, then keep the judge resident (#798).
 ///
 /// The thread is never joined, so session start does not wait for the model to load. The outcome
 /// is a NORMAL line (`judge_warm_line`): `judge warmed in <ms>` on success, "still loading" on the
 /// warm-up's own deadline, or "warm-up failed" for any other error. A warm failure never fails the
 /// session. The process-wide latch keeps a second caller from issuing a second request.
+///
+/// #798: the warm-up alone only covers the START of a session. `OLLAMA_KEEP_ALIVE` (30m) unloads
+/// the judge afterwards, and the first caller past that point is SAGE's own judged write with its
+/// 30 s deadline — far too short for the ~62 s cold load, so the write is HELD. So a successful
+/// warm-up now hands off to a resident keeper that re-pings inside the keep window. It is started
+/// only on `Warmed`: an engine that never loaded the judge has nothing to keep, and a keeper firing
+/// into a broken engine would only repeat its notice.
 fn start_judge_warm(url: String, model: &'static str) {
     if JUDGE_WARM_STARTED.swap(true, Ordering::AcqRel) {
         judge_debug("a judge warm-up is already in flight in this process; not sending another");
@@ -5227,6 +5234,22 @@ fn start_judge_warm(url: String, model: &'static str) {
     std::thread::spawn(move || {
         let outcome = judge_server::warm_judge(&url, model, judge_server::JUDGE_WARM_TIMEOUT);
         judge_line(judge_server::judge_warm_line(model, &outcome));
+        // #798: keep what we just loaded. The keeper stops when the process is tearing down, so a
+        // held session does not leave a pinger behind it.
+        if matches!(outcome, judge_server::JudgeWarm::Warmed(_)) {
+            judge_debug(&format!(
+                "keeping the managed judge {model} resident every {} s (#798), inside the {} \
+                 keep-alive, so no judged write meets a cold load",
+                judge_server::JUDGE_KEEP_RESIDENT_INTERVAL.as_secs(),
+                judge_server::OLLAMA_KEEP_ALIVE
+            ));
+            judge_server::keep_judge_resident(
+                &url,
+                model,
+                judge_server::JUDGE_KEEP_RESIDENT_INTERVAL,
+                || FATAL_SIGNAL.load(Ordering::SeqCst) != 0,
+            );
+        }
     });
 }
 
@@ -6519,7 +6542,9 @@ fn take_rerank_local() -> Option<LocalRerankServer> {
 }
 
 /// Remember the judge notice for the session's pre-screen print, replacing any earlier one.
-fn set_judge_notice(notice: Option<String>) {
+///
+/// `pub(crate)` for `vitals`' banner-fact tests, which drive the same slots the reconcile pass sets.
+pub(crate) fn set_judge_notice(notice: Option<String>) {
     if let Ok(mut slot) = JUDGE_NOTICE.lock() {
         *slot = notice;
     }
@@ -6527,7 +6552,7 @@ fn set_judge_notice(notice: Option<String>) {
 
 /// Remember (or clear) why the managed judge could not answer. The turn receipt reads this so a
 /// held write is never reported as durable knowledge (#448).
-fn set_judge_unavailable(reason: Option<String>) {
+pub(crate) fn set_judge_unavailable(reason: Option<String>) {
     if let Ok(mut slot) = JUDGE_UNAVAILABLE.lock() {
         *slot = reason;
     }
@@ -7818,8 +7843,10 @@ fn start_locked(
 ///
 /// #474 — the judge's cost. SAGE starts the managed Ollama and its runner; Jack supplies only what
 /// the node passes down to them. Two knobs, verified in the sources that read them:
-/// `OLLAMA_KEEP_ALIVE=30m` (Ollama's server default would unload the ~1 GB judge after 5m, and
-/// SAGE's judge request carries no keep_alive) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
+/// `OLLAMA_KEEP_ALIVE=-1` (Ollama's server default would unload the ~1 GB judge after 5m, and
+/// SAGE's judge request carries no keep_alive; `-1` is the runtime's own "never unload", raised
+/// from `30m` by #798 because an idle half hour reloaded the judge inside a caller's too-short
+/// budget and the load died with that caller) and `LLAMA_ARG_THREADS=4` (llama.cpp's env form of
 /// `-t`, inherited by Ollama's `llama-server`; Ollama has no thread env of its own). Both live in
 /// `apply_judge_env` because they belong to the judge, not the embedder, and neither is set with
 /// the gate off, so an operator's own values are inherited untouched. `LLAMA_ARG_THREADS` is a
@@ -9003,7 +9030,7 @@ mod tests {
             env_of(&on, judge_server::LLAMA_ARG_THREADS_ENV).as_deref(),
             Some(std::ffi::OsStr::new(judge_server::JUDGE_THREADS))
         );
-        assert_eq!(judge_server::OLLAMA_KEEP_ALIVE, "30m");
+        assert_eq!(judge_server::OLLAMA_KEEP_ALIVE, "-1");
         assert_eq!(judge_server::JUDGE_THREADS, "4");
 
         let mut off = Command::new("/nonexistent/sage-gui");

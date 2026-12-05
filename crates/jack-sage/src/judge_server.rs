@@ -34,6 +34,7 @@
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -156,6 +157,99 @@ pub const OLLAMA_PS_PATH: &str = "/api/ps";
 /// round-trip. The chat probe may legitimately pay a cold model load; this must not.
 pub const JUDGE_PS_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a judge LOAD nobody's session is waiting on may take (#798).
+///
+/// This is the separate deadline the issue asks for, and it exists because of how the engine binds
+/// a load to a request. Ollama inserts the runner into its scheduler map before
+/// `llama.WaitUntilRunning(req.ctx)`, so the load belongs to the request that started it: when that
+/// request's context dies, `processPending` skips it and the half-loaded runner is torn down. A
+/// caller whose own budget is ~20 s therefore cannot own a 11-13 s load — it times out at 20.3 s
+/// with `timed out waiting for llama-server to start: context canceled`, aborts the load behind
+/// it, and the next caller starts the same doomed load.
+///
+/// So a caller that finds the judge unloaded does not load it itself: it hands the load to
+/// [`start_judge_load`], whose request carries this deadline and runs off every caller's critical
+/// path. The caller still answers inside its own budget (as "loading"), and the next one finds the
+/// model in `/api/ps` rather than cold. This is ~3x the measured 62 s cold load ([`JUDGE_WARM_TIMEOUT`]).
+pub const JUDGE_LOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Set while [`start_judge_load`] has a request in flight, so concurrent callers (the gate and the
+/// health check both land here) join one load instead of starting one each.
+static JUDGE_LOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The engine's own chat route. `/v1/chat/completions` is what SAGE asks, but that route drops
+/// `keep_alive` ([`OLLAMA_KEEP_ALIVE`]), so the request that must CARRY it uses this one.
+pub const OLLAMA_CHAT_PATH: &str = "/api/chat";
+
+/// One judge call, for the detached loader. The answer is discarded — the load is the point.
+///
+/// Deliberately `/api/chat` and not the judge route: this is the only call in the tree that sets
+/// `keep_alive`, and only `/api/chat` reads it. `-1` here re-pins the model to the caller's own
+/// request as well as the engine env, so even an engine started before the env pin was raised
+/// releases the judge no further.
+fn judge_chat(base: &str, model: &str, prompt: &str, timeout: Duration) -> Result<(), String> {
+    let url = format!("{base}{OLLAMA_CHAT_PATH}");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": prompt }],
+        "stream": false,
+        "keep_alive": -1,
+        "options": { "num_predict": 1, "temperature": 0 },
+    }))
+    .map_err(|e| format!("serialize the judge load request: {e}"))?;
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
+    let response = crate::http::request_timeout(&url, "POST", &headers, &body, timeout)?;
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "HTTP {}: {}",
+            response.status,
+            snippet(&response.body_text())
+        ))
+    }
+}
+
+/// Start ONE detached judge load and return immediately (#798).
+///
+/// The latch is taken with `swap` so exactly one thread spawns, and it is released on every exit of
+/// that thread, including a panic on the way out. The request is a normal judge call with
+/// [`JUDGE_LOAD_TIMEOUT`]; its answer is discarded, because the following caller re-probes.
+pub fn start_judge_load(base_url: &str, model: &str) {
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return;
+    }
+    if JUDGE_LOAD_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let model = model.to_string();
+    std::thread::spawn(move || {
+        // Released even if the call below unwinds, or the latch wedges for the life of the process.
+        let _release = LoadInFlight;
+        let _ = judge_chat(&base, &model, JUDGE_WARM_PROMPT, JUDGE_LOAD_TIMEOUT);
+    });
+}
+
+/// Is a detached judge load running right now? (#798)
+///
+/// Exported for the callers that report state rather than act: a session-start check can say
+/// "loading" instead of "unavailable" while [`start_judge_load`] is in flight, and the interval
+/// after an unload is the one window where a held write is expected rather than a fault.
+#[must_use]
+pub fn judge_load_in_flight() -> bool {
+    JUDGE_LOAD_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// Clears [`JUDGE_LOAD_IN_FLIGHT`] on drop, including unwinding.
+struct LoadInFlight;
+
+impl Drop for LoadInFlight {
+    fn drop(&mut self) {
+        JUDGE_LOAD_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// Ollama's model-creation route (`POST`).
 pub const OLLAMA_CREATE_PATH: &str = "/api/create";
 
@@ -185,16 +279,35 @@ pub const OLLAMA_LLM_LIBRARY_ENV: &str = "OLLAMA_LLM_LIBRARY";
 /// `runner.vram="0 B"`, `/api/ps size_vram: 0`, and ~2 s per real verdict.
 pub const OLLAMA_CPU_LIBRARY: &str = "cpu";
 
-/// How long the managed Ollama keeps the judge resident after its last call (#474).
+/// The engine knob that decides how long a model stays resident after its last call (#474).
 ///
-/// Ollama's own default is 5m (`envconfig/config.go`, `server/sched.go:518`), and SAGE's judge
-/// request (`internal/hunch/local.go`) carries no `keep_alive`, so every judged write more than five
-/// minutes apart re-reads the ~1 GB model and burns CPU before it answers. 30m covers a working
-/// session's gaps while still releasing the model the rest of the time.
+/// Ollama's own default is 5m (`envconfig/config.go`), and SAGE's judge request
+/// (`internal/hunch/local.go`) carries no `keep_alive`, so every judged write more than five
+/// minutes apart re-reads the ~1 GB model and burns CPU before it answers.
 pub const OLLAMA_KEEP_ALIVE_ENV: &str = "OLLAMA_KEEP_ALIVE";
 
-/// The keep-alive value Jack gives the managed judge (#474).
-pub const OLLAMA_KEEP_ALIVE: &str = "30m";
+/// The keep-alive Jack gives the managed judge: **never unload** (#798, was `30m` under #474).
+///
+/// 30m bounded the gap a working session leaves between judged writes, and the gate held 1,451
+/// writes behind it. Every idle half hour released the judge, and the reload that followed was
+/// paid inside a caller's ~20 s budget: 11-13 s of CPU load plus first inference is longer than
+/// that, so the caller gave up at 20.3 s (HTTP 499, `timed out waiting for llama-server to start:
+/// context canceled`) and — because the load lived on that request's context — the load was torn
+/// down with it. The next caller started the same doomed load, so the judge never came back.
+///
+/// `-1` is the runtime's own word for "infinite": `envconfig.KeepAlive()` parses it as -1 s, and
+/// documents "Negative values are treated as infinite" before returning `math.MaxInt64`, while
+/// `api.Duration.UnmarshalJSON` maps a negative to the same ceiling. It is an ENV and not a body
+/// `keep_alive` field because the OpenAI-compatible route Jack and SAGE both ask
+/// (`/v1/chat/completions`) has no such field — `openai.ChatCompletionRequest` carries none and
+/// `openai.FromChatRequest` never sets `api.ChatRequest.KeepAlive`, so a body field is silently
+/// dropped there. SAGE's own judge calls set no keep-alive at all, so the engine's env is the only
+/// lever that covers them.
+///
+/// The cost of pinning is the model's footprint held for the life of the engine; #603 already
+/// bounds it (one parallel slot, a fixed 4096 context), and the judge is the one local model the
+/// gate cannot work without.
+pub const OLLAMA_KEEP_ALIVE: &str = "-1";
 
 /// The llama.cpp env form of `-t`, read by the managed Ollama's `llama-server` child (#474).
 ///
@@ -451,9 +564,81 @@ fn first_choice_content(value: &Value) -> Option<&str> {
 ///
 /// The call is bounded by `timeout`; a judge that cannot answer within the caller's budget is
 /// reported unavailable (the safe direction — the gate holds rather than accepts).
+///
+/// #798: a TIMEOUT is also the hand-off. The caller's budget is ~20 s and a cold CPU load is
+/// 11-13 s plus first inference, so the first caller after an unload will usually expire. Because
+/// Ollama binds the load to the request's context, that expiry aborts the load too. So on a
+/// transport timeout this starts [`start_judge_load`] — a detached request with its own
+/// [`JUDGE_LOAD_TIMEOUT`] — before returning. The caller still answers inside its own budget, and
+/// the next one finds the model loading in `/api/ps` instead of cold.
 #[must_use]
 pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealth {
-    let base = base_url.trim().trim_end_matches('/');
+    probe_judge_untimed(base_url.trim().trim_end_matches('/'), model, timeout)
+}
+
+/// [`probe_judge`], keeping the round-trip it measured (#798).
+///
+/// The same call, so the timing is the real thing the gate pays. Split out rather than timed by
+/// the caller so a slow-but-successful judge — the shape that precedes every silent hold — is
+/// observable at all: `JudgeHealth::Ready` alone cannot tell 1 s from 28 s.
+#[must_use]
+pub fn probe_judge_timed(base_url: &str, model: &str, timeout: Duration) -> JudgedCall {
+    let started = std::time::Instant::now();
+    let health = probe_judge_untimed(base_url.trim().trim_end_matches('/'), model, timeout);
+    JudgedCall {
+        health,
+        elapsed: started.elapsed(),
+    }
+}
+
+/// The gate's own budget for one judged write, as the issue measured it (`30 s deadline`, #798).
+///
+/// **This is the gate's, not the loader's.** The residency half gives the detached load
+/// [`JUDGE_LOAD_TIMEOUT`] so no caller owns it; a load that no longer blocks anyone still says
+/// nothing about how long a judged write may take, so the two deadlines stay separate. This one
+/// remains only the yardstick [`judge_latency_line`] measures against.
+pub const JUDGE_GATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How much of the deadline counts as "close": 70 %, so the warning arrives while the gate still
+/// has room rather than only after it has already failed closed.
+const SLOW_FRACTION: f32 = 0.7;
+
+/// One probe with the round-trip it measured (#798).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgedCall {
+    /// What the judge did.
+    pub health: JudgeHealth,
+    /// How long the whole call took.
+    pub elapsed: Duration,
+}
+
+/// The warning for a judge whose round-trip is close to the gate's deadline (#798), else `None`.
+///
+/// Both halves matter and the quiet one is the bug: a write that answers in 28 s of a 30 s budget
+/// is a write racing the deadline, and the measured incident had held writes with no line showing
+/// them approaching it. `deadline` is a parameter so the residency half's own budget can be
+/// passed once it exists. The line names BOTH figures — `73 s` alone says nothing about lateness.
+///
+/// Pure, so the threshold and the wording are a unit test instead of a live slow node.
+#[must_use]
+pub fn judge_latency_line(elapsed: Duration, deadline: Duration, model: &str) -> Option<String> {
+    if deadline.is_zero() {
+        return None;
+    }
+    if elapsed < deadline.mul_f32(SLOW_FRACTION) {
+        return None;
+    }
+    let ratio = elapsed.as_secs_f64() / deadline.as_secs_f64();
+    Some(format!(
+        "judge slow: {:.0} s vs {:.0} s deadline ({:.0}% of the gate's budget, {model}) — a \
+         judged write at this pace can trip the deadline and be held",
+        elapsed.as_secs_f64(),
+        deadline.as_secs_f64(),
+        ratio * 100.0
+    ))
+}
+
+fn probe_judge_untimed(base: &str, model: &str, timeout: Duration) -> JudgeHealth {
     if base.is_empty() {
         return JudgeHealth::Unavailable("the node reported no managed-Ollama URL".to_string());
     }
@@ -465,6 +650,9 @@ pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealt
         "temperature": 0,
         "stream": false,
         "reasoning_effort": "none",
+        // The OpenAI-compatible route does not read this (only `/api/chat` does), so the engine env
+        // is what applies it; carrying it keeps the intent visible next to the request.
+        "keep_alive": -1,
     }))
     .unwrap_or_default();
     let headers = [("Content-Type".to_string(), "application/json".to_string())];
@@ -504,7 +692,12 @@ pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealt
             response.status,
             snippet(&response.body_text())
         )),
-        Err(err) => JudgeHealth::Unavailable(err),
+        // #798: the caller's budget expired, so the load it was waiting on died with it. Hand the
+        // load to a request nobody is holding, or the next caller repeats the same expiry forever.
+        Err(err) => {
+            start_judge_load(base, model);
+            JudgeHealth::Unavailable(err)
+        }
     }
 }
 
@@ -617,12 +810,48 @@ impl JudgeProbe {
     }
 }
 
+/// Is the judge positively ABSENT from the engine's loaded set? (#798)
+///
+/// Deliberately NOT `ps_residency(..) == Residency::Unknown`: that type folds "not listed" together
+/// with "listed but its `size_vram` was unreadable" ([`ps_residency`]), and the second is a model
+/// that IS loaded. Reading that as absent would detach a load for a judge already in memory.
+/// `Some(false)` therefore means an entry was listed for the model at all; `None` is "cannot tell",
+/// and the caller then just probes — a needless detach costs a wasted request, a missed one costs
+/// the reload the issue filed.
+fn judge_absent(base: &str, model: &str, ps_timeout: Duration) -> Option<bool> {
+    let url = format!("{base}{OLLAMA_PS_PATH}");
+    let response = crate::http::request_timeout(&url, "GET", &[], b"", ps_timeout).ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(&response.body).ok()?;
+    let models = body.get("models")?.as_array()?;
+    let listed = models.iter().any(|entry| {
+        ["name", "model"].iter().any(|key| {
+            entry
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|name| tag_matches(name, model))
+        })
+    });
+    Some(!listed)
+}
+
 /// Probe the managed judge for liveness **and** its own residency answer (#581).
 ///
 /// The order matters twice. The chat probe runs first and unchanged, because it is what makes the
 /// model LOAD — asking `/api/ps` before the engine has loaded the judge would only ever report "not
 /// listed", which is [`Residency::Unknown`] and proves nothing. Only a `Ready` judge is then asked
 /// where it lives, so the residency read sees a loaded model.
+///
+/// #798 is the one exception, and it is why the `#581` read below is deliberately NOT the first
+/// thing here: when the model is not resident at all, the chat probe below is a load the caller
+/// will abandon at its own ~20 s deadline. Ollama ties a load to its request's context, so that
+/// abandonment aborts the load — the loop #798 filed. A positively absent judge therefore gets a
+/// detached load FIRST ([`start_judge_load`], own [`JUDGE_LOAD_TIMEOUT`], nobody's deadline
+/// attached); the probe below then queues behind that load and very often answers `Ready` inside
+/// the caller's budget anyway. If it does not, only the caller's own request dies and the detached
+/// one carries the load to completion, so the next caller finds it loaded.
 ///
 /// A `/api/ps` that cannot be read, answers non-2xx, or carries no usable `size_vram` yields
 /// [`Residency::Unknown`] — **never** [`Residency::Cpu`]. The caller reports a mismatch to the
@@ -636,6 +865,10 @@ pub fn probe_judge_placement(
     health_timeout: Duration,
     ps_timeout: Duration,
 ) -> JudgeProbe {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if !trimmed.is_empty() && judge_absent(trimmed, model, ps_timeout) == Some(true) {
+        start_judge_load(trimmed, model);
+    }
     let health = probe_judge(base_url, model, health_timeout);
     let ready = matches!(health, JudgeHealth::Ready);
     if !ready {
@@ -677,6 +910,111 @@ pub fn probe_judge_placement(
 /// reported as "still loading" rather than "broken", while a wedged engine cannot hold the
 /// background thread forever. Nothing on the session path ever waits on it.
 pub const JUDGE_WARM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the background keeper re-pings a warmed managed judge (#798).
+///
+/// Ten minutes, against a [`OLLAMA_KEEP_ALIVE`] of 30m: comfortably inside the window, so the
+/// model never expires between calls and a judged write never meets a cold load. It must stay well
+/// under the keep-alive — a keeper that fires at the boundary is racing the unload it exists to
+/// prevent. `JUDGE_KEEP_RESIDENT_INTERVAL` is a plain ping of the same route the gate uses.
+pub const JUDGE_KEEP_RESIDENT_INTERVAL: Duration = Duration::from_secs(600);
+
+/// What one resident keeper ping did (#798).
+///
+/// Distinct from [`JudgeWarm`] on the arm that matters: a ping that answers proves only that the
+/// model is THERE, so "the model was reloaded" is only knowable from the timing, which is why the
+/// slow arm is its own variant rather than a `Warmed` the caller has to eyeball.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeKeep {
+    /// The model answered at resident speed — it was already loaded, as it should be.
+    Resident(Duration),
+    /// The model answered, but so slowly it must have been reloaded: the ping raced the unload
+    /// and LOST, so the interval is too long or something else is evicting the model.
+    Reloaded(Duration),
+    /// The ping did not complete inside its bound (the engine is wedged or loading).
+    TimedOut(Duration),
+    /// The ping failed for any other reason.
+    Failed(String),
+}
+
+/// Whether a keeper ping that took `elapsed` proves the model was still resident (#798).
+///
+/// The warm judge answers a one-token call in ~1.2 s and a cold load takes ~62 s (both measured in
+/// this tree, #525), so the two are three orders of magnitude apart and any line between them
+/// works. [`JudgeKeep::Reloaded`] exists for exactly that: a keeper that keeps KILLING the resident
+/// window looks identical to a good one if all it reports is "answered", which is how a judged
+/// write's cold load can persist while a keeper is nominally running.
+#[must_use]
+pub fn keep_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeKeep {
+    match warm_judge(base_url, model, timeout) {
+        JudgeWarm::Warmed(elapsed) if elapsed < JUDGE_RESIDENT_CEILING => {
+            JudgeKeep::Resident(elapsed)
+        }
+        JudgeWarm::Warmed(elapsed) => JudgeKeep::Reloaded(elapsed),
+        JudgeWarm::TimedOut(elapsed) => JudgeKeep::TimedOut(elapsed),
+        JudgeWarm::Failed(reason) => JudgeKeep::Failed(reason),
+    }
+}
+
+/// Above this a "successful" ping means the model had to LOAD, not that it was already there
+/// (#798). Ten seconds: ~8x the measured warm answer and ~1/6 of the measured cold load, so the
+/// arm is not a hair-trigger on a loaded box.
+pub const JUDGE_RESIDENT_CEILING: Duration = Duration::from_secs(10);
+
+/// The line one keeper ping reports (#798) — only when it says something the warm-up line cannot.
+///
+/// A healthy ping is silent: the keeper runs every ten minutes and a line each time would be noise.
+/// `None` for [`JudgeKeep::Resident`], so the transcript stays quiet while the model behaves.
+#[must_use]
+pub fn judge_keep_line(model: &str, outcome: &JudgeKeep) -> Option<String> {
+    match outcome {
+        JudgeKeep::Resident(_) => None,
+        JudgeKeep::Reloaded(elapsed) => Some(format!(
+            "jack: SAGE's memory judge {model} had to RELOAD ({} ms) — the resident window is \
+             shorter than the keep pace, so judged writes may meet a cold load",
+            elapsed.as_millis()
+        )),
+        JudgeKeep::TimedOut(elapsed) => Some(format!(
+            "jack: SAGE's memory judge {model} did not answer a keep-resident ping in {} ms — it is \
+             loading or wedged, and judged writes may be held",
+            elapsed.as_millis()
+        )),
+        JudgeKeep::Failed(reason) => Some(format!(
+            "jack: SAGE's memory judge {model} keep-resident ping failed ({reason})"
+        )),
+    }
+}
+
+/// Run the resident keeper for as long as the caller keeps it alive (#798).
+///
+/// The bug: `OLLAMA_KEEP_ALIVE=30m` unloads the judge, and the first caller after the unload is
+/// SAGE's own judged write with its 30 s deadline — which the ~62 s cold load cannot fit, so the
+/// write is HELD and the model load may be cancelled with it. A one-shot warm-up at session start
+/// only covers the START of a session; an idle stretch longer than the keep-alive reproduces the
+/// bug in the middle of one.
+///
+/// Pings are `JUDGE_KEEP_RESIDENT_INTERVAL` apart, each with its own generous bound, and the keeper
+/// speaks only when a ping has something to say. Returns when `stop` returns true, so the caller's
+/// shutdown is honoured on the next tick rather than at process exit.
+pub fn keep_judge_resident(
+    base_url: &str,
+    model: &'static str,
+    interval: Duration,
+    stop: impl Fn() -> bool,
+) {
+    loop {
+        std::thread::sleep(interval);
+        if stop() {
+            return;
+        }
+        let outcome = keep_judge(base_url, model, JUDGE_WARM_TIMEOUT);
+        if let Some(line) = judge_keep_line(model, &outcome) {
+            // The caller's `judge_line` is CLI-side and this runs off it, so the keeper logs to the
+            // debug sink under the same `jack-judge` prefix the CLI uses for this subsystem.
+            jack_provider::debug::log(&format!("jack-judge: {line}"));
+        }
+    }
+}
 
 /// The tiny prompt the warm-up sends (#525).
 ///
@@ -2422,20 +2760,158 @@ mod tests {
         );
     }
 
+    /// #798: a judge answering inside the gate's budget is quiet, one near the deadline is not, and
+    /// the line names BOTH figures — `73 s` alone would say nothing about lateness.
+    #[test]
+    fn a_judge_near_the_gate_deadline_is_reported_with_both_figures() {
+        let deadline = JUDGE_GATE_DEADLINE;
+        // Warm: no line at all, so the healthy transcript gains nothing.
+        assert_eq!(
+            judge_latency_line(Duration::from_millis(1200), deadline, "m"),
+            None
+        );
+
+        // Just inside the threshold is still quiet; at it and beyond, the line appears.
+        assert_eq!(
+            judge_latency_line(Duration::from_secs(20), deadline, "m"),
+            None
+        );
+        let line = judge_latency_line(Duration::from_secs(21), deadline, "m")
+            .expect("at 70 % of the budget the warning must fire");
+        assert!(
+            line.contains("21 s"),
+            "the measured round-trip is named: {line}"
+        );
+        assert!(
+            line.contains("30 s"),
+            "the deadline it races is named: {line}"
+        );
+        assert!(line.contains("70%"), "how close it is, is named: {line}");
+        assert!(line.contains("be held"), "the consequence is named: {line}");
+        assert!(line.contains('m'), "the model is named: {line}");
+
+        // A zero deadline cannot be a ratio of anything.
+        assert_eq!(
+            judge_latency_line(Duration::from_secs(5), Duration::ZERO, "m"),
+            None
+        );
+    }
+
+    /// #798: the probe that keeps the round-trip measures the SAME call the health probe makes, so
+    /// a slow-but-answering judge is distinguishably slow rather than merely `Ready`.
+    #[test]
+    fn a_timed_probe_keeps_the_round_trip_it_measured() {
+        let url = serve_once(http_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+        ));
+        let call = probe_judge_timed(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        assert_eq!(call.health, JudgeHealth::Ready);
+        assert!(
+            call.elapsed <= Duration::from_secs(5),
+            "the measurement is the real round-trip: {:?}",
+            call.elapsed
+        );
+    }
+
+    /// #798: a ping that answers at resident speed is quiet; one that had to RELOAD is a warning,
+    /// because it means the keeper keeps losing the race with the unload it exists to prevent.
+    #[test]
+    fn a_keep_ping_is_silent_unless_the_model_had_to_reload() {
+        let url = serve_once(http_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+        ));
+        let outcome = keep_judge(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        match outcome {
+            JudgeKeep::Resident(elapsed) => assert!(
+                elapsed < JUDGE_RESIDENT_CEILING,
+                "a stub answering at once is resident, not a reload: {elapsed:?}"
+            ),
+            other => panic!("a fast answer must read as resident, got {other:?}"),
+        }
+        // The healthy case is silent: the keeper would otherwise write a line every ten minutes.
+        assert_eq!(judge_keep_line(JUDGE_GPU_MODEL, &outcome), None);
+
+        // The threshold itself: just under is resident, at/over is a reload.
+        let fast = JudgeKeep::Resident(JUDGE_RESIDENT_CEILING - Duration::from_millis(1));
+        assert_eq!(judge_keep_line(JUDGE_GPU_MODEL, &fast), None);
+        let slow = JudgeKeep::Reloaded(JUDGE_RESIDENT_CEILING);
+        let line = judge_keep_line(JUDGE_GPU_MODEL, &slow).expect("a reload is reported");
+        assert!(line.contains("RELOAD"), "the reload is named: {line}");
+        assert!(line.contains(JUDGE_GPU_MODEL), "the model is named: {line}");
+        assert!(
+            line.contains("cold load"),
+            "the consequence is named: {line}"
+        );
+    }
+
+    /// #798: a held or failed ping is reported too — silence would read as a healthy keeper while
+    /// the judge is wedged.
+    #[test]
+    fn a_held_or_failed_keep_ping_is_reported() {
+        for outcome in [
+            JudgeKeep::TimedOut(Duration::from_secs(120)),
+            JudgeKeep::Failed("HTTP 500".to_string()),
+        ] {
+            assert!(
+                judge_keep_line(JUDGE_GPU_MODEL, &outcome).is_some(),
+                "{outcome:?} must not be silent"
+            );
+        }
+    }
+
+    /// #798: the keep pace must stay INSIDE the keep-alive, or the keeper fires at the very edge of
+    /// the window it is meant to guard.
+    ///
+    /// The value is now `-1` (never unload, #798's residency half), so the window is unbounded and
+    /// the "inside" claim is trivially true. The pace is still bounded on purpose: an unlimited
+    /// window is a reason to ping LESS often, not a licence to stop, because a ping is also the only
+    /// per-interval evidence the model is there at all. The 10-minute pace therefore survives the
+    /// keep-alive going infinite, and this pins that the two agree either way.
+    #[test]
+    fn the_keep_pace_is_inside_the_keep_alive() {
+        // `-1` is the runtime's word for "infinite" (#798); anything else is a Go duration whose
+        // only unit here is minutes, so the suffix is asserted rather than parsed generically.
+        if OLLAMA_KEEP_ALIVE != "-1" {
+            let minutes: u64 = OLLAMA_KEEP_ALIVE
+                .strip_suffix('m')
+                .expect("the keep-alive is minutes, or -1 for infinite")
+                .parse()
+                .expect("the keep-alive is a number of minutes");
+            let keep_alive = Duration::from_secs(minutes * 60);
+            assert!(
+                JUDGE_KEEP_RESIDENT_INTERVAL < keep_alive,
+                "a {JUDGE_KEEP_RESIDENT_INTERVAL:?} pace cannot guard a {keep_alive:?} window"
+            );
+            // With room to spare, not merely under it.
+            assert!(
+                JUDGE_KEEP_RESIDENT_INTERVAL * 2 <= keep_alive,
+                "the pace must be at most half the window"
+            );
+        }
+        // True under either encoding: a keeper never sleeps longer than it takes the runtime to
+        // release an idle model, so `-1` costs nothing in staleness.
+        assert!(
+            JUDGE_KEEP_RESIDENT_INTERVAL <= Duration::from_secs(30 * 60),
+            "even the old 30m window was wider than this pace"
+        );
+    }
+
     /// #452/#474/#505: an ADOPTED engine's own environment is the cheapest authoritative backend
     /// witness, compared against the PLANNED library. A GPU engine under a GPU plan is the plan
     /// (#505 — the Mismatch arm must not drag it back to the CPU); a CPU engine under a GPU plan,
     /// or the reverse, is a real mismatch. The #474 cost knobs are checked in every arm.
     #[test]
     fn an_adopted_engines_environment_names_its_runner_library_and_cost_knobs() {
-        let cpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=30m\0LLAMA_ARG_THREADS=4\0";
+        let cpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=-1\0LLAMA_ARG_THREADS=4\0";
         assert_eq!(
             adopted_backend_from_environ(cpu, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::MatchesPlan
         );
         // #505: the plan placed the judge on the GPU, and the adopted engine is the GPU runner.
         // That IS the plan; restarting it towards the CPU would fight the ruling.
-        let gpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cuda_v12\0OLLAMA_KEEP_ALIVE=30m\0LLAMA_ARG_THREADS=4\0";
+        let gpu = b"PATH=/bin\0OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cuda_v12\0OLLAMA_KEEP_ALIVE=-1\0LLAMA_ARG_THREADS=4\0";
         assert_eq!(
             adopted_backend_from_environ(gpu, Some("cuda_v12")),
             AdoptedBackend::MatchesPlan
@@ -2466,7 +2942,7 @@ mod tests {
             AdoptedBackend::Mismatch
         );
         let no_threads =
-            b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=30m\0";
+            b"OLLAMA_HOST=127.0.0.1:11434\0OLLAMA_LLM_LIBRARY=cpu\0OLLAMA_KEEP_ALIVE=-1\0";
         assert_eq!(
             adopted_backend_from_environ(no_threads, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::Mismatch
@@ -2478,7 +2954,7 @@ mod tests {
             AdoptedBackend::Unknown
         );
         // BSD `ps -E` separates the same variables with whitespace, not NULs.
-        let bsd = b"ollama serve OLLAMA_HOST=127.0.0.1:11434 OLLAMA_LLM_LIBRARY=cpu OLLAMA_KEEP_ALIVE=30m LLAMA_ARG_THREADS=4\n";
+        let bsd = b"ollama serve OLLAMA_HOST=127.0.0.1:11434 OLLAMA_LLM_LIBRARY=cpu OLLAMA_KEEP_ALIVE=-1 LLAMA_ARG_THREADS=4\n";
         assert_eq!(
             adopted_backend_from_environ(bsd, Some(OLLAMA_CPU_LIBRARY)),
             AdoptedBackend::MatchesPlan
@@ -2656,6 +3132,136 @@ mod tests {
              Connection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// #798: an engine with an UNLOADED judge whose chat route is slow (a cold load).
+    ///
+    /// `/api/ps` lists no model until a chat has finished, and every chat request holds the
+    /// connection for `load` before answering `Y` — exactly the shape of the bug: a caller with a
+    /// shorter deadline gives up while the load is still running behind it. Each connection is
+    /// handled on its own thread, so a caller that abandons its socket cannot block the request
+    /// behind it. Returns the base URL, every request seen, and a count of chat requests served.
+    fn serve_cold_and_slow(
+        load: Duration,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a cold judge stub");
+        let addr = listener.local_addr().expect("stub address");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        let chats = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&chats);
+        let loaded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let recorded = std::sync::Arc::clone(&recorded);
+                let counted = std::sync::Arc::clone(&counted);
+                let loaded = std::sync::Arc::clone(&loaded);
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while sock.read(&mut chunk).map(|n| n > 0).unwrap_or(false) {
+                        raw.extend_from_slice(&chunk);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).into_owned();
+                    recorded
+                        .lock()
+                        .expect("stub request log")
+                        .push(head.clone());
+                    let response = if head.starts_with("GET /api/ps") {
+                        // A model is listed only once it has actually finished loading; while the
+                        // load runs the engine lists nothing, so the caller must not read the
+                        // in-flight load as "already loaded".
+                        if loaded.load(Ordering::Acquire) {
+                            http_response(
+                                "200 OK",
+                                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu","size":1,"size_vram":1}]}"#,
+                            )
+                        } else {
+                            http_response("200 OK", r#"{"models":[]}"#)
+                        }
+                    } else {
+                        counted.fetch_add(1, Ordering::AcqRel);
+                        std::thread::sleep(load);
+                        loaded.store(true, Ordering::Release);
+                        http_response(
+                            "200 OK",
+                            r#"{"choices":[{"message":{"content":"Y"},"finish_reason":"stop"}]}"#,
+                        )
+                    };
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                });
+            }
+        });
+        (format!("http://{addr}"), seen, chats)
+    }
+
+    /// #798: the caller that arrives on an UNLOADED judge must not take the load down with it.
+    ///
+    /// The sequence is the bug verbatim: an unloaded judge, a caller with the gate's short
+    /// deadline, and the next caller. Before the fix the short caller owned the load, so its
+    /// expiry aborted it (HTTP 499, `timed out waiting for llama-server to start: context
+    /// canceled`) and the next caller started the same doomed load — the judge never came back.
+    /// Now the load is handed to a detached request with its own long deadline, so the short
+    /// caller still fails (it must, the judge is genuinely not up) while the load finishes behind
+    /// it and the next call succeeds.
+    ///
+    /// The stub pins the SHAPE, not the timing: `load` stands in for the measured 11-13 s CPU
+    /// load, and `/api/ps` lists nothing until a chat actually finishes. It cannot prove the real
+    /// engine honours `keep_alive: -1` or that a real `context canceled` behaves this way — only
+    /// the pinned engine's own source says that.
+    #[test]
+    fn a_short_deadline_on_an_unloaded_judge_leaves_the_load_running() {
+        // The latch is process-wide, so another test's in-flight load must be done before this one.
+        let waited = std::time::Instant::now();
+        while JUDGE_LOAD_IN_FLIGHT.load(Ordering::Acquire) && waited.elapsed().as_secs() < 10 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let load = Duration::from_millis(600);
+        let (url, _seen, chats) = serve_cold_and_slow(load);
+
+        // The gate's own deadline: far shorter than the load, so it MUST expire.
+        let short = probe_judge_placement(
+            &url,
+            JUDGE_GPU_MODEL,
+            Target::Unverified,
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(short.health, JudgeHealth::Unavailable(_)),
+            "the short caller must fail, the judge is genuinely not loaded: {:?}",
+            short.health
+        );
+        assert_eq!(short.load, LoadCheck::NotRun, "nothing was measured");
+
+        // The load outlives the caller that tripped it: wait for it, then ask again.
+        let deadline = std::time::Instant::now() + load * 8;
+        let mut next = probe_judge(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        while !matches!(next, JudgeHealth::Ready) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            next = probe_judge(&url, JUDGE_GPU_MODEL, Duration::from_secs(5));
+        }
+        assert_eq!(
+            next,
+            JudgeHealth::Ready,
+            "the next caller must find the judge loaded, not re-trigger a cold load"
+        );
+        assert!(
+            chats.load(Ordering::Acquire) >= 1,
+            "the detached load must actually have been issued"
+        );
     }
 
     /// Serve one request and return the loopback base URL.

@@ -3131,9 +3131,22 @@ pub async fn run_interactive(
     // slow node is awaited while the loop below already holds a live composer and a submitted prompt
     // is racing it. The sink is the debug log for the reason the block above states — a row would
     // push the banner off the top of the frame.
-    deferred_notices.deliver(|notice| {
-        jack_provider::debug::log(&format!("jack-startup: {notice}"));
-    });
+    //
+    // #798 item 3: the judge's startup verdict rides the SAME delivery as a BANNER FACT. The notices
+    // go to the debug sink once the screen is owned, so a judge that is down would otherwise leave a
+    // clean banner over a session that holds every write. Read AFTER the pass, from its thread: that
+    // pass is what runs `reconcile_judge`, so the verdict does not exist before it and a
+    // caller-side read would race the very pass that records it (an event lost exactly that race).
+    // The `then` half also runs inline, so an overlap-off launch still sets it once the pass ran.
+    {
+        let ui = Arc::clone(&ui);
+        deferred_notices.deliver_then(
+            |notice| {
+                jack_provider::debug::log(&format!("jack-startup: {notice}"));
+            },
+            move || ui.set_memory_health(crate::vitals::memory_health_line()),
+        );
+    }
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
@@ -3551,7 +3564,8 @@ pub async fn run_interactive(
                                 }
                             }
                             // #436 S2: memories the gate holds are decided here, with no dashboard
-                            // in the loop — `list`, `accept <id>`, `reject <id>`. A failure is
+                            // in the loop — `list`, `accept <id>`, `reject <id>`, and #798's
+                            // `rejudge` which settles the unjudged backlog. A failure is
                             // reported as an error, never as an empty queue.
                             // #519: the built-in is `/review-queue`; `/review` is left to the
                             // bundled diff-review skill, which a built-in of that name silently
@@ -5415,6 +5429,13 @@ impl jack_core::TurnObserver for LiveObserver {
     // SAGE call with no bound on how long the bridge takes.
     fn turn_settled(&self, _ok: bool) {
         self.send(UiEvent::TurnSettled { turn: self.turn });
+    }
+
+    // #798: the persistent memory-hold marker on the status row. `None` comes from the core as
+    // soon as a write commits again, so recovery needs no separate event — and it is state, so it
+    // is repainted every turn rather than relying on a notice that scrolls away.
+    fn memory_hold(&self, marker: Option<String>) {
+        self.send(UiEvent::MemoryHold { marker });
     }
 
     // #520: the provider named the model serving this call. Record it on the journaled session so

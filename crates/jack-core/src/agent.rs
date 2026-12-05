@@ -480,6 +480,15 @@ pub trait TurnObserver: Send + Sync {
     /// no-op.
     fn notice(&self, _text: &str) {}
 
+    /// #798: the **persistent** memory-hold state of this session, or `None` to clear it.
+    ///
+    /// Separate from [`Self::notice`] because the bug was that a notice scrolls away: 1,451 writes
+    /// were held over weeks behind a per-turn line indistinguishable from a blip. A notice is
+    /// emitted only when an escalation is crossed, and this carries the state on EVERY turn
+    /// outcome, so the renderer's marker can be painted for as long as the condition holds and
+    /// taken down the moment a write commits again. Defaulted to a no-op.
+    fn memory_hold(&self, _marker: Option<String>) {}
+
     /// #782 (COST, item 2): the pool is about to block the turn thread on `subtasks` open rows.
     /// Sent immediately before the pool call, so the renderer can say what the main thread is
     /// waiting on and how long for — the pool emits nothing until it returns, so a live row would
@@ -3202,6 +3211,14 @@ pub struct Agent {
     /// cannot change its length — which is what makes a position watermark sound: an index that
     /// has been recorded once never refers to a different message later.
     recorded_upto: AtomicUsize,
+    /// #798: this session's memory-hold escalation (`crate::memory::HoldEscalation`).
+    ///
+    /// On the AGENT, not the run, because the defect it fixes was measured in weeks: a hold
+    /// streak that reset every run would never reach the threshold in a session whose runs are
+    /// one prompt each, which is exactly the shape the 1,451-row backlog was built in. Behind a
+    /// `Mutex` because the loop mutates it at every turn end. The main thread owns it; a child
+    /// reports its own holds and so does not share it.
+    memory_hold: Mutex<crate::memory::HoldEscalation>,
     /// #577: the worker's typed result, set by a **successful** `Brief` call in this run.
     ///
     /// Captured at the dispatch seam, because `Outcome::Ok { data }` never reaches the transcript
@@ -3458,6 +3475,7 @@ impl Agent {
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
             recorded_upto: AtomicUsize::new(0),
+            memory_hold: Mutex::new(crate::memory::HoldEscalation::default()),
             brief: Mutex::new(None),
             reasoning: None,
             done_or_continue: Arc::new(Mutex::new(
@@ -4802,6 +4820,50 @@ impl Agent {
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
                         });
+                    }
+                    // #798: a hold is SESSION state, not a per-turn event, so it is escalated once
+                    // and then carried on the status row until a write commits again. The receipt
+                    // above already says a hold happened; what it cannot do is survive the scroll,
+                    // which is how 1,451 records were held for weeks behind a line that read the
+                    // same as a one-off blip.
+                    //
+                    // Only a VERIFIED turn counts: an aborted one commits nothing and its
+                    // `held: 0` would otherwise clear a streak the judge never recovered from.
+                    if verified {
+                        if let Some(observer) = observer {
+                            // A scored hold (`p=…`) parses to `None`: the judge answered, so there
+                            // is no fault to name and the notice says so rather than inventing one.
+                            let cause = commit
+                                .held_verdicts
+                                .iter()
+                                .find_map(|verdict| crate::memory::HoldCause::parse(verdict));
+                            // Scoped so the lock is released before the notice below, which is a
+                            // paragraph the observer may render (the one call inside the scope is
+                            // a bare channel send, not a render).
+                            let change = {
+                                // The issue's second trigger: this turn held more than it
+                                // committed, so the backlog is growing rather than being drained.
+                                let outruns = crate::memory::HoldEscalation::backlog_outruns(
+                                    commit.held,
+                                    commit.committed,
+                                );
+                                let mut escalation = self
+                                    .memory_hold
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                let change = escalation.observe_with(commit.held, cause, outruns);
+                                // Painted on EVERY outcome, not just the escalating one: a `None`
+                                // here is what clears a marker the operator has already fixed.
+                                observer.memory_hold(escalation.marker());
+                                change
+                            };
+                            // One notice per episode — the marker says "still true", this says why
+                            // it started and what to run.
+                            if let crate::memory::Escalation::Escalated { streak, cause } = change {
+                                let notice = crate::memory::hold_escalation_notice(streak, cause);
+                                observer.notice(&notice);
+                            }
+                        }
                     }
                     if verified {
                         // #473: the synchronous SAGE write is the last thing this turn thread does
@@ -25959,6 +26021,153 @@ mod tests {
         assert!(
             !stored.iter().any(|content| content.contains("<|im_end|>")),
             "a discarded reply must never be remembered: {stored:?}"
+        );
+    }
+
+    /// #798: the hold escalation is driven from the real commit, and it is SESSION state — the
+    /// streak survives between turns, so a session typed one prompt at a time reaches the threshold
+    /// (the shape the backlog was actually built in) rather than only a single long turn.
+    ///
+    /// The empty-judge arm is the fail-closed one, which is why this runs the escalate-then-recover
+    /// pair end to end instead of trusting the pure unit tests alone: the `observe` call sits inside
+    /// a `verified` guard in the commit path, so a move of the call out of that guard would leave
+    /// every unit test green and clear a streak the judge never recovered from.
+    #[tokio::test]
+    async fn the_hold_escalates_once_across_turns_and_the_marker_clears_on_recovery() {
+        /// Holds one record and commits one until `held` is set false, which then commits two.
+        ///
+        /// One-and-one on purpose: `backlog_outruns(1, 1)` is false, so the backlog trigger cannot
+        /// short-circuit the streak and the STREAK threshold is genuinely what this drives. With
+        /// `committed: 0` the same sink would escalate on its first turn and the threshold would
+        /// never be exercised.
+        struct HoldSink {
+            held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::memory::MemorySink for HoldSink {
+            fn write(&self, _record: &crate::memory::MemoryRecord) -> Result<(), String> {
+                Ok(())
+            }
+            fn finish_turn(&self, _verified: bool) -> Result<crate::memory::TurnCommit, String> {
+                if self.held.load(Ordering::SeqCst) {
+                    Ok(crate::memory::TurnCommit {
+                        committed: 1,
+                        held: 1,
+                        held_verdicts: vec!["judge unavailable: read timeout".to_string()],
+                        unjudged: 1,
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(crate::memory::TurnCommit {
+                        committed: 2,
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+        /// Records both surfaces: the notice (once) and every marker paint (every turn, `None`
+        /// included — the `None` is what takes the row marker down).
+        struct HoldObserver(std::sync::Mutex<(Vec<String>, Vec<Option<String>>)>);
+        impl TurnObserver for HoldObserver {
+            fn text_delta(&self, _text: &str) {}
+            fn text_done(&self) {}
+            fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+            fn tool_result(
+                &self,
+                _call_id: &str,
+                _content: &Value,
+                _outcome: Option<&Value>,
+                _is_error: bool,
+            ) {
+            }
+            fn notice(&self, text: &str) {
+                self.0.lock_ok().0.push(text.to_string());
+            }
+            fn memory_hold(&self, marker: Option<String>) {
+                self.0.lock_ok().1.push(marker);
+            }
+        }
+
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(GOOD_TEXT))
+                .with_script(text_turn(GOOD_TEXT))
+                .with_script(text_turn(GOOD_TEXT))
+                .with_script(text_turn(GOOD_TEXT)),
+        );
+        let observer = HoldObserver(std::sync::Mutex::new((Vec::new(), Vec::new())));
+        let agent = agent(provider).with_memory_capture(MemoryCapture::new(
+            Arc::new(HoldSink {
+                held: Arc::clone(&held),
+            }),
+            "project.test",
+        ));
+
+        for _ in 0..crate::memory::HOLD_ESCALATION_STREAK {
+            agent
+                .run_with(user_prompt("q"), Some(&observer))
+                .await
+                .unwrap();
+        }
+        let (notices, markers) = observer.0.lock_ok().clone();
+        // One paragraph, not one per turn: repetition is exactly what made the old line invisible.
+        let escalation_notes: Vec<&String> = notices
+            .iter()
+            .filter(|n| n.contains("/review-queue") || n.contains("vitals"))
+            .collect();
+        assert_eq!(
+            escalation_notes.len(),
+            1,
+            "the escalation is said ONCE: {notices:?}"
+        );
+        assert!(
+            escalation_notes[0].contains(&format!("{}", crate::memory::HOLD_ESCALATION_STREAK)),
+            "it names the streak: {:?}",
+            escalation_notes[0]
+        );
+        assert!(
+            escalation_notes[0].contains("timed out"),
+            "the cause reaches the operator: {:?}",
+            escalation_notes[0]
+        );
+        // The marker is painted on EVERY turn from the first one, so the row is never left stale —
+        // but `marker()` is only `Some` once the streak has escalated, so the two turns below the
+        // threshold paint a `None` and the third turns the row.
+        assert_eq!(
+            markers.len(),
+            crate::memory::HOLD_ESCALATION_STREAK,
+            "one paint per turn, escalating or not: {markers:?}"
+        );
+        assert!(
+            markers[..crate::memory::HOLD_ESCALATION_STREAK - 1]
+                .iter()
+                .all(Option::is_none),
+            "below the threshold there is no marker yet: {markers:?}"
+        );
+        assert_eq!(
+            markers.last().unwrap().as_deref(),
+            Some(format!("mem: HELD x{}", crate::memory::HOLD_ESCALATION_STREAK).as_str())
+        );
+
+        // Recovery: the first committing turn takes it down, and nothing re-notifies.
+        held.store(false, Ordering::SeqCst);
+        agent
+            .run_with(user_prompt("q"), Some(&observer))
+            .await
+            .unwrap();
+        let (after_notices, after_markers) = observer.0.lock_ok().clone();
+        assert_eq!(
+            after_markers.last(),
+            Some(&None),
+            "the commit clears the marker: {after_markers:?}"
+        );
+        assert_eq!(
+            after_notices
+                .iter()
+                .filter(|n| n.contains("/review-queue") || n.contains("vitals"))
+                .count(),
+            1,
+            "recovery is not a second episode: {after_notices:?}"
         );
     }
 

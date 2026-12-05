@@ -54,7 +54,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// cold engine LOADS the model on the first call, which is seconds even on a GPU box and tens of
 /// seconds on a CPU one. Bounded well under `sage_node`'s 60 s startup health budget: a request that
 /// is still unanswered after this has stopped being "warming up" and become something to report.
-const JUDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// #798: 25 s, up from 20, so it clears the `judge_latency_line` warning threshold (70 % of the
+/// gate's own 30 s deadline = 21 s). At 20 s the probe could never return slowly enough to WARN and
+/// the latency half of this check was unreachable.
+const JUDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// The canary query for the recall-path check. Deliberately a fixed, memorable string: the check
 /// is about *which recall mode the path reports*, not about what is recalled, so the query content
@@ -568,6 +572,56 @@ pub fn startup_line(checks: &[Check]) -> Option<String> {
         return None;
     }
     Some(format!("vitals: {ran} local check(s) pass"))
+}
+
+/// #798 item 3: the session-start **judge health** fact for the banner — the one thing a startup
+/// pass cannot measure itself (it is a network probe) and the one failure that silently costs
+/// every write of the session.
+///
+/// Derived from the reconciliation the node start already performed, not from a second probe, so
+/// this costs no round-trip and can never disagree with the notice the same verdict produced.
+///
+/// `None` when the judge is healthy, so a good session's banner is byte-identical without it.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn memory_health_line() -> Option<String> {
+    // The gate's own record first: this is the exact reason the reconcile pass stored, so it is a
+    // cause rather than a paraphrased sentence. Jack-cli's `tui` implies `live-transport`, which is
+    // the only feature that writes the slot, so it is always available where this is called.
+    let reason = crate::sage_node::judge_unavailable();
+    if let Some(reason) = reason.or_else(|| {
+        // Both slots are written by the same reconcile pass, so the fallback only fires if the
+        // notice survived one and the reason did not. Its first parenthesised clause is the same
+        // reason (`… UNAVAILABLE (<reason>). The gate …`). Scoped to the UNAVAILABLE notice: the
+        // gate-OFF one has its own parentheses around a COMMAND (`(`jack sage stop``), and taking
+        // those would put a command in the reason slot.
+        let notice = crate::sage_node::judge_notice()?;
+        if !notice.contains("UNAVAILABLE") {
+            return None;
+        }
+        let (_, rest) = notice.split_once('(')?;
+        let (cause, _) = rest.split_once(')')?;
+        Some(cause.to_string())
+    }) {
+        return Some(format!(
+            "memory: judge DOWN — writes will be HELD ({reason})"
+        ));
+    }
+    // No judge fault, but the gate is still not doing its job. It must not reuse the sentence
+    // above: with the gate OFF nothing is HELD, the writes are stored UNJUDGED, and saying "held"
+    // would send the operator looking for a review queue that will never fill.
+    crate::sage_node::judge_notice().map(|notice| {
+        // The notices are whole sentences with a fix in them; the banner is a fact row, so the
+        // three conditions are reduced to a phrase each rather than pasted in full.
+        let cause = if notice.contains("gate is OFF") {
+            "the gate is off, so writes are stored without judging"
+        } else if notice.contains("no memory_gate block") {
+            "the node does not report its gate (an older build?)"
+        } else {
+            "the node's health could not be read, so the gate is unverified"
+        };
+        format!("memory: gate NOT judging — {cause}")
+    })
 }
 
 /// Run the fast subset and print its one line, if there is one to print.
@@ -1318,11 +1372,28 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
         .filter(|m| !m.is_empty())
         .unwrap_or(judge_server::JUDGE_MODEL);
 
-    match judge_server::probe_judge(&url, model, JUDGE_PROBE_TIMEOUT) {
-        judge_server::JudgeHealth::Ready => Check::pass(
-            expectation,
-            format!("the managed judge {model} answered at {url}"),
-        ),
+    // #798: timed, not just answered. A judge that replies in 28 s of the gate's 30 s budget is a
+    // judged write away from being held, and `Ready` alone cannot tell that from 1 s. The timing is
+    // the same call the gate pays, so the number is real.
+    let call = judge_server::probe_judge_timed(&url, model, JUDGE_PROBE_TIMEOUT);
+    match call.health {
+        judge_server::JudgeHealth::Ready => {
+            match judge_server::judge_latency_line(
+                call.elapsed,
+                judge_server::JUDGE_GATE_DEADLINE,
+                model,
+            ) {
+                // Slow but answering: a WARN, because the gate will hold writes at this pace.
+                Some(slow) => Check::warn(expectation, format!("{slow} (at {url})")),
+                None => Check::pass(
+                    expectation,
+                    format!(
+                        "the managed judge {model} answered at {url} in {:.1} s",
+                        call.elapsed.as_secs_f64()
+                    ),
+                ),
+            }
+        }
         judge_server::JudgeHealth::Unavailable(reason) => Check::fail(
             expectation,
             format!("the managed judge {model} at {url} did not answer: {reason}"),
@@ -2869,5 +2940,91 @@ mod tests {
             fix.contains("review-queue") && fix.contains("accept"),
             "the fix must name the command that drains it: {fix}"
         );
+    }
+
+    // ---- #798 item 3: the banner's judge-health fact --------------------------------------
+
+    /// `memory_health_line` reads process-GLOBAL slots that the reconcile pass writes, and nothing
+    /// else in the binary serialises those, so two of these tests running in the same process would
+    /// clobber each other's setup. Held for the whole test, not just the setup.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    static HEALTH_SLOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Take the slot lock. Poison-tolerant: one failing arm must not fail every arm after it, which
+    /// would bury the real defect under a wall of poison panics.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn health_slots() -> std::sync::MutexGuard<'static, ()> {
+        HEALTH_SLOTS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A healthy judge must leave the banner byte-identical, so every arm below starts from a
+    /// cleared pair of slots.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn cleared_health() {
+        crate::sage_node::set_judge_notice(None);
+        crate::sage_node::set_judge_unavailable(None);
+    }
+
+    /// #798: the failure the whole issue is about gets a banner fact — and it says HELD, because
+    /// with a judge that cannot answer the writes really are held.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_down_judge_is_bannered_with_its_reason() {
+        let _slots = health_slots();
+        cleared_health();
+        assert_eq!(memory_health_line(), None, "a healthy judge adds no fact");
+
+        crate::sage_node::set_judge_unavailable(Some("read timeout".to_string()));
+        let line = memory_health_line().expect("a down judge is bannered");
+        assert!(line.starts_with("memory: judge DOWN"), "{line}");
+        assert!(line.contains("HELD"), "the consequence is named: {line}");
+        assert!(line.contains("read timeout"), "the cause is named: {line}");
+        cleared_health();
+    }
+
+    /// The gate being OFF is NOT the judge being down: nothing is held there, so the line must
+    /// not say HELD (the operator would go looking for a queue that never fills) and must not put
+    /// the fix command in the reason slot.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_gate_that_is_off_is_not_reported_as_held() {
+        let _slots = health_slots();
+        cleared_health();
+        crate::sage_node::set_judge_notice(Some(
+            "Jack: the SAGE node reports its memory gate is OFF — facts are being stored WITHOUT \
+             judging. Stop the node (`jack sage stop`) and start it again so SAGE builds the gate."
+                .to_string(),
+        ));
+        let line = memory_health_line().expect("an off gate is bannered");
+        assert!(line.contains("NOT judging"), "{line}");
+        assert!(
+            !line.contains("HELD"),
+            "nothing is held with the gate off: {line}"
+        );
+        assert!(
+            !line.contains("sage stop"),
+            "a command in parentheses is not the reason slot: {line}"
+        );
+        cleared_health();
+    }
+
+    /// When the reason slot is lost but the notice survived, the reason is still recovered from the
+    /// notice's own clause — never from the gate-OFF command.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_lost_reason_is_recovered_from_the_unavailable_notice() {
+        let _slots = health_slots();
+        cleared_health();
+        crate::sage_node::set_judge_notice(Some(
+            "Jack: the SAGE node's memory judge is UNAVAILABLE (read timeout). The gate cannot \
+             judge, so every memory write is HELD for review."
+                .to_string(),
+        ));
+        let line = memory_health_line().expect("a down judge is bannered");
+        assert!(line.contains("read timeout"), "the cause is named: {line}");
+        assert!(!line.contains("The gate"), "only the cause is kept: {line}");
+        cleared_health();
     }
 }

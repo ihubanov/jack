@@ -249,6 +249,9 @@ impl HeadlessUi {
             | UiEvent::BackgroundTasksChanged { .. }
             // #295 gap 5: equally a live-header figure with no stream-json frame.
             | UiEvent::HistoryFolded { .. }
+            // #798: the hold marker is a live-row figure, and a `-p` run has no row -- its hold news
+            // arrives as the turn receipt -- so no frame.
+            | UiEvent::MemoryHold { .. }
             | UiEvent::Error { .. } => {}
         }
     }
@@ -342,6 +345,9 @@ impl HeadlessUi {
             // already printed cannot be retracted here; the `[note]` the guard emits beside this
             // names the discard, and the redone answer follows it. Only a live pane has rows.
             | UiEvent::AssistantDiscarded { .. }
+            // #798: the hold marker is state on the live row's own surface, and the plain-text sink
+            // has no row to attach it to.
+            | UiEvent::MemoryHold { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()
