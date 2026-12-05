@@ -102,6 +102,9 @@ fn skill_source_label(source: jack_skills::SkillSource, name: &str) -> String {
         // "built-in" is the spelling the issue asks for; the loader calls this layer `bundled`
         // because it is compiled in, and that internal name stays in `--dump-skills`.
         jack_skills::SkillSource::Bundled => "built-in".to_string(),
+        // #797: the installed Squire's own layer, labelled by its origin so the operator can see
+        // the asset came from Squire rather than from Jack or from their own config.
+        jack_skills::SkillSource::Squire => "squire".to_string(),
         other => match other.as_str() {
             "plugin" => match name.split_once(':') {
                 Some((plugin, _)) => format!("plugin:{plugin}"),
@@ -178,7 +181,7 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             description: first_line(jack_core::subagent_definition(Some(name)).when_to_use),
         })
         .collect();
-    for def in crate::plugin_cmd::plugin_agent_definitions(plugin_dirs) {
+    for def in crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs) {
         let (plugin, bare) = split_plugin_name(&def.name);
         rows.push(Row {
             name: def.name,
@@ -187,6 +190,24 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             shadowed_by: None,
             description: first_line(&def.description),
         });
+    }
+    // #797: the installed Squire's own agents, each with the file it was actually read from and
+    // the origin/version that supplied it.
+    if let Some(source) =
+        crate::squire_assets::home().and_then(|home| crate::squire_assets::resolve(&home))
+    {
+        for agent in source.agents() {
+            rows.push(Row {
+                name: format!("squire:{}", agent.name),
+                source: source.origin(),
+                path: source
+                    .root()
+                    .join("agents")
+                    .join(format!("{}.md", agent.name)),
+                shadowed_by: None,
+                description: first_line(&agent.summary),
+            });
+        }
     }
     mark_duplicates(&mut rows);
     rows

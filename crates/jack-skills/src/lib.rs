@@ -41,12 +41,19 @@ pub const SKILL_FILE: &str = "SKILL.md";
 
 mod bundled;
 
-/// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < managed <
-/// user < project — a bundled skill is Jack's own, compiled in, and any user layer overrides it.
+/// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < squire <
+/// managed < user < project — a bundled skill is Jack's own, compiled in, and any user layer
+/// overrides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillSource {
     /// Compiled into the binary (`crate::bundled`) — Jack's own shipped skills (#176).
     Bundled,
+    /// A skill the **installed Squire** ships (#797), read out of the Squire installation on this
+    /// machine rather than compiled in or installed by Jack.
+    ///
+    /// Ranks directly above `Bundled` and below every on-disk layer: it is a shipped default like a
+    /// bundled skill, so a `managed`/`user`/`project` skill of the name overrides it.
+    Squire,
     /// `/etc/jack/skills`.
     Managed,
     /// `<config-home>/skills`.
@@ -65,6 +72,7 @@ impl SkillSource {
     pub fn as_str(self) -> &'static str {
         match self {
             SkillSource::Bundled => "bundled",
+            SkillSource::Squire => "squire",
             SkillSource::Managed => "managed",
             SkillSource::User => "user",
             SkillSource::Project => "project",
@@ -285,6 +293,22 @@ pub fn discover_layers(managed: &Path, user: &Path, project: &Path) -> SkillSet 
         out.skills.extend(discover_root(root, source).skills);
     }
     out
+}
+
+/// Discover the **installed Squire**'s own `skills/` directory (#797), exactly as a plugin root
+/// does, but under its own source.
+///
+/// Each name is prefixed `squire:` for the same reason a plugin's is prefixed with its plugin
+/// name: the prefix keeps a shipped default from colliding with a layer skill of the same bare
+/// name. The body and directory layout are Squire's; Jack parses them the way it parses every
+/// other `SKILL.md`, and never copies them into its own tree.
+#[must_use]
+pub fn discover_squire(root: &Path) -> SkillSet {
+    let mut set = discover_root(root, SkillSource::Squire);
+    for skill in &mut set.skills {
+        skill.name = format!("squire:{}", skill.name);
+    }
+    set
 }
 
 /// Discover one `--plugin-dir` root's `skills/` directory (#282, spec §2.7): every immediate

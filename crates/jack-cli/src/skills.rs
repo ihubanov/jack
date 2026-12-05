@@ -51,8 +51,36 @@ pub(crate) fn layer_paths(config_home: &Path, cwd: &Path) -> (PathBuf, PathBuf, 
 /// from a layer skill of the same bare name (§2.6 applied to non-agent kinds).
 #[must_use]
 pub(crate) fn discovered(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]) -> SkillSet {
+    discovered_at(
+        config_home,
+        cwd,
+        plugin_dirs,
+        crate::squire_assets::home().as_deref(),
+    )
+}
+
+/// [`discovered`], with the home the Squire layer is resolved from passed in rather than read from
+/// the process environment — so a test can drive the whole load off a temp HOME.
+///
+/// `home` is `None` when `HOME` is unset, in which case no Squire layer is added and every other
+/// layer loads exactly as before.
+#[must_use]
+pub(crate) fn discovered_at(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+    home: Option<&Path>,
+) -> SkillSet {
     let (managed, user, project) = layer_paths(config_home, cwd);
     let mut set = jack_skills::discover_layers(&managed, &user, &project);
+    // #797: the installed Squire's OWN skills. Squire is launched from `$HOME`, not from the config
+    // home, so the installation is looked for there. Its names carry the `squire:` prefix, which is
+    // what actually keeps it from colliding with a bare layer name; the merge lands after the
+    // on-disk layers and before the `--plugin-dir` roots, so discovery order reads
+    // bundled → managed → user → project → squire → plugins.
+    if let Some(source) = home.and_then(crate::squire_assets::resolve) {
+        set = set.merged(jack_skills::discover_squire(&source.root().join("skills")));
+    }
     for root in plugin_dirs {
         let Some(plugin) = crate::plugin_cmd::plugin_name(root) else {
             continue;
@@ -483,6 +511,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #797: a Squire installation under HOME contributes its skills, and a fresh HOME with no
+    /// Squire contributes none — the whole point being that the layer comes from the installation
+    /// on the machine rather than from anything Jack ships.
+    #[test]
+    fn the_installed_squires_skills_are_loaded_and_a_fresh_home_has_none() {
+        let home = scratch("squire-home");
+        let config_home = scratch("squire-config");
+        let cwd = scratch("squire-cwd");
+
+        // A fresh HOME with no Squire anywhere: the baseline must be exactly the pre-#797 set, so
+        // this also proves the new path adds nothing when Squire is absent.
+        let without = discovered_at(&config_home, &cwd, &[], Some(&home));
+        assert_eq!(without.count_from(SkillSource::Squire), 0);
+
+        // Now install a Squire checkout the way the plugin ships one.
+        let root = home
+            .join(crate::squire_assets::PLUGIN_SUBPATH)
+            .join("skills")
+            .join("web-driving");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(jack_skills::SKILL_FILE),
+            "---\nname: web-driving\ndescription: Drive a browser.\n---\nSQUIRE-BODY-797\n",
+        )
+        .unwrap();
+
+        let with = discovered_at(&config_home, &cwd, &[], Some(&home));
+        assert_eq!(with.count_from(SkillSource::Squire), 1);
+        let skill = with
+            .get("squire:web-driving")
+            .expect("the shipped skill is loaded under Squire's namespace");
+        assert_eq!(skill.description, "Drive a browser.");
+        assert!(skill.body.contains("SQUIRE-BODY-797"));
+        // It lands above `bundled` and below every on-disk layer: nothing a user wrote moves.
+        assert!(with.get("squire:web-driving").is_some());
+
+        for dir in [&home, &config_home, &cwd] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     fn write_skill(root: &Path, dir_name: &str, content: &str) {
