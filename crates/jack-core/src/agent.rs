@@ -12026,7 +12026,7 @@ impl Agent {
         let Some(thread) = self.main_thread() else {
             return;
         };
-        let Some(reply) = messages.last().map(|m| message_text(m)) else {
+        let Some(reply) = messages.last().map(message_text) else {
             return;
         };
         let found = jack_dynmem::corrections::detect(&reply, crate::SELF_CORRECTIONS_MAX_PER_TURN);
