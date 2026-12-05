@@ -364,7 +364,7 @@ async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
 /// a digest is appended to it.
 const DIGEST_NEW_ASK: &str = "[monitor-digest \"watch the download\"] window elided to bound the \
 history (only the last 3 windows of this watch stay verbatim); the complete output is in \
-/home/sniffski/.jack/monitor/x/monitor-1.log";
+/home/u/.jack/monitor/x/monitor-1.log";
 
 #[tokio::test]
 async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
