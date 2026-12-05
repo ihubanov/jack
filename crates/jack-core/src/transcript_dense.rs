@@ -81,7 +81,9 @@ use std::time::Duration;
 use jack_config::{
     env_first_set, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS,
 };
-use jack_dynmem::embed::{decode_embeddings, truncate_to_window, EmbedConfig, DEFAULT_EMBED_MAX_TOKENS};
+use jack_dynmem::embed::{
+    decode_embeddings, truncate_to_window, EmbedConfig, DEFAULT_EMBED_MAX_TOKENS,
+};
 use serde_json::Value;
 
 use crate::lesson_embed::{EmbedTransport, StdHttp, EMBED_TIMEOUT};
@@ -902,16 +904,16 @@ fn usable(vector: &[f32]) -> bool {
 /// Deliberately a scan for the phrase's number rather than a full sentence match: the wording is a
 /// server's, not a contract, and gte-Qwen2, llama.cpp and vLLM each phrase it a little differently.
 fn learned_window(excerpt: &str) -> Option<usize> {
-    let at = excerpt.to_ascii_lowercase().find("maximum context length")?;
+    let at = excerpt
+        .to_ascii_lowercase()
+        .find("maximum context length")?;
     let tail = &excerpt[at..];
-    let digits = tail
-        .find(|c: char| c.is_ascii_digit())
-        .map(|start| {
-            tail[start..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })?;
+    let digits = tail.find(|c: char| c.is_ascii_digit()).map(|start| {
+        tail[start..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    })?;
     // Zero would cut every chunk to nothing, so it is treated as "no answer".
     digits.parse::<usize>().ok().filter(|value| *value > 0)
 }
@@ -1572,7 +1574,11 @@ mod tests {
         let body = shared.sent_body().expect("a request was made");
         let sent: Value = serde_json::from_slice(&body).expect("the body is JSON");
         let input = sent["input"][0].as_str().expect("an input string");
-        assert_eq!(input.len(), 16, "cut to 4 tokens at 4 bytes each: {input:?}");
+        assert_eq!(
+            input.len(),
+            16,
+            "cut to 4 tokens at 4 bytes each: {input:?}"
+        );
     }
 
     /// A row already inside the window is sent UNCHANGED — truncation is not a re-write.
@@ -1640,7 +1646,10 @@ mod tests {
         // No pin: the tier starts at the default and the 400 narrows it.
         let tier = TranscriptDense::new(config(), erased);
 
-        assert!(tier.embed_batch(&["x".repeat(50)]).is_none(), "the 400 is a failure");
+        assert!(
+            tier.embed_batch(&["x".repeat(50)]).is_none(),
+            "the 400 is a failure"
+        );
         assert_eq!(
             tier.window.load(Ordering::Relaxed),
             100,

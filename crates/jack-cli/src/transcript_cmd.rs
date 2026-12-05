@@ -279,7 +279,10 @@ fn backfill(
     // now actually reach. A row that already carries a vector is passed over for free.
     if let Some(row) = options.from {
         store.rewind_backfill(row);
-        let _ = writeln!(out, "transcript backfill: cursor rewound to row {row} first");
+        let _ = writeln!(
+            out,
+            "transcript backfill: cursor rewound to row {row} first"
+        );
     }
     let progress = store.backfill_progress();
     let sparse = progress.chunks.saturating_sub(progress.vectors);
