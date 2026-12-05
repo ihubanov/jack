@@ -488,6 +488,7 @@ mod tests {
             "NotebookEdit",
             "Read",
             "TodoWrite",
+            "WatchOutput",
             "WebFetch",
             "WebSearch",
             "Write",

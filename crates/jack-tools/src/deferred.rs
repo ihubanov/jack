@@ -121,6 +121,11 @@ pub const EAGER_CORE: &[&str] = &[
     // bytes and spends the turn it was trying to save. It is the cheapest possible eager entry: one
     // string property in the schema.
     "recall_shed",
+    // #764: `WatchOutput` is eager for the same reason as `Monitor`, and more sharply. The
+    // `builtin_redirect` guard REFUSES a foreground sleep-poll loop and names this tool as the way
+    // out (#778). Pooled, that refusal's redirect target would be a one-line stub a `find_tools`
+    // round-trip away, so the model would meet a dead end exactly where the guard sent it.
+    "WatchOutput",
 ];
 
 /// One pooled tool, as the stub carries it.

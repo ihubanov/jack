@@ -924,6 +924,83 @@
     "name": "TodoWrite"
   },
   {
+    "description": "Watch a log, a background job, or a command, and be woken when something matters — with a goal in words instead of a `sleep`+`grep` loop. `action`: `arm` with a `goal` and a source, `status` to read what has happened, `stop` to end one by id. Prefer it over a foreground poll loop for anything longer than about a minute: a hand-written loop only sees the failures it predicted, holds a tool call for minutes, and reports only the last line that matched. Only needs-attention, done-*, and stalled wake you; ordinary progress just updates the status.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "arm",
+            "status",
+            "stop"
+          ],
+          "description": "`arm` starts a watcher; `status` reads the ones in this session; `stop` ends one."
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What you are waiting for, in words — e.g. \"the fetch run finishes or fails\". Required to arm. Not a regex: the output is read against this."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "file",
+            "job",
+            "command"
+          ],
+          "description": "`file` tails a log on disk, `job` tails a `run_in_background` job's output by id, `command` runs a command and watches it. Defaults to `job`."
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The log path, the job id, or the command — matching `source`."
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "description": "Optional lines worth showing the reader (a start or end marker). Never required, and never applied as a pattern."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A short label for the status row and every report."
+        },
+        "intervalSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Gap between looks. Defaults to 30."
+        },
+        "stallSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Silence that reads as stalled. Defaults to 180."
+        },
+        "max": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Stop after this many looks even if nothing was concluded."
+        },
+        "input": {
+          "type": "string",
+          "description": "For `action: stop`, the watcher id (`id` is accepted as the same thing)."
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "name": "WatchOutput"
+  },
+  {
     "description": "IMPORTANT: WebFetch WILL FAIL for authenticated or private URLs. Before using this tool, check if the URL points to an authenticated service (e.g. Google Docs, Confluence, Jira, GitHub). If so, look for a specialized MCP tool that provides authenticated access.\n\n- Fetches content from a specified URL and processes it using an AI model\n- Takes a URL and a prompt as input\n- Fetches the URL content, converts HTML to markdown\n- Processes the content with the prompt using a small, fast model\n- Returns the model's response about the content\n- Use this tool when you need to retrieve and analyze web content\n\nUsage notes:\n  - IMPORTANT: If an MCP-provided web fetch tool is available, prefer using that tool instead of this one, as it may have fewer restrictions.\n  - The URL must be a fully-formed valid URL\n  - HTTP URLs will be automatically upgraded to HTTPS\n  - The prompt should describe what information you want to extract from the page\n  - This tool is read-only and does not modify any files\n  - Results may be summarized if the content is very large\n  - Includes a self-cleaning 15-minute cache for faster responses when repeatedly accessing the same URL\n  - When a URL redirects to a different host, the tool will inform you and provide the redirect URL in a special format. You should then make a new WebFetch request with the redirect URL to fetch the content.\n  - For GitHub URLs, prefer using the gh CLI via Bash instead (e.g., gh pr view, gh issue view, gh api).\n",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

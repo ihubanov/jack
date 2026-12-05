@@ -61,11 +61,21 @@ pub const BROWSER_REDIRECT_REASON: &str =
      (#777).";
 
 /// The refusal text for rule 2 — a foreground sleep-poll loop.
+///
+/// #764 retargets this at `WatchOutput`. The loop refused here and the loop #764 was filed about
+/// are the same loop: the `grep` set only covers the failures the model already predicted, the
+/// call is held for minutes, and only the last matching line survives. `WatchOutput` answers
+/// exactly that — a goal in words, a judge reading each new chunk, and a wake only when something
+/// matters. `Monitor` is still named, for output whose only goal is "tell me as it prints".
 pub const POLL_REDIRECT_REASON: &str =
     "builtin-redirect-guard: sleep-poll loops in a foreground Bash call are blind to unexpected \
-     failures and block the turn (#778). Run the job in the background (Bash run_in_background) \
-     and watch it with the Monitor tool, or wait with ONE bounded until-loop on the real \
-     completion signal (exit code / result file), and read the full output when it ends.";
+     failures and block the turn (#778). Watch the output with the WatchOutput tool instead \
+     (#764): state the goal in words (\"the run finishes or fails\") and let the judge read the \
+     new output, so a traceback, an OOM or a silent hang wakes you even when the grep never \
+     matched. Use Monitor when you want every window as it prints and have no goal to state. \
+     Failing either, run the job in the background (Bash run_in_background) so it notifies you at \
+     exit, or wait with ONE bounded until-loop on the real completion signal (exit code / \
+     result file), and read the full output when it ends.";
 
 /// The tools a refusal wants advertised on the next step: the redirect targets.
 ///
@@ -80,8 +90,11 @@ pub const BROWSER_REDIRECT_TOOLS: &[&str] = &[
 /// The redirect target for the poll rule, which is already eager ([`EAGER_CORE`]) — named here so
 /// the reason and the un-defer set cannot drift apart.
 ///
+/// #764 makes `WatchOutput` the first target and keeps `Monitor` second: the refused loop is a
+/// watch with a goal, so the goal-shaped tool is the route out and `Monitor` is the fallback.
+///
 /// [`EAGER_CORE`]: https://docs.rs/jack-tools
-pub const POLL_REDIRECT_TOOLS: &[&str] = &["Monitor"];
+pub const POLL_REDIRECT_TOOLS: &[&str] = &["WatchOutput", "Monitor"];
 
 /// Which rule refused a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

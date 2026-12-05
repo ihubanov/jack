@@ -107,6 +107,11 @@ pub mod dynmem;
 // production and the gate decides nothing. Its switch is the graph pilot's, `JACK_GRAPH`, which
 // is ON by default (#609); `JACK_GRAPH=0` turns the whole pilot off.
 pub mod planner;
+// #764 item 5: the soft half of the poll-loop floor — one line, once per run, when the model
+// hand-writes a `for ... sleep ... grep` loop in Bash. The hard half is `jack-perm`'s floor,
+// which refuses the loop outright when `policy.builtin_redirect` is armed (the default); this
+// is the arm for when the loop runs anyway. Default OFF (`JACK_POLL_NUDGE`).
+pub mod poll_nudge;
 // #611 Stage 2: the real planner inference. `planner` owns *when* a planner turn is spent; this
 // owns *what it does* — one bounded, tool-less model call that re-plans a branched frontier.
 pub mod planner_spend;

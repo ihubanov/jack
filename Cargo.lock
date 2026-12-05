@@ -965,6 +965,7 @@ dependencies = [
  "jack-dynmem",
  "jack-graph",
  "jack-hooks",
+ "jack-perm",
  "jack-provider",
  "libc",
  "serde_json",

@@ -3499,6 +3499,26 @@ async fn prepare(
             monitors.clone(),
         ));
     set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
+    // #764: `WatchOutput` — watch a log, a job, or a command and be woken when the judge says
+    // something matters. The judge does NOT exist yet (it comes off the session's Hunch transport,
+    // resolved far below), so the tool is registered against an EMPTY slot and the slot is filled
+    // once the transport does. Nothing between here and there can arm a watcher, and an unfilled
+    // slot is already a supported state: the cheap fatal/stall/exit tiers answer without a judge.
+    let watch_judge = jack_tools::JudgeSlot::new();
+    let watch_wake = Arc::clone(&relay_wake);
+    let watch_registry = jack_tools::WatchRegistry::new(
+        jack_tools::session_output_dir(&config_home, &plan.id),
+        plan.id.clone(),
+    )
+    .with_notify(crate::watch_relay::notifier(
+        channel.clone(),
+        None,
+        Some(Arc::new(move || watch_wake.notify_one())),
+    ));
+    set.register(Arc::new(jack_tools::WatchOutputTool::new(
+        watch_registry,
+        watch_judge.clone(),
+    )));
     // #502: the `Skill` tool. The prompt carries a catalog of names + descriptions only, so the
     // model needs a way to load a body on demand. Registered before the final `disallow` below,
     // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
@@ -4031,6 +4051,13 @@ async fn prepare(
     // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
     // `judges` — the reply-language guard must outlive that move.
     let language_judge = judges.transport();
+    // #764: the `WatchOutput` judge, from the SAME session transport and for the same reason as
+    // `language_judge` — the slot taken at registration was empty, and this is what fills it before
+    // any turn runs. A watcher armed after this point is judged; one armed before it is not, which
+    // is why registration and this line are both ahead of the first request.
+    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
+        Arc::clone(&language_judge),
+    )));
     // #604 stage 3: the ACTING half's transport, taken from the SAME `Arc` for the same reason —
     // and folded with the flag HERE so the after-turn step carries no second gate. `None` unless
     // `JACK_CWD_JUDGE` is truthy, so a default session makes no judge call and moves nothing.
