@@ -1256,11 +1256,145 @@ impl DynmemStore {
         }
     }
 
+    /// The persisted resume cursor, as the next bulk batch would read it (#801 follow-up).
+    ///
+    /// Read under no lock: it is an atomic mirror of `<dir>/backfill.cursor`, and a report that is
+    /// one row stale is a report, not a correctness input.
+    #[must_use]
+    pub fn backfill_cursor(&self) -> usize {
+        self.sweep_cursor.load(Ordering::Relaxed)
+    }
+
+    /// Take ONE bounded batch of the backlog and land it, **on this thread** (#801 follow-up).
+    ///
+    /// This is the bulk path `jack transcript backfill` drives: unlike [`DynmemStore::maybe_sweep`]
+    /// it is not counter-triggered, it takes the batch size the caller asked for, and it embeds and
+    /// applies in the same call, so the caller sees a durable cursor move rather than a parked
+    /// vector that only a later `record` would ever drain.
+    ///
+    /// The two properties the idle sweep already has are deliberately preserved:
+    ///
+    /// * the batch is read from the **persisted** cursor, so an interrupted bulk run resumes rather
+    ///   than re-embedding (and re-billing) the prefix;
+    /// * the cursor advances **only past a row whose vector actually landed** — through
+    ///   [`set_vector`]'s own `Ok(true)` — so a failed write strands the row for the next pass
+    ///   instead of stepping over it. [`DynmemStore::drain_pending`] is not reused directly because
+    ///   it drains a queue shared with the live write path; the semantics are.
+    ///
+    /// `limit` is clamped to [`crate::transcript_dense::MAX_BACKFILL_INPUTS`], which is what one
+    /// `embed_batch` is: the caller paces **requests**, so a larger `--limit` is a larger loop, not
+    /// a larger request.
+    pub fn backfill_batch(&self, limit: usize) -> BatchOutcome {
+        let Some(dense) = self.dense.as_ref().map(Arc::clone) else {
+            return BatchOutcome::Unarmed;
+        };
+        let mut store = self.store.lock_ok();
+        let start = self.sweep_cursor.load(Ordering::Relaxed);
+        if start >= store.chunks.len() {
+            return BatchOutcome::Exhausted;
+        }
+        let end = start
+            .saturating_add(limit.min(crate::transcript_dense::MAX_BACKFILL_INPUTS))
+            .min(store.chunks.len());
+        // Collected while the lock is held: the texts are read by seek here, never by the embedder.
+        let mut batch: Vec<(usize, String, String)> = Vec::new();
+        for (row, chunk) in store.chunks.iter().enumerate().take(end).skip(start) {
+            if !chunk.vec.is_empty() {
+                continue;
+            }
+            let Some(text) = store.text(chunk).map(std::borrow::Cow::into_owned) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            batch.push((row, chunk.id.clone(), text));
+        }
+        if batch.is_empty() {
+            // Nothing embeddable in this range: step the cursor over it so the next batch is not a
+            // re-read of the same rows. This is the same answer `maybe_sweep` gives.
+            self.sweep_cursor.fetch_max(end, Ordering::Relaxed);
+            write_cursor(&self.dir, end);
+            return BatchOutcome::Skipped { cursor: end };
+        }
+        let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
+        let Some(vectors) = dense.embed_batch(&texts) else {
+            // The cursor does not move: nothing landed, so the whole batch is retried next time.
+            return BatchOutcome::Failed { cursor: start };
+        };
+        let mut covered = 0usize;
+        // Where the cursor may go. Every arm sets it, so it cannot be forgotten: a landed vector
+        // and a vanished row are both stepped over, and a failed WRITE stays ON the row so the
+        // retry lands there rather than past it.
+        let mut next = start;
+        for ((row, id, _), vector) in batch.iter().zip(vectors) {
+            match set_vector(&mut store, id, &vector, dense.model()) {
+                Ok(true) => {
+                    covered += 1;
+                    self.swept_written.fetch_add(1, Ordering::Relaxed);
+                    next = row + 1;
+                }
+                // The row is gone from the store, so nothing can ever be written for it. It is
+                // stepped over exactly as `drain_pending` does — an all-gone batch therefore ends
+                // at `end` rather than being re-read forever.
+                Ok(false) => next = row + 1,
+                // The row exists but could not be written: the drain stops here and the cursor
+                // stays ON it, so the next batch retries it instead of skipping a sparse row.
+                Err(_) => {
+                    next = *row;
+                    break;
+                }
+            }
+        }
+        self.sweep_cursor.fetch_max(next, Ordering::Relaxed);
+        write_cursor(&self.dir, next);
+        if covered == 0 && next == start {
+            // Nothing landed and the cursor could not move: reporting this as "covered" would let
+            // the caller loop without visible progress.
+            return BatchOutcome::Failed { cursor: start };
+        }
+        BatchOutcome::Covered {
+            covered,
+            cursor: next,
+        }
+    }
+
     /// Number of chunks currently in the store (diagnostics / tests).
     #[must_use]
     pub fn size(&self) -> usize {
         self.store.lock_ok().chunks.len()
     }
+}
+
+/// What one [`DynmemStore::backfill_batch`] did (#801 follow-up).
+///
+/// Reported rather than collapsed into a count because the caller has to tell four different
+/// outcomes apart to say anything honest: an unarmed tier is a refusal, an exhausted store is a
+/// finished job, a skipped range is progress that covered nothing, and a failure must not read as
+/// progress at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchOutcome {
+    /// No dense tier is attached, so no row can be embedded.
+    Unarmed,
+    /// The cursor is already at (or past) the end of the store.
+    Exhausted,
+    /// The range held nothing embeddable; the cursor was stepped over it. No request was made.
+    Skipped {
+        /// Where the cursor now stands.
+        cursor: usize,
+    },
+    /// `covered` rows carry a vector that landed; the cursor is `cursor`.
+    Covered {
+        /// Rows this batch persisted a vector for.
+        covered: usize,
+        /// Where the next batch resumes.
+        cursor: usize,
+    },
+    /// The embed failed; no row was written and the cursor did not move.
+    Failed {
+        /// The unchanged cursor.
+        cursor: usize,
+    },
 }
 
 /// Arm the fold with a recall source rooted at the session's config home, recalling the **whole**
@@ -2853,5 +2987,146 @@ mod tests {
             parked, IDLE_BACKFILL_ROWS,
             "one pass takes exactly one bounded bite"
         );
+    }
+
+    /// The bulk batch (#801 follow-up) covers rows on this thread and persists the cursor, so a
+    /// caller that owns the store sees a durable move without a later `record` draining anything.
+    #[test]
+    fn a_bulk_batch_covers_rows_and_persists_the_cursor() {
+        let dir = scratch("bulk");
+        let store = seed(
+            &dir,
+            &[
+                ("a", "a chunk long enough to be real"),
+                ("b", "another chunk long enough"),
+                ("c", "a third chunk long enough"),
+            ],
+        )
+        .with_dense(dense());
+        let outcome = store.backfill_batch(2);
+        assert_eq!(
+            outcome,
+            BatchOutcome::Covered {
+                covered: 2,
+                cursor: 2
+            },
+            "the batch covers exactly the two rows it was asked for"
+        );
+        assert_eq!(
+            read_cursor(&dir),
+            2,
+            "the cursor must be PERSISTED, not merely remembered in memory"
+        );
+        assert_eq!(
+            store.backfill_progress().vectors,
+            2,
+            "both covered rows must actually carry a vector"
+        );
+        // Resume: the next batch picks up at row 2 rather than re-embedding the prefix.
+        assert_eq!(
+            store.backfill_batch(2),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 3
+            },
+            "the second batch resumes at the cursor and takes only the one row left"
+        );
+        assert_eq!(read_cursor(&dir), 3);
+        // And once the store is exhausted it says so instead of re-reporting work.
+        assert_eq!(store.backfill_batch(2), BatchOutcome::Exhausted);
+        assert_eq!(read_cursor(&dir), 3, "an exhausted batch moves nothing");
+    }
+
+    /// A failed embed lands nothing, so the cursor must not move past rows that never got a vector.
+    #[test]
+    fn a_failed_bulk_batch_leaves_the_cursor_where_it_stood() {
+        struct Dead;
+        impl crate::lesson_embed::EmbedTransport for Dead {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&'static str, String)],
+                _body: &[u8],
+                _timeout: std::time::Duration,
+            ) -> Result<crate::lesson_embed::Reply, String> {
+                Err("no endpoint".to_string())
+            }
+        }
+        let dir = scratch("bulk-fail");
+        let dead = Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            Arc::new(Dead),
+        ));
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")]).with_dense(dead);
+        assert_eq!(
+            store.backfill_batch(4),
+            BatchOutcome::Failed { cursor: 0 },
+            "a dead embedder is a failure, not a covered batch"
+        );
+        assert_eq!(read_cursor(&dir), 0, "the cursor must not step past it");
+    }
+
+    /// A vector that cannot be WRITTEN stops the drain ON its row, so a later pass retries it.
+    ///
+    /// The distinction from a failed embed is the whole point of the arm: a failed embed lands
+    /// nothing and retries the batch, while a failed write has already spent the request, so the
+    /// cursor stepping past the row would strand it sparse forever. Made real by making the store
+    /// file unwritable — the append in `set_vector` is what fails.
+    #[test]
+    fn a_failed_write_stops_the_cursor_on_its_own_row() {
+        let dir = scratch("bulk-write-fail");
+        let store = seed(
+            &dir,
+            &[
+                ("a", "a chunk long enough to be real"),
+                ("b", "another chunk long enough"),
+                ("c", "a third chunk long enough"),
+            ],
+        )
+        .with_dense(dense());
+        // Rows are readable but the file cannot be appended to, so every `set_vector` errors.
+        let file = dir.join("dynmem").join("chunks.jsonl");
+        let mut perms = std::fs::metadata(&file).expect("store file").permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&file, perms).expect("make the store read-only");
+
+        let outcome = store.backfill_batch(3);
+        assert_eq!(
+            outcome,
+            BatchOutcome::Failed { cursor: 0 },
+            "nothing landed, so the batch reports failure at the row it stopped on"
+        );
+        assert_eq!(
+            read_cursor(&dir),
+            0,
+            "and the persisted cursor stays ON that row: stepping past it would strand it sparse"
+        );
+
+        // Restore, and the very same batch now covers all three: the retry lands where it stopped.
+        let mut perms = std::fs::metadata(&file).expect("store file").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&file, perms).expect("make the store writable again");
+        assert_eq!(
+            store.backfill_batch(3),
+            BatchOutcome::Covered {
+                covered: 3,
+                cursor: 3
+            },
+            "the retried batch covers the rows the failed one left behind"
+        );
+        assert_eq!(read_cursor(&dir), 3);
+    }
+
+    /// An unarmed store says so rather than reporting an empty success.
+    #[test]
+    fn an_unarmed_store_reports_unarmed() {
+        let dir = scratch("bulk-unarmed");
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")]);
+        assert_eq!(store.backfill_batch(4), BatchOutcome::Unarmed);
+        assert_eq!(read_cursor(&dir), 0);
     }
 }
