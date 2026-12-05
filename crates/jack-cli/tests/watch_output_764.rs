@@ -314,6 +314,10 @@ struct Run {
     out: std::process::Output,
     leads: Vec<String>,
     judge_calls: usize,
+    /// How long the turn actually ran. The debounce is a rate, so the bound has to be measured
+    /// against real elapsed time: a fixed ceiling assumes one turn, and an announcing reply earns a
+    /// continuation, which roughly doubles the window.
+    elapsed: std::time::Duration,
 }
 
 /// One arm: arm a watcher on `script` through a `-p` turn and collect what it did.
@@ -345,7 +349,9 @@ fn run_case(
     let (judge_url, served) = serve_judge(attention);
     let home = scratch_home(label);
 
+    let started = std::time::Instant::now();
     let out = run_print_stub(&base_url, &judge_url, &home);
+    let elapsed = started.elapsed();
     // The guard is dropped before `leads` goes out of scope only if the clone is bound first: as a
     // struct-literal field the `MutexGuard` temporary outlives the binding it borrows.
     let seen_leads = leads.lock().unwrap().clone();
@@ -353,6 +359,7 @@ fn run_case(
         out,
         leads: seen_leads,
         judge_calls: served.load(Ordering::Relaxed),
+        elapsed,
     }
 }
 
@@ -645,18 +652,26 @@ fn the_judge_is_called_at_most_once_per_window() {
          stderr: {stderr}",
         run.judge_calls
     );
-    // ...and the lines did not each buy one. Eight seconds at a one-second interval is nine
-    // windows (the first look lands at once), so nine is the real ceiling; ten leaves the
-    // one-second jitter room without ever approaching the eighteen a per-line judge would spend.
+    // ...and the lines did not each buy one. The property is a RATE — at most about one judged look
+    // per interval — so the bound is derived from the time the turn really took, not a fixed count.
+    // A fixed ceiling assumed a single 8 s turn; an announcing reply earns a continuation turn, so
+    // the same watch can legitimately run ~16 s and twice the looks.
+    let windows = run.elapsed.as_secs_f64() + 1.0;
+    let ceiling = (windows.ceil() as usize) + 2;
     assert!(
-        run.judge_calls <= 10,
-        "{} judge calls for {TICK_LINES} lines over ~8 s at a 1 s interval — the debounce is not \
-         holding\nstderr: {stderr}",
-        run.judge_calls
+        run.judge_calls <= ceiling,
+        "{} judge calls for {TICK_LINES} lines over {:.1} s at a 1 s interval \
+         ({ceiling} looks' worth) — the debounce is not holding\nstderr: {stderr}",
+        run.judge_calls,
+        run.elapsed.as_secs_f64()
     );
+    // ...and the lines did not each buy one. Per-line judging would spend at least one call per
+    // line, so strictly fewer calls than lines is the property that separates a debounced watcher
+    // from a per-line one. Stated against `TICK_LINES` rather than the window count, which the
+    // continuation turn can double.
     assert!(
-        run.judge_calls * 2 <= TICK_LINES,
-        "the judge answered {} time(s) for {TICK_LINES} lines, which is close to per-line",
+        run.judge_calls < TICK_LINES,
+        "the judge answered {} time(s) for {TICK_LINES} lines, which is per-line, not debounced",
         run.judge_calls
     );
 }

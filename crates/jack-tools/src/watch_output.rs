@@ -589,8 +589,8 @@ impl Budget {
 /// one look old is still reported, so a short blip cannot be swallowed by an earlier identical one.
 #[derive(Debug, Default)]
 struct Seen {
-    /// Everything reported so far, as (hash, length).
-    reported: Vec<(u64, usize)>,
+    /// Everything reported so far, as (verdict hash, evidence hash, length).
+    reported: Vec<(u64, u64, usize)>,
     /// The look the last report was filed under.
     last_look: Option<u32>,
     /// Occurrences seen per fatal signature, so "once" is per occurrence and not per string.
@@ -603,7 +603,16 @@ impl Seen {
         if outcome.verdict.is_terminal() {
             return Some(outcome);
         }
-        let key = (fnv(outcome.evidence.as_bytes()), outcome.evidence.len());
+        // The verdict is part of the key, not just the evidence. Silence carries NO evidence at all,
+        // so a stalled look and the `no new output` ignores before it keyed identically — the stall
+        // that fires when the window expires was swallowed as a repeat of an ignore and never woke
+        // the lead. Two looks are the same observation only when they agree on what they SAW and
+        // what they CONCLUDED.
+        let key = (
+            fnv(outcome.verdict.as_str().as_bytes()),
+            fnv(outcome.evidence.as_bytes()),
+            outcome.evidence.len(),
+        );
         let fresh = !self.reported.contains(&key);
         if !fresh && self.last_look != Some(outcome.look.wrapping_sub(1)) {
             return None;
@@ -2137,6 +2146,22 @@ mod tests {
             "one look later is still reported"
         );
         assert!(seen.report(out(3)).is_none(), "from then on it is a repeat");
+    }
+
+    #[test]
+    fn a_stall_is_not_swallowed_as_a_repeat_of_the_silence_before_it() {
+        // The defect: silence carries NO evidence, so an `ignore` and the `stalled` that follows it
+        // keyed identically and the stall was dropped as a repeat. The lead then heard only the
+        // command's exit and never that it had gone quiet.
+        let mut seen = Seen::default();
+        let silent = |verdict, look| WatchOutcome::new(verdict, "r", String::new(), look);
+        assert!(seen
+            .report(silent(Verdict::Ignore, 1))
+            .is_some_and(|o| o.verdict == Verdict::Ignore));
+        let stalled = seen
+            .report(silent(Verdict::Stalled, 2))
+            .expect("the stall is news even one look after an ignore");
+        assert_eq!(stalled.verdict, Verdict::Stalled);
     }
 
     #[test]
