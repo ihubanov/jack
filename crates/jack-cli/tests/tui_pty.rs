@@ -88,6 +88,24 @@ const TOOL_CALL: &str = "\u{00bb} ";
 /// it as a literal — the wrong shape *is* the defect.
 const JACK_LABEL: &str = "[jack]";
 
+/// Whether a grid row IS the live composer (#795). Two shipped shapes: the default theme's bare
+/// `❯ ` chevron, and the classic theme's `[<nick>] > ` label — which the harness's own
+/// `JACK_THEME=dark` pin does not reach, because the theme gates state `toxic` explicitly.
+///
+/// The echo of a submitted turn is `[hh:mm] <nick> text`, so a bare `[` is not enough: the label's
+/// first `]` must be followed by ` > `. On the echo it is followed by ` <nick>`, which is what
+/// keeps the two apart.
+fn is_composer_row(line: &str) -> bool {
+    let rest = line.trim_start();
+    if rest.starts_with('\u{276f}') {
+        return true;
+    }
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    rest.starts_with('[') && rest[close + 1..].starts_with(" > ")
+}
+
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
 
@@ -844,7 +862,7 @@ impl Grid {
         self.text()
             .lines()
             .rev()
-            .find(|l| l.trim_start().starts_with('\u{276f}'))
+            .find(|l| is_composer_row(l))
             .unwrap_or("")
             .to_string()
     }
@@ -1516,15 +1534,14 @@ impl Session {
         self.grid.lock().unwrap().reversed_rows()
     }
 
-    /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn — the BOTTOM-most row
-    /// whose own first cell is the prompt, so the #319 speaker-prefixed echo of a submitted turn
-    /// (`operator@jack ❯ hi`) is never mistaken for the input line (see `Grid::composer_row`).
+    /// The 0-based grid row carrying the composer prompt, if drawn — the BOTTOM-most row whose own
+    /// first cell is the prompt ([`is_composer_row`] states the shipped shapes), so the #319
+    /// speaker-prefixed echo of a submitted turn (`operator@jack ❯ hi`) is never mistaken for the
+    /// input line (see `Grid::composer_row`).
     fn composer_row_index(&self) -> Option<usize> {
         // `Lines` is a DoubleEndedIterator but NOT ExactSizeIterator, and `rposition` requires
         // the latter. `grid_rows` already materialises the rows, so search that slice instead.
-        self.grid_rows()
-            .iter()
-            .rposition(|l| l.trim_start().starts_with('\u{276f}'))
+        self.grid_rows().iter().rposition(|l| is_composer_row(l))
     }
 
     /// True iff some grid row, trailing-space trimmed, is exactly `want` (the transcript pane is
@@ -3005,7 +3022,7 @@ fn composer_row_in(grid: &str) -> Option<usize> {
     grid.lines()
         .collect::<Vec<_>>()
         .into_iter()
-        .rposition(|line| line.trim_start().starts_with('\u{276f}'))
+        .rposition(is_composer_row)
 }
 
 /// True iff grid row `row` is blank.
@@ -17029,9 +17046,15 @@ fn gate129_in_session_skills_lists_each_row_with_its_source_and_path() {
         "the row must carry its source layer (`user`):\n{}",
         sess.grid_text()
     );
+    // #796: the row is no longer name-under-path junk lines — it is the name plus the skill's own
+    // description, so this asserts the DESCRIPTION (the fixture's is `d`) rather than `SKILL.md`.
+    // Read the RAW grid: `flat` is every word joined into one line, so it cannot show a row.
     assert!(
-        flat.contains("SKILL.md"),
-        "the row must carry the file path, not just a name:\n{}",
+        sess.grid_text().lines().any(|l| {
+            let t = l.trim_end();
+            t.contains("probe-skill") && t.ends_with('d')
+        }),
+        "the row must carry the skill's description beside its name:\n{}",
         sess.grid_text()
     );
     // THE discriminator: the command was SERVED, not refused as unknown.
@@ -19333,8 +19356,10 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
         agent_rows.len()
     );
     for row in &agent_rows {
-        // The bare name appears once; the description may also say "kai project's".
-        let names = row.matches("kai-0").count();
+        // The bare name appears once. Counting `kai-` (not `kai-0`) is what covers the whole
+        // roster: `kai-10`..`kai-21` carry no `kai-0` at all. The description says "kai project's"
+        // — no dash — so it cannot be counted as a second name.
+        let names = row.matches("kai-").count();
         assert!(
             names == 1,
             "row carries {names} agent names — rows are running together: {row:?}"

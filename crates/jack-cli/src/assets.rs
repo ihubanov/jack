@@ -825,6 +825,11 @@ mod tests {
     }
 
     /// #796: the shadow marker rides the row, naming the layer that wins.
+    ///
+    /// The winner is the FIRST row of the name in discovery order, and the layers load
+    /// bundled → managed → user → project (spec `agents/skills-subagents-teams.md` §1.1, which
+    /// lists them in exactly that order of precedence). So the `user` copy beats the `project` one
+    /// and it is the PROJECT row that carries the marker.
     #[test]
     fn a_shadowed_row_carries_the_winner_on_its_own_line() {
         let home = scratch("shadow-home");
@@ -841,7 +846,13 @@ mod tests {
             .lines()
             .find(|line| line.contains("shared") && line.contains("shadowed by"))
             .unwrap_or_else(|| panic!("the loser's row names its winner:\n{text}"));
-        assert!(loser.contains("shadowed by project"), "{loser}");
+        assert!(loser.contains("shadowed by user"), "{loser}");
+        // The winner keeps its own row unmarked, so exactly one of the two carries a marker.
+        assert_eq!(
+            text.matches("shadowed by").count(),
+            1,
+            "only the beaten copy is marked:\n{text}"
+        );
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&cwd);
     }
