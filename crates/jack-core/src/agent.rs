@@ -3176,6 +3176,15 @@ pub struct Agent {
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
     language_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #806: whether a caught drift is CORRECTED — the regenerated request restates the directive
+    /// at its end and the operator gets a `-!-` notice. Off by default (see
+    /// [`crate::language_guard::CorrectionSettings`]); `Copy`, so it is a plain field.
+    language_correction: crate::language_guard::CorrectionSettings,
+    /// #806: set for exactly one request when a correction is armed, so the directive is appended
+    /// TWICE — the normal tail seat, then once more at the true end
+    /// ([`Self::append_correction_restate`]). Consumed by the request assembly it was armed for,
+    /// the same one-shot discipline [`Self::read_budget_nudged`] keeps.
+    language_restate: AtomicBool,
     /// #515: this session's counter for the guard, so drift is measured rather than guessed. A
     /// `Mutex` because the loop mutates it per turn and the CLI reads it when the run ends.
     ///
@@ -3501,6 +3510,8 @@ impl Agent {
             api_ms_spent: Arc::new(AtomicU64::new(0)),
             children_usage: Arc::new(Mutex::new(UsageTotals::default())),
             language_judge: None,
+            language_correction: crate::language_guard::CorrectionSettings::install_default(),
+            language_restate: AtomicBool::new(false),
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
@@ -3876,6 +3887,20 @@ impl Agent {
         judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     ) -> Self {
         self.language_judge = judge;
+        self
+    }
+
+    /// #806: arm (or disarm) the drift **correction**.
+    ///
+    /// Separate from [`Self::with_language_guard`] because it is a different question: the guard
+    /// measure has shipped since #515, while the correction changes the REQUEST BYTES and so is a
+    /// switch. Off, a caught drift is redone exactly as #515 did.
+    #[must_use]
+    pub fn with_language_correction(
+        mut self,
+        correction: crate::language_guard::CorrectionSettings,
+    ) -> Self {
+        self.language_correction = correction;
         self
     }
 
@@ -6396,6 +6421,7 @@ impl Agent {
                                 None,
                             )
                         });
+                    let correct = self.language_correction;
                     let verdict =
                         crate::language_guard::check_reply(judge, session_script, &spoken, &reply);
                     // The accounting is one short critical section: the latch and the counters
@@ -6421,6 +6447,11 @@ impl Agent {
                                 stats.unavailable += 1;
                                 false
                             }
+                            // #806 keeps #515's bound exactly — ONE redo, then ship it marked —
+                            // because the ruling's second sentence ("if the second attempt also
+                            // drifts, ship it with a notice rather than looping") IS that bound.
+                            // What the correction changes is the redo's request and the two
+                            // notices, never the count.
                             crate::language_guard::Verdict::Mismatch => {
                                 stats.mismatches += 1;
                                 let redo = !language_retried;
@@ -6436,6 +6467,9 @@ impl Agent {
                         (redo, stats.debug_line())
                     };
                     jack_provider::debug::log(&trace);
+                    // The script the drift came back in, read once for the notices below. Read from
+                    // the reply's visible prose only, so a Chinese code block cannot name it.
+                    let drifted = || crate::language_guard::dominant_script(&reply);
                     if redo {
                         jack_provider::debug::log("language-guard action=redo cause=wrong-script");
                         // #600 check (3): the reply is regenerated and never stored, so the calls it
@@ -6447,7 +6481,26 @@ impl Agent {
                             // once the call ends. So this must say the ANSWER is void, not merely
                             // annotate it: the renderer un-paints those rows and leaves one marker.
                             obs.assistant_discarded("wrong language");
-                            obs.notice("the reply came back in another language — regenerating it");
+                        }
+                        // Armed BEFORE the observability line below, so an observer that panics
+                        // cannot cost the redo its restatement. Only when the switch is on: an
+                        // unchecked-off session must not gain a block on its redo request.
+                        if correct.is_on() {
+                            self.language_restate.store(true, Ordering::Release);
+                        }
+                        if let Some(obs) = observer {
+                            // #806 item 3: the `-!-` notice the correction case names, so the swap
+                            // is visible rather than a silent change of the text under the eye.
+                            if correct.is_on() {
+                                obs.notice(&crate::language_guard::corrected_notice(
+                                    drifted(),
+                                    self.config.response_language.as_deref(),
+                                ));
+                            } else {
+                                obs.notice(
+                                    "the reply came back in another language — regenerating it",
+                                );
+                            }
                         }
                         // Harness feedback, never the user's own words (#228): a SEPARATE meta
                         // message, not merged into the user's turn. Merging would be the more
@@ -6474,6 +6527,14 @@ impl Agent {
                             if let ContentBlock::Text { text } = block {
                                 text.insert_str(0, &format!("{marker}\n"));
                                 break;
+                            }
+                        }
+                        // #806 item 4: with the correction armed the marked reply was ALSO redo'd,
+                        // so say so — the marker names what the text is, this names what happened
+                        // and that it will not be tried again (the bound, per the ruling).
+                        if correct.is_on() {
+                            if let Some(obs) = observer {
+                                obs.notice(&crate::language_guard::uncorrected_notice(drifted()));
                             }
                         }
                     }
@@ -9712,7 +9773,9 @@ impl Agent {
             // has a language to state, and leaving it out here would make "every request" false for
             // exactly the callers that never armed a session id.
             let mut out = self.append_read_budget(messages, messages.to_vec());
-            self.append_response_language(messages, &mut out);
+            if let Some(language) = self.append_response_language(messages, &mut out) {
+                self.append_correction_restate(&language, &mut out);
+            }
             return out;
         };
         // #574: per-step RSS through the post-tool path. The measured defect allocated ~4 GB
@@ -9782,7 +9845,12 @@ impl Agent {
         // every synthesized block on its tail (memory, the mid-turn memo, the two ledgers, the read
         // nudge) — so the last system byte is not the last thing the model reads. A 1,369-message
         // session drifted with the anchor present and correct. See [`Self::append_response_language`].
-        self.append_response_language(messages, &mut out);
+        // #806: on the ONE request after a caught drift the directive is restated after that seat,
+        // so it is the very last bytes the model reads. With the switch off the latch is never
+        // armed and nothing is appended — the request is byte-identical to the pre-#806 path.
+        if let Some(language) = self.append_response_language(messages, &mut out) {
+            self.append_correction_restate(&language, &mut out);
+        }
         // #574: close the sampler. It only emits a line when the window's PEAK rose above where the
         // last seam left the process — i.e. when a transient lived and died between seams — so a
         // flat window costs one line, not one per request.
@@ -10110,26 +10178,61 @@ impl Agent {
     /// Gated on [`AgentConfig::language_anchor`] being present, the same condition the anchor uses:
     /// a `--system-prompt` caller's prompt owns its own language policy and a sub-agent inherits no
     /// anchor, so neither is handed a directive the operator did not write.
-    fn append_response_language(&self, transcript: &[Message], out: &mut [Message]) {
-        if self.config.language_anchor.is_none() {
-            return;
-        }
-        let Some(language) = self.resolved_response_language(transcript) else {
-            return;
-        };
+    /// Returns the language the directive stated, or `None` for either gate (no anchor, no
+    /// resolvable language) — so [`Self::append_correction_restate`] can never restate a language
+    /// that was not stated, and can never disagree with the one that was.
+    fn append_response_language(
+        &self,
+        transcript: &[Message],
+        out: &mut [Message],
+    ) -> Option<String> {
+        self.config.language_anchor.as_ref()?;
+        let language = self.resolved_response_language(transcript)?;
         let directive = response_language_directive(&language);
         // The LAST user-role message of the request: after the reseat that is the live ask, and in
         // the shapes the reseat deliberately skips it is the newest tool result — either way it is
         // the final user message, which is what "tail of the request" means on the wire.
-        let Some(message) = out.iter_mut().rev().find(|m| m.role == Role::User) else {
-            return;
-        };
+        let message = out.iter_mut().rev().find(|m| m.role == Role::User)?;
         message.content.push(ContentBlock::Text { text: directive });
         jack_provider::debug::log(&format!(
             "jack-language: response-language directive appended language={language} \
              messages={}",
             out.len()
         ));
+        Some(language)
+    }
+
+    /// #806: the correction's restatement of the `<response-language>` directive at the TRUE end of
+    /// the request, on the one request the redo runs under.
+    ///
+    /// The normal seat ([`Self::append_response_language`]) is already the last write of the
+    /// assembly, so why this exists is narrow and specific: the redo request also carries the
+    /// `REDO_STEER` meta message — pushed by the loop AFTER the discarded turn — and that row is
+    /// the newest user text. The directive seat lands on *it*, which means the directive now sits
+    /// BELOW the steer rather than below everything, and in the session that drifted it was the
+    /// steer's vicinity, not the directive's own tail, that the model weighted. One block later is
+    /// the difference between "the last instruction" and "an instruction". The #515 ruling stands:
+    /// the language is enforced in code, never by another instruction.
+    ///
+    /// The latch is taken (and cleared) here rather than by the loop, so it covers every seat of
+    /// the request — including the session id-less arm, which has no other seam.
+    fn append_correction_restate(&self, language: &str, out: &mut [Message]) -> bool {
+        if !self.language_restate.load(Ordering::Acquire) {
+            return false;
+        }
+        // Taken before the append, so one request per arming: the next ordinary request re-seats
+        // the directive at the normal tail anyway.
+        self.language_restate.store(false, Ordering::Release);
+        let Some(message) = out.iter_mut().rev().find(|m| m.role == Role::User) else {
+            return false;
+        };
+        message.content.push(ContentBlock::Text {
+            text: response_language_directive(language),
+        });
+        jack_provider::debug::log(&format!(
+            "jack-language: correction restates the directive at the request end language={language}"
+        ));
+        true
     }
 
     /// The language [`Self::append_response_language`] states: the configured name when the operator
@@ -21887,6 +21990,439 @@ mod tests {
         assert_eq!(stats.marked, 1);
     }
 
+    /// An observer that records the harness notices, so the `-!-` lines of #806 are assertable.
+    #[derive(Default)]
+    struct NoticeLog {
+        notices: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TurnObserver for NoticeLog {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn notice(&self, text: &str) {
+            self.notices.lock_ok().push(text.to_string());
+        }
+    }
+
+    /// The texts of the LAST request the session sent, in order — what the model saw last.
+    fn last_request_texts(provider: &SharedStub) -> Vec<String> {
+        provider
+            .requests()
+            .last()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #806 arm (a) — the issue's own witness. A session that configured English, whose model
+    /// returns a Chinese reply, is regenerated exactly ONCE and ends in the English reply.
+    ///
+    /// It is the REDO REQUEST that is asserted, not just the outcome: the ruling's point is that
+    /// the correction puts the directive where recency can reach it. The discriminator is that the
+    /// restated directive is the LAST text of that request — with the `REDO_STEER` still present
+    /// above it, so the restatement is an addition and not a replacement of the harness's own
+    /// feedback.
+    #[tokio::test]
+    async fn a_chinese_reply_in_an_english_session_is_corrected_once_with_the_directive_at_the_end()
+    {
+        let chinese = || {
+            vec![
+                Event::TextDelta {
+                    text: "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let english = || {
+            vec![
+                Event::TextDelta {
+                    text: "The fix is deployed.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(chinese())
+                .with_script(english()),
+        );
+        // The restatement is gated on the anchor, exactly as the directive itself is, so these
+        // tests state the session's language the way the real CLI does — through the anchor.
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let observer = NoticeLog::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        // Exactly one regeneration: one redo request on top of the opening one.
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the drift must be corrected exactly once"
+        );
+
+        // The redo's request ends with the restated directive, and the steer is still there above
+        // it — the restatement must not be what pushes the harness's own feedback out.
+        let texts = last_request_texts(&provider);
+        let last = texts.last().expect("the redo request carries text blocks");
+        assert!(
+            last.starts_with("<response-language>\nEnglish"),
+            "the directive must be restated as the LAST text of the redo: {last}"
+        );
+        assert!(
+            texts.iter().any(|t| t == crate::language_guard::REDO_STEER),
+            "the redo still carries its steer: {texts:?}"
+        );
+
+        // The corrected reply is what the session keeps.
+        let shown = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            shown.contains("The fix is deployed."),
+            "the regenerated English reply is the one shipped: {shown}"
+        );
+        assert!(
+            !shown.contains("[language guard:"),
+            "one redo is enough here"
+        );
+        let stats = agent.language_stats();
+        assert_eq!((stats.mismatches, stats.redos, stats.marked), (1, 1, 0));
+    }
+
+    /// #806 arm (b) — the false positive the issue names. A reply whose only Chinese is a quoted
+    /// command's output must never be regenerated, even with the switch on and the judge eager.
+    ///
+    /// The judge here returns 1.0 ("almost all foreign") on every call, so the script own-share is
+    /// the only thing that can save it: `strip_code` must have removed the quoted output before the
+    /// share was taken.
+    #[tokio::test]
+    async fn a_reply_quoting_chinese_output_is_not_corrected() {
+        let reply = "The tree is clean. `git status` said:\n\n```\n\u{5df2}\u{63d0}\u{4ea4}\u{5230} main\n```\n\nNothing left to do.";
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: reply.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Commit the work.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "quoted Chinese output must not buy a second model call"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #806 arm (c) — the session language is the OPERATOR's, not an assumed English. A Bulgarian
+    /// user's English reply is a drift, and the notice and the restated directive both name
+    /// Bulgarian.
+    #[tokio::test]
+    async fn a_bulgarian_session_is_measured_against_bulgarian_not_english() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "The fix is deployed.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "\u{41f}\u{43e}\u{43f}\u{440}\u{430}\u{432}\u{435}\u{442}\u{43e}\u{442}\u{43e} \u{435} \u{433}\u{43e}\u{442}\u{43e}\u{432}\u{43e}.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some(
+                    "\u{421}\u{44a}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435}".into(),
+                ),
+                response_language: Some("Bulgarian".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let observer = NoticeLog::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        // English reply in a Bulgarian session: corrected, so two calls.
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "an English reply is a drift here"
+        );
+
+        let texts = last_request_texts(&provider);
+        assert!(
+            texts.last().is_some_and(|t| t.contains("Bulgarian")),
+            "the restatement must name the session's language: {texts:?}"
+        );
+        let notices = observer.notices.lock_ok().clone();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.starts_with(crate::language_guard::DRIFT_NOTICE_PREFIX)),
+            "the correction must be visible: {notices:?}"
+        );
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.content.iter().any(|b| matches!(
+                    b,
+                    ContentBlock::Text { text } if text.contains('\u{41f}')
+                ))),
+            "the regenerated Bulgarian reply is what ships"
+        );
+    }
+
+    /// #806 bound — the second attempt drifts too, so the reply SHIPS MARKED under two notices and
+    /// nothing loops: still two calls, one redo, one mark.
+    #[tokio::test]
+    async fn a_still_wrong_correction_ships_marked_and_does_not_loop() {
+        let chinese = || {
+            vec![
+                Event::TextDelta {
+                    text: "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(chinese())
+                .with_script(chinese())
+                .with_script(chinese()), // never consumed if the bound holds
+        );
+        // The restatement is gated on the anchor, exactly as the directive itself is, so these
+        // tests state the session's language the way the real CLI does — through the anchor.
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let observer = NoticeLog::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(provider.requests().len(), 2, "one redo, then ship: no loop");
+        let shown = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            shown.contains("[language guard: reply was in Chinese]"),
+            "the second drift ships marked: {shown}"
+        );
+        let notices = observer.notices.lock_ok().clone();
+        // Both halves are asserted by their own words: the catch posted the `-!-` notice, and the
+        // spent redo posted the "shown marked / one redo is spent" one. The family PREFIX alone
+        // would not do — it opens the corrected notice too, so a bound that fell back to the plain
+        // #515 sentence would still pass.
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.starts_with(crate::language_guard::DRIFT_NOTICE_PREFIX)),
+            "the catch is stated as a correction: {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("again") && n.contains("redo is spent")),
+            "shipping it uncorrected must be stated, not silent: {notices:?}"
+        );
+    }
+
+    /// #806 item 6 (the other half of the switch). With the correction OFF — the default — the
+    /// redo request is byte-identical to the pre-#806 path: ONE directive, no restatement, and the
+    /// old sentence as the notice.
+    #[tokio::test]
+    async fn with_the_correction_off_the_redo_request_carries_no_restatement() {
+        let chinese = || {
+            vec![
+                Event::TextDelta {
+                    text: "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(chinese())
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "The fix is deployed.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::off());
+        let observer = NoticeLog::default();
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        let texts = last_request_texts(&provider);
+        let directives = texts
+            .iter()
+            .filter(|t| t.starts_with("<response-language>"))
+            .count();
+        assert_eq!(directives, 1, "off: the single #615 seat only: {texts:?}");
+        // Nothing was restated: every `<response-language>` block is the #615 seat, and its head
+        // still names English rather than repeating at the end.
+        assert!(
+            texts
+                .last()
+                .is_some_and(|t| t.starts_with("<response-language>")),
+            "off: the seat is the last text and there is no second one: {texts:?}"
+        );
+        let notices = observer.notices.lock_ok().clone();
+        assert_eq!(
+            notices,
+            vec!["the reply came back in another language \u{2014} regenerating it".to_string()],
+            "off keeps #515's own wording"
+        );
+    }
+
     /// #515: the cost guard. Clean English costs no Hunch call at all — the guard is free on the
     /// common path, which is what makes a per-turn judge affordable.
     #[tokio::test]
@@ -21929,6 +22465,86 @@ mod tests {
         let stats = agent.language_stats();
         assert_eq!(stats.skipped, 1, "the same-script skip is the cost guard");
         assert_eq!(stats.mismatches, 0);
+    }
+
+    /// #806, the half the switch must not cost: with the correction ARMED a correct reply is still
+    /// untouched — no regeneration, no `-!-` notice, and no restatement block, even though the
+    /// restatement machinery is running. The latch is what could go wrong here: it is armed per
+    /// drift, so a session that never drifts must never double a directive.
+    ///
+    /// Over `an_english_reply_costs_no_judge_call` this adds the switch and asserts the request
+    /// BYTES, which is the part the on-path can break and the off-path cannot.
+    #[tokio::test]
+    async fn a_correct_reply_with_the_correction_on_is_untouched() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "The fix is deployed.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in English.".into()),
+                response_language: Some("English".into()),
+                ..Default::default()
+            },
+        )
+        .with_language_guard(Some(Arc::new(LanguageJudge(1.0))))
+        .with_language_correction(crate::language_guard::CorrectionSettings::on());
+        let observer = NoticeLog::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "a correct reply is never regenerated"
+        );
+
+        // Exactly the one #615 seat: the latch stayed down, so nothing was restated after it.
+        let texts = last_request_texts(&provider);
+        let directives = texts
+            .iter()
+            .filter(|t| t.starts_with("<response-language>"))
+            .count();
+        assert_eq!(
+            directives, 1,
+            "armed but undrifted: the single seat only, no restatement: {texts:?}"
+        );
+
+        assert!(
+            observer.notices.lock_ok().is_empty(),
+            "nothing drifted, so nothing is said: {:?}",
+            observer.notices.lock_ok()
+        );
+        let shown = result
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(shown, "The fix is deployed.", "the reply ships verbatim");
+        let stats = agent.language_stats();
+        assert_eq!((stats.mismatches, stats.redos, stats.marked), (0, 0, 0));
     }
 
     /// #515/#710: a judge that cannot answer must never cost the user their reply — fail-open, the

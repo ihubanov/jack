@@ -34,6 +34,20 @@
 //! The guard is **fail-open in the one direction that matters**: a judge that cannot answer never
 //! discards a reply. Refusing a good answer because Hunch was down would be a worse failure than the
 //! drift itself, so `None` means "let it through".
+//!
+//! ## #806 — the correction, and why it is a switch
+//!
+//! In a long folded session DeepSeek drifted into Chinese for several turns with the directive
+//! present and correct: the directive rides the tail, but the fold's own context buries it. #806
+//! makes a catch carry the remedy — the regenerated request **restates** the `<response-language>`
+//! directive at the absolute end of the request, where a long-context model weighs it most — and
+//! the operator gets a visible `-!- language drift corrected` notice ([`corrected_notice`]). The
+//! #515 one-redo bound is unchanged: a second drift ships MARKED with [`uncorrected_notice`], so
+//! the correction can never loop.
+//!
+//! It ships **OFF** ([`CorrectionSettings`]), because unlike the measurement it changes the
+//! REQUEST BYTES. With the switch off nothing extra is appended and a redo's request is
+//! byte-identical to the pre-#806 path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +56,113 @@ use std::sync::{Arc, Mutex};
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::ContentBlock;
 use serde_json::json;
+
+/// The env switch that arms the correction (#806): `JACK_LANGUAGE_DRIFT_REDO`, in the same family
+/// as the neighbouring gates `JACK_VERIFY_GATE` and `JACK_FORWARD_INTENT_CONTINUE`.
+pub const CORRECTION_ENV: &str = "JACK_LANGUAGE_DRIFT_REDO";
+
+/// Whether a caught drift is corrected (#806). Ships **OFF**; see the module note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CorrectionSettings {
+    /// Whether a caught drift is regenerated with the directive restated at the request's end.
+    pub correct: bool,
+}
+
+impl CorrectionSettings {
+    /// The install policy: **OFF**.
+    #[must_use]
+    pub fn install_default() -> Self {
+        Self { correct: false }
+    }
+
+    /// Resolve the switch from the environment. Unset, or any falsy spelling (`0`, `false`, `no`,
+    /// `off`, `disabled`, empty), leaves it off.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_get(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::from_env`] over an injected lookup, so the parsing is testable without the process
+    /// environment.
+    #[must_use]
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            correct: get(CORRECTION_ENV).is_some_and(|value| truthy(&value)),
+        }
+    }
+
+    /// Whether the correction is armed.
+    #[must_use]
+    pub fn is_on(self) -> bool {
+        self.correct
+    }
+
+    /// Armed, for a call site that resolved the switch another way.
+    #[must_use]
+    pub fn on() -> Self {
+        Self { correct: true }
+    }
+
+    /// Explicitly disarmed — the shipped default, spelled out where a test asserts the off path.
+    #[must_use]
+    pub fn off() -> Self {
+        Self { correct: false }
+    }
+}
+
+/// Is `value` truthy? Unset never reaches here; any falsy spelling is the off switch.
+fn truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off" | "disabled"
+    )
+}
+
+/// The `-!-` prefix both correction notices open with, so a reader (and a test) can recognise the
+/// family without matching each sentence.
+pub const DRIFT_NOTICE_PREFIX: &str = "-!- language drift corrected";
+
+/// The visible notice a CORRECTED drift posts (#806 item 3), so the correction is something the
+/// operator sees rather than a silent swap of the text under their eyes.
+///
+/// `wrong` is the script the reply came back in ([`dominant_script`]); `language` is the session
+/// language it is being regenerated into, or `None` when no name resolves — the ruling forbids
+/// silence, so the un-named case still speaks.
+#[must_use]
+pub fn corrected_notice(wrong: char, language: Option<&str>) -> String {
+    let seen = script_name(wrong);
+    match language {
+        Some(language) => format!(
+            "{DRIFT_NOTICE_PREFIX} — the reply came back in {seen}; regenerating it in {language}"
+        ),
+        None => format!(
+            "{DRIFT_NOTICE_PREFIX} — the reply came back in {seen}; regenerating it in the session \
+             language"
+        ),
+    }
+}
+
+/// The notice for a drift the spent redo could not fix (#806 item 4): never loop, ship it marked.
+#[must_use]
+pub fn uncorrected_notice(wrong: char) -> String {
+    format!(
+        "{DRIFT_NOTICE_PREFIX} — the reply came back in {seen} again and is shown marked; the one \
+         redo is spent",
+        seen = script_name(wrong)
+    )
+}
+
+/// The human name of a script class, shared by [`marker`] and the notices.
+fn script_name(script: char) -> &'static str {
+    match script {
+        'H' => "Chinese",
+        'K' => "Japanese",
+        'G' => "Korean",
+        'C' => "Cyrillic",
+        'D' => "Greek",
+        _ => "a non-session language",
+    }
+}
 
 /// The session's guard counters, parked here so the in-session `vitals` watch can read them (#710).
 ///
@@ -621,15 +742,7 @@ impl GuardStats {
 /// The visible marker a reply carries when its redo was ALSO wrong. The ruling: never silent.
 #[must_use]
 pub fn marker(script: char) -> String {
-    let name = match script {
-        'H' => "Chinese",
-        'K' => "Japanese",
-        'G' => "Korean",
-        'C' => "Cyrillic",
-        'D' => "Greek",
-        _ => "a non-session language",
-    };
-    format!("[language guard: reply was in {name}]")
+    format!("[language guard: reply was in {}]", script_name(script))
 }
 
 #[cfg(test)]
@@ -1086,6 +1199,66 @@ mod tests {
         assert_eq!(
             marker('L'),
             "[language guard: reply was in a non-session language]"
+        );
+    }
+
+    /// #806 item 5: the switch ships OFF and only a truthy spelling arms it — an unset variable, an
+    /// empty one, and every falsy word leave the request bytes exactly as main had them.
+    #[test]
+    fn the_correction_switch_ships_off_and_only_truthy_arms_it() {
+        let off_lookup = |_: &str| None;
+        assert!(
+            !CorrectionSettings::from_get(off_lookup).is_on(),
+            "unset is off"
+        );
+        for falsy in ["", "0", "false", "FALSE", " no ", "off", "disabled"] {
+            let settings = CorrectionSettings::from_get(|_| Some(falsy.to_string()));
+            assert!(!settings.is_on(), "{falsy:?} must not arm it");
+        }
+        for truthy_value in ["1", "true", "yes", "on", "TRUE"] {
+            let settings = CorrectionSettings::from_get(|_| Some(truthy_value.to_string()));
+            assert!(settings.is_on(), "{truthy_value:?} must arm it");
+        }
+        // The install default is the shipped policy, and it is the off one.
+        assert_eq!(
+            CorrectionSettings::install_default(),
+            CorrectionSettings::off()
+        );
+        assert_eq!(CorrectionSettings::default(), CorrectionSettings::off());
+    }
+
+    /// #806 items 3 and 4: both notices open with the family prefix the issue names, name the
+    /// script seen, and the corrected one names the session language. The un-named case still
+    /// speaks — the ruling forbids silence more strongly than it forbids vagueness.
+    #[test]
+    fn the_correction_notices_name_the_drift_and_the_target() {
+        let corrected = corrected_notice('H', Some("English"));
+        assert!(corrected.starts_with(DRIFT_NOTICE_PREFIX));
+        assert!(
+            corrected.contains("Chinese"),
+            "names what was seen: {corrected}"
+        );
+        assert!(
+            corrected.contains("English"),
+            "names what it becomes: {corrected}"
+        );
+        let unnamed = corrected_notice('C', None);
+        assert!(unnamed.starts_with(DRIFT_NOTICE_PREFIX));
+        assert!(unnamed.contains("Cyrillic"));
+        assert!(
+            unnamed.contains("session language"),
+            "no name still speaks: {unnamed}"
+        );
+
+        let shipped = uncorrected_notice('H');
+        assert!(shipped.starts_with(DRIFT_NOTICE_PREFIX));
+        assert!(
+            shipped.contains("again"),
+            "says it drifted twice: {shipped}"
+        );
+        assert!(
+            shipped.contains("marked"),
+            "says how it is shown: {shipped}"
         );
     }
 

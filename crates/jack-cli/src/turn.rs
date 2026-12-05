@@ -4237,6 +4237,10 @@ async fn prepare(
     // would charge the work twice. Its `Arc` was taken before `with_session_judges` moves `judges`,
     // so the transport outlives the move.
     .with_language_guard(Some(language_judge))
+    // #806: the drift CORRECTION, resolved once here from the process switch. Separate from the
+    // guard above because it changes the request bytes; off (the default) and the redo request is
+    // byte-identical to the pre-#806 path.
+    .with_language_correction(jack_core::language_guard::CorrectionSettings::from_env())
     // #794: the same session transport, so the routing judge is the one every other judge site
     // uses. Armed only when the switch resolved ON, so an off run keeps the field `None`.
     .with_route(route_settings, route_candidates, route_judge)
