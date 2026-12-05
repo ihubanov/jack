@@ -151,6 +151,14 @@ pub struct AgentConfig {
     /// Plain data only — the judge transport is armed on the agent
     /// ([`Agent::with_auto_dispatch_judge`]) because it is not comparable.
     pub dispatch: DispatchSettings,
+    /// #794: skill/agent routing enforced in code — the switch, and the capabilities to route to.
+    /// Plain data: the agents and skills are catalogued by the launcher, which is the only layer
+    /// that knows where they are discovered from. Empty candidates or `enforce: false` leave the
+    /// request byte-identical, which is the A/B's control arm.
+    pub route: crate::route::RouteSettings,
+    /// #794: the capabilities code may route to — one entry per advertised skill and agent type.
+    /// Moved here rather than read at the call site so a child inherits its lead's catalogue.
+    pub route_candidates: Vec<crate::route::RouteCandidate>,
     /// §10.2 turn-end verification gate (#303 S3): the gate switch, the confirm pass, and the
     /// optional pre-gate tool list. Plain data only — the judge transport is armed on the agent
     /// ([`Agent::with_verify_judge`]) because it is not comparable.
@@ -273,6 +281,8 @@ impl Default for AgentConfig {
             fallback_model: None,
             resident_stats_kib: None,
             dispatch: DispatchSettings::default(),
+            route: crate::route::RouteSettings::default(),
+            route_candidates: Vec::new(),
             verify: crate::verify::VerificationSettings::default(),
             context_window: None,
             language_anchor: None,
@@ -2911,6 +2921,14 @@ pub struct Agent {
     /// The yes/no judge for `judged` mode and for a "do it here" phrase. `None` fails open: the
     /// directive stays armed (spec :424).
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #794: this run's routing state — the route taken, the once-per-run miss latch, and the
+    /// candidate vectors cached for the rest of the session. Interior mutable for the same reason
+    /// `dispatch_state` is: the turn path borrows the agent.
+    route_state: crate::route::RouteState,
+    /// #794: the judge the routing pass asks. Separate from `dispatch_judge` so a deployment can
+    /// arm routing without arming auto-dispatch (and vice versa); the CLI passes the session's one
+    /// transport to both. `None` leaves routing unable to judge, which is its fail-open floor.
+    route_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// The children this agent has dispatched — the worker-cap input and the spawn evidence.
     tasks: Arc<TaskRegistry>,
     /// #306 S2 / #371: this child's cancellation token. `None` for a lead (and every pre-S2
@@ -3375,6 +3393,8 @@ impl Agent {
             effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
+            route_state: crate::route::RouteState::default(),
+            route_judge: None,
             tasks: TaskRegistry::shared(),
             cancel: None,
             memory: None,
@@ -3511,6 +3531,21 @@ impl Agent {
             self.dispatch_judge = Some(judge);
         }
         self.config.dispatch = settings;
+        self
+    }
+
+    /// #794: arm the code-side router. Pure posture — it only records the switch and the
+    /// transport; nothing routes until a turn actually runs.
+    #[must_use]
+    pub fn with_route(
+        mut self,
+        settings: crate::route::RouteSettings,
+        candidates: Vec<crate::route::RouteCandidate>,
+        judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    ) -> Self {
+        self.config.route = settings;
+        self.config.route_candidates = candidates;
+        self.route_judge = judge;
         self
     }
 
@@ -4924,6 +4959,8 @@ impl Agent {
         // §11.5 (#303 S1): decide once per user turn whether this request is handed off, and
         // set-or-clear the directive so a previous turn's never leaks forward.
         self.begin_dispatch(&messages, observer);
+        // #794: route the task BEFORE the model acts — code decides when, so it cannot be skipped.
+        self.begin_route(&messages, observer).await;
         // §7 (#305): choose this turn's advertised tool set ONCE, before the first model call.
         // The request text is the last text-bearing user turn — the ask the model is answering,
         // not the tool-results traffic that follows it.
@@ -7623,6 +7660,8 @@ impl Agent {
     /// observer. Fail-open throughout: an unreachable judge leaves the directive armed.
     fn begin_dispatch(&self, messages: &[Message], observer: Option<&dyn TurnObserver>) {
         self.dispatch_state.reset();
+        // #794: routing is per-run too — a route taken last turn must not leak into this one.
+        self.route_state.reset();
         // #390: the armed inspection budget is per-turn, so its latch is cleared with the directive
         // it guards. Without this, one nudged turn would silence every later turn's reminder.
         self.armed_inspection_nudged.store(false, Ordering::Relaxed);
@@ -7664,6 +7703,42 @@ impl Agent {
         }
     }
 
+    /// #794: route this user task to the skill or agent that covers it, and act on the answer.
+    ///
+    /// This is the code half the issue asks for: it runs at a fixed seat (the run's first model
+    /// call, straight after [`Self::begin_dispatch`]), it is not offered to the model as a choice,
+    /// and a match is ACTED ON here rather than described. Off unless `JACK_ROUTE_ENFORCE`, so the
+    /// control arm sends exactly its old bytes.
+    ///
+    /// Fail-open on every fault (no embedder, no judge, low score, an unreadable verdict): the run
+    /// then proceeds unrouted, exactly as it would with the switch off.
+    async fn begin_route(&self, messages: &[Message], observer: Option<&dyn TurnObserver>) {
+        let settings = self.config.route;
+        let candidates = &self.config.route_candidates;
+        let router = crate::route::Router::new(settings, candidates, &self.route_state);
+        if !router.armed() {
+            return;
+        }
+        // The same ask the dispatch decision read: the last real user text, never a machine turn.
+        let Some((text, machine_delivered)) = turn_request_text(messages) else {
+            return;
+        };
+        // A machine-delivered turn (a folded background report, a nudge) is not a new user task.
+        if machine_delivered {
+            jack_provider::debug::log(&crate::route::decision_line("", "", None, "machine-turn"));
+            return;
+        }
+        let Some(route) = router.route(&text, self.route_judge.as_deref()).await else {
+            return;
+        };
+        let notice = crate::route::taken_notice(&route);
+        jack_provider::debug::log(&notice);
+        if let Some(obs) = observer {
+            obs.notice(&notice);
+        }
+        self.route_state.set(route);
+    }
+
     /// Run one tool call under the §11.5 enforcement gate.
     ///
     /// While the directive is armed and no hand-off has happened, the gate refuses a
@@ -7686,6 +7761,52 @@ impl Agent {
         cancel: Option<&CancelToken>,
         hinted: &mut std::collections::HashMap<String, u32>,
     ) -> (ToolOutput, Option<crate::tool_failure::FailureClass>) {
+        // #794 item 4: the miss guard. A task routed to skill X whose first `Bash` call
+        // re-implements what X already spells out is REFUSED with X's body in the same result —
+        // the #778 shape, refuse-and-hand-over. Judged, because "re-implements it" is a question
+        // about meaning and no pattern can answer it; asked ONCE per run (`first_miss_call`), and
+        // only after a skill was actually routed (an agent route is not loaded code).
+        if let Some(route) = self.route_state.route() {
+            if self.route_state.first_miss_call() {
+                if let Some(command) = crate::route::should_guard(Some(&route), name, input) {
+                    let skill = route.candidate.name.clone();
+                    let verdict = self.route_judge.as_deref().and_then(|judge| {
+                        let mut checks = std::collections::BTreeMap::new();
+                        checks.insert(
+                            "miss".to_string(),
+                            crate::route::miss_check(&skill, &command),
+                        );
+                        judge
+                            .judge(
+                                &serde_json::json!({ "command": command }),
+                                &checks,
+                                Some(jack_dynmem::Effort::Low),
+                                crate::route::JUDGE_TIMEOUT_MS,
+                            )
+                            .and_then(|map| map.get("miss").copied())
+                    });
+                    // A miss is only refused on a confident yes; anything else runs the call.
+                    if verdict.is_some_and(|p| p >= crate::route::JUDGE_BAR) {
+                        jack_provider::debug::log(&crate::route::decision_line(
+                            "skill",
+                            &skill,
+                            Some(route.score),
+                            "miss",
+                        ));
+                        return (
+                            ToolOutput {
+                                content: crate::route::miss_refusal(&skill, &route.candidate.body),
+                                blocks: None,
+                                transcript: None,
+                                is_error: true,
+                                outcome: None,
+                            },
+                            Some(crate::tool_failure::FailureClass::DispatchRefused),
+                        );
+                    }
+                }
+            }
+        }
         // #545 layer 3: the resolver is served HERE, at the one dispatch seam, against this agent's
         // own shed store. That is what makes a layer-2 stub redeemable on every launch surface —
         // one-shot, interactive, sub-agent — with no second wiring path to keep in step.
@@ -7947,6 +8068,12 @@ impl Agent {
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
             parts.push(directive.to_string());
+        }
+        // #794: a route taken this run injects the skill body (or states the agent to hand to)
+        // HERE — inside the per-call block, so the injected bytes are as cache-friendly as the
+        // dispatch directive beside them and a later turn that routes differently differs.
+        if let Some(route) = self.route_state.route() {
+            parts.push(crate::route::payload(&route));
         }
         // #515 recurrence: the language anchor rides LAST, after every per-call block, so it is
         // the final system bytes the model reads immediately before the conversation. Buried

@@ -3527,6 +3527,12 @@ async fn prepare(
         ))));
         set.register(Arc::new(crate::catalog::FindAgents::new(&plugin_agents)));
     }
+    // #794: the routing posture — the switch and the catalogue. Both are resolved from the SAME
+    // `discovered` set and plugin agents the reminder advertises, so the router can only name
+    // something this session really has. Off unless `JACK_ROUTE_ENFORCE`, and empty when off, so
+    // the control arm's request is byte-identical.
+    let (route_settings, route_candidates) =
+        crate::skills::route_posture(&discovered, &plugin_agents);
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> =
@@ -4080,6 +4086,16 @@ async fn prepare(
     if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
         eprintln!("reasoning agent: {problem}");
     }
+    // #794: routing travels as LOCALS, not through `AgentConfig`, because `agent_config` is moved
+    // into `Agent::new` on the next statement and `with_route` runs after it. Armed only when the
+    // switch resolved ON, so an off run keeps the judge `None` and the candidate list empty.
+    let route_enforce = route_settings.enforce;
+    let route_candidates = if route_enforce {
+        route_candidates
+    } else {
+        Vec::new()
+    };
+    let route_judge = route_enforce.then(|| judges.transport());
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -4147,6 +4163,9 @@ async fn prepare(
     // would charge the work twice. Its `Arc` was taken before `with_session_judges` moves `judges`,
     // so the transport outlives the move.
     .with_language_guard(Some(language_judge))
+    // #794: the same session transport, so the routing judge is the one every other judge site
+    // uses. Armed only when the switch resolved ON, so an off run keeps the field `None`.
+    .with_route(route_settings, route_candidates, route_judge)
     .with_session_judges(
         judges,
         &config_home,

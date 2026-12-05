@@ -635,6 +635,10 @@
           "path": "crates/jack-core/src/agent.rs"
         },
         {
+          "name": "JACK_ROUTE_ENFORCE",
+          "path": "crates/jack-core/src/route.rs"
+        },
+        {
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
