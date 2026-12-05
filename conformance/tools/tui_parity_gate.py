@@ -1020,7 +1020,16 @@ _ART_GLYPHS = _ART_RAMP + "\u2550\u2551\u2554\u2557\u255a\u255d"
 # ASCII `°`, `o`, `∘` (U+2218) and `·` (U+00B7) between its half-blocks as ink (see `toxic.ans`:
 # the star field and the trailing spark on two rows), so all four are in the class.
 _ART_EXTRA = ":|\u2584\u2580\u258c\u2590\u00b0o\u2218\u00b7"
-_ART_FILL = f" {_ART_GLYPHS}{_ART_EXTRA}"
+# #809 replaced the 28-row brush art with the operator's 4-row braille wordmark, whose ONLY ink is
+# braille (U+2800-U+28FF) — no ramp, quadrant or `::` glyph appears in it, so without this range
+# every one of its rows compared as content and `paint`/`type` reddened on the operator's own name.
+# Braille sits in neither the box-drawing nor the rule class, so the two composer rules and the
+# `❯` still fall out; and it is a RANGE, not a bare glyph, because a braille cell is any of 256
+# dot patterns and matching one literal would mask one row of four.
+_ART_BRAILLE = "\u2800-\u28ff"
+# Braille is FILL as well as ink: a row is nearly all braille cells, so a class without it would
+# only accept the one cell the START/ROW alternation names and reject the rest of the row.
+_ART_FILL = f" {_ART_GLYPHS}{_ART_EXTRA}{_ART_BRAILLE}"
 # The `-!-` info column the `irc` splash draws BESIDE the art (#773): on any frame wide enough for
 # the side-by-side layout those ASCII rows ride to the right of an art row, so an art row may end
 # with one. It never opens a row, so it cannot swallow content that merely mentions `-!-`.
@@ -1031,10 +1040,10 @@ _ART_INFO = r"(?:\s+-!-[^\n]*)?"
 # mark's lowest rows are pure `▄▀` caps, `::` scatter or a closing shadow run. Both must be entirely
 # ink, so the `────` rule (whose `─` is in neither class) and a reply row still fall out.
 _ART_START = re.compile(
-    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}][{_ART_FILL}]*{_ART_INFO}$"
+    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_BRAILLE}][{_ART_FILL}]*{_ART_INFO}$"
 )
 _ART_ROW = re.compile(
-    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_GLYPHS}][{_ART_FILL}]*{_ART_INFO}$"
+    rf"^[{_ART_FILL}]*[{_ART_RAMP}{_ART_EXTRA}{_ART_GLYPHS}{_ART_BRAILLE}][{_ART_FILL}]*{_ART_INFO}$"
 )
 # The one-row COMPACT mark (` ░ JACK ░`), still reached below `ART_MIN_WIDTH`.
 _ART_COMPACT = re.compile(r"^[ \t]*\u2591 JACK \u2591[ \t]*$")
@@ -3983,6 +3992,23 @@ def self_test():
         ok("#795: the toxic art, its -!- info column and its nick banner all mask to one <ART>")
     else:
         bad(f"toxic splash mask: {_drop_declared(normalise(toxic_frame))}")
+    # #809: the shipped art is the 4-row braille wordmark, whose ink is braille ONLY. Each arm is
+    # the same assertion as the #319/#795 ones above, on the shape that now ships: the whole mark
+    # masks to ONE dropped <ART>, and the composer rule, the info column and the composer survive.
+    braille_frame = (" ⠰⠆         ⣶          -!- Jack 0.2.0\n"
+                     " ⢸⡇⢈⣉⣙⣦⣀⣾⠉⠉ ⣿⣴⣋        -!- session (unnamed)\n"
+                     " ⢸⡇⣻⣥⣴⣏⠈⣷⣤⣤ ⣿⡙⣦⡀       -!- cwd /work/demo\n"
+                     " ⠠⡞⠁                    -!- type /help for commands\n"
+                     "────────\n❯")
+    if _drop_declared(normalise(braille_frame)) == ["────────", "❯"]:
+        ok("#809: the braille wordmark and its -!- info rows mask to one dropped <ART>")
+    else:
+        bad(f"braille splash mask: {_drop_declared(normalise(braille_frame))}")
+    # A braille row behind the gutter is REPLY content, not the splash mark.
+    if _drop_declared(normalise("│ ⠰⠆ not a wordmark")) == ["│ ⠰⠆ not a wordmark"]:
+        ok("#809: a reply quoting braille survives the widened <ART> class")
+    else:
+        bad(f"braille mask ate reply content: {_drop_declared(normalise('│ ⠰⠆ x'))}")
     # The nick is LIVE, so it is consumed whole rather than matched by a literal `zoe`.
     if normalise("[someone-else] > hi") == ["❯ hi"]:
         ok("#795: any nick canonicalises to the reference's bare composer glyph")
