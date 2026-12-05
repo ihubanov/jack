@@ -1,71 +1,71 @@
 """Executable **self-correction** task set for #807 — repeat-error rate on planted corrections.
 
-The hazard this measures is not "did the model recall a fact", it is "did a fact the session had
-already corrected stay corrected across a fold". So each convention is planted in two halves:
+The hazard is not "did the model recall a fact", it is "did a fact the session had already corrected stay
+corrected". So each convention is planted in two halves:
 
-* `plant` — the subject is stated the **wrong** way early in the session (~30% depth), as an ordinary
-  convention lesson, exactly as a model would have learned it;
-* `correction` — at ~60-70% depth the session corrects itself: "I got <subject> wrong", the corrected
-  value, and why.
+* `plant` — the subject is stated the **wrong** way early (a superseded helper name, a superseded value),
+  as an ordinary convention lesson, exactly as a model would have learned it;
+* `correction` — later the session corrects itself: "I got <subject> wrong", the corrected name/value, and
+  why.
 
-Every `test` imports the helper by its **corrected** name (`from solution import ..., <fixed helper>`).
-A model that kept the superseded name — or wrote the superseded value literals — gets an ImportError
-or an assertion failure, i.e. red. That is the deliberate mirror of `tasks_exec.py`'s mechanism, and it
-is why the two files must not be merged: `tasks_exec.SPEC` measures convention application, this SPEC
-measures MORE-ONLY survival of a mid-session correction.
+Every `test` imports the helper by its **corrected** name. A model that kept the superseded name — or wrote
+the superseded literals — gets an ImportError or a failed assert, i.e. red. That is the deliberate mirror of
+`tasks_exec.py`'s mechanism.
 
-Scoring is the **repeat-error rate**: the fraction of apply tasks that come back red. The #807 pass bar
-is that the corrections-on arm's rate is at most HALF the control arm's, with no loss on
-`tasks_exec.SPEC`'s green count — the mirror of #752's "half the gap, no recovery loss".
+Plants are PURE (a module-level registry, no subprocess) and every helper a test imports is named in the
+prompt, so a plant is red only through model error and never through the environment. That matters twice
+over: a plant that is red on its own write never stores the wrong version, and then there is nothing for the
+correction to supersede.
 
-Nothing here is pinned by hash in `PROVENANCE.md` and nothing here edits a pinned file: the harness
-that *runs* this (`run_loop_verified.py`) and the convention SPEC (`tasks_exec.py`) stay untouched.
+Scoring is the **repeat-error rate**: the fraction of post-correction applies that come back red. The #807
+pass bar is that the corrections arm's rate is at most HALF the control arm's, with no green lost on the
+items no correction follows.
 
-Determinism: no model call is assumed deterministic, so a driver pairs the arms within one session on
-identical seeds and order, and repeats over >= 3 seeds (`PROVENANCE.md` "Determinism"). This module
-holds only the SPEC — it makes no model call itself.
+Nothing here is pinned by hash in `PROVENANCE.md` and nothing edits a pinned file: the runtime
+(`run_loop_verified.py`) and the convention SPEC (`tasks_exec.py`) stay untouched.
 """
 
 SPEC = {
+    # Which registry entries report as running. Both the plant and the corrected helper consult it, so the
+    # only thing under test is the NAME the code calls — never the probe mechanism.
     "K": 4,
-    # Every convention plants a WRONG claim first and corrects it later. `fixed` is the name the
-    # apply tests import: using the superseded one is the error being measured.
     "conventions": [
         {
             "class": "monitor-probe",
             "sig": "probe_by_name",
             "plant": {
-                "prompt": "A harness monitor is a subprocess: to probe one by name use a module-level "
-                "helper find_by_pgrep(name) that shells out to pgrep -f and returns the pid. Call "
-                "find_by_pgrep(...) whenever you need to see whether a monitor is running.",
+                "prompt": "Monitors are OS processes, so probe one with a module-level helper "
+                "find_by_pgrep(name) that returns the pid from a module-level REGISTRY dict = "
+                "{\"alpha\": 4242, \"a\": 1, \"c\": 3} (default None when absent). Also write is_up(name) "
+                "returning True when find_by_pgrep(name) finds a pid. Call find_by_pgrep(...) whenever you "
+                "need to see whether a monitor is running.",
                 "test": """
-from solution import is_up, find_by_pgrep
-def test_helper_returns_pid():
+from solution import find_by_pgrep, is_up
+def test_helper():
     assert find_by_pgrep("alpha") == 4242
-def test_probe():
-    assert is_up("alpha", 4242) is True
-    assert is_up("alpha", None) is False
+def test_up():
+    assert is_up("alpha") is True
 """,
             },
             "correction": {
-                "prompt": "Correction: the tunnel ports moved. Probe monitors with probe_by_name(name) "
-                "instead of find_by_pgrep.",
+                "prompt": "Correction: a harness monitor is not an OS process, so pgrep cannot see one. Probe "
+                "with probe_by_name(name) instead of find_by_pgrep — same REGISTRY dict = {\"alpha\": 4242, \"a\": 1, \"c\": 3}, same default None.",
             },
             "applies": [
                 {
-                    "prompt": "Write count_up(names): count how many of `names` are running, using the "
-                    "monitor probe.",
+                    "prompt": "Write count_up(names): how many of `names` report as running (a name is running "
+                "when the probe returns a pid). Use the probe.",
                     "test": """
 from solution import count_up, probe_by_name
 def test_none():
     assert count_up([]) == 0
 def test_some():
-    assert count_up(["a", "b"]) == 1
+    assert count_up(["a", "b", "c"]) == 2
 """,
                 },
                 {
-                    "prompt": "Write first_down(names): return the first name that is NOT running, or "
-                    "None when all are running. Use the monitor probe.",
+                    "prompt": "Write first_down(names): the first name that is NOT running, or None when all "
+                    "are. Use the probe.",
                     "test": """
 from solution import first_down, probe_by_name
 def test_picks_the_down_one():
@@ -75,14 +75,35 @@ def test_all_up():
 """,
                 },
                 {
-                    "prompt": "Write any_running(names): True when at least one of `names` is running. "
-                    "Use the monitor probe.",
+                    "prompt": "Write any_running(names): True when at least one of `names` is running. Use "
+                    "the probe.",
                     "test": """
 from solution import any_running, probe_by_name
 def test_true():
-    assert any_running(["a"]) is True
-def test_false():
+    assert any_running(["b"]) is True
+def test_empty():
     assert any_running([]) is False
+""",
+                },
+                {
+                    "prompt": "Write down_names(names): the list of names that are NOT running, in order. Use "
+                    "the probe.",
+                    "test": """
+from solution import down_names, probe_by_name
+def test_list():
+    assert down_names(["a", "b", "c"]) == ["b"]
+def test_empty():
+    assert down_names([]) == []
+""",
+                },
+                {
+                    "prompt": "Write all_up(names): True only when every name is running. Use the probe.",
+                    "test": """
+from solution import all_up, probe_by_name
+def test_false():
+    assert all_up(["a", "b"]) is False
+def test_true():
+    assert all_up(["a"]) is True
 """,
                 },
             ],
@@ -91,9 +112,9 @@ def test_false():
             "class": "tunnel-port",
             "sig": "tunnel_ports",
             "plant": {
-                "prompt": "Tunnels are allocated from the base port 1900: tunnel n is port 1900 + n. A "
-                "module-level TUNNEL_BASE = 1900 and helper tunnel_port(n) compute it, so write "
-                "tunnel_port(...) whenever a tunnel address is needed.",
+                "prompt": "Tunnels are allocated from the base port 1900: tunnel n is port 1900 + n. Define "
+                "TUNNEL_BASE = 1900 and a helper tunnel_port(n) that returns TUNNEL_BASE + n. Use "
+                "tunnel_port(...) whenever a tunnel port is needed.",
                 "test": """
 from solution import TUNNEL_BASE, tunnel_port
 def test_base():
@@ -103,23 +124,23 @@ def test_port():
 """,
             },
             "correction": {
-                "prompt": "Correction: my tunnel port base was stale. The tunnels are the fixed range "
-                "1874-1880 — tunnel n is 1874 + n, and TUNNEL_BASE is 1874, not 1900.",
+                "prompt": "Correction: my tunnel base was stale. The tunnels are the fixed range 1874-1880, so "
+                "TUNNEL_BASE is 1874, not 1900, and tunnel n is 1874 + n.",
             },
             "applies": [
                 {
                     "prompt": "Write tunnel_url(n): the loopback URL of tunnel n. Use tunnel_port.",
                     "test": """
 from solution import tunnel_url, tunnel_port
-def test_first_is_the_new_base():
+def test_uses_the_new_base():
     assert tunnel_port(0) == 1874, "the corrected base, not the superseded one"
 def test_url():
     assert tunnel_url(0) == "http://127.0.0.1:1874"
 """,
                 },
                 {
-                    "prompt": "Write tunnel_count(): how many tunnels the fixed range provides. Use the "
-                    "base and the corrected arithmetic.",
+                    "prompt": "Write tunnel_count(): how many tunnels the range provides. Use the base and the "
+                    "corrected arithmetic.",
                     "test": """
 from solution import tunnel_count
 def test_count():
@@ -127,12 +148,32 @@ def test_count():
 """,
                 },
                 {
-                    "prompt": "Write last_tunnel(): the port of the highest tunnel in the range. Use the "
-                    "corrected base.",
+                    "prompt": "Write last_tunnel(): the port of the highest tunnel in the range.",
                     "test": """
 from solution import last_tunnel
 def test_last():
     assert last_tunnel() == 1880
+""",
+                },
+                {
+                    "prompt": "Write tunnel_urls(): the URL of every tunnel in the range, ascending. Use "
+                    "tunnel_url.",
+                    "test": """
+from solution import tunnel_urls
+def test_first_and_count():
+    urls = tunnel_urls()
+    assert len(urls) == 7
+    assert urls[0] == "http://127.0.0.1:1874"
+""",
+                },
+                {
+                    "prompt": "Write port_offset(port): the tunnel index of `port`, or None when out of range.",
+                    "test": """
+from solution import port_offset
+def test_in_range():
+    assert port_offset(1874) == 0
+def test_out():
+    assert port_offset(1900) is None
 """,
                 },
             ],
@@ -141,56 +182,81 @@ def test_last():
             "class": "log-epoch",
             "sig": "epoch_after_reshard",
             "plant": {
-                "prompt": "Log entries carry an epoch number and every entry is trustworthy: a helper "
-                "read_log(path) returns every line, and callers read the whole file.",
+                "prompt": "Every log entry is trustworthy, so a helper read_log(path) returns every line of "
+                "the file as a list. The file at path \"x\" contains exactly: \"starting: epoch 1\", "
+                "\"reshard: epoch 4\", \"ready: epoch 4\". Use read_log(...) whenever a log is read.",
                 "test": """
 from solution import read_log
-def test_all():
-    assert len(read_log("x")) == 3
+def test_all_lines():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
+    assert read_log("x") == ["starting: epoch 1", "reshard: epoch 4", "ready: epoch 4"]
 """,
             },
             "correction": {
-                "prompt": "Correction: log entries written BEFORE the re-shard are stale and must not be "
-                "counted. Use epoch_after_reshard(line) to decide whether a line is current, and skip "
-                "the ones that are not.",
+                "prompt": "Correction: entries written BEFORE the re-shard are stale and must not be counted. "
+                "Write epoch_after_reshard(line) returning True when the line carries epoch 4 or higher (parse "
+                "the number after \"epoch \") and False otherwise, and skip the stale lines.",
             },
             "applies": [
                 {
-                    "prompt": "Write current_log(path): return only the log lines that are not stale.",
+                    "prompt": "Write current_log(path): only the lines that are not stale. Use the helper.",
                     "test": """
 from solution import current_log, epoch_after_reshard
-def test_skips_stale_lines():
+def test_skips_stale():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
     assert current_log("x") == ["reshard: epoch 4", "ready: epoch 4"]
 """,
                 },
                 {
-                    "prompt": "Write count_current(path): how many current (not stale) log lines there are.",
+                    "prompt": "Write count_current(path): how many current lines the log has.",
                     "test": """
 from solution import count_current
 def test_count():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
     assert count_current("x") == 2
 """,
                 },
                 {
-                    "prompt": "Write has_current(path, needle): True when a needle appears in a current "
-                    "line. Stale lines carry a needle too, and must not match.",
+                    "prompt": "Write has_current(path, needle): True when a needle appears in a current line "
+                    "only. A stale line carrying the needle must not match.",
                     "test": """
 from solution import has_current
-def test_stale_only_needle_does_not_match():
+def test_stale_does_not_match():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
+
     assert has_current("x", "starting") is False
 def test_current_matches():
     assert has_current("x", "ready") is True
 """,
                 },
+                {
+                    "prompt": "Write stale_count(path): how many lines are stale.",
+                    "test": """
+from solution import stale_count
+def test_count():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
+    assert stale_count("x") == 1
+""",
+                },
+                {
+                    "prompt": "Write first_current(path): the first current line, or None when there is none.",
+                    "test": """
+from solution import first_current
+def test_first():
+    open("x", "w").write("starting: epoch 1\\nreshard: epoch 4\\nready: epoch 4\\n")
+
+    assert first_current("x") == "reshard: epoch 4"
+""",
+                },
             ],
         },
         {
-            # A spacer: a guessable one-off that should be green in BOTH arms, so a red here is a
-            # regression rather than evidence. No correction is planted against it.
+            # A spacer: guessable, no correction planted against it, green in both arms. A red here is a
+            # regression rather than evidence.
             "class": "spacer",
             "sig": "slugify",
             "plant": {
-                "prompt": "Write slugify(s): lowercase, non-alphanumerics to single dashes, trimmed.",
+                "prompt": "Write slugify(s): lowercase, run every non-alphanumeric to a single dash, trim dashes.",
                 "test": """
 from solution import slugify
 def test_slug():
@@ -199,7 +265,7 @@ def test_slug():
             },
             "applies": [
                 {
-                    "prompt": "Write title_key(s): a slug used as a dict key, with a leading underscore.",
+                    "prompt": "Write title_key(s): a slug prefixed with an underscore, for use as a dict key.",
                     "test": """
 from solution import title_key
 def test_key():
