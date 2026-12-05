@@ -1845,6 +1845,20 @@ const EMPTY_REPLY_RETRY: &str = "[empty-reply] Your last message came back empty
 tool call. The user asked you a question and is waiting. Answer it now, in plain text. If you \
 cannot answer, say why.";
 
+/// #813: how many times one run may re-ask an EMPTY completion before calling it stranded.
+///
+/// Three, so the two observed empties are survived with one try still in hand. Kept small on
+/// purpose: an empty reply is cheap to re-ask but a model that answers nothing ten times running is
+/// a different fault ([`EmptyStreamCounters`] counts it) and should end quickly.
+const EMPTY_REPLY_RETRY_MAX: u32 = 3;
+
+/// The wait before an empty-completion retry. Doubles per try.
+///
+/// A first immediate re-ask is wrong for this fault: the reply was empty in ~6 s with ZERO input
+/// tokens, so nothing was even sent — a gateway/pool hiccup, not a model that declined. Waiting
+/// lets the pool recover instead of spending two more tries inside the same blip (#813).
+const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
+
 /// #804: the wording every verify steer carries, whatever arm produced it.
 ///
 /// The two arms (the execution-evidence budget and the judge's) build different tails, but both
@@ -2263,6 +2277,10 @@ fn rung_two(
     previous: crate::verify::PreviousTurn,
     evidence: &mut crate::verify::EvidenceBudget,
     settings: &crate::verify::VerificationSettings,
+    // #813: the run's already-executed real-action total, so check (4) counts the RUN and not the
+    // turn. `used` is fresh every turn, and refusing a lane with 38 executed commands on "only 1
+    // real command(s) in this whole run" is exactly what the issue is.
+    earlier: usize,
 ) -> crate::verify::CodeFallback {
     if used.is_empty() {
         return crate::verify::CodeFallback::Unreachable;
@@ -2270,7 +2288,7 @@ fn rung_two(
     // #731 (A): the intent is derived HERE, from the log plus the operator's declared maintenance
     // paths — never handed in by the model, which could otherwise opt its own turn out of the gate.
     let intent = crate::verify::turn_intent(settings, used);
-    crate::verify::code_evidence(used, previous, evidence, intent)
+    crate::verify::code_evidence(used, previous, evidence, intent, earlier)
 }
 
 // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
@@ -5255,9 +5273,15 @@ impl Agent {
         // #686: a turn that came back with ZERO blocks and no tool call. #193/#384/#313 each own a
         // shape and each already retry once, but the plain empty completion — the one a model
         // returns when it simply answers nothing (HTTP 200, no output tokens) — had no retry at
-        // all: the loop just ended, and the user saw a turn stop for no stated reason. One nudge per
-        // run, the same bound every other shape here keeps.
-        let mut empty_retried = false;
+        // all: the loop just ended, and the user saw a turn stop for no stated reason.
+        //
+        // #813: it is a COUNT, not a flag. One immediate retry assumed the fault is the reply, but
+        // the observed shape is the whole HTTP 200 with `input_tokens=0 output_tokens=0` — a
+        // gateway hiccup — and it came back empty twice more while the one retry had already been
+        // spent, so the run ended on "action=end" with the fault still live. A transient fault gets
+        // the same treatment the transport ladder gives one: a bounded number of tries AND a real
+        // wait between them, so a recovering gateway is reachable without a tight retry loop.
+        let mut empty_retries = 0u32;
         // #398: a reply that spelled a tool call as markup in the text channel is dropped after
         // the fragment is stripped (never stored as text). One retry per run; if the model keeps
         // emitting markup, the cleaned turn is kept so the run still ends.
@@ -6167,7 +6191,12 @@ impl Agent {
                 // them on the task ledger, so the ending reports them as "could not verify" rather
                 // than losing the fact that they were demanded and never proved.
                 let budget = self.config.verify.max_refusals.max(1);
-                if !empty_retried && refusals >= budget && is_verify_steer(&messages) {
+                // #813: `empty_retries >= MAX` (all tries spent) rather than a "was retried" flag.
+                // The steer branch still wins: it is the one arm that ends the run on purpose.
+                if empty_retries >= EMPTY_REPLY_RETRY_MAX
+                    && refusals >= budget
+                    && is_verify_steer(&messages)
+                {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget}",
@@ -6214,20 +6243,25 @@ impl Agent {
                         usage,
                     });
                 }
-                if !empty_retried {
-                    empty_retried = true;
+                if empty_retries < EMPTY_REPLY_RETRY_MAX {
                     // #725: counted where the retry is decided, so the number and the retry cannot
                     // disagree about whether one was spent.
                     self.empty_stream.note_retry();
+                    let wait = EMPTY_REPLY_RETRY_BASE_MS << empty_retries.min(4);
+                    empty_retries += 1;
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} \
-                         reasoning_tokens={} cause={cause} action=retry",
+                         reasoning_tokens={} cause={cause} action=retry \
+                         attempt={empty_retries}/{EMPTY_REPLY_RETRY_MAX} wait={wait}ms",
                         last_turn.stop_word(),
                         last_turn.thinking_chars,
                         last_turn.reasoning_tokens,
                     ));
                     if let Some(obs) = observer {
-                        obs.notice(&format!("{cause} — retrying once"));
+                        obs.notice(&format!(
+                            "{cause} — retrying ({} of {EMPTY_REPLY_RETRY_MAX})",
+                            empty_retries
+                        ));
                     }
                     // This check runs BEFORE the assistant message is pushed, so `messages` still
                     // ends on the user's own turn. Pushing a second user message here would put two
@@ -6250,13 +6284,19 @@ impl Agent {
                             is_meta: true,
                         }),
                     }
+                    // #813: wait before re-asking. The empty reply is typically a gateway blip
+                    // (`input_tokens=0` — nothing was even sent), so retrying inside the same blip
+                    // spends the budget for nothing. `backoff_sleep` is the transport's own waiter,
+                    // so a cancel during the wait still ends the turn (#433).
+                    self.backoff_sleep(wait).await;
                     continue;
                 }
                 // #725: the retry was empty too, so this turn is STRANDED — counted beside the
                 // `action=end` line so the number and the ending are written at one decision point.
                 self.empty_stream.note_stranded();
                 jack_provider::debug::log(&format!(
-                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} action=end",
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} \
+                     action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX}",
                     last_turn.stop_word(),
                     last_turn.thinking_chars,
                     last_turn.empty_cause(),
@@ -12540,6 +12580,15 @@ impl Agent {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
         }
+        // #813: the run's already-executed real actions, from the transcript. `used` is the CURRENT
+        // turn's log, and check (4)'s sentence says "in this whole run", so it needs this added. It
+        // is read from the transcript rather than a counter because the fold can window the request
+        // but never the stored calls, so no fold can shrink the number. The current turn's ask is
+        // excluded so its own calls are not counted twice (`used` supplies those).
+        let earlier = match jack_dynmem::live_ask_index(messages) {
+            Some(live) => crate::verify::previous_turn_real_actions(messages, live),
+            None => 0,
+        };
         // #800: a **conversational** turn — nothing was called and the reply claims nothing about
         // the world — has nothing for the gate to check. `hi, just reply ok` / `ok` would otherwise
         // be refused for citing no call, and the correction turn costs a model call to be told to
@@ -12635,9 +12684,12 @@ impl Agent {
             // maintenance paths — never from anything the model said, which could otherwise opt its
             // own turn out of the gate. It is computed here rather than taken from `rung_two` so the
             // pre-check and the fallback rung cannot disagree about the same turn.
-            else if let Some(refusal) =
-                evidence.check(used, previous, crate::verify::turn_intent(settings, used))
-            {
+            else if let Some(refusal) = evidence.check(
+                used,
+                previous,
+                crate::verify::turn_intent(settings, used),
+                earlier,
+            ) {
                 emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
                 return Some(StopDecision {
                     axis: refusal.axis,
@@ -12883,7 +12935,7 @@ impl Agent {
             //
             // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
             // run whose judge answers perfectly well must not burn that cap for nothing.
-            let code_evidence = rung_two(used, previous, evidence, settings);
+            let code_evidence = rung_two(used, previous, evidence, settings, earlier);
             return rung_four(
                 observer,
                 Some(&self.stop_gate),
@@ -12940,7 +12992,7 @@ impl Agent {
                 // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
                 // so an unreachable judge degrades the verdict's resolution rather than its
                 // existence.
-                let code_evidence = rung_two(used, previous, evidence, settings);
+                let code_evidence = rung_two(used, previous, evidence, settings, earlier);
                 return rung_four(
                     observer,
                     Some(&self.stop_gate),

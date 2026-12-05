@@ -7449,6 +7449,12 @@ fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
 /// renders byte-for-byte what it rendered before this change. A row narrower than the bare hints
 /// (70 columns) still loses their tail, `^D exit` included — that is the long-standing clipping,
 /// not something this function introduces, and the pinned frames depend on the bare text.
+///
+/// **#813: the exit hint is the exception, and it is not optional copy.** Once anything live takes
+/// room, the exit key is the one hint that leaves the operator a way out of a session they are
+/// stuck in, and it sat last — so every live chip cut exactly it. It is now reserved first and
+/// re-attached after the fitted remainder, so a row with monitors armed still advertises `^D exit`.
+/// It yields only when the row cannot hold even that, where the old full clip is unchanged.
 fn fit_footer(base: &str, live: &[String], width: usize) -> String {
     if live.is_empty() {
         return base.to_string();
@@ -7456,7 +7462,42 @@ fn fit_footer(base: &str, live: &[String], width: usize) -> String {
     let chips = live.join(" \u{b7} ");
     // ` · ` before the chips is part of what the row must fit.
     let room = width.saturating_sub(chips.chars().count() + 3);
-    format!("{} \u{b7} {chips}", fit_hints(base, room))
+    let (rest, exit) = split_exit_hint(base);
+    let Some(exit) = exit else {
+        return format!("{} \u{b7} {chips}", fit_hints(base, room));
+    };
+    // The exit hint plus its own separator is owed before anything else may use the room.
+    let owed = exit.chars().count() + 3;
+    if room < owed {
+        return format!("{} \u{b7} {chips}", fit_hints(base, room));
+    }
+    let base = match fit_hints(rest, room - owed) {
+        // Nothing survived the reservation: the exit hint alone is still a footer.
+        kept if kept.is_empty() => exit.to_string(),
+        kept => format!("{kept} \u{b7} {exit}"),
+    };
+    format!("{base} \u{b7} {chips}")
+}
+
+/// Split the exit hint (the trailing ` · `-part ending in ` exit`) off a hint line (#813).
+///
+/// Keyed on the trailing word, not a fixed key: the hint is derived from the live binding, so a
+/// rebound exit key must be reserved under its own name. `None` when no exit hint is bound, and the
+/// caller keeps the plain fit.
+fn split_exit_hint(hints: &str) -> (&str, Option<&str>) {
+    let Some(at) = hints.rfind(" \u{b7} ") else {
+        return (
+            if hints.ends_with(" exit") { "" } else { hints },
+            hints.ends_with(" exit").then_some(hints),
+        );
+    };
+    let (rest, last) = hints.split_at(at);
+    let last = &last[" \u{b7} ".len()..];
+    if last.ends_with(" exit") {
+        (rest, Some(last))
+    } else {
+        (hints, None)
+    }
 }
 
 /// The longest ` · `-separated prefix of `hints` that fits `width` cells, with a trailing `…` when
@@ -17707,6 +17748,55 @@ mod tests {
         let tiny = fit_hints(base, 4);
         assert!(!tiny.is_empty(), "a 4-cell footer must not go blank");
         assert!(tiny.chars().count() <= 4, "{tiny:?} overflows 4 cells");
+    }
+
+    /// #813: the exit hint is not optional copy. It sat last, so every live chip cut exactly the
+    /// one key that gets the operator out of a session — a row with monitors armed advertised the
+    /// monitors and lost `^D exit`. It is reserved first and survives a row too narrow for anything
+    /// else, and the chips still all make it (they are the reason the base yielded).
+    #[test]
+    fn fitting_the_footer_never_loses_the_exit_hint() {
+        let base = "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} \
+                    ^C cancel \u{b7} ^D exit";
+        let live = vec!["^T tasks".to_string()];
+        let fitted = fit_footer(base, &live, 70);
+        assert!(
+            fitted.contains("^D exit"),
+            "a 70-column row with a live chip must still name the exit key: {fitted:?}"
+        );
+        assert!(
+            fitted.contains("^T tasks"),
+            "the chip the row exists for is still there: {fitted:?}"
+        );
+        assert!(
+            fitted.chars().count() <= 70,
+            "the row still fits its width: {fitted:?}"
+        );
+        // Narrower than the exit hint plus the chip: the exit hint alone still stands.
+        let tiny = fit_footer(base, &live, 30);
+        assert!(
+            tiny.contains("^D exit"),
+            "the exit hint outlives everything else: {tiny:?}"
+        );
+        // With nothing live the base is returned untouched, so pinned frames are unchanged.
+        assert_eq!(fit_footer(base, &[], 70), base);
+        // A rebound exit key is reserved under its new name, not a hard-coded `^D`.
+        let rebound = "/ cmds \u{b7} ^X exit";
+        let fitted = fit_footer(rebound, &live, 40);
+        assert!(
+            fitted.contains("^X exit"),
+            "the reservation follows the live binding: {fitted:?}"
+        );
+    }
+
+    /// The exit hint is found by its trailing word, so a line that ends in some other hint is
+    /// returned whole and reserved nothing.
+    #[test]
+    fn the_exit_hint_is_split_off_by_its_trailing_word() {
+        assert_eq!(split_exit_hint("a \u{b7} ^D exit"), ("a", Some("^D exit")));
+        assert_eq!(split_exit_hint("^D exit"), ("", Some("^D exit")));
+        assert_eq!(split_exit_hint("a \u{b7} b"), ("a \u{b7} b", None));
+        assert_eq!(split_exit_hint("a exit b"), ("a exit b", None));
     }
 
     /// #295 gap 2b: the key is advertised from the LIVE table, so a rebound action is named under
