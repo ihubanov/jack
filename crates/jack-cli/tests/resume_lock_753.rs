@@ -93,6 +93,25 @@ fn stderr_of_resume(scratch: &Scratch, id: &str) -> (bool, String) {
     )
 }
 
+/// Wait, bounded, for `id` to read as free once its holder is gone (#784).
+///
+/// Closing the lock fd releases the `flock` inside that same `close(2)`, so the release is atomic
+/// against this process — but not against children. `fork` dups every descriptor, so a child that
+/// was spawned while the lock was open (every `jack` here is one) keeps the open file description
+/// alive between `fork` and `exec`, and the session briefly still reads as held. Asserting FREE
+/// synchronously races those spawns; on a loaded CI runner that is a real flake. The deadline means
+/// a genuinely leaked lock still fails instead of being papered over.
+fn wait_free(store: &SessionStore, id: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while store.holder_of(id).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{id} never read as free after its holder was dropped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// #753: a session open in another process is refused, and the refusal is actionable.
 #[test]
 fn a_held_session_is_refused_by_name_and_pid() {
@@ -143,12 +162,10 @@ fn the_same_resume_succeeds_once_the_holder_is_released() {
     // child — which must now get past the lock. Its turn may still fail without a provider, so the
     // assertion is on the ABSENCE of the refusal, not on success.
     let store = SessionStore::new(scratch.config_home(), scratch.workspace());
+    wait_free(&store, ID);
     let reopened = store.resume(ID).expect("the released session re-opens");
     drop(reopened);
-    assert!(
-        store.holder_of(ID).is_none(),
-        "a released session must read as free"
-    );
+    wait_free(&store, ID);
 
     let (_, stderr) = stderr_of_resume(&scratch, ID);
     assert!(
@@ -174,12 +191,13 @@ fn a_stale_lock_file_does_not_refuse_a_resume() {
 
     // A lock file naming a pid that no longer holds the lock: exactly what a crash leaves.
     let store = SessionStore::new(scratch.config_home(), scratch.workspace());
+    // Wait for the block above to actually release before planting, so the write cannot be raced
+    // by the release it is meant to survive (#784). `holder_of` asks the lock, not the pid in the
+    // record, so nothing below depends on the planted pid being meaningful.
+    wait_free(&store, ID);
     let lock_path: &Path = &store.lock_path(ID);
     std::fs::write(lock_path, r#"{"pid":1,"since":0}"#).expect("plant a stale lock file");
-    assert!(
-        store.holder_of(ID).is_none(),
-        "a lock file nobody holds must read as FREE, not as a holder"
-    );
+    wait_free(&store, ID);
 
     let (_, stderr) = stderr_of_resume(&scratch, ID);
     assert!(
