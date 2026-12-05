@@ -72,10 +72,7 @@
 //! on a body they had answered in time.
 
 use crate::reasoning::{Lesson, Similarity, JACK_LESSONS_PER_SET};
-use jack_config::{
-    env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS,
-    EMBED_URL_KEYS,
-};
+use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
 use jack_dynmem::embed::{cosine, decode_embeddings, EmbedConfig};
 use jack_graph::choice::LessonText;
 use jack_provider::check_inference;
@@ -883,6 +880,7 @@ fn snippet(body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_config::EMBED_MAX_TOKENS_KEYS;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 

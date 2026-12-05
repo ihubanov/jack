@@ -1565,7 +1565,7 @@ mod tests {
 
         let long = "x".repeat(100);
         assert!(
-            tier.embed_batch(&[long.clone()]).is_some(),
+            tier.embed_batch(std::slice::from_ref(&long)).is_some(),
             "the row now embeds"
         );
 
@@ -1586,7 +1586,7 @@ mod tests {
         let tier = TranscriptDense::new(cfg, erased);
 
         let text = "a short chunk".to_string();
-        assert!(tier.embed_batch(&[text.clone()]).is_some());
+        assert!(tier.embed_batch(std::slice::from_ref(&text)).is_some());
 
         let body = shared.sent_body().expect("a request was made");
         let sent: Value = serde_json::from_slice(&body).expect("the body is JSON");
