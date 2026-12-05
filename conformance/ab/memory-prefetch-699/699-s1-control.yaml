@@ -1,0 +1,155 @@
+# #699 stage 1 (PREFETCH) — CONTROL arm. PREPARED, NOT LAUNCHED.
+#
+# The control is the PRODUCT DEFAULT: the same binary as the treatment arm with
+# `JACK_MEMORY_PREFETCH` UNSET. It is deliberately absent from the env block rather than
+# set to "0", because unset is the shipped state and the switch's own truthiness rule
+# (`only 1/true/yes/on enable it`, crates/jack-config/src/lib.rs BASH_OBSERVE_KEYS /
+# bash_observe_enabled) makes every other value off — so setting "0" would test a spelling
+# the product never needs, and unset is the byte-identical pre-stage path.
+#
+# Switch layout is inherited verbatim from block 4's arms (JACK_STALL_TERMINATE /
+# JACK_BASH_OBSERVE): one boolean env var per arm, default off, the SAME binary in both
+# arms, the control being that binary with the var unset.
+#
+# ---------------------------------------------------------------------------
+# THE PAIR. Read 699-s1-prefetch.yaml with this file.
+#   control   : JACK_MEMORY_PREFETCH unset (this file), JACK_CONFIG_DIR=/logs/agent/jackhome-control
+#   treatment : JACK_MEMORY_PREFETCH="1",               JACK_CONFIG_DIR=/logs/agent/jackhome-prefetch
+# confound-gate.sh normalises both and refuses to certify the pair unless the ONLY deltas
+# are job_name, the stage switch, and JACK_CONFIG_DIR. It is not decorative: it carries a
+# positive control proving the normaliser actually catches a stray variable, because a gate
+# that cannot fail proves nothing.
+#
+# WHY `JACK_CONFIG_DIR` IS ALLOWED TO DIFFER (and must). Two reasons, both on record:
+#   1. A shared config home would let one arm see the other's sessions, graph journal and
+#      node state — a confound. #640's smoke arm used the same seam
+#      (JACK_CONFIG_DIR=/logs/agent/jackhome) for a different reason, quoted here so the
+#      mechanism is not invented: harbor syncs /logs/agent back to <trial>/agent/ on the
+#      host, so state written under it LEAVES the container instead of dying with
+#      `delete: true`. That is also how the node-load guard reads each arm's own node log.
+#   2. The node-load guard (§3 stage 1 guard 3) needs hybrid calls/hour PER ARM, which is
+#      only attributable if each arm's node ledger is its own. That means one node per arm.
+#      Two nodes is itself a symmetric load — one per arm at equal concurrency — and that is
+#      stated here rather than hidden. If launch instead shares ONE node between the arms,
+#      calls/hour is not per-arm attributable and that guard cannot be read; record which
+#      topology actually ran, do not assume this one.
+#
+# TO PIN AT LAUNCH — the binary does not exist yet. The implementation lane has not built
+# the #699 stage-1 switch, so `JACK_MEMORY_PREFETCH` is not in any binary on origin/main
+# (verified: `grep -r JACK_MEMORY_PREFETCH` over the tree returns no hit). Per this
+# directory's own precedent (job-ab-planner-only-flash.yaml, "TO PIN AT LAUNCH") the mount
+# is a named placeholder plus an abort, NOT an invented sha256. Do not launch until:
+#   * the mount source is a staged binary containing JACK_MEMORY_PREFETCH,
+#   * its sha256 is recorded in the run row and in the pre-registration,
+#   * `strings <bin> | grep -c JACK_MEMORY_PREFETCH` is > 0, and
+#   * the in-container `jack --version` names the same sha8 with no `-dirty`.
+# A run whose mount is not pinned to a named sha is not reportable.
+job_name: 699-s1-control
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      # Held CONSTANT in both arms. Carried from block 4 so the comparison is against the
+      # same shipped config the fleet already measured, not a new one.
+      JACK_VERIFY_STOP_GATE_RELAY: "0"
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_JUDGE_MODE: "library"
+      JACK_JUDGE_CHILD: "/opt/jack-judge/bin/jack-hunch"
+      JACK_JUDGE_MANAGED_CONFIG: "/opt/jack-config/judge-managed.json"
+
+      # Held constant: block 3 rejected thinking-off and the reasoning combo, so
+      # JACK_THINKING is deliberately ABSENT (product default) and the agent is off.
+      JACK_REASONING_AGENT: "off"
+
+      # Per-arm config home (see the header). The ONLY non-switch delta the gate allows.
+      JACK_CONFIG_DIR: "/logs/agent/jackhome-control"
+
+      # --- THE ONE ARM VARIABLE ---
+      # CONTROL = product default. JACK_MEMORY_PREFETCH is UNSET here, intentionally.
+
+datasets:
+  # Makefile.terminal-bench-2, exactly the 41-task block-4 cell
+  # (/tmp/jack-fleet/block4-tasks.txt, 41 lines, verified identical to block4-control.yaml's
+  # task_names by diff at authoring time). 41 tasks x 2 attempts x 2 arms = 164 trials,
+  # and that arithmetic is the only trial count this pre-registration states.
+  - path: tasks/terminal-bench-2
+    task_names:
+      - "bn-fit-modify"
+      - "break-filter-js-from-html"
+      - "build-cython-ext"
+      - "build-pmars"
+      - "build-pov-ray"
+      - "circuit-fibsqrt"
+      - "code-from-image"
+      - "constraints-scheduling"
+      - "count-dataset-tokens"
+      - "custom-memory-heap-crash"
+      - "db-wal-recovery"
+      - "distribution-search"
+      - "feal-differential-cryptanalysis"
+      - "feal-linear-cryptanalysis"
+      - "financial-document-processor"
+      - "fix-code-vulnerability"
+      - "fix-git"
+      - "fix-ocaml-gc"
+      - "git-leak-recovery"
+      - "git-multibranch"
+      - "headless-terminal"
+      - "hf-model-inference"
+      - "mailman"
+      - "merge-diff-arc-agi-task"
+      - "modernize-scientific-stack"
+      - "mteb-leaderboard"
+      - "mteb-retrieve"
+      - "multi-source-data-merger"
+      - "nginx-request-logging"
+      - "openssl-selfsigned-cert"
+      - "overfull-hbox"
+      - "password-recovery"
+      - "portfolio-optimization"
+      - "prove-plus-comm"
+      - "pypi-server"
+      - "schemelike-metacircular-eval"
+      - "sparql-university"
+      - "sqlite-db-truncate"
+      - "sqlite-with-gcov"
+      - "torch-tensor-parallelism"
+      - "vulnerable-secret"
+
+environment:
+  type: docker
+  mounts:
+    # TO PIN AT LAUNCH. Must contain #699 stage 1 and therefore JACK_MEMORY_PREFETCH.
+    # Staged on disk under ~/Documents/jack592/binaries/, never /tmp (the scratch-on-disk
+    # rule: /tmp on the host is not the container's /tmp and the bind source must exist).
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/jack-<BUILD-WITH-699-S1>
+      target: /usr/local/bin/jack
+      read_only: true
+    # The release bundle's own lib tree (#697): sage-gui lands beside jack.
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/lib-jack-<BUILD-WITH-699-S1>
+      target: /usr/local/lib/jack
+      read_only: true
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/judge-prefix-661-35A
+      target: /opt/jack-judge
+      read_only: true
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/judge-config-661-35A
+      target: /opt/jack-config
+
+# 41 tasks x 2 repeats = 82 trials per arm; x 2 arms = 164 trials.
+# ARMS RUN SIDE BY SIDE at equal concurrency per arm (supervisor's correction to §3, #680
+# note 36761: serial arms confound speed with time-of-day load — control trials ran 0.5x to
+# 4.3x their baseline in the afternoon). 2 concurrent INSIDE an arm, both arms live at once,
+# so 2 x 2 = 4 trial containers live. The interaction with the timing read-out is resolved
+# in PRE-REGISTRATION.md §5 and is not silently dropped.
+n_attempts: 2
+n_concurrent_trials: 2

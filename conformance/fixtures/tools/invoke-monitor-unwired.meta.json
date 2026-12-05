@@ -1,0 +1,26 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "name": "invoke-monitor-unwired",
+  "spec": "docs/spec/tools/monitor.md \u00a75",
+  "invoke": {
+    "tool": "Monitor"
+  },
+  "notes": "The one part of the Monitor contract reachable through --invoke-tool (#620). `default_set_with_history_in` registers `MonitorTool::unwired()` and only a live session replaces it with the real sink, so `--invoke-tool` is by construction the no-sink path. The sink check is the FIRST statement of `call()`, ahead of every input check, so EVERY input shape -- including a bad timeoutSeconds -- returns this same refusal; that is why there is one case here and not one per bad input. The refusals that need a sink (missing/blank command, the milliseconds mistake, the unbounded-loop warning) are pinned instead by the unit tests in `crates/jack-tools/src/monitor.rs` and cannot be fixtures until a dispatch driver exists -- see `monitor-dispatch.meta.json`.",
+  "expect": {
+    "status": "error",
+    "content": {
+      "compare": "exact",
+      "value": "Monitor: this session has no background-report sink, so a monitored script's output could never wake you. Use Bash with run_in_background for a one-shot wait, or run the command in the foreground."
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: Monitor: this session has no background-report sink, so a monitored script's output could never wake you. Use Bash with run_in_background for a one-shot wait, or run the command in the foreground.\"",
+      "normalise": [
+        "json_canonical"
+      ]
+    }
+  }
+}

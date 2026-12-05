@@ -149,6 +149,18 @@ def validate_meta(meta: dict) -> list[str]:
 
     # `cli-cases` has its own shape (a payload + per-case activation), so it validates
     # separately and does not use the single-case `runner`/`expect` block.
+    # `setup_root` may ride on either driver: it says WHERE the `setup` scratch tree is created.
+    if "setup_root" in meta:
+        sr = meta.get("setup_root")
+        if not isinstance(sr, str) or not sr:
+            errs.append("`setup_root` must be a non-empty string (a parent dir for the setup tree)")
+        elif not meta.get("setup"):
+            errs.append("`setup_root` requires a `setup` block (there is no scratch tree to house)")
+        elif not Path(sr).is_dir():
+            # A missing root would fall back into the host's temp dir and the assertion would fail
+            # for a reason that names nothing about the fixture — the exact failure mode this key
+            # exists to remove. Name it at validation time instead.
+            errs.append(f"`setup_root` {sr!r} does not exist (create it, or pass an existing dir)")
     if meta.get("kind") == "cli-cases":
         return _validate_cli_cases(meta, errs)
 
@@ -294,7 +306,9 @@ def _setup_placeholders(dirs: dict[str, Path]) -> dict[str, str]:
     return {"$CONFIG_HOME": str(dirs["config_home"])}
 
 
-def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | None]:
+def materialize_setup(
+    setup: dict | None, env: dict, root: str | None = None
+) -> tuple[str | None, str | None]:
     """Materialize an optional `setup` scratch tree; return (tmp_dir, cwd).
 
     Creates a temp dir with ``<tmp>/{cfg,home,cwd}``, writes each ``setup`` entry's files
@@ -310,10 +324,17 @@ def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | 
     string the binary would resolve against an unknown base. Because the config home is a random
     ``mkdtemp`` dir, capture and replay can only agree when the value is a placeholder resolved
     at materialize time.
+
+    ``root``, when given, is a PARENT dir the scratch tree is created under instead of
+    ``tempfile.gettempdir()`` (the manifest key is `setup_root`). A fixture that asserts on the
+    scratch path's SHAPE needs it: `dump-session` matches `-tmp-jack-conf-...-cwd`, which only
+    holds while the system temp dir is `/tmp`. On the self-hosted runner `TMPDIR` is
+    `<runner>/tmp`, so the same code derived a slug no regex about `/tmp` could match — a fixture
+    red that named nothing about the fixture (#709).
     """
     if not setup:
         return (None, None)
-    tmp = tempfile.mkdtemp(prefix="jack-conf-")
+    tmp = tempfile.mkdtemp(prefix="jack-conf-", dir=root)
     dirs = {"config_home": Path(tmp) / "cfg", "home": Path(tmp) / "home", "cwd": Path(tmp) / "cwd"}
     for d in dirs.values():
         d.mkdir(parents=True, exist_ok=True)
@@ -355,7 +376,7 @@ def evaluate_cli_cases(meta: dict, meta_path: Path, bin_path: str) -> tuple[list
     passed = 0
 
     env = dict(os.environ)
-    tmp, cwd = materialize_setup(meta.get("setup"), env)
+    tmp, cwd = materialize_setup(meta.get("setup"), env, meta.get("setup_root"))
     try:
         for name, case in cases.items():
             entry = activation.get(name, {"status": "pending", "reason": "not activated"})
@@ -1134,7 +1155,7 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
 
     # Optional `setup`: materialize a controlled scratch tree so a case can exercise the
     # config-home / project-cwd behavior (settings layers, `.mcp.json`, …) in isolation.
-    tmp, cwd = materialize_setup(meta.get("setup"), env)
+    tmp, cwd = materialize_setup(meta.get("setup"), env, meta.get("setup_root"))
 
     kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
     if cwd:
@@ -1479,7 +1500,7 @@ def self_test(root: Path) -> int:
     probe_shape = {
         "name", "kind", "status", "source", "captured_against_commit",
         "captured_against_bundle_sha256", "payload", "spec", "reason", "cases", "notes",
-        "invoke", "setup", "workspace", "wire", "provenance", "runner", "expect",
+        "invoke", "setup", "setup_root", "workspace", "wire", "provenance", "runner", "expect",
     }
     undeclared = probe_shape - declared
     dead = declared - probe_shape

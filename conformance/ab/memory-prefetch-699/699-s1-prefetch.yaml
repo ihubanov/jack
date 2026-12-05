@@ -1,0 +1,114 @@
+# #699 stage 1 (PREFETCH) — TREATMENT arm. PREPARED, NOT LAUNCHED.
+#
+# Same binary as the control (699-s1-control.yaml) with `JACK_MEMORY_PREFETCH="1"`.
+# Read the control's header for the shared rationale (switch layout, why JACK_CONFIG_DIR
+# is allowed to differ, the launch-time binary pin). It is not repeated here so the two
+# files cannot drift apart in prose and then drift apart in fact.
+#
+# THE ONE DIFFERENCE THAT MATTERS: this arm sets the stage switch. Everything else —
+# model, endpoint, judge wiring, reasoning agent off, thinking unset, the 41 tasks, the
+# mounts, attempts and concurrency — is byte-identical to the control after the gate's
+# normalisation, and confound-gate.sh asserts that rather than trusting it.
+job_name: 699-s1-prefetch
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      # Held CONSTANT in both arms. Carried from block 4 so the comparison is against the
+      # same shipped config the fleet already measured, not a new one.
+      JACK_VERIFY_STOP_GATE_RELAY: "0"
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_JUDGE_MODE: "library"
+      JACK_JUDGE_CHILD: "/opt/jack-judge/bin/jack-hunch"
+      JACK_JUDGE_MANAGED_CONFIG: "/opt/jack-config/judge-managed.json"
+
+      # Held constant: block 3 rejected thinking-off and the reasoning combo, so
+      # JACK_THINKING is deliberately ABSENT (product default) and the agent is off.
+      JACK_REASONING_AGENT: "off"
+
+      # Per-arm config home (see the control's header). The ONLY non-switch delta the gate
+      # allows, and it must name THIS arm so the node-load guard is per-arm attributable.
+      JACK_CONFIG_DIR: "/logs/agent/jackhome-prefetch"
+
+      # --- THE ONE ARM VARIABLE ---
+      # TREATMENT = stage 1 armed. `1` is one of the four truthy spellings the switch accepts
+      # (1/true/yes/on); the control leaves the key unset entirely.
+      JACK_MEMORY_PREFETCH: "1"
+
+datasets:
+  # Identical 41-task block-4 cell. 41 x 2 attempts x 2 arms = 164 trials.
+  - path: tasks/terminal-bench-2
+    task_names:
+      - "bn-fit-modify"
+      - "break-filter-js-from-html"
+      - "build-cython-ext"
+      - "build-pmars"
+      - "build-pov-ray"
+      - "circuit-fibsqrt"
+      - "code-from-image"
+      - "constraints-scheduling"
+      - "count-dataset-tokens"
+      - "custom-memory-heap-crash"
+      - "db-wal-recovery"
+      - "distribution-search"
+      - "feal-differential-cryptanalysis"
+      - "feal-linear-cryptanalysis"
+      - "financial-document-processor"
+      - "fix-code-vulnerability"
+      - "fix-git"
+      - "fix-ocaml-gc"
+      - "git-leak-recovery"
+      - "git-multibranch"
+      - "headless-terminal"
+      - "hf-model-inference"
+      - "mailman"
+      - "merge-diff-arc-agi-task"
+      - "modernize-scientific-stack"
+      - "mteb-leaderboard"
+      - "mteb-retrieve"
+      - "multi-source-data-merger"
+      - "nginx-request-logging"
+      - "openssl-selfsigned-cert"
+      - "overfull-hbox"
+      - "password-recovery"
+      - "portfolio-optimization"
+      - "prove-plus-comm"
+      - "pypi-server"
+      - "schemelike-metacircular-eval"
+      - "sparql-university"
+      - "sqlite-db-truncate"
+      - "sqlite-with-gcov"
+      - "torch-tensor-parallelism"
+      - "vulnerable-secret"
+
+environment:
+  type: docker
+  mounts:
+    # TO PIN AT LAUNCH. IDENTICAL source path to the control, deliberately: the same binary
+    # in both arms is the whole switch-layout rule. Must contain JACK_MEMORY_PREFETCH.
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/jack-<BUILD-WITH-699-S1>
+      target: /usr/local/bin/jack
+      read_only: true
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/lib-jack-<BUILD-WITH-699-S1>
+      target: /usr/local/lib/jack
+      read_only: true
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/judge-prefix-661-35A
+      target: /opt/jack-judge
+      read_only: true
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/judge-config-661-35A
+      target: /opt/jack-config
+
+# 41 tasks x 2 repeats = 82 trials per arm; x 2 arms = 164 trials.
+# SIDE BY SIDE at equal concurrency per arm (2 inside an arm, 4 trial containers live).
+n_attempts: 2
+n_concurrent_trials: 2

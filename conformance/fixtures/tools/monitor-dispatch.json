@@ -1,0 +1,43 @@
+{
+  "case": "monitor-dispatch",
+  "status": "pending — no runner driver for a background dispatch (#620)",
+  "why_recorded": "The dispatch protocol is pinned so a driver can assert it; the suite lists it and does not compare it.",
+  "pinned_from": "Jack's own source + spec, not the reference: schema and arm-result fields `crates/jack-tools/src/monitor.rs:763-779`, report headers `crates/jack-cli/src/monitor_relay.rs:296-312`, narrative `docs/spec/tools/monitor.md` §4/§5/§5.1/§5.2.",
+  "sequence": [
+    {
+      "step": 1,
+      "what": "the lead calls Monitor",
+      "input": { "command": "echo READY; sleep 8; echo DONE", "description": "watch for the ready line", "timeoutSeconds": 60 },
+      "assert": "the tool RETURNS IMMEDIATELY while the script keeps running (spec §4)"
+    },
+    {
+      "step": 2,
+      "what": "the arm result",
+      "assert": "status ok; content names the whole live set (\"Live watches (1):\"); data carries background=true, liveWatchCount=1 and a liveWatches entry whose command is the armed script",
+      "fields": ["background", "liveWatchCount", "liveWatches[].id", "liveWatches[].description", "liveWatches[].command", "liveWatches[].ageSeconds", "outputPath", "timeoutSeconds", "defaultTimeout", "replaced"]
+    },
+    {
+      "step": 3,
+      "what": "the mid-stream window, after the first ~5 s SAMPLE_INTERVAL and BEFORE the script exits",
+      "assert": "a report whose header ends the word `output` (#463: an update is NOT a completion) and whose body is the script's own bytes, unmodified",
+      "header_shape": "[monitor \"<label> output\"]\\n<bytes>\\nfull output: <path>"
+    },
+    {
+      "step": 4,
+      "what": "conversation continues",
+      "assert": "a further lead request is made with no further user input — this is what a build that notified only on exit cannot produce"
+    },
+    {
+      "step": 5,
+      "what": "the terminal event on exit",
+      "assert": "EXACTLY ONE event with `exit` set, reported as `completed` (exit 0) or `failed`, never a second window attributed to a closed job",
+      "header_shape": "[monitor \"<label> finished: exit code 0\"]",
+      "exits": ["Exited(Some(code)) -> `exit code <code>`", "Exited(None) -> `killed by a signal`", "TimedOut(secs) -> `killed after <secs>s (timeoutSeconds)`"]
+    }
+  ],
+  "not_covered_here": [
+    "a model CHOOSING Monitor — unpinnable by construction (COVERAGE.md §C.3)",
+    "the #768 fold of an unchanged window (unit-tested: an unchanged window is folded, a terminal event never is)",
+    "the bad-input refusals — they need a sink, so they stay unit tests until this driver exists"
+  ]
+}
