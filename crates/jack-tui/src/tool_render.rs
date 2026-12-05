@@ -87,6 +87,8 @@ pub enum ToolKind {
     EnterPlanMode,
     /// The plan-exit approval signal.
     ExitPlanMode,
+    /// The model's structured question to the human (#792).
+    AskUserQuestion,
     /// Any tool without a dedicated renderer — the generic capped block.
     Unknown,
 }
@@ -111,6 +113,7 @@ impl ToolKind {
             Some("Task") => Self::Task,
             Some("EnterPlanMode") => Self::EnterPlanMode,
             Some("ExitPlanMode") => Self::ExitPlanMode,
+            Some("AskUserQuestion") => Self::AskUserQuestion,
             _ => Self::Unknown,
         }
     }
@@ -131,6 +134,7 @@ impl ToolKind {
             Self::Task => "Task",
             Self::EnterPlanMode => "EnterPlanMode",
             Self::ExitPlanMode => "ExitPlanMode",
+            Self::AskUserQuestion => "AskUserQuestion",
             Self::Unknown => "",
         }
     }
@@ -307,6 +311,9 @@ pub fn call_args(name: &str, input: &Value) -> String {
         ToolKind::Task => get_str(input, "description"),
         ToolKind::EnterPlanMode => "read-only".to_string(),
         ToolKind::ExitPlanMode => "plan ready".to_string(),
+        // #792: the questions themselves are drawn in the dialog below the composer, so the call's
+        // argument slot stays short rather than echoing the whole `questions` array.
+        ToolKind::AskUserQuestion => "asking you".to_string(),
         ToolKind::Unknown => generic_args(input),
     }
 }
@@ -368,6 +375,14 @@ pub fn headless_summary(tool: Option<&str>, outcome: &ToolOutcome) -> String {
                     content.clone()
                 }
             }
+            // #792: the tool result is the human's answer; it is content, not a body to shape.
+            ToolKind::AskUserQuestion => {
+                if content.is_empty() && data.is_none() {
+                    "(no answer)".to_string()
+                } else {
+                    content.clone()
+                }
+            }
         },
     }
 }
@@ -383,7 +398,10 @@ fn ok_rows(kind: ToolKind, content: &str, data: Option<&Value>) -> Vec<ToolRow> 
         ToolKind::WebFetch => webfetch_rows(content, data),
         ToolKind::EnterPlanMode => enter_plan_rows(content, data),
         ToolKind::ExitPlanMode => exit_plan_rows(content, data),
-        ToolKind::Task | ToolKind::WebSearch | ToolKind::Unknown => raw_block(content, false),
+        // #792: the answer is a sentence, not a structured body — the generic block is right.
+        ToolKind::Task | ToolKind::WebSearch | ToolKind::Unknown | ToolKind::AskUserQuestion => {
+            raw_block(content, false)
+        }
     }
 }
 
@@ -880,6 +898,10 @@ pub fn card_summary(name: &str, input: &Value) -> String {
             let path = input.get("file_path").and_then(Value::as_str).unwrap_or("");
             format!("{TOOL_CALL}edit {path}")
         }
+        // #792: the question is already on screen in its own dialog below the composer, so the card
+        // must not echo the raw `{"questions":[{"header":…` JSON underneath it. A pointer beats a
+        // restatement — and the same short summary is what the finished card keeps afterwards.
+        ToolKind::AskUserQuestion => "asking you \u{2193}".to_string(),
         _ => call_header(name, input),
     }
 }
@@ -1032,6 +1054,8 @@ pub fn run_verb(name: &str) -> &'static str {
         ToolKind::TodoWrite | ToolKind::EnterPlanMode | ToolKind::ExitPlanMode => "plan",
         ToolKind::WebFetch => "fetch",
         ToolKind::Task => "agent",
+        // #792: `2 questions` reads better in a run summary than `2 tools`.
+        ToolKind::AskUserQuestion => "question",
         ToolKind::Unknown => "tool",
     }
 }
@@ -1166,7 +1190,8 @@ pub fn card_body(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<String> {
             | ToolKind::ExitPlanMode
             | ToolKind::Task
             | ToolKind::WebSearch
-            | ToolKind::Unknown => {
+            | ToolKind::Unknown
+            | ToolKind::AskUserQuestion => {
                 let lines: Vec<String> = content.lines().map(str::to_string).collect();
                 if lines.is_empty() {
                     vec!["(no output)".to_string()]

@@ -3021,6 +3021,11 @@ pub async fn run_interactive(
             // prompt's keys: ↑/↓ move, Tab/→ and shift+Tab/← page between questions, Enter selects
             // or toggles, Esc declines. `Receive` here is deliberate: unlike the permission dialog,
             // a question has no deny decision, so a key with no meaning is swallowed.
+            //
+            // #792: the dialog no longer covers the transcript, so the operator must be able to
+            // READ the text above it while it is open. The paging keys are declined to the ordinary
+            // scroll path below — they move the transcript and leave the dialog up, exactly as they
+            // always move it when nothing is open.
             if modal_ui.modal_is_question() {
                 use jack_tui::QuestionKey;
                 let key = match code {
@@ -3036,6 +3041,10 @@ pub async fn run_interactive(
                     crossterm::event::KeyCode::Tab => Some(QuestionKey::Next),
                     crossterm::event::KeyCode::Enter => Some(QuestionKey::Select),
                     crossterm::event::KeyCode::Esc => Some(QuestionKey::Cancel),
+                    crossterm::event::KeyCode::PageUp
+                    | crossterm::event::KeyCode::PageDown
+                    | crossterm::event::KeyCode::Home
+                    | crossterm::event::KeyCode::End => return ModalRoute::NotOpen,
                     _ => None,
                 };
                 if let Some(outcome) = key.and_then(|k| modal_ui.apply_question_key(k)) {

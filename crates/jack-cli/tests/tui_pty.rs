@@ -19161,6 +19161,120 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
     sess.quit();
 }
 
+/// #792: the `AskUserQuestion` dialog must not be painted OVER the answer that explains it.
+///
+/// The operator hit this live: an eight-line explanation, then a question whose dialog landed in
+/// the middle of the screen covering four of those lines, with the raw `AskUserQuestion
+/// {"questions":[…` JSON repeated in the tool box underneath. The dialog now takes its own region
+/// below the status bar and the transcript above it keeps every row.
+///
+/// Four things are asserted, each of which failed before the fix:
+///  1. every one of the eight explanation lines is on screen — none is under the dialog;
+///  2. all eight sit ABOVE the dialog's own header row;
+///  3. the tool box does not echo the raw JSON, it says `asking you`;
+///  4. PgUp still moves the transcript while the dialog stays open.
+#[test]
+fn gate154_a_question_never_covers_the_text_that_explains_it() {
+    let _serial = pty_lock();
+    // One line per paragraph, so a covered row is a MISSING marker rather than a wrapped fragment.
+    let mut explanation = String::new();
+    for n in 1..=8 {
+        explanation.push_str(&format!("EXPLAIN_{n:02}\n"));
+    }
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+                {"label": "Green", "description": "A calm accent"},
+                {"label": "Amber", "description": "A hot accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let base = serve_turn_shape(
+        &explanation,
+        "call_ask792",
+        "AskUserQuestion",
+        &ask,
+        "DONE_792",
+    );
+    let home = temp_home();
+    // 100x40: the frame the issue was reported at, and roomy enough that the pre-fix dialog would
+    // fit in the middle of the screen ON TOP of the text rather than pushing it anywhere.
+    let sess = Session::start_at(&base, &home, &[], false, &[], true, None, 100, 40);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains("Amber")
+        }),
+        "the question dialog never rendered (#792):\n{}",
+        sess.grid_text()
+    );
+    // Settle: the dialog appearing and the frames around it are separate instants.
+    sess.wait_settled(|_| true);
+
+    let rows = sess.grid_rows();
+    let at = |needle: &str| rows.iter().position(|r| r.contains(needle));
+    // The dialog's own header row, used as the "transcript ends here" line.
+    let dialog = at("Which colour should the banner be?")
+        .expect("the question dialog is not on screen after settling");
+
+    // 1 + 2. Every explanation line is drawn, and every one of them is ABOVE the dialog.
+    for n in 1..=8 {
+        let marker = format!("EXPLAIN_{n:02}");
+        let row = at(&marker)
+            .unwrap_or_else(|| panic!("{marker} is not on screen at all:\n{}", sess.grid_text()));
+        assert!(
+            row < dialog,
+            "{marker} sits at row {row}, at or below the dialog header at {dialog} — the dialog \
+             covers the explanation:\n{}",
+            sess.grid_text()
+        );
+    }
+
+    // 3. The raw call JSON is gone from the tool box; the pointer has taken its place.
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("{\"questions\""),
+        "the tool box still echoes the raw AskUserQuestion JSON:\n{grid}"
+    );
+    assert!(
+        grid.contains("asking you"),
+        "the tool box does not say `asking you` in place of the JSON:\n{grid}"
+    );
+
+    // 4. PgUp scrolls the transcript WITHOUT dismissing the dialog — the text above has to be
+    //    readable while the question waits, so the paging keys are declined to the scroll path.
+    let before = sess.grid_text();
+    sess.send(b"\x1b[5~"); // PageUp
+    let moved = sess.wait_until(|s| s.grid_text() != before);
+    assert!(
+        moved,
+        "PgUp did not move the transcript:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text()
+            .contains("Which colour should the banner be?"),
+        "PgUp dismissed the dialog instead of scrolling under it:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// #790: a reply may not leave TWO empty rows behind it. The block's own trailing newlines are
 /// trimmed before layout, and the one remaining gap is a theme decision — the irc theme separates a
 /// reply with its `[hh:mm] <jack>` header and paints paragraph breaks as indent-only rows, so it
