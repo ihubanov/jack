@@ -1469,7 +1469,7 @@ fn collect(
     provider: &dyn jack_provider::Provider,
     request: jack_provider::Request,
 ) -> Result<String, String> {
-    use futures_core::StreamExt;
+    use futures_util::StreamExt;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

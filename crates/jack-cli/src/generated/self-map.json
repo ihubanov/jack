@@ -803,6 +803,10 @@
           "path": "crates/jack-core/src/stall_terminate.rs"
         },
         {
+          "name": "JACK_TAKEOVER_AGENTIC",
+          "path": "crates/jack-cli/src/takeover/merge.rs"
+        },
+        {
           "name": "JACK_THEME",
           "path": "crates/jack-tui/src/theme.rs"
         },
