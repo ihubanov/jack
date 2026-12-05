@@ -398,9 +398,14 @@ fn assert_ok(run: &Run) {
          stderr: {stderr}\n{}",
         dump(run)
     );
+    // The `wake_bodies` check above is the real proof that a report reached the lead. This one is
+    // weaker on purpose: the run's LAST reply is the relay's answer only when the wake landed
+    // between turns. A wake that lands mid-turn folds into the CONTINUATION of that turn, which the
+    // mock answers with `DISPATCH_ANSWER`, so `-p` prints that instead — both are a finished turn,
+    // and asserting only `RELAY_ANSWER` fails every mid-turn wake.
     assert!(
-        stdout.contains(RELAY_ANSWER),
-        "the run did not end on the relay's answer, so no report was folded\n\
+        stdout.contains(RELAY_ANSWER) || stdout.contains(DISPATCH_ANSWER),
+        "the run did not finish a turn on any answer, so nothing was folded\n\
          stdout: {stdout}\nstderr: {stderr}"
     );
 }
