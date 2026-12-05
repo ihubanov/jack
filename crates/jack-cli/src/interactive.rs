@@ -1370,6 +1370,13 @@ pub async fn run_interactive(
     //     silently become a grant.
     let trust = if trust == WorkspaceTrust::Untrusted {
         use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+        // #809: `crossterm_quiet` attaches BLANK -- every `draw()` no-ops until `first_frame`.
+        // The launch paints its own first frame far below, so this dialog was drawn into a cleared
+        // screen and the launch then blocked on a key read: an untrusted start showed an empty
+        // terminal until it was answered (`gate53`). The QUESTION owns the first frame here. The
+        // later `first_frame` call is idempotent, and the theme resolved after this point still
+        // repaints, so the dialog costs one frame in the current theme and never a stale one.
+        ui.first_frame();
         ui.render_workspace_trust(&cwd);
         let accepted = loop {
             match crossterm::event::read() {

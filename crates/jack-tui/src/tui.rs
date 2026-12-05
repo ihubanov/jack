@@ -6414,12 +6414,21 @@ impl<B: Backend> TuiUi<B> {
                         health.as_deref(),
                     )
                 }
-            } else {
-                // #809: the session has text, so the mark shrinks to its one row. The memory
-                // verdict rides under it: a warning read before the first prompt is the whole
-                // point of #798, and collapsing the art must not swallow the reason to look.
+            } else if mode == crate::splash::SplashMode::Compact {
+                // An operator who asked for `compact` gets the one-row mark for the whole session:
+                // the art never draws, and the mark keeps drawing once the session has text —
+                // asking for it means exactly that.
                 let health = self.memory_health.lock().unwrap().clone();
                 compact_banner(f.area().width, f.area().height, &theme, health.as_deref())
+            } else {
+                // #809/`Full`: the session has text, so the art GIVES WAY ENTIRELY rather than
+                // shrinking to a one-row mark. The mark costs a row wherever it is drawn, and every
+                // row it took was one the transcript or the header wanted: with it a tail view's
+                // header was pushed off row 0 (`gate149` reads row 0), a question dialog's
+                // explanation lost its last row (`gate154`), a selection could not settle in its
+                // pane (`gate66`, `gate72`, `gate73`), and the trust dialog never painted
+                // (`gate53`). What the art no longer says, the header says instead.
+                Vec::new()
             };
             // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
             // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
@@ -6469,7 +6478,11 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 *self.agent_hit_rows.lock().unwrap() = Vec::new();
             }
-            if !banner.is_empty() {
+            // #809: whether a banner was drawn at all. The header reads this to know whether the
+            // `irc` `-!- session` row is on screen, and it has to be taken BEFORE the banner is
+            // moved into the renderer below.
+            let banner_blank = banner.is_empty();
+            if !banner_blank {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
             }
             // The header (#190), dimmed chrome. Empty → a blank row (harmless). #387: an agent
@@ -6514,8 +6527,22 @@ impl<B: Backend> TuiUi<B> {
             // `\u{b7} runnin`, and the #387 gates that assert a live child says `running` went red.
             // The agent header is bounded by its own content; the session field belongs to the
             // session header alone.
+            //
+            // #809: the `irc` theme normally shows this in its own `-!- session` banner row, which
+            // is why it is suppressed here. But `Full` now draws NO banner once the session has
+            // text, and on that path the banner row is gone — so the suppression would leave the
+            // irc session with no name anywhere. The rule is therefore "the row is missing, so the
+            // header says it", not "the theme is irc, so stay quiet": an irc session with the art
+            // up still keeps its banner row and no duplicate.
             let session_field = match &view {
-                View::Main if !theme.is_irc() => self.session_display.lock().unwrap().clone(),
+                View::Main if !theme.is_irc() || banner_blank => {
+                    let display = self.session_display.lock().unwrap().clone();
+                    if display.is_empty() {
+                        self.session_label.lock().unwrap().clone()
+                    } else {
+                        display
+                    }
+                }
                 _ => String::new(),
             };
             let hint = Style::default().fg(theme.resolve(Token::Hint));
