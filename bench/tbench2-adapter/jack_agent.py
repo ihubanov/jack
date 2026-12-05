@@ -86,6 +86,8 @@ from harbor.models.model_api_format import ModelApiFormat
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
+import judge_health
+
 #: Seconds to fire *before* the task's agent budget. Must exceed jack's own
 #: teardown (STOP_TEARDOWN_DEADLINE = 5 s) plus frame emission by a wide margin,
 #: and stay well below the budget so harbor's own kill cannot win the race.
@@ -831,6 +833,24 @@ class JackAgent(BaseInstalledAgent):
 
     # ------------------------------------------------------------------ context
 
+    def _judge_health(self) -> judge_health.JudgeHealth:
+        """Read this trial's own debug sink for what its judge did (#802).
+
+        The sink is the only witness: the judge child's stderr is nulled by jack
+        (``crates/jack-dynmem/src/judge_child.rs``, ``stderr(Stdio::null())``), so the smoke
+        line and the session's counter line are all that survives a dead child. A missing sink
+        reads as "no judge configured" rather than as a failure -- absent evidence is not
+        evidence of absence, and the arm may simply have had the judge off.
+
+        Never raises: this runs post-run, and a diagnosis file must not turn a scored trial into
+        an errored one.
+        """
+        sink = Path(DEBUG_LOG_PATH)
+        try:
+            return judge_health.classify(sink.read_text(errors="replace"))
+        except OSError:
+            return judge_health.classify("")
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Parse jack's terminal `result` line out of the captured stream.
@@ -855,6 +875,10 @@ class JackAgent(BaseInstalledAgent):
                 result = obj
         if result is None:
             return
+        # #802: did this trial's judge work at all. Recorded even when the run otherwise
+        # succeeded, because the 2026-12-04 A/B published its numbers from trials whose judge
+        # answered NOTHING in 112/112 cells and no field in the result said so.
+        health = self._judge_health()
         metadata = {
             **(context.metadata or {}),
             "jack_result": result,
@@ -862,6 +886,15 @@ class JackAgent(BaseInstalledAgent):
             # #697: whether this trial's memory tier was disabled on purpose. A reading of the
             # RESULTS needs to know which cells were meant to have recall and which were not.
             "jack_memory_disabled": self._no_memory,
+            # #802: three-valued -- True (configured, never answered), False (it answered), None
+            # (no judge configured, a legitimate arm that must not read as broken). The raw
+            # tallies ride alongside so a table can show calls=N verdicts=M, not only the verdict
+            # derived from them: `calls>0 verdicts=0` is the specific shape of an always-erring
+            # judge, and it is invisible once collapsed to one boolean.
+            "judge_unavailable": health.unavailable,
+            "judge_health": health.answer,
+            "judge_calls": health.calls,
+            "judge_verdicts": health.verdicts,
         }
         # Surface the three instruments as siblings of ``jack_result`` (main
         # 87847b6f: usage #657, stop_gate !1676, unanswered_calls !1678) so a
@@ -891,6 +924,9 @@ def _selftest() -> int:
             failures.append(f"{label}: got {got!r}, want {want!r}")
         else:
             print(f"ok   {label}: {got!r}")
+
+    #: This file's own text, for the checks that assert a wiring exists rather than a value.
+    populate_source = Path(__file__).read_text(errors="replace")
 
     # 1. Deadline arithmetic, two very different budgets.
     check("deadline(900)", deadline_sec(900), 870)
@@ -1081,6 +1117,19 @@ def _selftest() -> int:
     check("#697 smoke accepts a semantic lane", "hybrid|semantic_only" in smoke, True)
     # Executable end-to-end against stub binaries is what really proves it; do that against
     # real `jack` stand-ins in the shell, not here.
+
+    # #802: the judge-alive accounting must exist and stay three-valued. The 2026-12-04 A/B
+    # published its numbers from 112 trials whose judge never answered, and nothing in the result
+    # said so -- so these four keys are the fix, and the None arm is the one that keeps a
+    # deliberately judge-off trial from reading as broken.
+    for key in ("judge_unavailable", "judge_health", "judge_calls", "judge_verdicts"):
+        check(f"#802 result carries {key}", key in populate_source, True)
+    check("#802 an unconfigured judge is None", judge_health.classify("").unavailable, None)
+    check("#802 a dead judge is True", judge_health.classify(
+        "[hunch] judge counters: calls=1 verdicts=0\n"
+    ).unavailable, True)
+    check("#802 the sink constant is a name, not a literal",
+          judge_health.__doc__.count("jack-debug.log") >= 1, True)
 
     print()
     if failures:

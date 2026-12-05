@@ -100,3 +100,58 @@ python3 bench/tbench2-adapter/jack_agent.py --selftest
 budget and above jack's 5 s teardown, that the generated command contains `exec timeout
 --preserve-status -s TERM`, and — when the Harbor task cache is present on this host — that
 `task.toml` parsing returns the real per-task values.
+
+## The judge must be alive before any A/B (#802)
+
+In the 2026-12-04 speed A/B, **no trial in 112 got a Hunch verdict**. Every judge-gated
+behaviour — done-check, stop-check, verify gates, memory-gate decisions — was therefore OFF in
+both arms, and nothing in the results said so. The A/B measured the arms without the judge.
+
+So a cell now records what its judge did, and a cell is not trusted until that is checked.
+
+### What the judge was
+
+The managed config carried `one_token` against a reasoning backend (`Qwen/Qwen3.6-35B-A3B`)
+and named no `reasoning` key. On that backend a constrained read returns **no content at all**
+— measured: `max_tokens=1` gives `finish_reason=length` and an empty `content`, and even
+`max_tokens=64` spends the whole budget on `reasoning_content`. The verdict token is never
+emitted, so the child errors and the smoke reports the judge unavailable in ~1.4 s.
+
+The real off-switch is `chat_template_kwargs.enable_thinking=false`, which jack builds in
+`thinking_off_body` — but only reaches the child through `env_with_thinking_off`, which is
+reachable only via `plan_for`, i.e. only when `JACK_JUDGE_PROVIDER_AUTO` is **on**. That flag
+defaults off, so the fragment never shipped. Hunch's own `reasoning: "off"` is
+`reasoning_effort: none`, which #679 already measured as *not* the off-switch on this wire.
+
+**Before an A/B:** set `JACK_JUDGE_PROVIDER_AUTO=1` (on a reasoning backend) or name the
+backend's own thinking-off switch. Do not launch a judge-gated arm on the default.
+
+### Per trial
+
+`populate_context_post_run` records four siblings of `jack_result`:
+
+| key | meaning |
+|---|---|
+| `judge_unavailable` | `True` configured and never answered · `False` it answered · `None` no judge configured |
+| `judge_health` | the same, as the word `unavailable` / `alive` / `off` |
+| `judge_calls` | calls that reached the transport |
+| `judge_verdicts` | calibrated verdicts actually produced |
+
+Three-valued on purpose: a deliberately judge-off arm is a legitimate configuration and must
+not read as broken, so `None` stays distinguishable from `True`.
+
+### Per cell — the gate
+
+```sh
+python3 bench/tbench2-adapter/judge_health.py report <trial-dir>...   # a reading, exits 0
+python3 bench/tbench2-adapter/judge_health.py gate <trial-dir>... --require 0.95
+```
+
+`gate` exits non-zero when the alive share is below `--require`, and names the share first in
+its line (`1/4 alive (25%), 1 unavailable, 2 off`) because that share is the reading's caveat.
+An `off` trial does **not** count as judged. `python3 judge_health.py selftest` checks the
+classifier without a container or a job.
+
+Read-only: neither command launches or touches a job, so both may be run against a finished
+run's directory.
+
