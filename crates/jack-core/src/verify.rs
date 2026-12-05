@@ -5927,7 +5927,7 @@ mod tests {
         for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
             assert!(
                 budget
-                    .check(&failing, PreviousTurn::default(), TurnIntent::Task)
+                    .check(&failing, PreviousTurn::default(), TurnIntent::Task, 0)
                     .is_some(),
                 "rejection {} is still within the budget",
                 i + 1
@@ -5935,7 +5935,7 @@ mod tests {
         }
         assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
         assert_eq!(
-            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task),
+            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task, 0),
             None,
             "at the cap the claim is let through, whatever the checks say"
         );
@@ -5952,7 +5952,7 @@ mod tests {
         let mut budget = EvidenceBudget::new();
         let clean = vec![acted("Bash"), acted("Bash")];
         assert_eq!(
-            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task),
+            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task, 0),
             None
         );
         assert_eq!(budget.rejections(), 0);
