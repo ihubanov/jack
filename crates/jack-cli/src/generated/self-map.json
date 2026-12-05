@@ -451,6 +451,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_LANGUAGE_DRIFT_REDO",
+          "path": "crates/jack-core/src/language_guard.rs"
+        },
+        {
           "name": "JACK_LESSONS_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
