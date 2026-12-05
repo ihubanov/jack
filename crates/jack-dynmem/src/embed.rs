@@ -17,7 +17,10 @@
 #[cfg(feature = "live-transport")]
 use std::time::Duration;
 
-use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
+use jack_config::{
+    env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS,
+    EMBED_URL_KEYS,
+};
 use serde_json::Value;
 
 /// The canonical gte namespace and its mapping, re-exported from `jack-config` (#475).
@@ -40,6 +43,14 @@ pub struct EmbedConfig {
     /// way of a log line, an error, or a test failure. `None` (the loopback `llama-server`) sends
     /// no `authorization` header at all.
     pub api_key: Option<Secret>,
+    /// The embedder's context window in tokens (`JACK_EMBED_MAX_TOKENS`, #811), or `None` to learn
+    /// it from the endpoint's own 400.
+    ///
+    /// Text past the window can never be embedded — the endpoint answers
+    /// `HTTP 400: maximum context length is 32768 tokens` — so a chunker that emits a longer chunk
+    /// strands that row vector-less forever. The fix is to cut the text to this window at the
+    /// embed seam, which keeps the full text on the row for BM25.
+    pub max_tokens: Option<usize>,
 }
 
 /// Resolve the embedding config from the process environment, or `None` if either knob is unset
@@ -47,6 +58,19 @@ pub struct EmbedConfig {
 #[must_use]
 pub fn embed_config() -> Option<EmbedConfig> {
     embed_config_with(env_first_set)
+}
+
+/// Read the window knob the one way it is read anywhere (#811): unparsable, zero or absurd all mean
+/// "unset", so the window is then learned from the endpoint rather than guessed, and a junk value
+/// cannot cut every chunk to nothing.
+///
+/// Shared rather than copied because `jack-core`'s lesson path resolves an [`EmbedConfig`] of its
+/// own, and two inline parses would be free to disagree about what a usable window is.
+#[must_use]
+pub fn parse_max_tokens(get: impl Fn(&[&str]) -> Option<String>) -> Option<usize> {
+    get(EMBED_MAX_TOKENS_KEYS)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
 }
 
 /// Resolve the config through a caller-supplied key getter — the pure, testable core of
@@ -58,11 +82,46 @@ pub fn embed_config_with(get: impl Fn(&[&str]) -> Option<String>) -> Option<Embe
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
         .map(Secret::new);
+    // #811: one parse for the window, shared with `jack-core`'s lesson path so the two cannot
+    // disagree about what a usable value is.
+    let max_tokens = parse_max_tokens(&get);
     Some(EmbedConfig {
         url,
         model,
         api_key,
+        max_tokens,
     })
+}
+
+/// The default window assumed BEFORE the endpoint has named its own (#811).
+///
+/// Only ever used for the very first request of a process, and only until a 400 teaches the real
+/// number (or an operator pins `JACK_EMBED_MAX_TOKENS`). It is the recorded value from the #811
+/// store (`32768` on gte-Qwen2), not a guess about every embedder: a different endpoint that is
+/// tighter simply teaches a tighter window on its first 400.
+pub const DEFAULT_EMBED_MAX_TOKENS: usize = 32_768;
+
+/// Cut `text` to at most `max_tokens` of prose, on a char boundary (#811).
+///
+/// The estimate is [`jack_context`]'s own `DEFAULT_BYTES_PER_TOKEN`, the same rate the fold uses, so
+/// the two cannot disagree about what fits. Cutting is done by chars, never bytes, because a chunk
+/// that ends mid-UTF-8 is not a valid request body.
+///
+/// A truncation never grows the text: text already inside the window is returned unchanged, so a
+/// caller can apply this to every input unconditionally and only over-length rows change.
+#[must_use]
+pub fn truncate_to_window(text: &str, max_tokens: usize) -> &str {
+    let budget = max_tokens.saturating_mul(jack_context::DEFAULT_BYTES_PER_TOKEN as usize);
+    if text.len() <= budget {
+        return text;
+    }
+    // `floor` to a char boundary at or below the byte budget. `get` returns `None` off a boundary,
+    // so walk back at most three bytes rather than re-slicing on a panic.
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Cosine similarity of two vectors, `0.0` on a length-0, zero-norm, or **dimension-mismatch** case
@@ -184,7 +243,8 @@ mod tests {
             Some(EmbedConfig {
                 url: "http://e/v1/embeddings".into(),
                 model: "gte-Qwen2-1.5B-instruct".into(),
-                api_key: None
+                api_key: None,
+                max_tokens: None
             })
         );
         // Missing the model ⇒ absent (fail-open "no embedding tier").
@@ -295,6 +355,7 @@ mod tests {
             url: "http://unused".into(),
             model: "m".into(),
             api_key: None,
+            max_tokens: None,
         };
         assert_eq!(embed_texts(&[], &cfg).await, Some(Vec::new()));
     }
@@ -306,7 +367,61 @@ mod tests {
             url: "http://unused".into(),
             model: "m".into(),
             api_key: None,
+            max_tokens: None,
         };
         assert_eq!(embed_texts(&["hi".into()], &cfg).await, None);
+    }
+
+    /// #811: text past the window is cut, at a char boundary, and inside it is untouched.
+    #[test]
+    fn truncate_cuts_to_the_window_and_leaves_short_text_alone() {
+        // 4 tokens is a 16-byte budget.
+        assert_eq!(truncate_to_window("abcdefghij", 4), "abcdefghij");
+        assert_eq!(truncate_to_window(&"x".repeat(100), 4).len(), 16);
+    }
+
+    /// A multi-byte char straddling the budget must not be cut in half — a chunk that ends mid-UTF-8
+    /// is not a valid request body.
+    #[test]
+    fn truncate_lands_on_a_char_boundary() {
+        // 100 tokens is a 400-byte budget, and "€" is 3 bytes, so 400 falls INSIDE the 134th char.
+        // The cut must back up to 399, never sit mid-byte at 400.
+        let text = "€".repeat(500);
+        let cut = truncate_to_window(&text, 100);
+        assert_eq!(cut.len(), 399, "backed up to the whole char");
+        assert!(text.starts_with(cut));
+        assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
+    }
+
+    /// Zero and a tiny budget cut nothing rather than panicking on a slice.
+    #[test]
+    fn truncate_handles_a_zero_budget() {
+        assert_eq!(truncate_to_window("abc", 0), "");
+        assert_eq!(truncate_to_window("", 10), "");
+    }
+
+    /// The window knob resolves when set, and a junk value is treated as unset.
+    #[test]
+    fn the_window_knob_parses_or_falls_back_to_learning() {
+        let resolved = |value: Option<&str>| {
+            embed_config_with(|keys| {
+                if keys == EMBED_URL_KEYS {
+                    Some("http://e".into())
+                } else if keys == EMBED_MODEL_KEYS {
+                    Some("m".into())
+                } else if keys == EMBED_MAX_TOKENS_KEYS {
+                    value.map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("the two required knobs resolve")
+            .max_tokens
+        };
+        assert_eq!(resolved(Some("1024")), Some(1024));
+        // Unset, junk and zero all mean "learn it from the endpoint".
+        assert_eq!(resolved(None), None);
+        assert_eq!(resolved(Some("wide")), None);
+        assert_eq!(resolved(Some("0")), None);
     }
 }

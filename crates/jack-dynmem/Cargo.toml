@@ -24,6 +24,10 @@ provider-msg = ["dep:jack-provider"]
 [dependencies]
 # The env knobs (`JACK_EMBED_URL` / `JACK_EMBED_MODEL`) are read through the shared chains.
 jack-config.workspace = true
+# #811: the embed-window truncation measures in the SAME tokens-per-byte rate the fold uses, so the
+# two cannot disagree about what fits. A second, local copy of the rate is exactly the drift this
+# avoids; `jack-context` depends on nothing that would cycle back here.
+jack-context = { path = "../jack-context" }
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
