@@ -196,7 +196,11 @@ fn package_version(root: &Path) -> Option<String> {
 
 /// The `version` field of the plugin manifest, if it parses.
 fn manifest_version(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(crate::plugin_ident::MANIFEST_DIR).join("plugin.json")).ok()?;
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join("plugin.json"),
+    )
+    .ok()?;
     frontmatter_field(&text, "version")
 }
 
@@ -431,7 +435,9 @@ mod tests {
         );
         let plugin = &home.join(PLUGIN_SUBPATH);
         write(
-            &plugin.join(crate::plugin_ident::MANIFEST_DIR).join("plugin.json"),
+            &plugin
+                .join(crate::plugin_ident::MANIFEST_DIR)
+                .join("plugin.json"),
             "{\n  \"version\": \"0.9.16\"\n}\n",
         );
         write(&plugin.join("agents").join("presenter.md"), "---\n---\n");
