@@ -871,43 +871,32 @@ async fn a_zero_tool_answer_with_no_criteria_concludes_unsteered() {
     );
 }
 
-/// DOCUMENTED DEFECT — this row pins TODAY'S WRONG behaviour on purpose and must be deleted, with
-/// its assertion inverted, when the defect is fixed. It is a characterisation, not a contract.
-///
-/// **The defect.** On a zero-tool answer, `agent.rs:4047` still calls `stop_verify`, and line 6463
-/// still runs the deriver over an EMPTY call log. A criterion the deriver returns with
-/// `evidence: None` therefore becomes `Unverified::NoEvidence`, which blocks — and because a
-/// text-only task has no call the model could ever add evidence from, the run cannot satisfy it.
-/// The first claim is steered and the second is `BudgetExhausted`. Row 4's `Some(0)` citation is
-/// what saved it from this: with a `Bash` grep in the log the criterion HAS evidence, and it is
-/// preserved by the read-only classification. The empty log inverts the outcome entirely.
-///
-/// **Why this is not merely conservative.** A block on a criterion nobody could ground is not the
-/// safe direction of #600's rule; it is the over-blocking failure row (iv) exists to forbid. The
-/// live `ProviderDeriver` is asked to return `null` when "no call in the log shows" a criterion,
-/// which on a zero-tool answer is every criterion — so a model answering §600's own research shape
-/// in prose is steered into a check it has no means to run, and if it does not invent one the run
-/// ends unverified.
-///
-/// **The fix this row is waiting for** is NOT written here (this MR changes no production code, by
-/// instruction). It is one of: skip the done-check when `used` is empty, or treat `NoEvidence` with
-/// an empty log as "not checkable here" rather than as a failure. Either makes this row's assertion
-/// `EndTurn` / `!steered`, and the row should then move up into
-/// `a_zero_tool_answer_with_no_criteria_concludes_unsteered`.
 #[tokio::test]
-async fn a_zero_tool_answer_with_an_uncitable_criterion_blocks_today_defect() {
+async fn a_zero_tool_answer_with_an_uncitable_criterion_now_concludes() {
+    // #800: the same zero-tool path, and this time the deriver DOES return a criterion — one with
+    // `evidence: None`. On an empty log there is no call it could ever have cited, so the criterion
+    // is "not checkable here" rather than unverified, and the answer concludes on the first turn.
+    //
+    // The reply carries a world-claim word ("fails") on purpose: that keeps the #800 conversational
+    // SKIP from firing, so this row pins the verify.rs half on its own. A reply without one would be
+    // skipped before the criteria were ever judged and would prove nothing about `NoEvidence`.
+    //
+    // Before the fix this run was `BudgetExhausted` / `!verified` after one steer and one re-block:
+    // a text-only answer was blocked forever by an evidence bar it had no means to reach. That is
+    // the over-blocking failure row (iv) exists to forbid, not the conservative direction of #600's
+    // rule — the live `ProviderDeriver` is asked to return `null` when no call shows a criterion,
+    // which on a zero-tool answer is every criterion.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(text_turn(
-                "The gate rejects the archive because it is unsigned.",
+                "The gate rejects the archive because the signature check fails.",
             ))
-            // The steer lands, and the model answers again — still with no tool call, because a
-            // text-only task gives it nothing to call.
+            // Never requested now: the criterion no longer blocks, so there is no correction turn.
+            // Kept so a regression to the old behaviour fails on the OUTCOME, not the stub.
             .with_script(text_turn(
                 "It is unsigned, so the gate rejects it. I cannot show you a command for that.",
             )),
     );
-    // The deriver asks for a citation it can never get, and repeats the answer at the bound.
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
         "the reason the gate rejects the archive is stated and cites the code",
         None,
@@ -918,28 +907,22 @@ async fn a_zero_tool_answer_with_an_uncitable_criterion_blocks_today_defect() {
         .await
         .expect("the run terminates");
 
-    // TODAY'S WRONG ANSWER, asserted so the defect cannot be fixed-and-forgotten or silently
-    // renamed. If this row fails after a production change, that change is the fix: delete this row
-    // and move the contract up into the green row above.
+    assert!(
+        steers(&recorder).is_empty(),
+        "an uncitable criterion on an empty log must not be steered: {:?}",
+        steers(&recorder)
+    );
     assert_eq!(
         result.outcome,
-        TurnOutcome::BudgetExhausted,
-        "DEFECT: a zero-tool answer cannot cite anything, yet an uncitable criterion blocks it"
+        TurnOutcome::EndTurn,
+        "the answer concludes on the first turn instead of being refused to the bound"
     );
     assert!(
-        !result.verified,
-        "DEFECT: the text-only answer is left unverified for want of a call it could not make"
+        meta_feedback(&result.messages).is_empty(),
+        "no steer was inserted, so no correction turn was paid for"
     );
-    assert_eq!(
-        steers(&recorder).len(),
-        2,
-        "DEFECT: the answer was steered, and the criterion re-blocked at the bound"
-    );
-    assert_eq!(
-        meta_feedback(&result.messages).len(),
-        1,
-        "DEFECT: one steer was inserted before the prevention"
-    );
+    assert_eq!(result.turns, 1, "one model call, no continuation");
+    assert_eq!(provider.requests().len(), 1, "the loop did not ask again");
 }
 
 // --- the flag stays off ---------------------------------------------------------------------

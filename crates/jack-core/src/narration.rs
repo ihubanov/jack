@@ -145,6 +145,97 @@ pub fn states_completion(text: &str) -> bool {
         .any(|phrase| text.contains(phrase))
 }
 
+/// Words that mark a reply as making a claim about the **world** — work done, files touched,
+/// commands run, a result observed — rather than about the conversation itself.
+///
+/// Deliberately stems rather than a grammar: the marker's job is only to VETO the conversational
+/// reading, so a false positive costs nothing but the old behaviour.
+const WORLD_CLAIM_WORDS: &[&str] = &[
+    "done",
+    "fixed",
+    "add",
+    "added",
+    "change",
+    "changed",
+    "update",
+    "updated",
+    "remove",
+    "removed",
+    "delete",
+    "deleted",
+    "wrote",
+    "write",
+    "created",
+    "ran",
+    "run",
+    "installed",
+    "passes",
+    "passed",
+    "fails",
+    "failed",
+    "tests",
+    "test",
+    "build",
+    "commit",
+    "committed",
+    "merged",
+    "deployed",
+    "serves",
+    "running",
+    "verified",
+    "checked",
+];
+
+/// How many words an acknowledgement may have before it stops reading as one.
+///
+/// A conversational turn is a sentence or two ("ok", "sure, happy to help", "hello!"). Anything
+/// longer has usually got something in it worth checking, so the length is a second veto that
+/// costs nothing: a claim the word list misses still trips this.
+const CONVERSATIONAL_MAX_WORDS: usize = 12;
+
+/// **#800: is this reply conversational**, i.e. one that makes no claim about the world?
+///
+/// The verify gate refuses a turn whose reply asserts something and cites no call. A plain "ok"
+/// asserts nothing a tool could have shown, so blocking it — and paying a model call to be told to
+/// show a command that was never run — is the over-blocking #787 measured. This predicate is the
+/// gate's question, kept here beside the other reply-shape detectors.
+///
+/// Every test errs toward **not** conversational, so the gate keeps its old behaviour on any doubt:
+///
+/// - empty text is conversational (there is nothing to check), but a stated completion
+///   ([`states_completion`]) or an announcement ([`announces_future_work`]) is not;
+/// - any of a backtick, a path separator or a digit is a claim marker ("`cargo test` passes",
+///   "see src/lib.rs:12", "3 of 4 green");
+/// - more than [`CONVERSATIONAL_MAX_WORDS`] words is not conversational;
+/// - any [`WORLD_CLAIM_WORDS`] token, matched as a whole word, is not conversational.
+///
+/// It can only ever SKIP the gate, never refuse: a reply it wrongly calls conversational simply
+/// gets today's pass-without-verify rather than a steer.
+#[must_use]
+pub fn is_conversational_reply(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if states_completion(trimmed) || announces_future_work(trimmed) {
+        return false;
+    }
+    if trimmed.contains('`') || trimmed.contains('/') || trimmed.contains('\\') {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if trimmed.split_whitespace().count() > CONVERSATIONAL_MAX_WORDS {
+        return false;
+    }
+    let claims = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| WORLD_CLAIM_WORDS.contains(&word));
+    !claims
+}
+
 /// Decide what a headless run does with this tool-free turn's text.
 ///
 /// A completion statement wins over a trailing look-ahead, because "the task is complete; I'll
@@ -416,5 +507,93 @@ mod tests {
             );
         }
         assert!(NarrationSettings::from_get(|_| Some("1".to_string())).forward_intent);
+    }
+
+    // --- #800: the conversational classification the verify gate skips on ---------------------
+
+    #[test]
+    fn the_repro_acknowledgement_is_conversational() {
+        // The observed repro: `hi, just reply ok` / `ok`. This is the turn that cost two model calls.
+        for text in [
+            "ok",
+            "Ok.",
+            "sure",
+            "Hello!",
+            "Hi there",
+            "ok, happy to help",
+            "Understood — ask away",
+            "You're welcome",
+        ] {
+            assert!(
+                is_conversational_reply(text),
+                "a bare acknowledgement is conversational: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_reply_is_conversational_and_so_is_whitespace() {
+        // Nothing was said, so nothing can be checked.
+        assert!(is_conversational_reply(""));
+        assert!(is_conversational_reply("   \n "));
+    }
+
+    #[test]
+    fn a_claim_about_work_is_not_conversational() {
+        // The other direction, and the one that must not regress: each of these says something about
+        // the world that a tool could have shown.
+        for text in [
+            "I fixed the bug and the tests pass",
+            "Done.",
+            "Updated the config and restarted the service",
+            "The parser is fixed now",
+            "Removed the stale lock file",
+        ] {
+            assert!(
+                !is_conversational_reply(text),
+                "a work claim must still be verified: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_marker_is_not_conversational_even_when_short() {
+        // Backtick, path separator and digit are markers on their own, so a short reply carrying one
+        // is not read as chat.
+        for text in [
+            "run `cargo test`",
+            "see src/lib.rs",
+            "3 of 4 green",
+            "port 8080",
+        ] {
+            assert!(
+                !is_conversational_reply(text),
+                "a claim marker vetoes the conversational reading: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_reply_is_not_conversational() {
+        // Twelve words is the cap; a long answer usually has something in it. No marker word here at
+        // all, so only the length can decide it.
+        let long = "this is an entirely ordinary sentence that goes on for a while indeed";
+        assert!(long.split_whitespace().count() > CONVERSATIONAL_MAX_WORDS);
+        assert!(!is_conversational_reply(long));
+    }
+
+    #[test]
+    fn an_announcement_or_completion_vetoes_the_conversational_reading() {
+        // Both already have their own meaning to the loop; the gate must not skip them.
+        assert!(!is_conversational_reply("I'll run the tests"));
+        assert!(!is_conversational_reply("The task is complete"));
+    }
+
+    #[test]
+    fn a_claim_word_is_matched_as_a_whole_word_only() {
+        // "okay" contains "ok"? It does not matter for `ok`. This guards the split: a stem must match
+        // as a token, so a word merely containing it does not trip the list.
+        assert!(is_conversational_reply("cool"));
+        assert!(!is_conversational_reply("fixed"));
     }
 }

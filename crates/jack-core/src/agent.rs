@@ -11782,12 +11782,33 @@ impl Agent {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
         }
+        // #800: a **conversational** turn — nothing was called and the reply claims nothing about
+        // the world — has nothing for the gate to check. `hi, just reply ok` / `ok` would otherwise
+        // be refused for citing no call, and the correction turn costs a model call to be told to
+        // show a command that was never run (#787: the loop "eating my youth").
+        //
+        // The empty log is the whole condition, not the turn's own calls: `used` is the run's log,
+        // so a run that called a tool at any point has something to cite and keeps the gate exactly
+        // as it was. The reply half is [`crate::narration::is_conversational_reply`], which answers "no"
+        // on every doubt. Its own arm in the emitted reason keeps a SKIPPED gate distinguishable
+        // from one that looked and passed, as the three arms above do.
+        if used.is_empty()
+            && crate::narration::is_conversational_reply(&self.last_assistant_text(messages))
+        {
+            emit(
+                "-",
+                "skipped",
+                None,
+                "conversational turn: no work tool used and no claim about the world",
+            );
+            return None;
+        }
         // #659: from here the gate genuinely LOOKS at the turn, so this is where one evaluation
-        // starts counting. It deliberately sits after both skip arms: a hand-off turn and a pre-gate
-        // skip are decisions the gate recorded without evaluating anything, and counting them would
-        // make "the gate never fired" report the same number as "the gate evaluated and passed".
-        // `record` does not touch this counter, because the block-then-confirm pair below is one
-        // evaluation emitting two decisions.
+        // starts counting. It deliberately sits after every skip arm: a hand-off turn, a pre-gate
+        // skip and a conversational turn are decisions the gate recorded without evaluating
+        // anything, and counting them would make "the gate never fired" report the same number as
+        // "the gate evaluated and passed". `record` does not touch this counter, because the
+        // block-then-confirm pair below is one evaluation emitting two decisions.
         self.stop_gate.lock_ok().count_evaluation();
         // #600: the ORIGINAL task statement — the first real user turn of the run, not the most
         // recent one. On a long run the latest ask is a sub-goal ("the sudoers file was missing");
