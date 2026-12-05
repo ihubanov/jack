@@ -1833,6 +1833,9 @@ mod tests {
     use super::*;
     use jack_provider::ContentBlock;
     use serde_json::json;
+    // Only the write-failure test needs it, but a `use` inside one test fn would be the odder shape
+    // next to the others' top-of-module imports.
+    use std::os::unix::fs::PermissionsExt;
 
     fn chunk(id: &str, session: Option<&str>) -> Chunk {
         Chunk::new(
@@ -2994,6 +2997,8 @@ mod tests {
     #[test]
     fn a_bulk_batch_covers_rows_and_persists_the_cursor() {
         let dir = scratch("bulk");
+        // `scratch` is a CONFIG HOME; `open` appends `dynmem` and the cursor lives beside the rows.
+        let store_dir = dir.join("dynmem");
         let store = seed(
             &dir,
             &[
@@ -3013,7 +3018,7 @@ mod tests {
             "the batch covers exactly the two rows it was asked for"
         );
         assert_eq!(
-            read_cursor(&dir),
+            read_cursor(&store_dir),
             2,
             "the cursor must be PERSISTED, not merely remembered in memory"
         );
@@ -3031,10 +3036,10 @@ mod tests {
             },
             "the second batch resumes at the cursor and takes only the one row left"
         );
-        assert_eq!(read_cursor(&dir), 3);
+        assert_eq!(read_cursor(&store_dir), 3);
         // And once the store is exhausted it says so instead of re-reporting work.
         assert_eq!(store.backfill_batch(2), BatchOutcome::Exhausted);
-        assert_eq!(read_cursor(&dir), 3, "an exhausted batch moves nothing");
+        assert_eq!(read_cursor(&store_dir), 3, "an exhausted batch moves nothing");
     }
 
     /// A failed embed lands nothing, so the cursor must not move past rows that never got a vector.
@@ -3079,6 +3084,7 @@ mod tests {
     #[test]
     fn a_failed_write_stops_the_cursor_on_its_own_row() {
         let dir = scratch("bulk-write-fail");
+        let store_dir = dir.join("dynmem");
         let store = seed(
             &dir,
             &[
@@ -3089,7 +3095,7 @@ mod tests {
         )
         .with_dense(dense());
         // Rows are readable but the file cannot be appended to, so every `set_vector` errors.
-        let file = dir.join("dynmem").join("chunks.jsonl");
+        let file = store_dir.join("chunks.jsonl");
         let mut perms = std::fs::metadata(&file).expect("store file").permissions();
         perms.set_mode(0o444);
         std::fs::set_permissions(&file, perms).expect("make the store read-only");
@@ -3101,7 +3107,7 @@ mod tests {
             "nothing landed, so the batch reports failure at the row it stopped on"
         );
         assert_eq!(
-            read_cursor(&dir),
+            read_cursor(&store_dir),
             0,
             "and the persisted cursor stays ON that row: stepping past it would strand it sparse"
         );
@@ -3118,7 +3124,7 @@ mod tests {
             },
             "the retried batch covers the rows the failed one left behind"
         );
-        assert_eq!(read_cursor(&dir), 3);
+        assert_eq!(read_cursor(&store_dir), 3);
     }
 
     /// An unarmed store says so rather than reporting an empty success.
