@@ -1255,6 +1255,27 @@ pub fn context_entries(hints: &str, tip: Option<&str>, notices: &[String]) -> Ve
 mod tests {
     use super::*;
 
+    /// Restores `JACK_SPINNER` when it goes out of scope, so the writer test cannot leave `static`
+    /// behind for its neighbours if one of its asserts panics. `spinner_env_guard` is poison-TOLERANT
+    /// on purpose — one panic should not red every later holder — but that is worthless if the env it
+    /// was protecting stays dirty, so the restore has to survive a panic too.
+    struct SpinnerEnv(Option<std::ffi::OsString>);
+
+    impl SpinnerEnv {
+        fn take() -> Self {
+            Self(std::env::var_os(SPINNER_ENV))
+        }
+    }
+
+    impl Drop for SpinnerEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(saved) => std::env::set_var(SPINNER_ENV, saved),
+                None => std::env::remove_var(SPINNER_ENV),
+            }
+        }
+    }
+
     /// A row as the operator reads it. Segment text already carries its own ` · `
     /// separator (see `Row::segments`), so this is a plain concatenation, not a re-join.
     fn joined(row: Row) -> String {
@@ -1530,7 +1551,7 @@ mod tests {
         // The writer side of the race the two `working_row_*` tests lose: hold the guard for the
         // whole mutation so no reader can observe `static` part-way through.
         let _env = spinner_env_guard();
-        let saved = std::env::var_os(SPINNER_ENV);
+        let _saved = SpinnerEnv::take();
         std::env::set_var(SPINNER_ENV, "static");
         assert_eq!(Spinner::from_env(), Spinner::Static);
         // Four different instants, one cell: the flag beats the clock, and so does the shade.
@@ -1561,10 +1582,7 @@ mod tests {
             Spinner::Wave3,
             "a blank value must animate"
         );
-        match saved {
-            Some(v) => std::env::set_var(SPINNER_ENV, v),
-            None => std::env::remove_var(SPINNER_ENV),
-        }
+        // `_saved` restores the inherited value as it drops, panic or not.
     }
 
     /// T-09: tok/s is `None` before there is elapsed time, not a false `0.0`.
