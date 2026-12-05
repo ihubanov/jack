@@ -248,6 +248,12 @@ pub mod promotion;
 // #604: the session scratch directory and the `TMPDIR` enforcement that points every tool process
 // at it. Stage 1 is the resolver plus the flag; the after-turn move/diff is a later stage.
 pub mod scratch;
+// #807: the self-correction **switch** — OFF by default; an explicit truthy
+// `JACK_SELF_CORRECTIONS` turns persistence of a self-correction on. The polarity is
+// `cwd_deliverable`'s: unset means off.
+pub mod self_corrections;
+// #807: the per-reply detection cap, re-exported where the detecting call site reads it.
+pub use self_corrections::SELF_CORRECTIONS_MAX_PER_TURN;
 pub mod session;
 // #680: the terminating stall arm — a run whose rounds stop changing anything is ENDED rather
 // than left to loop. Deliberately separate from `planner`: a stall signal is not a planning

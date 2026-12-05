@@ -2923,6 +2923,15 @@ pub struct Agent {
     /// [`Self::sufficiency_gate`]: a process must not start and stop bounding partway through a
     /// turn, and a contract test can drive the decision directly instead of racing process env.
     cuelless_bound: bool,
+    /// #807: the **self-correction** switch, resolved **once** at construction from
+    /// `JACK_SELF_CORRECTIONS` (default OFF, [`crate::self_corrections`]). A field for the same two
+    /// reasons as [`Self::sufficiency_gate`]: a process must not start and stop persisting
+    /// corrections partway through a turn, and a contract test can drive the seam directly instead
+    /// of racing process env.
+    ///
+    /// Off is the shipped default because this mechanism is the only one that writes on the
+    /// model's behalf from a heuristic, and its false-positive rate has never been measured.
+    self_corrections: crate::self_corrections::SelfCorrections,
     /// #297: the between-attempt sleeper for a transient model-call failure. A function pointer,
     /// not a trait object: the production default is the runtime-agnostic thread sleep, and a
     /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
@@ -3429,6 +3438,7 @@ impl Agent {
             dynmem_judge: None,
             sufficiency_gate: jack_dynmem::sufficiency_gate_enabled(),
             cuelless_bound: jack_dynmem::cuelless_bound_enabled(),
+            self_corrections: crate::self_corrections::SelfCorrections::from_process(),
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             connection_retry_budget_ms: CONNECTION_RETRY_BUDGET_MS,
@@ -5184,6 +5194,10 @@ impl Agent {
         // session gets its one redo back at the next drift instead of spending it once and being
         // permanently marked thereafter — which would let the drift through unredone for hours.
         let mut language_retried = false;
+        // #807 §4: whether the one restatement steer for this TURN has been spent. Distinct from the
+        // ledger's per-SUBJECT `steered` flag: that stops one correction being steered about twice
+        // ever, this stops two different corrections steering twice in one turn.
+        let mut restated = false;
         // #384: a final reply carrying only whitespace is not an answer. The model gets exactly one
         // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
         // so the renderer can say so instead of leaving a blank screen.
@@ -6481,6 +6495,15 @@ impl Agent {
             // #221 end-of-iteration seam: judge the user's objective turn and update the pin set, so
             // the NEXT request's attachment anchors it (main thread only, fully fail-open).
             self.record_tier(&messages, &turn_text(&turn.blocks));
+            // #807 §4: BEFORE the new corrections are recorded, offer the reply one judge read
+            // against a correction already live. Before, because a correction made by this very
+            // reply is already stated by it — checking it against itself would always be a no.
+            if self.steer_restatement(&mut messages, &turn_text(&turn.blocks), restated) {
+                restated = true;
+            }
+            // #807 end-of-iteration seam: a reply that corrects itself is persisted as a
+            // superseding claim, so the next fold cannot re-derive the wrong version (#752).
+            self.record_correction(&messages);
 
             let calls = tool_calls(&turn.blocks);
             // #711 S4's bound: a reply that carries a tool call is followed by another model call,
@@ -10661,6 +10684,16 @@ impl Agent {
             // a stale cached cue (the restore arm of `resolve_cue`) must not drop a genuinely
             // historical prompt.
             let live_ask = jack_dynmem::last_user_text(messages).trim().to_string();
+            // #807: a live correction suppresses the claims it replaced. Before the `live_ask`
+            // filter, because that filter only strips the ask's own re-served copy while this one
+            // retires a whole subject — a superseded claim must not survive as a second opinion on
+            // the very subject the section above it has just settled. A pure text pass over the
+            // recalled set, so it needs no tags: the node returns none on a recall.
+            let merged: Vec<jack_dynmem::RecalledItem> = if self.self_corrections.is_on() {
+                jack_dynmem::corrections::suppress_superseded(merged, |item| &item.text)
+            } else {
+                merged
+            };
             let merged: Vec<jack_dynmem::RecalledItem> = if live_ask.is_empty() {
                 merged
             } else {
@@ -10701,7 +10734,15 @@ impl Agent {
                     path: recall_path.as_str(),
                     folded: false,
                 });
-                let attachment = attachment_message(&merged, cue);
+                // #807: the session's live corrections go AHEAD of everything this attachment
+                // carries, so a correction displaces the claim it replaced instead of competing
+                // with it, and no fold can let that claim be re-derived (#752). Off, the section is
+                // `""` and `with_corrections` returns the attachment byte-identical.
+                //
+                // The ledger is read under this same `cache` lock — the fold lock is held here —
+                // so the section is the ledger as of this build, never a mix of two states.
+                let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                let attachment = with_corrections(attachment_message(&merged, cue), &section);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -10877,7 +10918,13 @@ impl Agent {
                 if thread.is_main() && gate_verdict.is_none() {
                     self.judge_sufficiency(thread, cue, &prefix);
                 }
-                (self.assemble_folded(messages, prefix, tail), true)
+                // #807: rendered HERE, on the emitted copy, not in the cache — the cached prefix
+                // stays clean bytes so a later request can render the current ledger over it.
+                let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                (
+                    self.assemble_folded(messages, with_corrections(prefix, &section), tail),
+                    true,
+                )
             }
             // #434: a **continuing** fold. Same boundary, same cached prefix; the tail has only
             // grown with the last steps. Shape the request exactly like a fold, but this is not a
@@ -10901,7 +10948,14 @@ impl Agent {
                 // because the next request continued an existing fold instead of making a new one.
                 self.folded_older
                     .store(messages.len().saturating_sub(tail.len()), Ordering::Relaxed);
-                (self.assemble_folded(messages, prefix, tail), true)
+                // #807 mid-continuation: this reuses the cached prefix verbatim, so it is exactly
+                // the request where a stale value would otherwise ride on unopposed. The render
+                // replaces any section already in those bytes, so it neither doubles nor goes stale.
+                let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                (
+                    self.assemble_folded(messages, with_corrections(prefix, &section), tail),
+                    true,
+                )
             }
             // Unchanged: send the full history (fail-open). There is no prefix, so the
             // per-request block carries the whole memory rather than a delta.
@@ -10910,7 +10964,18 @@ impl Agent {
                 // #295 gap 5: nothing was folded away, so a stale figure from an earlier request
                 // must not survive — the request carries the whole history.
                 self.folded_older.store(0, Ordering::Relaxed);
-                (messages.to_vec(), false)
+                // #807: no prefix to render ahead of, so the section rides its own attachment —
+                // already ahead of everything the un-folded history carries.
+                let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                let mut whole = messages.to_vec();
+                if !section.is_empty() {
+                    // After a leading ask, matching the folded shape: there the ask is hoisted
+                    // above the prefix that carries the section. The request still opens on a user
+                    // message either way (this attachment is user-role too).
+                    let at = usize::from(whole.first().is_some_and(Message::is_user_turn));
+                    whole.insert(at, corrections_message(&section));
+                }
+                (whole, false)
             }
         }
     }
@@ -11877,6 +11942,166 @@ impl Agent {
         };
         let mut cache = self.fold_cache.lock_ok();
         let _ = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
+    }
+
+    /// #807 §4: offer the reply ONE judge read — did it restate a version this session already
+    /// corrected? — and, on a yes, push a meta steer so the next iteration re-answers.
+    ///
+    /// Returns whether a steer was pushed, so the caller can spend its one-per-turn latch.
+    ///
+    /// The guard against looping is the ledger, not this counter: the ledger's `steered` flag is
+    /// spent exactly once per subject (and only a *fresh* correction for that subject re-arms it), so
+    /// the same subject is steered about once ever. The per-turn latch is the second, cruder bound — a reply
+    /// that restates two different corrections is re-answered once, because two steers would mean two
+    /// model calls for one answer.
+    ///
+    /// **Main thread only**, like [`Self::record_correction`]: the ledger it reads is the lead's.
+    ///
+    /// Fail-open at every arm: off, no thread, no live correction, no judge, an unanswered check, a
+    /// probability under [`jack_dynmem::corrections::RESTATEMENT_BAR`] — each returns `false` and the
+    /// reply stands exactly as it came back.
+    fn steer_restatement(&self, messages: &mut Vec<Message>, reply: &str, spent: bool) -> bool {
+        if !self.self_corrections.is_on() || spent {
+            return false;
+        }
+        let Some(thread) = self.main_thread() else {
+            return false;
+        };
+        let Some(judge) = self.dynmem_judge.clone() else {
+            return false;
+        };
+        // The pick and the check are done under the cache lock, the mark under the same lock, so a
+        // subject cannot be picked twice between the read and the write.
+        let picked = {
+            let cache = self.fold_cache.lock_ok();
+            cache.corrections(&thread).and_then(jack_dynmem::corrections::unsteered).cloned()
+        };
+        let Some(entry) = picked else {
+            return false;
+        };
+        let p = jack_dynmem::corrections::did_restate(judge.as_ref(), &entry.sentence, reply);
+        let Some(steer) = jack_dynmem::corrections::restatement_steer(p, &entry) else {
+            return false;
+        };
+        {
+            let mut cache = self.fold_cache.lock_ok();
+            cache.corrections_mut(&thread).mark_steered(&entry.subject);
+        }
+        jack_provider::debug::log(&format!(
+            "self-correction action=steer subject={} p={}",
+            entry.subject,
+            p.map_or_else(|| "null".to_string(), |v| format!("{v:.2}"))
+        ));
+        // A separate meta message for the language guard's reason (#228): never the user's own
+        // words, so it is not a cue, not a pin, and not the baseline `user_text` reads.
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: steer }],
+            is_meta: true,
+        });
+        true
+    }
+
+    /// #807 end-of-iteration seam: scan the reply that just completed for a **self-correction** and
+    /// record it in the thread's correction ledger, which every later fold carries as a
+    /// `Corrections` section.
+    ///
+    /// Sibling of [`Self::record_cue`] by shape (cache lock, thread key) and placed beside it at the
+    /// seam for the same reason: the cache already holds the per-thread state both write.
+    ///
+    /// **The main thread only.** The ledger is read from the lead's prefix builder, and a sub-agent
+    /// sharing the session id would otherwise push its own corrections into a section read from the
+    /// lead's thread — under the sub-agent's own key nobody reads, since a child's attachment is
+    /// built at the same call site but keyed to the child. Main-only keeps one ledger the lead's
+    /// fold actually renders.
+    ///
+    /// Fully deterministic and fail-open: no switch, no text, no thread, no specific → no write.
+    fn record_correction(&self, messages: &[Message]) {
+        if !self.self_corrections.is_on() {
+            return;
+        }
+        let Some(thread) = self.main_thread() else {
+            return;
+        };
+        let Some(reply) = messages.last().map(|m| message_text(m)) else {
+            return;
+        };
+        let found = jack_dynmem::corrections::detect(&reply, crate::SELF_CORRECTIONS_MAX_PER_TURN);
+        if found.is_empty() {
+            return;
+        }
+        // The target id must be resolved BEFORE the ledger lock is taken: `recall_decisions` goes
+        // out to the node, and holding the fold cache across a network read would stall every
+        // request in flight behind this turn.
+        let target = self.superseded_id(&found[0]);
+        let mut cache = self.fold_cache.lock_ok();
+        let ledger = cache.corrections_mut(&thread);
+        for correction in &found {
+            ledger.put(correction);
+        }
+        drop(cache);
+        let Some(capture) = self.memory.as_ref() else {
+            return;
+        };
+        for correction in &found {
+            capture.stage(&self.correction_record(correction, target.as_ref()));
+        }
+    }
+
+    /// #807: the `MemoryRecord` for one correction — a **Fact** in the facts domain, tagged with its
+    /// subject, naming the record it supersedes when one is known.
+    ///
+    /// The text carries [`jack_dynmem::corrections::correction_marker`] so the same key survives
+    /// into whatever recall returns: the marker is what [`jack_dynmem::corrections::suppress_superseded`]
+    /// reads, and a tag alone would be invisible on the way back.
+    fn correction_record(
+        &self,
+        correction: &jack_dynmem::corrections::Correction,
+        target: Option<&String>,
+    ) -> crate::memory::MemoryRecord {
+        // The domain here is the session's; the sink re-points a Fact at the facts domain before it
+        // stages (`sage::SageMemorySink::stage`, #436 S3 — one domain, the gate's). jack-core cannot
+        // name it directly: the constant lives in `jack-sage`, which depends on *this* crate.
+        let mut record = crate::memory::MemoryRecord::new(
+            crate::memory::MemoryKind::Fact,
+            String::new(),
+            format!(
+                "{}{}",
+                jack_dynmem::corrections::correction_marker(&correction.subject),
+                correction.sentence
+            ),
+        );
+        record.confidence = 0.9;
+        record.tags = vec![
+            "self-correction".to_string(),
+            format!("subject:{}", correction.subject),
+        ];
+        if let Some(target) = target {
+            record.replaces_memory_id = Some(target.clone());
+            record.replacement_reason =
+                Some(format!("superseded by a self-correction on {}", correction.subject));
+        }
+        record
+    }
+
+    /// #807: the SAGE id of the record `correction` supersedes, or `None` to record without
+    /// superseding.
+    ///
+    /// Only the **decisions** tier is consulted, and a hit must carry a numeric subject id —
+    /// because only that is a SAGE memory id. A recalled transcript chunk has a local id the node
+    /// cannot resolve, so naming one would make the node refuse the whole supersession. Best-effort
+    /// and fail-open: no recall deps, or an empty tier, means the correction is still staged.
+    fn superseded_id(
+        &self,
+        correction: &jack_dynmem::corrections::Correction,
+    ) -> Option<String> {
+        let recall = self.recall.as_ref()?;
+        let items = recall.recall_decisions(&correction.sentence, SUPERSEDE_PROBES);
+        items.iter().find_map(|item| {
+            let subject = jack_dynmem::corrections::marker_subject(&item.text)
+                .unwrap_or_else(|| jack_dynmem::corrections::subject_key(&item.text));
+            (subject == correction.subject).then(|| numeric_tail(&item.id))
+        })?
     }
 
     /// #221 end-of-iteration seam: judge the user's objective turn and update the pin set, so the
@@ -14221,6 +14446,106 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
 /// and the live ask itself is never marked.
 fn attachment_message(items: &[jack_dynmem::RecalledItem], live_ask: &str) -> Message {
     attachment_with_context(items, "recalled-memory", live_ask)
+}
+
+/// #807: how many decisions-tier records one correction probes for its superseded claim.
+///
+/// Small: the tier is ranked by the correction's own text, so its subject is at the top when it is
+/// there at all, and this runs on the turn path.
+const SUPERSEDE_PROBES: usize = 5;
+
+/// #807: the node-assigned id inside a recall id, or `None` when the id is one of Jack's own.
+///
+/// Digits alone do not decide this: a transcript or recall chunk id is digit-tailed too
+/// (`recall:17`). What decides it is the **prefix** — a locally minted id names its source before
+/// the colon, a node id does not — so those are refused by name and whatever remains is taken after
+/// the last `:`.
+fn numeric_tail(id: &str) -> Option<String> {
+    const LOCAL: [&str; 5] = ["recall:", "transcript:", "pin:", "chunk:", "standing:"];
+    if LOCAL.iter().any(|prefix| id.starts_with(prefix)) {
+        return None;
+    }
+    let tail = id.rsplit(':').next().unwrap_or(id).trim();
+    (!tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())).then(|| tail.to_string())
+}
+
+/// #807: the `<corrections>` section for `thread`, or `""` — the switch off, no ledger, or an empty
+/// one.
+///
+/// Read under the caller's fold-cache lock, so the section is one instant of the ledger and never a
+/// mix of two states.
+fn corrections_block(
+    cache: &jack_dynmem::FoldCache<Message>,
+    thread: &jack_dynmem::ThreadKey,
+    on: bool,
+) -> String {
+    if !on {
+        return String::new();
+    }
+    cache
+        .corrections(thread)
+        .map_or_else(String::new, |ledger| ledger.section_if(true))
+}
+
+/// #807: strip a `<corrections>…</corrections>` region an earlier request rendered into `text`.
+///
+/// Stripping before each render is what makes [`with_corrections`] idempotent — and that is exactly
+/// what the continuing-fold arm needs: it re-sends the same cached prefix on every request of the
+/// turn, so without the strip one correction would accumulate once per request.
+fn strip_corrections(text: &str) -> String {
+    // Anchored at the start because the section is always rendered there. A recalled item that
+    // merely happens to quote `<corrections>` deeper in the text is then left alone.
+    if !text.starts_with("<corrections>") {
+        return text.to_string();
+    }
+    let Some(close) = text.find("</corrections>") else {
+        return text.to_string();
+    };
+    let start = 0;
+    let end = close + "</corrections>".len();
+    // Drop the region and the newline either side of it, so a stripped block leaves the rest of the
+    // message exactly as it stood before the section was ever added.
+    let mut out = String::with_capacity(text.len());
+    out.push_str(text[..start].trim_end_matches('\n'));
+    out.push_str(text[end..].trim_start_matches('\n'));
+    out
+}
+
+/// #807: render `section` **ahead of** the block `message` already carries, replacing any section an
+/// earlier request put there.
+///
+/// Ahead, not after: every line of the section supersedes an earlier statement of its own subject,
+/// and a replacement read *after* the claim it replaces competes with it line for line instead of
+/// displacing it — the whole point of #752. On the recall attachment that puts it ahead of the pins
+/// and the recalled items, which is the position the section exists to occupy.
+///
+/// An empty `section` only strips, and with nothing to strip that is the identity: the
+/// inert-when-off rule lives here, in the one place every render passes through.
+fn with_corrections(mut message: Message, section: &str) -> Message {
+    for block in message.content.iter_mut() {
+        if let ContentBlock::Text { text } = block {
+            let body = strip_corrections(text);
+            if section.is_empty() {
+                *text = body;
+            } else {
+                // The section closes with `</corrections>` and no newline of its own, so the
+                // join supplies it: the recalled block must open on its own line.
+                *text = format!("{section}\n{body}");
+            }
+        }
+    }
+    message
+}
+
+/// #807: the section as its own attachment — for the request shapes that carry no prefix message to
+/// render ahead of. Only ever built from a non-empty section.
+fn corrections_message(section: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: section.to_string() }],
+        // Harness memory like the recall block itself, never the user's ask (#228 row a93727b).
+        is_meta: true,
+    }
 }
 
 /// #303 S4 (note 15730): the header carried by **every** injected block — standing, pins, done,
@@ -28903,6 +29228,177 @@ mod tests {
                 .is_empty(),
             "invariant 1: a sub-agent must never pin its task prompt as the user's objective"
         );
+    }
+
+    /// A hand-built recalled item for the #807 render tests: no links, no recorded origin, so the
+    /// only bytes under test are the section's placement.
+    fn plain_item(text: &str) -> jack_dynmem::RecalledItem {
+        jack_dynmem::RecalledItem {
+            id: "i".into(),
+            text: text.into(),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: true,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }
+    }
+
+    /// #807 at the render seam: the section goes AHEAD of the recalled block, not after it.
+    ///
+    /// After is the plausible-looking placement and the wrong one: a correction read below the claim
+    /// it replaces competes with it line for line (#752) instead of displacing it. This pins the
+    /// order on real rendered bytes.
+    #[test]
+    fn the_corrections_section_renders_ahead_of_the_recalled_block() {
+        let items = [plain_item("the deploy port is 9090")];
+        let attachment = attachment_message(&items, "ship it");
+        let mut ledger = jack_dynmem::corrections::CorrectionLedger::default();
+        ledger.put(&jack_dynmem::corrections::Correction {
+            subject: "deploy-port".into(),
+            sentence: "the deploy port is 9191".into(),
+        });
+        let rendered = message_text(&with_corrections(attachment, &ledger.section_if(true)));
+
+        let section_at = rendered.find("<corrections>").expect("a section");
+        let recall_at = rendered.find("<recalled-memory>").expect("the recall block");
+        let claim_at = rendered.find("the deploy port is 9090").expect("the claim");
+        assert!(section_at < recall_at, "the section leads the recall block: {rendered}");
+        assert!(recall_at < claim_at, "the superseded claim stays below it: {rendered}");
+        assert!(rendered.contains("the deploy port is 9191"), "the fix is present");
+        assert!(rendered.ends_with("</recalled-memory>"), "the recall block still closes: {rendered}");
+    }
+
+    /// #807 at the same seam, the property the **continuing**-fold arm depends on: rendering is
+    /// idempotent, because that arm re-sends the same cached prefix on every request of the turn and
+    /// would otherwise accumulate one copy of the section per request.
+    #[test]
+    fn rendering_corrections_twice_leaves_exactly_one_section() {
+        let items = [plain_item("the deploy port is 9090")];
+        let attachment = attachment_message(&items, "ship it");
+        let section = "<corrections>\n* the deploy port is 9191\n</corrections>";
+        let once = message_text(&with_corrections(attachment.clone(), section));
+        let twice = message_text(&with_corrections(with_corrections(attachment, section), section));
+        assert_eq!(once, twice, "a re-render replaces the section rather than adding one");
+        assert_eq!(twice.matches("<corrections>").count(), 1);
+        assert_eq!(twice.matches("</corrections>").count(), 1);
+    }
+
+    /// The switch-off arm, on real bytes: `""` must return the attachment **identical**, with no
+    /// separator left behind — the inertness rule that keeps the shipped default byte-identical.
+    #[test]
+    fn an_empty_section_returns_the_attachment_untouched() {
+        let items = [plain_item("the deploy port is 9090")];
+        let attachment = attachment_message(&items, "ship it");
+        let before = message_text(&attachment);
+        assert_eq!(message_text(&with_corrections(attachment, "")), before);
+    }
+
+    /// #807 §4 at the wiring seam: a reply that restates a superseded version is re-answered ONCE
+    /// under a steer quoting the fix, and the subject's shot is then spent — the second restating
+    /// reply is not steered again, so the check cannot drive a loop.
+    #[test]
+    fn a_restated_correction_steers_once_and_then_stands_down() {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-807".into()),
+                ..Default::default()
+            },
+        );
+        agent.self_corrections = crate::self_corrections::SelfCorrections::On;
+        agent.dynmem_judge = Some(Arc::new(FixedJudge(1.0)));
+        let thread = agent.main_thread().expect("a main thread");
+        agent.fold_cache.lock_ok().corrections_mut(&thread).put(&jack_dynmem::corrections::Correction {
+            subject: "size-query-port".into(),
+            sentence: "size queries use the tunnel ports 1874-1880".into(),
+        });
+
+        let mut messages: Vec<Message> = Vec::new();
+        assert!(
+            agent.steer_restatement(&mut messages, "the size query on port 1879 says 4.2GB", false),
+            "a restating reply is steered"
+        );
+        assert_eq!(messages.len(), 1, "exactly one steer");
+        assert!(messages[0].is_meta, "harness feedback, never the user's words");
+        let steer = message_text(&messages[0]);
+        assert!(
+            steer.contains("1874-1880"),
+            "the steer quotes the corrected value, not merely that it was wrong: {steer}"
+        );
+
+        // Second round, same subject: the shot is spent, so no second nudge — but the reply stands.
+        let mut again: Vec<Message> = Vec::new();
+        assert!(
+            !agent.steer_restatement(&mut again, "the size query on port 1879 says 4.2GB", false),
+            "one steer per subject, ever"
+        );
+        assert!(again.is_empty());
+
+        // A FRESH correction for that subject re-arms it: a new fix is a new thing to steer about.
+        agent
+            .fold_cache
+            .lock_ok()
+            .corrections_mut(&thread)
+            .put(&jack_dynmem::corrections::Correction {
+                subject: "size-query-port".into(),
+                sentence: "size queries use port 1881 since the re-shard".into(),
+            });
+        let mut third: Vec<Message> = Vec::new();
+        assert!(agent.steer_restatement(&mut third, "port 1879 says 4.2GB", false));
+        assert!(message_text(&third[0]).contains("1881"), "the NEW value is quoted");
+    }
+
+    /// The three inert arms of §4, each on its own: switch off, no judge armed, and nothing live in
+    /// the ledger. None may push a message or reach a transport — that is what keeps the shipped
+    /// (off-by-default) turn path byte-identical.
+    #[test]
+    fn the_restatement_check_is_inert_at_every_closed_arm() {
+        let agent = |on: bool, judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>| {
+            let mut a = Agent::new(
+                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    session_id: Some("sess-807-inert".into()),
+                    ..Default::default()
+                },
+            );
+            a.self_corrections = if on {
+                crate::self_corrections::SelfCorrections::On
+            } else {
+                crate::self_corrections::SelfCorrections::Off
+            };
+            a.dynmem_judge = judge;
+            a
+        };
+        let mut messages: Vec<Message> = Vec::new();
+
+        // Off, with the judge and a live correction both present: still nothing.
+        let off = agent(false, Some(Arc::new(FixedJudge(1.0))));
+        let thread = off.main_thread().expect("a main thread");
+        off.fold_cache.lock_ok().corrections_mut(&thread).put(&jack_dynmem::corrections::Correction {
+            subject: "port".into(),
+            sentence: "tunnels are 1874-1880".into(),
+        });
+        assert!(!off.steer_restatement(&mut messages, "port 1879", false));
+
+        // On, judge armed, but the ledger empty.
+        let empty = agent(true, Some(Arc::new(FixedJudge(1.0))));
+        assert!(!empty.steer_restatement(&mut messages, "port 1879", false));
+
+        // On, a live correction, but no judge to ask — fail-open, the reply stands.
+        let unarmed = agent(true, None);
+        let thread = unarmed.main_thread().expect("a main thread");
+        unarmed
+            .fold_cache
+            .lock_ok()
+            .corrections_mut(&thread)
+            .put(&jack_dynmem::corrections::Correction {
+                subject: "port".into(),
+                sentence: "tunnels are 1874-1880".into(),
+            });
+        assert!(!unarmed.steer_restatement(&mut messages, "port 1879", false));
+        assert!(messages.is_empty(), "no arm pushed a message");
     }
 
     /// #220 slice 3 (#235): the request seam writes the transcript into the dynmem store, tagged

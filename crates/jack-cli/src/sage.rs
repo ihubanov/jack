@@ -2666,6 +2666,10 @@ impl MemorySink for SageMemorySink {
         request.domain = Some(jack_sage::facts_domain());
         request.confidence = Some(record.confidence);
         request.tags = Some(record.tags.clone());
+        // #807: a correction is staged as a SUPERSEDING fact. Both fields ride only when the
+        // record names a target, so every other staged fact keeps today's wire body.
+        request.replaces_memory_id = record.replaces_memory_id.clone();
+        request.replacement_reason = record.replacement_reason.clone();
         self.surface
             .stage_remember(&request)
             .map_err(|err| err.to_string())
