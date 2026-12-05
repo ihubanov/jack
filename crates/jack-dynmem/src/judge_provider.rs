@@ -470,19 +470,36 @@ const OPENAI_REASONING_PREFIXES: [&str; 6] = ["o1", "o3", "o4", "gpt-5", "gpt5",
 /// This is an allowlist, not a taxonomy: a name here is one whose thinking pass is a measured
 /// hazard for a one-token verdict, and it is extended by naming a family rather than by guessing
 /// from a name's shape. Only a *suffix* of the name is inspected (a router's `vendor/model` is
-/// tolerated), and the families named are the ones that emit reasoning before content: Qwen3
-/// (including the reported Qwen3.6 judge), QwQ, DeepSeek-R, Magistral, gpt-oss, the GLM-Z and
-/// Kimi thinking variants. A backend not named here keeps today's behaviour exactly — see
-/// [`backend_is_known_to_reason`] for why the fallback is gated this way.
-const REASONING_MODEL_PREFIXES: [&str; 7] = [
-    "qwen3",
-    "qwq",
-    "deepseek-r",
-    "magistral",
-    "gpt-oss",
-    "glm-z",
-    "kimi",
-];
+/// tolerated), and the families named are the ones that emit reasoning before content: QwQ,
+/// DeepSeek-R, Magistral, gpt-oss, the GLM-Z and Kimi thinking variants. A backend not named here
+/// keeps today's behaviour exactly — see [`backend_is_known_to_reason`] for why the fallback is
+/// gated this way.
+///
+/// Qwen is deliberately **not** a row here: it is a family with a version rule, handled by
+/// [`is_qwen_thinker`]. Spelling `qwen3` missed `Qwen4-35B-A3B-uncensored` the moment Qwen4
+/// shipped, and the judge silently went back to spending its whole budget on a reasoning pass —
+/// which is a defect each new major would otherwise re-open.
+const REASONING_MODEL_PREFIXES: [&str; 6] =
+    ["qwq", "deepseek-r", "magistral", "gpt-oss", "glm-z", "kimi"];
+
+/// Does the name contain a Qwen model of major version **3 or newer** — the generations whose chat
+/// template thinks before it answers?
+///
+/// The rule is the family and its floor, not a list of majors: `qwen3`, `qwen4`, `qwen-4` and a
+/// router's `qwen/qwen4-…` all match, and the next major needs no row. The floor is load-bearing in
+/// the other direction — `gte-Qwen2-1.5B-instruct` is an *embedder* of major 2 and correctly stays
+/// out, since it never answers a verdict at all.
+fn is_qwen_thinker(base: &str) -> bool {
+    let Some(after) = base.find("qwen").map(|at| &base[at + "qwen".len()..]) else {
+        return false;
+    };
+    let major: String = after
+        .trim_start_matches(['-', '_', '.'])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    major.parse::<u32>().is_ok_and(|major| major >= 3)
+}
 
 /// Does the model name belong to OpenAI's **reasoning** family? Name sniffing is confined to this
 /// one subclass (every other class is decided by host/path alone), and it tolerates a router's
@@ -510,6 +527,7 @@ fn model_reasons(model: &str) -> bool {
     let trimmed = model.trim().to_ascii_lowercase();
     let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
     is_openai_reasoning(model)
+        || is_qwen_thinker(base)
         || REASONING_MODEL_PREFIXES
             .iter()
             .any(|prefix| base.starts_with(prefix))
@@ -1909,6 +1927,14 @@ mod tests {
         for model in [
             "Qwen/Qwen3.6-35B-A3B",
             "qwen3-coder",
+            // Qwen4 is the family that walked past a `qwen3` prefix and went judge-dead (#802).
+            "Qwen4-35B-A3B-uncensored",
+            "qwen4-32b",
+            // The family rule is the family, not a spelling of one major: a dash, a router
+            // prefix and a later major all still match.
+            "Qwen-4-72B",
+            "qwen/qwen4-35b-a3b-uncensored",
+            "qwen5-preview",
             "qwq-32b",
             "deepseek-r1",
             "magistral-small",
@@ -1943,7 +1969,19 @@ mod tests {
             );
         }
         // And an ordinary local model on an ordinary box is NOT known to reason.
-        for model in ["llama-3.3-70b", "gemma-4-31b", "mistral-large", ""] {
+        //
+        // The Qwen rows are the version floor doing its work: `gte-Qwen2` is an embedder that
+        // never answers a verdict, `qwen2.5` predates the thinking template, and a bare `qwen`
+        // with no major to read is not a claim we can make.
+        for model in [
+            "llama-3.3-70b",
+            "gemma-4-31b",
+            "mistral-large",
+            "",
+            "gte-Qwen2-1.5B-instruct",
+            "qwen2.5-72b-instruct",
+            "qwen",
+        ] {
             assert!(
                 !backend_is_known_to_reason(Provision::SelfHosted, model, None),
                 "{model:?} is not a known reasoning family"
