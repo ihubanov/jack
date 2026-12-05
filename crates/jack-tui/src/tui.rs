@@ -10283,6 +10283,22 @@ mod tests {
         buffer_text(term.backend().buffer())
     }
 
+    /// The BUBBLE STRIP of a frame — the cells bubbles rise through, which is the art's right edge
+    /// plus `BUBBLE_COLUMNS`. Scoped this way because a bubble glyph (`o`, `°`, `∘`, `·`) is not
+    /// unique to a bubble: the `-!-` info column beside it spells "for commands", whose `o` made a
+    /// whole-frame `contains('o')` read as a bubble that had survived and reddened this test in CI
+    /// while it passed locally.
+    fn bubble_strip(ui: &TuiUi<TestBackend>) -> String {
+        let text = frame(ui);
+        let lo = crate::splash::IRC_ART_WIDTH;
+        let hi = lo + crate::splash::BUBBLE_COLUMNS;
+        text.lines()
+            .take(crate::splash::IRC_ART_HEIGHT)
+            .map(|l| l.chars().skip(lo).take(hi - lo).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The terminal cursor the last frame parked (#738): `TestBackend` records the position
     /// `set_cursor_position` wrote, so this is exactly where the operator's caret would blink.
     fn cursor_pos(ui: &TuiUi<TestBackend>) -> (u16, u16) {
@@ -13716,9 +13732,14 @@ mod tests {
             "the animated frame lost the word:\n{animated}"
         );
         // A bubble is aloft at frame 0 by construction (`overlay(0)` never returns an empty frame).
+        // Read the STRIP, not the whole frame: the `-!-` info column reads "for commands" and its
+        // `o` would satisfy a bare `contains('o')` even with every bubble absent.
+        let aloft = bubble_strip(&ui);
         assert!(
-            animated.contains('o') || animated.contains('\u{b0}') || animated.contains('\u{2218}'),
-            "the animated frame carries no bubble:\n{animated}"
+            aloft
+                .chars()
+                .any(|c| matches!(c, 'o' | '\u{b0}' | '\u{2218}' | '\u{b7}')),
+            "the animated frame carries no bubble in its strip:\n{animated}"
         );
         // Ticking moves the bubbles on.
         ui.splash_tick();
@@ -13732,8 +13753,11 @@ mod tests {
                 .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
             "the still frame lost the word:\n{still}"
         );
+        let strip = bubble_strip(&ui);
         assert!(
-            !still.contains('o') && !still.contains('\u{b0}') && !still.contains('\u{2218}'),
+            !strip
+                .chars()
+                .any(|c| matches!(c, 'o' | '\u{b0}' | '\u{2218}' | '\u{b7}')),
             "a bubble survived the load:\n{still}"
         );
     }
