@@ -3316,15 +3316,19 @@ tui-parity:
     # gateway answer the FIRST model call with a `Read` of a ~1000-char fixture — without it this
     # script records a greeting, and the manifest would say so.
     #
-    # U6 fixtures must live in `conformance/fixtures/tui/capture-160x40-u6/`, never in
-    # `capture-160x40/`: the slice diff above selects `[0-9]*/ | sort | tail -1` there, so a U6
-    # grid (manifest mock_tool=Read) would become "the latest fixture" and be diffed against this
-    # job's text-only capture — exit 2, a red with nothing wrong with the product.
+    # `--theme dark` IS LOAD-BEARING (#795). The block rules below (`check_tool_block`,
+    # `check_folded_block`) anchor the call row at COLUMN 0 — `^\s*»\s+` / `^\s*[»▶]\s+`. Making
+    # `toxic` the default moved every unpinned capture off that shape: the u6 turn then paints as
+    # IRC console lines (`[00:00] -:- jack reads: …  [ok 0.0s]`) and BOTH arms red with "no
+    # tool-call row", on a product with nothing wrong with it. This job records ONLY to assert, and
+    # never diffs against a fixture, so pinning the palette costs no fixture churn and is exactly
+    # what the rules were written against (main's green u6 grid, job 332924). The theme change
+    # itself stays covered by the capture-160x40 slice, which DOES diff.
     - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_tool_result_script.txt
-      --mock-tool Read --cols 160 --rows 40
+      --mock-tool Read --cols 160 --rows 40 --theme dark
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6"
     # Same determinism precondition as the chain above: a U6 grid is evidence only once the same
     # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so
@@ -3335,7 +3339,7 @@ tui-parity:
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_tool_result_script.txt --mock-tool Read
-      --cols 160 --rows 40
+      --cols 160 --rows 40 --theme dark
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6 (re-record)"'
     - >-
       bash -c 'set -o pipefail;
@@ -3416,11 +3420,13 @@ tui-parity:
     # diff in `capture-160x40/` selects `[0-9]*/ | sort | tail -1`, so a folded grid landing there
     # (or in `capture-160x40-u6/`) would become "the latest fixture" and be diffed against the
     # wrong scenario — exit 2 with nothing wrong with the product.
+    # `--theme dark` for the same load-bearing reason as the U6 arm above: `check_folded_block`
+    # finds its call row with `^\s*[»▶]\s+`, which the IRC shape does not satisfy at column 0.
     - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_tool_fold_script.txt
-      --mock-tool Read --cols 160 --rows 40
+      --mock-tool Read --cols 160 --rows 40 --theme dark
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold"
     # Same determinism precondition as every chain above: a folded grid is evidence only once the
     # same binary reproduces it byte-for-byte, including the step the toggle lands on.
@@ -3430,7 +3436,7 @@ tui-parity:
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture-b"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_tool_fold_script.txt --mock-tool Read
-      --cols 160 --rows 40
+      --cols 160 --rows 40 --theme dark
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold (re-record)"'
     - >-
       bash -c 'set -o pipefail;
