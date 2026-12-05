@@ -307,18 +307,29 @@ impl ItemPlan {
             out.push(format!("    held ({}): {held}", self.finding.label()));
         }
         for resolution in &self.resolutions {
-            out.push(format!("    resolved {}: {}", resolution.unit, resolution.why));
+            out.push(format!(
+                "    resolved {}: {}",
+                resolution.unit, resolution.why
+            ));
         }
         for unit in &self.unresolved {
             out.push(format!(
                 "    UNAPPLIED conflict in {} — kept as Jack has it",
-                if unit.is_empty() { "<frontmatter>" } else { unit }
+                if unit.is_empty() {
+                    "<frontmatter>"
+                } else {
+                    unit
+                }
             ));
         }
         for unit in &self.removals {
             out.push(format!(
                 "    removed in the source: {} (kept — add it back by hand or approve later)",
-                if unit.is_empty() { "<frontmatter>" } else { unit }
+                if unit.is_empty() {
+                    "<frontmatter>"
+                } else {
+                    unit
+                }
             ));
         }
         if !self.merge_diff.trim().is_empty() {
@@ -761,7 +772,10 @@ pub fn validate(text: &str, layer_root: &Path, configured: &BTreeSet<String>) ->
             Some(_) => {}
         }
     }
-    for line in text.lines().filter(|l| l.trim_start().starts_with("tools:")) {
+    for line in text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("tools:"))
+    {
         for tool in line
             .trim_start()
             .trim_start_matches("tools:")
@@ -771,7 +785,9 @@ pub fn validate(text: &str, layer_root: &Path, configured: &BTreeSet<String>) ->
         {
             if let Some(server) = adopt::mcp_server_of(tool) {
                 if !configured.contains(server) {
-                    faults.push(format!("tool {tool} names server {server}, which is not configured"));
+                    faults.push(format!(
+                        "tool {tool} names server {server}, which is not configured"
+                    ));
                 }
             }
         }
@@ -823,7 +839,9 @@ pub fn snapshot(project: &Path, plugin: &Path) -> Result<PathBuf, String> {
     // advanced past the source, so the next run would read every just-reverted source edit as
     // "changed only in Jack" and skip it — the merge would look applied while the files said
     // otherwise. Absent on a first run, and genuinely absent is not a failure.
-    let base = project.join(jack_config::PROJECT_SETTINGS_DIR).join(BASE_DIR);
+    let base = project
+        .join(jack_config::PROJECT_SETTINGS_DIR)
+        .join(BASE_DIR);
     if base.is_dir() {
         copy_tree(&base, &dir.join(BASE_DIR))?;
     }
@@ -838,9 +856,9 @@ pub fn newest_snapshot(project: &Path) -> Option<PathBuf> {
     source::entries(&project.join(jack_config::PROJECT_SETTINGS_DIR))
         .into_iter()
         .rfind(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("merge-snapshot-") && p.join("MANIFEST").is_file()
-            })
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("merge-snapshot-") && p.join("MANIFEST").is_file())
         })
 }
 
@@ -854,8 +872,8 @@ pub fn newest_snapshot(project: &Path) -> Option<PathBuf> {
 /// A message when the snapshot is unreadable or the restore fails.
 pub fn rollback(snapshot: &Path) -> Result<PathBuf, String> {
     let manifest = snapshot.join("MANIFEST");
-    let plugin = fs::read_to_string(&manifest)
-        .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+    let plugin =
+        fs::read_to_string(&manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
     let plugin = PathBuf::from(plugin.trim());
     if plugin.as_os_str().is_empty() {
         return Err(format!("{} names no plugin root", snapshot.display()));
@@ -870,7 +888,9 @@ pub fn rollback(snapshot: &Path) -> Result<PathBuf, String> {
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| format!("{} is not under a project", plugin.display()))?;
-    let base = project.join(jack_config::PROJECT_SETTINGS_DIR).join(BASE_DIR);
+    let base = project
+        .join(jack_config::PROJECT_SETTINGS_DIR)
+        .join(BASE_DIR);
     let kept = snapshot.join(BASE_DIR);
     let _ = fs::remove_dir_all(&base);
     if kept.is_dir() {
@@ -966,7 +986,11 @@ pub fn require_plugin(project: &Path) -> Result<PathBuf, String> {
 /// # Errors
 ///
 /// A message when the manifest cannot be written.
-pub fn ensure_manifest(plugin: &Path, dry_run: bool, notes: &mut Vec<String>) -> Result<(), String> {
+pub fn ensure_manifest(
+    plugin: &Path,
+    dry_run: bool,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
     let manifest = plugin
         .join(crate::plugin_ident::MANIFEST_DIR)
         .join(crate::plugin_ident::PLUGIN_FILE);
@@ -1030,7 +1054,8 @@ pub fn plan(stage: &Stage<'_>, plugin: &Path) -> Result<Plan, String> {
         plugin: plugin.to_path_buf(),
     };
     if let Some(id) = stage.evidence {
-        out.notes.push(format!("evidence: the source session {id}'s own edits"));
+        out.notes
+            .push(format!("evidence: the source session {id}'s own edits"));
     }
 
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1453,7 +1478,9 @@ fn collect(
     // `stream()` is called INSIDE the runtime: a reqwest transport needs a reactor to start a
     // request, and calling it from the bare thread is "there is no reactor running".
     runtime.block_on(async {
-        let mut stream = provider.stream(request).map_err(|e| format!("start: {e}"))?;
+        let mut stream = provider
+            .stream(request)
+            .map_err(|e| format!("start: {e}"))?;
         let mut out = String::new();
         // A `Result` frame is a hard stop: a half-parsed answer would resolve sections from a
         // truncated document, which is worse than reporting the conflict unapplied.
@@ -1533,9 +1560,18 @@ mod tests {
     fn only_the_moved_side_is_named() {
         let theirs = BASE.replace("old", "new");
         let ours = BASE.replace("shared", "mine");
-        assert_eq!(classify(Some(BASE), Some(BASE), &theirs), Finding::SourceChanged);
-        assert_eq!(classify(Some(BASE), Some(ours.as_str()), BASE), Finding::JackChanged);
-        assert_eq!(classify(Some(BASE), Some(ours.as_str()), &theirs), Finding::BothChanged);
+        assert_eq!(
+            classify(Some(BASE), Some(BASE), &theirs),
+            Finding::SourceChanged
+        );
+        assert_eq!(
+            classify(Some(BASE), Some(ours.as_str()), BASE),
+            Finding::JackChanged
+        );
+        assert_eq!(
+            classify(Some(BASE), Some(ours.as_str()), &theirs),
+            Finding::BothChanged
+        );
         assert_eq!(classify(Some(BASE), Some(BASE), BASE), Finding::Current);
     }
 
@@ -1543,7 +1579,11 @@ mod tests {
     fn a_jack_only_section_is_never_removed() {
         let ours = format!("{BASE}\n## Jack only\nlocal\n");
         let merged = merge_units(Some(BASE), Some(ours.as_str()), BASE);
-        assert!(merged.text.contains("## Jack only"), "kept:\n{}", merged.text);
+        assert!(
+            merged.text.contains("## Jack only"),
+            "kept:\n{}",
+            merged.text
+        );
         assert!(merged.removals.is_empty(), "and not reported as a removal");
     }
 
@@ -1561,15 +1601,26 @@ mod tests {
         let ours = format!("{BASE}\n## Jack only\nlocal\n");
         let merged = merge_units(Some(BASE), Some(ours.as_str()), &theirs);
         assert!(merged.text.contains("new"), "ported:\n{}", merged.text);
-        assert!(merged.text.contains("## Jack only"), "additive:\n{}", merged.text);
-        assert!(merged.conflicts.is_empty(), "a one-sided edit is not a conflict");
+        assert!(
+            merged.text.contains("## Jack only"),
+            "additive:\n{}",
+            merged.text
+        );
+        assert!(
+            merged.conflicts.is_empty(),
+            "a one-sided edit is not a conflict"
+        );
     }
 
     #[test]
     fn an_ancestor_the_source_left_alone_stays_jacks() {
         let ours = BASE.replace("shared", "mine");
         let merged = merge_units(Some(BASE), Some(ours.as_str()), BASE);
-        assert!(merged.text.contains("mine"), "Jack's text kept:\n{}", merged.text);
+        assert!(
+            merged.text.contains("mine"),
+            "Jack's text kept:\n{}",
+            merged.text
+        );
     }
 
     #[test]
@@ -1577,7 +1628,11 @@ mod tests {
         let doc = "---\nname: a\n---\n\n## Keep\none\n\n## Keep\ntwo\n";
         let merged = merge_units(Some(doc), Some(doc), doc);
         // A repeated heading is the document itself, so untouched text keeps both bodies.
-        assert!(merged.text.contains("one") && merged.text.contains("two"), "{}", merged.text);
+        assert!(
+            merged.text.contains("one") && merged.text.contains("two"),
+            "{}",
+            merged.text
+        );
         assert!(merged.conflicts.is_empty() && merged.removals.is_empty());
     }
 
@@ -1604,7 +1659,11 @@ mod tests {
         assert!(merged.text.contains("## Loose"), "but kept in the item");
         // Second run: the source is unchanged, so nothing is left to report.
         let again = merge_units(Some(base.as_str()), Some(merged.text.as_str()), &theirs);
-        assert!(again.removals.is_empty(), "reported once: {:?}", again.removals);
+        assert!(
+            again.removals.is_empty(),
+            "reported once: {:?}",
+            again.removals
+        );
     }
 
     #[test]
@@ -1620,13 +1679,23 @@ mod tests {
         let theirs = BASE.replace("old", "new");
         let ours = BASE.replace("old", "mine");
         let merged = merge_units(Some(BASE), Some(ours.as_str()), &theirs);
-        assert_eq!(merged.conflicts.len(), 1, "the section both rewrote: {:?}", merged.conflicts);
+        assert_eq!(
+            merged.conflicts.len(),
+            1,
+            "the section both rewrote: {:?}",
+            merged.conflicts
+        );
         // Jack's answer was applied into the document; the base must NOT adopt it.
         let open = vec!["## Loose".to_string()];
         let base = reconcile(Some(BASE), &theirs, &merged.text, &open);
         assert!(base.contains("old"), "the ancestor stays:\n{base}");
         let again = merge_units(Some(base.as_str()), Some(merged.text.as_str()), &theirs);
-        assert_eq!(again.conflicts.len(), 1, "still a conflict next run: {:?}", again.conflicts);
+        assert_eq!(
+            again.conflicts.len(),
+            1,
+            "still a conflict next run: {:?}",
+            again.conflicts
+        );
     }
 
     #[test]

@@ -19,10 +19,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "jack-takeover-merge-{tag}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("jack-takeover-merge-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create scratch");
         Self { path }
@@ -104,7 +102,11 @@ fn fixture(scratch: &Scratch) {
     let b_base = base_doc("agent-b");
     fs::write(base.join("agent-b.md"), &b_base).expect("base b");
     fs::write(source.join("agent-b.md"), &b_base).expect("source b");
-    fs::write(plugin.join("agent-b.md"), jack_doc("agent-b", "Jack's local fix")).expect("jack b");
+    fs::write(
+        plugin.join("agent-b.md"),
+        jack_doc("agent-b", "Jack's local fix"),
+    )
+    .expect("jack b");
 
     // C — both sides edited DIFFERENT sections: source adds one, Jack adds one.
     let c_base = base_doc("agent-c");
@@ -114,7 +116,11 @@ fn fixture(scratch: &Scratch) {
         format!("{c_base}\n## Source only\nadded by the source\n"),
     )
     .expect("source c");
-    fs::write(plugin.join("agent-c.md"), jack_doc("agent-c", "Jack's local fix")).expect("jack c");
+    fs::write(
+        plugin.join("agent-c.md"),
+        jack_doc("agent-c", "Jack's local fix"),
+    )
+    .expect("jack c");
 }
 
 fn jack(scratch: &Scratch, args: &[&str]) -> Output {
@@ -155,12 +161,19 @@ fn the_source_edit_and_jacks_block_both_survive() {
     let out = jack(&scratch, &[]);
     assert!(out.status.success(), "merge exits 0: {}", stderr_of(&out));
 
-    let plugin = scratch.project().join(".jack").join("plugin").join("agents");
+    let plugin = scratch
+        .project()
+        .join(".jack")
+        .join("plugin")
+        .join("agents");
 
     // A: the source's new section was imported.
     let a = read(&plugin.join("agent-a.md"));
     assert!(a.contains("added by A"), "A's edit is imported:\n{a}");
-    assert!(a.contains("Jack's own block"), "A's shared block survives:\n{a}");
+    assert!(
+        a.contains("Jack's own block"),
+        "A's shared block survives:\n{a}"
+    );
 
     // B: Jack's block survived, and the source did not overwrite it.
     let b = read(&plugin.join("agent-b.md"));
@@ -168,10 +181,16 @@ fn the_source_edit_and_jacks_block_both_survive() {
 
     // C: merged — both sides' additions are present, and the shared ancestor is still there.
     let c = read(&plugin.join("agent-c.md"));
-    assert!(c.contains("added by the source"), "C carries the source:\n{c}");
+    assert!(
+        c.contains("added by the source"),
+        "C carries the source:\n{c}"
+    );
     assert!(c.contains("Jack's local fix"), "C keeps Jack's block:\n{c}");
     assert!(c.contains("original wording"), "C keeps the ancestor:\n{c}");
-    assert!(c.contains("## Jack keeps this"), "C keeps the base block:\n{c}");
+    assert!(
+        c.contains("## Jack keeps this"),
+        "C keeps the base block:\n{c}"
+    );
 
     // No data loss: every section either side had is still on disk.
     for doc in [&a, &b, &c] {
@@ -179,7 +198,13 @@ fn the_source_edit_and_jacks_block_both_survive() {
     }
 
     // The source tree is read-only under this verb too.
-    let source_a = read(&scratch.project().join(".claude").join("agents").join("agent-a.md"));
+    let source_a = read(
+        &scratch
+            .project()
+            .join(".claude")
+            .join("agents")
+            .join("agent-a.md"),
+    );
     assert!(source_a.contains("added by A"));
 }
 
@@ -190,14 +215,22 @@ fn a_re_run_is_a_no_op() {
     fixture(&scratch);
     assert!(jack(&scratch, &[]).status.success());
 
-    let plugin = scratch.project().join(".jack").join("plugin").join("agents");
+    let plugin = scratch
+        .project()
+        .join(".jack")
+        .join("plugin")
+        .join("agents");
     let first: Vec<String> = ["agent-a.md", "agent-b.md", "agent-c.md"]
         .iter()
         .map(|n| read(&plugin.join(n)))
         .collect();
 
     let out = jack(&scratch, &[]);
-    assert!(out.status.success(), "second run exits 0: {}", stderr_of(&out));
+    assert!(
+        out.status.success(),
+        "second run exits 0: {}",
+        stderr_of(&out)
+    );
     let second: Vec<String> = ["agent-a.md", "agent-b.md", "agent-c.md"]
         .iter()
         .map(|n| read(&plugin.join(n)))
@@ -217,7 +250,11 @@ fn a_re_run_is_a_no_op() {
 fn a_dry_run_plans_without_writing() {
     let scratch = Scratch::new("dry");
     fixture(&scratch);
-    let plugin = scratch.project().join(".jack").join("plugin").join("agents");
+    let plugin = scratch
+        .project()
+        .join(".jack")
+        .join("plugin")
+        .join("agents");
     let before = read(&plugin.join("agent-a.md"));
 
     let out = jack(&scratch, &["--dry-run"]);
@@ -238,7 +275,11 @@ fn a_dry_run_plans_without_writing() {
 fn accept_none_applies_nothing_but_still_reports() {
     let scratch = Scratch::new("none");
     fixture(&scratch);
-    let plugin = scratch.project().join(".jack").join("plugin").join("agents");
+    let plugin = scratch
+        .project()
+        .join(".jack")
+        .join("plugin")
+        .join("agents");
     let before = read(&plugin.join("agent-a.md"));
 
     let out = jack(&scratch, &["--accept", "none"]);
@@ -264,7 +305,10 @@ fn no_plugin_is_a_named_refusal() {
     let out = jack(&scratch, &[]);
     assert!(!out.status.success(), "refuses");
     let text = stderr_of(&out);
-    assert!(text.contains("no adopted plugin"), "names the cause:\n{text}");
+    assert!(
+        text.contains("no adopted plugin"),
+        "names the cause:\n{text}"
+    );
     assert!(
         text.contains("takeover config"),
         "and the command that fixes it:\n{text}"
@@ -292,7 +336,10 @@ fn without_the_flag_the_plan_still_prints() {
     assert!(out.status.success(), "exits 0: {}", stderr_of(&out));
 
     let text = stdout_of(&out);
-    assert!(text.contains("agent-a"), "the plan is still printed:\n{text}");
+    assert!(
+        text.contains("agent-a"),
+        "the plan is still printed:\n{text}"
+    );
     assert!(
         text.contains("JACK_TAKEOVER_AGENTIC"),
         "and it names the flag:\n{text}"
@@ -304,14 +351,22 @@ fn without_the_flag_the_plan_still_prints() {
 fn rollback_restores_the_plugin() {
     let scratch = Scratch::new("rollback");
     fixture(&scratch);
-    let plugin = scratch.project().join(".jack").join("plugin").join("agents");
+    let plugin = scratch
+        .project()
+        .join(".jack")
+        .join("plugin")
+        .join("agents");
     let before = read(&plugin.join("agent-a.md"));
 
     assert!(jack(&scratch, &[]).status.success());
     assert_ne!(before, read(&plugin.join("agent-a.md")), "the merge wrote");
 
     let out = jack(&scratch, &["--rollback"]);
-    assert!(out.status.success(), "rollback exits 0: {}", stderr_of(&out));
+    assert!(
+        out.status.success(),
+        "rollback exits 0: {}",
+        stderr_of(&out)
+    );
     assert_eq!(before, read(&plugin.join("agent-a.md")), "restored");
 }
 
@@ -327,7 +382,11 @@ fn rollback_restores_the_base_too() {
     let before = read(&base.join("agent-a.md"));
 
     assert!(jack(&scratch, &[]).status.success());
-    assert_ne!(before, read(&base.join("agent-a.md")), "the merge moved the base");
+    assert_ne!(
+        before,
+        read(&base.join("agent-a.md")),
+        "the merge moved the base"
+    );
 
     assert!(jack(&scratch, &["--rollback"]).status.success());
     assert_eq!(before, read(&base.join("agent-a.md")), "the base came back");
@@ -384,7 +443,10 @@ fn a_section_removed_in_the_source_is_kept_and_reported() {
     // The source rewrote the file without the `## Jack keeps this` section.
     fs::write(
         &source,
-        format!("{}## Shared\noriginal wording\n", PRELUDE.replace("{NAME}", "agent-a")),
+        format!(
+            "{}## Shared\noriginal wording\n",
+            PRELUDE.replace("{NAME}", "agent-a")
+        ),
     )
     .expect("source");
 

@@ -885,24 +885,27 @@ fn run_merge(args: &MergeArgs, streams: &mut Streams) -> Outcome {
 
     // The session is optional, so its root is resolved only when one was asked for: a project whose
     // install is gone (or a plain `--dry-run` with no `--session`) must not fail on the lookup.
-    let evidence = args.session.as_deref().and_then(|id| {
-        match resolved_root(args.root.as_deref()) {
-            Ok(root) => {
-                let found = merge::evidence(&root.path, id);
-                if found.is_none() {
-                    streams.err(&format!(
+    let evidence =
+        args.session
+            .as_deref()
+            .and_then(|id| match resolved_root(args.root.as_deref()) {
+                Ok(root) => {
+                    let found = merge::evidence(&root.path, id);
+                    if found.is_none() {
+                        streams.err(&format!(
                         "takeover: session {id} not found under {} — the resolver runs without it",
                         root.path.display()
                     ));
+                    }
+                    found
                 }
-                found
-            }
-            Err(e) => {
-                streams.err(&format!("takeover: {e}; the resolver runs without a session"));
-                None
-            }
-        }
-    });
+                Err(e) => {
+                    streams.err(&format!(
+                        "takeover: {e}; the resolver runs without a session"
+                    ));
+                    None
+                }
+            });
 
     #[cfg(feature = "live-transport")]
     let live = merge::LiveResolver::from_env();
