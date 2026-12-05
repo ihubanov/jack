@@ -1261,6 +1261,23 @@ mod tests {
         row.segments().into_iter().map(|s| s.text).collect()
     }
 
+    /// Serialises the tests that read `SPINNER_ENV`.
+    ///
+    /// `Row::segments()` resolves the spinner through `Spinner::from_env()`, so the variable is
+    /// process-global state that libtest's threads share: `reduced_motion_freezes_the_breath_at_one_shape`
+    /// sets it to `static` and restores it afterwards, and any test pinning a frame's GLYPHS literally
+    /// that happens to run inside that window sees `...` instead of the ring and fails (#798, observed
+    /// as job 332973). The writer and every glyph-pinning reader take this first.
+    static SPINNER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hold [`SPINNER_ENV_LOCK`] for the rest of the test. A poisoned lock is recovered: the guarded
+    /// state is only the environment, and restoring it is the last thing each holder does.
+    fn spinner_env_guard() -> std::sync::MutexGuard<'static, ()> {
+        SPINNER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn sample_payload() -> StatuslinePayload {
         StatuslinePayload {
             session_id: "s1".into(),
@@ -1510,6 +1527,7 @@ mod tests {
     /// where the setting is actually consulted.
     #[test]
     fn reduced_motion_freezes_the_breath_at_one_shape() {
+        let _env = spinner_env_guard();
         let saved = std::env::var_os(SPINNER_ENV);
         std::env::set_var(SPINNER_ENV, "static");
         assert_eq!(Spinner::from_env(), Spinner::Static);
@@ -1621,6 +1639,7 @@ mod tests {
     /// numbers.
     #[test]
     fn working_row_is_the_verb_alone_before_thirty_seconds() {
+        let _env = spinner_env_guard();
         let segs = Row::working(
             0,
             TurnMetrics {
@@ -1645,6 +1664,7 @@ mod tests {
     /// A side never reported stays absent.
     #[test]
     fn working_row_adds_elapsed_and_tokens_after_thirty_seconds() {
+        let _env = spinner_env_guard();
         let segs = Row::working(
             0,
             TurnMetrics {
@@ -1875,6 +1895,7 @@ mod tests {
     /// and that holds after the 30 s reveal too, when only the clock appears.
     #[test]
     fn working_row_draws_no_token_count_before_usage() {
+        let _env = spinner_env_guard();
         let joined: String = Row::working(1, TurnMetrics::default(), None)
             .segments()
             .iter()
