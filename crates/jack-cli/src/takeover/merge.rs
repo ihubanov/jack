@@ -262,9 +262,6 @@ pub struct ItemPlan {
     pub name: String,
     /// The path relative to the plugin root: `agents/x.md`, `skills/y/SKILL.md`.
     pub rel: PathBuf,
-    /// The source file the item came from.
-    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
-    pub source: PathBuf,
     /// Stage 1.
     pub finding: Finding,
     /// What the run does.
@@ -1225,7 +1222,6 @@ pub fn plan(stage: &Stage<'_>, plugin: &Path) -> Result<Plan, String> {
             category: found.category,
             name: found.name,
             rel: found.rel,
-            source: found.path,
             finding,
             outcome,
             held,
@@ -1282,7 +1278,6 @@ fn quiet(found: &Found, outcome: Outcome) -> ItemPlan {
         category: found.category,
         name: found.name.clone(),
         rel: found.rel.clone(),
-        source: found.path.clone(),
         finding: Finding::Current,
         outcome,
         held: None,
@@ -1485,9 +1480,10 @@ fn collect(
         // A `Result` frame is a hard stop: a half-parsed answer would resolve sections from a
         // truncated document, which is worse than reporting the conflict unapplied.
         while let Some(frame) = stream.next().await {
-            match frame.map_err(|e| format!("stream: {e}"))? {
-                jack_provider::Event::TextDelta { text } => out.push_str(&text),
-                _ => {}
+            if let jack_provider::Event::TextDelta { text } =
+                frame.map_err(|e| format!("stream: {e}"))?
+            {
+                out.push_str(&text);
             }
         }
         Ok(out)
