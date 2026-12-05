@@ -82,6 +82,7 @@ pub use question_dialog::{
 };
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use session_picker::{SessionChoice, SessionPicker, SessionRow};
+pub use splash::SplashMode;
 pub use status::{effort_status_token, header_line, POOL_WAIT_VERB};
 
 /// #782: the pool the main thread is blocked on, shared by `Arc` between the turn loop and the
@@ -1010,14 +1011,15 @@ pub trait Ui: Send + Sync {
     /// same posture `AskUserQuestion` takes when no interviewer is installed.
     async fn request_question(&self, questions: Vec<DialogQuestion>) -> QuestionOutcome;
 
-    /// #770: a restored transcript is about to be replayed, so the startup splash must stay up.
+    /// #809: the session already has text, so the startup art gives way to the one-row mark.
     ///
-    /// A replay emits the same [`UiEvent::UserTurn`] a live turn does; without this hold the first
-    /// replayed message would take the mark down before the operator ever saw it. Released by
-    /// [`Ui::end_replay`]. Renders nothing, so a non-interactive renderer ignores it.
+    /// A replay emits the same [`UiEvent::UserTurn`] a live turn does. Called by the launch before
+    /// a resumed session's first frame, so the art never covers the transcript the operator resumed
+    /// for; a fresh session collapses at its own first message instead. One-way. Renders nothing, so
+    /// a non-interactive renderer ignores it.
     fn begin_replay(&self) {}
 
-    /// #770: the replay is over. The mark still greets until the first real turn clears it.
+    /// #809: the replay is over. The mark stays collapsed — the session has text either way.
     fn end_replay(&self) {}
 }
 

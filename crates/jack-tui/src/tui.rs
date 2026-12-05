@@ -48,7 +48,7 @@ use std::io::{Read as _, Seek as _, Stdout};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1146,15 +1146,31 @@ pub struct TuiUi<B: Backend> {
     /// ([`TuiUi::set_rendition`]) from the terminal's declared colour support, so the render path
     /// itself never reads the environment and a pinned frame stays deterministic.
     rendition: Mutex<crate::splash::Rendition>,
-    /// #770: whether the startup splash is still owed. It starts owed, and the first REAL user turn
-    /// clears it, which is what makes the mark greet and then yield. Gating on an empty transcript
-    /// alone was the #770 bug: a resumed session replays its history before the first frame, so the
-    /// transcript was never empty and `--resume`/`-c` never drew the splash at all.
-    splash_owed: Mutex<bool>,
-    /// #770: true while a restored transcript is being replayed. A replayed turn emits the same
-    /// `UserTurn` a live one does, so without this guard the replay would clear [`Self::splash_owed`]
-    /// at its first message and the splash would be suppressed exactly as before.
-    replay_hold: Mutex<bool>,
+    /// #809: whether the full art may EVER draw (`ui.splash`, default full). Resolved once at launch
+    /// and pushed in, so the render path reads no environment.
+    splash_mode: Mutex<crate::splash::SplashMode>,
+    /// #809: set the moment the session has any transcript at all — a resumed session before its
+    /// replay, or the first message of a live one — and never cleared.
+    ///
+    /// This replaces #770's `splash_owed` gate. That flag asked "has the operator's own turn
+    /// landed?", so a resumed session held the whole 28-row picture over its history until the
+    /// operator typed. The question is really "does this screen already carry text?", and once it
+    /// does the art has to go: it costs the conversation rows for a mark the operator has seen.
+    splash_stage: Mutex<crate::splash::SplashStage>,
+    /// #809: true for the span of a resumed session's replay. A REPLAYED turn must not escalate
+    /// `Compact` to `Gone`: the operator resumed to read history, and the mark they were owed at
+    /// launch stays until their own first live turn (`gate147`).
+    replay_active: AtomicBool,
+    /// #809: `false` from `crossterm_quiet` until [`Self::first_frame`], which is deferred past the
+    /// theme resolution. The banner is painted from the theme, and drawing it under the default
+    /// palette first is exactly the old-logo-then-new-logo flash.
+    frame_live: AtomicBool,
+    /// #809: the load animation's frame counter, advanced by [`Self::splash_tick`].
+    splash_frame: AtomicU32,
+    /// #809: is the splash still animating? True from the first frame until the launch calls
+    /// [`Self::splash_loaded`]. While true a 30 fps timer repaints; once false the workmark is
+    /// static and the timer is stopped, so an idle session costs no frames for a mark already read.
+    splash_animating: AtomicBool,
     /// #758: which zone the DISPLAY clock renders in. Resolved once at launch (`ui.clock`, else
     /// [`ClockZone::Local`]) and pushed in by the runner, so no render path reads the environment
     /// and a pinned frame stays deterministic.
@@ -1373,7 +1389,54 @@ impl<B: Backend> TuiUi<B> {
 
     /// A renderer drawing to `backend`, with the composer live from its first frame.
     pub fn new(backend: B) -> Self {
-        Self::build(backend, true)
+        Self::build(backend, true, true)
+    }
+
+    /// #809: paint the first frame and open the render path. Idempotent.
+    ///
+    /// Until this runs the renderer is attached but blank, which is what lets the launch resolve the
+    /// theme first (see [`Self::crossterm_quiet`]). Every `new`/`new_starting` renderer has already
+    /// painted, so calling it there is a no-op.
+    pub fn first_frame(&self) {
+        if self
+            .frame_live
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        self.draw();
+    }
+
+    /// #809: begin the load animation. Called by the real launch, so a scripted renderer keeps a
+    /// pinned still frame.
+    pub fn splash_start(&self) {
+        self.splash_animating.store(true, Ordering::Relaxed);
+    }
+
+    /// #809: one animation frame — advance the counter and repaint. A no-op once loaded, which is
+    /// what lets the launch keep one timer and never check a flag of its own.
+    pub fn splash_tick(&self) {
+        if !self.splash_animating.load(Ordering::Relaxed) {
+            return;
+        }
+        self.splash_frame.fetch_add(1, Ordering::Relaxed);
+        self.draw();
+    }
+
+    /// #809: the session finished loading, so the wordmark is left static. Idempotent.
+    ///
+    /// The caller stops its timer on this: from here a repaint is owed only when something else
+    /// changes, so an idle session with a splash up renders no frames at all.
+    pub fn splash_loaded(&self) {
+        if self.splash_animating.swap(false, Ordering::Relaxed) {
+            self.draw();
+        }
+    }
+
+    /// #809: is the splash still animating? The launch's timer reads this to stop itself.
+    #[must_use]
+    pub fn splash_animating(&self) -> bool {
+        self.splash_animating.load(Ordering::Relaxed)
     }
 
     /// #513: a renderer whose composer starts INERT. The interactive launch calls this (via
@@ -1382,10 +1445,10 @@ impl<B: Backend> TuiUi<B> {
     /// ready to type into. A scripted/test renderer uses [`TuiUi::new`], which has no startup
     /// window.
     pub fn new_starting(backend: B) -> Self {
-        Self::build(backend, false)
+        Self::build(backend, false, true)
     }
 
-    fn build(backend: B, input_live: bool) -> Self {
+    fn build(backend: B, input_live: bool, first_frame: bool) -> Self {
         let mut terminal = Terminal::new(backend).expect("terminal init");
         // Erase before the first write (#132): ratatui's first `draw` diffs against a default
         // buffer and skips blank cells, so any content already on the primary screen (the shell
@@ -1466,8 +1529,14 @@ impl<B: Backend> TuiUi<B> {
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
             rendition: Mutex::new(crate::splash::Rendition::from_env()),
-            splash_owed: Mutex::new(true),
-            replay_hold: Mutex::new(false),
+            splash_mode: Mutex::new(crate::splash::SplashMode::Full),
+            splash_stage: Mutex::new(crate::splash::SplashStage::Art),
+            replay_active: AtomicBool::new(false),
+            frame_live: AtomicBool::new(first_frame),
+            // Only the real launch animates (`new`/`new_starting` callers are scripted or tests, and
+            // a pinned frame must stay pinned). `crossterm_quiet` turns it on with the frame.
+            splash_frame: AtomicU32::new(0),
+            splash_animating: AtomicBool::new(false),
             clock_zone: Mutex::new(ClockZone::Local),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             session_label: Mutex::new(String::new()),
@@ -1736,33 +1805,68 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
-    /// #770: hold the splash open across a restored-transcript replay.
+    /// #809: the session already has text, so the art gives way to the one-row mark.
     ///
-    /// A replayed turn emits the same [`UiEvent::UserTurn`] a live one does, so without this the
-    /// replay's first message would clear [`Self::splash_owed`] and a resumed session would open on
-    /// bare history — exactly the bug. [`Self::end_replay`] releases the hold; the flag stays owed
-    /// until a REAL turn clears it.
+    /// Idempotent and one-way. The launch calls it BEFORE the replay when it is resuming a session
+    /// with history, so the very first frame is already collapsed and no 28-row picture covers the
+    /// transcript the operator resumed for; the replay's own turns then keep it collapsed.
     pub fn begin_replay(&self) {
-        *self.replay_hold.lock().unwrap() = true;
-    }
-
-    /// #770: end the replay hold; the mark still greets until the first live turn.
-    pub fn end_replay(&self) {
-        *self.replay_hold.lock().unwrap() = false;
+        self.replay_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut stage = self.splash_stage.lock().unwrap();
+        if *stage == crate::splash::SplashStage::Art {
+            *stage = crate::splash::SplashStage::Compact;
+        }
+        drop(stage);
         self.draw();
     }
 
-    /// #770: clear the owed splash at the first real user turn, so the mark greets and then yields.
+    /// #809: a replay finished. Only the replay marker clears, so the one-row mark the resume was
+    /// given survives until the operator's own turn takes it down.
+    pub fn end_replay(&self) {
+        self.replay_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.draw();
+    }
+
+    /// #809: collapse the art now that the transcript carries a message.
     ///
-    /// Called from the `UserTurn` arm; a no-op while a replay holds it open.
+    /// Called from the `UserTurn` arm, so a LIVE session collapses at exactly the same moment a
+    /// resumed one does: on its first message, never at a later operator turn.
     fn yield_splash(&self) {
-        if *self.replay_hold.lock().unwrap() {
+        // A replayed turn is the transcript being restored, not the operator typing, so it leaves
+        // the mark alone; only a live turn takes it the rest of the way down.
+        if self
+            .replay_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
-        let mut owed = self.splash_owed.lock().unwrap();
-        if *owed {
-            *owed = false;
+        let mut stage = self.splash_stage.lock().unwrap();
+        if *stage != crate::splash::SplashStage::Gone {
+            *stage = crate::splash::SplashStage::Gone;
+            // Drawn from the arm's normal repaint, not here: this holds the lock.
         }
+    }
+
+    /// #809: `ui.splash` — whether the full art may draw at all.
+    pub fn set_splash_mode(&self, mode: crate::splash::SplashMode) {
+        *self.splash_mode.lock().unwrap() = mode;
+        self.draw();
+    }
+
+    /// #809: the active `ui.splash` value, so the launch can decide whether an animation is worth
+    /// starting without reaching into the renderer's locks.
+    #[must_use]
+    pub fn splash_mode(&self) -> crate::splash::SplashMode {
+        *self.splash_mode.lock().unwrap()
+    }
+
+    /// #773: the active rendition, so the launch can tell a colour terminal (which may animate) from
+    /// the mono fallback (which may not — a moving picture in no colour reads as flicker).
+    #[must_use]
+    pub fn rendition(&self) -> crate::splash::Rendition {
+        *self.rendition.lock().unwrap()
     }
 
     /// #758: choose the zone the display clock renders in (`ui.clock`, else local).
@@ -5878,6 +5982,13 @@ impl<B: Backend> TuiUi<B> {
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
+        // #809: a `crossterm_quiet` renderer is attached but blank until `first_frame`, so the
+        // launch can resolve the theme first. Every redraw that arrives before it (setting the
+        // header, the theme, the rendition — all of which `draw`) stays off screen, which is what
+        // keeps the default palette from flashing.
+        if !self.frame_live.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         // #771: advance the one-time tip cursor for THIS frame before anything can return early.
         // Doing it here (not in the shortcut-view draws) means the tips still cycle when a pager
         // or the full transcript is up, so a hold always expires and a tip can never stick.
@@ -6263,17 +6374,22 @@ impl<B: Backend> TuiUi<B> {
             // zero rows and the conversation gets them back.
             let (activity, agent_hits) = self.activity_lines(f.area().width);
             let activity_h = activity.len() as u16;
-            // #319: the startup splash stands above the header until the first turn lands, so it
-            // greets the operator and then yields the screen to the conversation. It is skipped on
-            // a frame too short or too narrow to hold it without squeezing the transcript.
+            // #319: the startup splash stands above the header. It is skipped on a frame too short
+            // or too narrow to hold it without squeezing the transcript.
             //
-            // #770: the gate is `splash_owed`, NOT an empty transcript. A resumed session replays its
-            // history before the first frame, so the transcript was already populated and
-            // `--resume`/`-c` never drew the mark at all — they opened on a bare header. The replay
-            // is held off clearing the flag ([`Self::begin_replay`]), so a restored session greets
-            // exactly like a fresh one and yields at its first REAL turn.
-            let rendition = *self.rendition.lock().unwrap();
-            let banner = if *self.splash_owed.lock().unwrap() {
+            // #809: two independent gates, both needed. `ui.splash` (default `Full`) decides whether
+            // the ART may draw at all, and `splash_collapsed` says the session already has text — a
+            // resumed session BEFORE its replay, or any session at its first message. Once text is
+            // up the art costs a conversation 28 rows to repeat a mark the operator has seen, which
+            // is the defect; the one-row compact mark is all that is allowed to remain.
+            let mode = *self.splash_mode.lock().unwrap();
+            let stage = *self.splash_stage.lock().unwrap();
+            let full_art_allowed =
+                mode == crate::splash::SplashMode::Full && stage == crate::splash::SplashStage::Art;
+            let banner = if mode == crate::splash::SplashMode::Off {
+                Vec::new()
+            } else if full_art_allowed {
+                let rendition = *self.rendition.lock().unwrap();
                 // #798: the judge's startup verdict, when the launch pass measured one. Read before
                 // the theme split so BOTH renditions carry it — the default splash has no facts row
                 // of its own, so borrowing the `irc` branch's would leave the warning invisible on
@@ -6290,6 +6406,15 @@ impl<B: Backend> TuiUi<B> {
                         (model, if display.is_empty() { label } else { display })
                     };
                     let cwd = self.cwd.lock().unwrap().display().to_string();
+                    // #809: the load animation, only while the artifact may still change. A
+                    // static wordmark passes `None`, so a settled mark costs no overlay work.
+                    let anim = if self.splash_animating.load(Ordering::Relaxed) {
+                        Some(crate::splash::overlay(
+                            self.splash_frame.load(Ordering::Relaxed),
+                        ))
+                    } else {
+                        None
+                    };
                     irc_banner_lines(
                         f.area().width,
                         f.area().height,
@@ -6300,6 +6425,7 @@ impl<B: Backend> TuiUi<B> {
                         &session,
                         &cwd,
                         health.as_deref(),
+                        anim.as_ref(),
                     )
                 } else {
                     banner_lines(
@@ -6310,7 +6436,23 @@ impl<B: Backend> TuiUi<B> {
                         health.as_deref(),
                     )
                 }
+            } else if mode == crate::splash::SplashMode::Compact
+                || stage == crate::splash::SplashStage::Compact
+            {
+                // An operator who asked for `compact` gets the one-row mark for the whole session:
+                // the art never draws, and the mark keeps drawing once the session has text —
+                // asking for it means exactly that. A RESUMED session reaches here too while its
+                // replay runs: it was given the mark at launch and keeps it until its own turn.
+                let health = self.memory_health.lock().unwrap().clone();
+                compact_banner(f.area().width, f.area().height, &theme, health.as_deref())
             } else {
+                // #809/`Full`: the session has text, so the art GIVES WAY ENTIRELY rather than
+                // shrinking to a one-row mark. The mark costs a row wherever it is drawn, and every
+                // row it took was one the transcript or the header wanted: with it a tail view's
+                // header was pushed off row 0 (`gate149` reads row 0), a question dialog's
+                // explanation lost its last row (`gate154`), a selection could not settle in its
+                // pane (`gate66`, `gate72`, `gate73`), and the trust dialog never painted
+                // (`gate53`). What the art no longer says, the header says instead.
                 Vec::new()
             };
             // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
@@ -6361,7 +6503,17 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 *self.agent_hit_rows.lock().unwrap() = Vec::new();
             }
-            if !banner.is_empty() {
+            // #809: whether a banner was drawn at all. The header reads this to know whether the
+            // `irc` `-!- session` row is on screen, and it has to be taken BEFORE the banner is
+            // moved into the renderer below.
+            let banner_blank = banner.is_empty();
+            // #809: the `irc` banner's own `-!- session` row is drawn by the FULL art only -- the
+            // one-row compact mark carries no facts, so a collapsed frame is blank of the name even
+            // though a mark is on screen. The header's suppression keys on THIS, not on
+            // `banner_blank`, or a resumed `irc` session (compact mark during the replay, #147) would
+            // have the name on neither surface.
+            let irc_session_row_drawn = theme.is_irc() && full_art_allowed;
+            if !banner_blank {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
             }
             // The header (#190), dimmed chrome. Empty → a blank row (harmless). #387: an agent
@@ -6406,8 +6558,23 @@ impl<B: Backend> TuiUi<B> {
             // `\u{b7} runnin`, and the #387 gates that assert a live child says `running` went red.
             // The agent header is bounded by its own content; the session field belongs to the
             // session header alone.
+            //
+            // #809: the `irc` theme normally shows this in its own `-!- session` banner row, which
+            // is why it is suppressed here. But that row belongs to the FULL art, and #809 takes the
+            // art away as soon as the screen has text (and on a resumed session replaces it with the
+            // one-row mark), so the row is gone on exactly the frames that matter — and the
+            // suppression would leave the irc session with no name anywhere. The rule is therefore
+            // "the row is missing, so the header says it", not "the theme is irc, so stay quiet": an
+            // irc session with the art up still keeps its banner row and no duplicate.
             let session_field = match &view {
-                View::Main if !theme.is_irc() => self.session_display.lock().unwrap().clone(),
+                View::Main if !irc_session_row_drawn => {
+                    let display = self.session_display.lock().unwrap().clone();
+                    if display.is_empty() {
+                        self.session_label.lock().unwrap().clone()
+                    } else {
+                        display
+                    }
+                }
                 _ => String::new(),
             };
             let hint = Style::default().fg(theme.resolve(Token::Hint));
@@ -7212,15 +7379,32 @@ impl std::io::Write for SharedWriter {
 }
 
 impl TuiUi<CrosstermBackend<SharedWriter>> {
-    /// Attach to the real terminal via the crossterm backend.
+    /// Attach to the real terminal via the crossterm backend, then paint the first frame.
     pub fn crossterm() -> std::io::Result<Self> {
+        let ui = Self::attach()?;
+        ui.first_frame();
+        Ok(ui)
+    }
+
+    /// #809: attach to the real terminal but paint NOTHING yet — the caller resolves the theme and
+    /// then calls [`Self::first_frame`].
+    ///
+    /// The banner is coloured from the theme, so painting it inside the constructor put the default
+    /// art on screen for a frame before `--theme`/`ui.theme` was read: the old-logo-then-new-logo
+    /// flash. Only this concrete-backend impl can offer it (the quiet path needs a real writer), and
+    /// `TuiUi::crossterm` stays the one-call form for callers with no theme to resolve.
+    pub fn crossterm_quiet() -> std::io::Result<Self> {
+        Self::attach()
+    }
+
+    fn attach() -> std::io::Result<Self> {
         let writer = SharedWriter::new(std::io::stdout());
         // #513: the FIRST frame paints before the launch has spawned its key reader, so it must
         // not advertise a composer that cannot yet accept keys. `new_starting` draws the inert
         // state; the launch clears it with `set_input_live(true)` once the reader is running.
         // The initial frame inside the constructor paints before the deferral handle exists;
         // attach it after.
-        let mut ui = Self::new_starting(CrosstermBackend::new(writer.clone()));
+        let mut ui = Self::build(CrosstermBackend::new(writer.clone()), false, false);
         ui.idle_erase = Some(writer);
         // #478: a real terminal now pays for every frame it is handed, so hold streamed deltas to
         // ~60 fps. A `TestBackend` keeps `None` and paints every event.
@@ -7901,8 +8085,10 @@ fn banner_lines(
                     None => Span::raw(" "),
                     Some(cell) => {
                         let mut style = Style::default();
-                        if let Some(token) = cell.token {
-                            style = style.fg(theme.resolve(token));
+                        // #809: the cell's own literal colour where the rendition carried one, so
+                        // the approved art is drawn as approved rather than re-mapped by role.
+                        if let Some(color) = cell.color(theme) {
+                            style = style.fg(color);
                         }
                         if cell.attr.bold {
                             style = style.add_modifier(Modifier::BOLD);
@@ -7921,7 +8107,53 @@ fn banner_lines(
     rows
 }
 
-/// #760 / #773: the `irc` theme's startup splash — the committed toxic brush-script art and the
+/// #809: the one-row mark drawn once the session has text (or under `ui.splash: compact`).
+///
+/// Exactly one row of banner plus, when the startup vitals pass measured a verdict, its detail row.
+/// The art is never drawn here: repeating a tall picture above a live conversation is the defect.
+/// Below `ART_MIN_WIDTH` the compact mark is all the default art had anyway, so the mark is the same
+/// string on both paths — only the `irc` theme spells it lower-case.
+fn compact_banner(
+    width: u16,
+    height: u16,
+    theme: &Theme,
+    health: Option<&str>,
+) -> Vec<Line<'static>> {
+    // The SAME frame floor as the art ([`banner_lines`]): `gate101` pins six rows as the first
+    // height where the transcript still gets its one row, and a mark drawn below that would take
+    // the only one back. Where the art is suppressed the mark is too.
+    //
+    // #809: the `irc` art is 4 rows, so its floor is the mark's own (`MIN_SPLASH_HEIGHT`); the flat
+    // 24 belongs to the 9-row default art and would suppress the `irc` mark needlessly.
+    let floor = if theme.is_irc() {
+        crate::splash::MIN_SPLASH_HEIGHT
+    } else {
+        24
+    };
+    if width < 40 || height < floor {
+        return Vec::new();
+    }
+    let mark = if theme.is_irc() {
+        crate::splash::IRC_COMPACT
+    } else {
+        crate::splash::COMPACT
+    };
+    let clip = |text: &str| -> String { text.chars().take(width as usize).collect() };
+    let mut rows = vec![Line::from(Span::styled(
+        clip(mark),
+        Style::default().fg(theme.resolve(Token::SpeakerJack)),
+    ))];
+    if let Some(line) = health.map(str::trim).filter(|l| !l.is_empty()) {
+        let text: String = line.chars().take(width as usize).collect();
+        rows.push(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.resolve(Token::DimDetail)),
+        )));
+    }
+    rows
+}
+
+/// #760 / #773 / #809: the `irc` theme's startup splash — the committed braille wordmark and the
 /// `-!-` info lines a classic client printed beside its banner.
 ///
 /// The art is a DATA ASSET ([`crate::splash`]), not a `&'static str` array welded into this
@@ -7930,8 +8162,8 @@ fn banner_lines(
 ///
 /// Fit rules (the issue's): a frame under [`crate::splash::IRC_ART_MIN_WIDTH`] gets the one-row
 /// [`crate::splash::IRC_COMPACT`] mark, and a frame too short or too narrow for even that draws
-/// nothing. The art is 28 rows, so it also needs [`crate::splash::IRC_ART_CHROME`] rows of chrome
-/// left over; a shorter frame takes the compact mark rather than squeezing the conversation out.
+/// nothing. The art still needs [`crate::splash::IRC_ART_CHROME`] rows of chrome left over; a
+/// shorter frame takes the compact mark rather than squeezing the conversation out.
 /// From [`crate::splash::SIDE_BY_SIDE_MIN_WIDTH`] up, the info lines sit in a column to the RIGHT of
 /// the art and the splash costs only the art's height in rows; on a narrower frame they fall back
 /// below it. Every line is clipped to the width it is given here rather than relying on the pane to
@@ -7950,17 +8182,21 @@ fn irc_banner_lines(
     session: &str,
     cwd: &str,
     health: Option<&str>,
+    anim: Option<&crate::splash::Overlay>,
 ) -> Vec<Line<'static>> {
-    if width < 40 || height < 24 {
+    // The height floor is the art's own: a frame too short to hold the wordmark plus its chrome
+    // takes the compact mark, not nothing. Width is handled below, where the mark is chosen.
+    if height < crate::splash::MIN_SPLASH_HEIGHT {
         return Vec::new();
     }
     let dim = Style::default().fg(theme.resolve(Token::DimDetail));
     let clip = |text: &str| -> String { text.chars().take(width as usize).collect() };
     let info = crate::irc::banner_info(version, model, session, cwd, health);
+    // 4 rows fit any frame that has the height floor; a frame past it still takes the mark.
     let art_fits_height =
         height >= crate::splash::IRC_ART_HEIGHT as u16 + crate::splash::IRC_ART_CHROME;
     if width < crate::splash::IRC_ART_MIN_WIDTH || !art_fits_height {
-        // Too narrow for the art, or a frame too short to hold 28 rows of picture: the one-row
+        // Too narrow for the art, or a frame too short to hold it beside the chrome: the one-row
         // mark in Jack's own green, then the facts below it.
         let mut rows: Vec<Line<'static>> = vec![Line::from(Span::styled(
             clip(crate::splash::IRC_COMPACT),
@@ -7972,15 +8208,37 @@ fn irc_banner_lines(
         }
         return rows;
     }
+    // The load animation, applied as a sparse overlay. `swept` brightens a cell the light band is
+    // crossing while keeping its glyph; `bubbles` draws into the strip beside the art. Both are keyed
+    // by (col, row), so the cost is the overlay's own size and never the frame's.
+    let mut swept: std::collections::HashMap<(usize, usize), u8> = std::collections::HashMap::new();
+    let mut bubbles: std::collections::HashMap<(usize, usize), (char, u8)> =
+        std::collections::HashMap::new();
+    if let Some(anim) = anim {
+        for (col, row, colour) in &anim.swept {
+            swept.insert((*col, *row), *colour);
+        }
+        for (col, row, glyph, colour) in &anim.bubbles {
+            bubbles.insert((*col, *row), (*glyph, *colour));
+        }
+    }
     // A transparent cell still occupies its column: the art's offsets are part of the picture, so a
     // space is emitted rather than dropped and the shading stays aligned.
-    let cell_span = |cell: Option<crate::splash::Cell>| -> Span<'static> {
+    let cell_span = |cell: Option<crate::splash::Cell>, lit: Option<u8>| -> Span<'static> {
         match cell {
             None => Span::raw(" "),
             Some(cell) => {
                 let mut style = Style::default();
-                if let Some(token) = cell.token {
-                    style = style.fg(theme.resolve(token));
+                // #809: literal colour where the rendition carried one (see `banner_lines`). A swept
+                // cell takes the band's brightness instead, keeping its glyph — the light passes
+                // over the word rather than replacing it.
+                match lit {
+                    Some(index) => style = style.fg(ratatui::style::Color::Indexed(index)),
+                    None => {
+                        if let Some(color) = cell.color(theme) {
+                            style = style.fg(color);
+                        }
+                    }
                 }
                 if cell.attr.bold {
                     style = style.add_modifier(Modifier::BOLD);
@@ -7992,12 +8250,46 @@ fn irc_banner_lines(
             }
         }
     };
+    // One art row: its cells (lit where the band crosses), then the bubble strip beside it. A row is
+    // padded to the art's own width first, so the strip starts where the art ends and a row that is
+    // short by accident cannot slide the bubbles left.
+    let art_line = |y: usize, row: Vec<Option<crate::splash::Cell>>| -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = row
+            .into_iter()
+            .enumerate()
+            .map(|(x, cell)| cell_span(cell, swept.get(&(x, y)).copied()))
+            .collect();
+        let mut used = row_len(&spans);
+        if used < crate::splash::IRC_ART_WIDTH {
+            spans.push(Span::raw(" ".repeat(crate::splash::IRC_ART_WIDTH - used)));
+            used = crate::splash::IRC_ART_WIDTH;
+        }
+        // The bubbles in this row, left to right, each padded to its own column.
+        let mut rising: Vec<(usize, char, u8)> = (crate::splash::IRC_ART_WIDTH
+            ..crate::splash::IRC_ART_WIDTH + crate::splash::BUBBLE_COLUMNS)
+            .filter_map(|x| bubbles.get(&(x, y)).map(|(g, c)| (x, *g, *c)))
+            .collect();
+        rising.sort_by_key(|(x, _, _)| *x);
+        for (x, glyph, colour) in rising {
+            if used < x {
+                spans.push(Span::raw(" ".repeat(x - used)));
+                used = x;
+            }
+            spans.push(Span::styled(
+                glyph.to_string(),
+                Style::default().fg(ratatui::style::Color::Indexed(colour)),
+            ));
+            used += 1;
+        }
+        Line::from(spans)
+    };
     let art = crate::splash::irc_rows(rendition);
     if width < crate::splash::SIDE_BY_SIDE_MIN_WIDTH {
         // Not wide enough to sit beside the art: the facts go under it.
         let mut rows: Vec<Line<'static>> = art
             .into_iter()
-            .map(|row| Line::from(row.into_iter().map(cell_span).collect::<Vec<_>>()))
+            .enumerate()
+            .map(|(y, row)| art_line(y, row))
             .collect();
         rows.push(Line::from(""));
         for line in info {
@@ -8005,33 +8297,47 @@ fn irc_banner_lines(
         }
         return rows;
     }
-    // Room for both: the info column sits a couple of columns past the art's right edge, and the
-    // splash costs only the art's own height. `indent` is the column the info starts at.
-    //
-    // The art opens with blank spacer rows, so the info is offset to the first INKED row — aligned
-    // to the top of the picture rather than to the top of its padding. Aligning to the padding would
-    // also put every info line beside empty cells, which reads as misalignment.
-    let indent = crate::splash::IRC_ART_WIDTH + crate::splash::INFO_GAP as usize;
+    // Room for both: the info column sits past the bubble strip and a gap, and the splash costs only
+    // the art's own height. `indent` is the column the info starts at — far enough right that a
+    // bubble never writes into it.
+    let indent = crate::splash::IRC_ART_WIDTH
+        + crate::splash::BUBBLE_COLUMNS
+        + crate::splash::INFO_GAP as usize;
     let info_width = (width as usize).saturating_sub(indent);
-    let first_ink = art.iter().position(|r| !r.is_empty()).unwrap_or(0);
-    art.into_iter()
+    let mut rows: Vec<Line<'static>> = art
+        .into_iter()
         .enumerate()
-        .map(|(i, row)| {
-            let used = row.len();
-            let mut spans: Vec<Span<'static>> = row.into_iter().map(cell_span).collect();
-            // `and_then`, not `unwrap_or(0)`: a spacer row above the first ink must draw NOTHING,
-            // or the first info line would repeat once for every spacer.
-            let line = i.checked_sub(first_ink).and_then(|k| info.get(k));
-            if let Some(line) = line {
+        .map(|(y, row)| {
+            let mut line = art_line(y, row);
+            let used = line.width();
+            // The info starts on the art's first row and runs down it.
+            if let Some(text) = info.get(y) {
                 if used < indent {
-                    spans.push(Span::raw(" ".repeat(indent - used)));
+                    line.spans.push(Span::raw(" ".repeat(indent - used)));
                 }
-                let text: String = line.chars().take(info_width).collect();
-                spans.push(Span::styled(text, dim));
+                let text: String = text.chars().take(info_width).collect();
+                line.spans.push(Span::styled(text, dim));
             }
-            Line::from(spans)
+            line
         })
-        .collect()
+        .collect();
+    // #809: the wordmark is only FOUR rows while the info can be six (version, model, session, cwd,
+    // the memory verdict, the `/help` hint), so the side-by-side column can be out of rows before it
+    // is out of lines. The rest go BELOW the art on the same indent rather than being dropped — the
+    // #798 verdict and the `/help` hint are the two that used to fall off.
+    for text in info.iter().skip(crate::splash::IRC_ART_HEIGHT) {
+        let pad = " ".repeat(indent);
+        let text: String = text.chars().take(info_width).collect();
+        rows.push(Line::from(vec![Span::raw(pad), Span::styled(text, dim)]));
+    }
+    rows
+}
+
+/// The drawn width of a span list, in cells. Used to pad a row out to a column without assuming
+/// every span is one cell wide.
+#[must_use]
+fn row_len(spans: &[Span<'static>]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
 }
 
 /// A pinned elapsed time in milliseconds, or `None` when a capture harness did not set
@@ -9424,8 +9730,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
-                // #770: the first real turn is what the splash yields to. A replayed turn holds it
-                // open, so a resumed session keeps greeting until the operator actually types.
+                // #809: a message in the transcript is what the art yields to — the operator's own
+                // turn here, a replayed one via `begin_replay`. Either way the full picture is gone
+                // and the one-row mark takes its place.
                 self.yield_splash();
                 self.seal_thinking_block();
                 // #319: the user's turn is a typed command — a rule opens the exchange, then the
@@ -10033,6 +10340,22 @@ mod tests {
         ui.draw();
         let term = ui.terminal.lock().unwrap();
         buffer_text(term.backend().buffer())
+    }
+
+    /// The BUBBLE STRIP of a frame — the cells bubbles rise through, which is the art's right edge
+    /// plus `BUBBLE_COLUMNS`. Scoped this way because a bubble glyph (`o`, `°`, `∘`, `·`) is not
+    /// unique to a bubble: the `-!-` info column beside it spells "for commands", whose `o` made a
+    /// whole-frame `contains('o')` read as a bubble that had survived and reddened this test in CI
+    /// while it passed locally.
+    fn bubble_strip(ui: &TuiUi<TestBackend>) -> String {
+        let text = frame(ui);
+        let lo = crate::splash::IRC_ART_WIDTH;
+        let hi = lo + crate::splash::BUBBLE_COLUMNS;
+        text.lines()
+            .take(crate::splash::IRC_ART_HEIGHT)
+            .map(|l| l.chars().skip(lo).take(hi - lo).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// The terminal cursor the last frame parked (#738): `TestBackend` records the position
@@ -13333,6 +13656,189 @@ mod tests {
         assert!(
             banner_lines(90, 20, &theme, rendition, None).is_empty(),
             "too short"
+        );
+    }
+
+    /// #809: a session that already has text draws ONE banner row, never the art. This is the
+    /// resumed-session defect: 28 rows of picture above the transcript until the operator typed.
+    #[test]
+    fn a_session_with_text_keeps_only_one_banner_row() {
+        let ui = TuiUi::new(TestBackend::new(120, 40));
+        ui.set_rendition(crate::splash::Rendition::Primary);
+        // Fresh: the full art, far taller than the one row a session with text may keep.
+        let fresh = frame(&ui);
+        let fresh_rows = fresh.lines().filter(|l| !l.trim().is_empty()).count();
+        assert!(fresh_rows > 10, "a fresh session greets with the art");
+        // A restored session collapses before its first frame.
+        ui.begin_replay();
+        let resumed = painted(&ui);
+        let art_rows = resumed
+            .lines()
+            .take(crate::splash::IRC_ART_HEIGHT)
+            .filter(|l| l.contains('\u{2580}') || l.contains('\u{2584}'))
+            .count();
+        assert_eq!(art_rows, 0, "no art rows on a resumed session:\n{resumed}");
+        assert!(
+            resumed.lines().filter(|l| !l.trim().is_empty()).count() < fresh_rows,
+            "the collapsed frame is shorter than the art"
+        );
+    }
+
+    /// #809: `ui.splash: off` draws no banner at all, and `compact` never draws the art even on a
+    /// fresh session.
+    #[test]
+    fn the_splash_mode_gates_the_art() {
+        let off = TuiUi::new(TestBackend::new(120, 40));
+        off.set_rendition(crate::splash::Rendition::Primary);
+        off.set_theme(Theme::toxic());
+        off.set_splash_mode(crate::splash::SplashMode::Off);
+        let screen = frame(&off);
+        assert!(
+            !screen.contains('\u{2591}') && !screen.contains('\u{2588}'),
+            "off draws nothing:\n{screen}"
+        );
+
+        let compact = TuiUi::new(TestBackend::new(120, 40));
+        compact.set_rendition(crate::splash::Rendition::Primary);
+        compact.set_theme(Theme::toxic());
+        compact.set_splash_mode(crate::splash::SplashMode::Compact);
+        let screen = frame(&compact);
+        assert!(
+            screen.contains(crate::splash::IRC_COMPACT.trim()),
+            "compact shows the one-row mark:\n{screen}"
+        );
+    }
+
+    /// #809: the rendered splash carries the art's OWN indices (38;5;226 etc.), not resolved theme
+    /// RGB — the approved acid palette, drawn as approved.
+    #[test]
+    fn the_rendered_splash_keeps_the_literal_colours() {
+        let ui = TuiUi::new(TestBackend::new(120, 40));
+        ui.set_rendition(crate::splash::Rendition::Primary);
+        ui.set_theme(Theme::toxic());
+        let _ = frame(&ui);
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let mut seen = std::collections::HashSet::new();
+        for y in 0..crate::splash::IRC_ART_HEIGHT as u16 {
+            for x in 0..120u16 {
+                if let ratatui::style::Color::Indexed(i) = buf[(x, y)].fg {
+                    seen.insert(i);
+                }
+            }
+        }
+        // The approved acid ramp, drawn literally rather than re-mapped to theme RGB.
+        for want in [226u8, 154, 82, 40] {
+            assert!(
+                seen.contains(&want),
+                "index {want} missing from the frame: {seen:?}"
+            );
+        }
+        // Every INKED art cell carries a literal index — none is an RGB the theme resolved. This is
+        // the defect itself: a role-mapped cell came out tan/muted green instead of acid.
+        for y in 0..crate::splash::IRC_ART_HEIGHT as u16 {
+            for x in 0..crate::splash::IRC_ART_WIDTH as u16 {
+                let cell = &buf[(x, y)];
+                if cell.symbol().trim().is_empty() {
+                    continue; // a transparent cell carries no colour
+                }
+                assert!(
+                    matches!(cell.fg, ratatui::style::Color::Indexed(_)),
+                    "art cell ({x},{y}) took its colour from the theme: {:?}",
+                    cell.fg
+                );
+            }
+        }
+    }
+
+    /// #809: the animation stops once the session loads. `splash_tick` is a no-op afterwards, which
+    /// is what lets the launch's timer exit and an idle session repaint nothing for a mark already
+    /// read. The frame counter is checked too: a stopped animation must not keep advancing it.
+    #[test]
+    fn the_splash_animation_stops_after_load() {
+        let ui = TuiUi::new(TestBackend::new(120, 40));
+        // Nothing animates until the launch starts it, so a scripted renderer keeps a still frame.
+        assert!(!ui.splash_animating());
+        ui.splash_tick();
+        assert!(!ui.splash_animating());
+        ui.splash_start();
+        assert!(ui.splash_animating());
+        ui.splash_tick();
+        assert!(ui.splash_animating());
+        // Loaded: the flag clears and further ticks are inert.
+        ui.splash_loaded();
+        assert!(!ui.splash_animating());
+        ui.splash_tick();
+        assert!(!ui.splash_animating());
+        // Idempotent — a second load call is not an error and does not restart anything.
+        ui.splash_loaded();
+        assert!(!ui.splash_animating());
+    }
+
+    /// #809: the animation overlays the picture rather than replacing it — an animated frame draws
+    /// the word AND the rising bubbles, and once loaded the bubbles are gone while the word stays.
+    #[test]
+    fn the_animated_frame_carries_the_wordmark_and_the_bubbles() {
+        let ui = TuiUi::new(TestBackend::new(120, 40));
+        ui.set_rendition(crate::splash::Rendition::Primary);
+        ui.set_theme(Theme::toxic());
+        ui.splash_start();
+        let animated = frame(&ui);
+        assert!(
+            animated
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "the animated frame lost the word:\n{animated}"
+        );
+        // A bubble is aloft at frame 0 by construction (`overlay(0)` never returns an empty frame).
+        // Read the STRIP, not the whole frame: the `-!-` info column reads "for commands" and its
+        // `o` would satisfy a bare `contains('o')` even with every bubble absent.
+        let aloft = bubble_strip(&ui);
+        assert!(
+            aloft
+                .chars()
+                .any(|c| matches!(c, 'o' | '\u{b0}' | '\u{2218}' | '\u{b7}')),
+            "the animated frame carries no bubble in its strip:\n{animated}"
+        );
+        // Ticking moves the bubbles on.
+        ui.splash_tick();
+        assert_ne!(animated, frame(&ui), "the animation did not advance");
+        // Loaded: the word stays, the bubbles stop.
+        ui.splash_loaded();
+        let still = frame(&ui);
+        assert!(
+            still
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "the still frame lost the word:\n{still}"
+        );
+        let strip = bubble_strip(&ui);
+        assert!(
+            !strip
+                .chars()
+                .any(|c| matches!(c, 'o' | '\u{b0}' | '\u{2218}' | '\u{b7}')),
+            "a bubble survived the load:\n{still}"
+        );
+    }
+
+    /// #809: the compact mark obeys the SAME frame floor as the art. A six-row frame is the first
+    /// height that still affords the transcript its one row (`gate101`), so the mark must not draw
+    /// there and take it back.
+    #[test]
+    fn the_compact_mark_respects_the_frame_floor() {
+        let theme = Theme::dark();
+        assert!(
+            compact_banner(120, 5, &theme, None).is_empty(),
+            "no transcript row to spare"
+        );
+        assert_eq!(compact_banner(120, 24, &theme, None).len(), 1);
+        assert!(
+            compact_banner(39, 30, &theme, None).is_empty(),
+            "too narrow for any banner"
+        );
+        assert_eq!(
+            compact_banner(120, 24, &theme, Some("memory: judge DOWN")).len(),
+            2
         );
     }
 
