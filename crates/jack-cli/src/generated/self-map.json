@@ -972,7 +972,8 @@
             "../jack-context",
             "../jack-dynmem",
             "../jack-graph",
-            "../jack-hooks"
+            "../jack-hooks",
+            "../jack-perm"
           ]
         },
         {
@@ -1215,7 +1216,8 @@
         "remember_fact",
         "Monitor",
         "Skill",
-        "recall_shed"
+        "recall_shed",
+        "WatchOutput"
       ],
       "entries": [
         {
@@ -1343,6 +1345,12 @@
           "kind": "builtin",
           "name": "TodoWrite",
           "summary": "Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user."
+        },
+        {
+          "eager": true,
+          "kind": "builtin",
+          "name": "WatchOutput",
+          "summary": "Watch a log, a background job, or a command, and be woken when something matters — with a goal in words instead of a `sleep`+`grep` loop. `action`: `arm` with a `goal` and a source, `status` to read what has happened, `stop` to end one by i"
         },
         {
           "eager": false,
