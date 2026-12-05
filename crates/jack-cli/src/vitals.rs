@@ -1068,9 +1068,16 @@ pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
         // because `JACK_TRANSCRIPT_DENSE` is off and every write stays sparse. Advice that sends
         // an operator to check a working subsystem is worse than no advice, so the observed state
         // picks the line.
+        // #801: this is the 0/N signature the issue was filed on, and the arm an operator actually
+        // sees, so it carries the cursor too. Without it the worst state on the whole check — every
+        // row sparse — reports the fewest observables, and a sweep that has stalled or is still
+        // running is indistinguishable from one that was never armed.
         let check = Check::fail(
             expectation,
-            format!("{chunks} chunk(s) in the store, none carrying a vector — recall is BM25-only"),
+            format!(
+                "{chunks} chunk(s) in the store, none carrying a vector — recall is BM25-only; {}",
+                cursor_line(store.parent())
+            ),
         );
         return if jack_core::transcript_dense::dense_enabled() {
             check.with_fix(
@@ -1086,15 +1093,50 @@ pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
         };
     }
     if with_vectors < chunks {
+        // #801: a shortfall that reports only N/M cannot say whether the backfill is getting
+        // anywhere — which is precisely how a store stuck at 0 of 4733 stayed invisible. The
+        // persisted resume cursor says which row the next pass picks up, so a cursor that stands
+        // still between two runs is the signature of a sweep that is not reaching disk. Vitals
+        // opens the store itself rather than holding a handle, so the cursor is read the same way.
+        let behind = chunks - with_vectors;
         return Check::warn(
             expectation,
-            format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
+            format!(
+                "{with_vectors} of {chunks} chunk(s) carry a vector ({behind} still sparse); \
+                 {}",
+                cursor_line(store.parent())
+            ),
         );
     }
     Check::pass(
         expectation,
         format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
     )
+}
+
+/// The persisted backfill resume cursor in operator words, e.g. `idle backfill resume cursor at row 412`.
+///
+/// A cursor at 0 is the honest "nothing swept yet" rather than an error: the file only exists once a
+/// pass has written its first batch, and a fresh install legitimately has none. A live pass marker is
+/// checked first, because a running sweep is the thing an operator can least afford to misread as
+/// stalled — and the marker names a pid, so a crashed run is not mistaken for a live one.
+#[must_use]
+fn cursor_line(dir: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return "backfill has not run".to_string();
+    };
+    let running = jack_core::dynmem::sweep_active(dir);
+    match std::fs::read_to_string(dir.join(jack_core::dynmem::BACKFILL_CURSOR_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+    {
+        Some(cursor) if running => {
+            format!("idle backfill is running, resume cursor at row {cursor}")
+        }
+        Some(cursor) if cursor > 0 => format!("idle backfill resume cursor at row {cursor}"),
+        _ if running => "an idle backfill pass is running".to_string(),
+        _ => "no backfill pass has covered a row yet".to_string(),
+    }
 }
 
 /// The judge answers, and is not on Jack's own host.
