@@ -1390,6 +1390,22 @@ jobs:
 
   msrv-floor:
     # GitLab stage `test`. Needs on the host: rustup toolchain 1.86 (the MSRV pin).
+    #
+    # #709 TOOLCHAIN SELECTION. On GitLab this job ran in a `rust:1.86-bookworm` CONTAINER, so the
+    # compiler was pinned for free. A self-hosted runner ignores `image:` (header, line 14) and runs
+    # the HOST's default rustc — on the Jetson that is `stable` (1.100.x) — so the gate below
+    # asserted 1.86 against 1.100 and failed on every run. Nothing was wrong with the gate; the
+    # selection it silently relied on was missing. It is now explicit and un-loseable: job-level
+    # `RUSTUP_TOOLCHAIN` (an env var, so it applies to every step and cannot be dropped by a later
+    # step's `cd` or an unset shell), proven by the exact-version assertion below, with a select step
+    # that fails LOUDLY (and installs the pin if the host lacks it) instead of ever falling back to
+    # the default toolchain.
+    # Deliberately NOT a range / `stable` / `rustup default` tweak: the floor number is the point,
+    # and the assertion must keep proving that the pin took effect.
+    #
+    # NOTE ON THE CACHE: the key below is shared with the stable jobs, so this restores a `target/`
+    # built by a different rustc. That is not a correctness problem (a foreign target dir is simply
+    # recompiled — the metadata hashes differ), just less reuse; narrowing it is a separate change.
     if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) || ((github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.changes.outputs.g33 == 'true') || (needs.changes.outputs.g34 == 'true'))
     runs-on: [self-hosted, linux, ARM64]
     timeout-minutes: 60
@@ -1399,11 +1415,55 @@ jobs:
       CACHE_POLICY: "pull"
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
+      RUSTUP_TOOLCHAIN: "1.86"
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
+      - name: select rustc 1.86 (the MSRV pin)
+        # Runs before anything touches cargo/rustc. `RUSTUP_TOOLCHAIN` is already set job-wide; this
+        # step PROVES the pin works rather than trusting that the host has it, so the job fails here,
+        # loudly and legibly, instead of surfacing as a confusing build error — or, worse, silently
+        # passing on the host default.
+        #
+        # The check is a live `rustc --version` under the pin, NOT a grep of `rustup toolchain list`:
+        # a half-installed toolchain still SHOWS in that list but cannot run (`error: missing
+        # manifest`), which a name match would happily accept. Both `1.86` and `1.86.0` can exist as
+        # SEPARATE directories with different health, so each spelling is TRIED and the first that
+        # runs is adopted; if none does, the exact patch version is installed once and retried
+        # (`--profile minimal`: rustc + cargo + rust-std; `--no-update` keeps it a ~1s no-op).
+        # Nothing global is changed: no `rustup default`, no host state beyond that directory.
+        run: |
+          set -e
+          pick=""
+          for cand in 1.86 1.86.0; do
+            if felt="$(RUSTUP_TOOLCHAIN="$cand" rustc --version 2>/dev/null)"; then
+              case "$felt" in
+                "rustc 1.86."*) pick="$cand"; echo "using toolchain '$cand': $felt"; break ;;
+              esac
+              echo "toolchain '$cand' ran but is not 1.86: $felt"
+            else
+              echo "toolchain '$cand' is not usable on this runner"
+            fi
+          done
+          if [ -z "$pick" ]; then
+            echo "msrv-floor: no usable rustc 1.86 on this runner — installing it"
+            rustup toolchain install 1.86.0 --profile minimal --no-update
+            pick=1.86.0
+            felt="$(RUSTUP_TOOLCHAIN="$pick" rustc --version)"
+          fi
+          echo "rustc in this job: $felt"
+          # The pattern carries the `rustc ` prefix: `--version` prints `rustc 1.86.0 (...)`, so a
+          # bare `1.86.*` would never match. `rustc 1.86.` keeps it exact — 1.86.1 passes, 1.99.1
+          # does not.
+          case "$felt" in
+            "rustc 1.86."*) ;;
+            *) echo "msrv-floor: the 1.86 pin did NOT take effect (got '$felt')"; exit 1 ;;
+          esac
+          # Hand the chosen spelling to every LATER step (they inherit the job env, which names the
+          # first candidate and may be the unusable one); this also corrects the job-level value.
+          echo "RUSTUP_TOOLCHAIN=$pick" >> "$GITHUB_ENV"
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
         # cache dirs, or the dirs without the stamp.
@@ -1447,7 +1507,19 @@ jobs:
             cargo-v2-${{ hashFiles('Cargo.lock') }}-
 
   msrv-tightness:
-    # GitLab stage `test`. Needs on the host: rustup toolchain 1.86 (the MSRV pin).
+    # GitLab stage `test`. Needs on the host: rustup toolchain 1.85 (one below the pin, to prove
+    # 1.86 is the MINIMUM). The jetson has no 1.85, so this job INSTALLS it itself idempotently — see
+    # the select step. No host-side action is needed.
+    #
+    # #709 TOOLCHAIN SELECTION, same defect and same remedy as `msrv-floor` (read the note there).
+    # This job ran in a `1.85` container on GitLab; a self-hosted runner has no `image:`, so it ran
+    # the HOST default (1.100.1) while the gate asserted 1.85. Now job-level `RUSTUP_TOOLCHAIN`,
+    # which every step inherits and no step can drop.
+    #
+    # DANGER IF THIS SILENTLY FALLS BACK: 1.86 is SKIPPED when going straight from a modern host
+    # rustc to "does it refuse?", and the job then reports the floor is NOT tight for the wrong
+    # reason. The exact-version assertion below is what prevents that; the install step merely makes
+    # the assertion's precondition true.
     if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))) || ((github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.changes.outputs.g33 == 'true') || (needs.changes.outputs.g34 == 'true'))
     runs-on: [self-hosted, linux, ARM64]
     timeout-minutes: 60
@@ -1457,11 +1529,50 @@ jobs:
       CACHE_POLICY: "pull"
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
+      RUSTUP_TOOLCHAIN: "1.85.0"
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
+      - name: select rustc 1.85 (one below the pin)
+        # `RUSTUP_TOOLCHAIN` is already set job-wide. The precondition is checked with a LIVE
+        # `rustc --version` under each candidate spelling, not a grep of `rustup toolchain list` — a
+        # half-installed toolchain still LISTS but cannot run (`error: missing manifest`), and
+        # `1.85`/`1.85.0` can both exist as separate directories in different health. Each spelling
+        # is tried and the first that RUNS the right version is adopted; if neither does, 1.85.0 is
+        # installed once and retried (`--profile minimal` is all a compile needs; `--no-update` keeps
+        # it a ~1s no-op once sound). Nothing global changes (no `rustup default`), so the host is
+        # left as it was apart from that toolchain directory. This is why no host-side install is
+        # needed for the 1.85 this job alone requires.
+        run: |
+          set -e
+          pick=""
+          for cand in 1.85 1.85.0; do
+            if felt="$(RUSTUP_TOOLCHAIN="$cand" rustc --version 2>/dev/null)"; then
+              case "$felt" in
+                "rustc 1.85."*) pick="$cand"; echo "using toolchain '$cand': $felt"; break ;;
+              esac
+              echo "toolchain '$cand' ran but is not 1.85: $felt"
+            else
+              echo "toolchain '$cand' is not usable on this runner"
+            fi
+          done
+          if [ -z "$pick" ]; then
+            echo "msrv-tightness: no usable rustc 1.85 on this runner — installing it"
+            rustup toolchain install 1.85.0 --profile minimal --no-update
+            pick=1.85.0
+            felt="$(RUSTUP_TOOLCHAIN="$pick" rustc --version)"
+          fi
+          echo "rustc in this job: $felt"
+          # `rustc ` prefix required — see the note on the same check in `msrv-floor`.
+          case "$felt" in
+            "rustc 1.85."*) ;;
+            *) echo "msrv-tightness: the 1.85 pin did NOT take effect (got '$felt')"; exit 1 ;;
+          esac
+          # Later steps inherit the job env, which names the first candidate and may be the unusable
+          # one; publish the spelling that actually worked.
+          echo "RUSTUP_TOOLCHAIN=$pick" >> "$GITHUB_ENV"
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
         # cache dirs, or the dirs without the stamp.
