@@ -787,6 +787,10 @@
           "path": "crates/jack-core/src/scratch.rs"
         },
         {
+          "name": "JACK_SELF_CORRECTIONS",
+          "path": "crates/jack-core/src/self_corrections.rs"
+        },
+        {
           "name": "JACK_SELF_HEAL",
           "path": "crates/jack-cli/src/self_heal.rs"
         },
