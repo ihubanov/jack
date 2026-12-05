@@ -76,6 +76,31 @@ pub struct MemoryRecord {
     pub confidence: f64,
     /// Free-form tags; the harness uses `turn-end`, `multi-step`, `session-end`.
     pub tags: Vec<String>,
+    /// #807: the SAGE memory id this record **supersedes**, when it corrects an earlier claim.
+    ///
+    /// Only ever a SAGE memory id — a recalled transcript hit carries a local chunk id that the
+    /// node's `GET /v1/memory/{id}` cannot resolve, so `None` here means "record it, supersede
+    /// nothing" rather than "supersede something else".
+    pub replaces_memory_id: Option<String>,
+    /// #807: why the old record is superseded, for the node's challenge. The node requires one
+    /// once an id is named.
+    pub replacement_reason: Option<String>,
+}
+
+impl MemoryRecord {
+    /// A record with no replacement half — the shape every caller before #807 wants.
+    #[must_use]
+    pub fn new(kind: MemoryKind, domain: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            kind,
+            domain: domain.into(),
+            content: content.into(),
+            confidence: 0.80,
+            tags: Vec::new(),
+            replaces_memory_id: None,
+            replacement_reason: None,
+        }
+    }
 }
 
 /// The end-of-turn commit outcome (§13.8 `:530`): how many staged records landed, and — on an
@@ -484,6 +509,9 @@ pub fn completion_fact(
         ),
         confidence: 0.9,
         tags: vec!["harness-staged".to_string(), "verified-outcome".to_string()],
+        // A verified completion is a new claim, never a correction of an older one.
+        replaces_memory_id: None,
+        replacement_reason: None,
     })
 }
 
@@ -745,6 +773,8 @@ impl MemoryCapture {
         let ended = outcome_label(outcome, turns);
         let session = session_id.unwrap_or("-");
         let records = vec![MemoryRecord {
+            replaces_memory_id: None,
+            replacement_reason: None,
             kind: MemoryKind::Observation,
             domain: self.domain.clone(),
             content: format!(
@@ -765,6 +795,8 @@ impl MemoryCapture {
     /// Record the **session end** lifecycle observation (§13.4). Same fail-soft contract.
     pub fn record_session_end(&self, reason: &str, observer: Option<&dyn TurnObserver>) -> bool {
         let record = MemoryRecord {
+            replaces_memory_id: None,
+            replacement_reason: None,
             kind: MemoryKind::Observation,
             domain: self.domain.clone(),
             content: format!("Session ended ({reason})."),
@@ -1104,6 +1136,8 @@ mod tests {
             content: "Turn ended (end-turn) after 1 model call(s)".into(),
             confidence: 0.8,
             tags: vec!["turn-end".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         assert!(is_low_value_observation(&record));
         record.content = "Session ended (eof).".into();

@@ -762,6 +762,11 @@ pub struct FoldCache<T> {
     /// The ids of the pin-sourced items rendered into `prefixes` (#303 S4). The same-turn pin
     /// delta is `current pins − this set`, so the delta is derived from the same prefix build.
     pin_ids: HashMap<ThreadKey, Vec<String>>,
+    /// #807: the thread's correction ledger — the live self-corrections, newest subject last. Kept
+    /// in the cache rather than re-derived from the folded transcript, which is exactly the thing
+    /// that loses them: a correction inside a folded range is gone by the next fold. Bounded by
+    /// [`crate::corrections::MAX_SUBJECTS`], so it cannot grow with the session.
+    corrections: HashMap<ThreadKey, crate::corrections::CorrectionLedger>,
 }
 
 impl<T> Default for FoldCache<T> {
@@ -780,6 +785,7 @@ impl<T> FoldCache<T> {
             folds: HashMap::new(),
             tail_anchors: HashMap::new(),
             pin_ids: HashMap::new(),
+            corrections: HashMap::new(),
         }
     }
 
@@ -836,6 +842,20 @@ impl<T> FoldCache<T> {
         true
     }
 
+    /// #807: the thread's correction ledger, or `None` when it has recorded no correction.
+    #[must_use]
+    pub fn corrections(&self, thread: &ThreadKey) -> Option<&crate::corrections::CorrectionLedger> {
+        self.corrections.get(thread)
+    }
+
+    /// #807: the thread's correction ledger, created empty on first use.
+    pub fn corrections_mut(
+        &mut self,
+        thread: &ThreadKey,
+    ) -> &mut crate::corrections::CorrectionLedger {
+        self.corrections.entry(thread.clone()).or_default()
+    }
+
     /// The cached cue for `thread`, or `None` when that thread has none.
     #[must_use]
     pub fn cue(&self, thread: &ThreadKey) -> Option<&str> {
@@ -855,6 +875,7 @@ impl<T> FoldCache<T> {
         self.folds.remove(thread);
         self.tail_anchors.remove(thread);
         self.pin_ids.remove(thread);
+        self.corrections.remove(thread);
     }
 }
 

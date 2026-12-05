@@ -2666,6 +2666,10 @@ impl MemorySink for SageMemorySink {
         request.domain = Some(jack_sage::facts_domain());
         request.confidence = Some(record.confidence);
         request.tags = Some(record.tags.clone());
+        // #807: a correction is staged as a SUPERSEDING fact. Both fields ride only when the
+        // record names a target, so every other staged fact keeps today's wire body.
+        request.replaces_memory_id = record.replaces_memory_id.clone();
+        request.replacement_reason = record.replacement_reason.clone();
         self.surface
             .stage_remember(&request)
             .map_err(|err| err.to_string())
@@ -5392,6 +5396,8 @@ mod tests {
                 .into(),
             confidence: 0.8,
             tags: vec!["turn-end".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         let session_end = MemoryRecord {
             kind: MemoryKind::Observation,
@@ -5399,6 +5405,8 @@ mod tests {
             content: "Session ended (eof).".into(),
             confidence: 0.8,
             tags: vec!["session-end".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         let genuine = MemoryRecord {
             kind: MemoryKind::Observation,
@@ -5406,6 +5414,8 @@ mod tests {
             content: "A genuine observation about the build".into(),
             confidence: 0.8,
             tags: vec!["observation".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         MemorySink::write(&sink, &turn_end).expect("a dropped lifecycle record is a no-op");
         MemorySink::write(&sink, &session_end).expect("a dropped lifecycle record is a no-op");
