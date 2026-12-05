@@ -282,12 +282,63 @@ def _report(paths: list[str], require: float) -> int:
     return 0 if verdict else 1
 
 
+def _cells(jobs_dir: str, cells: list[str], require: float) -> int:
+    """Print the judge-up share for each cell of a jobs dir, the way the analysis columns a run.
+
+    Usage: ``judge_health.py cells <jobs-dir> [cell...]``. A cell is a directory of trials
+    (``<jobs-dir>/<cell>/<trial>/agent/...``) -- the layout ``analyze.py`` iterates -- so the share
+    lands beside the columns it qualifies, rather than in a separate reading someone must remember
+    to run. Cells named on the command line are used as given (an arm that has not run yet still
+    reports ``0/0``); with none named, every subdirectory of the jobs dir is a cell.
+
+    Every cell is printed, including an empty one: the interesting failure is a cell that ran with
+    its judge dead and otherwise looks completely normal. ``--require`` gates the RUN -- one cell
+    under requirement fails the run, because an A/B is only as judge-alive as its worst arm.
+    """
+    root = Path(jobs_dir)
+    if not root.is_dir():
+        print(f"no such jobs dir: {jobs_dir}")
+        return 1
+    if not cells:
+        cells = sorted(entry.name for entry in root.iterdir() if entry.is_dir())
+    worst = 1.0
+    if not cells:
+        # No cell measured at all is not a pass: an empty jobs dir proves nothing.
+        print("  (no cells)")
+        worst = 0.0
+    for cell in cells:
+        sinks = sorted((root / cell).glob("*/agent/jack-debug.log"))
+        answers: list[str] = []
+        for sink in sinks:
+            answers.append(classify(sink.read_text(errors="replace")).answer)
+        tally = share(answers)
+        worst = min(worst, tally.judged_share)
+        print(f"  {cell:34s} {tally.line(label='judge')}")
+    verdict = worst >= require
+    print(
+        f"\njudge-alive gate: worst cell {worst:.0%} alive, "
+        f"{'meets' if verdict else 'BELOW'} the required {require:.0%}"
+    )
+    return 0 if verdict else 1
+
+
 if __name__ == "__main__":
     import sys
 
     args = sys.argv[1:]
     if not args or args[0] == "selftest":
         raise SystemExit(_selftest())
+    if args[0] == "cells":
+        rest = args[1:]
+        require = 1.0
+        if "--require" in rest:
+            at = rest.index("--require")
+            require = float(rest[at + 1])
+            rest = rest[:at] + rest[at + 2 :]
+        if not rest:
+            print(__doc__)
+            raise SystemExit(2)
+        raise SystemExit(_cells(rest[0], rest[1:], require))
     if args[0] in ("report", "gate"):
         rest = args[1:]
         require = 1.0

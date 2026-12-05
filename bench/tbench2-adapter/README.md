@@ -155,3 +155,22 @@ classifier without a container or a job.
 Read-only: neither command launches or touches a job, so both may be run against a finished
 run's directory.
 
+### Per run — the share beside the columns
+
+```sh
+python3 bench/tbench2-adapter/judge_health.py cells <jobs-dir>                     # every cell
+python3 bench/tbench2-adapter/judge_health.py cells <jobs-dir> <cell>... --require 0.95
+```
+
+`cells` reads a whole jobs dir the way `analyze.py` does — one line per cell, named by cell — so
+the share sits beside the columns it qualifies instead of in a separate reading someone has to
+remember to run. Every cell prints, including an empty one: the failure that matters is a cell
+that ran with its judge dead and otherwise looks completely normal.
+
+`--require` gates the **run** on the **worst** cell, not the average — an A/B is only as
+judge-alive as its weakest arm, and averaging would let one healthy arm cover for a dead one. A
+jobs dir with no cells is not a pass. Exit is non-zero below the requirement.
+
+Pass `--require 0.95` before trusting any judge-gated comparison, and if it fails, fix the judge
+before reading the timing columns at all.
+
