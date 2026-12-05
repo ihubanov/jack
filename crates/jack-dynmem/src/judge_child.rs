@@ -326,7 +326,7 @@ pub fn managed_config_write_reason(path: &Path, err: &std::io::Error) -> String 
 /// Hunch's own explicit backend names (#511). The bundled `--config` child reads these when the
 /// managed config names no endpoint/key — after it removes the agent's own provider-discovery
 /// names (#455), so Hunch's own names are the only environment surface left.
-const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
+pub(crate) const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
 
 // ---------------------------------------------------------------------------------------------
@@ -501,6 +501,7 @@ pub(crate) const HUNCH_BACKEND_MODEL_ENV: &str = "HUNCH_BACKEND_MODEL";
 fn child_env(
     get: impl Fn(&str) -> Option<String>,
     choice: &crate::judge_provider::ProviderChoice,
+    model: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     let mut env = inherited_backend_env(&get);
     if let Some(plan) = choice.plan() {
@@ -510,8 +511,9 @@ fn child_env(
         return env;
     }
     // No plan: the flag is off, nothing was measured, or row (e) turned Hunch off. The off-switch
-    // is still owed to a reasoning backend in every one of those cases.
-    if let Some(fragment) = crate::judge_provider::thinking_off_fragment_from_env(&get) {
+    // is still owed to a reasoning backend in every one of those cases. The model is the one the
+    // spawn is about to write into the managed config, so the gate reads the name the child runs.
+    if let Some(fragment) = crate::judge_provider::thinking_off_fragment_from_env(&get, model) {
         // The deployment's own `HUNCH_EXTRA_BODY` is inherited, not in this vector, so ask for it
         // separately rather than shadowing a deliberate value with ours.
         if !env.iter().any(|(name, _)| *name == fragment.0) {
@@ -1039,7 +1041,7 @@ impl LibraryTransport {
         // session's debug file is byte-identical too.
         let selection = self.resolved();
         emit_provider_line(self.debug_sink.as_deref(), selection);
-        for (name, value) in child_env(|key| std::env::var(key).ok(), selection) {
+        for (name, value) in child_env(|key| std::env::var(key).ok(), selection, model) {
             command.env(name, value);
         }
         // #562 row (e): the selection can turn Hunch OFF. That is a clean, visible failure of the
@@ -2266,14 +2268,14 @@ done"#
         let reference = inherited_backend_env(env_from(&fresh));
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
         assert_eq!(
-            child_env(env_from(&fresh), &disabled),
+            child_env(env_from(&fresh), &disabled, None),
             reference,
             "flag off must leave the environment vector byte-identical (#562)"
         );
 
         // Nothing measured is likewise inert: a mode decided from ignorance would pick `sample`.
         let unmeasured = choose_provider(Provision::OpenRouter, None);
-        assert_eq!(child_env(env_from(&fresh), &unmeasured), reference);
+        assert_eq!(child_env(env_from(&fresh), &unmeasured, None), reference);
 
         // Flag on with a measured OpenRouter probe: row (c) — constraint ignored but logprobs
         // arrive — so the fragments (`constrained=false`, the require_parameters/reasoning-off body)
@@ -2285,7 +2287,7 @@ done"#
                 constraint_honoured: false,
             }),
         );
-        let with_fragments = child_env(get, &measured);
+        let with_fragments = child_env(get, &measured, None);
         assert!(
             with_fragments.len() > reference.len(),
             "row (c) must add its fragments: {with_fragments:?}"
@@ -2320,7 +2322,7 @@ done"#
             ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
         ];
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
-        let env = child_env(env_from(&env_pairs), &disabled);
+        let env = child_env(env_from(&env_pairs), &disabled, None);
 
         let body = env
             .iter()
@@ -2357,7 +2359,7 @@ done"#
         ];
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
         assert_eq!(
-            child_env(env_from(&env_pairs), &disabled),
+            child_env(env_from(&env_pairs), &disabled, None),
             inherited_backend_env(env_from(&env_pairs)),
             "an ordinary model keeps today's vector byte-for-byte"
         );
@@ -2376,7 +2378,7 @@ done"#
                 ("JACK_BASE_URL", base),
                 ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
             ];
-            let env = child_env(env_from(&env_pairs), &disabled);
+            let env = child_env(env_from(&env_pairs), &disabled, None);
             assert!(
                 env.iter().all(|(name, _)| *name != "HUNCH_EXTRA_BODY"),
                 "{base} has no chat template, so no fragment: {env:?}"
@@ -2394,7 +2396,7 @@ done"#
             ("HUNCH_EXTRA_BODY", r#"{"top_k":5}"#),
         ];
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
-        let env = child_env(env_from(&env_pairs), &disabled);
+        let env = child_env(env_from(&env_pairs), &disabled, None);
         assert!(
             env.iter().all(|(name, _)| *name != "HUNCH_EXTRA_BODY"),
             "the inherited value is applied by Command::env, so ours must not shadow it: {env:?}"

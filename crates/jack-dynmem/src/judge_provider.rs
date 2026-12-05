@@ -496,14 +496,23 @@ fn is_openai_reasoning(model: &str) -> bool {
         || base.contains("reasoning")
 }
 
-/// Does the model name belong to a family [`REASONING_MODEL_PREFIXES`] records as thinking first?
+/// Does the model name belong to a family that is **known to think before answering**?
+///
+/// Everything [`is_openai_reasoning`] already accepts counts here as well, because the same name
+/// that makes a *direct* call the `OpenAiReasoning` class is a reasoning model behind a router too:
+/// `openrouter/openai/o3-mini` and an Azure deployment of it classify as `OpenRouter` / `Azure`,
+/// yet they think exactly the same way. Layering on `is_openai_reasoning` (rather than repeating a
+/// prefix list) is deliberate — it keeps `classify_provision` the sole owner of that name rule, so
+/// the two can never drift.
+///
+/// `thinking` anywhere in the name is the loose net for a spelling no list here predicts.
 fn model_reasons(model: &str) -> bool {
     let trimmed = model.trim().to_ascii_lowercase();
     let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
-    REASONING_MODEL_PREFIXES
-        .iter()
-        .any(|prefix| base.starts_with(prefix))
-        || base.contains("reasoning")
+    is_openai_reasoning(model)
+        || REASONING_MODEL_PREFIXES
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
         || base.contains("thinking")
 }
 
@@ -970,12 +979,17 @@ pub fn provider_auto_enabled() -> bool {
 /// (#802): with the provider-auto flag off there is no [`ActivePlan`], but the thinking pass is
 /// still there and still eats the whole one-token budget.
 ///
-/// `already_set` is the caller's existing fragment — a value already there wins, because merging
-/// JSON would silently rewrite a field the decision table deliberately set (OpenRouter's
-/// `reasoning.enabled=false`) and two values for one env key is a latent bug.
+/// #802: the thinking-off fragment gated on the backend being **known to reason**.
 ///
-/// `None` for a provision with no chat template (Gemini, the Messages API: an empty body) and for
-/// a backend not known to reason.
+/// The gate lives here, not in [`thinking_off_body`], because the two callers sit on opposite
+/// sides of it. The plan path (#679) has a measurement and runs only with the flag on, so it keeps
+/// its pre-#802 unconditional behaviour on every chat shape — see [`thinking_off_fragment_ungated`]
+/// and [`env_with_thinking_off`], which does not call this. The plan-less path (#802) has no
+/// measurement and runs on every default-configuration spawn, so it must be able to say what it is
+/// sure of.
+///
+/// `None` for a backend neither source names, so a backend that rejects `chat_template_kwargs`
+/// keeps today's wire exactly.
 #[must_use]
 pub fn thinking_off_fragment(
     provision: Provision,
@@ -983,10 +997,25 @@ pub fn thinking_off_fragment(
     probe: Option<&dyn ProviderProbe>,
     already_set: bool,
 ) -> Option<(&'static str, String)> {
-    if already_set || !backend_is_known_to_reason(provision, model, probe) {
+    if !backend_is_known_to_reason(provision, model, probe) {
         return None;
     }
-    // An empty object is a provision with no chat template to switch; the budget is its only lever.
+    thinking_off_fragment_ungated(provision, already_set)
+}
+
+/// The thinking-off fragment for a provision, with no knowledge gate — the #679 behaviour.
+///
+/// `None` when `already_set` (an `HUNCH_EXTRA_BODY` is already on the wire) or when the provision
+/// has no chat template to switch (Gemini, the Messages API carry an empty body), which is the
+/// budget's job alone.
+#[must_use]
+pub fn thinking_off_fragment_ungated(
+    provision: Provision,
+    already_set: bool,
+) -> Option<(&'static str, String)> {
+    if already_set {
+        return None;
+    }
     let body = thinking_off_body(provision);
     if body.as_object().is_none_or(|body| body.is_empty()) {
         return None;
@@ -1003,35 +1032,48 @@ pub fn thinking_off_fragment(
 /// rewrite a field the decision table deliberately set (OpenRouter's `reasoning.enabled=false`), and
 /// two values for one env key is a latent bug. Hunch forwards whatever is here into its model
 /// request, so an appended object reaches the judge's own call.
+///
+/// **Not** gated on knowledge: this path has already paid for a measurement and is only reached
+/// with the flag on, so it keeps #679's unconditional fragment on every chat shape — gating it
+/// here would silently drop the switch from a flag-on session whose model the allowlist does not
+/// name, which is the very regression #802 is about.
 fn env_with_thinking_off(
     provision: Provision,
-    probe: &dyn ProviderProbe,
     decision: &JudgeDecision,
 ) -> Vec<(&'static str, String)> {
     let mut env = env_fragments(decision);
     let already_set = env.iter().any(|(key, _)| *key == HUNCH_EXTRA_BODY_ENV);
-    // A measured probe gating this is exactly `thinks_only`: `plan_for` only runs against a probe.
-    let fragment = thinking_off_fragment(provision, probe.model(), Some(probe), already_set);
+    let fragment = thinking_off_fragment_ungated(provision, already_set);
     env.extend(fragment);
     env
 }
 
-/// #802: the thinking-off fragment resolved from Jack's own environment, for the spawn to apply
-/// **without** a plan.
+/// #802: the thinking-off fragment for the spawn to apply **without** a plan.
 ///
 /// When `JACK_JUDGE_PROVIDER_AUTO` is off there is no [`ActivePlan`] — but a reasoning backend
 /// still spends a one-token verdict budget thinking, so the off-switch must reach the child anyway.
 /// The flag-off path deliberately does **not** probe (that is the flag's own cost promise), so the
 /// gate here is the model-name allowlist alone ([`backend_is_known_to_reason`] with no probe). An
 /// `HUNCH_EXTRA_BODY` the deployment already set is left alone.
+///
+/// `model` is the model the caller is about to spawn with — the spawn's own `cfg.model` /
+/// `session_model`, because [`classify_provision`] and the allowlist both read a name and
+/// `JACK_MODEL` is only the last of the spawn's three fallbacks. `None` falls back to the same env
+/// names the spawn does.
 #[must_use]
 pub fn thinking_off_fragment_from_env(
     get: impl Fn(&str) -> Option<String>,
+    model: Option<&str>,
 ) -> Option<(&'static str, String)> {
-    let url = jack_config::first_set(&get, jack_config::BASE_URL_KEYS)?;
-    // `JACK_JUDGE_MODEL` first, matching the model the child actually runs (see
-    // [`provider_choice`]); the session model is the fallback exactly as in the spawn.
-    let model = jack_config::first_set(&get, jack_config::JUDGE_MODEL_KEYS)
+    let named = |key: &str| get(key).filter(|value| !value.trim().is_empty());
+    // The precedence `inherited_backend_env` applies: an explicit Hunch-native backend wins over
+    // Jack's own gateway. The managed config file outranks both, but it is not readable here — and
+    // a deployment that names a backend at all names it in one of these two places.
+    let url = named(crate::judge_child::HUNCH_BACKEND_URL_ENV)
+        .or_else(|| jack_config::first_set(&get, jack_config::BASE_URL_KEYS))?;
+    let model = model
+        .map(str::to_string)
+        .or_else(|| jack_config::first_set(&get, jack_config::JUDGE_MODEL_KEYS))
         .or_else(|| jack_config::first_set(&get, jack_config::MODEL_KEYS))
         .unwrap_or_default();
     let provision = classify_provision(&url, &model);
@@ -1055,7 +1097,7 @@ pub fn plan_for(provision: Provision, probe: &dyn ProviderProbe) -> Option<Activ
         // appended here (rather than folded into `extra_body_for`) so the decision table's exact
         // values stay byte-stable for the rows that assert them; `plan.env` is what the child is
         // actually spawned with, so this is the seam that reaches the model.
-        env: env_with_thinking_off(provision, probe, &decision),
+        env: env_with_thinking_off(provision, &decision),
         max_concurrency: provision.default_max_concurrency(),
         mode_name: probe.mode_name().map(str::to_string),
         decision,
@@ -1885,6 +1927,21 @@ mod tests {
             "",
             None
         ));
+        // …and the same NAME is a reasoning model behind a router too, where the class is
+        // `OpenRouter`/`Azure`/`Together` rather than `OpenAiReasoning` — the reporter's case.
+        for (provision, model) in [
+            (Provision::OpenRouter, "openai/o3-mini"),
+            (Provision::Azure, "gpt-5"),
+            (Provision::Together, "gpt-6-preview"),
+            (Provision::OpenAi, "o4-mini"),
+            // A family list that has to survive a router's prefix on it.
+            (Provision::OpenRouter, "qwen/qwen3-235b"),
+        ] {
+            assert!(
+                backend_is_known_to_reason(provision, model, None),
+                "{model} reasons on {provision:?} as well"
+            );
+        }
         // And an ordinary local model on an ordinary box is NOT known to reason.
         for model in ["llama-3.3-70b", "gemma-4-31b", "mistral-large", ""] {
             assert!(
@@ -1905,10 +1962,13 @@ mod tests {
     /// backend — that is the whole defect this closes.
     #[test]
     fn the_flag_off_fallback_reaches_a_reasoning_backend() {
-        let fragment = thinking_off_fragment_from_env(env_from(&[
-            ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
-            ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
-        ]))
+        let fragment = thinking_off_fragment_from_env(
+            env_from(&[
+                ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+            ]),
+            None,
+        )
         .expect("a reasoning backend gets the off-switch without the flag");
         assert_eq!(fragment.0, HUNCH_EXTRA_BODY_ENV);
         assert_eq!(
@@ -1917,27 +1977,33 @@ mod tests {
         );
         // The session model is the fallback the spawn itself uses, so it gates too.
         assert!(
-            thinking_off_fragment_from_env(env_from(&[
-                ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
-                ("JACK_MODEL", "Qwen/Qwen3.6-35B-A3B"),
-            ]))
+            thinking_off_fragment_from_env(
+                env_from(&[
+                    ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                    ("JACK_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+                ]),
+                None
+            )
             .is_some(),
             "JACK_MODEL names the same model when no judge model is set"
         );
         // No backend at all, or a name and endpoint that do not reason: nothing.
         assert_eq!(
-            thinking_off_fragment_from_env(env_from(&[(
-                "JACK_JUDGE_MODEL",
-                "Qwen/Qwen3.6-35B-A3B"
-            )])),
+            thinking_off_fragment_from_env(
+                env_from(&[("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B")]),
+                None
+            ),
             None,
             "no URL means no class to be sure of"
         );
         assert_eq!(
-            thinking_off_fragment_from_env(env_from(&[
-                ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
-                ("JACK_JUDGE_MODEL", "llama-3.3-70b"),
-            ])),
+            thinking_off_fragment_from_env(
+                env_from(&[
+                    ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                    ("JACK_JUDGE_MODEL", "llama-3.3-70b"),
+                ]),
+                None
+            ),
             None,
             "an ordinary local model is not known to reason"
         );
@@ -1952,10 +2018,13 @@ mod tests {
             "https://api.anthropic.com/v1",
         ] {
             assert_eq!(
-                thinking_off_fragment_from_env(env_from(&[
-                    ("JACK_BASE_URL", base),
-                    ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
-                ])),
+                thinking_off_fragment_from_env(
+                    env_from(&[
+                        ("JACK_BASE_URL", base),
+                        ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+                    ]),
+                    None
+                ),
                 None,
                 "{base} has no chat template to switch"
             );
@@ -1967,19 +2036,25 @@ mod tests {
     #[test]
     fn a_set_extra_body_wins_over_the_fallback() {
         assert_eq!(
-            thinking_off_fragment_from_env(env_from(&[
-                ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
-                ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
-                ("HUNCH_EXTRA_BODY", r#"{"top_k":5}"#),
-            ])),
+            thinking_off_fragment_from_env(
+                env_from(&[
+                    ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                    ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+                    ("HUNCH_EXTRA_BODY", r#"{"top_k":5}"#),
+                ]),
+                None
+            ),
             None
         );
         // A blank one is not a value, so the fallback still applies.
-        assert!(thinking_off_fragment_from_env(env_from(&[
-            ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
-            ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
-            ("HUNCH_EXTRA_BODY", "  "),
-        ]))
+        assert!(thinking_off_fragment_from_env(
+            env_from(&[
+                ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+                ("HUNCH_EXTRA_BODY", "  "),
+            ]),
+            None
+        )
         .is_some());
     }
 
@@ -2005,6 +2080,90 @@ mod tests {
                     .to_string()
             ],
             "exactly one body, the table's own — never merged"
+        );
+    }
+
+    /// #802: the plan path (#679) is **not** gated on the allowlist. It already has a measurement
+    /// and only runs with the flag on, so a flag-on session whose model the allowlist does not name
+    /// must still get the switch — gating it here would drop it from exactly those sessions.
+    #[test]
+    fn a_planned_non_allowlisted_model_still_gets_the_off_switch() {
+        // `SelfHosted` carries no table body of its own, so an `HUNCH_EXTRA_BODY` can only come
+        // from the thinking-off fragment.
+        let facts = Facts {
+            model: "llama-3.3-70b",
+            ..Facts::default()
+        };
+        let plan = plan_for(Provision::SelfHosted, &facts).expect("a measured probe plans");
+        let bodies: Vec<&String> = plan
+            .env
+            .iter()
+            .filter(|(key, _)| *key == HUNCH_EXTRA_BODY_ENV)
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![&r#"{"chat_template_kwargs":{"enable_thinking":false}}"#.to_string()],
+            "the plan path keeps #679's unconditional switch: {:?}",
+            plan.env
+        );
+        // …and a shape with no chat template is still inert on this path.
+        let gemini = Facts {
+            model: "llama-3.3-70b",
+            ..Facts::default()
+        };
+        let plan = plan_for(Provision::Gemini, &gemini).expect("a measured Gemini probe plans");
+        assert!(
+            plan.env.iter().all(|(key, _)| *key != HUNCH_EXTRA_BODY_ENV),
+            "Gemini carries no template kwargs: {:?}",
+            plan.env
+        );
+    }
+
+    /// #802: a deployment that names its backend Hunch-native sets `HUNCH_BACKEND_URL` and never
+    /// `JACK_BASE_URL`. Gating on Jack's name alone would leave exactly that deployment unswitched,
+    /// so the Hunch-native name is read first — the same precedence the spawn's #511 mapping has.
+    #[test]
+    fn a_hunch_native_backend_gates_on_its_own_url() {
+        let fragment = thinking_off_fragment_from_env(
+            env_from(&[
+                ("HUNCH_BACKEND_URL", "http://127.0.0.1:8081/v1"),
+                ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+            ]),
+            None,
+        )
+        .expect("the Hunch-native name reaches the gate");
+        assert_eq!(
+            fragment.1,
+            r#"{"chat_template_kwargs":{"enable_thinking":false}}"#
+        );
+        // An explicit Hunch URL wins over a Jack one, as it does in `inherited_backend_env`.
+        assert_eq!(
+            thinking_off_fragment_from_env(
+                env_from(&[
+                    (
+                        "HUNCH_BACKEND_URL",
+                        "https://generativelanguage.googleapis.com/v1beta"
+                    ),
+                    ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                    ("JACK_JUDGE_MODEL", "Qwen/Qwen3.6-35B-A3B"),
+                ]),
+                None,
+            ),
+            None,
+            "the explicit Hunch backend decides the shape, so Gemini stays inert"
+        );
+        // The caller's own model wins over every env name, because it is the one being spawned.
+        assert!(
+            thinking_off_fragment_from_env(
+                env_from(&[
+                    ("JACK_BASE_URL", "http://127.0.0.1:8081/v1"),
+                    ("JACK_MODEL", "llama-3.3-70b"),
+                ]),
+                Some("Qwen/Qwen3.6-35B-A3B"),
+            )
+            .is_some(),
+            "the spawn's model decides the gate, not a stale env name"
         );
     }
 
