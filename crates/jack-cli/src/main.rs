@@ -218,6 +218,11 @@ mod gc;
 // subprocess and prints, so the default build stays green. Gated at runtime behind
 // `JACK_JUDGE_PROVIDER_AUTO`, and never reached from the turn path.
 mod judge_verify_cmd;
+// #801 follow-up: `jack transcript backfill` — drain the sparse-vector backlog in bulk, off a
+// resumable cursor. UNCONDITIONAL like `gc` above: it opens the store, embeds over plain HTTP and
+// prints, so the default build stays green. It is the one path that can spend hundreds of requests,
+// so it is an explicit command rather than anything on the turn path.
+mod transcript_cmd;
 // #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
 // the live tail means. It lives here because this is the only crate that can reach the judge;
 // `jack-tools` owns the trait and the machinery. Gated with the sessions that wire it: both need a
@@ -1185,6 +1190,18 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::judge_verify_cmd::JudgeCommand,
     },
+    // #801 follow-up: `transcript backfill` ACTS — the bulk drain of the sparse-vector backlog. It
+    // lives under `transcript` rather than at the top level because the store, its cursor and its
+    // vitals check are all transcript-shaped, and a later verb (`status`, a cursor read) belongs
+    // beside it. HIDDEN like `gc`/`worktree-gc`/`judge`: maintenance is an internal control
+    // surface, so the pinned visible-command list is unchanged. `backfill` itself is hidden too, so
+    // `jack transcript` alone cannot advertise a command the gate would then count twice.
+    /// Transcript-store maintenance
+    #[command(hide = true)]
+    Transcript {
+        #[command(subcommand)]
+        cmd: crate::transcript_cmd::TranscriptCommand,
+    },
 }
 
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -1342,6 +1359,13 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #562 point 6: `judge` is Jack's OWN command and it ACTS — `run()` handles it before
             // this is ever called. Reaching here means the dispatch order regressed.
             unreachable!("`judge` acts; refused_reason is never called with TopSubcommand::Judge")
+        }
+        TopSubcommand::Transcript { .. } => {
+            // #801 follow-up: `transcript` ACTS — `run()` handles it before this is ever called.
+            // Reaching here means the dispatch order regressed.
+            unreachable!(
+                "`transcript` acts; refused_reason is never called with TopSubcommand::Transcript"
+            )
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1728,6 +1752,14 @@ async fn run(cli: Cli) -> ExitCode {
     // reaches it: `qualify` is an expensive, explicit, user-requested check.
     if let Some(TopSubcommand::Judge { cmd }) = &cli.command {
         return judge_verify_cmd::run(cmd);
+    }
+    // #801 follow-up: Jack's OWN `transcript backfill` command ACTS — the bulk drain of the
+    // sparse-vector backlog. Below the plugin-dir guard like every acting arm (#280) and before
+    // the bucket-D block, which would otherwise print a refusal for a command that works. It is
+    // the explicit counterpart to the turn-counted idle sweep: the sweep is left exactly as it is,
+    // and this is the one-shot path for a store that is weeks behind on it.
+    if let Some(TopSubcommand::Transcript { cmd }) = &cli.command {
+        return transcript_cmd::run(cmd);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

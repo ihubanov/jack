@@ -1134,9 +1134,15 @@ pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
             ),
         );
         return if jack_core::transcript_dense::dense_enabled() {
+            // #801 follow-up: the tier being on is exactly the state in which the backlog is
+            // drainable in bulk, so name the command that does it. "Re-run a turn and let the
+            // worker path it" is still true, but at ~16 rows per 3 turns it is weeks of work on a
+            // store this size, and the operator seeing 0 of 4733 needs the weeks-long answer only
+            // as the fallback.
             check.with_fix(
-                "the dense transcript tier is on, so these vectors are backfillable: re-run a turn \
-                 and let the backfill worker path the store, then re-run `jack vitals`",
+                "the dense transcript tier is on, so these vectors are backfillable: run \
+                 `jack transcript backfill` to drain them in bulk (resumable, and `--dry-run` \
+                 reports without spending a request)",
             )
         } else {
             check.with_fix(
