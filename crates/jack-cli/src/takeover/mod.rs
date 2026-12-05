@@ -14,6 +14,7 @@
 pub mod adopt;
 pub mod config_import;
 pub mod ident;
+pub mod merge;
 pub mod plugins;
 pub mod report;
 pub mod session;
@@ -78,6 +79,32 @@ pub enum TakeoverCommand {
     Session(SessionArgs),
     /// List and install the source install's plugins
     Plugins(PluginsArgs),
+    /// Port the source's newer edits onto the adopted plugin, by 3-way merge
+    Merge(MergeArgs),
+}
+
+/// `takeover merge` (#793).
+///
+/// Re-takeover: the source kept being edited and so did Jack, so a newer source item is merged
+/// section by section onto the adopted copy instead of `exists, kept` leaving it behind or
+/// `--force` replacing Jack's own work. Additive by default, behind `JACK_TAKEOVER_AGENTIC`.
+#[derive(Debug, Args)]
+pub struct MergeArgs {
+    /// Report the whole plan and both diffs, writing nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Which items to apply: `all` (default), `none`, or comma-separated names.
+    #[arg(long, value_name = "all|none|NAMES", default_value = "all")]
+    pub accept: String,
+    /// The source session whose own edits are the evidence (an id, or `latest`).
+    #[arg(long, value_name = "uuid|latest")]
+    pub session: Option<String>,
+    /// The source install's config root.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+    /// Undo the last real merge: restore its snapshot and stop.
+    #[arg(long)]
+    pub rollback: bool,
 }
 
 /// `takeover plugins` (#741).
@@ -347,6 +374,7 @@ fn dispatch(args: &TakeoverArgs, streams: &mut Streams) -> Outcome {
         TakeoverCommand::Config(a) => run_config(a, streams),
         TakeoverCommand::Session(a) => run_session(a, streams),
         TakeoverCommand::Plugins(a) => run_plugins(a, streams),
+        TakeoverCommand::Merge(a) => run_merge(a, streams),
     }
 }
 
@@ -794,6 +822,181 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
         }
     }
     outcome
+}
+
+/// `merge` — the re-takeover pipeline (#793).
+///
+/// Stages 0-4 (preconditions, detect, merge, adopt, review) always run: a flag-off `--dry-run` still
+/// prints the whole plan, so the flag gates the WRITE and never the analysis. A real run with the flag
+/// off therefore refuses, naming it — a merge must not silently become the operator's `config`.
+///
+/// The conflicts go to the live resolver only when a model is configured; a run with none still
+/// plans, and every conflict stays unapplied and reported rather than guessed.
+fn run_merge(args: &MergeArgs, streams: &mut Streams) -> Outcome {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            return fail(
+                &format!("cannot determine the current directory: {e}"),
+                streams,
+            )
+        }
+    };
+    // `--rollback` is the undo of the last real run: restore one snapshot and stop. It needs no
+    // plan, and it works even when the merge would now refuse (an emptied plugin is exactly when it
+    // is wanted).
+    if args.rollback {
+        let Some(snap) = merge::newest_snapshot(&cwd) else {
+            return fail(
+                &format!(
+                    "no merge snapshot under {}/{}/",
+                    jack_config::PROJECT_SETTINGS_DIR,
+                    cwd.display()
+                ),
+                streams,
+            );
+        };
+        return match merge::rollback(&snap) {
+            Ok(plugin) => {
+                streams.out(&format!(
+                    "restored {} from {}",
+                    plugin.display(),
+                    snap.display()
+                ));
+                Outcome::Ok
+            }
+            Err(e) => fail(&e, streams),
+        };
+    }
+
+    // Stage 0: refuse BEFORE any walk, so a repository with no adopted plugin is one sentence.
+    let plugin = match merge::require_plugin(&cwd) {
+        Ok(plugin) => plugin,
+        Err(e) => return fail(&e, streams),
+    };
+    let accept = match merge::Accept::parse(&args.accept) {
+        Ok(accept) => accept,
+        Err(e) => return fail(&e, streams),
+    };
+    let home = match source::destination_home() {
+        Ok(home) => home,
+        Err(e) => return fail(&e, streams),
+    };
+
+    // The session is optional, so its root is resolved only when one was asked for: a project whose
+    // install is gone (or a plain `--dry-run` with no `--session`) must not fail on the lookup.
+    let evidence = args.session.as_deref().and_then(|id| {
+        match resolved_root(args.root.as_deref()) {
+            Ok(root) => {
+                let found = merge::evidence(&root.path, id);
+                if found.is_none() {
+                    streams.err(&format!(
+                        "takeover: session {id} not found under {} — the resolver runs without it",
+                        root.path.display()
+                    ));
+                }
+                found
+            }
+            Err(e) => {
+                streams.err(&format!("takeover: {e}; the resolver runs without a session"));
+                None
+            }
+        }
+    });
+
+    #[cfg(feature = "live-transport")]
+    let live = merge::LiveResolver::from_env();
+    #[cfg(not(feature = "live-transport"))]
+    let live: Result<merge::NoResolver, String> =
+        Err("this build has no live transport".to_string());
+    let resolver: &dyn merge::Resolver = match &live {
+        Ok(resolver) => resolver,
+        Err(why) => {
+            streams.err(&format!(
+                "takeover: no resolver armed ({why}); conflicting sections stay unapplied"
+            ));
+            &merge::NoResolver
+        }
+    };
+
+    let stage = merge::Stage {
+        project: &cwd,
+        jack_home: &home,
+        resolver,
+        evidence: evidence.as_deref(),
+        accept: &accept,
+    };
+    let mut plan = match merge::plan(&stage, &plugin) {
+        Ok(plan) => plan,
+        Err(e) => return fail(&e, streams),
+    };
+    let manifest_now = args.dry_run || !merge::armed();
+    if let Err(e) = merge::ensure_manifest(&plugin, manifest_now, &mut plan.notes) {
+        return fail(&e, streams);
+    }
+
+    for line in plan.render(args.dry_run) {
+        streams.out(&line);
+    }
+    // The counts line is a value a script reads, so it goes to stdout in both modes (§3.3).
+    streams.out(&plan.summary());
+
+    if args.dry_run {
+        return Outcome::Ok;
+    }
+    if !merge::armed() {
+        streams.out(&format!(
+            "nothing written: the merge needs {}=1 (or --dry-run for the plan alone)",
+            merge::AGENTIC_KEYS[0]
+        ));
+        return Outcome::Ok;
+    }
+
+    // Stage 5: the snapshot precedes the first write, so a wrong merge is one `mv` from undone.
+    // `snapshot`/`newest_snapshot` locate `.jack` themselves, so they take the PROJECT ROOT.
+    match merge::snapshot(&cwd, &plugin) {
+        Ok(snap) => streams.err(&format!(
+            "takeover: merged plugin snapshotted to {} (rollback: `jack takeover merge --rollback`)",
+            snap.display()
+        )),
+        Err(e) => {
+            streams.err(&format!(
+                "takeover: snapshot failed, writing anyway: {e}"
+            ));
+        }
+    }
+
+    let base_root = cwd
+        .join(jack_config::PROJECT_SETTINGS_DIR)
+        .join(merge::BASE_DIR);
+    // Writes and base settles are counted apart: a settle changes no agent, so folding it into the
+    // "written" number would overstate what the run did to the plugin.
+    let (mut applied, mut settled) = (0usize, 0usize);
+    for item in &plan.items {
+        // A skipped item with no base to settle is nothing to do; anything else is a write or a
+        // base settle.
+        if !item.outcome.writes() && item.base_text.is_empty() {
+            continue;
+        }
+        match merge::apply_item(&plugin, &base_root, item) {
+            Ok(()) if item.outcome.writes() => applied += 1,
+            Ok(()) => settled += 1,
+            Err(e) => streams.err(&format!("takeover: {}: {e}", item.name)),
+        }
+    }
+    streams.out(&format!(
+        "{applied} item(s) written, {settled} base(s) settled"
+    ));
+
+    // Stage 6: the session LAST, so the conversation lands on the merged items rather than being
+    // overtaken by them. Only when one was named; a failure here does not undo the merge that just
+    // landed, so it is reported and the run still succeeds.
+    if let Some(id) = args.session.as_deref() {
+        if session_import(args.root.as_deref(), id, false, false, streams) == Outcome::Failed {
+            streams.err("takeover: the session import failed; the merged items are in place");
+        }
+    }
+    Outcome::Ok
 }
 
 /// `session <uuid|latest|list|info>` (§5.2, §5.3).

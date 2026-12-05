@@ -200,6 +200,7 @@ pub(crate) const TAKEOVER_HELP: &str = "\
   /takeover session                pick a recorded session to copy (then Enter imports it)
   /takeover session <id|latest>    copy that session
   /takeover plugins [--dry-run]    list and install the source install's plugins (#741)
+  /takeover merge [--dry-run]      port the source's NEWER edits onto the adopted copy (#793)
 Every verb takes --root DIR for an install that is not in the default place.";
 
 /// The interactive built-in names (no leading `/`) — DERIVED from the one command registry in
@@ -754,7 +755,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
             "the bare-command help must stay short; got {lines} lines"
         );
         // Every verb the parser accepts is advertised, so the help cannot drift from the grammar.
-        for verb in ["detect", "config", "session"] {
+        for verb in ["detect", "config", "session", "plugins", "merge"] {
             assert!(
                 TAKEOVER_HELP.contains(&format!("/takeover {verb}")),
                 "the help must name the {verb} verb: {TAKEOVER_HELP}"
