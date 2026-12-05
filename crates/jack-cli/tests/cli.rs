@@ -2288,12 +2288,7 @@ fn skills_lists_each_layer_and_marks_the_winning_copy_739() {
     // #796: the real file paths live on this form, which is what tells the operator WHERE a row is.
     assert!(
         items.iter().any(|i| i["name"] == "user-only"
-            && i["path"]
-                == home
-                    .join("skills")
-                    .join("user-only")
-                    .display()
-                    .to_string()),
+            && i["path"] == home.join("skills").join("user-only").display().to_string()),
         "the user skill's path: {json_text}"
     );
     assert!(
