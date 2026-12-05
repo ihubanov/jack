@@ -1286,7 +1286,12 @@ pub async fn run_interactive(
     // 3. The renderer. Attaching to the real terminal is the launch; a failure is fatal. Shared
     //    behind an `Arc` so the blocking key-reader thread can echo the composer as the user
     //    types (#132) while this task drives turns through the same `Ui`.
-    let ui = match TuiUi::crossterm() {
+    //
+    //    #809: `crossterm_quiet` attaches without painting. The startup banner is drawn from the
+    //    theme, so the old constructor painted the DEFAULT art before the theme was resolved and
+    //    the operator saw the old logo flash before the chosen one. The first frame is painted
+    //    further down, once the theme is known AND the session's history has been read.
+    let ui = match TuiUi::crossterm_quiet() {
         Ok(ui) => Arc::new(ui),
         Err(err) => {
             eprintln!("error: could not start the interactive TUI: {err}");
@@ -2078,6 +2083,19 @@ pub async fn run_interactive(
             // an earlier session is never shown again.
             ui.set_tips_shown(crate::tips::load(&config_home));
         }
+        // #809: how much startup splash to draw — `ui.splash` = full (default) | compact | off.
+        // An unknown name is refused like `ui.clock`, so a typo is visible instead of silently
+        // giving the default. `compact`/`off` still apply on a fresh session; a session with
+        // history collapses to `compact` regardless, because that is the defect this fixes.
+        let splash_setting = crate::session_facts::resolved_setting(&settings_layers, "ui.splash")
+            .and_then(|v| v.as_str().map(str::to_string));
+        ui.set_splash_mode(match splash_setting.as_deref() {
+            Some(name) => jack_tui::SplashMode::from_name(name).unwrap_or_else(|| {
+                eprintln!("error: unknown ui.splash {name:?} (want full, compact or off)");
+                std::process::exit(1);
+            }),
+            None => jack_tui::SplashMode::Full,
+        });
         // #737: the session label is set once the session and its history exist (below) -- at
         // this point neither is open, so the recorded title and the first-ask fallback are not
         // readable yet and naming the session here would pin it to the launch flag forever.
@@ -2702,6 +2720,50 @@ pub async fn run_interactive(
         None => Vec::new(),
     };
 
+    // #809: the first frame is painted HERE, not in the constructor. By now the theme is resolved
+    // and the session's history has been read, which are exactly the two facts the startup banner
+    // needs: the theme chooses the art's palette, and having any history at all decides between the
+    // full picture and the one-row mark. Painting earlier is what flashed the default logo over a
+    // resumed session and then buried it under 28 rows of art.
+    //
+    // A resumed session collapses the art BEFORE this frame, so the very first thing the operator
+    // sees is the mark plus their own transcript. A fresh session gets the art and collapses at its
+    // first message (the `UserTurn` arm).
+    if !history.is_empty() {
+        ui.begin_replay();
+    }
+    // #809: the load animation starts with this frame and stops once the composer goes live, so the
+    // wordmark is a still picture for the whole session after it. Reduced motion (a NO_COLOR
+    // terminal, an explicit `compact`/`off`) renders the still frame only, per the issue's spec —
+    // `splash_mode` already covers the two settings, so NO_COLOR is the remaining case here.
+    // A resumed session's first frame is already the compact mark, so animating it would move a
+    // one-row mark the operator is not looking at; it starts at full only.
+    let animate = history.is_empty()
+        && matches!(ui.rendition(), jack_tui::splash::Rendition::Primary)
+        && ui.splash_mode() == jack_tui::SplashMode::Full;
+    if animate {
+        ui.splash_start();
+        // The startup frames come from here, not from the turn loop: the loop is entered long after
+        // this and only ticks while a turn is live, while the animation belongs to the LOAD (SAGE,
+        // judge, MCP, tools) that runs between this frame and `set_input_live`. The task is
+        // self-terminating — it exits as soon as `splash_loaded` clears the flag — so nothing has to
+        // hold a handle, and an idle session afterwards runs no timer at all.
+        let ui_frames = Arc::clone(&ui);
+        tokio::spawn(async move {
+            let mut step = tokio::time::interval(std::time::Duration::from_millis(
+                1000 / jack_tui::splash::ANIM_FPS,
+            ));
+            loop {
+                step.tick().await;
+                if !ui_frames.splash_animating() {
+                    break;
+                }
+                ui_frames.splash_tick();
+            }
+        });
+    }
+    ui.first_frame();
+
     // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
     // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
     // attribution as live ones.
@@ -3205,6 +3267,10 @@ pub async fn run_interactive(
     // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
     // inert; clear that state so the screen stops saying `starting…` the instant keys are read.
     ui.set_input_live(true);
+    // #809: the session is ready — the composer reads keys and the startup work above (SAGE,
+    // judge, MCP, tools) has finished. Freeze the wordmark and stop the timer, so an idle session
+    // repaints nothing for a mark already read.
+    ui.splash_loaded();
     // #696 item 1: the notices deferred above are DELIVERED here. Off, that is the same
     // collect-then-write loop in place as before; on, the join moves onto a printer thread, so the
     // slow node is awaited while the loop below already holds a live composer and a submitted prompt
@@ -6041,11 +6107,15 @@ const RESUME_TAIL_MESSAGES: usize = 40;
 /// (a short transcript, or one ending in a run of assistant turns) the plain cut is used — still
 /// correct, just less tidy.
 async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
-    // #770: hold the startup splash open for the whole replay. `emit_messages` below emits the same
-    // `UserTurn` a live turn does, so without the hold a resumed session's first replayed message
-    // would take the mark down before the operator saw it — which is the #770 defect exactly (a
-    // resumed session opened on bare history while a fresh one opened on the splash).
-    ui.begin_replay();
+    // #809: a session with history collapses the art for the whole replay. `emit_messages` below
+    // emits the same `UserTurn` a live turn does, so without this it would be handled as if the
+    // operator had just typed and the mark would be treated as a fresh session's. A session with NO
+    // history must not collapse here, or the art would go before the operator ever saw it — the
+    // #770 defect in reverse.
+    let collapsing = !history.is_empty();
+    if collapsing {
+        ui.begin_replay();
+    }
     let cut = history.len().saturating_sub(RESUME_TAIL_MESSAGES);
     let start = if cut == 0 {
         0
@@ -6065,8 +6135,11 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
         })
         .await;
     }
-    // The mark stays owed after the release, so it greets until the operator's first real turn.
-    ui.end_replay();
+    // The mark stays collapsed after the release: a restored session already has text, and the
+    // first live turn is no longer what the art yields to.
+    if collapsing {
+        ui.end_replay();
+    }
 }
 
 async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {

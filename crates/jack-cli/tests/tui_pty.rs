@@ -17508,10 +17508,14 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
 /// The art's half-block fill. `░` (U+2591) is deliberately EXCLUDED: the one-row compact mark
 /// (` ░ jack ░`) is drawn from `░` alone, so a class containing it would match the fallback and make
 /// "the art was not drawn" untestable.
-const BANNER_RAMP: &str = "\u{2588}\u{2580}\u{2584}";
+/// #809: the `irc` art is the braille `jack` wordmark, so "this row carries art" is a braille cell
+/// — the block/quadrant ramp this used to name belongs to the retired 28-row brush picture.
+const BANNER_RAMP: &str = "\u{2800}-\u{28ff}";
+/// #809: the art's every row is inked (no blank spacer rows), so the picture is exactly this tall.
+const WORDMARK_ROWS: usize = 4;
 
 #[test]
-fn gate137_irc_opens_on_the_brush_script_splash() {
+fn gate137_irc_opens_on_the_wordmark_splash() {
     let _serial = pty_lock();
     const REPLY_760: &str = "T760_IRC_BANNER";
 
@@ -17527,25 +17531,25 @@ fn gate137_irc_opens_on_the_brush_script_splash() {
         true,
         None,
     );
-    let ink = |line: &str| BANNER_RAMP.chars().any(|c| line.contains(c));
+    let ink = |line: &str| line.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
     // The splash is drawn before the first turn. The info column is what the operator asked for and
     // it lands beside the picture, so a wait on the build line alone can return while the art's
     // lower rows are still being painted — wait until BOTH the facts and the picture are there.
     assert!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains("-!- Jack ") && g.lines().filter(|l| ink(l)).count() >= 20
+            g.contains("-!- Jack ") && g.lines().filter(|l| ink(l)).count() >= WORDMARK_ROWS
         }),
         "the irc splash's art never finished painting; grid:\n{}",
         sess.grid_text()
     );
     let grid = sess.grid_text();
-    // The art is 28 rows of half blocks; allow a few blank spacer rows inside it, but far more must
-    // be inked than the old five-row mark, or the approved picture did not land.
+    // The wordmark is 4 rows of braille, every one of them inked. Fewer means the picture did not
+    // land and the mark (or nothing) drew instead.
     let art_rows = grid.lines().filter(|l| ink(l)).count();
     assert!(
-        art_rows >= 20,
-        "the art rendered only {art_rows} row(s), not the picture's 28:\n{grid}"
+        art_rows >= WORDMARK_ROWS,
+        "the art rendered only {art_rows} row(s), not the wordmark's {WORDMARK_ROWS}:\n{grid}"
     );
     // Side by side: an info line shares a row with art ink. This is the whole point of #773 note 3 —
     // the facts cost no rows of the conversation.
@@ -18583,10 +18587,11 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
         "the continued user turn never rendered:\n{}",
         sess.grid_text()
     );
+    // #809: a resumed session opens on the ONE-ROW mark, not the art — the transcript is the point
+    // of resuming. The `irc` mark is `IRC_COMPACT`; the braille wordmark would only appear on a
+    // fresh `irc` session.
     await_or_block!(
-        sess.wait_until(|s| s
-            .grid_text()
-            .contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}")),
+        sess.wait_until(|s| s.grid_text().contains(jack_tui::splash::IRC_COMPACT)),
         "the irc splash was gone once the replay landed (#770) — `-c` opened on bare \
          history under the theme the bug was reported on:\n{}",
         sess.grid_text()
