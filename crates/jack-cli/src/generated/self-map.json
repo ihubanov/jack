@@ -431,6 +431,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_JUDGE_MODEL",
+          "path": "crates/jack-dynmem/src/judge_child.rs"
+        },
+        {
           "name": "JACK_JUDGE_PROVIDER_AUTO",
           "path": "crates/jack-config/src/lib.rs"
         },
