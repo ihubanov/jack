@@ -384,11 +384,11 @@ mod tests {
     /// is not a valid request body.
     #[test]
     fn truncate_lands_on_a_char_boundary() {
-        // 300 tokens is a 1200-byte budget; "€" is 3 bytes, so 399 of them are 1197 bytes and the
-        // 400th straddles. The cut must fall on 1197, never inside an "€".
+        // 100 tokens is a 400-byte budget, and "€" is 3 bytes, so 400 falls INSIDE the 134th char.
+        // The cut must back up to 399, never sit mid-byte at 400.
         let text = "€".repeat(500);
-        let cut = truncate_to_window(&text, 300);
-        assert_eq!(cut.len(), 1197, "backed up to the whole char");
+        let cut = truncate_to_window(&text, 100);
+        assert_eq!(cut.len(), 399, "backed up to the whole char");
         assert!(text.starts_with(cut));
         assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
     }
