@@ -375,6 +375,10 @@
           "path": "crates/jack-cli/src/sampling_host.rs"
         },
         {
+          "name": "JACK_EVIDENCE_TAG",
+          "path": "crates/jack-core/src/evidence_tag.rs"
+        },
+        {
           "name": "JACK_FORWARD_INTENT_CONTINUE",
           "path": "crates/jack-core/src/narration.rs"
         },

@@ -82,6 +82,16 @@ pub mod deliverable_check;
 // reason, and how many such turns an equally empty retry stranded. The loop already discards and
 // retries (§4.4); this module is only the NUMBER, so a stalled lane leaves evidence behind.
 pub mod empty_stream;
+// #805: evidence tags — before the final report goes out, the figures in it (sizes, counts,
+// percentages, ETAs) are extracted and each is checked against the run's OWN tool results. A figure
+// a result states, or a plain derivation of two that do, is `measured`; anything else is `carried`
+// and is marked inline, which is what replaces one blanket "unverified" footer — that footer
+// disclaims the prose as a whole, so a reader cannot tell which figure in it was read off a tool.
+// Two figures about the same quantity that disagree earn ONE judge question and ONE steer to
+// reconcile, because three numbers for one thing means at most one of them can be right. Code
+// counts, the judge only answers the contradiction, and nothing from recall or an earlier turn is
+// evidence. Behind `JACK_EVIDENCE_TAG`, DEFAULT OFF, headless only.
+pub mod evidence_tag;
 // #658: the bounded corrective rounds after a tool call whose ARGUMENTS did not parse, and the
 // bounded wording each round carries. Separate from `degenerate` because this fault is repaired by
 // telling the model what was wrong, not by discarding the reply and re-asking blindly.
