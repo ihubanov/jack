@@ -1288,6 +1288,22 @@ impl DynmemStore {
         self.poisoned_skipped.load(Ordering::Relaxed)
     }
 
+    /// Put the cursor back to `row` so a later pass re-covers rows it had already stepped over.
+    ///
+    /// A poisoned row is stepped over and **stays sparse**, and the cursor never returns to it on
+    /// its own — so without a rewind the operator's 5 rows (§811, cursors 3207–4179) would sit
+    /// vector-less forever even once the chunk-window fix makes them embeddable.
+    ///
+    /// Only ever moves **back**: a forward value would skip the rows in between. Re-covering is
+    /// cheap and correct because a row that already has a vector is passed over without a request.
+    pub fn rewind_backfill(&self, row: usize) {
+        let row = row.min(self.store.lock_ok().chunks.len());
+        // `fetch_min` rather than a plain store, for the same reason as the narrowest window wins:
+        // of two concurrent rewinds the earlier row is the one that re-covers the most.
+        self.sweep_cursor.fetch_min(row, Ordering::Relaxed);
+        write_cursor(&self.dir, row);
+    }
+
     /// Take ONE bounded batch of the backlog and land it, **on this thread** (#801 follow-up).
     ///
     /// This is the bulk path `jack transcript backfill` drives: unlike [`DynmemStore::maybe_sweep`]
@@ -2770,6 +2786,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             std::sync::Arc::new(crate::lesson_embed::StdHttp),
         );
@@ -2797,6 +2814,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             std::sync::Arc::new(crate::lesson_embed::StdHttp),
         ));
@@ -2911,6 +2929,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             Arc::new(Echo(4)),
         ))
@@ -3265,6 +3284,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             transport,
         ))

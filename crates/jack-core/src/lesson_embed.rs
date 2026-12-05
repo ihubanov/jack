@@ -951,6 +951,7 @@ mod tests {
             url: url.to_string(),
             model: "gte-Qwen2-1.5B-instruct".into(),
             api_key: None,
+            max_tokens: None,
         }
     }
 

@@ -274,6 +274,13 @@ pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
 /// printed by accident: the tier/report lines, the node sentinel record, every error string and
 /// any `Debug` output render a fixed placeholder instead of the key (#475).
 pub const EMBED_API_KEY_KEYS: &[&str] = &["JACK_EMBED_API_KEY"];
+/// The env name for the **embedder's context window in tokens** (#811): `JACK_EMBED_MAX_TOKENS`.
+/// Jack's own name (#153 class 2). The window a transcript chunk is cut to before it is sent for a
+/// vector — text past the window can never be embedded and the endpoint answers HTTP 400 for it.
+///
+/// **Opt-in**: unset means the window is *learned* from that 400 once, so an operator need not know
+/// their embedder's window. Set it to skip the learning request and pin the number.
+pub const EMBED_MAX_TOKENS_KEYS: &[&str] = &["JACK_EMBED_MAX_TOKENS"];
 
 /// The env name for the **remote reranker endpoint** (#676): `JACK_RERANK_URL`. Jack's own name
 /// (#153 class 2). **Opt-in only**: absent means today's behaviour is untouched — no remote
@@ -1571,6 +1578,8 @@ mod tests {
             EMBED_API_KEY_KEYS,
             EMBED_URL_KEYS,
             EMBED_MODEL_KEYS,
+            // #811: the embedder window. Jack's own name like the triple above it.
+            EMBED_MAX_TOKENS_KEYS,
             // #676: the remote reranker triple. Opt-in, and every name is Jack's own (#153
             // class 2) — a shared vendor name here would let another tool's profile redirect
             // Jack's reranker.

@@ -74,12 +74,14 @@
 //! The transport being a **trait** is what makes the whole module testable with no socket and no
 //! live endpoint: the tests drive it with canned replies, and the live path uses `StdHttp`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jack_config::{env_first_set, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
-use jack_dynmem::embed::{decode_embeddings, EmbedConfig};
+use jack_config::{
+    env_first_set, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS,
+};
+use jack_dynmem::embed::{decode_embeddings, truncate_to_window, EmbedConfig, DEFAULT_EMBED_MAX_TOKENS};
 use serde_json::Value;
 
 use crate::lesson_embed::{EmbedTransport, StdHttp, EMBED_TIMEOUT};
@@ -345,6 +347,13 @@ pub struct TranscriptDense {
     transport: Arc<dyn EmbedTransport + Send + Sync>,
     cache: Arc<DenseCache>,
     stats: Arc<DenseStats>,
+    /// The embedder's window in tokens, held so the `400` that TEACHES it (#811) is paid once.
+    ///
+    /// Seeded from `JACK_EMBED_MAX_TOKENS` when set, otherwise from
+    /// [`jack_dynmem::embed::DEFAULT_EMBED_MAX_TOKENS`], and narrowed for the rest of the process by
+    /// the first over-length refusal. Shared across the `Arc`ed tier, so the worker and the turn
+    /// path cannot learn different numbers.
+    window: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for TranscriptDense {
@@ -367,12 +376,16 @@ impl TranscriptDense {
     /// thread while the caller keeps using the tier.
     #[must_use]
     pub fn new(config: EmbedConfig, transport: Arc<dyn EmbedTransport + Send + Sync>) -> Self {
+        // #811: the window starts at what the operator pinned, else the recorded default until the
+        // endpoint names its own on a 400.
+        let window = config.max_tokens.unwrap_or(DEFAULT_EMBED_MAX_TOKENS);
         Self {
             config,
             timeout: EMBED_TIMEOUT,
             transport,
             cache: Arc::new(DenseCache::default()),
             stats: Arc::new(DenseStats::default()),
+            window: Arc::new(AtomicUsize::new(window)),
         }
     }
 
@@ -525,11 +538,7 @@ impl TranscriptDense {
         if texts.len() > MAX_BACKFILL_INPUTS {
             return None;
         }
-        self.record(
-            embed_many(&self.config, EMBED_TIMEOUT, self.transport.as_ref(), texts),
-            texts.len(),
-        )
-        .ok()
+        self.embed_fitted(EMBED_TIMEOUT, texts).ok()
     }
 
     /// Embed a **bulk** batch for the off-path drain: [`bulk_timeout`] scaled by the input count,
@@ -554,21 +563,18 @@ impl TranscriptDense {
                 want: MAX_BACKFILL_INPUTS,
             });
         }
-        self.record(
-            embed_many(
-                &self.config,
-                bulk_timeout(texts.len()),
-                self.transport.as_ref(),
-                texts,
-            ),
-            texts.len(),
-        )
+        self.embed_fitted(bulk_timeout(texts.len()), texts)
     }
 
     /// The stats bookkeeping shared by [`Self::embed_batch`] and [`Self::embed_bulk`].
     ///
     /// `inputs` is the batch the caller asked for, not the vectors returned: a failure has to be
     /// counted against the work that did not happen, and there are no vectors to count on that arm.
+    ///
+    /// #811 rides here because every path already funnels through it: the inputs are cut to the
+    /// known window FIRST, and an over-length refusal teaches a smaller window for the rest of the
+    /// process so the very next request fits. An operator-pinned `JACK_EMBED_MAX_TOKENS` is never
+    /// narrowed — they asked for that number, and a second guess would silently undercut it.
     fn record(
         &self,
         outcome: Result<Vec<Vec<f32>>, EmbedFailure>,
@@ -591,6 +597,38 @@ impl TranscriptDense {
                 Ok(vectors)
             }
         }
+    }
+
+    /// Send one batch, cut to the current window (#811).
+    ///
+    /// Two things make an over-length row recoverable rather than poisoned forever: the texts are
+    /// truncated to the window before they are sent, and a `400`/`413` that names a window teaches
+    /// the tier a smaller one so the retry (the caller's halving, or the next backfill) fits.
+    ///
+    /// A **pinned** `JACK_EMBED_MAX_TOKENS` seeds the window but does not freeze it: a refusal is
+    /// proof the pin was too high, so narrowing it is the self-healing answer. Only a smaller value
+    /// is ever taken, so a pin can never be overridden upward.
+    fn embed_fitted(
+        &self,
+        timeout: Duration,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        let window = self.window.load(Ordering::Relaxed);
+        let fitted: Vec<String> = texts
+            .iter()
+            .map(|text| truncate_to_window(text, window).to_string())
+            .collect();
+        let outcome = embed_many(&self.config, timeout, self.transport.as_ref(), &fitted);
+        if let Err(EmbedFailure::Status { status, excerpt }) = &outcome {
+            if matches!(*status, 400 | 413) {
+                if let Some(learned) = learned_window(excerpt) {
+                    // `fetch_min` so the narrowest answer wins: two in-flight requests can teach at
+                    // once, and the smaller window is the one that fits.
+                    self.window.fetch_min(learned, Ordering::Relaxed);
+                }
+            }
+        }
+        self.record(outcome, texts.len())
     }
 
     /// The model name that namespaces the vectors this tier produces — the `model` field a store row
@@ -855,17 +893,41 @@ fn usable(vector: &[f32]) -> bool {
     !vector.is_empty() && vector.iter().all(|value| value.is_finite())
 }
 
+/// Read an embedder's own window out of an over-length refusal (#811).
+///
+/// OpenAI-compatible servers word it as `This model's maximum context length is 32768 tokens`, and
+/// the number is the only part worth keeping. `None` when the body names no number, so a 400 for
+/// some OTHER reason (a bad key, a malformed batch) does not narrow the window to a guess.
+///
+/// Deliberately a scan for the phrase's number rather than a full sentence match: the wording is a
+/// server's, not a contract, and gte-Qwen2, llama.cpp and vLLM each phrase it a little differently.
+fn learned_window(excerpt: &str) -> Option<usize> {
+    let at = excerpt.to_ascii_lowercase().find("maximum context length")?;
+    let tail = &excerpt[at..];
+    let digits = tail
+        .find(|c: char| c.is_ascii_digit())
+        .map(|start| {
+            tail[start..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })?;
+    // Zero would cut every chunk to nothing, so it is treated as "no answer".
+    digits.parse::<usize>().ok().filter(|value| *value > 0)
+}
+
 /// The knobs this module reads, named for an operator debugging an armed-but-inert tier.
 ///
 /// The list is a constant rather than a doc-only sentence so a test can pin it: the switch name is
 /// part of the public surface (#153 class 2), and a typo in it would arm nothing while looking armed.
 #[must_use]
-pub fn knob_names() -> [&'static str; 4] {
+pub fn knob_names() -> [&'static str; 5] {
     [
         TRANSCRIPT_DENSE_KEYS[0],
         EMBED_URL_KEYS[0],
         EMBED_MODEL_KEYS[0],
         EMBED_API_KEY_KEYS[0],
+        EMBED_MAX_TOKENS_KEYS[0],
     ]
 }
 
@@ -952,6 +1014,7 @@ mod tests {
             url: "http://embed.test/v1/embeddings".into(),
             model: "gte-Qwen2-1.5B-instruct".into(),
             api_key: None,
+            max_tokens: None,
         }
     }
 
@@ -995,7 +1058,8 @@ mod tests {
                 "JACK_TRANSCRIPT_DENSE",
                 "JACK_EMBED_URL",
                 "JACK_EMBED_MODEL",
-                "JACK_EMBED_API_KEY"
+                "JACK_EMBED_API_KEY",
+                "JACK_EMBED_MAX_TOKENS"
             ]
         );
     }
@@ -1345,6 +1409,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: Some(Secret::new(KEY)),
+                max_tokens: None,
             },
             shared,
         );
@@ -1483,5 +1548,193 @@ mod tests {
             tier.embed_bulk(&texts).expect("12 inputs is legal").len(),
             12
         );
+    }
+
+    /// #811: an over-length input is CUT to the window before it is sent, so the endpoint no longer
+    /// refuses a row the chunker let through.
+    ///
+    /// The window is pinned small so the effect is visible in bytes: 4 tokens is a 16-byte budget.
+    #[test]
+    fn an_over_length_input_is_truncated_before_it_is_sent() {
+        let body = r#"{"data":[{"embedding":[1.0]}]}"#;
+        let shared = Arc::new(Canned::answering(200, body));
+        let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
+        let mut cfg = config();
+        cfg.max_tokens = Some(4);
+        let tier = TranscriptDense::new(cfg, erased);
+
+        let long = "x".repeat(100);
+        assert!(
+            tier.embed_batch(&[long.clone()]).is_some(),
+            "the row now embeds"
+        );
+
+        let body = shared.sent_body().expect("a request was made");
+        let sent: Value = serde_json::from_slice(&body).expect("the body is JSON");
+        let input = sent["input"][0].as_str().expect("an input string");
+        assert_eq!(input.len(), 16, "cut to 4 tokens at 4 bytes each: {input:?}");
+    }
+
+    /// A row already inside the window is sent UNCHANGED — truncation is not a re-write.
+    #[test]
+    fn a_row_inside_the_window_is_untouched() {
+        let body = r#"{"data":[{"embedding":[1.0]}]}"#;
+        let shared = Arc::new(Canned::answering(200, body));
+        let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
+        let mut cfg = config();
+        cfg.max_tokens = Some(1000);
+        let tier = TranscriptDense::new(cfg, erased);
+
+        let text = "a short chunk".to_string();
+        assert!(tier.embed_batch(&[text.clone()]).is_some());
+
+        let body = shared.sent_body().expect("a request was made");
+        let sent: Value = serde_json::from_slice(&body).expect("the body is JSON");
+        assert_eq!(sent["input"][0].as_str(), Some(text.as_str()));
+    }
+
+    /// #811: the endpoint's own 400 teaches the window, so the NEXT request fits without an operator
+    /// having to know the number.
+    ///
+    /// This is the half that makes the fix work on a store already full of over-length rows: the
+    /// first one refills the window, and everything after it is truncated to the real value.
+    #[test]
+    fn an_over_length_refusal_teaches_the_window_once() {
+        /// Answer 400 with a named window on the first request, then succeed.
+        struct Teaches {
+            seen: std::sync::atomic::AtomicUsize,
+            sent: std::sync::Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl EmbedTransport for Teaches {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&'static str, String)],
+                body: &[u8],
+                _timeout: Duration,
+            ) -> Result<Reply, String> {
+                if let Ok(mut sent) = self.sent.lock() {
+                    sent.push(body.to_vec());
+                }
+                let n = self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n == 0 {
+                    return Ok(Reply {
+                        status: 400,
+                        body: br#"{"error":{"message":"This model's maximum context length is 100 tokens"}}"#
+                            .to_vec(),
+                    });
+                }
+                Ok(Reply {
+                    status: 200,
+                    body: br#"{"data":[{"embedding":[1.0]}]}"#.to_vec(),
+                })
+            }
+        }
+
+        let shared = Arc::new(Teaches {
+            seen: std::sync::atomic::AtomicUsize::new(0),
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
+        // No pin: the tier starts at the default and the 400 narrows it.
+        let tier = TranscriptDense::new(config(), erased);
+
+        assert!(tier.embed_batch(&["x".repeat(50)]).is_none(), "the 400 is a failure");
+        assert_eq!(
+            tier.window.load(Ordering::Relaxed),
+            100,
+            "the refusal's own number becomes the window"
+        );
+
+        // The next request is cut to 100 tokens = 400 bytes, and so now succeeds.
+        assert!(tier.embed_batch(&["x".repeat(1000)]).is_some());
+        let sent = shared.sent.lock().expect("lock");
+        let second: Value = serde_json::from_slice(&sent[1]).expect("the body is JSON");
+        assert_eq!(second["input"][0].as_str().map(str::len), Some(400));
+    }
+
+    /// A pinned window seeds the tier, and a refusal still narrows it — a `400` is proof the pin was
+    /// too high, so the smaller value is taken. Never the other way: a pin is not raised.
+    #[test]
+    fn a_pinned_window_seeds_the_tier_and_a_refusal_narrows_it() {
+        struct Refuses;
+        impl EmbedTransport for Refuses {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&'static str, String)],
+                _body: &[u8],
+                _timeout: Duration,
+            ) -> Result<Reply, String> {
+                Ok(Reply {
+                    status: 400,
+                    body: b"maximum context length is 100 tokens".to_vec(),
+                })
+            }
+        }
+        let mut cfg = config();
+        cfg.max_tokens = Some(777);
+        let tier = TranscriptDense::new(cfg, Arc::new(Refuses));
+
+        assert_eq!(tier.window.load(Ordering::Relaxed), 777, "the pin seeds it");
+        assert!(tier.embed_batch(&["x".repeat(10)]).is_none());
+        assert_eq!(
+            tier.window.load(Ordering::Relaxed),
+            100,
+            "the lower number the endpoint named wins"
+        );
+    }
+
+    /// A `400` that names a window HIGHER than the pin does not raise it.
+    #[test]
+    fn a_refusal_above_the_pin_does_not_raise_it() {
+        struct Refuses;
+        impl EmbedTransport for Refuses {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&'static str, String)],
+                _body: &[u8],
+                _timeout: Duration,
+            ) -> Result<Reply, String> {
+                Ok(Reply {
+                    status: 400,
+                    body: b"maximum context length is 9999 tokens".to_vec(),
+                })
+            }
+        }
+        let mut cfg = config();
+        cfg.max_tokens = Some(777);
+        let tier = TranscriptDense::new(cfg, Arc::new(Refuses));
+
+        assert!(tier.embed_batch(&["x".repeat(10)]).is_none());
+        assert_eq!(tier.window.load(Ordering::Relaxed), 777);
+    }
+
+    /// The refusal's number is read out of the usual wordings, and a 400 that names no number leaves
+    /// the window alone (a bad key must not be mistaken for an over-length row).
+    #[test]
+    fn a_window_is_learned_only_from_a_body_that_names_one() {
+        assert_eq!(
+            learned_window("This model's maximum context length is 32768 tokens"),
+            Some(32_768)
+        );
+        assert_eq!(
+            learned_window(r#"{"error":{"message":"maximum context length: 512 tokens"}}"#),
+            Some(512)
+        );
+        // Case-insensitive: the wording is the server's, not ours.
+        assert_eq!(learned_window("Maximum Context Length 901"), Some(901));
+        // No number at all, and the degenerate zero, are both "no answer".
+        assert_eq!(learned_window("incorrect api key provided"), None);
+        assert_eq!(learned_window("maximum context length is 0 tokens"), None);
+    }
+
+    /// The knob list stays pinned to the real spelling: a typo would pin nothing while looking set.
+    #[test]
+    fn the_window_knob_is_named() {
+        assert_eq!(EMBED_MAX_TOKENS_KEYS[0], "JACK_EMBED_MAX_TOKENS");
+        assert!(knob_names().contains(&EMBED_MAX_TOKENS_KEYS[0]));
     }
 }

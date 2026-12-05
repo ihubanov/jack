@@ -70,6 +70,12 @@ pub(crate) struct TranscriptBackfillArgs {
     /// Report the backlog and the cursor, and touch nothing: no embeds, no cursor write.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+    /// Rewind the cursor to this row first, so rows a previous run skipped are tried again (#811).
+    ///
+    /// A poisoned row is stepped over and stays sparse; without a rewind it would never be retried.
+    /// Re-covering is cheap: a row that already has a vector costs no request.
+    #[arg(long = "from", value_name = "ROW")]
+    pub from: Option<usize>,
 }
 
 /// What the operator asked for, separated from what the store reports.
@@ -79,6 +85,8 @@ struct Options {
     rate: f64,
     /// The most rows to cover, if bounded.
     limit: Option<usize>,
+    /// A row to rewind the cursor to before draining (#811), so skipped rows are retried.
+    from: Option<usize>,
 }
 
 /// Running totals, so the caller prints one summary and picks an exit code.
@@ -206,6 +214,7 @@ fn backfill_cmd(args: &TranscriptBackfillArgs) -> ExitCode {
     let options = Options {
         rate,
         limit: args.limit,
+        from: args.from,
     };
     run_with(&store, &options, &mut out)
 }
@@ -266,6 +275,12 @@ fn backfill(
     options: &Options,
     out: &mut dyn Write,
 ) -> Result<Summary, String> {
+    // #811: `--from` rewinds BEFORE the snapshot is taken, so the run's N/M counts the rows it can
+    // now actually reach. A row that already carries a vector is passed over for free.
+    if let Some(row) = options.from {
+        store.rewind_backfill(row);
+        let _ = writeln!(out, "transcript backfill: cursor rewound to row {row} first");
+    }
     let progress = store.backfill_progress();
     let sparse = progress.chunks.saturating_sub(progress.vectors);
     let mut summary = Summary {
@@ -435,6 +450,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             transport,
         ))
@@ -487,6 +503,7 @@ mod tests {
                 url: "http://embed.test/v1/embeddings".into(),
                 model: "m".into(),
                 api_key: None,
+                max_tokens: None,
             },
             Arc::clone(counter) as Arc<dyn jack_core::lesson_embed::EmbedTransport + Send + Sync>,
         ))
@@ -558,7 +575,20 @@ mod tests {
     }
 
     fn options(rate: f64, limit: Option<usize>) -> super::Options {
-        super::Options { rate, limit }
+        super::Options {
+            rate,
+            limit,
+            from: None,
+        }
+    }
+
+    /// The same, rewinding to `row` first (#811).
+    fn options_from(rate: f64, from: usize) -> super::Options {
+        super::Options {
+            rate,
+            limit: None,
+            from: Some(from),
+        }
     }
 
     fn quiet() -> std::io::Sink {
@@ -583,6 +613,77 @@ mod tests {
 
     fn cursor(store: &DynmemStore) -> usize {
         store.backfill_cursor()
+    }
+
+    /// #811: a row a previous run had to skip is re-covered by a later `--from`, and the rows that
+    /// already carry a vector cost no request.
+    ///
+    /// Without the rewind the cursor never returns to a skipped row, so those rows would stay sparse
+    /// forever even once they are embeddable. The second run here succeeds on the row because the
+    /// fix is what makes it embeddable — modelled by swapping the failing transport for a working one.
+    #[test]
+    fn a_rewind_re_covers_a_skipped_row_without_re_embedding_the_rest() {
+        let mut rows = texts(5);
+        rows[2] = "the once-unembeddable chunk".to_string();
+        let home = seeded_texts("rewind", &rows);
+
+        // First run: the row fails even alone, so it is skipped and the cursor walks past it.
+        {
+            let store = store_over(&home, serve(Arc::new(Poisons::new(&rows[2])) as Arc<_>));
+            let mut out = Vec::new();
+            let summary = super::backfill(&store, &options(1000.0, None), &mut out)
+                .expect("a skip is progress");
+            assert_eq!(summary.poisoned, 1);
+            assert_eq!(store.backfill_progress().vectors, 4, "row 2 stayed sparse");
+            assert_eq!(cursor(&store), 5, "the cursor is past the whole store");
+        }
+
+        // Second run over the SAME store: it now works, and the rewind is what reaches the row.
+        let counter = Arc::new(Counting::default());
+        let store = store_over(&home, stub_dense(&counter));
+        let mut out = Vec::new();
+        let summary = super::backfill(&store, &options_from(1000.0, 0), &mut out)
+            .expect("the retry succeeds");
+        let printed = String::from_utf8_lossy(&out);
+
+        assert_eq!(summary.covered, 1, "exactly the one sparse row is covered");
+        assert_eq!(summary.poisoned, 0, "nothing fails this time");
+        assert_eq!(
+            store.backfill_progress().vectors,
+            5,
+            "every row is now dense, the skipped one included"
+        );
+        assert!(
+            printed.contains("cursor rewound to row 0"),
+            "the rewind is announced: {printed:?}"
+        );
+        assert_eq!(
+            counter.0.load(Ordering::Relaxed),
+            1,
+            "the four already-dense rows were passed over, not re-embedded"
+        );
+    }
+
+    /// The rewind only ever moves BACK: a forward `--from` must not skip the rows before it.
+    #[test]
+    fn a_rewind_past_the_cursor_still_reaches_the_earlier_row() {
+        let road = texts(4);
+        let home = seeded_texts("rewind-back", &road);
+        let counter = Arc::new(Counting::default());
+        let store = store_over(&home, stub_dense(&counter));
+
+        // Drain it so the cursor genuinely sits ahead of both rewinds.
+        let mut out = Vec::new();
+        super::backfill(&store, &options(1000.0, None), &mut out).expect("the drain succeeds");
+        assert_eq!(cursor(&store), 4);
+
+        store.rewind_backfill(2);
+        assert_eq!(cursor(&store), 2);
+        store.rewind_backfill(0);
+        assert_eq!(cursor(&store), 0, "an earlier row wins over a later one");
+        // And a forward value is ignored rather than skipping rows.
+        store.rewind_backfill(3);
+        assert_eq!(cursor(&store), 0);
     }
 
     /// The command advances the store's PERSISTED cursor, not merely its in-memory copy: the file is
