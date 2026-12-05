@@ -422,6 +422,18 @@ pub enum UiEvent {
         /// The prompt text the user submitted.
         text: String,
     },
+    /// #799: an inbound **peer** message opened a turn. Like [`UiEvent::UserTurn`] it opens the
+    /// exchange, but it is attributed `<peer:name>` so the transcript never reads as if the
+    /// operator typed it — the peer's name is self-asserted and the operator must be able to tell
+    /// the two apart at a glance (§1).
+    PeerTurn {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// The peer that sent it, as it named itself.
+        from: String,
+        /// The body, folded with its warnings (`peer_message_text`).
+        text: String,
+    },
     /// A chunk of streamed assistant text. Zero or more per turn.
     AssistantTextDelta {
         /// The turn this belongs to.

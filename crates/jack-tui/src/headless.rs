@@ -201,7 +201,8 @@ impl HeadlessUi {
             // Tool-lifecycle frames are folded into the assistant/result frames for now rather
             // than invented. Per-turn
             // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here, and
-            // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame.
+            // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame, and
+            // #799's `PeerTurn` is the same kind of aid — a `-p` run has no peer inbox to wake.
             // T-24: thinking is display-only and the stream-json vocabulary has no reasoning
             // frame, so a `-p` run never invents one (no observed frame in that vocabulary
             // carries it).
@@ -210,6 +211,7 @@ impl HeadlessUi {
             | UiEvent::UsageUpdated { .. }
             | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::PeerTurn { .. }
             | UiEvent::TurnFinished { .. }
             | UiEvent::ToolCallRequested { .. }
             | UiEvent::ToolCallStarted { .. }
@@ -322,6 +324,7 @@ impl HeadlessUi {
             UiEvent::TurnSettled { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::PeerTurn { .. }
             | UiEvent::ToolCallStarted { .. }
             | UiEvent::ToolOutputDelta { .. }
             | UiEvent::AgentStarted { .. }

@@ -2766,8 +2766,22 @@ pub async fn run_interactive(
     }
     // #464: the inbox thread hands each inbound body here; the turn loop folds it into the next
     // turn's `history` (the same seam `run_held` uses).
-    let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
+    //
+    // #799: it carries the SENDER too. The fold only ever needed the rendered body, but a wake has
+    // to attribute the turn (`<peer:name>`) and to remember who said what for the loop guard, and
+    // the body alone cannot say which peer it came from.
+    let peer_inbox: Arc<std::sync::Mutex<Vec<crate::peer_wake::PeerMsg>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    // #799 §4: both wake guards, session-scoped — a ping-pong between two lanes must stop after one
+    // exchange rather than waking forever, and one loud sender must not spend the whole budget.
+    let peer_guards = Arc::new(std::sync::Mutex::new(crate::peer_wake::Guards::new()));
+    // #799 §5: resolved once at start (a mid-session flip would make the pane's behaviour depend
+    // on when it was read). ON unless the setting or `JACK_PEER_WAKE` says otherwise.
+    let peer_wake_on = crate::peer_wake::enabled(
+        crate::session_facts::resolved_setting(&settings_layers, crate::peer_wake::WAKE_SETTING)
+            .as_ref(),
+        jack_config::env_first_set(crate::peer_wake::WAKE_KEYS).as_deref(),
+    );
     // #749: the SAME inbound gate the held path uses — one type, one set of constants, so a
     // foreign peer and a Jack peer are limited identically (asserted in `turn.rs`'s tests).
     let peer_inbound_gate = Arc::new(std::sync::Mutex::new(
@@ -2776,6 +2790,11 @@ pub async fn run_interactive(
     // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
     // socket a peer can see must already have an armed owner that unlinks it.
     let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path);
+    // #799: the idle REPL is parked in a `select!`, so an arrival has to announce itself or it would
+    // wait for the next keystroke — which is the very "nudge by hand" defect #799 measures. Like
+    // `report_wake`, a `Notify` stores one permit, so an arrival between two waits is never missed.
+    let peer_arrival_wake = Arc::new(tokio::sync::Notify::new());
+    let peer_arrival = Arc::clone(&peer_arrival_wake);
     // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
     crate::turn::spawn_peer_cleanup(peer.clone(), None);
     let peer_queue = Arc::clone(&peer_inbox);
@@ -2824,9 +2843,10 @@ pub async fn run_interactive(
             }
             peer_queue
                 .lock_ok()
-                .push(jack_core::session::peer_message_text(
-                    &from, &text, &reply_to,
-                ));
+                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
+            // #799: queued before the wake, so the turn the wake opens already has the body. A wake
+            // while a turn runs is harmless — the branch re-checks the composer and the guards.
+            peer_arrival.notify_one();
         },
     );
     let peer: Option<crate::peer::SessionPeer> = match bound {
@@ -3311,6 +3331,9 @@ pub async fn run_interactive(
         }
     }
     loop {
+        // #799: the peer that woke THIS turn, and the body it is attributed with. `None` for every
+        // operator submit and every report relay, so the two can never be confused downstream.
+        let mut peer_woke: Option<(String, String)> = None;
         // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
         // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
         // finished background report becomes an AUTONOMOUS turn when the composer is empty (the
@@ -3326,6 +3349,52 @@ pub async fn run_interactive(
                 },
                 false,
             )
+        } else if let Some((from, body)) = crate::peer_wake::pending(&peer_inbox) {
+            // #799: a peer message is waiting. An operator prompt above already won, so reaching
+            // here means the queue is empty. Every guard — switch, repeat, modal, draft, busy — is
+            // decided in `peer_wake::decide`; on a hold the marker shows and the message stays
+            // queued for the branch below, which folds it as today.
+            let state = crate::peer_wake::State {
+                busy: false, // this loop body runs only between turns
+                modal: ui.modal_open(),
+                drafting: !ui.composer_text().trim().is_empty(),
+            };
+            // Scoped, so the guard is released at the block's end — before the `rx.recv()` await
+            // below, which is the `Hold` arm's. An explicit `drop(guards)` reads correctly to a
+            // human but not to `clippy::await_holding_lock`, which follows the binding's scope;
+            // `Decision` owns its payload (`Wake`, `Hold(Hold)`), so nothing borrows past it.
+            let decision = {
+                let mut guards = peer_guards.lock_ok();
+                crate::peer_wake::decide(peer_wake_on, state, &mut guards, &from, &body)
+            };
+            match decision {
+                crate::peer_wake::Decision::Wake => {
+                    // Any marker raised for the held batch is spent now.
+                    ui.set_live_notice(None);
+                    // The sender and its body ride a local, not the event: the turn then proceeds
+                    // down the ordinary submit path, so the wake keeps no second copy of it.
+                    peer_woke = Some((from, body));
+                    (
+                        InputEvent::Submit {
+                            text: String::new(),
+                            display: String::new(),
+                            images: Vec::new(),
+                        },
+                        true,
+                    )
+                }
+                crate::peer_wake::Decision::Hold(_) => {
+                    // §3: the operator must SEE that something waits, and is woken the moment it
+                    // is safe. `rx.recv()` is exactly that moment — the next keystroke.
+                    ui.set_live_notice(Some(&crate::peer_wake::marker(
+                        crate::peer_wake::pending_count(&peer_inbox),
+                    )));
+                    match rx.recv().await {
+                        Some(event) => (event, false),
+                        None => break,
+                    }
+                }
+            }
         } else if !reports_inbox.is_empty() {
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
@@ -3399,6 +3468,9 @@ pub async fn run_interactive(
                 // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
                 // into a relay above; a non-empty one leaves it queued for the user's turn end.
                 _ = report_wake.notified() => continue,
+                // #799: a peer message landed while the REPL was idle. Re-evaluate: the peer branch
+                // above decides whether this may open a turn, and holds it (with a marker) if not.
+                _ = peer_arrival_wake.notified() => continue,
                 // #371: a background child started earlier changed state (a tool, or its join).
                 // Render it and stay idle — this is the listing the stop key acts on.
                 Some(tree_event) = tree_rx.recv() => {
@@ -4057,9 +4129,22 @@ pub async fn run_interactive(
                 // #534 / #464: fold any peer messages that arrived while the loop was idle into
                 // THIS turn, ahead of the prompt. They were journaled when they arrived, and
                 // `start` is taken after the fold, so the turn does not persist them a second time.
-                history.extend(crate::turn::drain_peer_messages(&peer_inbox));
+                //
+                // #799: when a peer message is what OPENED this turn, the operator's `!!` shell and
+                // slash intercepts below are skipped rather than run on text the peer did not
+                // type, and the turn is rendered `<peer:name>` instead of as the operator's own.
+                let peer_is_wake = peer_woke.is_some();
+                history.extend(crate::peer_wake::drain(&peer_inbox));
                 let start = history.len();
-                if !autonomous {
+                if let Some((from, body)) = &peer_woke {
+                    ui.emit(UiEvent::PeerTurn {
+                        turn,
+                        from: from.clone(),
+                        text: body.clone(),
+                    })
+                    .await;
+                }
+                if !autonomous && !peer_is_wake {
                     // #718: show the operator what they SAW. A large paste was echoed to the
                     // transcript as its expanded blob (~100 wrapped rows for 8 kB), which scrolled
                     // the turn's own attribution row off the viewport; the compact placeholder is
