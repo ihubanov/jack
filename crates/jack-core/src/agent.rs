@@ -1845,6 +1845,14 @@ const EMPTY_REPLY_RETRY: &str = "[empty-reply] Your last message came back empty
 tool call. The user asked you a question and is waiting. Answer it now, in plain text. If you \
 cannot answer, say why.";
 
+/// #804: the wording every verify steer carries, whatever arm produced it.
+///
+/// The two arms (the execution-evidence budget and the judge's) build different tails, but both
+/// open with this sentence, so it is the one stable marker. It is matched only inside a META user
+/// turn: the operator can type the words themselves, and a real ask must never be mistaken for a
+/// steer.
+const VERIFY_STEER_TAIL: &str = "The turn continues";
+
 /// §4.4 (#543): the one-shot continuation injected when a **completed but degenerate** reply was
 /// discarded — the operator ruling's classes (wrong language, repetition loop, stray chat-template
 /// tokens, cut-off, invalid tool call). The reply is already dropped, never stored and never
@@ -2164,6 +2172,18 @@ fn emit_stop_verdict(
 /// This is NOT the string the deriver is shown: [`Agent::stop_verify`] keeps #600's rule that the
 /// criteria describe what the run was OPENED with, so the two are separate facts on purpose — what
 /// task this is, and what that task asked for.
+/// **#804**: is the turn waiting on the model a verify steer — a refusal this harness handed back
+/// under `VERIFY_STEER_TAIL` — rather than the operator's own ask?
+///
+/// Meta-only on purpose. The operator can type "The turn continues …" themselves, and mistaking a
+/// real ask for a steer would end their turn on the first empty reply.
+fn is_verify_steer(messages: &[Message]) -> bool {
+    messages
+        .last()
+        .filter(|message| message.is_user_turn() && message.is_meta())
+        .is_some_and(|message| message.user_text().contains(VERIFY_STEER_TAIL))
+}
+
 fn latest_user_task(messages: &[Message]) -> String {
     messages
         .iter()
@@ -6055,6 +6075,76 @@ impl Agent {
             // already identified is the same silent-stop this issue is about, from the other side.
             if turn.blocks.is_empty() && !lost_streamed_call {
                 let cause = last_turn.empty_cause();
+                // **#804**: an empty reply to a VERIFY STEER ends the run as "could not verify"
+                // instead of being nudged again.
+                //
+                // The steer already names the goals and tells the model to prove them, so the
+                // generic `[empty-reply]` nudge re-sends an instruction it just failed to answer —
+                // that is how one session spent 36 empty turns, each a whole model call repeating
+                // itself. The operator's own turn still gets its one nudge; only a harness steer
+                // skips it.
+                //
+                // Gated on the refusal budget being SPENT (`refusals >= budget`), not on the reply
+                // being empty alone. Two reasons, both load-bearing:
+                //
+                // * The evidence pre-check draws on its own larger budget and does not touch
+                //   `refusals`, so a run refused on evidence has plenty of correction turns left.
+                //   Ending on the first empty there would skip the criteria refusal that is the
+                //   whole point of #651 — its `an_invented_criterion_…` row depends on reaching it.
+                // * The judge/criteria arm DOES spend `refusals`, and once it is spent the run can
+                //   only repeat the same steer. That is the state the issue describes.
+                //
+                // The goals are not silently dropped: the refusal that issued the steer recorded
+                // them on the task ledger, so the ending reports them as "could not verify" rather
+                // than losing the fact that they were demanded and never proved.
+                let budget = self.config.verify.max_refusals.max(1);
+                if !empty_retried && refusals >= budget && is_verify_steer(&messages) {
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} \
+                         action=end-verify-steer refusals={refusals} of={budget}",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    let spent = {
+                        let ledger = self.verify_ledger.lock_ok();
+                        ledger
+                            .unverified_summary()
+                            .map(|summary| (ledger.task_key(), summary))
+                    };
+                    if let Some((task, summary)) = spent {
+                        jack_provider::debug::log(&format!(
+                            "done-check: task={task} cannot-verify {summary}"
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!("could not verify: {summary}"));
+                        }
+                    }
+                    // **#647 (§A.3)**: this IS the spent path arriving one turn early, so it ends
+                    // the same way. On `EndTurn` the run would read as a clean finish, and every
+                    // consumer that treats a normal end as success — the #651 rows, a bench
+                    // result, the operator's pane — would call a refused run done. A child bound
+                    // still wins where it would have on the sibling `empty_capped` path.
+                    let gate_outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+                    let outcome = match (&child_bound, gate_outcome) {
+                        (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
+                        (_, TurnOutcome::EndTurn) => TurnOutcome::BudgetExhausted,
+                        (_, other) => other,
+                    };
+                    return Ok(RunResult {
+                        messages,
+                        outcome,
+                        turns,
+                        // The gate refused every time it was allowed to and the model never
+                        // answered the last steer, so nothing closed the goals.
+                        verified: false,
+                        verified_reason: Some(
+                            "the model answered the verify steer with an empty reply".to_string(),
+                        ),
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
                 if !empty_retried {
                     empty_retried = true;
                     // #725: counted where the retry is decided, so the number and the retry cannot
@@ -12044,16 +12134,20 @@ impl Agent {
         // "the gate evaluated and passed". `record` does not touch this counter, because the
         // block-then-confirm pair below is one evaluation emitting two decisions.
         self.stop_gate.lock_ok().count_evaluation();
-        // #600: the ORIGINAL task statement — the first real user turn of the run, not the most
-        // recent one. On a long run the latest ask is a sub-goal ("the sudoers file was missing");
-        // what must be satisfied is what the run was OPENED with. A run that fixed the real bug but
-        // never stood up the service the task named belongs here.
-        let request = messages
-            .iter()
-            .filter(|message| message.is_user_turn() && !message.is_meta())
-            .map(|message| message.user_text().into_owned())
-            .find(|text| !text.trim().is_empty())
-            .unwrap_or_default();
+        // #600: the task statement the goals are derived from. #600 wanted the statement the run
+        // was OPENED with, and that intent is kept — but it took the first real user turn of
+        // `messages`, and on a long session `messages` is the whole transcript, not this run. So the
+        // first turn was the SESSION's first ask: for a session that ran for days that is a
+        // finished, unrelated task, and its goals were re-derived under every new ask (#804). The
+        // operator was re-refused a GPG decrypt for days while asking about a download.
+        //
+        // [`latest_user_task`] is the same statement this file already trusts. Steers, refusals,
+        // monitor windows and other harness turns are all `is_meta`, so within one run the latest
+        // non-meta turn IS the ask the run opened with; when the operator genuinely asks something
+        // new it moves, which is exactly the desired scope. It is the same value the ledger keys on
+        // (see the `begin_task` call at the top of the run), so the list and its key can no longer
+        // describe different tasks.
+        let request = latest_user_task(messages);
         // The regex extractor over that same text is the deriver's **hint**, never a verdict:
         // `from_text` bounds the copy it keeps, so the deriver is handed the full `request`.
         let task = crate::verify::TaskStatement::from_text(&request);
