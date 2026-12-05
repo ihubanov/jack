@@ -37,9 +37,9 @@ conformance/out/
 # Reference-observation sweep scratch (jack-core #164-#172): raw probe captures, never committed.
 .tmp-sweep/
 
-# Any other root `.tmp-*` scratch. These carry laptop-only paths (`/media/data/...`,
-# `/home/sniffski/...`), which the publish gate flags as an internal-class value. Local only,
-# never committed — the umbrella rule keeps a new scratch dir from being pushed by accident.
+# Any other root `.tmp-*` scratch. These carry machine-local absolute paths, which the publish
+# gate flags as an internal-class value. Local only, never committed — the umbrella rule keeps a
+# new scratch dir from being pushed by accident.
 /.tmp-*/
 
 # Debug-only judge request capture (#455) — holds session content, local only, never committed.
