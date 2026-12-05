@@ -56,7 +56,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
@@ -163,6 +163,124 @@ const FOLD_THRESHOLD_PERCENT: u32 = 50;
 /// ([`crate::transcript_dense::MAX_BACKFILL_INPUTS`]), so a healthy worker draining a full queue
 /// empties it in a handful of batches rather than leaving a residue every later write re-queues.
 const BACKFILL_QUEUE_CAP: usize = 4 * crate::transcript_dense::MAX_BACKFILL_INPUTS;
+
+/// #801: the cap on rows one **idle backlog pass** embeds.
+///
+/// Deliberately one `embed_batch` at a time and deliberately smaller than the queue cap: the sweep
+/// shares the store's one-at-a-time worker with the live write path, so a pass must never be able to
+/// monopolise the batch the turn's own new rows need.
+const IDLE_BACKFILL_ROWS: usize = crate::transcript_dense::MAX_BACKFILL_INPUTS / 2;
+
+/// #801: how many `record` calls pass between idle backlog passes.
+///
+/// The trigger is a counter rather than a clock: `record` runs on the turn path and already holds
+/// the store lock, so "every Nth turn" costs no timer, no async and no wakeup, while still leaving
+/// the majority of turns untouched. A session of fewer than N turns simply never idles into one.
+const IDLE_BACKFILL_EVERY: u32 = 3;
+
+/// #801: the persisted resume cursor for the idle backlog backfill, beside the store it walks.
+///
+/// A plain decimal row index. The store file is **append-only** and a supersede keeps the superseded
+/// row's position (#706), so an index is stable across the appends a session makes — the property
+/// that lets an interrupted or bounded pass resume where it stopped instead of re-sweeping from zero
+/// and re-embedding (and re-billing) the prefix it has already done.
+pub const BACKFILL_CURSOR_FILE: &str = "backfill.cursor";
+
+/// #801: the pid holding a sweep right now, beside the cursor. Its presence is how `jack vitals`
+/// can say a pass is in flight — the file is the only thing about a running session that another
+/// process can observe, since the store lock is process-local.
+///
+/// A crash leaves it behind, so the reader checks the pid is still alive rather than trusting it.
+pub const BACKFILL_ACTIVE_FILE: &str = "backfill.active";
+
+/// Read the persisted resume cursor. Absent, unreadable or junk is `0` — a sweep from the start is
+/// always a correct answer, just a more expensive one, so this never fails an open.
+fn read_cursor(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join(BACKFILL_CURSOR_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Persist the resume cursor. Best-effort: a lost write costs one re-swept batch, never correctness.
+fn write_cursor(dir: &Path, cursor: usize) {
+    let path = dir.join(BACKFILL_CURSOR_FILE);
+    // Write-then-rename so a reader never sees a half-written number.
+    let tmp = path.with_extension("cursor.tmp");
+    if std::fs::write(&tmp, cursor.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Holds the in-flight marker for as long as the sweep thread lives (#801).
+///
+/// Removal is in `Drop`, so every way the thread can end — a finished batch, a failed embed, a
+/// poisoned lock, a panic unwinding it — clears the marker. That is what makes "a pass is in
+/// flight" in `jack vitals` true rather than a flag somebody has to remember to clear.
+struct ActiveSweep(PathBuf);
+
+impl Drop for ActiveSweep {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether the marker names a process that is still alive (#801).
+///
+/// A sweep that panics before its `Drop`, or a `SIGKILL`, leaves the file behind; the pid is the
+/// only thing that tells a live pass from that wreckage. `/proc` is Linux-only and this is
+/// best-effort by design — an unreadable answer just reports the pass as in flight, which is the
+/// harmless direction (it is not a gate).
+///
+/// Public because `jack vitals` is a **separate process** from the session: it has the store
+/// directory and nothing else, and this is the one piece of a running pass that crosses a process
+/// boundary.
+#[must_use]
+pub fn sweep_active(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(BACKFILL_ACTIVE_FILE)) else {
+        return false;
+    };
+    // No pid in the file means a writer that could not record one: trust its presence.
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        return true;
+    };
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// How much of the backlog the idle backfill has covered — the **N/M** progress an operator reads.
+///
+/// Reported rather than only returned: the state that made #801 invisible for weeks was a backfill
+/// that computed vectors and never said how much of the store it had reached, so a store stuck at 0
+/// of 4733 looked identical to a store with nothing to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackfillProgress {
+    /// Rows found already carrying a vector — the N.
+    pub vectors: usize,
+    /// Rows in the store — the M.
+    pub chunks: usize,
+    /// Rows this process has persisted a vector for.
+    pub written: usize,
+    /// Whether a pass is in flight right now.
+    pub running: bool,
+}
+
+impl BackfillProgress {
+    /// `"N of M chunk(s) carry a vector; K backfilled by this session"` — a count, no judgement.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut line = format!(
+            "{} of {} chunk(s) carry a vector",
+            self.vectors, self.chunks
+        );
+        if self.written > 0 {
+            line.push_str(&format!("; {} backfilled by this session", self.written));
+        }
+        if self.running {
+            line.push_str("; a pass is in flight");
+        }
+        line
+    }
+}
 
 /// The dynmem fold's limits for a model, with the **engagement point** taken from the §5.1
 /// threshold ruler in `jack-context` (#573) instead of a bare fraction of the window.
@@ -600,10 +718,51 @@ impl RecallDeps for StoreRecall {
 
 /// Vectors a background backfill has computed but not yet applied: `(chunk id, vector)` (#706).
 ///
+/// One computed vector awaiting application on the owning thread.
+///
+/// `row` is `Some(index)` only for a vector the **backlog sweep** produced; the index is what lets
+/// the drain advance the persisted resume cursor (#801) once the vector is actually on disk. A live
+/// write's own vector carries `None` — it is already at the tail of the store and moves no cursor.
+#[derive(Debug)]
+struct PendingVector {
+    row: Option<usize>,
+    id: String,
+    vector: Vec<f32>,
+}
+
 /// Named rather than inlined because the field is a `Arc<Mutex<…>>` around it: the triple nesting
 /// is what clippy's `type_complexity` rejects, and the name also says what the pairs mean at the
 /// drain site in [`DynmemStore::record`].
-type PendingVectors = Vec<(String, Vec<f32>)>;
+type PendingVectors = Vec<PendingVector>;
+
+/// Persist the vectors a finished pass parked, whenever the session leaves (#801).
+///
+/// A **drop guard**, because [`DynmemStore::flush`] has to be reached by every way a session ends,
+/// and both drivers have a dozen early `return ExitCode` arms after the store exists — a provider
+/// that drops mid-run, a refused session write, a schema failure, a panic unwinding the turn. A
+/// call written at each one would miss the next path somebody adds, which is exactly how the
+/// single-turn drop went unnoticed for so long.
+///
+/// Cheap and idempotent: `flush` is a lock, an empty `mem::take` and a no-op drain on every exit
+/// that had nothing parked, and a store with no dense tier returns before the lock is taken at all.
+/// Dropping several clones of one store therefore costs nothing — the parked queue is shared, so
+/// the first drop that finds a vector applies it and the rest find it empty.
+#[derive(Debug, Clone)]
+pub struct DynmemFlush(DynmemStore);
+
+impl DynmemFlush {
+    /// Arm the flush for as long as the returned guard lives.
+    #[must_use]
+    pub fn arm(store: DynmemStore) -> Self {
+        Self(store)
+    }
+}
+
+impl Drop for DynmemFlush {
+    fn drop(&mut self) {
+        self.0.flush();
+    }
+}
 
 /// The dynmem store **handle** (#220 slice 3, #235) — the write seam and the recall source over one
 /// shared on-disk store.
@@ -648,6 +807,20 @@ pub struct DynmemStore {
     /// but the worker takes up to [`crate::transcript_dense::MAX_BACKFILL_INPUTS`] at a time, so a
     /// turn that writes six chunks costs one round trip rather than six.
     queued: Arc<Mutex<Vec<(String, String)>>>,
+    /// #801: how far the **history backlog** sweep has got, as a row index into the store.
+    ///
+    /// Distinct from `queued`, which only ever carries rows *this* session wrote. The backlog is
+    /// everything already on disk when the session starts, and it was never swept at all before
+    /// this: a store that arrived fully sparse stayed fully sparse however many turns ran over it.
+    /// A row index is a valid cursor because the file is append-only and a supersede keeps the
+    /// superseded row's position (#706).
+    sweep_cursor: Arc<AtomicUsize>,
+    /// #801: vectors **this process** persisted, for the N/M progress line.
+    swept_written: Arc<AtomicUsize>,
+    /// #801: `record` calls since the last idle sweep — the trigger, in place of a timer.
+    ticks: Arc<AtomicU32>,
+    /// At most one backlog sweep in flight.
+    sweeping: Arc<AtomicBool>,
 }
 
 impl DynmemStore {
@@ -656,6 +829,10 @@ impl DynmemStore {
     #[must_use]
     pub fn open(config_home: impl AsRef<Path>) -> Self {
         let dir = config_home.as_ref().join("dynmem");
+        // #801: the backlog cursor is PERSISTED, so a bounded pass that stops — or a session that
+        // exits mid-sweep — resumes where it left off instead of re-embedding (and re-billing) the
+        // prefix it already did. Read it before `dir` is moved into the struct below.
+        let sweep_cursor = read_cursor(&dir);
         Self {
             store: Arc::new(Mutex::new(open_vector_store(&dir))),
             dir,
@@ -667,6 +844,10 @@ impl DynmemStore {
             backfilling: Arc::new(AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(Vec::new())),
             queued: Arc::new(Mutex::new(Vec::new())),
+            sweep_cursor: Arc::new(AtomicUsize::new(sweep_cursor)),
+            swept_written: Arc::new(AtomicUsize::new(0)),
+            ticks: Arc::new(AtomicU32::new(0)),
+            sweeping: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -753,6 +934,14 @@ impl DynmemStore {
         // worker never touches the store (invariant 1), so this is the only point a vector joins the
         // resident rows, and it is a local append with no network on it. A no-op without a tier.
         self.drain_pending(&mut store);
+        // #801: while the lock is already held and the store is in hand, let the idle sweep take its
+        // next bounded bite of the BACKLOG (everything already on disk). This sits BEFORE the
+        // re-record return below on purpose: the transcript loop replays the whole history every
+        // request, so most `record` calls exit early and a tick placed after it would barely ever
+        // fire. This is the piece that did not exist at all — only rows written by this session were
+        // ever queued, so a store that arrived fully sparse (the operator's 4733 rows) was never
+        // swept, however many turns ran.
+        self.maybe_sweep(&store);
         // Re-recording is the transcript loop's normal case (every request replays the history).
         // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
         // older turn's relations.
@@ -822,6 +1011,88 @@ impl DynmemStore {
         self.kick_backfill();
     }
 
+    /// Take the next bounded bite of the **backlog**, every [`IDLE_BACKFILL_EVERY`]th `record`
+    /// (#801).
+    ///
+    /// Runs on the main thread with the store lock already held, and only **collects** work: the
+    /// batch's texts are read here (the worker may not touch the store — invariant 1) and handed to
+    /// a background thread, so the embed itself still costs the turn nothing. An unarmed tier, an
+    /// exhausted backlog, a poisoned lock or a pass already in flight all return at once.
+    fn maybe_sweep(&self, store: &VectorStore) {
+        if self.dense.is_none() {
+            return;
+        }
+        // A counter, not a clock: the common turn pays one atomic add and returns.
+        let tick = self.ticks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if tick % IDLE_BACKFILL_EVERY != 0 {
+            return;
+        }
+        // Taken BEFORE the range is read, so two passes can never fetch the same rows.
+        if self.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let start = self.sweep_cursor.load(Ordering::Relaxed);
+        if start >= store.chunks.len() {
+            self.sweeping.store(false, Ordering::Release);
+            return;
+        }
+        let end = (start + IDLE_BACKFILL_ROWS).min(store.chunks.len());
+        let mut batch: Vec<(usize, String, String)> = Vec::new();
+        for (row, chunk) in store.chunks.iter().enumerate().take(end).skip(start) {
+            // Already dense: covered. It moves no cursor by itself — the next pass steps over it.
+            if !chunk.vec.is_empty() {
+                continue;
+            }
+            let Some(text) = store.text(chunk) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            batch.push((row, chunk.id.clone(), text.into_owned()));
+        }
+        if batch.is_empty() {
+            // Nothing embeddable in this range: step over it rather than re-read it every pass.
+            self.sweep_cursor.fetch_max(end, Ordering::Relaxed);
+            write_cursor(&self.dir, end);
+            self.sweeping.store(false, Ordering::Release);
+            return;
+        }
+        let Some(dense) = self.dense.as_ref().map(Arc::clone) else {
+            self.sweeping.store(false, Ordering::Release);
+            return;
+        };
+        let pending = Arc::clone(&self.pending);
+        let guard = Arc::clone(&self.sweeping);
+        // #801: the in-flight marker, written before the thread starts and removed by its `Drop` on
+        // every way out — a finished batch, a failed embed, a panic. `spawn` drops the closure on
+        // error, so a failed spawn removes it too. Vitals reads this to say a pass is running.
+        let active = ActiveSweep(self.dir.join(BACKFILL_ACTIVE_FILE));
+        let _ = std::fs::write(&active.0, std::process::id().to_string());
+        let spawned = std::thread::Builder::new()
+            .name("jack-transcript-sweep".to_string())
+            .spawn(move || {
+                let _active = active;
+                let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
+                if let Some(vectors) = dense.embed_batch(&texts) {
+                    if let Ok(mut slots) = pending.lock() {
+                        for ((row, id, _), vector) in batch.iter().zip(vectors) {
+                            slots.push(PendingVector {
+                                row: Some(*row),
+                                id: id.clone(),
+                                vector,
+                            });
+                        }
+                    }
+                }
+                // Reset on every path: a guard left set would wedge the sweep forever.
+                guard.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.sweeping.store(false, Ordering::Release);
+        }
+    }
+
     /// Start one background backfill, if none is in flight (#706).
     ///
     /// The same one-at-a-time discipline the dense reader uses (#434): a swap that finds the guard
@@ -859,7 +1130,11 @@ impl DynmemStore {
                     if let Some(vectors) = dense.embed_batch(&texts) {
                         if let Ok(mut slots) = pending.lock() {
                             for ((id, _), vector) in batch.iter().zip(vectors) {
-                                slots.push((id.clone(), vector));
+                                slots.push(PendingVector {
+                                    row: None,
+                                    id: id.clone(),
+                                    vector,
+                                });
                             }
                         }
                     }
@@ -876,21 +1151,108 @@ impl DynmemStore {
 
     /// Apply every vector a finished backfill computed (#706) — **main-thread only**.
     ///
-    /// Called at the top of [`DynmemStore::record`] so the store is only ever mutated by the thread
-    /// that owns it (invariant 1). `set_vector` appends a superseding line and updates the resident
-    /// row in place, so the text's statistics do not move and the vector is recallable at once.
+    /// Called at the top of [`DynmemStore::record`] and again at the session exit
+    /// ([`DynmemStore::flush`]) so the store is only ever mutated by the thread that owns it
+    /// (invariant 1). `set_vector` appends a superseding line and updates the resident row in place,
+    /// so the text's statistics do not move and the vector is recallable at once.
     fn drain_pending(&self, store: &mut VectorStore) {
         let Some(dense) = self.dense.as_ref() else {
             return;
         };
-        let ready: Vec<(String, Vec<f32>)> = match self.pending.lock() {
+        let ready: Vec<PendingVector> = match self.pending.lock() {
             Ok(mut slots) => std::mem::take(&mut *slots),
             Err(_) => return,
         };
-        for (id, vector) in ready {
-            // A missing row is a no-op, not an error: the worker runs off the turn path against a
-            // store that may have moved on. `set_vector` reports that as `Ok(false)`.
-            let _ = set_vector(store, &id, &vector, dense.model());
+        // `ready` was `mem::take`n above, so a `break` out of the loop would drop every slot it had
+        // not reached yet — the vectors are already paid for by an embed round trip, so losing them
+        // again is exactly the #801 bug one level down. The untouched remainder is re-parked below.
+        let mut applied = 0usize;
+        let mut highest_row = None;
+        for (index, slot) in ready.iter().enumerate() {
+            // The two "not written" arms are NOT the same case and are handled differently:
+            //
+            //   * `Ok(false)` — the row is gone from the store, so nothing can ever be written for
+            //     it. It is stepped over and dropped: re-parking it would retry a row that cannot
+            //     come back. The cursor does not stop on it, because there is nothing there to
+            //     cover.
+            //   * `Err` — the row exists but its text could not be read back (a truncated or
+            //     replaced file), which may well recover. The drain STOPS here, so the cursor stays
+            //     at that row and the next pass retries it, and the slot is re-parked.
+            match set_vector(store, &slot.id, &slot.vector, dense.model()) {
+                Ok(true) => {
+                    applied = index + 1;
+                    self.swept_written.fetch_add(1, Ordering::Relaxed);
+                    // #801: a swept row is only *covered* once its vector is on disk. Advancing
+                    // past a row whose write failed would strand it forever, so the cursor moves
+                    // only here.
+                    if let Some(row) = slot.row {
+                        highest_row = Some(highest_row.map_or(row, |held: usize| held.max(row)));
+                    }
+                }
+                Ok(false) => applied = index + 1,
+                Err(_) => break,
+            }
+        }
+        if applied < ready.len() {
+            // Re-park the untouched remainder — live-write slots (`row: None`) included, since they
+            // belong to the same drained queue. Prepended so the retry keeps its original order.
+            if let Ok(mut slots) = self.pending.lock() {
+                let mut rest: Vec<PendingVector> = ready.into_iter().skip(applied).collect();
+                rest.append(&mut *slots);
+                *slots = rest;
+            }
+        }
+        if let Some(row) = highest_row {
+            let next = row + 1;
+            self.sweep_cursor.fetch_max(next, Ordering::Relaxed);
+            write_cursor(&self.dir, next);
+        }
+    }
+
+    /// Persist whatever vectors a finished pass left parked, right now, on this thread (#801).
+    ///
+    /// The drain in [`DynmemStore::record`] only runs when a **later** request arrives, which is why
+    /// a single-turn session used to compute its vectors, log them, and then discard them: the turn
+    /// ended and nothing called `record` again. The session-exit site calls this so the process's
+    /// last turn reaches disk. Returns how many vectors were applied.
+    pub fn flush(&self) -> usize {
+        if self.dense.is_none() {
+            return 0;
+        }
+        let before = self.swept_written.load(Ordering::Relaxed);
+        let mut store = self.store.lock_ok();
+        self.drain_pending(&mut store);
+        self.swept_written.load(Ordering::Relaxed) - before
+    }
+
+    /// N/M progress over the vector backlog (#801), as `jack vitals` reports it.
+    ///
+    /// Counts the way the store holds the rows: a duplicate id is one row (last wins), exactly as
+    /// [`jack_dynmem::open_vector_store`] collapses it.
+    #[must_use]
+    pub fn backfill_progress(&self) -> BackfillProgress {
+        let store = self.store.lock_ok();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut chunks = 0usize;
+        let mut vectors = 0usize;
+        for chunk in &store.chunks {
+            if !seen.insert(chunk.id.as_str()) {
+                continue;
+            }
+            chunks += 1;
+            if !chunk.vec.is_empty() {
+                vectors += 1;
+            }
+        }
+        BackfillProgress {
+            vectors,
+            chunks,
+            written: self.swept_written.load(Ordering::Relaxed),
+            // The two in-process guards cover THIS process; the marker covers a pass started by
+            // another one, which is the only case a separate `jack vitals` can ever see.
+            running: self.sweeping.load(Ordering::Relaxed)
+                || self.backfilling.load(Ordering::Relaxed)
+                || sweep_active(&self.dir),
         }
     }
 
@@ -2251,6 +2613,245 @@ mod tests {
         assert!(
             !line.emit_once(Some("jack-transcript-dense: late".to_string())),
             "the token is already spent"
+        );
+    }
+
+    // ---- #801: the exit drain, the re-park, the cursor and the backlog sweep -------------------
+
+    /// A transport that answers every request with one fixed-width vector per input.
+    ///
+    /// It touches no socket, so the sweep and the drain are driven deterministically; it is
+    /// deliberately permissive about the input count because the sweep decides the batch size.
+    struct Echo(usize);
+
+    impl crate::lesson_embed::EmbedTransport for Echo {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<crate::lesson_embed::Reply, String> {
+            let request: serde_json::Value =
+                serde_json::from_slice(body).map_err(|err| err.to_string())?;
+            let inputs = request["input"].as_array().map_or(0, Vec::len);
+            let data: Vec<serde_json::Value> = (0..inputs)
+                .map(|i| {
+                    let mut vector = vec![0.0_f64; self.0];
+                    vector[i % self.0] = 1.0;
+                    json!({ "embedding": vector })
+                })
+                .collect();
+            Ok(crate::lesson_embed::Reply {
+                status: 200,
+                body: json!({ "data": data }).to_string().into_bytes(),
+            })
+        }
+    }
+
+    fn dense() -> Arc<crate::transcript_dense::TranscriptDense> {
+        Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+            },
+            Arc::new(Echo(4)),
+        ))
+    }
+
+    /// A scratch config home whose name is unique per test, already created on disk.
+    ///
+    /// It is a **config home**, not a store dir: [`DynmemStore::open`] appends `dynmem`, and the
+    /// cursor tests write beside it.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("jack-dynmem-801-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Seed `rows` as sparse rows on disk, so a later open reads them as `OnDisk`.
+    fn seed(home: &Path, rows: &[(&str, &str)]) -> DynmemStore {
+        let mut raw = open_vector_store(home.join("dynmem"));
+        for (id, text) in rows {
+            let chunk = Chunk::new(*id, *text, Vec::new(), None, None, None);
+            add_chunk(&mut raw, chunk).expect("seed row");
+        }
+        drop(raw);
+        DynmemStore::open(home)
+    }
+
+    /// Drive `maybe_sweep` until it actually fires.
+    ///
+    /// The sweep is counter-triggered (`IDLE_BACKFILL_EVERY`), so a single call from a fresh store
+    /// is a no-op at any tick but the right one. Called with the store lock already held, exactly as
+    /// [`DynmemStore::record`] calls it.
+    fn sweep_now(store: &DynmemStore) {
+        let guard = store.store.lock_ok();
+        for _ in 0..IDLE_BACKFILL_EVERY {
+            store.maybe_sweep(&guard);
+        }
+    }
+
+    /// Wait, bounded, until the sweep thread has parked at least one vector.
+    fn wait_for_parked(store: &DynmemStore) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if store
+                .pending
+                .lock()
+                .map(|slots| !slots.is_empty())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the sweep thread parked nothing within the deadline");
+    }
+
+    /// A live-write-style slot, the shape `kick_backfill` parks.
+    fn parked(id: &str, row: Option<usize>, vector: Vec<f32>) -> PendingVector {
+        PendingVector {
+            row,
+            id: id.to_string(),
+            vector,
+        }
+    }
+
+    /// **The primary #801 bug.** A single-turn session parks a vector at exit and nothing ever calls
+    /// `record` again, so before the flush seam the vector was computed, logged and dropped. The
+    /// guard is that the row carries its vector after the session's last moment.
+    #[test]
+    fn flush_persists_a_parked_vector_with_no_later_record() {
+        let dir = scratch("flush");
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")]).with_dense(dense());
+        if let Ok(mut slots) = store.pending.lock() {
+            slots.push(parked("a", None, vec![1.0, 0.0, 0.0, 0.0]));
+        }
+        assert_eq!(
+            store.flush(),
+            1,
+            "the exit drain must apply the parked vector"
+        );
+        assert_ne!(
+            store.backfill_progress().vectors,
+            0,
+            "the row must carry a vector after the flush"
+        );
+    }
+
+    /// A rejected write must not lose the queue. The `Err` arm (here: an empty vector, which
+    /// `set_vector` refuses) stops the drain AT that slot; every slot after it — including the
+    /// live-write `row: None` ones — has to survive into the next drain.
+    #[test]
+    fn a_rejected_write_re_parks_the_remainder_instead_of_dropping_it() {
+        let dir = scratch("repark");
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")]).with_dense(dense());
+        if let Ok(mut slots) = store.pending.lock() {
+            slots.push(parked("a", Some(0), Vec::new()));
+            slots.push(parked("a", None, vec![1.0, 0.0, 0.0, 0.0]));
+        }
+        store.flush();
+        let left = store.pending.lock().map(|slots| slots.len()).unwrap_or(0);
+        assert_eq!(
+            left, 2,
+            "both the failed slot and the one behind it must be re-parked"
+        );
+        // The cursor must not step past a row whose vector never landed.
+        assert_eq!(
+            store.sweep_cursor.load(Ordering::Relaxed),
+            0,
+            "a failed write must leave the cursor at that row"
+        );
+    }
+
+    /// A row that is simply *gone* cannot ever be written, so it is stepped over rather than
+    /// blocking the rest of the queue behind it.
+    #[test]
+    fn a_missing_row_is_stepped_over_rather_than_re_parked() {
+        let dir = scratch("gone");
+        let store = seed(&dir, &[("a", "a chunk long enough to be real")]).with_dense(dense());
+        if let Ok(mut slots) = store.pending.lock() {
+            slots.push(parked("ghost", Some(0), vec![1.0, 0.0, 0.0, 0.0]));
+            slots.push(parked("a", None, vec![1.0, 0.0, 0.0, 0.0]));
+        }
+        store.flush();
+        assert_eq!(
+            store.pending.lock().map(|slots| slots.len()).unwrap_or(9),
+            0,
+            "nothing is left to retry: one row was gone, the other was written"
+        );
+    }
+
+    /// An interrupted pass must resume where it stopped, not re-embed the prefix: the cursor is
+    /// persisted beside the store and read back by the next open.
+    #[test]
+    fn the_cursor_survives_a_reopen() {
+        let dir = scratch("cursor");
+        write_cursor(&dir, 7);
+        assert_eq!(read_cursor(&dir), 7);
+        // Junk and absence both fall back to a sweep from the start rather than failing an open.
+        std::fs::write(dir.join(BACKFILL_CURSOR_FILE), "not a number").unwrap();
+        assert_eq!(read_cursor(&dir), 0);
+    }
+
+    /// The sweep has to work on **unescaped** rows, which is the overwhelming majority of any real
+    /// store: the text is read back by seek, not held resident.
+    #[test]
+    fn the_sweep_embeds_rows_whose_text_is_on_disk() {
+        let dir = scratch("ondisk");
+        let store = seed(
+            &dir,
+            &[
+                ("a", "a chunk long enough to be real"),
+                ("b", "another chunk long enough"),
+            ],
+        )
+        .with_dense(dense());
+        assert!(
+            matches!(
+                store.store.lock_ok().chunks[0].text,
+                jack_dynmem::ChunkText::OnDisk { .. }
+            ),
+            "the fixture must exercise a seek+read, not a resident string"
+        );
+        sweep_now(&store);
+        wait_for_parked(&store);
+        let parked_rows: Vec<Option<usize>> = store
+            .pending
+            .lock()
+            .map(|slots| slots.iter().map(|slot| slot.row).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            parked_rows,
+            vec![Some(0), Some(1)],
+            "both on-disk rows must be read back and embedded"
+        );
+    }
+
+    /// One pass is bounded: it must never take more than `IDLE_BACKFILL_ROWS` rows, so a long
+    /// backlog converges over turns instead of spending one huge request.
+    #[test]
+    fn a_pass_takes_a_bounded_bite() {
+        let dir = scratch("bounded");
+        // Comfortably more rows than one pass is allowed to take.
+        let ids: Vec<String> = (0..IDLE_BACKFILL_ROWS * 2)
+            .map(|i| format!("c{i}"))
+            .collect();
+        let rows: Vec<(&str, &str)> = ids
+            .iter()
+            .map(|id| (id.as_str(), "a chunk long enough to be real"))
+            .collect();
+        let store = seed(&dir, &rows).with_dense(dense());
+        sweep_now(&store);
+        wait_for_parked(&store);
+        let parked = store.pending.lock().map(|slots| slots.len()).unwrap_or(0);
+        assert_eq!(
+            parked, IDLE_BACKFILL_ROWS,
+            "one pass takes exactly one bounded bite"
         );
     }
 }

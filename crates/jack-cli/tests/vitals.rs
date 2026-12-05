@@ -1612,6 +1612,82 @@ fn a_vectorless_store_with_the_dense_tier_on_names_the_backfill() {
     );
 }
 
+/// #801: a partially dense store reports N/M AND where the backfill has got to.
+///
+/// A bare `1 of 3` cannot distinguish a sweep that is working from one that has never reached a
+/// row, which is how a store stuck at 0 of 4733 stayed invisible for weeks. The persisted resume
+/// cursor is the observable that answers it.
+#[test]
+fn a_partly_dense_store_reports_its_progress_row() {
+    let scratch = Scratch::new("progress-row");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [1.0, 0.0] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+        json!({ "id": "c3", "text": "the third chunk", "vec": [] }),
+    ]);
+    // What a finished pass leaves behind: the row it stopped at.
+    std::fs::write(scratch.cfg().join("dynmem").join("backfill.cursor"), "3")
+        .expect("write cursor");
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+        ("JACK_TRANSCRIPT_DENSE", "1"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a partly dense store warns: {report}");
+    assert_eq!(level(&report, "transcript-vectors"), "WARN");
+    let evidence = evidence(&report, "transcript-vectors");
+    assert!(
+        evidence.contains("1 of 3 chunk(s) carry a vector"),
+        "the row must report N/M: {evidence}"
+    );
+    assert!(
+        evidence.contains("2 still sparse"),
+        "and how far it still has to go: {evidence}"
+    );
+    assert!(
+        evidence.contains("resume cursor at row 3"),
+        "and where the backfill resumes: {evidence}"
+    );
+}
+
+/// The same row with no cursor file: an honest "nothing covered yet", never an error or a zero row
+/// dressed up as progress.
+#[test]
+fn a_partly_dense_store_with_no_cursor_says_nothing_has_run() {
+    let scratch = Scratch::new("progress-none");
+    scratch.agent_key();
+    scratch.chunks(&[
+        json!({ "id": "c1", "text": "the first chunk", "vec": [1.0, 0.0] }),
+        json!({ "id": "c2", "text": "the second chunk", "vec": [] }),
+    ]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+        ("JACK_TRANSCRIPT_DENSE", "1"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a partly dense store warns: {report}");
+    let evidence = evidence(&report, "transcript-vectors");
+    assert!(
+        evidence.contains("no backfill pass has covered a row yet"),
+        "an absent cursor must read as not-yet, not as row 0: {evidence}"
+    );
+}
+
 // ---- 7. self-heal (#708 layer 4) -------------------------------------------------------------
 
 /// A non-repairable fault stays exactly as measured, even with the switch armed.

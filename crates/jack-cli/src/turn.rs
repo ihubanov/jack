@@ -3164,6 +3164,17 @@ struct Prepared {
     /// line; see [`jack_core::dynmem::DenseExitLine`].
     dense_exit: Arc<jack_core::dynmem::DenseExitLine>,
     dense_exit_store: jack_core::dynmem::DynmemStore,
+    /// #801: drains whatever a finished backfill parked when the session ends.
+    ///
+    /// Held for its `Drop` alone, for the same reason `_scratch` below is: the drivers have a dozen
+    /// early `return ExitCode` arms and the store's own drain only runs when a *later* request
+    /// arrives, so a single-turn session computed its vectors, logged them and discarded them. A
+    /// field here is reached by both drivers on every exit — normal, early return and unwind —
+    /// with no per-path call to forget.
+    /// Named `_dense_flush` deliberately, for the same reason `_scratch` below is: the field exists
+    /// ONLY for its `Drop`, so nothing ever reads it, and an unread field is a `dead_code` error
+    /// under the repo's `clippy -- -D warnings`.
+    _dense_flush: jack_core::dynmem::DynmemFlush,
     /// #604 stage 4: this session's scratch directory, removed when this value drops.
     ///
     /// Armed here — not in each driver — because `Prepared` is exactly what a *started* session
@@ -3921,6 +3932,12 @@ async fn prepare(
     // still emits one line.
     let dense_exit = Arc::new(jack_core::dynmem::DenseExitLine::default());
     let dense_exit_store = dynmem.clone();
+    // #801: the vectors a finished backfill parked must reach disk when the session ends. A drop
+    // guard, for the same reason `Prepared` carries the scratch guard: it lives on the prepared
+    // session, so BOTH drivers (`-p` and the held run) reach it from every exit — the normal end
+    // of the loop, each early `return ExitCode`, the provider error arm, and a panic unwinding the
+    // turn — with no call site to remember.
+    let dense_flush = jack_core::dynmem::DynmemFlush::arm(dynmem.clone());
     // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
     // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -4269,6 +4286,8 @@ async fn prepare(
         // so the session end can report the dense tier's counters after `agent` owns the store.
         dense_exit,
         dense_exit_store,
+        // #801: held for its `Drop` alone, like `_scratch` above.
+        _dense_flush: dense_flush,
     })
 }
 

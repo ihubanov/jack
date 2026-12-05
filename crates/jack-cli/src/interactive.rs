@@ -2215,6 +2215,12 @@ pub async fn run_interactive(
     // fires twice still emits one line.
     let dense_exit = std::sync::Arc::new(jack_core::dynmem::DenseExitLine::default());
     let dense_exit_store = dynmem.clone();
+    // #801: the vectors a finished backfill parked must reach disk when the session ends. A drop
+    // guard rather than a call at the tail, because this function has a dozen early `return
+    // ExitCode` arms below (a session that will not open, an unreadable transcript, a peer that
+    // fails to bind) and a call written at the end would miss every one of them. Dropping in
+    // reverse declaration order also means it runs after the store handle is gone.
+    let _dense_flush = jack_core::dynmem::DynmemFlush::arm(dynmem.clone());
     // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
     // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
     // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
