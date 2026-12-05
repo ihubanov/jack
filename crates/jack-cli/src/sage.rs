@@ -5396,6 +5396,8 @@ mod tests {
                 .into(),
             confidence: 0.8,
             tags: vec!["turn-end".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         let session_end = MemoryRecord {
             kind: MemoryKind::Observation,
@@ -5403,6 +5405,8 @@ mod tests {
             content: "Session ended (eof).".into(),
             confidence: 0.8,
             tags: vec!["session-end".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         let genuine = MemoryRecord {
             kind: MemoryKind::Observation,
@@ -5410,6 +5414,8 @@ mod tests {
             content: "A genuine observation about the build".into(),
             confidence: 0.8,
             tags: vec!["observation".into()],
+            replaces_memory_id: None,
+            replacement_reason: None,
         };
         MemorySink::write(&sink, &turn_end).expect("a dropped lifecycle record is a no-op");
         MemorySink::write(&sink, &session_end).expect("a dropped lifecycle record is a no-op");
