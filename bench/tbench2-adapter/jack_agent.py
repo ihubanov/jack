@@ -289,6 +289,39 @@ def memory_env(
     return env
 
 
+#: The sampling overrides a Jack arm forwards (#808). The comparison run sends the model card's
+#: numbers; without these Jack sends none and the two arms differ in sampling as well as harness,
+#: so a score difference mixes the two effects.
+SAMPLING_ENV_NAMES = (
+    "JACK_TEMPERATURE",
+    "JACK_TOP_P",
+    "JACK_TOP_K",
+    "JACK_MIN_P",
+    "JACK_PRESENCE_PENALTY",
+    "JACK_REASONING_EFFORT",
+)
+
+
+def sampling_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The sampling overrides to forward into this arm's container (#808).
+
+    Pass-through only, from the LAUNCHER environment: a variable the launcher does not set is not
+    emitted at all, so an arm that configures nothing still sends no sampling field (Jack's
+    default is byte-identical to before). There is no default value -- inventing one would silently
+    put an arm at numbers its job YAML never asked for.
+
+    Note this is the launcher's ``os.environ``, not the job YAML's ``agents[].env``: the yaml value
+    lands as harbor's container-exec overlay and never reaches the host-side adapter.
+    """
+    src = os.environ if source is None else source
+    env = {}
+    for name in SAMPLING_ENV_NAMES:
+        value = (src.get(name) or "").strip()
+        if value:
+            env[name] = value
+    return env
+
+
 def build_install_command(*, prefix: str = INSTALL_PREFIX) -> str:
     """Install the release bundle's **full tree**, not just the ``jack`` binary (#697).
 
@@ -764,6 +797,13 @@ class JackAgent(BaseInstalledAgent):
         # name. `memory_env` explains why the judge gate stays off in both cases.
         self._no_memory = no_memory_requested()
         env.update(memory_env(no_memory=self._no_memory, model_base_url=base_url or ""))
+        # #808: the arm's sampling, pass-through from the launcher, so a trial can be re-run at the
+        # same numbers as the comparison run and the harness is the only remaining difference.
+        env.update(sampling_env())
+        forwarded = ", ".join(f"{k}={env[k]}" for k in SAMPLING_ENV_NAMES if k in env)
+        self.logger.info(
+            "jack sampling: %s", forwarded or "none (gateway defaults)"
+        )
         self.logger.info(
             "jack memory tier: %s (embedder=%s)",
             "OFF (JACK_TB2_NO_MEMORY)" if self._no_memory else "on",
@@ -1130,6 +1170,29 @@ def _selftest() -> int:
     ).unavailable, True)
     check("#802 the sink constant is a name, not a literal",
           judge_health.__doc__.count("jack-debug.log") >= 1, True)
+
+    # 6. #808: the arm's sampling is pass-through -- a variable the launcher does not set emits
+    # nothing (so an unconfigured arm is byte-identical to before), and a set one is forwarded
+    # verbatim. The comparison run sends the model card's numbers; this is how a Jack arm matches it.
+    check("#808 no sampling configured forwards nothing", sampling_env({}), {})
+    check(
+        "#808 the model card's numbers are forwarded verbatim",
+        sampling_env(
+            {
+                "JACK_TEMPERATURE": "1.0",
+                "JACK_TOP_P": "0.95",
+                "JACK_TOP_K": "20",
+                "JACK_REASONING_EFFORT": "high",
+            }
+        ),
+        {
+            "JACK_TEMPERATURE": "1.0",
+            "JACK_TOP_P": "0.95",
+            "JACK_TOP_K": "20",
+            "JACK_REASONING_EFFORT": "high",
+        },
+    )
+    check("#808 a blank value is not forwarded", sampling_env({"JACK_TOP_P": "  "}), {})
 
     print()
     if failures:
