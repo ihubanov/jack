@@ -1599,6 +1599,8 @@ fn emit(report: &Report, dry_run: bool, streams: &mut Streams) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use super::*;
 
     /// A SYNTHETIC `$HOME` holding one config layout, so nothing here reads a live tree.
@@ -1807,26 +1809,44 @@ mod tests {
     fn the_in_session_pane_narrows_to_the_current_project_and_one_page() {
         let home = Home::new();
         let root = home.source_root();
-        let write = |slug: &str, cwd: &str, id: &str| {
+        // Rows are written with an EXPLICIT age rather than relying on the wall clock. These 66
+        // writes all land inside one filesystem timestamp tick, so every row tied on `modified` and
+        // the order fell through to the id tie-break — which sorts `other-1` AFTER all 25 `mine-*`
+        // rows, so on a full page it never appeared: `--all-projects must reach another project`
+        // failed on a tree it had itself just created (#709). The ages below make the intended
+        // newest-first order a property of the fixture instead of the host's clock.
+        let now = SystemTime::now();
+        let write = |slug: &str, cwd: &str, id: &str, age_secs: u64| {
             let dir = root.join("projects").join(slug);
             std::fs::create_dir_all(&dir).expect("create the slug directory");
+            let path = dir.join(format!("{id}.jsonl"));
             std::fs::write(
-                dir.join(format!("{id}.jsonl")),
+                &path,
                 format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{}}}}"),
             )
             .expect("write a transcript");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open the transcript to stamp its mtime")
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(now - Duration::from_secs(age_secs)),
+                )
+                .expect("stamp the transcript mtime");
         };
-        // The operator's own project, with more rows than one page.
+        // The operator's own project, with more rows than one page (oldest: mine-24 … mine-00).
         for n in 0..25 {
-            write("-work-mine", "/work/mine", &format!("mine-{n:02}"));
+            write("-work-mine", "/work/mine", &format!("mine-{n:02}"), 100 + n);
         }
-        // A different operator project, and an automated one under a hidden component.
-        write("-work-other", "/work/other", "other-1");
+        // A different operator project — NEWER than every row above, so it leads the widened page
+        // instead of sorting behind a full one — and an automated project under a hidden component.
+        write("-work-other", "/work/other", "other-1", 50);
         for n in 0..40 {
             write(
                 "-home-u--observer-sessions",
                 "/home/u/.observer/observer-sessions",
                 &format!("obs-{n:02}"),
+                1000 + n,
             );
         }
 
