@@ -14899,7 +14899,10 @@ fn header_row(sess: &Session) -> Option<String> {
     let rows = sess.grid_rows();
     rows.iter()
         .find(|l| l.trim_start().starts_with("-!- session "))
-        .or_else(|| rows.iter().find(|l| l.trim_start().starts_with("jack \u{b7}")))
+        .or_else(|| {
+            rows.iter()
+                .find(|l| l.trim_start().starts_with("jack \u{b7}"))
+        })
         .cloned()
 }
 
