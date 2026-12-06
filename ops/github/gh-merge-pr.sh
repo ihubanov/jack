@@ -200,6 +200,18 @@ def self_test(here):
     code, out, _ = go(fixture(pr=pr(body="resolve(#12)"), commits=subs("x"), merge={}))
     check("the parenthesised form the supervisor specified is caught",
           code == 1 and "BODY" in out[-1], " | ".join(out))
+    # The colon form: GitHub closes on `Fixes: #N` too. The gate shipped without it once (the
+    # policy tool had it, this shared expression did not), so it is pinned carrier by carrier.
+    for label, p, commits, carrier in [
+            ("BODY", dict(body="Fixes: #12"), subs("x"), "BODY"),
+            ("TITLE", dict(title="Closes: #709: x"), subs("x"), "TITLE"),
+            ("Commit SUBJECT", {}, subs("Relates to #709: x", "Resolved: #12"), "commit subject")]:
+        code, out, _ = go(fixture(pr=pr(**p), commits=commits, merge={}))
+        check("the COLON form in the %s refuses" % label,
+              code == 1 and carrier in out[-1], " | ".join(out))
+    check("closing_hits agrees with itself on every separator",
+          all(G.closing_hits(t) for t in ("fixes #1", "Fixes: #1", "fix(#1)", "closed #1",
+                                          "Resolved: #1")), "")
 
     # ---- checks
     code, out, _ = go(fixture(pr=pr(statusCheckRollup=[{"name": "test", "conclusion": "FAILURE"}]),

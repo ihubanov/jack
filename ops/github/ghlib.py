@@ -29,9 +29,11 @@ INTERNAL_REPO = "ihubanov/jack-internal"
 PUBLIC_REPO = "ihubanov/jack"
 
 # GitHub auto-closes from the PR TITLE, BODY and every commit subject on merge, and its pattern is
-# case-insensitive and matches anywhere — the same hazard as the GitLab guard (§10). The supervisor
-# gave this exact expression; it is used verbatim so both tools agree.
-CLOSING = re.compile(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)(\s+|\()#\d+")
+# case-insensitive and matches anywhere — the same hazard as the GitLab guard (§10). The separator
+# may be WHITESPACE, a COLON or an opening PAREN: `fixes #1`, `Fixes: #1` and `fix(#1)` all close,
+# and a pattern that dropped the colon silently let `Fixes: #N` merge. Built from parts so the colon
+# cannot be lost from one tool but not the other.
+CLOSING = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t]*:)?[ \t]*\(?#\d+")
 
 # A raw control character (all C0 and DEL). `json.loads` rejects these with strict=True, which is
 # the default, and `gh api` really does emit them: an MR body pasted with a tab or an ESC crash-landed

@@ -171,6 +171,14 @@ def run(repo, dry=False, fixture=None, say=print):
     prs = [p for p in gh.list_open() if (p.get("state") or "OPEN") == "OPEN"]
     say("push-once: %d open PR(s) on %s" % (len(prs), gh.repo))
 
+    # The two detectors read `commits` straight off the PR, but a LIST payload does not carry it
+    # (ghlib.LIST_FIELDS is narrower than PR_FIELDS). Without this the history is empty in real
+    # mode, `oids[1:]` is empty with it, and superseded()/wasteful() silently find nothing — the
+    # tool would report CLEAN on every real PR while every fixture passed. `oids_of` is the one
+    # reader that knows to ask, and it passes a fixture's own list through unchanged.
+    for pr in prs:
+        pr["commits"] = [{"oid": o} for o in oids_of(gh, pr)]
+
     cache = {}
 
     def runs_for(pr):
@@ -235,6 +243,34 @@ def self_test(here):
     check("a QUEUED run on a stale sha is reported (exit 3)", code == 3, " | ".join(out))
     check("  ...as SUPERSEDED with the run name and sha",
           any(l.startswith("SUPERSEDED #7") and "test(QUEUED)" in l for l in out), " | ".join(out))
+
+    # The same case with NO `commits` on the PR — what a real LIST payload hands back. Every other
+    # fixture states the history inline, which let a real-mode run find no history, see `oids[1:]`
+    # empty and report CLEAN on every PR while the whole suite stayed green. This is the case that
+    # pins the per-PR history read.
+    code, out = go("push-once-list-no-commits")
+    check("a LIST payload without `commits` still finds the stale run (exit 3)",
+          code == 3 and any(l.startswith("SUPERSEDED #7") for l in out), " | ".join(out))
+    # ...and it gets there by ASKING for the history, which is the half that regressed: the detectors
+    # read `pr["commits"]`, so without the per-PR read there is no history to see and the run above
+    # would pass only by accident if a fixture happened to carry some.
+    hist_log = []
+
+    class HistSpy(G.Gh):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.log = hist_log
+
+    saved_hist = G.Gh
+    G.Gh = HistSpy
+    try:
+        run(G.INTERNAL_REPO, dry=True, fixture=G.load_fixture("push-once-list-no-commits"),
+            say=lambda *_: None)
+    finally:
+        G.Gh = saved_hist
+    check("  ...by fetching the history per PR instead of assuming it is on the payload",
+          any("--json" in c and "commits" in " ".join(c) for c in hist_log),
+          str(hist_log))
     code, out = go("push-once-stale-running")
     check("an IN_PROGRESS run on a stale sha is reported too", code == 3, " | ".join(out))
 
