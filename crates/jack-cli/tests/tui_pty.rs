@@ -18884,6 +18884,25 @@ fn gate151_the_spinner_is_a_fixed_width_breath_beside_the_verb() {
     sess.quit();
 }
 
+/// Is `row` the `irc` status bar? It leads with the `[hh:mm]` clock field, which has top priority
+/// and so survives every shed.
+///
+/// The transcript note quoting a failure ("[error] provider: model call failed: …") also leads with
+/// a bracketed word, so a bare leading `[` picks the wrong row at 80 cols; a five-cell clock cannot.
+/// `[zoe(+` is no better — at 60 cols the fields shed down to the clock and the nick is gone (#771
+/// sheds whole fields, and the nick goes before the status gets its floor).
+fn is_bar_row(row: &str) -> bool {
+    let rest = row.trim_start();
+    let bytes = rest.as_bytes();
+    rest.starts_with('[')
+        && bytes.len() > 5
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b':'
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_digit()
+}
+
 /// GATE 148 (#771) — the `irc` bar never draws past the frame; the identity fields survive.
 ///
 /// The reported defect: the bar appends `[clock] [nick] [session] [model] [Lag] [Act]` and then the
@@ -18943,7 +18962,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             let grid = sess.grid_rows();
             if grid
                 .iter()
-                .any(|r| r.trim_start().starts_with('[') && r.contains("model call failed"))
+                .any(|r| is_bar_row(r) && r.contains("model call failed"))
             {
                 rows = grid;
                 break;
@@ -18969,7 +18988,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         // (2) The bar itself: the fields that identify and date the session survive the cut.
         let bar = rows
             .iter()
-            .find(|r| r.trim_start().starts_with('[') && r.contains("model call failed"))
+            .find(|r| is_bar_row(r) && r.contains("model call failed"))
             .unwrap_or_else(|| {
                 panic!(
                     "the irc bar is not on screen at {cols} cols:\n{}",
