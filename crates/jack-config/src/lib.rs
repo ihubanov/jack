@@ -666,6 +666,48 @@ pub fn bash_observe_from_env() -> bool {
     bash_observe_enabled(env_first_set(BASH_OBSERVE_KEYS).as_deref())
 }
 
+/// The one switch that arms **agent-side poll backoff** for `Bash` (#816).
+///
+/// #661's measurement (note 43043) found 2,439 model calls — **4.33% of all model calls** — spent
+/// re-issuing a poll that had already run: the same `glab api .../pipelines/13019` three times in
+/// 14 s (`jack-3181431.txt:8252`, `:8253`, `:8274`), or one `ssh ... uptime` four times 10 s apart
+/// (`jack-1451235.txt:629`). Each re-issue costs a round-trip AND a model reasoning pass, to learn
+/// something the previous result already said.
+///
+/// With this on, a repeated poll does not return to the model at once: the call holds, re-running
+/// the command on a backing-off schedule until its output CHANGES or the cap is reached, and
+/// returns one result carrying a note that names the repeat. The model pays one call instead of
+/// several, and is told the loop exists so it can stop polling by reflex. An explicit `force`
+/// (or any change to the command) opts a single call out.
+///
+/// Off (unset, empty, or not truthy) is the exact pre-#816 path: no state is kept and nothing
+/// holds. The hold is bounded and interruptible — a hard cap, and the turn's own stop signal ends
+/// it, because a tool that blocks its thread cannot be reached by dropping its future.
+pub const POLL_BACKOFF_KEYS: &[&str] = &["JACK_POLL_BACKOFF"];
+
+/// Whether an explicit `JACK_POLL_BACKOFF` value turns the hold on.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never make a command silently wait. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn poll_backoff_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve poll backoff from the process environment (see [`POLL_BACKOFF_KEYS`]).
+///
+/// Read **once** per agent construction, never re-read mid-session (#304's stability rule): a hold
+/// that switched off halfway through a session would leave the model unable to predict whether a
+/// repeated poll returns now or later.
+#[must_use]
+pub fn poll_backoff_from_env() -> bool {
+    poll_backoff_enabled(env_first_set(POLL_BACKOFF_KEYS).as_deref())
+}
+
 /// The switch for **#680 step 2**: cap how many characters of each tool's description are
 /// advertised — `JACK_TOOL_DESC_CAP`.
 ///
@@ -1261,6 +1303,36 @@ mod tests {
             assert!(
                 bash_observe_enabled(Some(on)),
                 "{on:?} must turn output observation ON"
+            );
+        }
+    }
+
+    /// #816: poll backoff is OFF unless explicitly truthy, so a typo can never make a command
+    /// silently WAIT — the worst failure mode, because the model would sit in a call it thinks has
+    /// hung. Every malformed value leaves it off; `0`, `false`, `off` and "very true" included.
+    /// Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn poll_backoff_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("nonsense"),
+            Some("very true"),
+        ] {
+            assert!(
+                !poll_backoff_enabled(off),
+                "{off:?} must leave poll backoff OFF"
+            );
+        }
+        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+            assert!(
+                poll_backoff_enabled(Some(on)),
+                "{on:?} must turn poll backoff ON"
             );
         }
     }
