@@ -103,6 +103,7 @@
         "resume",
         "rename",
         "status",
+        "schedules",
         "quit",
         "exit",
         "agents",
