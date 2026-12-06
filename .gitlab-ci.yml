@@ -521,7 +521,11 @@ lint-gates:
     # run (no site-packages, no cwd on sys.path), so the self-test uses it too - that keeps the
     # script's own `sys.path` fix honest instead of letting it work only because Python happened to
     # carry the directory. Offline: every case comes from recorded export JSON in
-    # `ops/github/fixtures/` and a stub in place of `gh`, as with the three above.
+    # `ops/github/fixtures/` and a stub in place of `gh`, as with the three above. The two REDs this
+    # guards hardest: the target repo is validated on a DRY RUN too (the public repo and a bare name
+    # are both refused, and every spelling - case, `%2F`, `.git`, URL - is folded before the compare,
+    # so a rehearsal cannot pass on a target a live run would refuse), and a raw control character in
+    # an export (a tab, an ESC) still loads and keeps its bytes instead of killing the whole run.
     - python3 -I ops/github/migrate-issues.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the

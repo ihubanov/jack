@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Migrate the open GitLab issues of this repo to GitHub issues (#709 phase 4).
 
-    python3 -I ops/github/migrate-issues.py EXPORT.json --map MAP.json [--dry-run]
+    python3 -I ops/github/migrate-issues.py EXPORT.json --repo REPO [--map MAP.json] [--dry-run]
     python3 -I ops/github/migrate-issues.py --self-test
 
 EXPORT is a JSON export of the OPEN GitLab issues with their notes, produced by the supervisor with
@@ -43,14 +43,28 @@ outright on an unknown label.
 Auth is the caller's `gh` login. No token is read or written. Stdlib only; `--self-test` is offline
 and drives a stub in place of `gh`.
 
-TWO TARGETS. By default the run is the PUBLIC move: scrub on, no repo flag (the tool runs in the
-repo it writes to). `--target-internal` is the second move, for the issues the scrub refuses: the
-scrub is SKIPPED entirely and every call carries `-R ihubanov/jack-internal`, so the internal
-research issues travel unredacted. The two must never share a map — an iid already in the public map
-is skipped, so a shared map would silently drop the whole internal run. The map therefore defaults
-differently per mode, and asking for the public default map in internal mode is an INPUT ERROR
-rather than a quiet surprise. Skipping the scrub also skips loading its pattern, so an internal run
-does not depend on the scanner being present.
+TWO MODES. The default is the PUBLIC move: the scrub is on, so only issues with no internal value in
+them are created. `--target-internal` is the second move, for the issues the scrub refuses: the scrub
+is SKIPPED entirely, so the internal research issues travel unredacted. The two must never share a
+map — an iid already in the public map is skipped, so a shared map would silently drop the whole
+internal run. The map therefore defaults differently per mode, and asking for the public default map
+in internal mode is an INPUT ERROR rather than a quiet surprise. Skipping the scrub also skips loading
+its pattern, so an internal run does not depend on the scanner being present.
+
+BOTH MODES WRITE TO ihubanov/jack-internal FOR NOW, and that is not a typo. "Public move" names the
+scrub-on half of the migration, not its destination: the destination stays internal until the public
+repo is opened (rule 7). So the two maps are named for the MODE, and the repo is a separate axis —
+`--repo` names it, and it is VALIDATED on every run, dry or live:
+
+  * `ihubanov/jack-internal` is the default and the only repo accepted;
+  * `ihubanov/jack` is REFUSED. It is a real target in phase 4, so silently accepting it now is
+    exactly the drift the rest of ops/github/ guards against, and a run against it today would post
+    the whole backlog into a repo nobody has provisioned;
+  * a BARE run (no `--repo`) is refused too. This checkout's remote is the GitLab fleet, so `gh issue
+    create` with no `-R` resolves through it and can write to the wrong forge entirely.
+
+`ghlib.normalize_repo` folds every spelling first (case, `%2F`, `.git`, URL, quotes), so the guard
+cannot be walked around with a character.
 
 Exit codes: 0 all created (or a dry run) | 1 some issue(s) refused for scrub | 2 bad input or scrub
 unavailable | 5 gh failed outright.
@@ -90,9 +104,15 @@ REF = re.compile(r"(?<!#)#(\d+)\b")
 
 # -- input ---------------------------------------------------------------------------------------
 def load_export(path):
-    """-> list of issue dicts. Raises ValueError on anything unusable rather than guessing."""
+    """-> list of issue dicts. Raises ValueError on anything unusable rather than guessing.
+
+    The parse is TOLERANT (rule 6) and goes through `ghlib.parse_json`: an export is free text off
+    GitLab, and every issue body and note is a place a raw control character lands — a tab from a
+    pasted log, an ESC from a captured TUI. Strict `json.loads` rejects all of them, so a single such
+    byte anywhere in the export would fail the whole run before a single issue had been looked at.
+    """
     with open(path) as fh:
-        raw = json.load(fh)
+        raw = G.parse_json(fh.read(), "export %s" % os.path.basename(path))
     issues = raw.get("issues") if isinstance(raw, dict) else raw
     if not isinstance(issues, list):
         raise ValueError("export has no issue list (expected {'issues': [...]} or a bare list)")
@@ -230,15 +250,19 @@ def note_body(note, mapping):
 
 # -- the transport -------------------------------------------------------------------------------
 class LiveGh:
-    """The real `gh`. One whitelist of calls, no shell, no token on a command line."""
+    """The real `gh`. One whitelist of calls, no shell, no token on a command line.
 
-    def __init__(self, repo=None):
-        # `-R` is only carried for the internal move: the public move runs in the repo it writes to,
-        # exactly like the other tools, so it needs no flag.
-        self.repo = repo
+    The repo is REQUIRED and validated in the constructor, in every mode including a dry run, so a
+    test (or a fixture) can never mask a tool that would write off-target (rule 7). Because it is
+    always set, `-R` is always carried: this checkout sits next to a GitLab remote, and a bare call
+    would resolve through that instead of GitHub.
+    """
+
+    def __init__(self, repo=INTERNAL_REPO):
+        self.repo = G.require_internal(repo)
 
     def _argv(self, args):
-        return ["gh"] + list(args) + (["-R", self.repo] if self.repo else [])
+        return ["gh"] + list(args) + ["-R", self.repo]
 
     def run(self, *args):
         argv = self._argv(args)
@@ -375,13 +399,38 @@ def report(refused, dropped, closed, say):
 def main(argv):
     dry = "--dry-run" in argv
     internal = "--target-internal" in argv
-    args = [a for a in argv if not a.startswith("-")]
+
+    # `--repo NAME` is lifted out FIRST: its value does not start with `-`, so leaving it in would
+    # otherwise be read as the export path / map path.
+    repo = INTERNAL_REPO
+    rest = []
+    it = iter(argv)
+    for arg in it:
+        if arg == "--repo":
+            try:
+                repo = next(it)
+            except StopIteration:
+                print("migrate-issues: --repo needs a value", file=sys.stderr)
+                return EXIT_INPUT
+        elif arg.startswith("--repo="):
+            repo = arg.split("=", 1)[1]
+        else:
+            rest.append(arg)
+    args = [a for a in rest if not a.startswith("-")]
     if not args:
-        print("usage: migrate-issues.py EXPORT.json [--map MAP.json] [--target-internal] "
-              "[--dry-run] | --self-test", file=sys.stderr)
+        print("usage: migrate-issues.py EXPORT.json [--repo %s] [--map MAP.json] "
+              "[--target-internal] [--dry-run] | --self-test" % INTERNAL_REPO, file=sys.stderr)
         return EXIT_INPUT
     export_path = args[0]
     map_path = args[1] if len(args) > 1 else (INTERNAL_MAP if internal else PUBLIC_MAP)
+
+    # Rule 7, before any other work: the public mirror is refused and so is anything else. Validated
+    # even for a dry run, so a rehearsal cannot pass on a target a live run would refuse.
+    try:
+        repo = G.require_internal(repo)
+    except G.GhError as exc:
+        print("migrate-issues: %s" % exc, file=sys.stderr)
+        return EXIT_INPUT
 
     # The two moves must not share a map: an iid already in the map is SKIPPED, so a public-mapped
     # iid would be silently dropped from an internal run (and the reverse), and nothing would go red.
@@ -406,10 +455,12 @@ def main(argv):
         print("migrate-issues: %s" % exc, file=sys.stderr)
         return EXIT_INPUT
 
-    gh = LiveGh(repo=INTERNAL_REPO if internal else None)
+    gh = LiveGh(repo=repo)
     gh.map_path = map_path
     if internal:
-        print("targeting %s (separate map: %s); scrub skipped" % (INTERNAL_REPO, map_path))
+        print("targeting %s (separate map: %s); scrub skipped" % (repo, map_path))
+    else:
+        print("targeting %s (map: %s); scrub on" % (repo, map_path))
     out = []
     say = out.append
     try:
@@ -578,11 +629,48 @@ def self_test():
     check("the internal run maps the internal iid", 21 in load_map(gh3i.map_path),
           str(load_map(gh3i.map_path)))
 
-    # ---- the repo flag: carried on every call for internal, on none for public
+    # ---- the repo flag: ALWAYS carried, because a bare call resolves off the GitLab remote
     argv_internal = LiveGh(repo=INTERNAL_REPO)._argv(["issue", "create"])
-    argv_public = LiveGh()._argv(["issue", "create"])
-    check("internal calls carry -R", argv_internal[-2:] == ["-R", INTERNAL_REPO], str(argv_internal))
-    check("public calls carry no -R", "-R" not in argv_public, str(argv_public))
+    argv_default = LiveGh()._argv(["issue", "create"])
+    check("calls carry -R internal", argv_internal[-2:] == ["-R", INTERNAL_REPO], str(argv_internal))
+    check("the default target is the internal repo and still carries -R",
+          argv_default[-1] == INTERNAL_REPO, str(argv_default))
+
+    # ---- rule 7: the public target is refused, in every spelling, and a bare name too
+    for spelling in ("ihubanov/jack", "ihubanov%2Fjack", "IHUBANOV/Jack", "ihubanov/jack.git",
+                     "https://github.com/ihubanov/jack"):
+        try:
+            LiveGh(repo=spelling)
+            refused_public = False
+        except G.GhError as exc:
+            refused_public = "PUBLIC" in str(exc)
+        check("the public target %r is refused" % spelling, refused_public)
+    for spelling in ("ihubanov/jack-internal", "IHUBANOV/Jack-Internal",
+                     "git@github.com:ihubanov/jack-internal.git"):
+        check("the internal target %r is accepted" % spelling,
+              LiveGh(repo=spelling).repo == INTERNAL_REPO)
+    for bad in ("", "somewhere/else"):
+        try:
+            LiveGh(repo=bad)
+            refused_other = False
+        except G.GhError:
+            refused_other = True
+        check("the unusable target %r is refused" % (bad or "<empty>"), refused_other)
+    # ...and through main, not just the constructor — and in DRY RUN, which is what a rehearsal is.
+    # (Its own export, because `exported` below is defined further down.)
+    repo_export = os.path.join(tempfile.mkdtemp(prefix="mrepo-"), "e.json")
+    with open(repo_export, "w") as fh:
+        json.dump({"issues": []}, fh)
+    quiet.clear()
+    rc_pub = main([repo_export, "--repo", "ihubanov/jack", "--dry-run"])
+    check("a dry run refuses the public target through main", rc_pub == EXIT_INPUT, "rc=%d" % rc_pub)
+    rc_bare = main([repo_export, "--repo=", "--dry-run"])
+    check("an empty --repo is refused", rc_bare == EXIT_INPUT, "rc=%d" % rc_bare)
+    rc_ok = main([repo_export, "--repo", INTERNAL_REPO, "--dry-run"])
+    check("the internal target passes through main", rc_ok == EXIT_OK, "rc=%d" % rc_ok)
+    rc_spaced = main(["--repo", INTERNAL_REPO, repo_export, "--dry-run"])
+    check("--repo's value is not mistaken for the export path", rc_spaced == EXIT_OK,
+          "rc=%d" % rc_spaced)
 
     # ---- the two moves must not share a map
     exported = os.path.join(tempfile.mkdtemp(prefix="mexp2-"), "e.json")
@@ -605,7 +693,7 @@ def self_test():
     recorded, assigned = [], []
 
     class _Rec(real_gh):
-        def __init__(self, repo=None):
+        def __init__(self, repo=INTERNAL_REPO):
             super().__init__(repo=repo)
             recorded.append(repo)
             self._map = None
@@ -653,8 +741,8 @@ def self_test():
         check("public mode still refuses it through main", hurt == EXIT_REFUSED, "rc=%d" % hurt)
     finally:
         globals()["LiveGh"] = real_gh
-    check("internal mode wires the internal repo into the transport",
-          recorded[:2] == [INTERNAL_REPO, None], str(recorded[:2]))
+    check("the transport carries the internal repo in both modes",
+          recorded[:2] == [INTERNAL_REPO, INTERNAL_REPO], str(recorded[:2]))
 
     # ---- label filtering
     gh4 = StubGh()
@@ -708,6 +796,32 @@ def self_test():
         json.dump([{"iid": 50, "title": "bare"}], fh)
     check("a bare list is a valid export", len(load_export(path)) == 1)
 
+    # ---- rule 6: a raw control character in the export must not kill the whole run
+    # Written as literal bytes, the way a pasted log or a captured TUI actually lands in a GitLab
+    # body. Strict json.loads rejects every one of these, so the tolerant parse is the only reason
+    # the export loads at all — and the bytes must SURVIVE, not be stripped.
+    ctrl = os.path.join(tempfile.mkdtemp(prefix="mctrl-"), "ctrl.json")
+    with open(ctrl, "w") as fh:
+        fh.write('{"issues": [{"iid": 60, "title": "t", "description": "tab\there esc\x1b[31m",'
+                 ' "notes": [{"author": "a", "body": "bell\x07"}]}]}')
+    try:
+        survived = load_export(ctrl)
+    except ValueError as exc:
+        survived = []
+        print("       %s" % exc)
+    check("a control character in an export does not fail the load", len(survived) == 1,
+          str(len(survived)))
+    if survived:
+        check("a control character is PRESERVED through the load",
+              "\x1b" in survived[0]["description"] and "\x07" in survived[0]["notes"][0]["body"],
+              repr(survived[0]["description"]))
+    # ...and it is still a real run, not just a parse: a clean issue in the same file is created.
+    gh8 = StubGh()
+    quiet.clear()
+    created8, refused8, _, _ = migrate(survived, {}, scrub, gh8, quiet.append, dry=True)
+    check("a control-character issue is still judged normally", len(created8) == 1
+          and refused8 == [], "created=%d refused=%d" % (len(created8), len(refused8)))
+
     # ---- input errors
     bad = os.path.join(tempfile.mkdtemp(prefix="mbad-"), "bad.json")
     for name, payload in (("no iid", [{"title": "x"}]), ("not a list", {"nope": 1})):
@@ -726,8 +840,10 @@ def self_test():
     print("SELF-TEST PASS: refs rewritten (heads/paths/unmapped untouched); scrub refuses IP, host, "
           "path and private name and lists them; notes keep author and date in order; the map is "
           "idempotent and its write failure is loud; unknown labels drop visibly; --dry-run writes "
-          "nothing; gh failures raise; --target-internal skips the scrub, carries -R, defaults to "
-          "its own map and refuses to share the public one.")
+          "nothing; gh failures raise; --target-internal skips the scrub, defaults to its own map and "
+          "refuses to share the public one; the target repo is validated (public and bare refused, "
+          "every spelling folded) on dry runs too; a raw control character in an export loads and "
+          "keeps its bytes.")
     return 0
 
 
@@ -743,6 +859,7 @@ if __name__ == "__main__":
     if "--self-test" in sys.argv[1:]:
         raise SystemExit(self_test())
     if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
-        print("usage: migrate-issues.py EXPORT.json --map MAP.json [--dry-run] | --self-test")
+        print("usage: migrate-issues.py EXPORT.json [--repo REPO] [--map MAP.json] [--dry-run] "
+              "| --self-test")
         raise SystemExit(EXIT_OK)
     raise SystemExit(main(sys.argv[1:]))
