@@ -8660,6 +8660,9 @@ impl Agent {
         max_tokens: u32,
         // #815: an escape round's own effort, winning over the session's for that call only.
         escape_effort: Option<&'static str>,
+        // #822: send no effort hint at all for this attempt (the one-shot repair after a 400 that
+        // named the value it refused).
+        suppress_effort: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         attempt: u32,
@@ -8827,6 +8830,7 @@ impl Agent {
         let options = CallOptions {
             thinking: think_mode,
             effort,
+            suppress_effort,
             ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
@@ -9035,6 +9039,11 @@ impl Agent {
         // mapped level with another effort rejection has no second nearest level to offer, so the
         // rejection stands rather than becoming a loop.
         let mut effort_retried = false;
+        // #822: the backend rejected the effort VALUE and named no acceptable replacement, so the
+        // repair is to send the same request with no effort hint at all rather than with the value
+        // that just failed. Spent at most ONCE per logical call, like the remap above: a retry that
+        // suppresses the hint and is rejected again has nothing left to offer.
+        let mut effort_suppressed = false;
         // #297: the logical clock for the retry budget — the time this call has spent WAITING
         // between attempts. The sleep is the only unbounded cost on this path, so accumulating it
         // is exactly the budget the loop abandons at. The sleeper is injectable, so a unit test
@@ -9050,6 +9059,7 @@ impl Agent {
                     streamed,
                     max_tokens,
                     escape_effort,
+                    effort_suppressed,
                     observer,
                     model,
                     attempt,
@@ -9129,6 +9139,43 @@ impl Agent {
                                 // path deliberately does not have.
                                 obs.model_retry(
                                     &format!("effort `{remap}` for this model"),
+                                    attempt + 1,
+                                    attempt + 1,
+                                    0,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    // #822: the backend refused an effort VALUE outright. A remap is no use when
+                    // the backend named no acceptable replacement, and the value that failed must
+                    // never be re-sent — otherwise the run dies on a knob it could simply drop.
+                    // Re-send the SAME request with no hint at all, exactly once. Like the remap
+                    // this is a deterministic answer, so it is handled before the transient
+                    // classifier and does not spend the retry budget.
+                    if !effort_suppressed {
+                        let refusal =
+                            jack_provider::effort::refusal(&err.to_string()).filter(|refused| {
+                                match refused {
+                                    jack_provider::effort::Refused::Value { param, .. } => {
+                                        jack_provider::effort::is_effort_param(param)
+                                    }
+                                    // A bare `Refused::Message` is the #702 shape, which the remap
+                                    // arm above already had its chance at.
+                                    jack_provider::effort::Refused::Message => false,
+                                }
+                            });
+                        if let Some(jack_provider::effort::Refused::Value { param, value }) =
+                            refusal
+                        {
+                            effort_suppressed = true;
+                            jack_provider::debug::log(&format!(
+                                "model effort dropped model={model} {param}={value} (refused; \
+                                 retrying with no effort hint)"
+                            ));
+                            if let Some(obs) = observer {
+                                obs.model_retry(
+                                    "no effort hint for this model",
                                     attempt + 1,
                                     attempt + 1,
                                     0,
@@ -25236,6 +25283,67 @@ mod tests {
             requests[1].effort.as_deref(),
             Some("xhigh"),
             "the retry must carry the nearest accepted level, on the wire"
+        );
+    }
+
+    /// #822: the Qwen shape, where the rejected VALUE is a number the level maps onto and the
+    /// backend's set already contains that level by name — so the #702 remap finds nothing to
+    /// change and declines. The run must still survive: the hint is dropped for the retry rather
+    /// than the value that failed being sent again. This is the arm that stops the incident's
+    /// `exit 1`.
+    #[tokio::test]
+    async fn a_refused_effort_value_is_dropped_and_the_run_continues() {
+        let refusal = "unsupported reasoning_effort value: 25, expected one of ('xhigh','high',\
+                       'low','off')";
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport(format!(
+                    "HTTP 400: {refusal}"
+                )))])
+                .with_script(end_turn_script("answered after the hint was dropped")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "Qwen4-35B-A3B-uncensored".into(),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a refused effort value must not kill the run");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let calls = provider.call_options();
+        let requests = provider.requests();
+        assert_eq!(
+            calls.len(),
+            2,
+            "exactly one re-send, with the drop — never the failing value twice"
+        );
+        assert_eq!(
+            requests[0].effort.as_deref(),
+            Some("low"),
+            "the first call states the configured effort"
+        );
+        assert!(
+            !calls[0].suppress_effort,
+            "and does not suppress it on the way out"
+        );
+        assert!(
+            calls[1].suppress_effort,
+            "the retry must DROP the hint rather than repeat the refused value"
         );
     }
 
