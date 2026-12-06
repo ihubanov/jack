@@ -3073,7 +3073,7 @@ fn task_end_summary(
 /// write itself is shared — two emitters would eventually disagree about which switches were armed.
 /// The line goes to the debug sink (silent unless `--debug`/`--debug-file` installed), so stdout,
 /// stderr and every frame stay byte-identical to a run without it.
-pub(crate) fn write_task_end_lessons(
+fn write_task_end_lessons(
     prep: &Prepared,
     outcome: &TurnOutcome,
     verified: bool,
