@@ -1502,33 +1502,39 @@ fn cap_line(line: &str) -> String {
 /// Built after the child is reaped so `try_wait` can name the code. A still-running child (dropped
 /// on a desync, not exited) reports `still-running` — that shape is the desync cause, not an exit.
 fn death_diagnostic(child: &mut Child, tail: &Mutex<VecDeque<String>>) -> String {
-    let status = match child.try_wait() {
-        Ok(Some(status)) => describe_status(status),
+    // Drain and reap together, then read both. The child is very often still RUNNING when the desync
+    // is discovered — a `desync: write` is usually the write that failed because it was on its way
+    // out — and its stderr reader has almost certainly not drained yet. So neither the exit nor the
+    // tail can be read at the top: gating on a first `try_wait` records `exit=still-running
+    // stderr=(none)` for a child that had already screamed its reason. `try_wait` also reaps, so a
+    // later iteration sees a child that died during the drain. Bounded (10 x 1 ms), because this
+    // runs inside the gate and a wedged reader must not hold a verdict.
+    let mut status: Option<String> = None;
+    let mut settled = 0;
+    let mut previous = usize::MAX;
+    for _ in 0..DEATH_DRAIN_POLLS {
+        if status.is_none() {
+            if let Ok(Some(exited)) = child.try_wait() {
+                status = Some(describe_status(exited));
+            }
+        }
+        let len = tail.lock().map(|ring| ring.len()).unwrap_or(0);
+        if len == previous && status.is_some() {
+            settled += 1;
+            if settled == 2 {
+                break;
+            }
+        } else {
+            settled = 0;
+            previous = len;
+        }
+        std::thread::sleep(DEATH_DRAIN_POLL);
+    }
+    let status = status.unwrap_or_else(|| match child.try_wait() {
+        Ok(Some(exited)) => describe_status(exited),
         Ok(None) => "still-running".to_string(),
         Err(err) => format!("status-unavailable ({err})"),
-    };
-    // The reader is a separate thread, so a child that has just exited has usually not had its
-    // stderr drained into the ring yet — reading straight away records `stderr=(none)` for a child
-    // that screamed forty lines. Only a child that has STOPPED can be drained to a fixpoint (its
-    // pipe is at EOF); a still-running one is read as it is. Bounded, because this runs inside the
-    // gate and a wedged reader must not hold a verdict.
-    if child.try_wait().ok().flatten().is_some() {
-        let mut settled = 0;
-        let mut previous = usize::MAX;
-        for _ in 0..DEATH_DRAIN_POLLS {
-            let len = tail.lock().map(|ring| ring.len()).unwrap_or(0);
-            if len == previous {
-                settled += 1;
-                if settled == 2 {
-                    break;
-                }
-            } else {
-                settled = 0;
-                previous = len;
-            }
-            std::thread::sleep(DEATH_DRAIN_POLL);
-        }
-    }
+    });
     let lines: Vec<String> = tail
         .lock()
         .map(|ring| {
