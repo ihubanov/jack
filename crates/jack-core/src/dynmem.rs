@@ -612,7 +612,9 @@ impl StoreRecall {
     /// this line exists for, and it must not be quiet.
     #[must_use]
     pub fn dense_exit_summary(&self) -> Option<String> {
-        exit_summary(self.dense_armed, self.dense.as_deref())
+        // The reader has no live write queue, so it can never have dropped a row. The store that
+        // owns the queue reports that counter; this handle is the one the exit site calls.
+        exit_summary(self.dense_armed, self.dense.as_deref(), 0)
     }
 }
 
@@ -625,14 +627,21 @@ impl StoreRecall {
 fn exit_summary(
     armed: bool,
     tier: Option<&crate::transcript_dense::TranscriptDense>,
+    dropped: usize,
 ) -> Option<String> {
     if !armed {
         return None;
     }
-    Some(
-        tier.map(crate::transcript_dense::TranscriptDense::summary)
-            .unwrap_or_else(|| crate::transcript_dense::DenseStats::default().summary()),
-    )
+    let mut line = tier
+        .map(crate::transcript_dense::TranscriptDense::summary)
+        .unwrap_or_else(|| crate::transcript_dense::DenseStats::default().summary());
+    // #801 COVERAGE: only when there is something to say, so the armed-but-inert zero row keeps
+    // exactly the shape it had. A drop is the one arm that leaves a row sparse with no retry, so
+    // it must be visible on the line an operator already reads.
+    if dropped > 0 {
+        line.push_str(&format!(" live_dropped={dropped}"));
+    }
+    Some(line)
 }
 
 /// Emits the dense exit line **at most once per session** (#714).
@@ -882,6 +891,19 @@ pub struct DynmemStore {
     sweep_cursor: Arc<AtomicUsize>,
     /// #801: vectors **this process** persisted, for the N/M progress line.
     swept_written: Arc<AtomicUsize>,
+    /// #801 COVERAGE: sparse rows the live queue was **too full to take**.
+    ///
+    /// Counted, not swallowed: a drop is the one path where a row gets no vector and no retry, so
+    /// it is the number that explains a coverage gap without a manual backfill. It is reported on
+    /// the exit line beside the other counters.
+    live_dropped: Arc<AtomicUsize>,
+    /// #801 COVERAGE: ids that already burned their attempts **alone**, for this process.
+    ///
+    /// Without this the re-offer in [`DynmemStore::reoffer_sparse`] defeats
+    /// [`LIVE_BACKFILL_ATTEMPTS`]: it restarts `attempts` at 0, and the transcript loop replays
+    /// every stored row on every request, so a genuinely poisoned row would be retried forever.
+    /// The set is per-process, so the next session gives such a row one more chance.
+    given_up: Arc<Mutex<HashSet<String>>>,
     /// #810: rows a bulk drain stepped over because they failed **alone**.
     ///
     /// Counted here rather than left for the caller to infer: the CLI would otherwise have to
@@ -929,6 +951,8 @@ impl DynmemStore {
             queued: Arc::new(Mutex::new(Vec::new())),
             sweep_cursor: Arc::new(AtomicUsize::new(sweep_cursor)),
             swept_written: Arc::new(AtomicUsize::new(0)),
+            live_dropped: Arc::new(AtomicUsize::new(0)),
+            given_up: Arc::new(Mutex::new(HashSet::new())),
             poisoned_skipped: Arc::new(AtomicUsize::new(0)),
             ticks: Arc::new(AtomicU32::new(0)),
             sweeping: Arc::new(AtomicBool::new(false)),
@@ -975,7 +999,11 @@ impl DynmemStore {
     /// instead of nothing.
     #[must_use]
     pub fn dense_exit_summary(&self) -> Option<String> {
-        exit_summary(self.dense_armed, self.dense.as_deref())
+        exit_summary(
+            self.dense_armed,
+            self.dense.as_deref(),
+            self.live_dropped.load(Ordering::Relaxed),
+        )
     }
 
     /// Tag every chunk this store **writes** with the workspace (folder) it was produced in, so
@@ -1042,7 +1070,16 @@ impl DynmemStore {
         // Re-recording is the transcript loop's normal case (every request replays the history).
         // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
         // older turn's relations.
-        if store.chunks.iter().any(|chunk| chunk.id.as_str() == id) {
+        if let Some(existing) = store.chunks.iter().find(|chunk| chunk.id.as_str() == id) {
+            // #801 COVERAGE: an existing row is normally covered work, but it can still be
+            // SPARSE — dropped when the queue was at its cap, left by a batch that failed, or
+            // poisoned. Because this early return sits BEFORE the queueing below, nothing ever
+            // offered such a row again and it stayed sparse for good; that is the hole that made
+            // steady state cover ~12% of new chunks. This call is replayed for the row every
+            // request, so it is the natural place to offer it once more.
+            if existing.vec.is_empty() {
+                self.reoffer_sparse(id, text);
+            }
             return;
         }
         let edges = {
@@ -1104,26 +1141,85 @@ impl DynmemStore {
             }
             return;
         }
-        self.push_queued(QueuedRow {
+        let queued = self.push_queued(QueuedRow {
             id: id.to_string(),
             text: text.to_string(),
             attempts: 0,
         });
+        if !queued {
+            // #801 COVERAGE: the row is on disk sparse and was NOT queued. Count it and name it —
+            // this is the primary path the hole ran through, and a silent drop here is what turned
+            // new chunks permanently sparse.
+            self.live_dropped.fetch_add(1, Ordering::Relaxed);
+            let sink = self.dense_debug.as_deref().map(PathBuf::as_path);
+            jack_dynmem::debug::emit(sink, &embed_line("dropped", id, "queue at cap"));
+            return;
+        }
         self.kick_backfill();
     }
 
-    /// Append one row to the live queue, honouring [`BACKFILL_QUEUE_CAP`].
+    /// Offer a row that already exists but is still **sparse** one more time (#801 COVERAGE).
+    ///
+    /// Called from the dedupe early-return in [`DynmemStore::record`], which the transcript loop
+    /// reaches for every stored turn on every request. A row is skipped while it is already queued,
+    /// so the replay cannot inflate the queue with duplicates; a drop at the cap is counted and
+    /// logged once per occurrence rather than silently lost.
+    ///
+    /// `attempts: 0` on purpose: reaching this seam is fresh evidence — the drop was not the
+    /// endpoint's fault — so an earlier poison verdict is worth re-trying.
+    fn reoffer_sparse(&self, id: &str, text: &str) {
+        if self.dense.is_none() {
+            return;
+        }
+        // Already waiting for the worker: offering it again would only lengthen the queue.
+        if let Ok(rows) = self.queued.lock() {
+            if rows.iter().any(|row| row.id == id) {
+                return;
+            }
+        }
+        // Already burned its attempts ALONE this session. Re-offering restarts `attempts` at 0, and
+        // the transcript loop replays every row on every request, so without this a genuinely
+        // poisoned row would be re-embedded on every single turn forever.
+        if let Ok(given_up) = self.given_up.lock() {
+            if given_up.contains(id) {
+                return;
+            }
+        }
+        let queued = self.push_queued(QueuedRow {
+            id: id.to_string(),
+            text: text.to_string(),
+            attempts: 0,
+        });
+        if !queued {
+            self.live_dropped.fetch_add(1, Ordering::Relaxed);
+            // One line per DROP, not per attempt: this only fires at the cap, so it stays rare,
+            // and the id it names is the evidence an operator would otherwise have to guess at.
+            let sink = self.dense_debug.as_deref().map(PathBuf::as_path);
+            jack_dynmem::debug::emit(sink, &embed_line("dropped", id, "queue at cap"));
+            return;
+        }
+        self.kick_backfill();
+    }
+
+    /// Append one row to the live queue, honouring [`BACKFILL_QUEUE_CAP`], and say whether it fitted.
     ///
     /// Bounded so a long-lived session with a dead endpoint cannot grow this without limit. The cap
     /// is a multiple of one batch, so a healthy worker drains the whole queue. A **retry** does not
     /// come through here — the worker re-inserts at the front itself, under the same cap, so the
     /// failing rows keep their place ahead of new work rather than falling behind it.
-    fn push_queued(&self, row: QueuedRow) {
+    ///
+    /// The `bool` is load-bearing (#801): a dropped row used to vanish **silently**, and because the
+    /// dedupe early-return in [`DynmemStore::record`] sits before the queueing, nothing ever offered
+    /// it again. That is the coverage hole — a full queue turned new chunks permanently sparse.
+    /// Reporting the drop lets the caller count it and say so.
+    fn push_queued(&self, row: QueuedRow) -> bool {
         if let Ok(mut queued) = self.queued.lock() {
             if queued.len() < BACKFILL_QUEUE_CAP {
                 queued.push(row);
+                return true;
             }
         }
+        false
     }
 
     /// Take the next bounded bite of the **backlog**, every [`IDLE_BACKFILL_EVERY`]th `record`
@@ -1182,6 +1278,7 @@ impl DynmemStore {
         let queued = Arc::clone(&self.queued);
         let backfilling = Arc::clone(&self.backfilling);
         let poisoned = Arc::clone(&self.poisoned_skipped);
+        let given_up = Arc::clone(&self.given_up);
         let sink = self.dense_debug.as_ref().map(Arc::clone);
         // #801: the in-flight marker, written before the thread starts and removed by its `Drop` on
         // every way out — a finished batch, a failed embed, a panic. `spawn` drops the closure on
@@ -1233,6 +1330,7 @@ impl DynmemStore {
                         Arc::clone(&queued),
                         Arc::clone(&pending),
                         poisoned,
+                        given_up,
                         dense,
                         sink,
                     );
@@ -1260,6 +1358,7 @@ impl DynmemStore {
             Arc::clone(&self.queued),
             Arc::clone(&self.pending),
             Arc::clone(&self.poisoned_skipped),
+            Arc::clone(&self.given_up),
             dense,
             self.dense_debug.as_ref().map(Arc::clone),
         );
@@ -1281,6 +1380,7 @@ fn spawn_backfill_worker(
     queued: Arc<Mutex<Vec<QueuedRow>>>,
     pending: Arc<Mutex<PendingVectors>>,
     poisoned: Arc<AtomicUsize>,
+    given_up: Arc<Mutex<HashSet<String>>>,
     dense: Arc<crate::transcript_dense::TranscriptDense>,
     sink: Option<Arc<PathBuf>>,
 ) {
@@ -1360,6 +1460,11 @@ fn spawn_backfill_worker(
                                 // The counters an operator's exit line already prints, because this
                                 // is the one arm that leaves the row sparse for good.
                                 poisoned.fetch_add(1, Ordering::Relaxed);
+                                // And remember the id: `reoffer_sparse` restarts `attempts`, so the
+                                // bound above only holds if this session stops offering it.
+                                if let Ok(mut done) = given_up.lock() {
+                                    done.insert(row.id.clone());
+                                }
                             }
                         }
                     }
@@ -4035,6 +4140,66 @@ mod tests {
         assert!(
             logged.contains("transcript-embed landed: id=sess:u0 dims=2"),
             "one landed line per write-path embed: {logged}"
+        );
+    }
+
+    /// A sparse row that already exists is **re-offered**, and a dense one is not (#801 COVERAGE).
+    ///
+    /// This is the hole the coverage number came from. The dedupe early-return in `record` sits
+    /// before the queueing, so a row whose first offer was dropped (queue at cap, failed batch) was
+    /// never offered again — it stayed sparse for good while the transcript loop replayed it every
+    /// single request.
+    ///
+    /// The row is SEEDED sparse rather than written by `record`, so no worker is in flight when the
+    /// replay happens and the assertion is about the re-offer alone. The assertion accepts either
+    /// outcome of the race that follows (still queued, or already embedded): both prove the row was
+    /// offered again, and the old code left it neither queued nor dense.
+    #[test]
+    fn a_replayed_sparse_row_is_offered_again_but_a_dense_one_is_not() {
+        let _switch = SwitchGuard::set(Some("1"));
+        let dir = scratch("reoffer");
+        let tier = std::sync::Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+                max_tokens: None,
+            },
+            std::sync::Arc::new(AlwaysEmbed),
+        ));
+        let store = seed(&dir, &[("sess:u0", "a chunk long enough to be a real one")])
+            .with_dense(tier);
+
+        // The replay: the row exists but is sparse, so `record` takes the dedupe return — which
+        // must offer it again rather than walking past it.
+        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut queued_or_landed = false;
+        while std::time::Instant::now() < deadline {
+            let queued = !store.queued.lock_ok().is_empty();
+            let dense = store
+                .store
+                .lock_ok()
+                .chunks
+                .iter()
+                .any(|chunk| chunk.id == "sess:u0" && !chunk.vec.is_empty());
+            if queued || dense {
+                queued_or_landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(queued_or_landed, "a still-sparse row is offered again");
+
+        // Drain whatever is left, so the row is on disk dense.
+        store.flush();
+
+        // Once it is dense, the same replay is a true no-op: nothing is queued for it.
+        store.queued.lock_ok().clear();
+        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        assert!(
+            store.queued.lock_ok().is_empty(),
+            "a dense row costs no further embed"
         );
     }
 
