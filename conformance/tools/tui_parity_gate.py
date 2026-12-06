@@ -146,6 +146,13 @@ between them — turn history, the composer and the keys echoed into it — IS c
 reference also pads the prompt with NBSP instead of a space; that is a rendering artifact and
 normalises to a space.
 
+One more field is masked INSIDE compared rows, narrowed to the speaker only: the OPERATOR's nick
+on a toxic/`irc` transcript row (`[hh:mm] <nick> text`). It is live HOST IDENTITY — `ui.nick`, else
+the OS username, else the fallback `operator` — and neither is seeded, so a committed grid carries
+the RECORDING host's login while a runner renders its own. The handle is masked to `<n>` (the row,
+its columns and its text still compare); Jack's OWN nick is a product constant and stays literal,
+so the two speakers are still told apart.
+
 Non-coverage: a grid diff proves the two commands emit the same screen for THIS scripted
 input at ONE window size. It does not cover resize, scrollback, wide/CJK characters, or any
 key sequence not in the script.
@@ -1075,6 +1082,15 @@ _STATUSCHIP = re.compile(r"^\s+●\s.*·")
 # transcript row: `[10:42] <zoe> text` opens with the same clock bracket, but then writes the nick
 # OUTSIDE any bracket, so it never satisfies the run and stays content.
 _STATUS_BAR_IRC = re.compile(r"^\s*(?:\[[^\]]*\]\s*){2,}")
+# The OPERATOR's nick on a `irc` transcript row, masked for the same reason the status bar is: it is
+# live HOST IDENTITY, resolved from `ui.nick`, else the OS username, else `operator` — and neither
+# `ui.nick` nor `USER` was seeded when the baselines were recorded, so the committed grids carry the
+# RECORDING host's login (`operator`) while a runner renders its own (`sniffski`). The render is
+# identical; only the handle differs, so it is masked rather than compared. Masked only in the
+# speaker position — `[hh:mm] <nick> text`, so a reply quoting `<foo>` stays content — and only for
+# a nick that is NOT Jack's: `<jack>` is a product CONSTANT (`irc::JACK_NICK`), so leaving it
+# literal keeps the two speakers distinguishable and a wrong-speaker bug still diverges.
+_TRANSCRIPT_NICK = re.compile(r"^(\s*\[\d{1,2}:\d{2}\]\s)<(?!jack>)[^>]*>")
 
 
 def _collapse_banner(lines: list[str]) -> list[str]:
@@ -1131,6 +1147,9 @@ def normalise(text: str) -> list[str]:
         # consumed whole; only the row that IS the composer is touched — the transcript row
         # `[hh:mm] <nick> …` closes its bracket with `<`, never `>`.
         line = _COMPOSER_TOXIC.sub(lambda m: m.group(1) + "\u276f", line)
+        # The transcript speaker's nick is live product state (see `_TRANSCRIPT_NICK`), so it
+        # is masked here rather than compared: same row shape, same column, per-run name.
+        line = _TRANSCRIPT_NICK.sub(lambda m: m.group(1) + "<n>", line)
         chip = _CHIP.match(line)
         if chip:
             line = chip.group(1).rstrip()
@@ -3505,6 +3524,13 @@ def load_capture(dir_path):
 
     Steps are read BY NAME from the manifest, never by walking the directory, so the `<step>.raw.txt`
     sidecars a capture also writes are invisible here — `--diff` ignores them in both directions.
+
+    Each stored row is re-run through the SPEAKER-NICK mask (`_TRANSCRIPT_NICK`) on the way in.
+    The files are already NORMALISED at write time, so the full `normalise()` would double-apply
+    (and re-mask a `<REPLY>`); the nick sub is idempotent, so re-applying it is exact. It has to
+    happen HERE because every entry committed before the mask existed stores the literal recording
+    login (`<operator>`) while a fresh record writes the mask (`<n>`) — without this, one host would
+    red the slice diff against every older entry for a reason that is not the render.
     """
     manifest_path = os.path.join(dir_path, "manifest.json")
     if not os.path.exists(manifest_path):
@@ -3523,6 +3549,7 @@ def load_capture(dir_path):
             text = f.read()
         # An empty file is an EMPTY GRID (normalise() drops blank rows), not one blank row.
         rows = text.rstrip("\n").split("\n") if text.strip("\n") else []
+        rows = [_TRANSCRIPT_NICK.sub(lambda m: m.group(1) + "<n>", r) for r in rows]
         snaps.append((label, rows))
     return manifest, snaps
 
@@ -4015,10 +4042,28 @@ def self_test():
     else:
         bad(f"nick canonicalisation: {normalise('[someone-else] > hi')}")
     # ...and the toxic TRANSCRIPT row must NOT be taken for the composer (it closes with `<`).
-    if normalise("[09:41] <zoe> hello world") == ["[09:41] <zoe> hello world"]:
-        ok("#795: the toxic transcript row is content, not a canonicalised composer")
+    # Its SPEAKER, though, is host identity: masked to `<n>` so a baseline recorded as `operator`
+    # still matches a runner whose `USER` is `sniffski` (same row, same columns, same text).
+    if normalise("[09:41] <zoe> hello world") == ["[09:41] <n> hello world"]:
+        ok("#795: the toxic transcript row is content, and its live nick is masked as <n>")
     else:
         bad(f"transcript row canonicalised: {normalise('[09:41] <zoe> hello world')}")
+    # The mask is HOST-INDEPENDENT: two logins that differ must not diverge (the defect this fixes).
+    if normalise("[09:41] <operator> hello world") == normalise("[09:41] <sniffski> hello world"):
+        ok("#795: the transcript nick is host identity — two logins normalise equal")
+    else:
+        bad(f"host nick leaked: {normalise('[09:41] <operator> hello world')} != "
+            f"{normalise('[09:41] <sniffski> hello world')}")
+    # ...but Jack's OWN nick is a product CONSTANT, so it stays literal and the two speakers stay
+    # distinguishable: a reply swapped onto the operator's masked shape must still diverge.
+    if normalise("[09:41] <jack> PARITYOK") == ["[09:41] <jack> PARITYOK"]:
+        ok("#795: Jack's own <jack> nick survives the mask (speakers stay distinguishable)")
+    else:
+        bad(f"Jack's nick masked away: {normalise('[09:41] <jack> PARITYOK')}")
+    if normalise("[09:41] <operator> hi") != normalise("[09:41] <jack> hi"):
+        ok("#795: an operator row never normalises equal to a Jack row")
+    else:
+        bad("operator and Jack rows normalised equal — the speakers collapsed")
     # Both post-turn legs depend on the two matchers agreeing on that split.
     toxic_after = ("────────\n[09:41] <zoe> hello world\n────────\n[zoe] > \n────────")
     if project_post_turn(normalise(toxic_after), "hello world") == [
@@ -6530,6 +6575,57 @@ def self_test():
             else:
                 bad(f"#422: a one-row perturbation of {chain[-1]} must read DIFFERENT: "
                     f"rc={rc_plant} output={moved[-300:]!r}")
+
+        # The operational guarantee, asserted on the REAL entry: the same capture with the
+        # operator's login swapped for another host's is still IDENTICAL, because the speaker nick
+        # is masked on the way IN to the comparison (entries committed before the mask store the
+        # literal recording login, and a runner would otherwise red every older entry for a reason
+        # that is not the render). This plants `sniffski` — the runner's actual login — over the
+        # `operator` the newest entry was recorded with.
+        with tempfile.TemporaryDirectory() as td:
+            host = os.path.join(td, "other-host")
+            shutil.copytree(newest, host)
+            swapped = 0
+            for fn in sorted(os.listdir(host)):
+                if not fn.endswith(".txt") or fn.endswith(".raw.txt"):
+                    continue
+                with open(os.path.join(host, fn)) as f:
+                    body = f.read()
+                if "<operator>" not in body:
+                    continue
+                swapped += 1
+                with open(os.path.join(host, fn), "w") as f:
+                    f.write(body.replace("<operator>", "<sniffski>"))
+            got = io.StringIO()
+            with contextlib.redirect_stdout(got):
+                rc_host = run_capture_diff(newest, host)
+            same_host = got.getvalue()
+            if not swapped:
+                bad(f"#795: no `<operator>` row in {chain[-1]} — the host-nick arm has no operand")
+            elif rc_host == 0 and "CAPTURE DIFF: IDENTICAL" in same_host:
+                ok("#795: the same capture under another host's login still reads IDENTICAL "
+                   f"({swapped} row(s) swapped `operator` -> `sniffski`)")
+            else:
+                bad(f"#795: a host-login swap in {chain[-1]} must stay IDENTICAL: "
+                    f"rc={rc_host} output={same_host[-300:]!r}")
+            # The NEGATIVE control that keeps the arm above honest: the mask must be the reason
+            # the swap reads IDENTICAL, not luck. Blank the mask and the SAME swap must now
+            # DIFFER — so an arm that silently stopped exercising the nick reds here.
+            saved = _TRANSCRIPT_NICK
+            globals()["_TRANSCRIPT_NICK"] = re.compile(r"^(\s*\[\d{1,2}:\d{2}\]\s)(?!x)")
+            try:
+                got = io.StringIO()
+                with contextlib.redirect_stdout(got):
+                    rc_off = run_capture_diff(newest, host)
+                off = got.getvalue()
+            finally:
+                globals()["_TRANSCRIPT_NICK"] = saved
+            if rc_off == 1 and "CAPTURE DIFF: DIFFERENT" in off and same_host != off:
+                ok("#795: with the nick mask disabled the same host swap DOES differ (the mask is "
+                   "load-bearing, not accidental)")
+            else:
+                bad("#795: a host swap must differ with the nick mask disabled: "
+                    f"rc={rc_off} output={off[-300:]!r}")
 
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)

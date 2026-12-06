@@ -15,8 +15,12 @@ ctrl-c
 They are **derived** fixtures, not primary evidence: the raw, verbatim captures live one directory
 up in `fixtures/tui/pty/`. Normalisation is the gate's own (`normalise()`): trailing cursor pad,
 version string, session id, the random spinner verb, the model's reply wording (masked to
-`● <REPLY>`), the launcher preamble above the first UI row, wrapped reply continuations, and the
-transient `MCP server failed` status segment. Everything else is cell-exact.
+`● <REPLY>`), the launcher preamble above the first UI row, wrapped reply continuations, the
+transient `MCP server failed` status segment, and the toxic/`irc` transcript's speaker nick
+(`[hh:mm] <nick> text` → `[hh:mm] <n> text`). That last one is HOST IDENTITY, not product copy:
+`ui.nick` is unset and `USER` is unseeded, so the handle is the recording host's login and a
+runner renders its own. Only the operator's nick is masked; `<jack>` is a constant and stays
+literal, so the two speakers are still distinguishable. Everything else is cell-exact.
 
 ## Why recorded, not a live reference
 

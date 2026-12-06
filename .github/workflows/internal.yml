@@ -15,7 +15,8 @@
 # jobs need host state (the built binary, a PTY, docker, the git tree). Each job's comment
 # names its toolchain need; the hosts are PROVISIONED and the jobs now run.
 #
-# THREE THINGS THIS FILE DOES THAT GITLAB DID NOT (#709):
+# THREE THINGS THIS FILE DOES THAT GITLAB DID NOT (#709), and one it must do BECAUSE GitLab's
+# equivalent is a variable GitHub does not have (GIT_DEPTH, section below):
 #  1. Every job's FIRST step is `actions/checkout`, which GitLab did implicitly. A self-hosted
 #     GitHub runner does not, and a job with no checkout has no tree.
 #  2. `apt-get` installs are GUARDED behind a probe. The hosts are provisioned and the runner is
@@ -24,6 +25,36 @@
 #  3. GitLab-only inputs SKIP instead of failing. See ops/ci-gitlab-inputs.sh: a job whose whole
 #     purpose is the GitLab API refuses to run without it, while a job that only touches the API
 #     incidentally stands down at that call and passes. Missing inputs are named in the log.
+#
+# GIT_DEPTH IS A GITLAB VARIABLE, AND GITHUB IGNORES IT. Every ported job still carries
+# `GIT_DEPTH: "0"` in its `env:` because the port is verbatim, and the scripts still DESCRIBE
+# their dependency through it — but GitHub Actions never reads the name. What actually unshallows
+# a checkout here is the `fetch-depth`/`fetch-tags` INPUT on `actions/checkout`; a job that only
+# carries `GIT_DEPTH` clones at depth 1 with NO tags, which is a tree every script believing
+# `GIT_DEPTH: "0"` will misread. So ANY job whose scripts walk history or need a tag MUST set the
+# checkout input too, whatever its `env:` says:
+#   * history walk (rev-list/describe/log over a range, so a shallow clone either fails or, worse,
+#     answers a plausible wrong number) -> `fetch-depth: 0`;
+#   * tag NAMES that are not the ref of the run (`git describe`, a `vX.Y.0` lookup) -> also
+#     `fetch-tags: true`, which `actions/checkout` applies only when `fetch-depth > 0`.
+# A job that only does `git diff`/`rev-parse HEAD` (or marshals host state, or just consumes an
+# artifact built elsewhere) stays at the depth-1 default and needs no input.
+#
+# THE LOCAL REPO IS A NARROWER CASE THAN THE CLONE `test` RUNS ON, so "it passes locally" settles
+# nothing here: the version assertion locally may be exercised by a full-history checkout while CI's
+# is the depth-1 tree that has no tags. Give a tag-needing job the inputs even when the assertion
+# reads like plain `--version` output.
+#
+# AND DO NOT "FIX" A MISSING TAG WITH `git fetch --tags` ALONE: on a still-grafted clone that
+# makes `git rev-list --count <tag>..HEAD` return a plausible 60 instead of the true 1752, exit 0,
+# and ship a wrong PATCH with nothing red (#700). Tags WITHOUT the history grafted in are worse
+# than no tags, because they look like success. That is why the tag arm is `fetch-depth: 0` AND
+# `fetch-tags: true`, never `fetch-tags` by itself.
+#
+# IF THE TREES BELOW ARE EVER SERVED BY A NON-GitHub CLONE (a mirror, a GitLab still-cloning
+# runner, a local repro of a CI red), `GIT_DEPTH` is NOT the thing making them unshallow there
+# either unless that host honours it — set it and prove the tags landed with
+# `git tag -l 'v*.*.0'` before believing a version number.
 #
 # SECRETS AND VARIABLES. GitLab's CI_* names are reconstructed once in the `env:` block
 # from GitHub equivalents so the copied scripts need no edit. The operator must still add
@@ -442,6 +473,11 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # The `GIT_DEPTH` above is a GitLab name GitHub never reads, so the unshallow has to be
+          # SAID here. This gate reads two historical `.gitlab-ci.yml` blobs by sha — the MR's
+          # branch point and the target tip — and a depth-1 clone carries neither.
+          fetch-depth: 0
       # this job REPLACES GitLab's default before_script with its own strict egress
       # refuser (it exits 1 with no declared route), so no composite action here
       - name: job start stamp + runner cache env
@@ -1349,8 +1385,10 @@ jobs:
           # stale restore costs one extra run instead of a full rebuild — and never a false green.
           #
           # The diff base: MR pipelines carry the branch point; a branch push carries the pre-push
-          # commit. `resolve_base()` in the gate falls back to fetching the base when a depth-20 clone
-          # does not carry it, so no GIT_DEPTH override is needed here.
+          # commit. `resolve_base()` in the gate falls back to fetching the base (depth 1) when the
+          # checkout does not carry it, so this job deliberately stays on the shallow default and
+          # needs NO `fetch-depth` — the one place the base is fetched by the gate itself rather
+          # than by the checkout.
           #
           # PROVE IT FIRES FIRST (§6.4.1): the self-test builds a throwaway repo, replays the #578 shape
           # (changed crate never recompiled, new test absent from the trace) and REQUIRES the gate to
@@ -2826,6 +2864,13 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # Same reason as the `build` job: release.sh derives the version from a reachable
+          # `vX.Y.0` tag (#700, and the `GIT_DEPTH` above is inert on GitHub). Needs BOTH
+          # halves: `fetch-tags` brings the tag NAMES, `fetch-depth: 0` grafts the history the
+          # PATCH count is taken from, and `fetch-tags` is honoured only when the depth is > 0.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the sage-node-darwin artifact
         uses: actions/download-artifact@v4
         with:
@@ -2873,6 +2918,11 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # `bundle-smoke-macos` runs `jack --version` out of the artifact and reports it, so it
+          # wants the tag NAMES as well as the history; `GIT_DEPTH` above is inert on GitHub.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the build-macos artifact
         uses: actions/download-artifact@v4
         with:
@@ -2905,6 +2955,12 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # The census COMPILES the tree, so `jack-tui`'s build.rs derives a version from
+          # `git describe` and needs the tags and the history behind them (#700). `GIT_DEPTH` above
+          # is a GitLab name GitHub never reads, so both halves are said here.
+          fetch-depth: 0
+          fetch-tags: true
       # the .macos-job anchor sets `before_script: []`, so this job gets no egress step
       - name: job start stamp + runner cache env
         # Also stamps CI_JOB_STARTED_AT. Kept as one step so no job can get the stamp without the
@@ -3013,7 +3069,12 @@ jobs:
           }
           SURVIVORS=0
           found=''
-          for grace in 0 2 4 6 8 10; do
+          # 0…20 in 2 s steps. The reaper polls at 0.5 s, so 10 s was only ~20 polls and one
+          # stand-in outlived it on pipeline 47552374362 (`t+10s this-run=1`, started 17 s before
+          # the sample) while every earlier sample had already cleared. Widening the LADDER does
+          # not weaken the gate — the verdict still requires zero survivors — and buys the reaper
+          # the rest of its window instead of reddening on poll-phase alone.
+          for grace in 0 2 4 6 8 10 12 14 16 18 20; do
             [ "$grace" -eq 0 ] || sleep 2
             found=$(standins)
             SURVIVORS=$(printf '%s\n' "$found" | grep -cE '^(THIS-RUN|UNKNOWN) pid=' || true)
@@ -3074,6 +3135,18 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # release.sh DERIVES the version from `git describe --tags --match v*.*.0` (#700), so
+          # this job needs the tags as well as the history. `actions/checkout` defaults to depth 1
+          # and fetches NO tags, so a bare checkout fails the whole build with "no reachable
+          # 'vX.Y.0' tag" on a tree where the tag plainly exists — GitLab's implicit clone carried
+          # them, which is why this job was green there and red here. The `GIT_DEPTH` above is a
+          # GitLab name and does nothing on GitHub, so the unshallow is SAID here, both halves:
+          # `fetch-depth: 0` brings the full history (that is where `--long`'s commit count comes
+          # from), `fetch-tags: true` brings the tag NAMES. Tags without the grafted history would
+          # make the count answer a plausible wrong 60 (#700), so neither half is optional.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the sage-node artifact
         uses: actions/download-artifact@v4
         with:
@@ -3167,6 +3240,11 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # Same reason as `bundle-smoke-macos`: the session smoke reports the artifact's version,
+          # so it needs the tag NAMES, not just the tip. `GIT_DEPTH` above is inert on GitHub.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the build-macos artifact
         uses: actions/download-artifact@v4
         with:
@@ -3964,6 +4042,15 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # The `GIT_DEPTH` above is a GitLab variable; GitHub reads the checkout INPUT, and this
+          # job is the one that most needs it. It derives `gate_sha`/`gate_runner_sha` with
+          # `git log -1 --no-merges -- <paths>`, and a depth-1 clone cuts the traversal off before
+          # the newest axis commit (#198, docs/gates/m8-clean-container-gate.md). It also
+          # `rev-parse`s the tag, so the tag NAMES are needed too. BOTH halves: tags on a still
+          # shallow clone would be the plausible-but-wrong case the doc warns about.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the build artifact
         uses: actions/download-artifact@v4
         with:
@@ -3999,6 +4086,12 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # Same checkout reason as `m8-evidence-drift` (and `GIT_DEPTH` above is inert on
+          # GitHub): the artifact axis walks the history back to the shas the evidence names, so a
+          # shallow clone would make an in-tree sha look unreachable — a false INDETERMINATE.
+          fetch-depth: 0
+          fetch-tags: true
       - name: fetch the build artifact
         uses: actions/download-artifact@v4
         with:
@@ -4192,6 +4285,11 @@ jobs:
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
+        with:
+          # `GIT_DEPTH` above does nothing on GitHub. The verdict walks `git log <verdict>..<tip>`
+          # to decide whether a release input moved after the verdict, so the history must be
+          # present or the walk ends early and the verdict looks fresher than it is.
+          fetch-depth: 0
       - name: egress proxy
         uses: ./.github/actions/egress-proxy
       - name: job start stamp + runner cache env

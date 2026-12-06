@@ -109,6 +109,14 @@ fn is_composer_row(line: &str) -> bool {
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
 
+/// A frame wide enough for the whole session header on one row (#799).
+///
+/// The header is `jack · <session> · <model> · <cwd> · <branch>` and it is clipped, never wrapped.
+/// Over a `.jack/worktrees/<name>` checkout at a 6-digit pid it measures ~135 cells, so at `COLS`
+/// the cwd is cut mid-`/worktrees/` and a gate asserting the session MOVED cannot see it. Only the
+/// gates that read the header take this width; every other gate keeps `COLS` and its measured look.
+const WIDE_COLS: u16 = 200;
+
 /// Read a **complete** HTTP request (headers + `Content-Length` body) off `sock`, so a mock gateway
 /// never responds and closes with request bytes still unread (#244).
 ///
@@ -1800,6 +1808,78 @@ where
     }
 }
 
+/// The root every scratch path in this binary hangs off, rather than `$TMPDIR`.
+///
+/// `$TMPDIR` is short on a developer box (`/tmp`, ~5 bytes) and long on both CI runners: the
+/// Linux one hangs its tmp off the checkout inside a home dir (~50 bytes), the mac mini uses a
+/// per-boot `/var/folders/…` root (~48). No runner's home is named literally, because that is
+/// operator identity and the publish tree must not carry it. Two things here spend that budget:
+///
+///  * a unix socket — `private_home` is the parent of `<home>/sock/<tag>-inbox.sock`, and a
+///    `bind()` over `sun_path` panics "path must be shorter than SUN_LEN". That is how `gate156`
+///    reddened: the inbox never bound, so it never answered ping with pong, and the failure read
+///    as a peer bug rather than a harness one.
+///  * the session HEADER, which is `jack · <session> · <model> · <cwd> · <branch>` on ONE clipped
+///    line. A checkout grown under a long root pushes `/worktrees/gate` past the column so the
+///    worktree gate cannot see its own subject (the header is the proof the session MOVED).
+///
+/// `/tmp` exists on both runners and on any unix; `temp_dir()` is kept as the fallback so a host
+/// without one still runs rather than failing to create a directory. `gate157` measures the
+/// choice, so neither a fallback nor a longer tag can quietly overrun the socket budget again.
+fn short_root() -> std::path::PathBuf {
+    let short = std::path::PathBuf::from("/tmp");
+    if short.is_dir() {
+        short
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// The `sun_path` budget, in bytes, measured at the SHORTER of the two unix limits.
+///
+/// macOS carries 104 and Linux 108, and `bind` rejects a path of `sun_path.len()` bytes or more
+/// (the NUL is included), so the tighter number is the only safe one to measure against.
+const SUN_PATH: usize = 104;
+
+/// The inbox socket a gate with `tag` binds under `home` — the launcher's OWN shape,
+/// `<home>/sock/<tag>-inbox.sock`, so a measurement here describes the path that really binds.
+///
+/// Kept in one place so `gate157` cannot drift into measuring a stale copy of the format while the
+/// call sites grow.
+fn inbox_sock(home: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    home.join("sock").join(format!("{tag}-inbox.sock"))
+}
+
+/// A peer inbox has to BIND, so its path must fit `sun_path` (#799).
+///
+/// The regression guard for `short_root`. Measured on the WORST numbers a run can produce — a
+/// 10-digit pid and the two longest tags that actually reach a socket — with the root pinned by
+/// `short_root()` rather than by whatever `$TMPDIR` the host set. That pinning is the point: a
+/// guard reading `temp_dir()` passes on this box and reds on the runner, which is exactly how the
+/// defect shipped to `gate156`. Unscoped: it forks nothing.
+#[test]
+fn gate157_a_peer_inbox_path_fits_the_sun_path_budget() {
+    const TAGS: [&str; 2] = ["gate156-idle", "534-listpeers"];
+    let root = short_root();
+    assert_eq!(
+        root,
+        std::path::PathBuf::from("/tmp"),
+        "on unix the scratch root must be `/tmp` and not `$TMPDIR`: the runner's temp dir is ~50 \
+         bytes and `<home>/sock/<tag>-inbox.sock` under it overruns sun_path"
+    );
+    for tag in TAGS {
+        let home = root.join(format!("jack-tui-pty-{}-{tag}", u32::MAX));
+        let sock = inbox_sock(&home, tag);
+        let len = sock.to_string_lossy().len();
+        assert!(
+            len < SUN_PATH,
+            "a socket must stay under the {SUN_PATH}-byte sun_path limit, but `{tag}` makes it \
+             {len} bytes: {}",
+            sock.display()
+        );
+    }
+}
+
 /// A scratch config home for ONE gate — unique **per call**.
 ///
 /// It used to key on the process id alone, so every pty gate in this binary resolved the same home,
@@ -1809,7 +1889,7 @@ where
 fn temp_home() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let home = std::env::temp_dir().join(format!(
+    let home = short_root().join(format!(
         "jack-tui-pty-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -1822,7 +1902,7 @@ fn temp_home() -> std::path::PathBuf {
 /// A config home no other gate touches — for gates that READ the transcript directory and must
 /// not pick up another session's file.
 fn private_home(tag: &str) -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-tui-pty-{}-{tag}", std::process::id()));
+    let home = short_root().join(format!("jack-tui-pty-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     home
@@ -3681,7 +3761,7 @@ fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();
     // A DEDICATED home: `sole_session_id` must resume THIS gate's session only. (`temp_home()` is
     // per call since #291, so it would isolate too; the dedicated dir keeps the scenario explicit.)
-    let home = std::env::temp_dir().join(format!("jack-tui-pty-resume-{}", std::process::id()));
+    let home = short_root().join(format!("jack-tui-pty-resume-{}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home (gate31)");
     let base = serve_sse("PRIORREPLY_ZZZ");
     // Turn 1: create the session and let it persist to `home`.
@@ -4953,7 +5033,7 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
     let _serial = pty_lock();
     // A home that can hold NO trust record: created empty, owned by this gate. (`temp_home()` is
     // per call since #291; this gate keeps its own path so the trust scenario does not lean on it.)
-    let home = std::env::temp_dir().join(format!("jack-pty-t38-{}", std::process::id()));
+    let home = short_root().join(format!("jack-pty-t38-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
 
@@ -10693,7 +10773,7 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
 fn scratch_git_repo() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let repo = std::env::temp_dir().join(format!(
+    let repo = short_root().join(format!(
         "jack-wt-gate-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -10807,7 +10887,22 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     trust_dir(&home, &repo); // the repo the launch starts in — what `main` decides trust from
     let checkout = repo.join(".jack").join("worktrees").join("gate");
 
-    let sess = Session::start_in_dir(&base_url, &home, &repo, &["--worktree", "gate"]);
+    // #799: a WIDE frame, because the header is the proof below and it is ONE clipped line.
+    // `jack · <session> · <model> · <cwd> · <branch>` over the checkout path measures ~135 cells
+    // at a 6-digit pid, so at the default 120 the cwd is cut mid-`/worktrees/gate` and the gate
+    // cannot see its own subject. Widening the viewport is the fix for the HEADER half — it costs
+    // the row nothing and leaves the default geometry to the ~150 gates that do not read it.
+    let sess = Session::start_at(
+        &base_url,
+        &home,
+        &["--worktree", "gate"],
+        true,
+        &[],
+        false,
+        Some(&repo),
+        WIDE_COLS,
+        ROWS,
+    );
     await_or_block!(
         sess.wait_until(|_| checkout.join(".git").is_file()),
         "`--worktree gate` grew no checkout at {} — the flag still does nothing on the \
@@ -10831,22 +10926,19 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
         branch.starts_with("jack-wt-") && branch.ends_with("-gate"),
         "the checkout is not on a Jack worktree branch: {branch:?}"
     );
-    // The header is `jack · <model> · <cwd> · <branch>`: the PATH proves the session's cwd MOVED
-    // into the checkout this launch grew. On the pre-fix binary there is no checkout at all; on a
-    // half-fix (checkout grown, session left in the repo) the header names the repo path and this
-    // fails.
+    // The header is `jack · <session> · <model> · <cwd> · <branch>`: the PATH proves the session's
+    // cwd MOVED into the checkout this launch grew. On the pre-fix binary there is no checkout at
+    // all; on a half-fix (checkout grown, session left in the repo) the header names the repo path
+    // and this fails.
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("/worktrees/gate")),
         "the session header does not name the checkout — the session did not run in its \
          checkout\ngrid:\n{}",
         sess.grid_text()
     );
-    // #729: the BRANCH is asserted on the raw stream, never on the grid. The header is a single
-    // line at `COLS` and it CLIPS: the checkout path is long, so at 120 columns the branch is cut
-    // to `jac`. Because the path length comes from the host's `temp_dir`, "the branch is on the
-    // grid" passed on CI's short `/tmp` and failed on a long `temp_dir` — a host-dependent
-    // assertion, which is the flake this gate was reddening on. The announcement line carries the
-    // branch UNCLIPPED, and it is the launch's own statement of the checkout it carved.
+    // #729: the BRANCH is asserted on the raw stream, never on the grid. The header is one clipped
+    // line, so the TAIL segments go first; the announcement line carries the branch UNCLIPPED and
+    // is the launch's own statement of the checkout it carved.
     await_or_block!(
         sess.wait_until(|s| contains(&s.raw_bytes(), branch.as_bytes())),
         "no launch announcement named the checkout's branch {branch:?} — the checkout was grown \
@@ -13283,7 +13375,7 @@ fn wait_transcript(secs: u64, home: &std::path::Path, id: &str, needles: &[&str]
 
 /// A directory the child can `cd` into and that the trust record covers.
 fn trusted_workdir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("jack-534-work-{}-{tag}", std::process::id()));
+    let dir = short_root().join(format!("jack-534-work-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch workdir");
     dir
@@ -13294,7 +13386,7 @@ fn gate87_interactive_name_registry_inbox_and_lifetime_534() {
     let _serial = pty_lock();
     let home = private_home("gate87");
     let work = trusted_workdir("gate87");
-    let sock = home.join("sock").join("534-inbox.sock");
+    let sock = inbox_sock(&home, "534");
     let session_id = format!("cccccccc-cccc-4ccc-8ccc-{:012x}", std::process::id());
     let nonce = "M6I534-NONCE-AA11";
     let (base_url, captured) = serve_capturing("INTERACTIVE_534_ACK");
@@ -13394,7 +13486,7 @@ fn gate87_interactive_name_registry_inbox_and_lifetime_534() {
     );
 
     // Done-when 2d (SIGTERM): a terminating signal must unlink both too. The signal arm exits 0.
-    let sock2 = home.join("sock").join("534-sigterm.sock");
+    let sock2 = inbox_sock(&home, "534-sigterm");
     let session2 = format!("dddddddd-dddd-4ddd-8ddd-{:012x}", std::process::id());
     let (base2, _captured2) = serve_capturing("INTERACTIVE_534_SIGTERM");
     let extra2 = [
@@ -13461,7 +13553,7 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
         .expect("write registry entry");
     }
 
-    let sock = home.join("sock").join("534-listpeers.sock");
+    let sock = inbox_sock(&home, "534-listpeers");
     let session_id = format!("eeeeeeee-eeee-4eee-8eee-{:012x}", std::process::id());
     // The model calls ListPeers once, then answers the tool result with text.
     let base = serve_turn_shape(
@@ -13519,8 +13611,7 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
 ///
 /// The E1 shape: a manifest directory (`plugin.json`) naming the plugin, beside `commands/`.
 fn plugin_root_with_command(tag: &str, plugin: &str, stem: &str, body: &str) -> std::path::PathBuf {
-    let root =
-        std::env::temp_dir().join(format!("jack-tui-pty-plugin-{}-{tag}", std::process::id()));
+    let root = short_root().join(format!("jack-tui-pty-plugin-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let manifest = root.join(".claude-plugin");
     std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
@@ -18510,7 +18601,7 @@ fn gate146_a_pasted_image_path_attaches_the_file() {
 #[test]
 fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     let _serial = pty_lock();
-    let home = std::env::temp_dir().join(format!("jack-tui-pty-splash-{}", std::process::id()));
+    let home = short_root().join(format!("jack-tui-pty-splash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home (gate147)");
     let base = serve_sse("PRIORREPLY_SPL");
@@ -19302,7 +19393,7 @@ fn gate155_agents_is_a_table_of_one_row_per_agent_fitting_the_pane() {
     let home = private_home("agents-796");
 
     // A plugin root with 22 agents, more than fit one screen: the issue's own scale.
-    let root = std::env::temp_dir().join(format!("jack-tui-pty-796-{}", std::process::id()));
+    let root = short_root().join(format!("jack-tui-pty-796-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let manifest = root.join(".claude-plugin");
     std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
@@ -19686,7 +19777,7 @@ fn peer799_ready(
 ) {
     let home = private_home(tag);
     let work = trusted_workdir(tag);
-    let sock = home.join("sock").join(format!("{tag}-inbox.sock"));
+    let sock = inbox_sock(&home, tag);
     let session_id = format!("dddddddd-dddd-4ddd-8ddd-{:012x}", std::process::id());
     let (base_url, captured) = serve_capturing(&format!("ACK799_{tag}"));
     let extra = [

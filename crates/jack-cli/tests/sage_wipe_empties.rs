@@ -28,6 +28,10 @@
 mod common;
 
 use common::{with_test_reaper, write_executable_with_guard};
+// Only the reaper arms below splice a foreign anchor, so only they name this — and they are
+// macos-only. Naming it unconditionally is an unused import on every Linux job (clippy -D warnings).
+#[cfg(target_os = "macos")]
+use common::with_test_reaper_for;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -484,6 +488,141 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
         "a refused wipe deleted the brain's state anyway"
     );
     drop(stand_in);
+}
+
+/// #366: the darwin reaper fires on the TEST's death, and only on it.
+///
+/// The census (`test-macos-census`) is the only place this is graded, and until this test existed it
+/// graded the reaper only through stand-ins it happened to see survive — a suite that ran green with
+/// a broken reaper said nothing, because the verdict is taken over whatever is left at the end of the
+/// job. The three failure modes are pinned here instead, each as its own stand-in:
+///
+/// 1. the anchor (this test process) is ALIVE and matches — the stand-in must STAY. Without this
+///    arm a reaper that killed everything unconditionally would pass the other two;
+/// 2. the anchor is GONE — the stand-in must die within one interval;
+/// 3. the anchor pid is alive but holds a different start time — the recycled-pid case that
+///    produced the measured survivors at job 325313, and the reason the anchor is a pid+start pair
+///    rather than a pid. `kill(pid, 0)` alone succeeds for the stranger;
+/// 4. the anchor is gone and no start time is known — the `ps`-failed degrade must still reap.
+///
+/// macos only: the reaper returns early on every other platform by design, so elsewhere there is
+/// nothing to assert (see `TEST_REAPER` in `tests/common`).
+#[cfg(target_os = "macos")]
+#[test]
+fn the_reaper_fires_on_a_dead_or_recycled_anchor_and_not_on_a_live_one() {
+    const PROBE: &str = "#!/usr/bin/env python3\nimport time\ntime.sleep(300)\n";
+    /// Several poll intervals: the reaper sleeps a second, and one pass must not decide the result.
+    const SETTLE: Duration = Duration::from_secs(3);
+    /// Generous for a loaded runner; a reaper that never fires fails here rather than hanging.
+    const BOUND: Duration = Duration::from_secs(15);
+
+    let dir = scratch("reaper");
+
+    // Written with `fs::write` + an explicit chmod rather than the file's own `write_executable`:
+    // that helper always splices the reaper for THIS process, and arms 2/3/4 need a different
+    // anchor. The execute bit is still required — the probe is `exec`'d.
+    let install = |path: &Path, body: String| {
+        std::fs::write(path, body).expect("write the probe");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod the probe");
+    };
+
+    // An anchor process that is provably dead, and its start time read while it was still alive.
+    let dead_pid = {
+        let mut anchor = Command::new("sleep")
+            .arg("300")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the anchor process");
+        let start = start_time_of(anchor.id());
+        let pid = anchor.id();
+        let _ = anchor.kill();
+        let _ = anchor.wait();
+        (pid, start)
+    };
+
+    // Arms 2, 3 and 4 start under a dead/recycled anchor: each must die.
+    let doomed = [
+        ("dead-anchor", dead_pid.0, dead_pid.1.as_str()),
+        (
+            "recycled-pid",
+            std::process::id(),
+            "Thu Jan  1 00:00:00 2026",
+        ),
+        ("no-start", dead_pid.0, ""),
+    ];
+    for (tag, pid, start) in doomed {
+        let path = dir.join(format!("sage-gui-{tag}"));
+        install(&path, with_test_reaper_for(PROBE, pid, start));
+        let mut child = spawn_probe(&path);
+        assert_gone(&mut child, BOUND, tag);
+    }
+
+    // Arm 1: a live anchor that MATCHES must leave the stand-in alone.
+    let keeper = dir.join("sage-gui-live-anchor");
+    install(&keeper, with_test_reaper(PROBE));
+    let mut child = spawn_probe(&keeper);
+    std::thread::sleep(SETTLE);
+    let alive = child.try_wait().expect("poll the kept probe").is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        alive,
+        "the reaper killed a stand-in whose anchor ({}) is alive and matches — arm 1",
+        std::process::id()
+    );
+}
+
+/// Run the probe under `sh` inside the fork/exec window.
+///
+/// Only the reaper arms spawn a bare probe — every other install here goes through
+/// `write_executable` — so this is dead code on any Linux job, where those arms are cfg'd out.
+#[cfg(target_os = "macos")]
+fn spawn_probe(path: &Path) -> Child {
+    let _exec = fork_exec();
+    Command::new("sh")
+        .arg("-c")
+        .arg("exec \"$1\"")
+        .arg("sh")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the probe")
+}
+
+/// This process's `ps -o lstart=` string, whitespace-normalised — the same shape the reaper bakes in.
+#[cfg(target_os = "macos")]
+fn start_time_of(pid: u32) -> String {
+    let out = Command::new("ps")
+        .args(["-o", "lstart=", "-p"])
+        .arg(pid.to_string())
+        .output()
+        .expect("ps the anchor");
+    let text: String = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!text.is_empty(), "ps named no start time for pid {pid}");
+    text
+}
+
+/// Wait for `child` to die, bounded — a reaper that never fires fails here instead of hanging.
+#[cfg(target_os = "macos")]
+fn assert_gone(child: &mut Child, bound: Duration, tag: &str) {
+    let deadline = Instant::now() + bound;
+    loop {
+        if child.try_wait().expect("poll the probe").is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reaper never fired for the `{tag}` arm within {bound:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The mechanism, deterministically: a reinstall must leave a NEW inode at the destination.
