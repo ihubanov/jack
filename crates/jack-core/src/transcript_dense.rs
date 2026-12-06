@@ -568,6 +568,82 @@ impl TranscriptDense {
         self.embed_fitted(bulk_timeout(texts.len()), texts)
     }
 
+    /// Embed a batch for an **off-path** worker, isolating a row the endpoint cannot take so it
+    /// cannot cost the rows around it (#801 follow-up).
+    ///
+    /// This is the shape both background paths use. It differs from [`Self::embed_bulk`] in what it
+    /// returns: one [`RowOutcome`] **per input**, in input order, rather than a whole-batch
+    /// `Result`. A worker needs that because its rows are already on disk and must each be answered
+    /// for — a single `Err` would make it drop a whole batch it may have partly paid for.
+    ///
+    /// The batch policy is #810's, unchanged: the **bulk** deadline, halved on failure, down to a
+    /// single row. Where #810 stopped at the first row that failed alone, this keeps going, so a
+    /// poisoned row at position 3 of 32 does not strand positions 4..32 — the split covers the whole
+    /// batch and every leaf gets its own answer. The cost is bounded by the split: a batch that
+    /// fails completely makes `2n - 1` requests, every one of them a smaller (and cheap) one.
+    ///
+    /// A single row that fails ALONE is reported as [`RowOutcome::Poisoned`] rather than retried
+    /// forever: the caller decides whether to skip it (the bulk cursor) or re-queue it (the live
+    /// queue), because those two callers have different ways to try again.
+    ///
+    /// #811 rides through [`Self::embed_fitted`] as on every other path, so the window trim applies
+    /// to every leaf.
+    pub fn embed_isolating(&self, texts: &[String]) -> Vec<RowOutcome> {
+        let mut slots: Vec<RowOutcome> = (0..texts.len())
+            .map(|_| RowOutcome::Poisoned(EmbedFailure::Poisoned))
+            .collect();
+        if texts.is_empty() {
+            return slots;
+        }
+        if texts.len() > MAX_BACKFILL_INPUTS {
+            // A worker chooses its own width, but a caller past the cap is still refused rather
+            // than half-sent — the same contract `embed_bulk` states.
+            let cause = EmbedFailure::TooMany {
+                got: texts.len(),
+                want: MAX_BACKFILL_INPUTS,
+            };
+            return slots
+                .into_iter()
+                .map(|_| RowOutcome::Poisoned(cause.clone()))
+                .collect();
+        }
+        self.split_embed(texts, 0, &mut slots);
+        slots
+    }
+
+    /// Divide-and-conquer half of [`Self::embed_isolating`]: embed `texts[base..base + len]`, and on
+    /// failure split it in two until a row is alone.
+    ///
+    /// Recursion rather than a shrinking prefix is what makes a poisoned row *not* cost the rows
+    /// behind it: a shrinking prefix would stop at the first leaf that failed and leave everything
+    /// after it answered `Poisoned` without ever being tried.
+    fn split_embed(&self, texts: &[String], base: usize, slots: &mut [RowOutcome]) {
+        let len = texts.len();
+        let outcome = self.embed_fitted(bulk_timeout(len), texts);
+        match outcome {
+            Ok(vectors) => {
+                for (offset, vector) in vectors.into_iter().enumerate() {
+                    slots[base + offset] = RowOutcome::Landed(vector);
+                }
+            }
+            // One row alone that still fails is the leaf (#811). Halving the batch brought it here
+            // but cannot fix a too-LONG row — only shrinking the text can. Try that before
+            // poisoning, so a row the endpoint refused for length still lands.
+            Err(cause) if len == 1 => {
+                slots[base] = match self.embed_shrunk(bulk_timeout(1), &texts[0], &cause) {
+                    Ok(vector) => RowOutcome::Landed(vector),
+                    Err(cause) => RowOutcome::Poisoned(cause),
+                };
+            }
+            Err(_) => {
+                // `div_ceil` so an odd size advances (7 -> 4 + 3) instead of leaving an empty half.
+                let left = len.div_ceil(2);
+                self.split_embed(&texts[..left], base, slots);
+                self.split_embed(&texts[left..], base + left, slots);
+            }
+        }
+    }
+
     /// The stats bookkeeping shared by [`Self::embed_batch`] and [`Self::embed_bulk`].
     ///
     /// `inputs` is the batch the caller asked for, not the vectors returned: a failure has to be
@@ -631,6 +707,76 @@ impl TranscriptDense {
             }
         }
         self.record(outcome, texts.len())
+    }
+
+    /// Embed ONE over-length row by shrinking its text until it fits (#811).
+    ///
+    /// This is the half the batch halving cannot do. `split_embed` halves the number of rows in a
+    /// request, but a row that is too long is unchanged by every halving step: it rides down to a
+    /// batch of one, is refused again, and is then poisoned forever. That is the reported `--from`
+    /// behaviour, where five rows were re-offered and all five were skipped again.
+    ///
+    /// The first cut comes from the refusal's own number at [`jack_context::DENSE_BYTES_PER_TOKEN`],
+    /// not the rate [`truncate_to_window`] uses. That constant is
+    /// [`jack_context::DEFAULT_BYTES_PER_TOKEN`], chosen *conservatively for counting* tokens, where
+    /// over-counting is safe. Sizing a byte cut wants the opposite direction — bytes-per-token too
+    /// high means the budget is too big and the text is not trimmed enough — so at a 32768 window it
+    /// cut 131072 bytes, which is 43691 dense tokens and refuses again. Cutting at the dense rate
+    /// lands at or under the window for real content in one attempt; the halving loop below is the
+    /// safety net for the pathological row, not the normal path.
+    ///
+    /// Only a refusal that NAMES a window starts this. A `400` naming no number is a bad key or a
+    /// malformed batch, and shrinking its text would only make the row shorter for no reason.
+    ///
+    /// The vector returned describes the text that was **sent**, not the row's stored text: the cut
+    /// is send-side only, and `set_vector` supersedes the row with its full original text
+    /// (`jack_dynmem::vector::set_vector` re-reads it from disk rather than taking it from the
+    /// caller), so recall still ranks the row on all of its words through the sparse half.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal when it names no window — the caller's own arms are better than a guess —
+    /// or the last one after the budget has reached [`MIN_SHRINK_BYTES`].
+    fn embed_shrunk(
+        &self,
+        timeout: Duration,
+        text: &str,
+        refusal: &EmbedFailure,
+    ) -> Result<Vec<f32>, EmbedFailure> {
+        let EmbedFailure::Status { excerpt, .. } = refusal else {
+            return Err(refusal.clone());
+        };
+        let Some(window) = learned_window(excerpt) else {
+            return Err(refusal.clone());
+        };
+        // Dense rate first, then half on every further refusal, down to the floor.
+        let mut budget = window
+            .saturating_mul(jack_context::DENSE_BYTES_PER_TOKEN as usize)
+            .min(text.len());
+        let mut last = refusal.clone();
+        loop {
+            let cut = cut_bytes(text, budget);
+            match embed_many(
+                &self.config,
+                timeout,
+                self.transport.as_ref(),
+                &[cut.to_string()],
+            ) {
+                Ok(vectors) => {
+                    return vectors.into_iter().next().ok_or(last);
+                }
+                // Another over-length refusal: halve and go again, unless at the floor.
+                Err(cause @ EmbedFailure::Status { status, .. })
+                    if matches!(status, 400 | 413) && budget > MIN_SHRINK_BYTES =>
+                {
+                    last = cause;
+                    budget = (budget / 2).max(MIN_SHRINK_BYTES);
+                }
+                // A different cause (transport, decode, a 400 naming no window) will not be helped
+                // by a shorter text, so it is reported as it is.
+                Err(cause) => return Err(cause),
+            }
+        }
     }
 
     /// The model name that namespaces the vectors this tier produces — the `model` field a store row
@@ -843,6 +989,12 @@ pub enum EmbedFailure {
         /// The cap.
         want: usize,
     },
+    /// A single row that failed **alone**, after the batch around it had been halved away (#801).
+    ///
+    /// Distinct from the specific causes above: it means "this one row is the problem", which is
+    /// what lets a caller isolate it (skip it, or re-queue just it) instead of retrying a whole
+    /// batch an endpoint has already refused down to one input.
+    Poisoned,
 }
 
 impl std::fmt::Display for EmbedFailure {
@@ -869,11 +1021,26 @@ impl std::fmt::Display for EmbedFailure {
             Self::TooMany { got, want } => {
                 write!(f, "{got} input(s) is past the {want}-input batch cap")
             }
+            Self::Poisoned => write!(f, "the row could not be embedded even alone"),
         }
     }
 }
 
 impl std::error::Error for EmbedFailure {}
+
+/// What happened to **one input** of an [`TranscriptDense::embed_isolating`] batch (#801).
+///
+/// One answer per input, in input order, so a worker can commit the rows that landed and act on the
+/// ones that did not — rather than a whole-batch `Result` that makes one bad row discard the vectors
+/// beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowOutcome {
+    /// The vector for this input, in the batch's input order.
+    Landed(Vec<f32>),
+    /// This input could not be embedded alone, so retrying it as part of a wider batch will not
+    /// help; the caller decides whether to skip it or re-queue just it.
+    Poisoned(EmbedFailure),
+}
 
 /// A single-line, redacted, length-bounded excerpt of a failed response body.
 ///
@@ -916,6 +1083,28 @@ fn learned_window(excerpt: &str) -> Option<usize> {
     })?;
     // Zero would cut every chunk to nothing, so it is treated as "no answer".
     digits.parse::<usize>().ok().filter(|value| *value > 0)
+}
+
+/// The floor an over-length retry will shrink a row down to, in **bytes** (#811).
+///
+/// Below this a chunk carries so little text that its vector has stopped describing the row, so
+/// shrinking further would "succeed" against a meaningless input. It is also what makes
+/// [`TranscriptDense::embed_shrunk`] terminate on the pathological case.
+const MIN_SHRINK_BYTES: usize = 128;
+
+/// Cut `text` to at most `budget` bytes on a char boundary.
+///
+/// Bytes rather than chars because the budget is derived from a bytes-per-token rate; the walk back
+/// keeps the slice valid UTF-8, so a cut can never produce an unencodable body.
+fn cut_bytes(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The knobs this module reads, named for an operator debugging an armed-but-inert tier.
@@ -1671,6 +1860,139 @@ mod tests {
         let sent = shared.sent.lock().expect("lock");
         let second: Value = serde_json::from_slice(&sent[1]).expect("the body is JSON");
         assert_eq!(second["input"][0].as_str().map(str::len), Some(400));
+    }
+
+    /// An endpoint that refuses anything over `cap` tokens and accepts anything under (#811).
+    ///
+    /// Tokens are counted at ONE char each — denser than the `DENSE_BYTES_PER_TOKEN`=2 rate the tier
+    /// cuts by, so the tier's own first budget is still over the cap and the shrink is what has to
+    /// earn the row. (At 3 chars/token the tier's `window x 2` bytes would be `window x 0.67` tokens
+    /// and would fit by construction, testing nothing.) A refusal names the cap, as a real
+    /// over-length 400 does.
+    struct Capped {
+        cap: usize,
+        sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl Capped {
+        fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl EmbedTransport for Capped {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            _timeout: Duration,
+        ) -> Result<Reply, String> {
+            if let Ok(mut sent) = self.sent.lock() {
+                sent.push(body.to_vec());
+            }
+            let value: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            let inputs = value["input"].as_array().cloned().unwrap_or_default();
+            let tokens: usize = inputs
+                .iter()
+                .map(|input| input.as_str().map_or(0, str::len))
+                .sum();
+            if tokens > self.cap {
+                return Ok(Reply {
+                    status: 400,
+                    body: format!(
+                        r#"{{"error":{{"message":"This model's maximum context length is {} tokens"}}}}"#,
+                        self.cap
+                    )
+                    .into_bytes(),
+                });
+            }
+            let data: Vec<Value> = inputs
+                .iter()
+                .map(|_| serde_json::json!({"embedding": [1.0, 0.0, 0.0]}))
+                .collect();
+            Ok(Reply {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({ "data": data }))
+                    .map_err(|e| e.to_string())?,
+            })
+        }
+    }
+
+    /// A realistic dense chunk of roughly `chars` characters — serialized tool output, which is what
+    /// actually overflows a window. Not `"x".repeat`: a single repeated char does not exercise the
+    /// bytes-per-token assumption the cut is built on.
+    fn dense_chunk(chars: usize) -> String {
+        let mut out = String::with_capacity(chars + 64);
+        let mut i = 0u64;
+        while out.len() < chars {
+            out.push_str(&format!(
+                r#"{{"path":"crates/jack-core/src/file_{i}.rs","line":{i},"text":"fn f{i}() -> usize {{ {i} }}"}},"#
+            ));
+            i += 1;
+        }
+        out
+    }
+
+    /// #811, the production shape: the endpoint names a window EQUAL to the one already in force.
+    ///
+    /// This is the case the naive fix misses. `fetch_min` learns 32768 and the window was already
+    /// 32768, so nothing changes and the next request is byte-identical — the row was refused again
+    /// and skipped, five times running. Only shrinking the TEXT recovers it, and after shrinking the
+    /// row must LAND rather than poison.
+    #[test]
+    fn an_over_length_row_is_shrunk_and_lands_when_the_named_window_is_already_in_force() {
+        let shared = Arc::new(Capped::new(DEFAULT_EMBED_MAX_TOKENS));
+        let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
+        let tier = TranscriptDense::new(config(), erased);
+        assert_eq!(
+            tier.window.load(Ordering::Relaxed),
+            DEFAULT_EMBED_MAX_TOKENS,
+            "the window already equals what the refusal will name"
+        );
+
+        // ~200k chars: far past 32768 tokens at this fake's one-char-per-token rate, and past the
+        // tier's own first cut of `window x DENSE_BYTES_PER_TOKEN` = 65536 bytes.
+        let outcomes = tier.embed_isolating(&[dense_chunk(200_000)]);
+        assert!(
+            matches!(outcomes[0], RowOutcome::Landed(_)),
+            "the row must land after shrinking, not be poisoned: {:?}",
+            outcomes[0]
+        );
+
+        // And the request that finally succeeded was genuinely under the cap.
+        let sent = shared.sent.lock().expect("lock");
+        let last: Value = serde_json::from_slice(sent.last().expect("a request")).expect("JSON");
+        let len = last["input"][0].as_str().map_or(0, str::len);
+        assert!(
+            len <= DEFAULT_EMBED_MAX_TOKENS,
+            "the accepted request was {len} chars = {len} tokens, over the cap"
+        );
+        // One halving from the tier's own first cut lands it, so this is not the floor doing the
+        // work.
+        assert!(len > MIN_SHRINK_BYTES, "shrank all the way to the floor");
+    }
+
+    /// The shrink halves down to the floor, and a row that still will not fit at the floor is
+    /// poisoned rather than retried forever.
+    #[test]
+    fn a_row_that_cannot_fit_even_at_the_floor_is_poisoned() {
+        // A cap below what the FLOOR can reach at this fake's one-char-per-token rate: the floor is
+        // `MIN_SHRINK_BYTES` = 128 chars = 128 tokens, so a cap of 100 can never be satisfied and
+        // the halving has to run all the way down before giving up.
+        let shared = Arc::new(Capped::new(100));
+        let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
+        let tier = TranscriptDense::new(config(), erased);
+
+        let outcomes = tier.embed_isolating(&[dense_chunk(5000)]);
+        assert!(
+            matches!(outcomes[0], RowOutcome::Poisoned(_)),
+            "a row that cannot fit at the floor is poisoned: {:?}",
+            outcomes[0]
+        );
     }
 
     /// A pinned window seeds the tier, and a refusal still narrows it — a `400` is proof the pin was
