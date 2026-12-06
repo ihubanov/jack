@@ -107,6 +107,18 @@ pub enum Expectation {
     /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
     /// spent a whole batch against a store that never loaded, and nothing said so).
     LessonStoreLoads,
+    /// The reasoning agent's ceilings clear the route they are measured against — #825.
+    ///
+    /// The miss this exists for is a ceiling **below the route's own floor**: the agent stays armed,
+    /// every call is abandoned at the ceiling, and the arm then measures the parser fallback instead
+    /// of the model. That reads as a null result rather than as a broken arm, and it ran for a whole
+    /// lane — 78 of 78 directive calls abandoned, 1 107 across eight lanes.
+    ///
+    /// Unlike [`Self::DenseTierEngaged`] this needs no live session: the ceilings are resolved from
+    /// the environment and the route's slow tail is a published constant, so a fresh `jack vitals`
+    /// can answer it. It SKIPs when the agent is off, because an install not running the agent has
+    /// not asked (#217).
+    CeilingsClearRoute,
     /// The dense transcript tier, when armed, actually **engages** — it looks, it hits its cache,
     /// and it fuses a vector into at least one ranking (#714).
     ///
@@ -163,6 +175,7 @@ impl Expectation {
             Self::HeldBacklog => "held-backlog",
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
+            Self::CeilingsClearRoute => "ceilings-clear-route",
             Self::DenseTierEngaged => "dense-tier-engaged",
             Self::LanguageDrift => "language-drift",
             Self::HookCommandsResolve => "hook-commands-resolve",
@@ -196,6 +209,9 @@ impl Expectation {
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
             Self::LessonStoreLoads => {
                 "the reasoning agent's lesson store loads when the agent is on (#640)"
+            }
+            Self::CeilingsClearRoute => {
+                "the reasoning agent's ceilings clear the route's measured slow tail (#825)"
             }
             Self::DenseTierEngaged => {
                 "the dense transcript tier, when armed, looks and fuses a vector (#714)"
@@ -250,6 +266,10 @@ impl Expectation {
             Self::LessonStoreLoads => {
                 Some("fix the seed under jack-lessons/<project>/<role>/recovery, or re-seed it")
             }
+            Self::CeilingsClearRoute => Some(
+                "raise JACK_REASONING_DIRECTIVE_MS/JACK_REASONING_DECISION_MS above the route's \
+                 measured tail, or unset them if a stale value is overriding the derived default",
+            ),
             Self::DenseTierEngaged => Some(
                 "confirm JACK_TRANSCRIPT_DENSE is set in this process's environment, then point \
                  JACK_EMBED_URL/JACK_EMBED_MODEL at an embedder that answers",
@@ -431,6 +451,7 @@ pub fn run_all() -> Vec<Check> {
         check_held_backlog(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
+        check_ceilings_clear_route(),
         check_dense_tier_engaged(),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
@@ -531,6 +552,11 @@ pub fn report_json(checks: &[Check]) -> Value {
 /// `hook-commands-resolve` belongs here for the same reason (#715): it stats the probe paths a
 /// plugin merge already recorded, which is a local filesystem read, and a guard whose script is
 /// absent protects nothing from the first tool call onwards.
+///
+/// `ceilings-clear-route` joins them for the same reason (#825): it reads two resolved numbers out
+/// of the process environment, so it costs nothing, and a lane whose ceilings sit below the route's
+/// floor is inert for the whole session — the operator should hear it at startup rather than infer
+/// it from a reply that never arrived.
 #[must_use]
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn run_fast() -> Vec<Check> {
@@ -539,6 +565,7 @@ pub fn run_fast() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
+        check_ceilings_clear_route(),
         check_hooks(config_home.as_deref()),
     ]
 }
@@ -1696,6 +1723,64 @@ fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     Check::skip(
         Expectation::LessonStoreLoads,
         "built without `live-transport`, so no reasoning window is armed to check",
+    )
+}
+
+/// The reasoning agent's ceilings clear the route they are measured against (#825).
+///
+/// The defect: both ceilings were fitted to a container answering in 565–600 ms, while the route
+/// Jack actually runs on answers in **seconds**. A ceiling below the route's own floor is inert by
+/// construction — every call is abandoned at the timer, the arm measures the parser fallback instead
+/// of the model, and the run reads as a null result rather than as a broken arm. On 0.2.2657 the
+/// operator lane abandoned 78 of 78 directive calls and applied none; eight lanes logged 1 107
+/// "abandoned at its 800 ms" between them.
+///
+/// The ceilings are **derived** from
+/// [`MEASURED_MAIN_ROUTE_ANSWER_MS`](jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS) now, so
+/// the shipped pair clears the route and this check's PASS is the ordinary case. What it exists to
+/// catch is an **override**: `JACK_REASONING_DIRECTIVE_MS` / `JACK_REASONING_DECISION_MS` in an
+/// operator's environment, or an old shell profile, can put the pair back below the floor — and the
+/// same silent ablation returns. The row compares the resolved pair against the measured tail and so
+/// names it.
+///
+/// It reads the settings through `from_env`, the same resolver the window uses, rather than
+/// re-implementing the parse: a second parse is how a check comes to judge a number the run is not
+/// using. `SKIP` when the agent is off, because an install not running the agent has not asked.
+fn check_ceilings_clear_route() -> Check {
+    ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::from_env())
+}
+
+/// The pure core of [`check_ceilings_clear_route`]: no environment and no process handle, so both
+/// sides of the floor are directly testable.
+fn ceilings_clear_route(settings: &jack_core::reasoning::ReasoningSettings) -> Check {
+    let expectation = Expectation::CeilingsClearRoute;
+    if !settings.is_on() {
+        return Check::skip(
+            expectation,
+            "the reasoning agent is off, so no ceiling is in play",
+        );
+    }
+    let measured = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+    let evidence = format!(
+        "directive {} ms and decision {} ms against a measured route tail of {measured} ms",
+        settings.directive_ms, settings.decision_ms,
+    );
+    // The FLOOR is the measured tail itself, not the derived default: a ceiling at the tail still
+    // abandons the slowest answer, so a pair at or below it is the same inert the issue reports.
+    // Above the tail is the shipped derivation (tail x headroom) and passes.
+    //
+    // BOTH ceilings are judged, not just the directive one: the decision call follows the directive
+    // join, so a raised directive ceiling over a floor-level decision ceiling would still abandon
+    // every decision — half a fix, and the quiet half.
+    if settings.directive_ms > measured && settings.decision_ms > measured {
+        return Check::pass(expectation, evidence);
+    }
+    Check::fail(
+        expectation,
+        format!(
+            "{evidence} -- a ceiling at or below the tail abandons the calls it should be timing, \
+             so every pick falls back to the parser"
+        ),
     )
 }
 
@@ -3032,5 +3117,72 @@ mod tests {
         assert!(line.contains("read timeout"), "the cause is named: {line}");
         assert!(!line.contains("The gate"), "only the cause is kept: {line}");
         cleared_health();
+    }
+
+    /// Settings for the ceilings row: the agent armed, and this directive/decision pair.
+    fn armed_at(directive_ms: u64, decision_ms: u64) -> jack_core::reasoning::ReasoningSettings {
+        jack_core::reasoning::ReasoningSettings {
+            gate: true,
+            directive_ms,
+            decision_ms,
+            ..jack_core::reasoning::ReasoningSettings::default()
+        }
+    }
+
+    /// #825, the shipped pair: derived from the measured tail, so both ceilings clear it and the row
+    /// passes. This is the non-vacuity control — the same predicate must be able to say yes, or the
+    /// FAIL below would only be proving that the check is always red.
+    #[test]
+    fn the_derived_ceilings_clear_the_measured_route() {
+        let check = ceilings_clear_route(&armed_at(
+            jack_core::reasoning::JACK_DIRECTIVE_TIMEOUT_MS,
+            jack_core::reasoning::JACK_DECISION_TIMEOUT_MS,
+        ));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        // The evidence carries both numbers and the tail, so the PASS is attributable rather than a
+        // bare "ok" the operator has to take on trust.
+        let measured = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+        assert!(
+            check.evidence.contains(&measured.to_string()),
+            "the tail is named: {}",
+            check.evidence
+        );
+    }
+
+    /// #825 the regression itself: the pair that was shipped before the fix — 800 / 1 500 against a
+    /// route whose tail is seconds — must FAIL. 1 500 alone clears nothing either; this is the
+    /// exact configuration that abandoned 78 of 78 calls.
+    #[test]
+    fn the_old_container_fitted_ceilings_fail() {
+        let check = ceilings_clear_route(&armed_at(800, 1_500));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("JACK_REASONING_DIRECTIVE_MS"), "{fix}");
+    }
+
+    /// A ceiling AT the tail still abandons the slowest answer, so it is a FAIL and not a PASS: the
+    /// boundary is "clears", not "reaches". Both sides are checked because the decision ceiling is
+    /// the quiet half of the same inert.
+    #[test]
+    fn the_floor_is_above_the_tail_on_both_ceilings() {
+        let tail = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+        for (directive, decision) in [(tail, tail + 1), (tail + 1, tail)] {
+            let check = ceilings_clear_route(&armed_at(directive, decision));
+            assert_eq!(
+                check.level,
+                Level::Fail,
+                "{directive}/{decision}: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// Agent off ⇒ SKIP and never PASS, so an install not running the agent is not made to look as
+    /// though it had passed the expectation (#217).
+    #[test]
+    fn an_off_agent_skips_the_ceilings_row() {
+        let check = ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::default());
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::CeilingsClearRoute);
     }
 }

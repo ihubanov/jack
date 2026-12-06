@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 14] = [
+const CHECK_IDS: [&str; 15] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -66,6 +66,9 @@ const CHECK_IDS: [&str; 14] = [
     "held-backlog",
     "binary-not-replaced",
     "lesson-store-loads",
+    // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
+    // rows and an inert arm is exactly what the pair is there to name.
+    "ceilings-clear-route",
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
@@ -776,10 +779,12 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Twelve SKIPs of fourteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Thirteen SKIPs of fifteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
-    // check that did not run, reported as a skip rather than a pass. `dense-tier-engaged` skips for
+    // check that did not run, reported as a skip rather than a pass. `ceilings-clear-route` (#825)
+    // joins it for the same reason: with the agent off no ceiling is in play, so there is nothing to
+    // compare and a PASS would claim a pair that was never used. `dense-tier-engaged` skips for
     // the same reason: with `JACK_TRANSCRIPT_DENSE` unset no tier is armed, so there is nothing to
     // measure. `language-drift` skips too: a fresh `jack vitals` process runs no session, so there
     // are no guard counters to read (#710). `hook-commands-resolve` (#715) skips on an install that
@@ -788,7 +793,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // reason: a fresh `jack vitals` process runs no session, so it has no empty-stream counters.
     // `held-backlog` (#607) skips because there is no node to ask — and it must NEVER pass on that,
     // since a backlog nobody could read is exactly the silence #607 was filed about.
-    assert_eq!(report["skipped"], json!(12));
+    assert_eq!(report["skipped"], json!(13));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

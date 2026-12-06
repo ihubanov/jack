@@ -3038,27 +3038,33 @@ fn task_end_summary(
     )
 }
 
-/// #640 stage 5: **the one end-of-task lesson write**, called by both drivers.
+/// #640 stage 5: **the one end-of-task lesson write**, called by all three drivers.
 ///
-/// The `-p` driver and the held session reach the end of a task from two different places, and
-/// before this helper only the first one wrote. That made the stage inert on the driver the
-/// benchmark actually runs (`--input-format stream-json` → [`run_held`], see
-/// `bench/tbench2-adapter/jack_agent.py`), so a measured arm could report "the agent learned
-/// nothing" while the write path was never entered once.
+/// The `-p` driver, the held session and the live interactive host reach the end of a task from
+/// three different places, and before this helper the first one wrote, then the second. That left
+/// the stage inert on each driver in turn — first the benchmark's own path
+/// (`--input-format stream-json` → [`run_held`], see `bench/tbench2-adapter/jack_agent.py`), then
+/// the interactive surface an operator actually runs (#825) — so a measured arm could report "the
+/// agent learned nothing" while the write path was never entered once.
+///
+/// This wrapper is the [`Prepared`] shape the two batch drivers use; [`task_end_lessons`] below is
+/// the same write over bare handles, for the interactive host, which builds its agent inline and has
+/// no `Prepared` to hand over. Both reach one implementation so the gates cannot diverge.
 ///
 /// ## The two gate tests, in this order
 ///
 /// 1. `prep.reasoning` is `None` only when the window could not be armed at all — then there is
 ///    nothing to write with and the answer is `None`, not a skip: an absent window is not a
 ///    decision by the switch.
-/// 2. `settings().is_on()` is the switch itself, tested **here** and again inside
+/// 2. `settings().is_on()` is the switch itself, tested **below** and again inside
 ///    `record_task_end`. The second test is load-bearing: [`task_graph_facts`] replays the graph
 ///    journal, so without it a default-off run would still open and read a file the run before this
 ///    feature never touched. An ordinary launch must touch nothing.
 ///
-/// `at_task_end` is `true` for both callers because in each one the process end IS the task end:
-/// `-p` is one task, and a held session's ending is its stdin EOF. `rewrites_this_task` is 0
-/// because either driver rewrites at most once, here — the trigger's own cap.
+/// `at_task_end` is `true` for every caller because in each one the process or session end IS the
+/// task end: `-p` is one task, a held session's ending is its stdin EOF, and the interactive
+/// session's is its exit. `rewrites_this_task` is 0 because the trigger's own cap allows one rewrite
+/// here and no driver rewrites a second time.
 ///
 /// The returned [`jack_core::reasoning::LessonWrite`] is for the caller's line and is never fatal:
 /// a lesson write is an optimisation, and a store fault must not fail the run it was learning from.
@@ -3074,7 +3080,31 @@ fn write_task_end_lessons(
     turns: u32,
     final_state: String,
 ) -> Option<jack_core::reasoning::LessonWrite> {
-    let window = prep.reasoning.as_ref()?;
+    task_end_lessons(
+        prep.reasoning.as_ref()?,
+        prep.graph_path.as_deref(),
+        outcome,
+        verified,
+        turns,
+        final_state,
+    )
+}
+
+/// The same write, over the bare handles rather than a whole [`Prepared`] (#825).
+///
+/// The `-p` and held drivers reach the write through their `Prepared`; the live interactive host
+/// builds its agent inline and has no `Prepared` to hand over. Before this split the two batch
+/// drivers wrote and the interactive one never called the path at all, so an operator-armed live
+/// lane consulted all session and then dropped every ending — the store learned nothing while the
+/// trace still read as armed.
+pub(crate) fn task_end_lessons(
+    window: &jack_core::reasoning::ReasoningWindow,
+    graph_path: Option<&Path>,
+    outcome: &TurnOutcome,
+    verified: bool,
+    turns: u32,
+    final_state: String,
+) -> Option<jack_core::reasoning::LessonWrite> {
     // Tested FIRST, before the journal is touched and before a line is rendered: an off arm reads
     // nothing and says nothing, so a default-off launch stays byte-identical (see the docs).
     if !window.settings().is_on() {
@@ -3085,7 +3115,7 @@ fn write_task_end_lessons(
     // once, and the exploration gate consulted that same field mid-run. A second env read could
     // disagree with what already steered the task (#788, one environment, one reading).
     let kind = settings.run_kind;
-    let facts = task_graph_facts(prep.graph_path.as_deref());
+    let facts = task_graph_facts(graph_path);
     // Counted BEFORE the vec is moved into the rewrite, so the line describes the input it was
     // actually given rather than a second reading of the journal.
     let choices = facts.choices.len();
