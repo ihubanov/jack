@@ -685,10 +685,12 @@ mod tests {
                 "printf 'test --no-run\\n' | xargs cargo".to_string(),
                 123,
             ),
+            // `python -c` exits 0 whatever the child did (no `check=True`), so the refusal is
+            // proven by the TEXT here, not by the code — the reason the text is asserted per row.
             (
                 "python subprocess",
                 "python3 -c 'import subprocess;subprocess.run([\"cargo\",\"test\"])'".to_string(),
-                REFUSED_EXIT,
+                0,
             ),
         ] {
             let (code, out) = run_with_shim(&dir, &real, &cmd);
