@@ -1864,9 +1864,11 @@ mod tests {
 
     /// An endpoint that refuses anything over `cap` tokens and accepts anything under (#811).
     ///
-    /// Tokens are counted at 3 chars each — deliberately NOT the 4 the default rate assumes, so the
-    /// cut the tier computes from that rate is too generous and the test exercises the shrink rather
-    /// than sailing past it. A refusal names the cap, as a real over-length 400 does.
+    /// Tokens are counted at ONE char each — denser than the `DENSE_BYTES_PER_TOKEN`=2 rate the tier
+    /// cuts by, so the tier's own first budget is still over the cap and the shrink is what has to
+    /// earn the row. (At 3 chars/token the tier's `window x 2` bytes would be `window x 0.67` tokens
+    /// and would fit by construction, testing nothing.) A refusal names the cap, as a real
+    /// over-length 400 does.
     struct Capped {
         cap: usize,
         sent: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -1896,7 +1898,7 @@ mod tests {
             let inputs = value["input"].as_array().cloned().unwrap_or_default();
             let tokens: usize = inputs
                 .iter()
-                .map(|input| input.as_str().map_or(0, str::len) / 3)
+                .map(|input| input.as_str().map_or(0, str::len))
                 .sum();
             if tokens > self.cap {
                 return Ok(Reply {
@@ -1952,7 +1954,8 @@ mod tests {
             "the window already equals what the refusal will name"
         );
 
-        // ~200k chars: far past 32768 tokens at 3 chars/token.
+        // ~200k chars: far past 32768 tokens at this fake's one-char-per-token rate, and past the
+        // tier's own first cut of `window x DENSE_BYTES_PER_TOKEN` = 65536 bytes.
         let outcomes = tier.embed_isolating(&[dense_chunk(200_000)]);
         assert!(
             matches!(outcomes[0], RowOutcome::Landed(_)),
@@ -1965,12 +1968,11 @@ mod tests {
         let last: Value = serde_json::from_slice(sent.last().expect("a request")).expect("JSON");
         let len = last["input"][0].as_str().map_or(0, str::len);
         assert!(
-            len / 3 <= DEFAULT_EMBED_MAX_TOKENS,
-            "the accepted request was {len} chars = {} tokens, over the cap",
-            len / 3
+            len <= DEFAULT_EMBED_MAX_TOKENS,
+            "the accepted request was {len} chars = {len} tokens, over the cap"
         );
-        // A first cut at the dense rate fits in one attempt for real content, so this is not the
-        // halving floor doing the work.
+        // One halving from the tier's own first cut lands it, so this is not the floor doing the
+        // work.
         assert!(len > MIN_SHRINK_BYTES, "shrank all the way to the floor");
     }
 
@@ -1978,10 +1980,10 @@ mod tests {
     /// poisoned rather than retried forever.
     #[test]
     fn a_row_that_cannot_fit_even_at_the_floor_is_poisoned() {
-        // A cap below what the FLOOR can reach at this test's 3-chars-per-token rate: the floor is
-        // `MIN_SHRINK_BYTES` = 128 chars ≈ 42 tokens, so a cap of 5 can never be satisfied and the
-        // halving has to run all the way down before giving up.
-        let shared = Arc::new(Capped::new(5));
+        // A cap below what the FLOOR can reach at this fake's one-char-per-token rate: the floor is
+        // `MIN_SHRINK_BYTES` = 128 chars = 128 tokens, so a cap of 100 can never be satisfied and
+        // the halving has to run all the way down before giving up.
+        let shared = Arc::new(Capped::new(100));
         let erased: Arc<dyn EmbedTransport + Send + Sync> = shared.clone();
         let tier = TranscriptDense::new(config(), erased);
 
