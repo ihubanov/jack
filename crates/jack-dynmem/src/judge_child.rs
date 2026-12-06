@@ -2857,11 +2857,32 @@ done"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Spawns the child has recorded so far, **settled** — the same race [`DEATH_DRAIN_POLLS`]
+    /// exists for, one layer out (#709).
+    ///
+    /// The child writes its spawn line with `/bin/echo` as its first statement, but the parent does
+    /// not wait for the child to get that far: a cold-budget test can time the start out while the
+    /// child is still between `execve` and `echo`, and a single read then counts 0 spawns for a
+    /// child that was in fact spawned. `p7090` reddened both cold tests on `left: 0, right: 1`.
+    ///
+    /// Poll to two consecutive equal readings, as the drain does: a normal child settles in one or
+    /// two polls and a child that never writes costs the full window rather than answering early.
+    /// The cap is what keeps this a settling wait and not a "the assertion will come good" stretch:
+    /// a child that genuinely never spawns still reports 0 after it.
     fn spawn_count(spawn_log: &Path) -> usize {
-        std::fs::read_to_string(spawn_log)
-            .unwrap_or_default()
-            .lines()
-            .count()
+        let mut previous = usize::MAX;
+        for _ in 0..DEATH_DRAIN_POLLS {
+            let count = std::fs::read_to_string(spawn_log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            if count == previous {
+                return count;
+            }
+            previous = count;
+            std::thread::sleep(DEATH_DRAIN_POLL);
+        }
+        previous
     }
 
     #[test]

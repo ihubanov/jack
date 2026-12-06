@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::json;
 
+use jack_sandbox::{Availability, LinuxSandbox, Sandbox};
 use jack_tools::{Bash, Outcome, Tool, ToolContext};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -84,11 +85,39 @@ fn has(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// State, in one greppable line, whether this host can confine at all — and whether the cases
+/// below may run.
+///
+/// The gate is the backend's OWN `availability()`, the same product API that makes `Bash` refuse,
+/// so this file cannot drift into a private opinion about the host. It matters because §428's
+/// contract is a REFUSAL when confinement cannot be enforced: on a host without Landlock every
+/// confinement-on call returns `Error`, and the "the command must still run" assertions below would
+/// fail on hosts that are behaving exactly as designed.
+///
+/// The `CAPABILITY:` marker is what the `feature-linux-sandbox` CI job greps to decide a run is
+/// unproven-but-disclosed rather than quietly vacuous, so it is printed on BOTH paths — a capable
+/// host that printed nothing would read as a gate that never ran.
+fn capable() -> bool {
+    match LinuxSandbox.availability() {
+        Availability::Unsupported { reason } => {
+            println!("CAPABILITY: unproven — landlock: {reason}");
+            false
+        }
+        Availability::Available => {
+            println!("CAPABILITY: capable (landlock reported available)");
+            true
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_result_states_reach_not_only_the_layers() {
     // #355: the layers and the network reach are different facts, and a fully active
     // Landlock/seccomp stack says nothing about where the child can dial. The shell tool requests
     // no network, so the result must say so — through a real call, not a unit assertion.
+    if !capable() {
+        return;
+    }
     let root = tmp_root("reach");
     let out = Bash::new()
         .with_confinement(true)
@@ -115,6 +144,9 @@ async fn a_permitted_command_runs_and_the_result_states_the_active_layers() {
     // The positive direction: confinement ON, an ordinary command inside the roots must still
     // work. A sandbox that also broke the permitted case would be useless, and this is the half
     // the refusal tests below cannot see.
+    if !capable() {
+        return;
+    }
     let root = tmp_root("ok");
     let out = Bash::new()
         .with_confinement(true)
@@ -164,6 +196,9 @@ async fn a_permitted_command_runs_and_the_result_states_the_active_layers() {
 #[tokio::test]
 async fn a_write_outside_the_roots_is_refused() {
     // Outside a workspace root but still writable by this uid, so only Landlock can refuse it.
+    if !capable() {
+        return;
+    }
     let root = tmp_root("write-root");
     let outside = tmp_root("write-outside");
     let target = outside.join("pwned");
@@ -221,6 +256,9 @@ async fn a_socket_is_refused_with_network_off() {
         );
         return;
     }
+    if !capable() {
+        return;
+    }
 
     let root = tmp_root("sock");
     // Bind an ephemeral port and keep the listener alive for the whole case; the accept backlog
@@ -261,6 +299,9 @@ async fn the_models_sandbox_bypass_is_refused_while_confinement_is_on() {
     // #428: honouring `dangerouslyDisableSandbox` would let the model switch the property off for
     // its own call, which makes every refusal above vacuous. It must be refused, and the command
     // must not run at all — so the file it would have created must be absent.
+    if !capable() {
+        return;
+    }
     let root = tmp_root("bypass");
     let target = root.join("bypass-ran");
     let out = Bash::new()
