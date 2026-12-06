@@ -1,0 +1,54 @@
+{
+  "number": 7,
+  "state": "OPEN",
+  "isDraft": false,
+  "labels": [
+    {
+      "name": "by-jack",
+      "color": "1D76DB"
+    }
+  ],
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseRefName": "main",
+  "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "title": "Relates to #709: x",
+  "body": "body text",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "feature-tui",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS",
+      "workflow": "internal"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "tui-parity",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS",
+      "workflow": "internal"
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/jack-cli/tests/tui_pty.rs",
+      "additions": 2,
+      "deletions": 0
+    }
+  ],
+  "autoMergeRequest": null,
+  "mergedAt": null,
+  "url": "https://github.com/o/r/pull/7",
+  "commits": [
+    {
+      "messageHeadline": "Relates to #709: x",
+      "oid": "cccccccccccccccccccccccccccccccccccccccc"
+    }
+  ],
+  "changedFiles": 1,
+  "additions": 1,
+  "deletions": 0,
+  "base": "main"
+}
