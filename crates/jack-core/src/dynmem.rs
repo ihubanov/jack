@@ -4167,8 +4167,8 @@ mod tests {
             },
             std::sync::Arc::new(AlwaysEmbed),
         ));
-        let store = seed(&dir, &[("sess:u0", "a chunk long enough to be a real one")])
-            .with_dense(tier);
+        let store =
+            seed(&dir, &[("sess:u0", "a chunk long enough to be a real one")]).with_dense(tier);
 
         // The replay: the row exists but is sparse, so `record` takes the dedupe return — which
         // must offer it again rather than walking past it.
