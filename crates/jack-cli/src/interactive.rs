@@ -338,7 +338,9 @@ fn fire_due_schedules(
                 notices(&format!(
                     "-!- schedule {} is due, held for its owner {}",
                     held.id,
-                    held.owner_session.as_deref().unwrap_or("(none: remove or re-add)")
+                    held.owner_session
+                        .as_deref()
+                        .unwrap_or("(none: remove or re-add)")
                 ));
             }
             if fired.due.is_empty() {

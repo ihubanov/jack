@@ -662,7 +662,17 @@ mod tests {
     #[test]
     fn fire_removes_a_one_shot_and_names_it_in_the_text() {
         let home = scratch("once");
-        add(&home, "audit deps".into(), 60_000, true, 0, None, None, None).expect("add");
+        add(
+            &home,
+            "audit deps".into(),
+            60_000,
+            true,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("add");
         let fired = fire(&home, 60_000).expect("fire");
         assert_eq!(fired.due.len(), 1);
         assert!(fired.due[0].last);
@@ -746,7 +756,17 @@ mod tests {
     #[test]
     fn the_cap_is_served_on_its_last_fire_and_the_row_is_then_dropped() {
         let home = scratch("cap");
-        let added = add(&home, "poll CI".into(), 60_000, false, 0, Some(3), None, None).expect("add");
+        let added = add(
+            &home,
+            "poll CI".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            None,
+            None,
+        )
+        .expect("add");
         assert_eq!(added.max_fires, Some(3));
         // Three firings, one per period. The third is marked `last` and drops the row: the cap costs
         // the firing it ends, never an earlier one.
@@ -799,7 +819,17 @@ mod tests {
         let home = scratch("capclamp");
         let raised = add(&home, "a".into(), 60_000, false, 0, Some(1), None, None).expect("add");
         assert_eq!(raised.max_fires, Some(MIN_MAX_FIRES));
-        let capped = add(&home, "b".into(), 60_000, false, 0, Some(3), Some(600), None).expect("add");
+        let capped = add(
+            &home,
+            "b".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            Some(600),
+            None,
+        )
+        .expect("add");
         assert_eq!(capped.max_fires, Some(3));
         assert_eq!(
             capped.expires_at_ms,
@@ -834,7 +864,17 @@ mod tests {
         assert_eq!(short.expires_at_ms, Some(60_001));
         // Asked to expire far past the cap's last fire: clipped to it, so the two bounds agree
         // instead of one silently outliving the other.
-        let capped = add(&home, "b".into(), 60_000, false, 0, Some(3), Some(600), None).expect("add");
+        let capped = add(
+            &home,
+            "b".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            Some(600),
+            None,
+        )
+        .expect("add");
         assert_eq!(capped.expires_at_ms, Some(180_000));
     }
 
@@ -944,7 +984,11 @@ mod tests {
             bystander.due.is_empty(),
             "an old row must not surprise an unrelated lane"
         );
-        assert_eq!(bystander.held.len(), 1, "it is shown as waiting to be claimed");
+        assert_eq!(
+            bystander.held.len(),
+            1,
+            "it is shown as waiting to be claimed"
+        );
         // The identity-free pass is the store's own driver, so it still fires it.
         assert_eq!(
             fire(&home, 60_000).expect("driver").due.len(),
@@ -973,7 +1017,10 @@ mod tests {
         .expect("add");
         let listed = render(&load(&home).expect("load"), 0);
         assert!(listed.contains(", owner bb84"), "{listed}");
-        assert!(!listed.contains("ownerless, "), "the owned row is not marked");
+        assert!(
+            !listed.contains("ownerless, "),
+            "the owned row is not marked"
+        );
     }
 
     #[test]
@@ -992,7 +1039,10 @@ mod tests {
         .expect("add");
         let fired = fire_owned(&home, 60_000, Some("3T-download")).expect("fire");
         let text = &fired.due[0].text;
-        assert!(text.starts_with("[schedule s1: once, owner fdef]"), "{text}");
+        assert!(
+            text.starts_with("[schedule s1: once, owner fdef]"),
+            "{text}"
+        );
         assert!(text.contains("check the download"), "{text}");
     }
 

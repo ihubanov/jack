@@ -215,12 +215,7 @@ impl Tool for ScheduleTool {
 }
 
 /// The `add` half: validate, store, and report the id and the fire time.
-fn add(
-    home: &Path,
-    input: &Value,
-    now: u64,
-    owner: Option<&schedule_store::Owner>,
-) -> Outcome {
+fn add(home: &Path, input: &Value, now: u64, owner: Option<&schedule_store::Owner>) -> Outcome {
     let Some(prompt) = input
         .get("prompt")
         .and_then(Value::as_str)
@@ -623,7 +618,10 @@ mod tests {
         let home = scratch("owner");
         let tool = ScheduleTool::with_config_home(&home).with_owner("3T-download", "/work/fdef");
         let added = tool
-            .call(json!({"action":"add","prompt":"p","everyMinutes":5}), &ctx())
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5}),
+                &ctx(),
+            )
             .await;
         assert_eq!(data_of(&added)["owner"], "3T-download");
         let listed = tool.call(json!({"action":"list"}), &ctx()).await;
@@ -640,7 +638,10 @@ mod tests {
         let home = scratch("noowner");
         let tool = ScheduleTool::with_config_home(&home);
         let added = tool
-            .call(json!({"action":"add","prompt":"p","everyMinutes":5}), &ctx())
+            .call(
+                json!({"action":"add","prompt":"p","everyMinutes":5}),
+                &ctx(),
+            )
             .await;
         assert!(data_of(&added)["owner"].is_null(), "{added:?}");
         let listed = tool.call(json!({"action":"list"}), &ctx()).await;
