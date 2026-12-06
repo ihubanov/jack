@@ -1,0 +1,3 @@
+# shared-host serial window: a build ran over this interval (FLAGS, never invalidates)
+2026-12-05T22:51Z START
+2026-12-05T22:53Z STOP

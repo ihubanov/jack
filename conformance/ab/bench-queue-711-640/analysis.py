@@ -49,6 +49,50 @@ arm pays them the same way.
 
     python3 analysis.py --jobs-dir ~/Documents/jack698/tb/jobs \
         --set 640 --tasks ../../../bench/tbench2-holdout/tasks.txt
+
+**AB mode: two harbor JOB dirs, one pair, no set table.** Everything above walks `arms.ARMS`,
+which is right when the things compared are two arms of ONE cell. A harness A/B is not that shape:
+it holds two whole job dirs, possibly from different binaries and possibly not named in `arms.py`
+at all -- a reference run and a treatment run handed over by somebody else (#815, #592). `--arm-r`
+and `--arm-j` therefore name the two job dirs DIRECTLY, and nothing in the comparison depends on a
+set table or on which arm a name looks like. The task set is DERIVED from the `<task>__<id>` trial
+directory names, so the arms cannot silently be walked on different task lists: a task present in
+only one arm still appears in both tables, and the PAIR drops it and says so.
+
+Five rules this mode lives by, each an argument rather than a preference:
+
+* **The PRIMARY number is one bit per trial, reduced as a MEAN over the valid repeats.** Pass/fail
+  off the verifier reward, the one field in a harbor trial that says the task's own tests ran and
+  were satisfied. `pass_any`/`pass_all` stay the queue's flake guards, but the arm's number here is
+  the mean: two repeats with one passing is a 0.5, not a generous 1 and not a harsh 0.
+* **The SECONDARY number is the fraction of the trial's TESTS that passed**, from
+  `verifier/ctrf.json` (`results.tests[].status`). A binary hides an 11-of-12 near-miss exactly as
+  well as a 0-of-12 collapse; the fraction puts them apart. It is printed second because ctrf comes
+  from the verifier and is often absent, so it is the weaker column -- which is why "no ctrf",
+  "unparseable ctrf" and "zero tests" are ALL unreported and never `0`, and why the summary carries
+  `ctrf_tasks`: a mean over 2 of 20 tasks must not read as the arm's number.
+* **The difference is PAIRED, on BOTH numbers, over tasks measured in BOTH arms, with a seeded
+  percentile bootstrap CI.** Paired because a task's own difficulty is noise that pairing cancels.
+  Seeded, with the seed and resample count printed beside every interval so two tables can be told
+  apart. A task invalid or unreported on either side leaves the pair, and the exclusions are
+  COUNTED rather than quietly shrinking the denominator.
+* **Validity is pinned, and pinned to MORE than `reward_valid`:** `reward_valid` not true, a
+  missing reward, a name on the INVALID list, or an unavailable judge. The judge clause is the point
+  of #815 -- a trial whose judge never answered ran a DIFFERENT system, and scoring it beside judged
+  trials launders that difference into a treatment effect. The reading is `judge_health`'s, the
+  module the adapter's own gate uses, so the rule stays one rule and not two copies of one: a trial
+  is invalid when its sink carries `STARTUP SMOKE FAILED` or a `judge counters` tally with zero
+  verdicts. A judge deliberately left OFF written no judge line and is a CONFIGURATION, not a fault,
+  so it does not invalidate; a trial with no debug sink at all cannot be judged on this rule, and is
+  counted separately rather than silently passed.
+* **A load window FLAGS and does not invalidate.** `--load-windows` names intervals of shared-host
+  serial work; a trial whose agent window overlaps one ran in a slower world. Flagging is kept apart
+  from invalidity because a window can cover a tenth of a queue and deleting those trials would be
+  a bigger lie than keeping them marked. Flags print per trial and are counted beside the numbers,
+  and the flagged trials stay IN the arithmetic -- the count is there so a reader can weigh them.
+
+    python3 analysis.py --arm-r ~/r/jobs/bench-592-off --arm-j ~/r/jobs/bench-592-on \
+        --load-windows ~/r/loads.txt --seed 815
 """
 
 from __future__ import annotations
@@ -65,12 +109,22 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+#: The adapter directory, for `judge_health` -- the #802 module that already reads a judge's
+#: verdicts out of the debug sink. Imported rather than re-implemented so the adapter's gate and the
+#: AB report cannot disagree about what a dead judge looks like.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench" / "tbench2-adapter"))
 import arms  # noqa: E402
+import judge_health  # noqa: E402
 
 #: The default bootstrap resample count and seed. Seeded so two readings of one queue agree; the
 #: seed is printed with the interval so a reader can tell whether two tables came from one draw.
 BOOTSTRAP_N = 5000
 DEFAULT_SEED = 711
+
+#: What counts as a pass: the reward meeting this. Harbor's verifier writes 1.0 for solved and
+#: 0.0 for not; a partial-credit convention would still have to clear a threshold, and `passed`
+#: stays one bit either way. Shared by both modes so neither can drift on what a pass is.
+PASS_REWARD = 1.0
 
 #: The word every unreported measurement prints as. A sentinel rather than a number on purpose:
 #: `0` tokens and "nobody counted" are opposite claims, and the column exists to tell them apart.
@@ -156,7 +210,7 @@ def read_trial(path: Path) -> dict:
         return out
     out["valid"] = True
     reward = (data.get("verifier_result") or {}).get("rewards", {}).get("reward")
-    out["passed"] = isinstance(reward, (int, float)) and reward >= 1.0
+    out["passed"] = isinstance(reward, (int, float)) and reward >= PASS_REWARD
 
     # The terminal `result` frame, from the teed stream. Read there rather than from result.json
     # metadata so the count does not depend on the adapter forwarding anything.
@@ -727,15 +781,443 @@ def print_side_by_side(
           "\n  reported it, which is not a zero and must not be read as one.")
 
 
+# ------------------------------------------------------------------------------------------------
+# AB mode: two job dirs, both metrics, the pinned validity rule
+# ------------------------------------------------------------------------------------------------
+
+#: The verifier's machine-readable test report, inside a trial dir. Usually absent -- the adapter
+#: copies it back when the verifier leaves one -- and an absent file is unreported, not a zero.
+VERIFIER_CTRF_REL = Path("verifier") / "ctrf.json"
+
+#: The AB report's column formatters. They repeat the queue's "unreported, never 0" rule for the
+#: two metric columns, where a fabricated zero would read as the worst possible result.
+def fmt_fraction(value: float | None) -> str:
+    """A 0-1 fraction, or "unreported" -- an absent ctrf is not a run that failed every test."""
+    return UNREPORTED if value is None else f"{value:.3f}"
+
+
+def _tests_fraction(path: Path) -> float | None:
+    """The share of one trial's tests that passed, or `None` when nothing usable was written.
+
+    `results.tests[].status` is the only field that says "passed", so only an explicit `passed`
+    counts in the numerator; `skipped` and any unknown status are not passes, which is the
+    conservative reading of a report that listed them. Every dict entry counts in the denominator
+    whether or not it carries a status, because the verifier naming it means it ran.
+
+    Three absences collapse to `None` and none may become `0`: no file (the common case), a file
+    that will not parse, and a report with zero tests. `0` on the last would claim that tests ran
+    and all failed when the verifier in fact recorded nothing to run -- the exact collapse the
+    fraction exists to see past.
+    """
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return None
+    results = data.get("results") if isinstance(data, dict) else None
+    tests = results.get("tests") if isinstance(results, dict) else None
+    if not isinstance(tests, list):
+        return None
+    entries = [t for t in tests if isinstance(t, dict)]
+    if not entries:
+        return None
+    return sum(1 for t in entries if t.get("status") == "passed") / len(entries)
+
+
+#: One line of a load-windows file: a minute-resolution UTC stamp and START or STOP.
+_WINDOW_LINE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)\s+(?P<mark>START|STOP)$")
+
+
+def load_windows(path: Path) -> list[tuple[datetime, datetime]]:
+    """The intervals a shared host was busy, from `--load-windows`, for the overlap test.
+
+    Read the way an operator writes such a file by hand: `#` comments and blanks ignored, `START`
+    opening an interval and the next `STOP` closing it. A `STOP` with nothing open is skipped,
+    because one stray line must not throw away the windows around it; a final `START` never stopped
+    is closed against itself, because a trial still only has to be near it to be worth a flag.
+    """
+    out: list[tuple[datetime, datetime]] = []
+    if not path.is_file():
+        return out
+    open_start: datetime | None = None
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _WINDOW_LINE.match(line)
+        if not match:
+            continue
+        try:
+            ts = datetime.strptime(match.group("ts"), "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if match.group("mark") == "START":
+            open_start = ts
+        elif open_start is not None:
+            out.append((open_start, ts))
+            open_start = None
+    if open_start is not None:
+        out.append((open_start, open_start))
+    return out
+
+
+def agent_window(path: Path) -> tuple[datetime, datetime] | None:
+    """The trial's agent activity, earliest to latest, off the debug sink.
+
+    `parse_debug_log` already stamps each event at completion and carries its own duration, so the
+    window is `[earliest start, latest end]` with the start pulled back by its own duration -- built
+    from measurements rather than from a guess at process life. `None` when the sink holds no timed
+    event: a trial with nothing parseable cannot be placed against a window, and is counted as
+    unflaggable rather than assumed clean.
+    """
+    events = parse_debug_log(path)
+    if not events:
+        return None
+    first = min(e["end"] - timedelta(milliseconds=e["ms"]) for e in events)
+    return (first, max(e["end"] for e in events))
+
+
+def overlaps(window: tuple[datetime, datetime], intervals: list[tuple[datetime, datetime]]) -> bool:
+    """Does the window touch any interval? Endpoints touch, and touching is an overlap."""
+    start, end = window
+    return any(start <= w_end and end >= w_start for w_start, w_end in intervals)
+
+
+def invalid_list(path: Path) -> set[str]:
+    """The trial DIRECTORY names an operator wrote off, one per line.
+
+    Matched against `<task>__<attempt>` rather than against the task, so one bad repeat of a task
+    can be dropped while its good repeats keep scoring. A missing file is an empty list: the flag is
+    optional and its absence means nobody wrote anything off, not that the arm is unusable.
+    """
+    names: set[str] = set()
+    if not path.is_file():
+        return names
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            names.add(line)
+    return names
+
+
+def arm_tasks(arm_dir: Path) -> list[str]:
+    """Every task name a job dir holds, off its `<task>__<attempt>` directory names.
+
+    Split on the LAST `__`: the separator is fixed but a task name is not, so `a__b` must keep its
+    tail. Files are skipped -- a stray file in a job dir is not a trial.
+    """
+    names: set[str] = set()
+    for entry in arm_dir.iterdir():
+        if entry.is_dir() and "__" in entry.name:
+            names.add(entry.name.rsplit("__", 1)[0])
+    return sorted(names)
+
+
+def ab_read_trial(path: Path, listed: set[str], windows: list[tuple[datetime, datetime]]) -> dict:
+    """One trial read for the AB report: `read_trial`'s fields plus the pinned AB validity rule.
+
+    `read_trial` is reused for the reward and the frame, so the two modes cannot drift on what a
+    pass is. What is added is what only an A/B needs: the test fraction, the judge's answer, and the
+    reasons the trial is thrown out -- kept as a LIST so the printed breakdown can say WHY a trial
+    left the denominator, and so a trial with two faults reports both instead of the first one.
+
+    The judge rule is #815's, and it is `judge_health`'s reading, not a second one. A VERDICT is
+    counted only from `[hunch] judge counters: calls=N verdicts=M`, and only `M` counts -- it tallies
+    calibrated, non-null answers, so a call that erred is not a verdict. A passing
+    `startup smoke: judge AVAILABLE` implies one verdict (the probe's own answer is counted). Hence
+    `unavailable` means a `STARTUP SMOKE FAILED` line, or a counters tally whose verdicts sum to
+    zero -- the two signatures of a configured judge that never answered. `off` (no `[hunch]` line at all)
+    is a configuration and stays valid. With no sink there is nothing to read, so the trial is valid
+    and counted in `no_log` -- a missing log is reported, never silently passed.
+
+    Validity here is deliberately SEPARATE from `read_trial`'s `valid`: the queue's rule must not
+    change underneath the sets that already use it.
+    """
+    trial = read_trial(path)
+    reasons: list[str] = []
+    if path.name in listed:
+        reasons.append("listed_invalid")
+    rj = path / "result.json"
+    if not rj.is_file():
+        reasons.append("no_result")
+    else:
+        try:
+            data = json.loads(rj.read_text(errors="replace"))
+        except (OSError, ValueError):
+            data = None
+            reasons.append("unreadable_result")
+        if data is not None and data.get("reward_valid") is not True:
+            reasons.append("reward_valid_false")
+    # A valid trial whose reward is absent would otherwise read as a 0.0 pass: the metric needs a
+    # number the verifier never wrote, so it is an exclusion and not a failure.
+    if trial["valid"] and trial["reward"] is None:
+        reasons.append("no_reward")
+
+    judge: str | None = None
+    no_log = False
+    sink = path / DEBUG_LOG_REL
+    if not sink.is_file():
+        no_log = True
+    else:
+        judge = judge_health.classify(sink.read_text(errors="replace")).answer
+        if judge == "unavailable":
+            reasons.append("judge_unavailable")
+
+    trial.update({
+        "tests_fraction": _tests_fraction(path / VERIFIER_CTRF_REL),
+        "judge": judge,
+        "no_log": no_log,
+        "reasons": reasons,
+        "ab_valid": not reasons,
+        "window": agent_window(sink),
+        "flagged": False,
+        "unflaggable": False,
+    })
+    if windows:
+        if trial["window"] is None:
+            trial["unflaggable"] = True
+        elif overlaps(trial["window"], windows):
+            trial["flagged"] = True
+    return trial
+
+
+def ab_arm_rows(
+    arm_dir: Path, tasks: list[str], listed: set[str], windows: list[tuple[datetime, datetime]]
+) -> dict[str, dict]:
+    """Per-task AB rows for one arm: both metrics, invalid trials kept apart.
+
+    Both metrics are MEANS over the valid repeats that reported, `None` when none did -- the rule
+    `_task_mean` already applies to time and tokens, for the same reason: a repeat measures the
+    task, it is not a part of a total, and an absent measurement is not a zero. Pass is 1.0/0.0 per
+    trial, so its mean IS the fraction of repeats that passed.
+    """
+    rows: dict[str, dict] = {}
+    for task in tasks:
+        trials = [ab_read_trial(d, listed, windows) for d in trial_dirs(arm_dir.parent,
+                                                                      arm_dir.name, task)]
+        valid = [t for t in trials if t["ab_valid"]]
+        passes = [1.0 if t["passed"] else 0.0 for t in valid]
+        tests = [t["tests_fraction"] for t in valid if t["tests_fraction"] is not None]
+        reasons: dict[str, int] = {}
+        for t in trials:
+            for reason in t["reasons"]:
+                reasons[reason] = reasons.get(reason, 0) + 1
+        rows[task] = {
+            "trials": len(trials),
+            "valid": len(valid),
+            "invalid": len(trials) - len(valid),
+            "reasons": reasons,
+            "pass": statistics.fmean(passes) if passes else None,
+            "tests": statistics.fmean(tests) if tests else None,
+            "ctrf_trials": len(tests),
+            # The judge state behind the table's `judge` column: the first trial that has a sink
+            # and says anything about the judge, else `None` (which prints as "no sink"). One
+            # reading per task rather than a count, because the column answers "was this task's
+            # judge ALIVE" -- the counts that matter (off, no_log) are carried beside it.
+            "judge": next((t["judge"] for t in trials if t["judge"]), None),
+            "no_log": sum(1 for t in trials if t["no_log"]),
+            "judge_off": sum(1 for t in trials if t["judge"] == "off"),
+            "flagged": sum(1 for t in trials if t["flagged"]),
+            "unflaggable": sum(1 for t in trials if t["unflaggable"]),
+        }
+    return rows
+
+
+def ab_arm_summary(rows: dict[str, dict], tasks: list[str]) -> dict:
+    """One arm's numbers and, beside them, everything that qualifies them.
+
+    The qualification is not decoration. `ctrf_tasks` says how many tasks the test-fraction mean
+    really covers, `reasons` says what the excluded trials were excluded FOR, and the flag counts
+    are printed while the flagged trials remain IN the means -- an arm flagged on half its queue
+    must not be read as a clean one, and an arm with a third of its trials invalid must not have a
+    mean over the rest passed off as its own.
+    """
+    reasons: dict[str, int] = {}
+    for task in tasks:
+        for key, value in rows[task]["reasons"].items():
+            reasons[key] = reasons.get(key, 0) + value
+    passes = [rows[t]["pass"] for t in tasks if rows[t]["pass"] is not None]
+    tests = [rows[t]["tests"] for t in tasks if rows[t]["tests"] is not None]
+    return {
+        "tasks": len(tasks),
+        "valid_tasks": sum(1 for t in tasks if rows[t]["valid"]),
+        "pass": statistics.fmean(passes) if passes else None,
+        "tests": statistics.fmean(tests) if tests else None,
+        "ctrf_tasks": len(tests),
+        "invalid": sum(rows[t]["invalid"] for t in tasks),
+        "reasons": reasons,
+        "no_log": sum(rows[t]["no_log"] for t in tasks),
+        "judge_off": sum(rows[t]["judge_off"] for t in tasks),
+        "flagged": sum(rows[t]["flagged"] for t in tasks),
+        "unflaggable": sum(rows[t]["unflaggable"] for t in tasks),
+    }
+
+
+def _fmt_reasons(reasons: dict[str, int]) -> str:
+    """`a=1, b=2` -- or `none`, so an empty breakdown reads as empty and not as a blank."""
+    return ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "none"
+
+
+def print_ab_arm(label: str, rows: dict[str, dict], tasks: list[str]) -> None:
+    """One arm's per-task table, then the summary and its qualifiers."""
+    print(f"\n== {label} (per task)")
+    header = (f"{'task':<34} {'trials':>6} {'valid':>5} {'invalid':>7} {'pass':>7} "
+              f"{'ctrf':>7} {'judge':>12} {'flag':>4}")
+    print(header)
+    print("-" * len(header))
+    for task in tasks:
+        r = rows[task]
+        judge = r["judge"]  # alive / off / None -- None is "no sink", set below
+        judge = "no sink" if judge is None else judge
+        print(f"{task:<34} {r['trials']:>6} {r['valid']:>5} {r['invalid']:>7} "
+              f"{fmt_fraction(r['pass']):>7} {fmt_fraction(r['tests']):>7} {judge:>12} "
+              f"{r['flagged']:>4}")
+    s = ab_arm_summary(rows, tasks)
+    print("-" * len(header))
+    print(f"  SUMMARY {label}: pass rate {fmt_rate(s['pass'])} over {s['valid_tasks']} scored of "
+          f"{s['tasks']} tasks")
+    print(f"           test fraction {fmt_fraction(s['tests'])} "
+          f"(mean over {s['ctrf_tasks']} of {s['valid_tasks']} scored tasks)")
+    print(f"           invalid trials {s['invalid']} ({_fmt_reasons(s['reasons'])})")
+    print(f"           judge deliberately OFF (a configuration, NOT invalid): {s['judge_off']}")
+    print(f"           judge unjudgeable, no debug sink (NOT invalid): {s['no_log']}")
+    print(f"           load-window flagged (STILL IN the numbers): {s['flagged']}; "
+          f"unflaggable: {s['unflaggable']}")
+
+
+def print_ab_pair(
+    metric: str, title: str, r_rows: dict[str, dict], j_rows: dict[str, dict],
+    tasks: list[str], only_r: list[str], only_j: list[str], seed: int, n: int,
+) -> None:
+    """The paired J - R delta for one metric, with a seeded interval and the exclusions counted.
+
+    The exclusions are printed as two counts because they are two different findings: a task dropped
+    because a side was INVALID is a trial-quality fact, and one dropped because a side never
+    REPORTED is a measurement gap. Folding them into one number would hide which the run has more
+    of. Tasks only one arm holds are counted apart again, since for those there is no pair at all.
+    """
+    diffs: list[float] = []
+    dropped_invalid = 0
+    dropped_unreported = 0
+    for task in tasks:
+        r_value, j_value = r_rows[task][metric], j_rows[task][metric]
+        if r_value is None or j_value is None:
+            if r_rows[task]["invalid"] or j_rows[task]["invalid"]:
+                dropped_invalid += 1
+            else:
+                dropped_unreported += 1
+            continue
+        diffs.append(j_value - r_value)
+    print(f"\n== paired J - R, {title}")
+    print(f"   over {len(diffs)} tasks paired; dropped {dropped_invalid} invalid on a side, "
+          f"{dropped_unreported} unreported on a side; "
+          f"{len(only_r)} tasks only in R, {len(only_j)} only in J")
+    if not diffs:
+        print("   no task measured in BOTH arms -- nothing to compare")
+        return
+    mean = statistics.fmean(diffs)
+    lo, hi = bootstrap_ci(diffs, n, seed)
+    wins = sum(1 for d in diffs if d > 0)
+    losses = sum(1 for d in diffs if d < 0)
+    print(f"   mean diff {mean:+.3f}  95% CI [{lo:+.3f}, {hi:+.3f}]  (seed={seed}, {n} resamples)")
+    print(f"   J better on {wins}, worse on {losses}, same on {len(diffs) - wins - losses}")
+
+
+def print_ab_flags(
+    r_rows: dict[str, dict], j_rows: dict[str, dict], tasks: list[str],
+    arm_r: Path, arm_j: Path, windows: list[tuple[datetime, datetime]],
+) -> None:
+    """Every flagged trial by name, so a reader can spot-check the overlap rather than trust a count.
+
+    Re-walks the trial dirs instead of carrying them through the rows: the rows keep counts, and a
+    flag section that printed only counts would leave no way to inspect the windows it claims.
+    """
+    print("\n== load-window flags, per trial (a flag does NOT invalidate)")
+    found = 0
+    for arm_dir, rows in ((arm_r, r_rows), (arm_j, j_rows)):
+        for task in tasks:
+            if not rows[task]["flagged"]:
+                continue
+            for d in trial_dirs(arm_dir.parent, arm_dir.name, task):
+                window = agent_window(d / DEBUG_LOG_REL)
+                if window is None or not overlaps(window, windows):
+                    continue
+                found += 1
+                hit = [w for w in windows if overlaps(window, [w])]
+                print(f"   {arm_dir.name}/{d.name}: agent window "
+                      f"{window[0].isoformat()} .. {window[1].isoformat()}"
+                      f"  hits {', '.join(f'{a.isoformat()}..{b.isoformat()}' for a, b in hit)}")
+    if not found:
+        print("   none")
+
+
+def ab_main(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """AB mode's whole run: read both arms, print the report, return an exit code."""
+    if not args.arm_r or not args.arm_j:
+        ap.error("AB mode needs BOTH --arm-r and --arm-j")
+    arm_r = Path(args.arm_r).expanduser()
+    arm_j = Path(args.arm_j).expanduser()
+    for flag, arm in (("--arm-r", arm_r), ("--arm-j", arm_j)):
+        if not arm.is_dir():
+            raise SystemExit(f"{flag}: no directory at {arm}")
+    inv_r = Path(args.invalid_r).expanduser() if args.invalid_r else arm_r / "INVALID-R.txt"
+    inv_j = Path(args.invalid_j).expanduser() if args.invalid_j else arm_j / "INVALID-J.txt"
+    windows = load_windows(Path(args.load_windows).expanduser()) if args.load_windows else []
+
+    tasks_r, tasks_j = arm_tasks(arm_r), arm_tasks(arm_j)
+    tasks = sorted(set(tasks_r) | set(tasks_j))
+    only_r = sorted(set(tasks_r) - set(tasks_j))
+    only_j = sorted(set(tasks_j) - set(tasks_r))
+    if not tasks:
+        raise SystemExit(f"no trial dirs under {arm_r} or {arm_j}")
+
+    print(f"AB: R={arm_r}")
+    print(f"    J={arm_j}")
+    print(f"tasks: {len(tasks)} (union of both arms; {len(only_r)} only in R, "
+          f"{len(only_j)} only in J)")
+    print(f"bootstrap: seed={args.seed}, {args.bootstrap} resamples")
+    print(f"invalid lists: R={inv_r} J={inv_j}")
+    print(f"load windows: {args.load_windows or '-'} ({len(windows)} intervals)")
+
+    r_rows = ab_arm_rows(arm_r, tasks, invalid_list(inv_r), windows)
+    j_rows = ab_arm_rows(arm_j, tasks, invalid_list(inv_j), windows)
+
+    print_ab_arm("R reference", r_rows, tasks)
+    print_ab_arm("J treatment", j_rows, tasks)
+    print_ab_pair("pass", "PRIMARY: task pass, 1/0 per trial over valid repeats", r_rows, j_rows,
+                  tasks, only_r, only_j, args.seed, args.bootstrap)
+    print_ab_pair("tests", "SECONDARY: fraction of the trial's tests passed", r_rows, j_rows,
+                  tasks, only_r, only_j, args.seed, args.bootstrap)
+    print_ab_flags(r_rows, j_rows, tasks, arm_r, arm_j, windows)
+
+    if args.json:
+        out = {
+            label: {"tasks": rows, "summary": ab_arm_summary(rows, tasks)}
+            for label, rows in (("R", r_rows), ("J", j_rows))
+        }
+        Path(args.json).expanduser().write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+        print(f"\nwrote {args.json}")
+
+    print("\nThis is the pair's arithmetic, not a verdict. Whether the treatment helps is read "
+          "against the pre-registration, not here.")
+    return 0
+
+
 #: The selftest's marker for "the frame carries no `usage` key at all". Distinct from `None`,
 #: which writes the #657 `null` sentinel -- the two absences are different bytes on the wire and
 #: the reader must treat both as unreported, so the selftest has to be able to produce both.
 _NO_USAGE = object()
 
+#: The selftest's marker for "no `verifier/ctrf.json` was written". `None` cannot carry it, because
+#: an empty status list is itself a meaningful ctrf -- a verifier report of zero tests.
+_NO_CTRF = object()
+
 
 def _write_trial(root: Path, job: str, task: str, attempt: int, *, valid: bool, passed: bool,
                  steers: int = 0, armed: bool = False, duration_ms: int | None = None,
-                 input_tokens=_NO_USAGE) -> None:
+                 input_tokens=_NO_USAGE, with_reward: bool = True, ctrf=_NO_CTRF,
+                 debug: str | None = None) -> Path:
     """Lay down one trial in harbor's shape, for the selftest only.
 
     `armed` decides whether the frame carries `reasoning_directives` -- which is exactly the
@@ -746,13 +1228,18 @@ def _write_trial(root: Path, job: str, task: str, attempt: int, *, valid: bool, 
     way the older call sites write it is an UNREPORTED trial -- the shape a stream that stopped
     before its result frame leaves behind. `input_tokens=None` writes the #657 `null` sentinel
     under a present `usage` object; an int writes a real measurement.
+
+    `with_reward` false writes a result with `reward_valid` true and NO `verifier_result`, the shape
+    a verifier that scored nothing leaves. `ctrf` is a status list written to `verifier/ctrf.json`
+    (`[]` is a report of zero tests, which is different from `_NO_CTRF`'s absent file), and `debug`
+    is written verbatim to `agent/jack-debug.log`. The trial dir is returned so a caller can edit
+    the result again.
     """
     d = root / job / f"{task}__{attempt}"
     (d / "agent").mkdir(parents=True, exist_ok=True)
-    result = {
-        "reward_valid": valid,
-        "verifier_result": {"rewards": {"reward": 1.0 if passed else 0.0}},
-    }
+    result = {"reward_valid": valid}
+    if with_reward:
+        result["verifier_result"] = {"rewards": {"reward": 1.0 if passed else 0.0}}
     (d / "result.json").write_text(json.dumps(result), encoding="utf-8")
     frame = {"type": "result", "companion_steer": {"steers": steers, "interrupts": 0}}
     if duration_ms is not None:
@@ -765,6 +1252,13 @@ def _write_trial(root: Path, job: str, task: str, attempt: int, *, valid: bool, 
             "asked": 4, "applied": 2, "not_relevant": 1, "malformed": 1, "mapped": 1,
         }
     (d / "agent" / "jack.txt").write_text(json.dumps(frame) + "\n", encoding="utf-8")
+    if ctrf is not _NO_CTRF:
+        (d / "verifier").mkdir(parents=True, exist_ok=True)
+        (d / "verifier" / "ctrf.json").write_text(
+            json.dumps({"results": {"tests": [{"status": s} for s in ctrf]}}), encoding="utf-8")
+    if debug is not None:
+        (d / "agent" / "jack-debug.log").write_text(debug, encoding="utf-8")
+    return d
 
 
 def _selftest() -> int:
@@ -1002,6 +1496,170 @@ def _selftest() -> int:
     off592 = deliverable_check_rows(root, "592", "off", ["reentry", "noddy", "quiet"])
     eq("592 OFF: nothing measured at all", off592["trials"], 0)
 
+    # ---- AB mode: two arms, both metrics, the pinned validity rule --------------------------
+    # The arms are two real job dirs with `<task>__<id>` trial dirs under them, because that is
+    # what the CLI takes. Each task below is one case, and the expected numbers are written out
+    # in the comments so the assertions test arithmetic rather than echo the code.
+    ab_dir = root / "ab"
+    arm_r, arm_j = ab_dir / "bench-815-r", ab_dir / "bench-815-j"
+    def _sink(entries: list[tuple[str, str]]) -> str:
+        return "".join(f"{ts} [DEBUG] [#{i}] {msg}\n" for i, (ts, msg) in enumerate(entries, 1))
+    ALIVE = _sink([("2026-12-05T22:40:00.000Z", "[hunch] judge counters: calls=4 verdicts=3")])
+    DEAD = _sink([("2026-12-05T22:40:00.000Z",
+                   "[hunch] STARTUP SMOKE FAILED: judge UNAVAILABLE -- no answer")])
+    dead_z = _sink([("2026-12-05T22:40:00.000Z", "[hunch] judge counters: calls=5 verdicts=0")])
+    in_win = _sink([("2026-12-05T22:40:00.000Z",
+                     "tool-call name=Bash call_id=c1 outcome=ok duration_ms=60000 agent=main x")])
+    out_win = _sink([("2026-12-05T23:10:00.000Z",
+                      "tool-call name=Bash call_id=c1 outcome=ok duration_ms=60000 agent=main x")])
+    # A judge deliberately left OFF writes no `[hunch]` line at all. That is a CONFIGURATION and
+    # must stay valid -- collapsing it into `judge_unavailable` would blame the arm for a switch the
+    # operator turned off, and #815 is exactly about not mistaking "no judge" for "dead judge".
+    offjudge = _sink([("2026-12-05T22:40:00.000Z",
+                       "tool-call name=Bash call_id=c1 outcome=ok duration_ms=60000 agent=main x")])
+    # solved: both pass, ctrf 1/2 -> 2/2. deadj: J's judge never answered. quiet: no sink either
+    # side. noctrf / zerotests: the test metric is unreported. flagged / offwin: inside and
+    # outside the one load window. listed / noreward / badvalid: three ways to be written off.
+    _write_trial(ab_dir, arm_r.name, "solved", 1, valid=True, passed=True,
+                 ctrf=["passed", "failed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "solved", 1, valid=True, passed=True,
+                 ctrf=["passed", "passed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_r.name, "broke", 1, valid=True, passed=True,
+                 ctrf=["passed", "failed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "broke", 1, valid=True, passed=False,
+                 ctrf=["failed", "failed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_r.name, "fixed", 1, valid=True, passed=False,
+                 ctrf=["failed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "fixed", 1, valid=True, passed=True,
+                 ctrf=["passed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_r.name, "fixed2", 1, valid=True, passed=False,
+                 ctrf=["passed", "failed"], debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "fixed2", 1, valid=True, passed=True,
+                 ctrf=["passed"], debug=ALIVE)
+    for task in ("quiet", "noctrf", "zerotests", "flagged", "offwin", "listed"):
+        _write_trial(ab_dir, arm_r.name, task, 1, valid=True, passed=True)
+    _write_trial(ab_dir, arm_j.name, "quiet", 1, valid=True, passed=True)
+    _write_trial(ab_dir, arm_j.name, "noctrf", 1, valid=True, passed=True, debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "zerotests", 1, valid=True, passed=True, ctrf=[],
+                 debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "flagged", 1, valid=True, passed=True, ctrf=["passed", "passed"],
+                 debug=in_win)
+    _write_trial(ab_dir, arm_r.name, "offwin", 1, valid=True, passed=True, ctrf=["passed"],
+                 debug=out_win)
+    _write_trial(ab_dir, arm_j.name, "listed", 1, valid=True, passed=True, debug=ALIVE)
+    _write_trial(ab_dir, arm_r.name, "noreward", 1, valid=True, passed=True, with_reward=False)
+    _write_trial(ab_dir, arm_j.name, "noreward", 1, valid=True, passed=True, with_reward=False,
+                 debug=ALIVE)
+    _write_trial(ab_dir, arm_r.name, "badvalid", 1, valid=True, passed=True)
+    _write_trial(ab_dir, arm_j.name, "badvalid", 1, valid=False, passed=False, debug=ALIVE)
+    # deadj: the same passing trial on both sides, but J's judge is dead.
+    _write_trial(ab_dir, arm_r.name, "deadj", 1, valid=True, passed=True, debug=ALIVE)
+    _write_trial(ab_dir, arm_j.name, "deadj", 1, valid=True, passed=True, debug=DEAD)
+    _write_trial(ab_dir, arm_j.name, "deadz", 1, valid=True, passed=True, debug=dead_z)
+    _write_trial(ab_dir, arm_r.name, "offjudge", 1, valid=True, passed=True, debug=offjudge)
+    _write_trial(ab_dir, arm_j.name, "offjudge", 1, valid=True, passed=True, debug=offjudge)
+    # A task present only in R still appears; the pair has to drop it and count the drop.
+    _write_trial(ab_dir, arm_r.name, "onlyr", 1, valid=True, passed=True)
+    win_file = ab_dir / "loads.txt"
+    win_file.write_text("# serial build\n\n2026-12-05T22:39Z START\n"
+                        "2026-12-05T22:41Z STOP\n", encoding="utf-8")
+    windows = load_windows(win_file)
+    eq("windows: comments and blanks skipped, one interval kept", len(windows), 1)
+    stray = ab_dir / "stray.txt"
+    stray.write_text("2026-12-05T23:00Z STOP\n2026-12-05T23:30Z START\n", encoding="utf-8")
+    eq("windows: a stray STOP is skipped, an open START still closes", len(load_windows(stray)), 1)
+    eq("windows: a missing file is no windows", load_windows(ab_dir / "nope.txt"), [])
+    # The default invalid path is <arm>/INVALID-J.txt, and a missing one is an empty list.
+    (arm_j / "INVALID-J.txt").write_text("# broken harness\nlisted__1\n", encoding="utf-8")
+    listed_j = invalid_list(arm_j / "INVALID-J.txt")
+    eq("invalid list: comments skipped, the name kept", listed_j, {"listed__1"})
+    eq("invalid list: a missing file is empty", invalid_list(ab_dir / "INVALID-R.txt"), set())
+    r_tasks = arm_tasks(arm_r)
+    j_tasks = arm_tasks(arm_j)
+    tasks = sorted(set(r_tasks) | set(j_tasks))
+    eq("tasks are derived from both dirs", (len(set(r_tasks) - set(j_tasks)),
+                                           len(set(j_tasks) - set(r_tasks))), (2, 1))
+    r_rows = ab_arm_rows(arm_r, tasks, set(), windows)
+    j_rows = ab_arm_rows(arm_j, tasks, listed_j, windows)
+    # The metric and the reductions, exactly. `fixed` r=0 j=1, `broke` r=1 j=0.
+    eq("r: a passing repeat reads 1", r_rows["solved"]["pass"], 1.0)
+    eq("r: `fixed` never passed", r_rows["fixed"]["pass"], 0.0)
+    eq("t: a ctrf of 1 of 2 reads one half", r_rows["solved"]["tests"], 0.5)
+    eq("j: two of two reads one", j_rows["solved"]["tests"], 1.0)
+    eq("t: two bad tests read zero, and that is not unreported", j_rows["broke"]["tests"], 0.0)
+    # The validity rule, one reason at a time.
+    eq("listed: invalid and said why", j_rows["listed"]["reasons"], {"listed_invalid": 1})
+    eq("no reward: invalid even though reward_valid is true",
+       j_rows["noreward"]["reasons"], {"no_reward": 1})
+    eq("reward_valid false: invalid", j_rows["badvalid"]["reasons"], {"reward_valid_false": 1})
+    eq("judge dead on the smoke: invalid", j_rows["deadj"]["reasons"],
+       {"judge_unavailable": 1})
+    eq("judge dead on a zero verdict tally: invalid", j_rows["deadz"]["reasons"],
+       {"judge_unavailable": 1})
+    eq("judge alive: valid", j_rows["solved"]["reasons"], {})
+    eq("... but the queue's own `valid` is untouched by the AB rule",
+       read_trial(arm_j / "deadj__1")["valid"], True)
+    eq("no sink: valid with no reason, and counted as unjudgeable",
+       (j_rows["quiet"]["reasons"], j_rows["quiet"]["no_log"]), ({}, 1))
+    # A sink with a tool line and no judge line is an arm that turned the judge OFF: valid, read as
+    # `off`, and NOT counted in `no_log` (there was a sink to read).
+    eq("judge OFF: valid and not a reason", j_rows["offjudge"]["reasons"], {})
+    eq("judge OFF: read as the word, not as a missing sink",
+       j_rows["offjudge"]["judge"], "off")
+    eq("judge OFF: not counted in no_log", j_rows["offjudge"]["no_log"], 0)
+    # Two tasks read `off` in J: `offjudge` above, and `flagged` -- whose sink carries a tool line
+    # at the same stamp and no judge line. Deliberately NOT asserting 1 here, because the count
+    # being over more than the case under test is the real shape.
+    eq("judge OFF: summarised as a configuration", ab_arm_summary(j_rows, tasks)["judge_off"], 2)
+    eq("invalid trials are out of the metric", j_rows["deadj"]["pass"], None)
+    eq("... and counted", j_rows["deadj"]["invalid"], 1)
+    # Unreported is None, never 0, for both the file and the zero-test report.
+    eq("no ctrf is unreported", j_rows["noctrf"]["tests"], None)
+    eq("a ctrf of zero tests is unreported too", j_rows["zerotests"]["tests"], None)
+    eq("a ctrf of zero tests still has a valid trial", j_rows["zerotests"]["valid"], 1)
+    eq("no ctrf prints as the word", fmt_fraction(None), UNREPORTED)
+    # The flag: in the window yes, outside no, and the trial stays valid either way.
+    eq("a windowed trial is flagged", j_rows["flagged"]["flagged"], 1)
+    eq("... and is still in the numbers", j_rows["flagged"]["pass"], 1.0)
+    eq("an out-of-window trial is not flagged", r_rows["offwin"]["flagged"], 0)
+    # The arithmetic of the pair, computed by hand. Eight tasks survive the exclusions on the pass
+    # metric: `fixed` and `fixed2` improve, `broke` breaks, five tie -- so the mean is +1/8. Both
+    # sides being measured is not enough; a side that is INVALID is dropped even when a value could
+    # have been read, which is why `broke`'s neighbour `deadj` (J judge-dead) is absent.
+    diffs_pass = [j_rows[t]["pass"] - r_rows[t]["pass"] for t in tasks
+                  if r_rows[t]["pass"] is not None and j_rows[t]["pass"] is not None]
+    eq("pair: two tasks improve and one breaks, so the mean is +1/9",
+       (len(diffs_pass), statistics.fmean(diffs_pass)), (9, 1 / 9))
+    # The test metric has fewer still: four tasks carry two ctrf reports, summing +1.5 overall.
+    diffs_tests = [j_rows[t]["tests"] - r_rows[t]["tests"] for t in tasks
+                   if r_rows[t]["tests"] is not None and j_rows[t]["tests"] is not None]
+    eq("pair: the test metric means +3/8 over its 4 measured tasks",
+       (len(diffs_tests), statistics.fmean(diffs_tests)), (4, 3 / 8))
+    lo_p, hi_p = bootstrap_ci(diffs_pass, 200, 9)
+    eq("pair: the interval brackets the mean",
+       lo_p <= statistics.fmean(diffs_pass) <= hi_p, True)
+    eq("pair: the interval is the seed's, not the run's",
+       bootstrap_ci(diffs_pass, 200, 9), (lo_p, hi_p))
+    # Summaries carry the qualifiers, including the counts the pair has to exclude.
+    j_sum = ab_arm_summary(j_rows, tasks)
+    eq("summary: j invalid total counts every reason", j_sum["invalid"], 5)
+    eq("summary: the reasons are broken down", j_sum["reasons"]["judge_unavailable"], 2)
+    eq("summary: ctrf_tasks is below valid_tasks when a ctrf is missing",
+       j_sum["ctrf_tasks"] < j_sum["valid_tasks"], True)
+    eq("summary: an empty breakdown prints none", _fmt_reasons({}), "none")
+    # `flagged` and `offjudge` share the in-window stamp, so both are flagged and both stay counted.
+    eq("summary: a flagged arm says so", j_sum["flagged"], 2)
+    eq("summary: r's one invalid is the reward-less trial",
+       ab_arm_summary(r_rows, tasks)["reasons"], {"no_reward": 1})
+    # The report itself must run and name what it excluded.
+    import contextlib, io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print_ab_arm("J", j_rows, tasks)
+        print_ab_pair("pass", "t", r_rows, j_rows, tasks, ["onlyr"], [], 7, 50)
+    printed = buf.getvalue()
+    eq("report: an invalid arm prints its breakdown", "invalid trials 5" in printed, True)
+    eq("report: the pair counts the invalid drop", "dropped 5 invalid" in printed, True)
     # The bootstrap is a function of its seed alone.
     vals = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
     eq("bootstrap is deterministic for a seed", bootstrap_ci(vals, 500, 7),
@@ -1034,8 +1692,22 @@ def main() -> int:
     ap.add_argument("--bootstrap", type=int, default=BOOTSTRAP_N)
     ap.add_argument("--json", default=None,
                     help="also write {arm: {tasks: {task: {...}}, summary: {...}}} here")
+    # AB mode. The two job dirs are the whole comparison, so a set table and a task list are both
+    # derived rather than named.
+    ap.add_argument("--arm-r", default=None,
+                    help="AB mode: the REFERENCE harbor job dir (with <task>__<id>/ trials)")
+    ap.add_argument("--arm-j", default=None,
+                    help="AB mode: the TREATMENT harbor job dir (with <task>__<id>/ trials)")
+    ap.add_argument("--invalid-r", default=None,
+                    help="invalid trial names for R (default: <arm-r>/INVALID-R.txt)")
+    ap.add_argument("--invalid-j", default=None,
+                    help="invalid trial names for J (default: <arm-j>/INVALID-J.txt)")
+    ap.add_argument("--load-windows", default=None,
+                    help="START/STOP intervals of shared-host work, to FLAG (not invalidate)")
     args = ap.parse_args()
 
+    if args.arm_r or args.arm_j:
+        return ab_main(ap, args)
     if args.self_test:
         return _selftest()
     if not args.set_name:

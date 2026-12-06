@@ -121,6 +121,39 @@ else
 fi
 
 echo
+echo "== the A/B scorer on clean-room fixtures: both metrics, the reasons, the flag"
+# #815's AB mode scores two job dirs and prints two metrics. This proves the arithmetic that mode
+# exists to do, on synthetic harbor-shaped trials a reader can check by hand: the pass mean, the
+# test fraction, the four invalidity reasons (out of both metrics AND out of the pairs, counted per
+# arm by reason), the never-zero rule for ctrf, and a load flag that flags without excluding.
+# `run.sh` reads its expectations OUT of EXPECTED.md, so the numbers it asserts are the ones the
+# doc derives rather than a second copy of them.
+if bash fixtures/ab815/run.sh >/dev/null; then
+  ok "AB fixtures score exactly as EXPECTED.md derives"
+else
+  fail "AB fixtures do not score as derived (run: bash fixtures/ab815/run.sh)"
+fi
+
+echo
+echo "== negative control: the fixture runner must be able to FAIL"
+# The step above is decoration if run.sh can only exit 0. This corrupts one DERIVED value in a
+# temporary copy of EXPECTED.md and requires the same runner, pointed at the copy, to go red --
+# and to go red on THAT value, not from an unrelated crash, so a runner that failed everything
+# would not satisfy it either.
+negdir="$(mktemp -d)"
+sed 's/| R | 0.769 |/| R | 0.700 |/' fixtures/ab815/EXPECTED.md > "$negdir/EXPECTED.md"
+if cmp -s fixtures/ab815/EXPECTED.md "$negdir/EXPECTED.md"; then
+  fail "the corruption changed nothing (EXPECTED.md has no '| R | 0.727 |' row)"
+elif EXPECTED="$negdir/EXPECTED.md" bash fixtures/ab815/run.sh >"$negdir/out.txt" 2>&1; then
+  fail "the AB fixture runner ACCEPTED a corrupted expectation"
+elif ! grep -q "R pass rate: got '0.769', EXPECTED.md says '0.700'" "$negdir/out.txt"; then
+  fail "the runner went red but not on the corrupted value (see $negdir/out.txt)"
+else
+  ok "a corrupted expectation turns the fixture runner red, on that value"
+fi
+rm -rf "$negdir"
+
+echo
 echo "== task order: the queue reads the hold-out list, in order, with no duplicates"
 tasks_list="$here/../../../bench/tbench2-holdout/tasks.txt"
 if [ ! -f "$tasks_list" ]; then
