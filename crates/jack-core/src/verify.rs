@@ -177,6 +177,19 @@ pub struct VerificationSettings {
     /// same judge payload, the same verdict. That is a test, not a claim — see
     /// `stop_gate_relay_off_is_byte_identical`.
     pub stop_gate_relay: bool,
+    /// **#814: a derived goal is judged by the KIND of claim it makes.**
+    /// `JACK_VERIFY_GOAL_KINDS`, **OFF by default**.
+    ///
+    /// With it on, [`goal_kind`] classifies each criterion by code and the matching rule applies: an
+    /// **event** ("the file was read") closes on the call that performed it and is never refused for
+    /// being stale, because nothing after a read un-reads it; a **communicative** goal ("reply
+    /// READY") closes on a reply carrying what it demands, because the reply is the artifact §4 was
+    /// asking for; and a **state** or **engineering** goal keeps the strict rule unchanged, so the
+    /// relaxation cannot become a way to pass by saying so.
+    ///
+    /// Off is byte-identical to the pre-#814 verdict — the strict rules for every criterion — and
+    /// that is a test (`goal_kinds_off_is_byte_identical`), not a claim.
+    pub goal_kinds: bool,
     /// **#680 lever 2 (1): an evidence-free refusal is a no-op.** `JACK_VERIFY_REFUSAL_EVIDENCE`,
     /// **OFF by default**.
     ///
@@ -233,6 +246,7 @@ impl Default for VerificationSettings {
             done_check: false,
             max_refusals: DEFAULT_MAX_REFUSALS,
             stop_gate_relay: false,
+            goal_kinds: false,
             refusal_evidence: false,
             skip_verified: false,
             maintenance_paths: Vec::new(),
@@ -300,6 +314,12 @@ impl VerificationSettings {
         // A/B can flip one variable and be sure the other path was the shipped one.
         if let Some(relay) = get("JACK_VERIFY_STOP_GATE_RELAY") {
             settings.stop_gate_relay = truthy(&relay);
+        }
+        // #814: per-kind goal judgement. The relay fix's rule — unset is OFF, so only an explicit
+        // truthy spelling arms it and the A/B flips one variable with the shipped verdict as the
+        // other arm.
+        if let Some(kinds) = get("JACK_VERIFY_GOAL_KINDS") {
+            settings.goal_kinds = truthy(&kinds);
         }
         // #680 lever 2 (1): the evidence requirement on a refusal. Same rule as the relay fix and
         // the done-check: unset is OFF, so the shipped refusal path is the one the A/B measures
@@ -2034,7 +2054,17 @@ pub fn decisive_check_passed(task: &TaskStatement, calls: &[ToolCall]) -> Option
 /// after the first read as [`Unverified::Missing`].
 #[must_use]
 pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
-    check_citations_inner(criteria, calls, None)
+    check_citations_inner(criteria, calls, None, false)
+}
+
+/// **#814**: [`check_citations`] with the goal kinds armed, so an **event** criterion is not refused
+/// for being stale. The switch OFF keeps [`check_citations`], which is today's verdict byte for byte.
+#[must_use]
+pub fn check_citations_kinded(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+) -> Vec<Unverified> {
+    check_citations_inner(criteria, calls, None, true)
 }
 
 /// **#661 (B)** [`check_citations`] with the **reply text** in hand, so a criterion whose subject
@@ -2048,13 +2078,24 @@ pub fn check_citations_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    check_citations_inner(criteria, calls, Some(reply))
+    check_citations_inner(criteria, calls, Some(reply), false)
+}
+
+/// **#814**: [`check_citations_against_reply`] with the goal kinds armed.
+#[must_use]
+pub fn check_citations_against_reply_kinded(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    check_citations_inner(criteria, calls, Some(reply), true)
 }
 
 fn check_citations_inner(
     criteria: &[DerivedCriterion],
     calls: &[ToolCall],
     reply: Option<&str>,
+    kinds: bool,
 ) -> Vec<Unverified> {
     // The boundary, computed once: the id of the run's last state-changing call. `rposition` finds
     // it in the slice, and the call's own stamped id is the boundary — so a caller that hands in a
@@ -2114,7 +2155,12 @@ fn check_citations_inner(
                 text: criterion.text.clone(),
                 id,
             });
-        } else if last_change.is_some_and(|boundary| id < boundary) {
+        } else if last_change.is_some_and(|boundary| id < boundary)
+            // #814: an EVENT is not invalidated by what came after it. "The file was read" stays
+            // true after the run writes the file, so its citation is not stale; a STATE or
+            // ENGINEERING claim still is, because a later write really can invalidate those.
+            && !(kinds && goal_kind(&criterion.text) == GoalKind::Event)
+        {
             unverified.push(Unverified::Stale {
                 text: criterion.text.clone(),
                 id,
@@ -2197,6 +2243,148 @@ pub fn is_reply_form(text: &str) -> bool {
         && REPLY_FORMS.iter().any(|needle| lower.contains(needle))
 }
 
+// --- #814: a goal is judged by the KIND of claim it makes ------------------------------------
+//
+// The defect. On 0.2.2553 with #803 in, every BB84 lane still ended its trivial turns on the budget
+// footer. The brief is "read your resume file, reply fleet-report READY" and the deriver wrote its
+// two halves back as goals:
+//
+//   "The lane resume file has been read"  -- refused as Stale (the run wrote afterwards)
+//   "A fleet-report READY has been sent"  -- refused as NotEvidence (a model assertion)
+//
+// Both derived goals are positive, and both are refused by a rule that cannot answer the kind of
+// claim they are. Freshness asks "may something later have invalidated this?" -- a fair question
+// for a *state* ("the file contains X") and a meaningless one for an *event* ("the file was read"):
+// nothing after the read un-reads it, so the reading is over the moment it happens. And section 4's
+// bar refuses a model assertion because a model's say-so is not a measurement -- true of the
+// workspace, but for a *communicative* goal the reply IS the deliverable, and it is an artifact the
+// gate can read.
+//
+// The kinds exist so each goal meets the rule that fits it, without weakening the strict rule for
+// the goals it was written for. Classification is **by code**, from the criterion's own words,
+// because it has to hold on the shipped path rather than on a deriver's goodwill.
+//
+// The direction of error is the gate's standing one -- never block on doubt. A misclassification
+// costs a missed catch; no kind below can add a refusal.
+
+/// What kind of claim a derived goal makes, and so which evidence rule can close it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalKind {
+    /// **The run did a thing, once** -- "the resume file has been read". The call that performed the
+    /// action is exactly the evidence the goal asks for, and **staleness does not apply**: a later
+    /// write may invalidate what a read showed, but it cannot un-read the file.
+    Event,
+    /// **The reply carries it** -- "reply READY", "a report has been sent". The turn's own final
+    /// message is the deliverable, so the goal closes on a reply containing what it demands, and
+    /// section 4's model-assertion bar does not refuse it: the reply is the artifact, not a claim
+    /// about one.
+    Communicative,
+    /// **The workspace is in a state** -- "the file contains X", "port 8080 serves the page". The
+    /// strict rule is right here: a later write really can invalidate the citation.
+    State,
+    /// **An end-state that must be measured** -- "the tests pass", "the build is green". Strict: an
+    /// uncited one is refused, because a real check exists to run and the run can run it.
+    Engineering,
+}
+
+/// The phrases that make a goal an **event**: a one-shot action the run performed.
+///
+/// Perfect-tense forms are listed because a deriver writes what happened ("has been read"), not the
+/// verb ("read"). Kept narrow -- every entry names an action whose completion is itself the
+/// end-state.
+const EVENT_MARKERS: &[&str] = &[
+    "has been read",
+    "was read",
+    "have been read",
+    "were read",
+    "has been fetched",
+    "was fetched",
+    "has been listed",
+    "was listed",
+    "has been opened",
+    "was opened",
+    "has been run",
+    "was run",
+];
+
+/// The phrases that make a goal **communicative**: the deliverable is the reply itself.
+///
+/// The report/reply vocabulary of a fleet lane is here ("report", "sent", "replied") alongside the
+/// reply-subject words, because a deriver writes "a report has been sent" rather than naming the
+/// reply as its subject.
+const COMMUNICATIVE_MARKERS: &[&str] = &[
+    "reply",
+    "replied",
+    "report",
+    "message",
+    "told",
+    "sent",
+    "stated",
+    "final answer",
+    "must say",
+    "must read",
+    "read back",
+];
+
+/// The end-states that only a **measurement** can close, and that therefore keep section 4's strict
+/// rule.
+///
+/// Checked **before** [`EVENT_MARKERS`] on purpose: "the tests were run" is an engineering end-state
+/// even though it reads like an event, and its whole point is the result, not the invocation.
+const ENGINEERING_MARKERS: &[&str] = &[
+    "test",
+    "build",
+    "compile",
+    "compiles",
+    "lint",
+    "clippy",
+    "fmt",
+    "ci",
+    "coverage",
+    "exit code",
+    "deploy",
+    "migration",
+    "benchmark",
+];
+
+/// **#814: what kind of claim is this goal?**
+///
+/// The order is the design and each step is load-bearing:
+///
+/// 1. **reply-form first** ([`is_reply_form`]) -- a criterion that both names the reply and mentions
+///    tests ("the reply must say the tests pass") is about the reply; the reply wins.
+/// 2. **engineering** -- before events, so "the tests were run" stays strict: its end-state is the
+///    result, which only a measurement supplies.
+/// 3. **communicative** -- a reply-carrying goal in its general form.
+/// 4. **event** -- a one-shot action.
+/// 5. **state** -- the default, judged by the unchanged rules.
+///
+/// [`GoalKind::State`] being the fallback is what makes this safe to ship: a goal it cannot classify
+/// is graded exactly as before #814, so the classifier can only ever relax the goals it recognises.
+#[must_use]
+pub fn goal_kind(text: &str) -> GoalKind {
+    let lower = text.to_ascii_lowercase();
+    if is_reply_form(&lower) {
+        return GoalKind::Communicative;
+    }
+    if ENGINEERING_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return GoalKind::Engineering;
+    }
+    if COMMUNICATIVE_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return GoalKind::Communicative;
+    }
+    if EVENT_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        return GoalKind::Event;
+    }
+    GoalKind::State
+}
+
 /// **#661 (B): does `reply` meet a reply-form criterion — and if not, what is missing?**
 ///
 /// `Some(detail)` is a real, checkable shortfall: the criterion names a literal the reply does not
@@ -2270,7 +2458,18 @@ fn demanded_literal(text: &str) -> Option<String> {
             }
         }
     }
-    None
+    // #814: the deriver's own way of naming a demanded token, without quoting it — an all-caps
+    // word. That is how the fleet lanes write theirs ("a fleet-report READY has been sent"), so
+    // without this the communicative arm would be inert on exactly the goals it was written for.
+    // An acronym in an ordinary criterion ("served over HTTPS") is the same demand, so the rule
+    // costs nothing where it is not the intent.
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .find(|word| {
+            word.len() >= 2
+                && word.chars().any(|c| c.is_ascii_uppercase())
+                && !word.chars().any(|c| c.is_ascii_lowercase())
+        })
+        .map(str::to_string)
 }
 
 // --- #609 §4: `prove_goal` — the evidence gate, COMPOSED onto the #600 done-check --------------
@@ -2309,7 +2508,14 @@ fn demanded_literal(text: &str) -> Option<String> {
 /// unchanged, and a criterion that did cite an id is still checked by (2) as before.
 #[must_use]
 pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, None)
+    prove_goal_inner(criteria, calls, None, false)
+}
+
+/// **#814**: [`prove_goal`] with the goal kinds armed. The switch OFF keeps [`prove_goal`], which is
+/// the shipped verdict byte for byte.
+#[must_use]
+pub fn prove_goal_kinded(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, None, true)
 }
 
 /// **#661 (B)**: [`prove_goal`] with the reply text, so a reply-form criterion is settled by the
@@ -2320,19 +2526,33 @@ pub fn prove_goal_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, Some(reply))
+    prove_goal_inner(criteria, calls, Some(reply), false)
+}
+
+/// **#814**: [`prove_goal_against_reply`] with the goal kinds armed — the shape the loop arms when
+/// both #661 (B) and #814 are on.
+#[must_use]
+pub fn prove_goal_against_reply_kinded(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, Some(reply), true)
 }
 
 fn prove_goal_inner(
     criteria: &[DerivedCriterion],
     calls: &[ToolCall],
     reply: Option<&str>,
+    kinds: bool,
 ) -> Vec<Unverified> {
     // (1) #600's rules, verbatim — one implementation, called not copied. #661 (B) hands the reply
     // in, which diverts only the criteria whose subject is the reply's own form.
-    let mut unverified = match reply {
-        Some(reply) => check_citations_against_reply(criteria, calls, reply),
-        None => check_citations(criteria, calls),
+    let mut unverified = match (reply, kinds) {
+        (Some(reply), true) => check_citations_against_reply_kinded(criteria, calls, reply),
+        (Some(reply), false) => check_citations_against_reply(criteria, calls, reply),
+        (None, true) => check_citations_kinded(criteria, calls),
+        (None, false) => check_citations(criteria, calls),
     };
     // (2) §4's evidence bar, only for the criteria #600 did not already refuse. Re-refusing them
     // would report two reasons for one defect and make the steer longer than it needs to be.
@@ -2341,17 +2561,51 @@ fn prove_goal_inner(
     // to identify an item, and the pair `check_citations` copies straight off the criterion. If two
     // criteria are identical in both, they are the same claim and refusing both is correct anyway.
     for criterion in criteria {
+        let kind = kinds.then(|| goal_kind(&criterion.text));
+        // #814: a COMMUNICATIVE goal is settled by the REPLY and by nothing else, so it does not
+        // go through (1) at all — whatever that pass said about its citation is superseded here.
+        // This is what the defect needs: for a reply goal the reply IS the artifact, so section
+        // 4's model-assertion bar and #600's citation rules are both the wrong question, and the
+        // deriver usually cites nothing at all for one, which (1) refuses as `NoEvidence`.
+        //
+        // A reply that does NOT carry the demanded literal is still refused, and that half is what
+        // keeps this from being a free pass. As in `reply_form_gap`, a communicative goal whose
+        // literal cannot be extracted is satisfied rather than refused: never block on doubt.
+        //
+        // Without a reply in hand (the `prove_goal`/`prove_goal_in` seam) it falls through to (1)
+        // and keeps the shipped answer rather than passing on a guess.
+        if kind == Some(GoalKind::Communicative) && reply.is_some() {
+            unverified.retain(|item| item.text() != criterion.text);
+            if let Some(needle) = demanded_literal(&criterion.text) {
+                let carries = reply.is_some_and(|reply| {
+                    reply.to_ascii_lowercase().contains(&needle.to_lowercase())
+                });
+                if !carries {
+                    unverified.push(Unverified::NotEvidence {
+                        text: criterion.text.clone(),
+                        id: criterion.evidence.unwrap_or_default(),
+                        detail: format!(
+                            "it is a claim about the reply, and the final reply does not contain \
+                             `{needle}`"
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
         let refused = unverified
             .iter()
             .any(|item| item.text() == criterion.text && item.id() == criterion.evidence);
         if refused {
             continue;
         }
+        // The claim and its citation name the same call, or nothing downstream can be checked.
+        // Placed before the event arm, which waives section 4's BAR but not this identity — a goal
+        // whose claim and citation disagree is unreadable whatever kind it is.
         let Some(claim) = &criterion.claim else {
+            // No classified claim: (1) alone judges it, the pre-#609 shape.
             continue;
         };
-        // The claim and the citation must be the same call: a claim naming one call while citing
-        // another is not machine-checkable, so it is refused rather than guessed at.
         if criterion.evidence != Some(claim.id()) {
             unverified.push(Unverified::NotEvidence {
                 text: criterion.text.clone(),
@@ -2363,6 +2617,14 @@ fn prove_goal_inner(
                     criterion.evidence
                 ),
             });
+            continue;
+        }
+        // #814: an EVENT that survived (1) is settled. The citation is real, successful, exempt
+        // from staleness, and identity-checked, and the call that performed the action is exactly
+        // the evidence the goal asked for — section 4's bar asks a different question ("did it
+        // work?" rather than "did it happen?"), so it is waived for this kind only. Reached only
+        // when (1) already passed, so an uncited or failed event is still refused.
+        if kind == Some(GoalKind::Event) {
             continue;
         }
         if let Some(detail) = claim.disqualification() {
@@ -2423,7 +2685,17 @@ pub fn prove_goal_in(
     task: &TaskStatement,
     calls: &[ToolCall],
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, None)
+    prove_goal_in_inner(criteria, task, calls, None, false)
+}
+
+/// **#814**: [`prove_goal_in`] with the goal kinds armed.
+#[must_use]
+pub fn prove_goal_in_kinded(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, None, true)
 }
 
 /// **#661 (B)**: [`prove_goal_in`] with the reply text, so a reply-form criterion is settled by the
@@ -2436,7 +2708,20 @@ pub fn prove_goal_in_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, Some(reply))
+    prove_goal_in_inner(criteria, task, calls, Some(reply), false)
+}
+
+/// **#814 — the shipped #814 entry point**: [`prove_goal_in_against_reply`] with the goal kinds
+/// armed. The reply is always in hand on this path because a communicative goal is precisely one the
+/// gate settles against the reply.
+#[must_use]
+pub fn prove_goal_in_kinded_against_reply(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, Some(reply), true)
 }
 
 fn prove_goal_in_inner(
@@ -2444,10 +2729,13 @@ fn prove_goal_in_inner(
     task: &TaskStatement,
     calls: &[ToolCall],
     reply: Option<&str>,
+    kinds: bool,
 ) -> Vec<Unverified> {
-    let mut unverified = match reply {
-        Some(reply) => prove_goal_against_reply(criteria, calls, reply),
-        None => prove_goal(criteria, calls),
+    let mut unverified = match (reply, kinds) {
+        (Some(reply), true) => prove_goal_against_reply_kinded(criteria, calls, reply),
+        (Some(reply), false) => prove_goal_against_reply(criteria, calls, reply),
+        (None, true) => prove_goal_kinded(criteria, calls),
+        (None, false) => prove_goal(criteria, calls),
     };
     for criterion in criteria {
         // Already refused on its citation: one reason per defect, as in `prove_goal`.
@@ -6594,6 +6882,356 @@ mod tests {
             VerificationSettings::install_default(),
             "with the skip off, the resolved settings ARE the shipped ones"
         );
+    }
+
+    // --- #814: a goal is judged by the KIND of claim it makes --------------------------------
+
+    #[test]
+    fn goal_kinds_are_classified_by_the_claim_not_by_the_word() {
+        // The lane's own two halves, and the exact cost of getting them wrong. Both are the goals
+        // the issue reported; both must land on their own kind.
+        assert_eq!(
+            goal_kind("The lane resume file has been read"),
+            GoalKind::Event
+        );
+        assert_eq!(
+            goal_kind("A fleet-report READY has been sent"),
+            GoalKind::Communicative
+        );
+        // A reply goal in the deriver's other phrasing, which is the reply-form route.
+        assert_eq!(goal_kind(REPLY_SHAPED), GoalKind::Communicative);
+        // `report` and `message` are the deriver's own report vocabulary, not only the reply's.
+        assert_eq!(
+            goal_kind("A report of the findings has been sent"),
+            GoalKind::Communicative
+        );
+        assert_eq!(
+            goal_kind("the commit message says why"),
+            GoalKind::Communicative
+        );
+        // The strict kinds, which must not be caught by the relaxations.
+        assert_eq!(goal_kind("the tests pass"), GoalKind::Engineering);
+        assert_eq!(goal_kind("clippy is clean"), GoalKind::Engineering);
+        // ENGINEERING is checked BEFORE EVENT on purpose: "the tests were run" reads like an event
+        // but its end-state is the result, which only a measurement supplies.
+        assert_eq!(goal_kind("the tests were run"), GoalKind::Engineering);
+        assert_eq!(goal_kind("the build is green"), GoalKind::Engineering);
+        // And the default, which is graded exactly as before #814.
+        assert_eq!(
+            goal_kind("the file contains a version line"),
+            GoalKind::State
+        );
+    }
+
+    #[test]
+    fn goal_kinds_off_is_byte_identical() {
+        // (1) The OFF value, by the relay fix's rule: unset is OFF, so the shipped verdict is the
+        // arm the A/B measures against.
+        assert!(!VerificationSettings::default().goal_kinds);
+        assert!(!VerificationSettings::install_default().goal_kinds);
+        assert!(!VerificationSettings::from_get(|_| None).goal_kinds);
+        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_GOAL_KINDS" => Some(off.to_string()),
+                _ => None,
+            });
+            assert!(!settings.goal_kinds, "{off:?} must leave the kinds off");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_GOAL_KINDS" => Some(on.to_string()),
+                _ => None,
+            });
+            assert!(settings.goal_kinds, "{on:?} must arm the kinds");
+        }
+        // (2) Arming it disturbs nothing else — one variable for the A/B, not several.
+        let armed = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_GOAL_KINDS" => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            VerificationSettings {
+                goal_kinds: false,
+                ..armed
+            },
+            VerificationSettings::install_default(),
+            "with the kinds off, the resolved settings ARE the shipped ones"
+        );
+
+        // (3) The verdict. An event citation that the run has since written past, and a
+        // communicative claim classified as a model assertion — refused by the shipped path, and
+        // both byte-identical to it while the switch is off.
+        let calls = read_then_wrote();
+        let criteria = [
+            citing("the resume file has been read", Some(0)),
+            DerivedCriterion::claiming(
+                "A fleet-report READY has been sent",
+                Evidence::Observation {
+                    what: "the reply text".into(),
+                    id: 1,
+                    confidence: EvidenceConfidence::Inferred,
+                    source: EvidenceSource::ModelAssertion,
+                    measured: None,
+                },
+            ),
+        ];
+        let shipped = vec![
+            Unverified::Stale {
+                text: "the resume file has been read".to_string(),
+                id: 0,
+            },
+            Unverified::NotEvidence {
+                text: "A fleet-report READY has been sent".to_string(),
+                id: 1,
+                detail:
+                    "the observation cited cannot close the goal: its source is the model's own \
+                         assertion (ModelAssertion), and a model assertion is never evidence of a \
+                         measured result"
+                        .to_string(),
+            },
+        ];
+        assert_eq!(
+            prove_goal_against_reply(&criteria, &calls, "fleet-report READY"),
+            shipped,
+            "off, the reply and the kind of claim are never consulted at all"
+        );
+        assert_eq!(
+            prove_goal_against_reply(&criteria, &calls, ""),
+            shipped,
+            "off, a reply that would satisfy it changes nothing"
+        );
+        assert_eq!(
+            prove_goal(&criteria, &calls),
+            shipped,
+            "off, the entry point without a reply agrees"
+        );
+
+        // (4) Armed, both halves are met — and by DIFFERENT rules, which is the whole fix.
+        assert_eq!(
+            prove_goal_against_reply_kinded(&criteria, &calls, "fleet-report READY"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn an_event_citation_is_not_stale_but_a_state_one_still_is() {
+        // The issue's first bullet, at the level of the rule: a read, and a write after it.
+        let calls = read_then_wrote();
+        let event = [citing("the resume file has been read", Some(0))];
+        let state = [citing("the config file contains `Port 22`", Some(0))];
+        let stale_event = vec![Unverified::Stale {
+            text: "the resume file has been read".to_string(),
+            id: 0,
+        }];
+        let stale_state = vec![Unverified::Stale {
+            text: "the config file contains `Port 22`".to_string(),
+            id: 0,
+        }];
+
+        // Off: both are stale, exactly as #600 said.
+        assert_eq!(prove_goal(&event, &calls), stale_event);
+        assert_eq!(prove_goal(&state, &calls), stale_state);
+        // Armed: the event closes, the state does not. A later write really can invalidate what a
+        // read showed; it cannot un-read the file.
+        assert_eq!(prove_goal_kinded(&event, &calls), Vec::new());
+        assert_eq!(prove_goal_kinded(&state, &calls), stale_state);
+    }
+
+    #[test]
+    fn a_communicative_goal_is_refused_when_the_reply_does_not_carry_it() {
+        // The half that stops "phrase the goal so it classifies communicative" from being a free
+        // pass: the reply has to actually carry the demanded literal.
+        let calls = read_then_wrote();
+        let criteria = [DerivedCriterion::claiming(
+            "A fleet-report READY has been sent",
+            Evidence::Observation {
+                what: "the reply text".into(),
+                id: 1,
+                confidence: EvidenceConfidence::Inferred,
+                source: EvidenceSource::ModelAssertion,
+                measured: None,
+            },
+        )];
+        let refused = prove_goal_against_reply_kinded(&criteria, &calls, "watched, nothing else");
+        assert_eq!(
+            refused.len(),
+            1,
+            "wrong reply is still refused: {refused:?}"
+        );
+        assert!(
+            matches!(&refused[0], Unverified::NotEvidence { text, detail, .. }
+                if text == "A fleet-report READY has been sent" && detail.contains("READY")),
+            "the refusal names the missing literal: {refused:?}"
+        );
+        assert_eq!(
+            prove_goal_against_reply_kinded(&criteria, &calls, "fleet-report READY"),
+            Vec::new(),
+            "and the right reply closes it"
+        );
+    }
+
+    #[test]
+    fn a_communicative_goal_with_no_extractable_literal_never_refuses() {
+        // Never block on doubt, as everywhere else in this file: a goal that classifies
+        // communicative but demands no literal the reply can be compared against is satisfied.
+        // Cited, so the citation check passes and only the literal's absence is under test.
+        let criteria = [citing("A report has been sent upstream", Some(1))];
+        assert_eq!(
+            prove_goal_against_reply_kinded(&criteria, &read_then_wrote(), "anything at all"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn the_bb84_brief_closes_and_the_footer_does_not_fire() {
+        // The reported turn, criterion for criterion, from #814's own log: the brief is "read your
+        // resume file, reply fleet-report READY" and the deriver wrote its two halves back as
+        // goals. Both are positive; each is refused by a rule that cannot answer its kind. The
+        // reply goal cites the lane's own write and is declared a `model_assertion`, which section
+        // 4 refuses by name — which is why the communicative arm had to supersede the citation
+        // route rather than defer to it.
+        let calls = read_then_wrote();
+        let criteria = [
+            citing("The lane resume file has been read", Some(0)),
+            DerivedCriterion::claiming(
+                "A fleet-report READY has been sent to the supervisor",
+                Evidence::Observation {
+                    what: "the reply text".into(),
+                    id: 1,
+                    confidence: EvidenceConfidence::Inferred,
+                    source: EvidenceSource::ModelAssertion,
+                    measured: None,
+                },
+            ),
+        ];
+        // The supervisor's log, reason for reason: the read refused as stale because the lane wrote
+        // after it, the reply refused as a model assertion.
+        let shipped = vec![
+            Unverified::Stale {
+                text: "The lane resume file has been read".to_string(),
+                id: 0,
+            },
+            Unverified::NotEvidence {
+                text: "A fleet-report READY has been sent to the supervisor".to_string(),
+                id: 1,
+                detail:
+                    "the observation cited cannot close the goal: its source is the model's own \
+                         assertion (ModelAssertion), and a model assertion is never evidence of a \
+                         measured result"
+                        .to_string(),
+            },
+        ];
+
+        // Off: the reported verdict, both refused.
+        assert_eq!(
+            prove_goal_against_reply(&criteria, &calls, "fleet-report READY"),
+            shipped,
+            "the reported turn, reproduced"
+        );
+        // Armed, with the reply the brief asked for: the whole turn closes, which is the acceptance
+        // condition in the issue.
+        assert_eq!(
+            prove_goal_in_kinded_against_reply(
+                &criteria,
+                &TaskStatement::from_text("read the resume file, then reply fleet-report READY"),
+                &calls,
+                "fleet-report READY"
+            ),
+            Vec::new(),
+            "the BB84 brief ends cleanly"
+        );
+        // And it is still a check, not a pass: the same run with the wrong reply is refused, on the
+        // half that can be judged rather than on both.
+        let refused = prove_goal_in_kinded_against_reply(
+            &criteria,
+            &TaskStatement::from_text("read the resume file, then reply fleet-report READY"),
+            &calls,
+            "watched, nothing to report",
+        );
+        assert_eq!(refused.len(), 1, "one refusal, not two: {refused:?}");
+        assert!(
+            matches!(&refused[0], Unverified::NotEvidence { text, .. }
+                if text.starts_with("A fleet-report")),
+            "the unreadable half is refused and the event is left alone: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_goal_closes_on_the_read_even_after_later_edits() {
+        // Bullet 1 of the issue, in its own words: a "read X" goal closes on the Read call even
+        // after later edits. Driven through the shipped in-form entry point, not the rule alone.
+        let calls = read_then_wrote();
+        let one = [citing("The lane resume file has been read", Some(0))];
+        let task = TaskStatement::from_text("read your resume file");
+        assert_eq!(
+            prove_goal_in(&one, &task, &calls),
+            vec![Unverified::Stale {
+                text: "The lane resume file has been read".to_string(),
+                id: 0,
+            }],
+            "off, the read is stale because the run wrote afterwards"
+        );
+        assert_eq!(
+            prove_goal_in_kinded(&one, &task, &calls),
+            Vec::new(),
+            "armed, the event closes on its own call"
+        );
+    }
+
+    #[test]
+    fn a_demanded_literal_may_be_a_bare_all_caps_token() {
+        // The fleet lanes' own shape: "a fleet-report READY has been sent" names READY without
+        // quoting it. Without this the communicative arm below would be inert on exactly the goals
+        // it was written for — it would find no literal and pass every reply.
+        assert_eq!(
+            demanded_literal("A fleet-report READY has been sent").as_deref(),
+            Some("READY")
+        );
+        // Quoted and length-constrained shapes still win, as they always did.
+        assert_eq!(
+            demanded_literal("the reply must say \"deployed\"").as_deref(),
+            Some("deployed")
+        );
+        assert_eq!(
+            demanded_literal("the final answer is the single word done").as_deref(),
+            Some("done")
+        );
+        // A criterion demanding no token at all still yields none, so nothing is invented.
+        assert_eq!(demanded_literal("a report has been sent upstream"), None);
+    }
+
+    #[test]
+    fn the_kinded_in_form_entry_point_consults_the_reply_too() {
+        // The loop calls `prove_goal_in`, not `prove_goal`, so the reply must reach the in-form
+        // path either way — leaving the latter wired would have left the defect in the path that
+        // actually runs.
+        let one = [citing(REPLY_SHAPED, None)];
+        let task = TaskStatement::from_text("start the web server");
+        assert_eq!(
+            prove_goal_in_kinded_against_reply(&one, &task, &sshd_run(), "done"),
+            Vec::new(),
+            "armed, the reply settles the criterion through the in-form entry point"
+        );
+        assert_eq!(
+            prove_goal_in_kinded(&one, &task, &sshd_run()),
+            vec![Unverified::NoEvidence {
+                text: REPLY_SHAPED.to_string(),
+            }],
+            "armed without a reply, it keeps the shipped verdict rather than guessing"
+        );
+    }
+
+    /// #814: the lane's log — a read at 0, and a write at 1 that came after it. Every event/state
+    /// distinction in the rows above hangs on the boundary this produces.
+    fn read_then_wrote() -> Vec<ToolCall> {
+        vec![
+            ToolCall::new("Read", false, "resume contents")
+                .with_input(r#"{"file_path":".jack/lanes/814/resume.md"}"#)
+                .with_effect(0, false),
+            ToolCall::new("Edit", false, "ok")
+                .with_input(r#"{"file_path":".jack/lanes/814/resume.md"}"#)
+                .with_effect(1, true),
+        ]
     }
 
     #[test]

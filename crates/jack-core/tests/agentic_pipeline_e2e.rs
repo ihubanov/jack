@@ -367,6 +367,8 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 max_refusals: DEFAULT_MAX_REFUSALS,
                 // #661 (B): off, so this row measures the shipped path.
                 stop_gate_relay: false,
+                // #814: off, so this row measures the shipped path.
+                goal_kinds: false,
                 // #680 lever 2 (1): off, so this row measures the shipped path.
                 refusal_evidence: false,
                 // #680 lever 2 (2): off, so this row measures the shipped path.
@@ -562,6 +564,8 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 max_refusals: DEFAULT_MAX_REFUSALS,
                 // #661 (B): off, so this row measures the shipped path.
                 stop_gate_relay: false,
+                // #814: off, so this row measures the shipped path.
+                goal_kinds: false,
                 // #680 lever 2 (1): off, so this row measures the shipped path.
                 refusal_evidence: false,
                 // #680 lever 2 (2): off, so this row measures the shipped path.
