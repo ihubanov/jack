@@ -226,7 +226,7 @@ impl Tool for ScheduleTool {
         let now = schedule_store::now_ms();
         match action {
             "list" => match schedule_store::load(&home) {
-                Ok(store) => Outcome::ok(render(&store, now)),
+                Ok(store) => Outcome::ok(render(&store, now, self.owner().as_ref())),
                 Err(reason) => Outcome::error(reason),
             },
             "add" => add(&home, &input, now, self.owner().as_ref()),

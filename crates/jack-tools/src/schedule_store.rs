@@ -688,7 +688,7 @@ pub fn render_scoped(store: &ScheduleStore, now_ms: u64, me: Option<&str>) -> St
     }
     let mut said: Vec<String> = Vec::new();
     for schedule in &mine {
-        said.push(row(schedule, now_ms, me));
+        said.push(row(schedule, now_ms));
     }
     if !held.is_empty() {
         // Only a second heading when the session owns something too, so an all-held store is not
@@ -698,7 +698,7 @@ pub fn render_scoped(store: &ScheduleStore, now_ms: u64, me: Option<&str>) -> St
             said.push("held, owner not running:".to_string());
         }
         for schedule in &held {
-            said.push(row(schedule, now_ms, me));
+            said.push(row(schedule, now_ms));
         }
     }
     said.join("\n")
@@ -708,7 +708,7 @@ pub fn render_scoped(store: &ScheduleStore, now_ms: u64, me: Option<&str>) -> St
 ///
 /// The `N/max fired` and `expires in` halves are the store's own wording, kept deliberately: the
 /// tool's listing has always said it that way, so the two surfaces read alike.
-fn row(schedule: &Schedule, now_ms: u64, me: Option<&str>) -> String {
+fn row(schedule: &Schedule, now_ms: u64) -> String {
     let repeat = if schedule.once {
         "once".to_string()
     } else {
@@ -728,12 +728,10 @@ fn row(schedule: &Schedule, now_ms: u64, me: Option<&str>) -> String {
         Some(at) => format!(", expires in {}m", (at - now_ms) / 60_000),
         None => String::new(),
     };
-    // The owner is stated on a held row only: on a row of the session's own it is the session
-    // itself, and repeating it on every line is noise.
     // Named from the row's own halves, so a held row says which LANE it waits for rather than
-    // quoting a bare uuid at the operator.
+    // quoting a bare uuid at the operator. Stated on every row — the headings already say which
+    // are the session's own, and the label is what the operator recognises a lane by.
     let owner = match (&schedule.owner_session, &schedule.owner_cwd) {
-        (Some(session), _) if me.is_some_and(|me| session == me) => String::new(),
         (Some(session), Some(cwd)) => format!(
             ", owner {}",
             Owner {
@@ -1294,7 +1292,10 @@ mod tests {
         assert_eq!(other.held.len(), 1, "the row is reported as held");
         assert_eq!(other.held[0].id, "s1");
         // Held rows are not this caller's to fire, so they do not inflate its armed count either.
-        assert_eq!(other.remaining, 0, "another lane's row is not counted as mine");
+        assert_eq!(
+            other.remaining, 0,
+            "another lane's row is not counted as mine"
+        );
         // Held, not stolen: still due, so the owner's tick fires it at the same instant.
         let mine = fire_owned(&home, 60_000, Some("owner-a")).expect("owner session");
         assert_eq!(mine.due.len(), 1, "the owner fires it");
