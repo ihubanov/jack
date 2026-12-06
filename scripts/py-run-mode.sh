@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ops/py-run-mode.sh — decide, WITHOUT EXECUTING IT, whether the staged judge interpreter can run
+# scripts/py-run-mode.sh — decide, WITHOUT EXECUTING IT, whether the staged judge interpreter can run
 # on this host, and then give release.sh ONE mechanism for both places that need the answer (#709).
 #
 # WHY THIS EXISTS. The `build` job's only runner is an aarch64 host (self-hosted/linux/ARM64,

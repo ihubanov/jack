@@ -59,14 +59,11 @@ ROOT=$PWD
 
 # HOW THE BUNDLED JUDGE INTERPRETER MAY BE RUN is decided ONCE, from its ELF header (#709): the
 # only Linux runner is aarch64 while this artifact is x86_64-musl, so being able to EXECUTE the
-# staged interpreter is not a given. ops/py-run-mode.sh owns that decision (native / qemu /
-# inspect) and the e_machine gates behind it; every place below that needs the interpreter — the
-# #516 import trace, the post-strip probe, the post-prune witness — goes through the one mechanism
-# it sets up. `ops/` is bash-only tooling and is excluded from the export, which is why this is a
-# source (the build job has the checkout).
-# shellcheck source=../ops/py-run-mode.sh
-# shellcheck disable=SC1091
-. "$ROOT/ops/py-run-mode.sh"
+# staged interpreter is not a given. scripts/py-run-mode.sh owns that decision (native / qemu /
+# inspect) and the e_machine gates behind it. It is sourced INSIDE the python-runtime branch, not
+# at the top: the version seams (`--print-version`, `--print-derived-version`) exit before it and
+# must not depend on it, and the file lives under `scripts/` rather than `ops/` because `ops/` is
+# pruned wholesale from the publish export while this script is published.
 
 VERSION="${CI_COMMIT_TAG:-}"
 # SHIPPED default: musl-static (M8 decision, #99). Override with --target x86_64-unknown-linux-gnu
@@ -574,7 +571,7 @@ fi
 # RUN MODE (#709). Everything the prune needs — the import trace that authorises it, the
 # post-strip probe, the final witness — used to EXECUTE the staged interpreter. Under the aarch64
 # build job the staged one is x86_64, so both died with "Exec format error" (rc=126). The mode is
-# now decided from the ELF header alone (ops/py-run-mode.sh): native, explicit qemu, or `inspect`,
+# now decided from the ELF header alone (scripts/py-run-mode.sh): native, explicit qemu, or `inspect`,
 # where the arch-independent work runs under a HOST interpreter and the build says out loud which
 # parts it therefore did NOT verify.
 sha256_hex() {  # sha256_hex <file> — hex digest to stdout; 1 when no digest tool exists
@@ -638,6 +635,9 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         # the staged interpreter's OWN ELF header: a wrong arch is fatal in every mode, because the
         # bundle would carry it to the consumer. The mode is native / qemu / inspect; inspect is not
         # a pass, it is a different, stated verification (see the trace and probe below).
+        # shellcheck source=./py-run-mode.sh
+        # shellcheck disable=SC1091
+        . "$ROOT/scripts/py-run-mode.sh"
         pymode_setup "$PY_WORK/python/bin/python3" "$PY_WORK/python" || {
             echo "release: ERROR: cannot decide whether the staged interpreter can run here (#709)" >&2
             exit 1
@@ -829,7 +829,7 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         #
         # #709: in `inspect` mode NOTHING is executed, so an "Exec format error" can never be
         # misread as a strip defect. The strip is then proven by INSPECTION instead
-        # (ops/py-run-mode.sh: same arch, .debug_* gone, unchanged load shape, byte-identical
+        # (scripts/py-run-mode.sh: same arch, .debug_* gone, unchanged load shape, byte-identical
         # dynamic link tables), which is exactly what a strip defect breaks and exactly what an arch
         # mismatch does not. A failure there is still a full rollback + WARN, never an abort: with
         # the interpreter unrunnable, "also re-run it and see" cannot tell us anything new.

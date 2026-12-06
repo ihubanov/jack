@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proof harness for ops/py-run-mode.sh + the release.sh call sites (#709). Runs HERE; never builds.
+# Proof harness for scripts/py-run-mode.sh + the release.sh call sites (#709). Runs HERE; never builds.
 #
 # NOTE ON ARCH: this box measures x86_64 (uname -m), not aarch64 — recorded, not assumed. So the
 # Jetson condition is simulated FAITHFULLY rather than approximated: `pymode_host_arch` is redefined
@@ -38,7 +38,7 @@ scene() {  # scene <triple> <stage-dir> <interp> [path-prefix] [simulate-host-ar
     [ -n "$pp" ] && PATH="$pp:$PATH"
     # NB: a function body inside "..." must not sit inside ${...}, whose } would close it early.
     TRIPLE="$triple" bash -c "
-        . '$W/ops/py-run-mode.sh'
+        . '$W/scripts/py-run-mode.sh'
         if [ -n '$sim' ]; then pymode_host_arch() { echo '$sim'; }; fi
         pymode_setup '$interp' '$dir'; echo \"rc=\$?\"
         echo \"mode=\${PY_EXEC_MODE:-}\"; echo \"detail=\${PY_EXEC_DETAIL:-}\"
@@ -61,7 +61,7 @@ PY
 }
 
 # shellcheck disable=SC1091
-. "$W/ops/py-run-mode.sh"
+. "$W/scripts/py-run-mode.sh"
 
 echo "== host =="
 echo "uname -m (real)      = $(uname -m)"
@@ -86,7 +86,7 @@ out=$(scene x86_64-unknown-linux-musl "$T" "$T/x86")
 ck "native mode chosen" "mode=native" "$out"
 ck "native declares nothing left unverified" "nothing about start-up is left unverified" "$out"
 ck "no emulator is involved" "natively" "$out"
-out=$(TRIPLE=x86_64-unknown-linux-musl bash -c ". '$W/ops/py-run-mode.sh'; pymode_setup '$T/x86' '$T' >/dev/null 2>&1; pymode_run '$T/x86' -c 'print(\"REALLY-RAN\")'" 2>&1)
+out=$(TRIPLE=x86_64-unknown-linux-musl bash -c ". '$W/scripts/py-run-mode.sh'; pymode_setup '$T/x86' '$T' >/dev/null 2>&1; pymode_run '$T/x86' -c 'print(\"REALLY-RAN\")'" 2>&1)
 ck "native run really executes the staged file" "REALLY-RAN" "$out"
 
 echo
@@ -103,7 +103,7 @@ ck "setup itself returned 0 (inspect is not an error)" "rc=0" "$out"
 echo
 echo "== B3 under inspection the HOST interpreter stands in — this is the real trace path =="
 out=$(TRIPLE=x86_64-unknown-linux-musl bash -c "
-    . '$W/ops/py-run-mode.sh'
+    . '$W/scripts/py-run-mode.sh'
     pymode_host_arch() { echo aarch64; }
     pymode_setup '$T/x86' '$T' >/dev/null 2>&1
     echo \"mode=\$PY_EXEC_MODE\"
@@ -121,7 +121,7 @@ ck "qemu mode chosen when one exists" "mode=qemu" "$out"
 ck "the emulator is resolved to a path" "qemu=$T/qbin/qemu-x86_64" "$out"
 ck "and it is invoked directly, not via binfmt" "no binfmt" "$out"
 out=$(TRIPLE=x86_64-unknown-linux-musl PATH="$T/qbin:$PATH" bash -c "
-    . '$W/ops/py-run-mode.sh'; pymode_host_arch() { echo aarch64; }
+    . '$W/scripts/py-run-mode.sh'; pymode_host_arch() { echo aarch64; }
     pymode_setup '$T/x86' '$T' >/dev/null 2>&1; pymode_run '$T/x86' -c 'print(\"VIA-EMULATOR\")'" 2>&1)
 ck "the run goes through the emulator" "VIA-EMULATOR" "$out"
 
@@ -156,7 +156,7 @@ printf 'int main(void){return 126;}\n' > "$T/one2six.c"
 gcc -o "$T/f126" "$T/one2six.c" 2>/dev/null
 ck_eq "the 126 fake is a real ELF of this arch" "62" "$(pymode_elf_emachine "$T/f126")"
 out=$(TRIPLE=x86_64-unknown-linux-musl bash -c "
-    . '$W/ops/py-run-mode.sh'; pymode_setup '$T/f126' '$T' >/dev/null 2>&1
+    . '$W/scripts/py-run-mode.sh'; pymode_setup '$T/f126' '$T' >/dev/null 2>&1
     echo \"before=\$PY_EXEC_MODE\"
     pymode_run '$T/f126' -c 'print(\"RECOVERED\")'; echo \"runrc=\$?\"
     echo \"after=\$PY_EXEC_MODE\"; echo \"note=\$PY_EXEC_NOTE\"" 2>&1)
@@ -172,12 +172,12 @@ echo "== B8 no fake pass: a witness the host python cannot produce fails loudly 
 mkdir -p "$T/oldpath"
 ln -sf /bin/bash "$T/oldpath/bash"; ln -sf /usr/bin/od "$T/oldpath/od"; ln -sf /usr/bin/python3.10 "$T/oldpath/python3"
 out=$(PATH="$T/oldpath" TRIPLE=x86_64-unknown-linux-musl bash -c "
-    . '$W/ops/py-run-mode.sh'; pymode_host_arch() { echo aarch64; }
+    . '$W/scripts/py-run-mode.sh'; pymode_host_arch() { echo aarch64; }
     pymode_setup '$T/x86' '$T'; echo rc=\$?" 2>&1)
 ck "a 3.10-only host is REFUSED rather than faked" "no python3 on PATH can 'import tomllib'" "$out"
 ck "the refusal is non-zero" "rc=1" "$out"
 ck "the refusal lists what IS present" "present: python3" "$out"
-out=$(PATH="$T/oldpath" bash -c ". '$W/ops/py-run-mode.sh'; PY3=/usr/bin/python3.11 pymode_host_python" 2>&1)
+out=$(PATH="$T/oldpath" bash -c ". '$W/scripts/py-run-mode.sh'; PY3=/usr/bin/python3.11 pymode_host_python" 2>&1)
 ck "PY3 is honoured as the first candidate" "/usr/bin/python3.11" "$out"
 out=$(pymode_host_python 2>&1; echo "rc=$?")
 ck "a capable PATH resolves to a tomllib-capable python" "rc=0" "$out"
