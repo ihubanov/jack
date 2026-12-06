@@ -572,8 +572,7 @@ pub const CEILING_HEADROOM_FACTOR: u64 = 2;
 /// would read as a *worse* arm rather than a working one. [`jack_bounds_with`] keeps the same
 /// invariant for an operator override, so a raised pair widens the budget rather than aborting on
 /// arrival.
-pub const JACK_CHOICE_BUDGET_MS: u64 =
-    JACK_DIRECTIVE_TIMEOUT_MS + JACK_DECISION_TIMEOUT_MS + 1_000;
+pub const JACK_CHOICE_BUDGET_MS: u64 = JACK_DIRECTIVE_TIMEOUT_MS + JACK_DECISION_TIMEOUT_MS + 1_000;
 /// One directive call's ceiling (§8.1), derived from the measured route. The four run **in
 /// parallel** against one deadline, so this is not multiplied by four. Overridable with
 /// [`ENV_REASONING_DIRECTIVE_MS`].
@@ -9179,7 +9178,8 @@ fn choice_line(seq: u64, consultation: &Consultation, scope: &LessonScope) -> St
     // `unanswered` can name a lesson that never made it into `matched` (the join-failure arm), so
     // the subtraction is saturating rather than assumed non-negative.
     let answered = consulted.saturating_sub(consultation.unanswered.len() as u64);
-    let mut line = format!(
+    let mut line =
+        format!(
         "{CHOICE_PREFIX} seq={seq} domain={} scope={} consulted={consulted} answered={answered} \
          applied={} abstained={}",
         scope.domain,
@@ -16761,7 +16761,10 @@ mod tests {
             "the line carries the one greppable prefix; got {line:?}"
         );
         for field in ["consulted=1", "answered=0", "applied=0", "abstained=no"] {
-            assert!(line.contains(field), "the line must name `{field}`; got {line:?}");
+            assert!(
+                line.contains(field),
+                "the line must name `{field}`; got {line:?}"
+            );
         }
         assert!(
             line.contains(&format!("inert={INERT_DIRECTIVE_UNANSWERED}")),
