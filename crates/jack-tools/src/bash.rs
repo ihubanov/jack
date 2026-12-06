@@ -67,12 +67,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -104,6 +105,18 @@ const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
 const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// #816: how long the hold waits before its first re-run, and the ceiling each later wait backs
+/// off to. The schedule is 5 s, 10 s, 20 s, then 20 s — the observed re-poll intervals #661
+/// measured were 7 s and 10 s, so the first wait is set below them to catch a quick change.
+const POLL_FIRST_DELAY: Duration = Duration::from_secs(5);
+/// #816: the ceiling the backoff widens to, so a long hold stays cheap.
+const POLL_MAX_DELAY: Duration = Duration::from_secs(20);
+/// #816: the hard cap on one held call. A poll that has not moved in this long is returned
+/// unchanged with a note; the model is never held past it.
+const POLL_CAP: Duration = Duration::from_secs(60);
+/// #816: how finely a hold's sleep is sliced, so a stop signal is noticed promptly.
+const POLL_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
 /// The **one setting** that enables command confinement (#428): `JACK_SANDBOX`.
 ///
@@ -422,6 +435,47 @@ fn layer_report(mechanisms: &jack_sandbox::Mechanisms) -> String {
     parts.join(" ")
 }
 
+/// #816: the previous poll on this tool — the command's SHAPE and the output the model was shown.
+///
+/// The shape, not the command string, is compared, so reflowing the same command still counts as
+/// the same poll. The output is compared to decide whether the poll is still pointless: a clock that
+/// moves in every result is a changing poll and must not be held.
+#[derive(Debug, Clone)]
+struct LastPoll {
+    shape: String,
+    output: String,
+}
+
+/// #816: the comparison key for "the same poll". Whitespace runs collapse to one space — the fleet
+/// examples differ only in that, and a command whose words are identical is the same poll.
+fn poll_shape(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The part of an outcome the hold compares and reports: the content, or the error message.
+fn outcome_text(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Ok { content, .. } => content.clone(),
+        Outcome::Error { message } => message.clone(),
+        Outcome::Denied { reason } => reason.clone(),
+    }
+}
+
+/// Attach the hold's account of itself to the result, so the model learns the loop exists and can
+/// stop polling by reflex. Appended as its own line; the command's own output stays byte-exact.
+fn with_poll_note(outcome: Outcome, note: String) -> Outcome {
+    match outcome {
+        Outcome::Ok { content, data } => Outcome::Ok {
+            content: format!("{content}\n\npoll: {note}"),
+            data,
+        },
+        Outcome::Error { message } => Outcome::Error {
+            message: format!("{message}\n\npoll: {note}"),
+        },
+        other => other,
+    }
+}
+
 /// The `Bash` tool: executes one shell command and returns its output.
 ///
 /// The description is **built** from the session environment (#304) — the profile shell, the
@@ -462,6 +516,19 @@ pub struct Bash {
     /// instead of inviting a third blind retry.
     #[cfg(unix)]
     recent: RecentDeaths,
+    /// #816: whether a REPEATED poll HOLDS inside the call instead of returning at once, so one
+    /// model call replaces several. Resolved once in [`Self::with_env`] from
+    /// [`jack_config::POLL_BACKOFF_KEYS`]; `false` is the exact pre-#816 path.
+    poll_backoff: bool,
+    /// #816: the previous poll — its command SHAPE and the output the model was shown. A run whose
+    /// shape matches holds while the output stays byte-identical. A `Mutex` because the schedule
+    /// needs it from a `&self` call, held for microseconds.
+    last_poll: Arc<Mutex<Option<LastPoll>>>,
+    /// #816: the first hold, normally [`POLL_FIRST_DELAY`]. A field, like `look_first`, so a test
+    /// can drive the schedule in milliseconds instead of sleeping through real 5 s waits.
+    poll_first: Duration,
+    /// #816: the hold's hard cap, normally [`POLL_CAP`]. A field for the same reason.
+    poll_cap: Duration,
 }
 
 impl Bash {
@@ -493,6 +560,12 @@ impl Bash {
             look_first: crate::observe::FIRST_LOOK,
             #[cfg(unix)]
             recent: RecentDeaths::default(),
+            // #816: OFF unless `JACK_POLL_BACKOFF` says otherwise. Off is the pre-#816 path: no
+            // state is kept and nothing holds.
+            poll_backoff: jack_config::poll_backoff_from_env(),
+            last_poll: Arc::new(Mutex::new(None)),
+            poll_first: POLL_FIRST_DELAY,
+            poll_cap: POLL_CAP,
         }
     }
 
@@ -524,6 +597,28 @@ impl Bash {
     #[must_use]
     pub fn with_observe(mut self, enabled: bool) -> Self {
         self.observe = enabled;
+        self
+    }
+
+    /// Override poll backoff for this tool (#816).
+    ///
+    /// The session resolves it from [`jack_config::POLL_BACKOFF_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_observe`] does.
+    #[must_use]
+    pub fn with_poll_backoff(mut self, enabled: bool) -> Self {
+        self.poll_backoff = enabled;
+        self
+    }
+
+    /// Drive the hold on a short schedule (#816) — for tests that must not sleep real seconds.
+    ///
+    /// `first` is the initial wait and `cap` the hard ceiling; production values are
+    /// [`POLL_FIRST_DELAY`] and [`POLL_CAP`].
+    #[must_use]
+    pub fn with_poll_schedule(mut self, first: Duration, cap: Duration) -> Self {
+        self.poll_first = first;
+        self.poll_cap = cap;
         self
     }
 
@@ -632,6 +727,10 @@ impl Tool for Bash {
                 "dangerouslyDisableSandbox": {
                     "type": "boolean",
                     "description": "Set to true to dangerously override sandbox mode and run commands without sandboxing."
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "For a poll: re-run this command now instead of holding for the output to change."
                 }
             }
         })
@@ -707,26 +806,63 @@ impl Tool for Bash {
         // captured. An oversized one is spilled to disk here and the model is handed the path plus
         // a bounded preview, never the whole payload presented as if it were complete. A result
         // under the threshold is returned byte-for-byte, so the pinned fixtures are unaffected.
-        let outcome = crate::spill::bound_outcome(
-            "Bash",
-            &ctx.call_id,
-            run(
-                command,
-                &ctx.cwd,
-                Duration::from_millis(timeout_ms),
-                &profile_shell(),
-                ctx.output.clone(),
-                ctx.scratch_tmpdir.as_deref(),
-                spec.as_ref(),
-                ctx.cancelled.clone(),
-                self.missing_tool_hint,
-                #[cfg(unix)]
-                &self.recent,
-                // `get()` already clones out of the shared slot; a look with nothing wired is
-                // `Continue`, so `None` here is the armed-but-unwired case, not an error.
-                self.observe.then(|| (self.observer.get(), self.look_first)),
-            ),
-        );
+        // #816: one foreground execution, callable again for each re-run the hold makes. A closure
+        // so the hold cannot drift from the real path: same args, same confinement, same stop.
+        let again = |command: &str| {
+            crate::spill::bound_outcome(
+                "Bash",
+                &ctx.call_id,
+                run(
+                    command,
+                    &ctx.cwd,
+                    Duration::from_millis(timeout_ms),
+                    &profile_shell(),
+                    ctx.output.clone(),
+                    ctx.scratch_tmpdir.as_deref(),
+                    spec.as_ref(),
+                    ctx.cancelled.clone(),
+                    self.missing_tool_hint,
+                    #[cfg(unix)]
+                    &self.recent,
+                    // `get()` already clones out of the shared slot; a look with nothing wired is
+                    // `Continue`, so `None` here is the armed-but-unwired case, not an error.
+                    self.observe.then(|| (self.observer.get(), self.look_first)),
+                ),
+            )
+        };
+        let shape = poll_shape(command);
+        let mut outcome = again(command);
+        if self.poll_backoff && !input.get("force").and_then(Value::as_bool).unwrap_or(false) {
+            // #816: the hold only applies when the output is UNCHANGED — a clock moves in every
+            // result, so "same command" alone would hold a poll that always says something new.
+            match self.prior_output(&shape) {
+                // A repeat that says the same thing: hold, re-running until it differs or caps.
+                Some(prior) if outcome_text(&outcome) == prior => {
+                    outcome = self.hold_while_unchanged(
+                        &shape,
+                        outcome,
+                        prior,
+                        &|| again(command),
+                        ctx.cancelled.as_ref(),
+                    );
+                }
+                // A repeat whose output ALREADY moved: nothing to wait for, so say so and return
+                // it. The hold must never sit out its cap on a poll that has answered already.
+                Some(_) => {
+                    // Remember the bare body BEFORE noting, so the next call's comparison is
+                    // against the command's own output and not against this note.
+                    self.remember_poll(&shape, &outcome);
+                    outcome = with_poll_note(
+                        outcome,
+                        "this repeated the previous poll, whose output had already changed, so \
+                         it returned at once. Re-run to poll again."
+                            .to_string(),
+                    );
+                }
+                // Not a repeat: seed the comparison the next call will make.
+                None => self.remember_poll(&shape, &outcome),
+            }
+        }
         // #680: the command may have created paths the model will want to read back. Recorded AFTER
         // the run, so the record is of files that now exist — never of a name a command merely
         // mentioned. See `crate::outside_read::created_paths_named_by` for exactly what a shell
@@ -738,6 +874,113 @@ impl Tool for Bash {
             );
         }
         outcome
+    }
+}
+
+impl Bash {
+    /// #816: the output of the last poll with this SHAPE. `None` means "this is not a repeat" —
+    /// every call with the switch off, a `force`, or a different command.
+    ///
+    /// Not filtered on equality: a repeat whose output has ALREADY moved is still a repeat, and
+    /// saying so ("it changed while you were away") is more useful than returning it bare. The
+    /// caller compares to decide whether a hold is worthwhile.
+    fn prior_output(&self, shape: &str) -> Option<String> {
+        let last = self
+            .last_poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.as_ref()
+            .filter(|p| p.shape == shape)
+            .map(|p| p.output.clone())
+    }
+
+    /// #816: remember this poll as the one a following identical call compares against.
+    fn remember_poll(&self, shape: &str, outcome: &Outcome) {
+        let mut last = self
+            .last_poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(LastPoll {
+            shape: shape.to_string(),
+            output: outcome_text(outcome),
+        });
+    }
+
+    /// #816: hold a REPEATED, unchanged poll inside the call.
+    ///
+    /// `first` has already run and its output is identical to the previous call's. Rather than hand
+    /// that to the model — which would spend a round-trip and a reasoning pass to learn nothing —
+    /// the command is re-run on a backing-off schedule (5 s, 10 s, 20 s, then every 20 s) and the
+    /// call returns as soon as the output DIFFERS. It also returns when the cap expires (unchanged,
+    /// with a note saying so) and when the owning turn is stopped.
+    ///
+    /// The stop is polled here for the same reason [`run`] polls it: this blocks its thread, so
+    /// dropping the future cannot reach it, and a hold that ignored the stop would make the call
+    /// un-interruptible for up to the cap.
+    fn hold_while_unchanged(
+        &self,
+        shape: &str,
+        first: Outcome,
+        prior: String,
+        again: &dyn Fn() -> Outcome,
+        cancelled: Option<&Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Outcome {
+        let started = Instant::now();
+        let mut delay = self.poll_first;
+        let mut current = first;
+        loop {
+            // Sleep in slices so a stop or the cap is noticed within a slice, not a whole delay.
+            let mut slept = Duration::ZERO;
+            while slept < delay {
+                if cancelled.is_some_and(|stop| stop()) {
+                    let held = started.elapsed();
+                    self.remember_poll(shape, &current);
+                    return with_poll_note(
+                        current,
+                        format!(
+                            "the same command had already returned this output; held {} ms, then \
+                             the turn was stopped. Still unchanged — re-run it to poll again.",
+                            held.as_millis()
+                        ),
+                    );
+                }
+                if started.elapsed() >= self.poll_cap {
+                    break;
+                }
+                let slice = POLL_SLEEP_SLICE.min(delay - slept);
+                std::thread::sleep(slice);
+                slept += slice;
+            }
+            let held = started.elapsed();
+            let next = again();
+            // A changed output is the whole point: return it, with the wait accounted for.
+            if outcome_text(&next) != prior {
+                self.remember_poll(shape, &next);
+                return with_poll_note(
+                    next,
+                    format!(
+                        "the same command had already returned this identical output; held {} ms \
+                         until it changed. This call replaced those repeated polls.",
+                        held.as_millis()
+                    ),
+                );
+            }
+            let capped = started.elapsed() >= self.poll_cap;
+            current = next;
+            if capped {
+                self.remember_poll(shape, &current);
+                return with_poll_note(
+                    current,
+                    format!(
+                        "still identical after {} ms (cap {} ms), so this is returned unchanged. \
+                         Re-run to poll again, or pass `force: true` to skip the hold.",
+                        started.elapsed().as_millis(),
+                        self.poll_cap.as_millis()
+                    ),
+                );
+            }
+            delay = (delay * 2).min(POLL_MAX_DELAY);
+        }
     }
 }
 
@@ -2032,6 +2275,18 @@ mod tests {
     use super::*;
     use crate::{Outcome, Tool, ToolContext};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// #816: a unique, empty scratch dir per test — these tests write files they then poll, and two
+    /// tests sharing a path would see each other's writes as "the output changed".
+    fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jack-816-poll-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn ctx() -> ToolContext {
         ToolContext {
@@ -3812,5 +4067,213 @@ mod tests {
             "the run restarted, so this is the first again"
         );
         assert!(recent.record_death("cmd", true));
+    }
+
+    /// #816: the comparison key collapses whitespace, so reflowing the same command is still the
+    /// same poll — the fleet examples differ only in spacing.
+    #[test]
+    fn poll_shape_collapses_whitespace_but_not_words() {
+        assert_eq!(
+            poll_shape("glab  api  projects/13/pipelines/13019"),
+            poll_shape("glab api projects/13/pipelines/13019")
+        );
+        assert_ne!(
+            poll_shape("ssh host uptime"),
+            poll_shape("ssh host df -h"),
+            "a different command is a different poll"
+        );
+    }
+
+    /// #816 with the switch OFF: two identical polls both return at once and nothing is remembered.
+    /// This is the pre-#816 path, so an off build must not spend a single extra run.
+    #[tokio::test]
+    async fn with_the_switch_off_a_repeat_does_not_hold() {
+        let bash = Bash::new().with_poll_backoff(false);
+        let mut ctx = ctx();
+        ctx.cwd = std::env::temp_dir();
+        let input = serde_json::json!({ "command": "echo same" });
+        for _ in 0..2 {
+            let started = Instant::now();
+            let outcome = bash.call(input.clone(), &ctx).await;
+            // Off means the second call returns without the first wait (5 s by default).
+            assert!(
+                started.elapsed() < POLL_FIRST_DELAY,
+                "an off build held the poll: {:?}",
+                started.elapsed()
+            );
+            assert!(outcome_text(&outcome).contains("same"), "{outcome:?}");
+        }
+    }
+
+    /// #816: three identical polls collapse to ONE model call. The first seeds, the second and
+    /// third are repeats held inside it; the transcript sees one result, not three.
+    #[tokio::test]
+    async fn three_identical_polls_collapse_to_one_call() {
+        let dir = temp_dir();
+        // A file the command cats: it never changes, so every poll is byte-identical.
+        let target = dir.join("stable.txt");
+        std::fs::write(&target, "unchanged\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_millis(120));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+
+        // The seed run: the first poll establishes what a comparison is made against.
+        let first = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        assert!(!outcome_text(&first).contains("poll:"), "{first:?}");
+
+        // The repeat: identical output, so this call holds until its cap and says so.
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let text = outcome_text(&second);
+        assert!(text.contains("unchanged"), "the output is kept: {text}");
+        assert!(
+            text.contains("poll:") && text.contains("cap"),
+            "the hold must report the cap it hit, not pretend to be a plain result: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: a changed output returns IMMEDIATELY — the hold must not sit out its cap when the
+    /// thing being polled has already moved.
+    #[tokio::test]
+    async fn a_changing_output_returns_immediately() {
+        let dir = temp_dir();
+        let target = dir.join("moving.txt");
+        std::fs::write(&target, "one\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            // A first wait long enough that "immediate" is impossible to confuse with "held": the
+            // change has to be found by a re-run, so the wait must complete first.
+            .with_poll_schedule(Duration::from_millis(30), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+
+        let first = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        assert!(outcome_text(&first).contains("one"), "{first:?}");
+        // Move it before the repeat, so the hold's first re-run already differs.
+        std::fs::write(&target, "two\n").unwrap();
+
+        let started = Instant::now();
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let held = started.elapsed();
+        let text = outcome_text(&second);
+        assert!(text.contains("two"), "the NEW output is returned: {text}");
+        assert!(
+            text.contains("already changed"),
+            "a repeat that already moved says so instead of holding: {text}"
+        );
+        assert!(
+            held < Duration::from_secs(30),
+            "a changed output must not wait out the cap: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: the hold is interruptible. The owning turn's stop signal ends it inside its cap, so
+    /// an Esc (or a peer/monitor wake) is never blocked behind a 60 s hold.
+    #[tokio::test]
+    async fn the_stop_signal_interrupts_the_hold() {
+        let dir = temp_dir();
+        let target = dir.join("stuck.txt");
+        std::fs::write(&target, "stuck\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            // A FIRST wait far longer than the watcher's poll interval, so once the stop is set the
+            // hold is certain to be asleep and certain to see it before it re-runs. A cap far beyond
+            // the test's patience: only the stop signal can end this in time.
+            .with_poll_schedule(Duration::from_millis(200), Duration::from_secs(30));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        ctx.cancelled = Some(Arc::new(move || flag.load(Ordering::Relaxed)));
+        // The output must stay byte-identical on every run, so the run COUNT is the only signal
+        // that the hold is under way. The marker is appended AFTER the `cat`, so a count only ever
+        // means "that run has finished" and the marker itself never disturbs the compared output.
+        let counter = dir.join("runs.txt");
+        let command = format!(
+            "sh -c 'cat {}; echo x >> {}'",
+            target.display(),
+            counter.display()
+        );
+
+        bash.call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        // A fixed timer is racy: on a loaded box it can elapse before the hold exists, and then
+        // the held call's own FIRST run is cancelled instead of the hold — a different path that
+        // says "cancelled by the user" and proves nothing about interrupting a hold.
+        // Stop only once TWO runs have COMPLETED — the seeding call and the held call's first run
+        // — so the stop always lands INSIDE the hold, while it sleeps, never in a run.
+        let flag2 = stopped.clone();
+        let watched = counter.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                let runs = std::fs::read_to_string(&watched)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                if runs >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag2.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let held = started.elapsed();
+        let text = outcome_text(&second);
+        assert!(
+            text.contains("stopped"),
+            "the hold reports the stop that ended it: {text}"
+        );
+        assert!(
+            held < Duration::from_secs(30),
+            "the stop must end the hold before the cap: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: `force` opts one call out of the hold even when it is a repeat, so the model keeps
+    /// the escape hatch the brief requires.
+    #[tokio::test]
+    async fn force_skips_the_hold() {
+        let dir = temp_dir();
+        let target = dir.join("forced.txt");
+        std::fs::write(&target, "same\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+        bash.call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+
+        let outcome = bash
+            .call(
+                serde_json::json!({ "command": command, "force": true }),
+                &ctx,
+            )
+            .await;
+        let text = outcome_text(&outcome);
+        assert!(
+            !text.contains("poll:"),
+            "a forced poll returns bare, with no hold and no note: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
