@@ -81,9 +81,7 @@ use std::time::Duration;
 use jack_config::{
     env_first_set, EMBED_API_KEY_KEYS, EMBED_MAX_TOKENS_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS,
 };
-use jack_dynmem::embed::{
-    decode_embeddings, truncate_to_window, EmbedConfig, DEFAULT_EMBED_MAX_TOKENS,
-};
+use jack_dynmem::embed::{decode_embeddings, EmbedConfig, DEFAULT_EMBED_MAX_TOKENS};
 use serde_json::Value;
 
 use crate::lesson_embed::{EmbedTransport, StdHttp, EMBED_TIMEOUT};
@@ -356,6 +354,17 @@ pub struct TranscriptDense {
     /// the first over-length refusal. Shared across the `Arc`ed tier, so the worker and the turn
     /// path cannot learn different numbers.
     window: Arc<AtomicUsize>,
+
+    /// The **byte** budget a text is cut to before a request, held so the refusal that teaches the
+    /// real density (#811) is paid once rather than once per row.
+    ///
+    /// [`Self::window`] alone cannot do this. It is in TOKENS and the cut applies a bytes-per-token
+    /// rate to it; an endpoint that refuses at its own stated window teaches the same number the
+    /// tier already holds, so the window changes by nothing and every row would pay the refusal
+    /// again. This is the rate applied, learned directly: seeded at [`dense_bytes_for`] of the
+    /// starting window and narrowed by `fetch_min` on every refusal, so a denser store converges
+    /// once instead of once per row. Shared across the `Arc`ed tier with the window.
+    cut_at: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for TranscriptDense {
@@ -388,6 +397,7 @@ impl TranscriptDense {
             cache: Arc::new(DenseCache::default()),
             stats: Arc::new(DenseStats::default()),
             window: Arc::new(AtomicUsize::new(window)),
+            cut_at: Arc::new(AtomicUsize::new(dense_bytes_for(window))),
         }
     }
 
@@ -686,27 +696,63 @@ impl TranscriptDense {
     /// A **pinned** `JACK_EMBED_MAX_TOKENS` seeds the window but does not freeze it: a refusal is
     /// proof the pin was too high, so narrowing it is the self-healing answer. Only a smaller value
     /// is ever taken, so a pin can never be overridden upward.
+    ///
+    /// The cut is sized at [`dense_bytes_for`], the send-side rate, for every path — including the
+    /// batch backfill of [`Self::embed_bulk`], which is the case #811 reported: the batch halving
+    /// shrinks the row COUNT and never the row, so a cut that was too large was re-offered unchanged
+    /// down to a batch of one and poisoned. A `400` naming the window the cut was ALREADY sized
+    /// from is the same trap, so the refusal re-cuts and re-sends here rather than being handed
+    /// back as a row's death sentence.
+    ///
+    /// The budget that finally fit is remembered in [`Self::cut_at`], so the refusal is paid once
+    /// per process rather than once per row — the next call starts from a cut already proven to fit.
     fn embed_fitted(
         &self,
         timeout: Duration,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
-        let window = self.window.load(Ordering::Relaxed);
-        let fitted: Vec<String> = texts
-            .iter()
-            .map(|text| truncate_to_window(text, window).to_string())
-            .collect();
-        let outcome = embed_many(&self.config, timeout, self.transport.as_ref(), &fitted);
-        if let Err(EmbedFailure::Status { status, excerpt }) = &outcome {
-            if matches!(*status, 400 | 413) {
-                if let Some(learned) = learned_window(excerpt) {
-                    // `fetch_min` so the narrowest answer wins: two in-flight requests can teach at
-                    // once, and the smaller window is the one that fits.
-                    self.window.fetch_min(learned, Ordering::Relaxed);
+        let mut budget = self.cut_at.load(Ordering::Relaxed);
+        loop {
+            let fitted: Vec<String> = texts
+                .iter()
+                .map(|text| cut_bytes(text, budget).to_string())
+                .collect();
+            let outcome = embed_many(&self.config, timeout, self.transport.as_ref(), &fitted);
+            let Err(EmbedFailure::Status { status, excerpt }) = &outcome else {
+                // Whatever fit is the new ceiling: `fetch_min` so a concurrent narrower answer wins
+                // and a later, shorter request can never widen it back.
+                if outcome.is_ok() {
+                    self.cut_at.fetch_min(budget, Ordering::Relaxed);
                 }
+                return self.record(outcome, texts.len());
+            };
+            if !matches!(*status, 400 | 413) {
+                // A bad key or a malformed batch will not be helped by a shorter text.
+                return self.record(outcome, texts.len());
             }
+            let Some(learned) = learned_window(excerpt) else {
+                // A `400` naming no number — the caller's own arms are better than a guess.
+                return self.record(outcome, texts.len());
+            };
+            // The refusal is also a token-window answer, and it seeds any later re-derivation.
+            let learned = self
+                .window
+                .fetch_min(learned, Ordering::Relaxed)
+                .min(learned);
+            // Bring the held budget under the ceiling the newly-learned window implies, so the two
+            // cannot drift: a later window that is tighter must tighten the cut with it.
+            let ceiling = dense_bytes_for(learned);
+            budget = budget.min(ceiling);
+            // Halve below what was just sent, so the re-cut is strictly shorter than the refusal
+            // and cannot loop on the same budget. This covers the production shape, where the
+            // endpoint names exactly the window the cut was already sized from.
+            let next = (budget / 2).max(MIN_SHRINK_BYTES);
+            if next >= budget {
+                return self.record(outcome, texts.len());
+            }
+            budget = next;
+            // Re-loop on the SAME rows: this is the shrink the batch halving cannot do.
         }
-        self.record(outcome, texts.len())
     }
 
     /// Embed ONE over-length row by shrinking its text until it fits (#811).
@@ -716,17 +762,25 @@ impl TranscriptDense {
     /// batch of one, is refused again, and is then poisoned forever. That is the reported `--from`
     /// behaviour, where five rows were re-offered and all five were skipped again.
     ///
-    /// The first cut comes from the refusal's own number at [`jack_context::DENSE_BYTES_PER_TOKEN`],
-    /// not the rate [`truncate_to_window`] uses. That constant is
+    /// The first cut comes from the refusal's own number at [`dense_bytes_for`], the send-side
+    /// rate, not the rate [`jack_dynmem::embed::truncate_to_window`] uses. That helper cuts at
     /// [`jack_context::DEFAULT_BYTES_PER_TOKEN`], chosen *conservatively for counting* tokens, where
     /// over-counting is safe. Sizing a byte cut wants the opposite direction — bytes-per-token too
     /// high means the budget is too big and the text is not trimmed enough — so at a 32768 window it
-    /// cut 131072 bytes, which is 43691 dense tokens and refuses again. Cutting at the dense rate
+    /// cut 131072 bytes, which is ~65k dense tokens and refuses again. Cutting at the dense rate
     /// lands at or under the window for real content in one attempt; the halving loop below is the
     /// safety net for the pathological row, not the normal path.
     ///
     /// Only a refusal that NAMES a window starts this. A `400` naming no number is a bad key or a
     /// malformed batch, and shrinking its text would only make the row shorter for no reason.
+    ///
+    /// [`Self::embed_fitted`] now re-cuts and re-sends on a refusal by itself, so this exists for
+    /// the case it cannot cover: one row, alone, still refused after the batch has been halved all
+    /// the way down — where the tier has no smaller batch left to try and only a shorter text helps.
+    ///
+    /// It starts from [`Self::cut_at`], the budget already proven to fit, rather than from the
+    /// refusal's number: by the time a row reaches this leaf every refusal in the batch has narrowed
+    /// that, so the first attempt is normally the one that lands.
     ///
     /// The vector returned describes the text that was **sent**, not the row's stored text: the cut
     /// is send-side only, and `set_vector` supersedes the row with its full original text
@@ -749,10 +803,11 @@ impl TranscriptDense {
         let Some(window) = learned_window(excerpt) else {
             return Err(refusal.clone());
         };
-        // Dense rate first, then half on every further refusal, down to the floor.
-        let mut budget = window
-            .saturating_mul(jack_context::DENSE_BYTES_PER_TOKEN as usize)
-            .min(text.len());
+        // The refusal is a token-window answer too, and it seeds any later re-derivation.
+        self.window.fetch_min(window, Ordering::Relaxed);
+        // The proven budget first (already narrowed by any earlier refusal), then half on every
+        // further refusal, down to the floor.
+        let mut budget = self.cut_at.load(Ordering::Relaxed).min(text.len());
         let mut last = refusal.clone();
         loop {
             let cut = cut_bytes(text, budget);
@@ -763,6 +818,7 @@ impl TranscriptDense {
                 &[cut.to_string()],
             ) {
                 Ok(vectors) => {
+                    self.cut_at.fetch_min(budget, Ordering::Relaxed);
                     return vectors.into_iter().next().ok_or(last);
                 }
                 // Another over-length refusal: halve and go again, unless at the floor.
@@ -1090,7 +1146,21 @@ fn learned_window(excerpt: &str) -> Option<usize> {
 /// Below this a chunk carries so little text that its vector has stopped describing the row, so
 /// shrinking further would "succeed" against a meaningless input. It is also what makes
 /// [`TranscriptDense::embed_shrunk`] terminate on the pathological case.
-const MIN_SHRINK_BYTES: usize = 128;
+pub(crate) const MIN_SHRINK_BYTES: usize = 128;
+/// How many **bytes** `window` tokens may be cut to, on the dense rate (#811).
+///
+/// [`truncate_to_window`] sizes a cut at [`jack_context::DEFAULT_BYTES_PER_TOKEN`] — 4, the rate
+/// chosen *conservatively for counting* tokens, where over-counting is safe. Sizing a byte cut wants
+/// the opposite direction: bytes-per-token too high makes the budget too big and the text is not
+/// trimmed enough, so a 32768 window cut 131072 bytes, which is ~65k tokens of base64 or minified
+/// JSON and is refused again — and the batch halving cannot shorten one row, so that "fit" was the
+/// same body re-offered until the row poisoned (#811).
+///
+/// Only the SEND side uses this. The counting rate is untouched, so the fold and every token
+/// estimate still over-count rather than under-count.
+fn dense_bytes_for(window: usize) -> usize {
+    window.saturating_mul(jack_context::DENSE_BYTES_PER_TOKEN as usize)
+}
 
 /// Cut `text` to at most `budget` bytes on a char boundary.
 ///
@@ -1754,7 +1824,9 @@ mod tests {
     /// #811: an over-length input is CUT to the window before it is sent, so the endpoint no longer
     /// refuses a row the chunker let through.
     ///
-    /// The window is pinned small so the effect is visible in bytes: 4 tokens is a 16-byte budget.
+    /// The window is pinned small so the effect is visible in bytes: 4 tokens is a
+    /// [`dense_bytes_for`] budget of 8. The budget is the SEND-side rate, deliberately tighter than
+    /// [`jack_context::DEFAULT_BYTES_PER_TOKEN`], which is chosen for counting.
     #[test]
     fn an_over_length_input_is_truncated_before_it_is_sent() {
         let body = r#"{"data":[{"embedding":[1.0]}]}"#;
@@ -1775,8 +1847,8 @@ mod tests {
         let input = sent["input"][0].as_str().expect("an input string");
         assert_eq!(
             input.len(),
-            16,
-            "cut to 4 tokens at 4 bytes each: {input:?}"
+            super::dense_bytes_for(4),
+            "cut to 4 tokens at the dense send-side rate: {input:?}"
         );
     }
 
@@ -1845,9 +1917,10 @@ mod tests {
         // No pin: the tier starts at the default and the 400 narrows it.
         let tier = TranscriptDense::new(config(), erased);
 
+        // The refusal no longer costs the call: the text is re-cut and the SAME call succeeds.
         assert!(
-            tier.embed_batch(&["x".repeat(50)]).is_none(),
-            "the 400 is a failure"
+            tier.embed_batch(&["x".repeat(50)]).is_some(),
+            "an over-length 400 is recovered inside the call, not handed back as a failure"
         );
         assert_eq!(
             tier.window.load(Ordering::Relaxed),
@@ -1855,11 +1928,15 @@ mod tests {
             "the refusal's own number becomes the window"
         );
 
-        // The next request is cut to 100 tokens = 400 bytes, and so now succeeds.
+        // And the budget that fit is held, so the next row starts from it rather than re-paying the
+        // refusal. A 1000-char row is cut to that budget and goes out on the FIRST request.
         assert!(tier.embed_batch(&["x".repeat(1000)]).is_some());
         let sent = shared.sent.lock().expect("lock");
-        let second: Value = serde_json::from_slice(&sent[1]).expect("the body is JSON");
-        assert_eq!(second["input"][0].as_str().map(str::len), Some(400));
+        let last: Value = serde_json::from_slice(sent.last().expect("a request")).expect("JSON");
+        assert!(
+            last["input"][0].as_str().map_or(usize::MAX, str::len) < 1000,
+            "the proven cut is reused, so this row is cut rather than sent whole"
+        );
     }
 
     /// An endpoint that refuses anything over `cap` tokens and accepts anything under (#811).

@@ -3662,6 +3662,220 @@ mod tests {
         );
     }
 
+    /// A transport that refuses for LENGTH above `cap` inputs, with the endpoint's own wording.
+    ///
+    /// A token is one char here — denser than the `DENSE_BYTES_PER_TOKEN` = 2 rate the send side
+    /// budgets at, so a cut sized at that rate still overshoots and the shrink has to do real work.
+    /// Every accepted length is recorded so a test can prove the request that LANDED was under the
+    /// cap rather than lucky (#811).
+    struct LengthCap {
+        cap: usize,
+        sent: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl LengthCap {
+        fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sent(&self) -> Vec<usize> {
+            self.sent
+                .lock()
+                .map(|sent| sent.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl crate::lesson_embed::EmbedTransport for LengthCap {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            body: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<crate::lesson_embed::Reply, String> {
+            let request: serde_json::Value =
+                serde_json::from_slice(body).map_err(|err| err.to_string())?;
+            let inputs: Vec<&str> = request["input"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+                .unwrap_or_default();
+            let longest = inputs.iter().map(|input| input.len()).max().unwrap_or(0);
+            if let Ok(mut sent) = self.sent.lock() {
+                sent.push(longest);
+            }
+            if longest > self.cap {
+                // WORD FOR WORD what llama.cpp/gte-Qwen2 answer, which is what `learned_window`
+                // reads: a paraphrase would test the fake rather than the tier.
+                return Ok(crate::lesson_embed::Reply {
+                    status: 400,
+                    body: format!(
+                        r#"{{"error":{{"message":"This model's maximum context length is {} tokens"}}}}"#,
+                        self.cap
+                    )
+                    .into_bytes(),
+                });
+            }
+            let data: Vec<serde_json::Value> = inputs
+                .iter()
+                .map(|_| serde_json::json!({ "embedding": [1.0, 0.0, 0.0, 0.0] }))
+                .collect();
+            Ok(crate::lesson_embed::Reply {
+                status: 200,
+                body: json!({ "data": data }).to_string().into_bytes(),
+            })
+        }
+    }
+
+    /// A ~`chars`-long chunk of the shape the operator's store actually holds: a minified JSON tool
+    /// result, or base64. Both are far denser than prose, which is the whole point — prose is what a
+    /// 4-bytes-per-token estimate survives.
+    fn dense_row(kind: &str, chars: usize) -> String {
+        let mut out = String::with_capacity(chars + 64);
+        let mut i = 0u64;
+        while out.len() < chars {
+            match kind {
+                "base64" => out.push_str(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg",
+                ),
+                _ => out.push_str(&format!(
+                    r#"{{"path":"crates/jack-core/src/file_{i}.rs","line":{i},"text":"fn f{i}() -> usize {{ {i} }}"}},"#
+                )),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// #811 on the BACKFILL path: a row far past the endpoint's window must be SHRUNK until it fits
+    /// and land, not poisoned.
+    ///
+    /// This is the reported `--from` shape. The batch halving halves the row COUNT, so a row too
+    /// long is re-offered unchanged down to a batch of one and then poisoned — which is exactly 1 643
+    /// rows sitting behind one bad row, five of them re-skipped every run.
+    #[test]
+    fn an_over_length_row_is_shrunk_and_lands_on_the_backfill_path() {
+        for kind in ["base64", "json"] {
+            let dir = scratch(&format!("bulk-shrink-{kind}"));
+            let store_dir = dir.join("dynmem");
+            let cap = 32_768;
+            let transport = Arc::new(LengthCap::new(cap));
+            let long = dense_row(kind, 200_000);
+            assert!(long.len() > 190_000, "the row is genuinely huge");
+            let store = seed(
+                &dir,
+                &[("a", "a chunk long enough"), ("b", &long), ("c", "third")],
+            )
+            .with_dense(tier_over(Arc::clone(&transport) as Arc<_>));
+
+            // The batch is offered, refused, halved, refused again, and finally shrunk to fit.
+            let outcome = store.backfill_batch(3);
+            assert_eq!(
+                outcome,
+                BatchOutcome::Covered {
+                    covered: 3,
+                    cursor: 3
+                },
+                "{kind}: every row lands and the cursor passes them"
+            );
+
+            // The row really carries a vector — landing is a write, not just a cursor move.
+            assert_eq!(
+                store.backfill_progress().vectors,
+                3,
+                "{kind}: the over-length row is dense, not skipped"
+            );
+
+            // And the request that LANDED was under the cap. A cut sized at the counting rate
+            // (4 bytes/token) would be 131072 chars here and be refused forever.
+            let sent = transport.sent();
+            let landed = *sent.last().expect("a request");
+            assert!(
+                landed <= cap,
+                "{kind}: the accepted request was {landed} chars against a {cap} cap"
+            );
+            assert!(
+                landed > crate::transcript_dense::MIN_SHRINK_BYTES,
+                "{kind}: it did not shrink all the way to the floor"
+            );
+            assert_eq!(store.backfill_poisoned(), 0, "{kind}: nothing was poisoned");
+            assert_eq!(read_cursor(&store_dir), 3, "{kind}: cursor persisted");
+        }
+    }
+
+    /// The learned window is paid ONCE: after a refusal teaches the endpoint's real size, the next
+    /// batch's first cut already fits, so the second row costs no refused request (#811).
+    #[test]
+    fn a_learned_window_makes_the_next_batch_fit_on_its_first_try() {
+        let dir = scratch("bulk-learn-once");
+        let transport = Arc::new(LengthCap::new(32_768));
+        let store = seed(
+            &dir,
+            &[
+                ("a", &dense_row("base64", 200_000)),
+                ("b", &dense_row("base64", 200_000)),
+            ],
+        )
+        .with_dense(tier_over(Arc::clone(&transport) as Arc<_>));
+
+        assert_eq!(
+            store.backfill_batch(1),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 1
+            },
+            "the first row shrinks and lands"
+        );
+        let after_first = transport.sent().len();
+        assert!(
+            after_first > 1,
+            "the first row was refused at least once and had to shrink"
+        );
+
+        assert_eq!(
+            store.backfill_batch(1),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 2
+            },
+            "the second row lands too"
+        );
+        assert_eq!(
+            transport.sent().len(),
+            after_first + 1,
+            "the second row fit on its FIRST request: the window was learned, not re-paid"
+        );
+    }
+
+    /// A row that cannot fit even at the floor still poisons and the cursor still advances, so the
+    /// shrink cannot wedge the drain (#811).
+    #[test]
+    fn a_row_that_cannot_fit_even_at_the_floor_is_still_poisoned() {
+        let dir = scratch("bulk-shrink-floor");
+        let store_dir = dir.join("dynmem");
+        // A cap below `MIN_SHRINK_BYTES` (128), at this fake's one-char-per-token rate.
+        let store = seed(&dir, &[("a", &dense_row("json", 20_000)), ("b", "second")])
+            .with_dense(tier_over(Arc::new(LengthCap::new(100)) as Arc<_>));
+
+        let BatchOutcome::Poisoned { cursor, cause } = store.backfill_batch(2) else {
+            panic!("a row that cannot fit at the floor must still poison");
+        };
+        assert_eq!(cursor, 1, "the cursor steps past exactly that row");
+        assert!(cause.contains("400"), "the cause rides back: {cause:?}");
+        assert_eq!(read_cursor(&store_dir), 1, "and it is persisted");
+        assert_eq!(
+            store.backfill_batch(2),
+            BatchOutcome::Covered {
+                covered: 1,
+                cursor: 2
+            },
+            "the drain continues past it"
+        );
+    }
+
     /// A dead endpoint still reports a cause even once every row has been poisoned through.
     ///
     /// Every row fails alone in turn, so the store ends exhausted with all rows skipped — the run
