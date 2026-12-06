@@ -43,7 +43,7 @@
 //! and reported as a cold-start failure, distinct from a slow judgement. `transport_mode` likewise
 //! names the transport actually in effect, not the default `cfg.mode`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -60,6 +60,19 @@ use crate::thread_judge::{EndpointClass, JudgeTransport};
 /// The provision manifest's marker for "the release source was unreachable at provision time"; the
 /// reader then uses [`JudgeManifest::fallback_ref`] instead.
 pub const OFFLINE_REF_SENTINEL: &str = "offline";
+
+/// #815: how many of the child's last stderr lines a death diagnostic carries.
+///
+/// Hunch's failure messages are one to three lines (`no LLM endpoint`, a Python traceback tail), so
+/// five covers the cause with context while keeping the ring, and the emitted record, bounded: a
+/// warm child lives for a whole session and may chatter, and the ring is per-child rather than
+/// per-failure.
+pub const STDERR_TAIL_LINES: usize = 5;
+
+/// #815: the cap on ONE stderr line in the death diagnostic, in characters. A traceback line is
+/// normally well under this; a pathological one (a giant URL, a dumped body) is cut at a character
+/// boundary and marked with an ellipsis so the record stays one bounded line.
+pub const STDERR_LINE_CAP: usize = 400;
 
 /// The provision manifest's **release lock** (#224).
 ///
@@ -1024,7 +1037,7 @@ impl LibraryTransport {
             .arg(config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         // #511: a fresh install's managed config names no endpoint. Hunch never discovers the
         // agent's provider, but it DOES read its own `HUNCH_BACKEND_*`; supply them from Jack's
         // own gateway only where the deployment left them unset (see the precedence on
@@ -1060,18 +1073,47 @@ impl LibraryTransport {
                 return None;
             }
         };
-        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(stdin), Some(stdout)) => (stdin, stdout),
-            _ => {
-                self.record_spawn_attempt(Some(
-                    "child-pipes: stdin/stdout take failed".to_string(),
-                ));
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        };
+        let (stdin, stdout, stderr) =
+            match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+                (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+                _ => {
+                    self.record_spawn_attempt(Some(
+                        "child-pipes: stdin/stdout/stderr take failed".to_string(),
+                    ));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            };
         let (tx, lines) = mpsc::channel();
+        // #815: the child's stderr is drained into this bounded ring on its own thread. It used to
+        // be `Stdio::null()`, so the ONE surface that says why a child died was thrown away — the
+        // field report had `0` verdicts in 6/6 trials and no cause. The thread runs unconditionally
+        // so a chatty child can never block on a full pipe buffer.
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let tail_sink = Arc::clone(&stderr_tail);
+        let stderr_reader = std::thread::Builder::new()
+            .name("jack-judge-child-stderr".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(mut ring) = tail_sink.lock() {
+                        // Bounded: a long-lived warm child (or a chatty one) must not grow this
+                        // without limit; only the last few lines before a death are useful.
+                        if ring.len() == STDERR_TAIL_LINES {
+                            ring.pop_front();
+                        }
+                        ring.push_back(line);
+                    }
+                }
+            });
+        if let Err(err) = stderr_reader {
+            self.record_spawn_attempt(Some(format!("stderr-thread: {err}")));
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         let reader = std::thread::Builder::new()
             .name("jack-judge-child-lines".to_string())
             .spawn(move || {
@@ -1099,6 +1141,7 @@ impl LibraryTransport {
             child,
             stdin,
             lines,
+            stderr_tail,
             next_id: 0,
             warm: false,
             consecutive_timeouts: 0,
@@ -1231,9 +1274,12 @@ impl JudgeTransport for LibraryTransport {
             // An IO error, a closed pipe, or a malformed/uncorrelated reply: the child is out of
             // sync. Drop it and respawn from a clean state on the next call.
             Err(ExchangeFailure::Desync(cause)) => {
+                // #815: name WHY the child died. Without this the field report had `0` verdicts in
+                // every trial and no cause at all — the death is otherwise only ever "desync".
+                let death = death_diagnostic(&mut handle.child, &handle.stderr_tail);
                 failure = Some(format!(
-                    "verdict: FAILED (desync: {cause}; child dropped and respawns on the next call) \
-                     checks={}",
+                    "verdict: FAILED (desync: {cause}; {death}; child dropped and respawns on the \
+                     next call) checks={}",
                     check_ids(checks)
                 ));
                 None
@@ -1280,6 +1326,220 @@ fn check_ids(checks: &BTreeMap<String, YesNoCheck>) -> String {
     checks.keys().cloned().collect::<Vec<_>>().join(",")
 }
 
+/// The replacement written in place of a scrubbed credential (#815).
+const REDACTED: &str = "[redacted]";
+
+/// Redact the credential shapes a judge child's stderr can echo (#815): any `sk-…` token, any
+/// `Bearer <token>`, and any `NAME=value` / `"key": "value"` whose NAME carries `key`/`token`/
+/// `secret`/`password`.
+///
+/// This is deliberately a **local** rule rather than `jack_core::redact`: `jack-core` depends on
+/// this crate, so reaching the other way would be a new edge. It follows the same bias as that
+/// module's `redact_for_log` — over-redaction is cheap on a debug line, a leaked key is not.
+///
+/// The `sk-` and bearer rules are spelled out because the two real secrets in this deployment are a
+/// gateway key (usually bearer-shaped, `sk-…`) and an API-key VALUE the child may echo bare in a
+/// `no LLM endpoint` message, where no assignment surrounds it.
+#[must_use]
+fn redact_stderr(line: &str) -> String {
+    let line = redact_assignments(line);
+    redact_bearer(&line)
+}
+
+/// `sk-…` / `gsk-…` shaped tokens anywhere, and `Bearer <token>` after a case-insensitive `bearer`.
+fn redact_bearer(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(rel) = lower.find("bearer ") else {
+            out.push_str(&scrub_sk_tokens(rest));
+            break;
+        };
+        out.push_str(&scrub_sk_tokens(&rest[..rel]));
+        out.push_str(&rest[rel..rel + "bearer ".len()]);
+        let after = &rest[rel + "bearer ".len()..];
+        let end = after
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/' | '+' | '='))
+            })
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.push_str(REDACTED);
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+/// Mask every `sk-`-prefixed token of 20+ body characters (the shape `jack_core::redact` uses for
+/// the same prefix, so an `sk-short` name is not a false positive).
+fn scrub_sk_tokens(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary && line[i..].starts_with("sk-") {
+            let mut j = i + 3;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
+            {
+                j += 1;
+            }
+            if j - (i + 3) >= 20 {
+                out.push_str("sk-");
+                out.push_str(REDACTED);
+                i = j;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().expect("index is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Mask the value of a bare `NAME=value` / `NAME: value` / `"name": "value"` whose NAME ends in a
+/// credential noun. Covers `HUNCH_BACKEND_KEY=`, `api_key:`, `"api_key": "…"`, `DB_PASSWORD=`.
+fn redact_assignments(line: &str) -> String {
+    const NOUNS: &[&str] = &["key", "token", "secret", "password", "passwd", "credential"];
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'=' | b':') {
+            i += 1;
+            continue;
+        }
+        // A bare key-ish word that ends at this separator.
+        let mut start = i;
+        let mut quoted = false;
+        if start > 0 && bytes[start - 1] == b'"' {
+            quoted = true;
+            start -= 1;
+        }
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'-')
+        {
+            start -= 1;
+        }
+        let word = &lower[start..if quoted { i - 1 } else { i }];
+        if word.len() < 3
+            || !NOUNS.iter().any(|noun| word.ends_with(noun))
+            || (start > 0 && bytes[start - 1].is_ascii_alphanumeric())
+        {
+            i += 1;
+            continue;
+        }
+        let mut p = i + 1;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        let quote = match bytes.get(p) {
+            Some(&b @ (b'"' | b'\'')) => Some(b),
+            _ => None,
+        };
+        if quote.is_some() {
+            p += 1;
+        }
+        let value_start = p;
+        while p < bytes.len()
+            && match quote {
+                Some(q) => bytes[p] != q && bytes[p] != b'\n',
+                None => !matches!(
+                    bytes[p],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'&' | b',' | b';' | b')' | b'}'
+                ),
+            }
+        {
+            p += 1;
+        }
+        let value = &line[value_start..p];
+        if p > value_start && !value.is_empty() && value != REDACTED {
+            out.push_str(&line[cursor..value_start]);
+            out.push_str(REDACTED);
+            cursor = p;
+        }
+        i = p.max(i + 1);
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+/// Cut `line` to [`STDERR_LINE_CAP`] characters, marking the cut; one record must stay ONE line.
+fn cap_line(line: &str) -> String {
+    let folded: String = line
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    match folded.char_indices().nth(STDERR_LINE_CAP) {
+        Some((cut, _)) => format!("{}\u{2026}", &folded[..cut]),
+        None => folded,
+    }
+}
+
+/// #815: the one-line description of a child's death, for the `--debug` sink: its exit status and
+/// the last [`STDERR_TAIL_LINES`] redacted stderr lines.
+///
+/// Built after the child is reaped so `try_wait` can name the code. A still-running child (dropped
+/// on a desync, not exited) reports `still-running` — that shape is the desync cause, not an exit.
+fn death_diagnostic(child: &mut Child, tail: &Mutex<VecDeque<String>>) -> String {
+    let status = match child.try_wait() {
+        Ok(Some(status)) => describe_status(status),
+        Ok(None) => "still-running".to_string(),
+        Err(err) => format!("status-unavailable ({err})"),
+    };
+    let lines: Vec<String> = tail
+        .lock()
+        .map(|ring| {
+            ring.iter()
+                .map(|line| cap_line(&redact_stderr(line)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stderr = if lines.is_empty() {
+        "(none)".to_string()
+    } else {
+        lines.join(" | ")
+    };
+    format!("exit={status} stderr={stderr}")
+}
+
+/// Name an `ExitStatus` the way an operator reads it: a signal name where the OS reports one.
+fn describe_status(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return format!("signal {signal} ({})", signal_name(signal));
+        }
+    }
+    match status.code() {
+        Some(code) => format!("code {code}"),
+        None => "unknown".to_string(),
+    }
+}
+
+/// The few signal numbers a judge child realistically dies of, so the record does not need `kill -l`.
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "unknown",
+    }
+}
+
 /// #443: the child is killed when the **last** handle to it drops, not when any one handle does.
 /// The transport is shared across the session's judge sites, so a per-handle `Drop` would kill the
 /// child out from under the sites still using it. `Inner` is that last-handle owner.
@@ -1298,6 +1558,9 @@ struct ChildHandle {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
+    /// #815: the child's last few stderr lines, kept so a death can say WHY. Drained from a piped
+    /// stderr by its own reader thread; bounded by [`STDERR_TAIL_LINES`].
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     next_id: u64,
     /// #514: whether this child has answered at least one request. A cold child's exchange gets the
     /// separate spawn budget on top of the judgement budget.
@@ -3515,6 +3778,128 @@ done"#,
             "an explicit JACK_JUDGE_MODEL is never replaced: {managed}"
         );
         drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- #815: the child's stderr is kept, and the death diagnostic names it ----
+
+    /// The three credential shapes the brief names all go through the scrubber: an `sk-…` token, a
+    /// bearer value, and an assignment / JSON key carrying the key. The URL, the model and the
+    /// ordinary prose are NOT secret, so they must survive — a redactor that masks everything is
+    /// no more readable than one that masks nothing.
+    #[test]
+    fn the_stderr_redactor_masks_keys_and_keeps_the_diagnosis() {
+        for (raw, secret) in [
+            (
+                "gateway key sk-live-0123456789abcdefghij rejected",
+                "0123456789abcdefghij",
+            ),
+            ("Authorization: Bearer tok-9f3a2b1c0d", "tok-9f3a2b1c0d"),
+            (
+                "HUNCH_BACKEND_KEY=s3cr3t-gateway-value",
+                "s3cr3t-gateway-value",
+            ),
+            ("{\"api_key\": \"abc123xyz\"}", "abc123xyz"),
+            ("api_key: hunter2", "hunter2"),
+        ] {
+            let out = redact_stderr(raw);
+            assert!(
+                !out.contains(secret),
+                "{secret} leaked from {raw:?}: {out:?}"
+            );
+            assert!(
+                out.contains(REDACTED),
+                "nothing was masked in {raw:?}: {out:?}"
+            );
+        }
+        // The non-secret parts of a real Hunch failure survive verbatim.
+        let raw = "no LLM endpoint at http://172.30.40.9:9510/v1 (model Qwen4-35B-A3B-uncensored) key sk-live-0123456789abcdefghij";
+        let out = redact_stderr(raw);
+        assert!(out.contains("no LLM endpoint"), "{out:?}");
+        assert!(out.contains("172.30.40.9:9510/v1"), "{out:?}");
+        assert!(!out.contains("0123456789abcdefghij"), "{out:?}");
+    }
+
+    /// A child that writes its reason to stderr and then EXITS: the verdict is fail-open, and the
+    /// sink must say the exit status and the last stderr line with the key scrubbed. This is the
+    /// reported shape (`0` verdicts, no cause); without the diagnostic the reason is discarded.
+    ///
+    /// The negative arm: with `.stderr(Stdio::null())` restored, the `stderr=` half is `(none)` and
+    /// the `done` marker is missing, so the assertions fail.
+    #[test]
+    fn a_child_that_dies_on_stderr_is_reported_with_its_exit_and_reason() {
+        let dir = temp_dir("stderr-death");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        // Read is irrelevant here: the child dies on its own after writing the reason.
+        let child = child_script(
+            &dir,
+            "echo 'fatal: no LLM endpoint' >&2\n\
+             echo 'HUNCH_BACKEND_KEY=sk-live-0123456789abcdefghij' >&2\n\
+             echo 'done' >&2\n\
+             exit 3",
+        );
+        let sink = dir.join("debug.log");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_debug_sink(Some(sink.clone()));
+        let verdict = transport.judge(&json!({}), &checks(), None, ANSWER_CEILING_MS);
+        assert!(verdict.is_none(), "a dead child is fail-open");
+        drop(transport);
+
+        let log = std::fs::read_to_string(&sink).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("desync"))
+            .unwrap_or_else(|| panic!("no desync line in the sink: {log}"));
+        assert!(line.starts_with("[hunch] "), "the established tag: {line}");
+        assert!(
+            line.contains("exit=code 3"),
+            "the exit status must be named: {line}"
+        );
+        assert!(
+            line.contains("stderr=fatal: no LLM endpoint"),
+            "the child's own reason must be carried: {line}"
+        );
+        assert!(
+            line.contains("| done"),
+            "the LAST line, not the first: {line}"
+        );
+        assert!(
+            !line.contains("0123456789abcdefghij"),
+            "the key value must be scrubbed: {line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ring is BOUNDED: a child that screams more than [`STDERR_TAIL_LINES`] lines keeps only
+    /// the tail, so a warm chatty child cannot grow the record without limit.
+    #[test]
+    fn only_the_last_stderr_lines_are_kept() {
+        let dir = temp_dir("stderr-ring");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        let child = child_script(
+            &dir,
+            "i=0\n\
+             while [ $i -lt 40 ]; do echo \"line-$i\" >&2; i=$((i+1)); done\n\
+             exit 1",
+        );
+        let sink = dir.join("debug.log");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None))
+            .with_debug_sink(Some(sink.clone()));
+        let _ = transport.judge(&json!({}), &checks(), None, ANSWER_CEILING_MS);
+        drop(transport);
+
+        let log = std::fs::read_to_string(&sink).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("desync"))
+            .unwrap_or_else(|| panic!("no desync line in the sink: {log}"));
+        assert!(line.contains("line-39"), "the tail is kept: {line}");
+        assert!(
+            !line.contains("line-0 "),
+            "the head is dropped, so the record stays bounded: {line}"
+        );
+        let kept = line.matches("line-").count();
+        assert_eq!(kept, STDERR_TAIL_LINES, "bounded to the ring size: {line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
