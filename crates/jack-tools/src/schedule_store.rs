@@ -763,7 +763,10 @@ pub fn render_scoped(store: &ScheduleStore, now_ms: u64, me: Option<&str>) -> St
     said.join("\n")
 }
 
-/// One listing row: `s1 — every 10m, fires 1/24, next in 540s — owner — prompt`.
+/// One listing row: `s1 — every 10m, next in 540s — 1/24 fired, expires in 4m — owner — prompt`.
+///
+/// The `N/max fired` and `expires in` halves are the store's own wording, kept deliberately: the
+/// tool's listing has always said it that way, so the two surfaces read alike.
 fn row(schedule: &Schedule, now_ms: u64, me: Option<&str>) -> String {
     let repeat = if schedule.once {
         "once".to_string()
@@ -776,8 +779,13 @@ fn row(schedule: &Schedule, now_ms: u64, me: Option<&str>) -> String {
         format!("next in {}s", (schedule.next_fire_ms - now_ms) / 1000)
     };
     let cap = match schedule.max_fires {
-        Some(cap) => format!("fires {}/{cap}", schedule.fires),
-        None => format!("fires {}", schedule.fires),
+        Some(cap) => format!(", {}/{cap} fired", schedule.fires),
+        None => String::new(),
+    };
+    let expiry = match schedule.expires_at_ms {
+        Some(at) if at <= now_ms => ", expired".to_string(),
+        Some(at) => format!(", expires in {}m", (at - now_ms) / 60_000),
+        None => String::new(),
     };
     // The owner is stated on a held row only: on a row of the session's own it is the session
     // itself, and repeating it on every line is noise.
@@ -797,7 +805,10 @@ fn row(schedule: &Schedule, now_ms: u64, me: Option<&str>) -> String {
         (None, _) => " — ownerless".to_string(),
     };
     let first = schedule.prompt.trim().lines().next().unwrap_or("");
-    format!("{} — {repeat}, {cap}, {when}{owner} — {first}", schedule.id)
+    format!(
+        "{} — {repeat}, {when}{cap}{expiry}{owner} — {first}",
+        schedule.id
+    )
 }
 
 /// Milliseconds since the epoch, for a caller that has no clock of its own.

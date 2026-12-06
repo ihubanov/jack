@@ -273,6 +273,10 @@ mod tests {
                 "/resume",
                 "/rewind",
                 "/takeover",
+                // #819 added `/schedules` (s-ch-`e`-d-u-l-e-s), which the same #512 rule
+                // obliges the matcher to offer. Ten characters, so it sorts after
+                // `/takeover` (9) and before `/review-queue` (13).
+                "/schedules",
                 "/review-queue"
             ]
         );
