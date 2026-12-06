@@ -374,6 +374,26 @@ main() {
     say "   container stderr: $(wc -l <"$stderr_tail") line(s)"
   fi
 
+  # Engine-side failures are NOT the judge's answer, and must not be reported as one: a verdict read
+  # off a container that never started finds no log and reds the judge for an engine problem. `124`
+  # is `timeout`'s own code, `125` is the engine failing to run the container at all (no such image,
+  # daemon down, a bad mount source). Exit 4, as the contract above says.
+  case "$rc" in
+    124|125)
+      say
+      say "-- last stderr lines (the ENGINE's account) --"
+      if [ -s "$stderr_tail" ]; then tail -n 30 "$stderr_tail"; else say "(nothing on stderr)"; fi
+      say
+      if [ "$rc" -eq 124 ]; then
+        say "GATE FAIL: the container run timed out after ${timeout}s (exit 124)."
+      else
+        say "GATE FAIL: the engine could not run the container (exit 125)."
+      fi
+      say "This says nothing about the judge yet — it never ran. Fix the engine/image/inputs."
+      exit 4
+      ;;
+  esac
+
   say
   say "== verdict (from $log)"
   local vrc=0
@@ -461,19 +481,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length", 0) or 0)
-        if length:
-            self.rfile.read(length)
-        # The judge's own shape: a calibrated one-token choice, with the thinking-off fragment the
-        # #802 record requires, and `finish_reason=length` because a one-token cap truncates.
+        body = json.loads(self.rfile.read(length)) if length else {}
+        # ONE server runs for every case, so a case signals through the MODEL it asks for rather
+        # than through the server's environment: a name containing "nologprob" is a backend that
+        # drops logprobs, which is the failure the child has to catch.
+        nolog = "nologprob" in str(body.get("model", ""))
+        # The judge's own shape, and the LOGPROBS are the load-bearing half: Hunch parses
+        # `choices[0].logprobs.content` and raises `backend returned no logprobs` without it
+        # (hunch/engine.py, `_parse`). A reply that carries only `message.content` reads as correct
+        # and is not -- which is how this stub stood green over a wire the real child rejects.
+        # `one_token` takes the FIRST token, so the answer is first and is the allowed label "Y".
+        # `finish_reason=length` because a one-token cap truncates.
+        choice = {
+            "index": 0,
+            "message": {"role": "assistant", "content": "Y"},
+            "finish_reason": "length",
+        }
+        if not nolog:
+            choice["logprobs"] = {"content": [{
+                "token": "Y",
+                "logprob": -0.02,
+                "top_logprobs": [
+                    {"token": "Y", "logprob": -0.02},
+                    {"token": "N", "logprob": -4.02},
+                ],
+            }]}
         self._send({
             "id": "chatcmpl-stub",
             "object": "chat.completion",
-            "model": "stub-judge",
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": "Y"},
-                "finish_reason": "length",
-            }],
+            "model": body.get("model", "stub-judge"),
+            "choices": [choice],
             "usage": {"prompt_tokens": 40, "completion_tokens": 1, "total_tokens": 41},
         })
 
@@ -529,11 +566,17 @@ if case.get("child_dead") == "1":
     raise SystemExit(1)
 
 body = {
-    "model": "stub-judge",
+    # The case's model, so a case can select a different stub backend. The server keys its
+    # behaviour off this name; the real child takes it from JACK_JUDGE_MODEL.
+    "model": case.get("model", "stub-judge"),
     "messages": [{"role": "user", "content": "answerable? Y or N"}],
     "max_tokens": 1,
     "temperature": 0,
     "structured_outputs": {"choice": ["Y", "N"]},
+    # Both are on the real request whenever the backend is treated as constrained
+    # (hunch/engine.py, `_request`), and the answer is parsed off `top_logprobs`.
+    "logprobs": True,
+    "top_logprobs": 2,
     "chat_template_kwargs": {"enable_thinking": False},
 }
 req = urllib.request.Request(
@@ -543,8 +586,16 @@ req = urllib.request.Request(
 )
 with urllib.request.urlopen(req, timeout=10) as resp:
     reply = json.loads(resp.read())
-content = reply["choices"][0]["message"]["content"]
-print(json.dumps({"smoke": {"answer": content}}))
+
+# Read the verdict the way Hunch does (`_parse`, one_token mode): the FIRST token's label, off the
+# logprobs. Reading `message.content` instead is what a stub normally does, and it hides the case
+# where the endpoint sends no logprobs at all -- so this raises exactly as the real engine does.
+toks = reply["choices"][0].get("logprobs", {}).get("content") or []
+if not toks:
+    sys.stderr.write("hunch: backend returned no logprobs\n")
+    raise SystemExit(1)
+answer = str(toks[0]["token"]).strip()
+print(json.dumps({"smoke": {"answer": answer}}))
 PYCHILD
   # The child the mount exposes. It has to be THIS file: the tree was created empty above, and an
   # empty `bin/jack-hunch` would exec-fail in the stub exactly as a missing one does for real.
@@ -659,6 +710,20 @@ if argv and argv[0] == "rm":
     raise SystemExit(0)
 assert argv[0] == "run", f"expected 'run', got {argv[0]!r}"
 rest = argv[1:]
+
+# A forced engine exit, so the gate's 124/125 handling is drivable without a real daemon. Read from
+# the CASE (the engine inherits the gate's environment), not from a flag: the engine has no flags of
+# its own. 124 is the timeout expiring, so that case SLEEPS and lets `timeout` kill it.
+case = dict(
+    line.partition("=")[::2]
+    for line in open(os.environ["STUB_CASE"]).read().splitlines() if "=" in line
+)
+forced = case.get("engine_rc")
+if forced:
+    if forced == "124":
+        import time
+        time.sleep(60)
+    raise SystemExit(int(forced))
 mounts, env = [], dict(os.environ)
 i, cmd = 0, None
 takes_value = {"--name", "--platform", "--workdir", "--network", "--image"}
@@ -716,12 +781,23 @@ PYENGINE
     local label="$1" want="$2"; shift 2
     printf '%s\n' "$@" >"$casefile"
     local got=0
+    # A case line `model=<id>` picks the stub backend; `timeout=<s>` shortens the run so the 124
+    # (timeout) path is reachable without waiting the default.
+    local model="stub-judge" tmo=180
+    local line
+    while read -r line; do
+      case "$line" in
+        model=*)   model="${line#model=}" ;;
+        timeout=*) tmo="${line#timeout=}" ;;
+      esac
+    done <"$casefile"
     rm -f "$JACK_TRUST_RECORD"
     STUB_CASE="$casefile" JACK_API_KEY=stub \
       bash "$here/judge-gate.sh" \
         --engine "$tmp/fake-engine" --image stub \
         --prefix "$prefix" --judge-tree "$judge" --judge-config "$jcfg" \
-        --base-url "http://127.0.0.1:$port/v1" --model stub-judge --platform linux/amd64 \
+        --base-url "http://127.0.0.1:$port/v1" --model "$model" --platform linux/amd64 \
+        --timeout "$tmo" \
       >"$tmp/$label.out" 2>&1 || got=$?
     printf '%s: exit %s (want %s)\n' "$label" "$got" "$want"
     if [ "$got" = "$want" ]; then ok "$label"; else bad "$label: exit $got, want $want"; sed -n '1,40p' "$tmp/$label.out"; fi
@@ -756,6 +832,31 @@ PYENGINE
   grep -q 'hunch: boom' "$tmp/child-crash-rc.out" \
     && ok "the last stderr lines are printed" \
     || bad "the stderr tail is not printed"
+
+  # 4b. RED — the backend answers, but with NO logprobs. This is the fidelity trap: Hunch reads the
+  # verdict off `choices[0].logprobs.content` and raises `backend returned no logprobs` without it, so
+  # a stub that replied with `message.content` alone would look correct and be exercising a wire the
+  # real child rejects. The model name selects the logprob-dropping backend.
+  run_case no-logprobs 1 "smoke=ok" "verdicts=1" "model=stub-nologprob"
+  grep -q 'backend returned no logprobs' "$tmp/no-logprobs.out" \
+    && ok "a reply with no logprobs is refused, and named" \
+    || bad "the no-logprobs reply was not refused by name"
+
+  # 4c/4d. RED — the ENGINE failed, so the judge never ran and must not be blamed. 125 is the engine
+  # unable to run the container at all; 124 is the run exceeding its timeout. Both exit 4, not 1, and
+  # say so; a verdict read off a container that never started would red the judge for an engine fault.
+  run_case engine-cannot-run 4 "smoke=ok" "verdicts=1" "engine_rc=125"
+  grep -q 'the engine could not run the container' "$tmp/engine-cannot-run.out" \
+    && ok "an engine failure (125) is named as an engine failure" \
+    || bad "the engine failure was not named"
+  grep -q 'never ran' "$tmp/engine-cannot-run.out" \
+    && ok "it says the judge never ran, rather than blaming it" \
+    || bad "it does not say the judge never ran"
+
+  run_case engine-timeout 4 "smoke=ok" "verdicts=1" "engine_rc=124" "timeout=2"
+  grep -q 'timed out after 2s' "$tmp/engine-timeout.out" \
+    && ok "a timeout (124) is named, with the budget" \
+    || bad "the timeout was not named with its budget"
 
   # 5. RED — preflight, and it must NOT start a container: a prefix without bin/jack is the
   # brainless mount, refused by name (exit 3).
