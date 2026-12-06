@@ -315,10 +315,42 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
 /// The tick only runs while the REPL is idle, so a schedule that comes due mid-turn is NOT skipped:
 /// `fire` leaves `next_fire_ms` where it was until a pass actually consumes it, and the next idle
 /// tick fires it then. A read or lock error is reported but never fatal — the poll retries.
-fn fire_due_schedules(config_home: &std::path::Path, queue: &jack_core::PromptQueue) {
-    match jack_tools::schedule_store::fire(config_home, jack_tools::schedule_store::now_ms()) {
-        Ok(fired) if fired.due.is_empty() => {}
+///
+/// #820: the pass is gated on `session`, so only THIS lane's rows fire. A row due under another
+/// lane is left untouched and reported by name instead — held, not stolen, so its owner's next idle
+/// tick still finds it due and runs it as the owner's turn in the owner's project.
+///
+/// Returns one notice text per held row. They come back rather than being drawn here because
+/// `TuiUi::emit` is an `async fn` that MUTATES renderer state before it resolves: a synchronous
+/// callback would drop its future and the notice would never land. The caller is already async, so
+/// it awaits one emit per line.
+fn fire_due_schedules(
+    config_home: &std::path::Path,
+    session: &str,
+    queue: &jack_core::PromptQueue,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    match jack_tools::schedule_store::fire_owned(
+        config_home,
+        jack_tools::schedule_store::now_ms(),
+        Some(session),
+    ) {
+        Ok(fired) if fired.due.is_empty() && fired.held.is_empty() => {}
         Ok(fired) => {
+            // #820: a row due under another lane is left alone and NAMED, so the operator can tell
+            // "armed and waiting for its owner" from "fired here" without opening the store.
+            for held in &fired.held {
+                notices.push(format!(
+                    "-!- schedule {} is due, held for its owner {}",
+                    held.id,
+                    held.owner_session
+                        .as_deref()
+                        .unwrap_or("(none: remove or re-add)")
+                ));
+            }
+            if fired.due.is_empty() {
+                return notices;
+            }
             let text = fired
                 .due
                 .iter()
@@ -329,6 +361,7 @@ fn fire_due_schedules(config_home: &std::path::Path, queue: &jack_core::PromptQu
         }
         Err(err) => eprintln!("error: schedule: {err}"),
     }
+    notices
 }
 
 /// #552: wait for a relay burst to go quiet, with a ceiling on the TOTAL wait.
@@ -1554,9 +1587,12 @@ pub async fn run_interactive(
     // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
     // resolving the home a second time from the environment.
-    set.register(Arc::new(jack_tools::ScheduleTool::with_config_home(
-        config_home.clone(),
-    )));
+    set.register(Arc::new(
+        jack_tools::ScheduleTool::with_config_home(config_home.clone())
+            // #820: a row armed here belongs to THIS session, so a sibling lane's tick holds it
+            // instead of running it in another project with the wrong tools, cwd and memory.
+            .with_owner(plan.id.clone(), cwd.display().to_string()),
+    ));
     // #314: the self-map tool, on the same capture-less route as `Config` and `Schedule` above.
     // It resolves its live facts per call (provider, model, trust, the skill set), and the
     // session-owned fields — the permission mode above all — report null rather than a value
@@ -3558,7 +3594,14 @@ pub async fn run_interactive(
                     // #626: the same tick fires this session's due schedules. It shares the poll
                     // rather than adding a second timer: both are "something outside this process
                     // wants a turn", or have identical cost when idle (one read of a small file).
-                    fire_due_schedules(&config_home, &queued_prompts);
+                    // #820: it passes this session's own id, so it fires only ITS rows.
+                    for notice in fire_due_schedules(&config_home, &plan.id, &queued_prompts) {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Info,
+                            message: notice,
+                        })
+                        .await;
+                    }
                     // #772 §2: an open background row's tail follows a file NO event in this process
                     // announces — the job writes it from its own process. The tick is the redraw
                     // that keeps it live, and it rides this poll rather than adding a timer, like

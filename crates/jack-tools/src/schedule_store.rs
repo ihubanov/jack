@@ -86,6 +86,45 @@ pub struct Schedule {
     /// dropped, so a ten-minute look at CI cannot quietly become a wake nobody remembers adding.
     #[serde(default)]
     pub expires_at_ms: Option<u64>,
+    /// #820: the session that armed this row. Only that session's tick fires it.
+    ///
+    /// Absent on a row written before #820 and on one armed by a caller with no identity. An
+    /// ownerless row is NOT fired by an arbitrary session (see [`fire`]); it waits for the operator
+    /// to claim or remove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
+    /// #820: the project directory the owner was in when it armed the row — the operator-facing
+    /// half of the owner, so a `list` can say which lane a held schedule belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_cwd: Option<String>,
+}
+
+/// #820: who is arming a schedule — the session id plus the project directory it is in.
+///
+/// Both halves are kept: the id is what the fire decision compares (a resumed session keeps it, so
+/// durability is unchanged), and the directory is what the operator reads. A session in the same
+/// project as another is still a different owner, which is the whole point — two lanes in one
+/// worktree must not steal each other's wake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// The arming session's id. Preserved across a `--resume`, which is what keeps #626 durable.
+    pub session: String,
+    /// The arming session's current directory, for display only.
+    pub cwd: String,
+}
+
+impl Owner {
+    /// The short label a fire notice and a `list` line name: the project directory's own name, or —
+    /// for a directory with no name of its own (a filesystem root) — the head of the session id.
+    #[must_use]
+    pub fn label(&self) -> String {
+        Path::new(&self.cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.session.chars().take(8).collect())
+    }
 }
 
 /// The whole store, as it sits on disk.
@@ -225,6 +264,10 @@ fn stale(path: &Path) -> bool {
 /// # Errors
 ///
 /// A lock, read or write failure, or the [`MAX_SCHEDULES`] cap.
+// Eight parameters: the five flat ones, the two independent bounds, and the owner from #820. Each
+// is a distinct scalar the caller already has; a params struct would only move the call site's
+// noise into a struct literal.
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     config_home: &Path,
     prompt: String,
@@ -233,6 +276,7 @@ pub fn add(
     now_ms: u64,
     max_fires: Option<u64>,
     expires_minutes: Option<u64>,
+    owner: Option<&Owner>,
 ) -> Result<Schedule, String> {
     let _lock = Lock::take(config_home)?;
     let mut store = load(config_home)?;
@@ -271,6 +315,8 @@ pub fn add(
         fires: 0,
         max_fires,
         expires_at_ms,
+        owner_session: owner.map(|owner| owner.session.clone()),
+        owner_cwd: owner.map(|owner| owner.cwd.clone()),
     };
     store.schedules.push(schedule.clone());
     store.schedules.sort_by(|a, b| a.id.cmp(&b.id));
@@ -334,10 +380,34 @@ pub struct Fired {
     pub due: Vec<Due>,
     /// How many schedules remain stored.
     pub remaining: usize,
+    /// #820: rows that were due but belong to another session, so this pass held them. They stay
+    /// stored and stay due; the notice names their owner rather than pretending they fired.
+    pub held: Vec<Schedule>,
 }
 
-/// Fire every schedule due at `now_ms`: hand each back as a [`Due`] row, advance a repeater to its
-/// next period and drop a one-shot.
+/// Whether `schedule` may be fired by the caller identified by `owner_session` (#820).
+///
+/// * An owned row fires for its owner only — the same session id, which a `--resume` keeps. A
+///   tick in another lane sees it as due and leaves it alone, so the owner's next tick still fires
+///   it at (or near) the instant it came due rather than wherever another process happened to win.
+/// * An OWNERLESS row (written before #820) is not fired by an arbitrary session. It is left for
+///   the operator to claim or remove, which is the migration rule the issue asks for: an old row
+///   must not surprise an unrelated lane the way s1 did.
+/// * A caller with no identity (`owner_session` `None` — a test, an embedder, `--fire-schedules`)
+///   fires everything, because such a caller is the store's own driver and has no lane to protect.
+fn may_fire_by(schedule: &Schedule, owner_session: Option<&str>) -> bool {
+    let Some(me) = owner_session else {
+        return true;
+    };
+    schedule.owner_session.as_deref() == Some(me)
+}
+
+/// Fire every schedule due at `now_ms` **that belongs to `owner_session`**: hand each back as a
+/// [`Due`] row, advance a repeater to its next period and drop a one-shot.
+///
+/// #820 gated this on the owner. Ownership is matched on the session id alone (see [`Owner`]), so
+/// a resumed session still fires its own rows; a row due under another lane is held rather than
+/// stolen, and comes back on the `Fired` so the caller can say which lane it waits for.
 ///
 /// The advance is computed from **its own** `next_fire_ms`, never from `now_ms`: a tick that arrives
 /// late (the REPL was inside a long turn, the machine was asleep) must not shift the whole phase of
@@ -349,7 +419,11 @@ pub struct Fired {
 ///
 /// A lock, read or write failure. Nothing is written when nothing is due, so an idle tick over an
 /// idle store costs one read.
-pub fn fire(config_home: &Path, now_ms: u64) -> Result<Fired, String> {
+pub fn fire_owned(
+    config_home: &Path,
+    now_ms: u64,
+    owner_session: Option<&str>,
+) -> Result<Fired, String> {
     let _lock = Lock::take(config_home)?;
     let mut store = load(config_home)?;
     let mut fired = Fired::default();
@@ -369,6 +443,12 @@ pub fn fire(config_home: &Path, now_ms: u64) -> Result<Fired, String> {
         let Some(position) = store.schedules.iter().position(|s| s.id == id) else {
             continue;
         };
+        // #820: due, but not this caller's to fire. Its row is left byte-identical — above all its
+        // `next_fire_ms`, so the owner's next tick still finds it due and fires it then.
+        if !may_fire_by(&store.schedules[position], owner_session) {
+            fired.held.push(store.schedules[position].clone());
+            continue;
+        }
         let mut schedule = store.schedules[position].clone();
         schedule.fires = schedule.fires.saturating_add(1);
         // Two ways a row ends besides `once`: it has used its recurrence cap, or its next fire would
@@ -414,16 +494,44 @@ pub fn fire(config_home: &Path, now_ms: u64) -> Result<Fired, String> {
 /// interval would otherwise spend 1440 iterations here.
 const CATCH_UP_MAX: u32 = 64;
 
+/// Fire everything due, whoever owns it — the identity-free form of [`fire_owned`].
+///
+/// This is the pre-#820 behaviour and is what a caller with no session of its own gets: the hidden
+/// `--fire-schedules` test surface, and an embedder driving the store directly. A live lane calls
+/// [`fire_owned`] instead so another lane's rows are held rather than run.
+///
+/// # Errors
+///
+/// As [`fire_owned`].
+pub fn fire(config_home: &Path, now_ms: u64) -> Result<Fired, String> {
+    fire_owned(config_home, now_ms, None)
+}
+
 /// The text a fired turn is given: the schedule's own prompt, framed so the model can tell a
 /// schedule firing from an operator typing, and naming the id it must quote to remove it.
+///
+/// #820: the owner is named too, so a fire that lands somewhere unexpected is identifiable from the
+/// prompt itself rather than only from the store.
 fn fired_text(schedule: &Schedule) -> String {
     let repeat = if schedule.once {
         "once".to_string()
     } else {
         format!("every {}m", schedule.every_ms / 60_000)
     };
+    // #820: the owner rides INSIDE the frame, so an ownerless row keeps the pre-#820 text exactly.
+    let owner = match (&schedule.owner_cwd, &schedule.owner_session) {
+        (Some(cwd), Some(session)) => format!(
+            ", owner {}",
+            Owner {
+                session: session.clone(),
+                cwd: cwd.clone()
+            }
+            .label()
+        ),
+        _ => String::new(),
+    };
     format!(
-        "[schedule {}: {}] {}",
+        "[schedule {}: {}{owner}] {}",
         schedule.id,
         repeat,
         schedule.prompt.trim()
@@ -432,6 +540,11 @@ fn fired_text(schedule: &Schedule) -> String {
 
 /// Render the store for the model — one line per schedule, and an explicit empty line when there is
 /// nothing rather than a bare `[]`.
+///
+/// #820: each line names its owner, because the owner is now part of what a row MEANS — a `due` row
+/// owned by another lane will not be fired here, and the operator has to see that rather than read
+/// `due` as "about to fire". An ownerless row says so, since it is the migration case: it waits for
+/// a claim or a removal and no tick will take it.
 #[must_use]
 pub fn render(store: &ScheduleStore, now_ms: u64) -> String {
     if store.schedules.is_empty() {
@@ -460,8 +573,19 @@ pub fn render(store: &ScheduleStore, now_ms: u64) -> String {
                 Some(at) => format!(", expires in {}m", (at - now_ms) / 60_000),
                 None => String::new(),
             };
+            let owner = match (&schedule.owner_cwd, &schedule.owner_session) {
+                (Some(cwd), Some(session)) => format!(
+                    ", owner {}",
+                    Owner {
+                        session: session.clone(),
+                        cwd: cwd.clone()
+                    }
+                    .label()
+                ),
+                _ => ", ownerless (remove or re-add to claim)".to_string(),
+            };
             format!(
-                "{} {} {} — fires {}{cap}{expiry} ({})",
+                "{} {} {} — fires {}{cap}{expiry}{owner} ({})",
                 schedule.id,
                 when,
                 repeat,
@@ -503,7 +627,7 @@ mod tests {
     #[test]
     fn fire_advances_a_repeater_by_its_own_period_and_keeps_the_phase() {
         let home = scratch("repeat");
-        let added = add(&home, "check CI".into(), 60_000, false, 0, None, None).expect("add");
+        let added = add(&home, "check CI".into(), 60_000, false, 0, None, None, None).expect("add");
         assert_eq!(added.next_fire_ms, 60_000);
         // Fired late, at 3 minutes: it is handed back ONCE (not three times — one prompt, not a
         // burst), and lands on 4 minutes, which is the next multiple of its own period. Landing on
@@ -524,7 +648,7 @@ mod tests {
     #[test]
     fn a_long_gap_stops_at_the_catch_up_ceiling_and_leaves_the_rest_due() {
         let home = scratch("catchup");
-        add(&home, "sweep".into(), 60_000, false, 0, None, None).expect("add");
+        add(&home, "sweep".into(), 60_000, false, 0, None, None, None).expect("add");
         // Two and a half hours late: far more than `CATCH_UP_MAX` (64) one-minute periods. One pass
         // advances at most 64 of them and stops with the row STILL due, so the remainder is caught
         // on the next tick rather than spinning here.
@@ -542,7 +666,17 @@ mod tests {
     #[test]
     fn fire_removes_a_one_shot_and_names_it_in_the_text() {
         let home = scratch("once");
-        add(&home, "audit deps".into(), 60_000, true, 0, None, None).expect("add");
+        add(
+            &home,
+            "audit deps".into(),
+            60_000,
+            true,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("add");
         let fired = fire(&home, 60_000).expect("fire");
         assert_eq!(fired.due.len(), 1);
         assert!(fired.due[0].last);
@@ -558,7 +692,7 @@ mod tests {
     #[test]
     fn a_pass_over_an_idle_store_fires_nothing_and_writes_nothing() {
         let home = scratch("idle");
-        add(&home, "later".into(), 600_000, false, 0, None, None).expect("add");
+        add(&home, "later".into(), 600_000, false, 0, None, None, None).expect("add");
         let before = std::fs::metadata(store_path(&home))
             .and_then(|meta| meta.modified())
             .expect("mtime");
@@ -574,7 +708,7 @@ mod tests {
     #[test]
     fn two_passes_at_one_instant_cannot_double_fire() {
         let home = scratch("double");
-        add(&home, "only once".into(), 60_000, true, 0, None, None).expect("add");
+        add(&home, "only once".into(), 60_000, true, 0, None, None, None).expect("add");
         assert_eq!(fire(&home, 60_000).expect("first").due.len(), 1);
         assert_eq!(fire(&home, 60_000).expect("second").due.len(), 0);
     }
@@ -582,17 +716,17 @@ mod tests {
     #[test]
     fn ids_are_never_reused_after_a_removal() {
         let home = scratch("ids");
-        add(&home, "a".into(), 60_000, false, 0, None, None).expect("add");
-        add(&home, "b".into(), 60_000, false, 0, None, None).expect("add");
+        add(&home, "a".into(), 60_000, false, 0, None, None, None).expect("add");
+        add(&home, "b".into(), 60_000, false, 0, None, None, None).expect("add");
         remove(&home, "s1").expect("remove");
-        let third = add(&home, "c".into(), 60_000, false, 0, None, None).expect("add");
+        let third = add(&home, "c".into(), 60_000, false, 0, None, None, None).expect("add");
         assert_eq!(third.id, "s3", "a removed id must not be handed out again");
     }
 
     #[test]
     fn remove_names_the_unknown_id_and_what_does_exist() {
         let home = scratch("unknown");
-        add(&home, "a".into(), 60_000, false, 0, None, None).expect("add");
+        add(&home, "a".into(), 60_000, false, 0, None, None, None).expect("add");
         let err = remove(&home, "s9").expect_err("unknown id");
         assert!(err.contains("s9") && err.contains("s1"), "{err}");
     }
@@ -626,7 +760,17 @@ mod tests {
     #[test]
     fn the_cap_is_served_on_its_last_fire_and_the_row_is_then_dropped() {
         let home = scratch("cap");
-        let added = add(&home, "poll CI".into(), 60_000, false, 0, Some(3), None).expect("add");
+        let added = add(
+            &home,
+            "poll CI".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            None,
+            None,
+        )
+        .expect("add");
         assert_eq!(added.max_fires, Some(3));
         // Three firings, one per period. The third is marked `last` and drops the row: the cap costs
         // the firing it ends, never an earlier one.
@@ -646,14 +790,14 @@ mod tests {
     #[test]
     fn a_repeat_with_no_cap_named_still_gets_the_default_cap() {
         let home = scratch("defaultcap");
-        let added = add(&home, "look".into(), 60_000, false, 0, None, None).expect("add");
+        let added = add(&home, "look".into(), 60_000, false, 0, None, None, None).expect("add");
         assert_eq!(
             added.max_fires,
             Some(DEFAULT_MAX_FIRES),
             "an unbounded repeat is the defect the cap answers, so 'none named' is not 'unbounded'"
         );
         // A one-shot never recurs, so it carries no cap.
-        let once = add(&home, "once".into(), 60_000, true, 0, None, None).expect("add");
+        let once = add(&home, "once".into(), 60_000, true, 0, None, None, None).expect("add");
         assert_eq!(once.max_fires, None);
     }
 
@@ -661,13 +805,13 @@ mod tests {
     fn the_cap_is_applied_at_the_floor_and_at_the_default() {
         let home = scratch("clampcap");
         assert_eq!(
-            add(&home, "a".into(), 60_000, false, 0, Some(1), None)
+            add(&home, "a".into(), 60_000, false, 0, Some(1), None, None)
                 .expect("add")
                 .max_fires,
             Some(MIN_MAX_FIRES)
         );
         assert_eq!(
-            add(&home, "b".into(), 60_000, false, 0, None, None)
+            add(&home, "b".into(), 60_000, false, 0, None, None, None)
                 .expect("add")
                 .max_fires,
             Some(DEFAULT_MAX_FIRES)
@@ -677,9 +821,19 @@ mod tests {
     #[test]
     fn the_cap_is_applied_at_the_floor_and_the_expiry_is_clipped_to_it() {
         let home = scratch("capclamp");
-        let raised = add(&home, "a".into(), 60_000, false, 0, Some(1), None).expect("add");
+        let raised = add(&home, "a".into(), 60_000, false, 0, Some(1), None, None).expect("add");
         assert_eq!(raised.max_fires, Some(MIN_MAX_FIRES));
-        let capped = add(&home, "b".into(), 60_000, false, 0, Some(3), Some(600)).expect("add");
+        let capped = add(
+            &home,
+            "b".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            Some(600),
+            None,
+        )
+        .expect("add");
         assert_eq!(capped.max_fires, Some(3));
         assert_eq!(
             capped.expires_at_ms,
@@ -693,7 +847,7 @@ mod tests {
         let home = scratch("expiry");
         // Expires at 2.5 minutes: the fire at 1m is inside, the advance to 2m is inside, and the
         // advance to 3m is past, so the row stops after its 2m firing.
-        add(&home, "watch".into(), 60_000, false, 0, None, Some(2)).expect("add");
+        add(&home, "watch".into(), 60_000, false, 0, None, Some(2), None).expect("add");
         assert_eq!(fire(&home, 60_000).expect("first").due.len(), 1);
         let second = fire(&home, 120_000).expect("second");
         assert_eq!(second.due.len(), 1);
@@ -710,22 +864,223 @@ mod tests {
         let home = scratch("expiryclamp");
         // Asked to expire "now" (0 minutes) on a 60 s interval: stretched to just past the first
         // fire, so the first fire still happens.
-        let short = add(&home, "a".into(), 60_000, false, 0, None, Some(0)).expect("add");
+        let short = add(&home, "a".into(), 60_000, false, 0, None, Some(0), None).expect("add");
         assert_eq!(short.expires_at_ms, Some(60_001));
         // Asked to expire far past the cap's last fire: clipped to it, so the two bounds agree
         // instead of one silently outliving the other.
-        let capped = add(&home, "b".into(), 60_000, false, 0, Some(3), Some(600)).expect("add");
+        let capped = add(
+            &home,
+            "b".into(),
+            60_000,
+            false,
+            0,
+            Some(3),
+            Some(600),
+            None,
+        )
+        .expect("add");
         assert_eq!(capped.expires_at_ms, Some(180_000));
     }
 
     #[test]
     fn render_names_the_fire_count_against_the_cap_and_the_remaining_expiry() {
         let home = scratch("render");
-        add(&home, "a".into(), 60_000, false, 0, Some(5), None).expect("add");
+        add(&home, "a".into(), 60_000, false, 0, Some(5), None, None).expect("add");
         let listed = render(&load(&home).expect("load"), 0);
         assert!(listed.contains("0/5 fired"), "{listed}");
-        let once = add(&home, "b".into(), 600_000, true, 0, None, Some(10)).expect("add");
+        let once = add(&home, "b".into(), 600_000, true, 0, None, Some(10), None).expect("add");
         let listed = render(&load(&home).expect("load"), 0);
         assert!(listed.contains("expires in 10m"), "{once:?} {listed}");
+    }
+
+    // ---- #820: ownership -------------------------------------------------------------------
+    //
+    // The defect these answer: the store had no owner, so every idle session fired every row, and
+    // a schedule armed in one project ran as an instruction in an unrelated lane.
+
+    /// A fixed owner for the tests below.
+    fn owner(session: &str, cwd: &str) -> Owner {
+        Owner {
+            session: session.to_string(),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_row_records_its_owner_and_the_owner_is_reported_back() {
+        let home = scratch("ownerstored");
+        let added = add(
+            &home,
+            "check the download".into(),
+            60_000,
+            false,
+            0,
+            None,
+            None,
+            Some(&owner("3T-download", "/work/fdef")),
+        )
+        .expect("add");
+        assert_eq!(added.owner_session.as_deref(), Some("3T-download"));
+        assert_eq!(added.owner_cwd.as_deref(), Some("/work/fdef"));
+        // And it survives the round trip through the file, which is the whole point of storing it.
+        let stored = &load(&home).expect("load").schedules[0];
+        assert_eq!(stored.owner_session.as_deref(), Some("3T-download"));
+    }
+
+    #[test]
+    fn only_the_owning_session_fires_its_row() {
+        let home = scratch("ownergate");
+        add(
+            &home,
+            "periodic check".into(),
+            60_000,
+            false,
+            0,
+            None,
+            None,
+            Some(&owner("owner-a", "/work/a")),
+        )
+        .expect("add");
+        // A DIFFERENT session's tick sees it due and holds it: nothing fires, the row stays.
+        let other = fire_owned(&home, 60_000, Some("owner-b")).expect("other session");
+        assert!(other.due.is_empty(), "a non-owner must not fire it");
+        assert_eq!(other.held.len(), 1, "the row is reported as held");
+        assert_eq!(other.held[0].id, "s1");
+        assert_eq!(other.remaining, 1);
+        // Held, not stolen: still due, so the owner's tick fires it at the same instant.
+        let mine = fire_owned(&home, 60_000, Some("owner-a")).expect("owner session");
+        assert_eq!(mine.due.len(), 1, "the owner fires it");
+        assert!(mine.held.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_session_still_owns_its_rows() {
+        let home = scratch("ownerresume");
+        // A resume keeps the id, so ownership by id alone means durability is unchanged by #820.
+        add(
+            &home,
+            "look again".into(),
+            60_000,
+            false,
+            0,
+            None,
+            None,
+            Some(&owner("same-id", "/work/a")),
+        )
+        .expect("add");
+        assert_eq!(
+            fire_owned(&home, 60_000, Some("same-id"))
+                .expect("resumed")
+                .due
+                .len(),
+            1,
+            "the same id after a resume is still the owner"
+        );
+    }
+
+    #[test]
+    fn a_legacy_ownerless_row_is_not_fired_by_an_arbitrary_session() {
+        let home = scratch("ownerless");
+        // Written the pre-#820 way: no owner at all.
+        add(&home, "old wake".into(), 60_000, false, 0, None, None, None).expect("add");
+        let bystander = fire_owned(&home, 60_000, Some("any-session")).expect("bystander");
+        assert!(
+            bystander.due.is_empty(),
+            "an old row must not surprise an unrelated lane"
+        );
+        assert_eq!(
+            bystander.held.len(),
+            1,
+            "it is shown as waiting to be claimed"
+        );
+        // The identity-free pass is the store's own driver, so it still fires it.
+        assert_eq!(
+            fire(&home, 60_000).expect("driver").due.len(),
+            1,
+            "the identity-free pass fires everything"
+        );
+    }
+
+    #[test]
+    fn an_ownerless_row_is_marked_in_the_listing() {
+        let home = scratch("ownerlesslist");
+        let legacy = add(&home, "old".into(), 60_000, false, 0, None, None, None).expect("add");
+        let listed = render(&load(&home).expect("load"), 0);
+        assert!(listed.contains("ownerless"), "{legacy:?} {listed}");
+        // And an owned row names its project instead, so the two are distinguishable at a glance.
+        add(
+            &home,
+            "mine".into(),
+            60_000,
+            false,
+            0,
+            None,
+            None,
+            Some(&owner("s", "/work/bb84")),
+        )
+        .expect("add");
+        let listed = render(&load(&home).expect("load"), 0);
+        assert!(listed.contains(", owner bb84"), "{listed}");
+        assert!(
+            !listed.contains("ownerless, "),
+            "the owned row is not marked"
+        );
+    }
+
+    #[test]
+    fn the_fire_notice_names_the_owner() {
+        let home = scratch("ownernotice");
+        add(
+            &home,
+            "check the download".into(),
+            60_000,
+            true,
+            0,
+            None,
+            None,
+            Some(&owner("3T-download", "/work/fdef")),
+        )
+        .expect("add");
+        let fired = fire_owned(&home, 60_000, Some("3T-download")).expect("fire");
+        let text = &fired.due[0].text;
+        assert!(
+            text.starts_with("[schedule s1: once, owner fdef]"),
+            "{text}"
+        );
+        assert!(text.contains("check the download"), "{text}");
+    }
+
+    #[test]
+    fn an_owner_label_falls_back_to_the_session_when_the_cwd_has_no_name() {
+        assert_eq!(owner("abcdefghij", "/work/fdef").label(), "fdef");
+        assert_eq!(owner("abcdefghij", "/").label(), "abcdefgh");
+    }
+
+    #[test]
+    fn the_owner_fields_are_additive_so_an_older_record_still_parses() {
+        // A store written before #820 has neither field: it must load, not error.
+        let home = scratch("ownercompat");
+        std::fs::write(
+            store_path(&home),
+            r#"{"schedules":[{"id":"s1","prompt":"old","every_ms":60000,
+                "next_fire_ms":60000,"fires":0}]}"#,
+        )
+        .expect("plant an old record");
+        let store = load(&home).expect("an ownerless record still parses");
+        assert_eq!(store.schedules.len(), 1);
+        assert_eq!(store.schedules[0].owner_session, None);
+        // An owned row omitted from the file when it has no owner keeps the format tight.
+        let owned = add(
+            &home,
+            "new".into(),
+            60_000,
+            false,
+            0,
+            None,
+            None,
+            Some(&owner("s", "/w")),
+        )
+        .expect("add");
+        assert_eq!(owned.owner_session.as_deref(), Some("s"));
     }
 }
