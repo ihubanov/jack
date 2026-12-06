@@ -710,6 +710,20 @@ if argv and argv[0] == "rm":
     raise SystemExit(0)
 assert argv[0] == "run", f"expected 'run', got {argv[0]!r}"
 rest = argv[1:]
+
+# A forced engine exit, so the gate's 124/125 handling is drivable without a real daemon. Read from
+# the CASE (the engine inherits the gate's environment), not from a flag: the engine has no flags of
+# its own. 124 is the timeout expiring, so that case SLEEPS and lets `timeout` kill it.
+case = dict(
+    line.partition("=")[::2]
+    for line in open(os.environ["STUB_CASE"]).read().splitlines() if "=" in line
+)
+forced = case.get("engine_rc")
+if forced:
+    if forced == "124":
+        import time
+        time.sleep(60)
+    raise SystemExit(int(forced))
 mounts, env = [], dict(os.environ)
 i, cmd = 0, None
 takes_value = {"--name", "--platform", "--workdir", "--network", "--image"}
@@ -767,10 +781,15 @@ PYENGINE
     local label="$1" want="$2"; shift 2
     printf '%s\n' "$@" >"$casefile"
     local got=0
-    local model="stub-judge"
+    # A case line `model=<id>` picks the stub backend; `timeout=<s>` shortens the run so the 124
+    # (timeout) path is reachable without waiting the default.
+    local model="stub-judge" tmo=180
     local line
     while read -r line; do
-      case "$line" in model=*) model="${line#model=}" ;; esac
+      case "$line" in
+        model=*)   model="${line#model=}" ;;
+        timeout=*) tmo="${line#timeout=}" ;;
+      esac
     done <"$casefile"
     rm -f "$JACK_TRUST_RECORD"
     STUB_CASE="$casefile" JACK_API_KEY=stub \
@@ -778,6 +797,7 @@ PYENGINE
         --engine "$tmp/fake-engine" --image stub \
         --prefix "$prefix" --judge-tree "$judge" --judge-config "$jcfg" \
         --base-url "http://127.0.0.1:$port/v1" --model "$model" --platform linux/amd64 \
+        --timeout "$tmo" \
       >"$tmp/$label.out" 2>&1 || got=$?
     printf '%s: exit %s (want %s)\n' "$label" "$got" "$want"
     if [ "$got" = "$want" ]; then ok "$label"; else bad "$label: exit $got, want $want"; sed -n '1,40p' "$tmp/$label.out"; fi
@@ -821,6 +841,22 @@ PYENGINE
   grep -q 'backend returned no logprobs' "$tmp/no-logprobs.out" \
     && ok "a reply with no logprobs is refused, and named" \
     || bad "the no-logprobs reply was not refused by name"
+
+  # 4c/4d. RED — the ENGINE failed, so the judge never ran and must not be blamed. 125 is the engine
+  # unable to run the container at all; 124 is the run exceeding its timeout. Both exit 4, not 1, and
+  # say so; a verdict read off a container that never started would red the judge for an engine fault.
+  run_case engine-cannot-run 4 "smoke=ok" "verdicts=1" "engine_rc=125"
+  grep -q 'the engine could not run the container' "$tmp/engine-cannot-run.out" \
+    && ok "an engine failure (125) is named as an engine failure" \
+    || bad "the engine failure was not named"
+  grep -q 'never ran' "$tmp/engine-cannot-run.out" \
+    && ok "it says the judge never ran, rather than blaming it" \
+    || bad "it does not say the judge never ran"
+
+  run_case engine-timeout 4 "smoke=ok" "verdicts=1" "engine_rc=124" "timeout=2"
+  grep -q 'timed out after 2s' "$tmp/engine-timeout.out" \
+    && ok "a timeout (124) is named, with the budget" \
+    || bad "the timeout was not named with its budget"
 
   # 5. RED — preflight, and it must NOT start a container: a prefix without bin/jack is the
   # brainless mount, refused by name (exit 3).
