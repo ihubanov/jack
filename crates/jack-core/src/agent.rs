@@ -2126,6 +2126,9 @@ fn turn_text(blocks: &[ContentBlock]) -> String {
 /// One §10.2 block the loop must enforce: a confirmed content failure (`axis` A/B/C) or an
 /// unavailable judge (`axis` U). Both take the same path — correction turns up to the run's refusal
 /// budget (`verify.max_refusals`), then [`TurnOutcome::BudgetExhausted`].
+///
+/// #821: a spent budget does not end the job by itself — the allowance is handed back once and the
+/// run continues, and only a second spend settles it (naming the budget and the unproven goal).
 struct StopDecision {
     /// `A`/`B`/`C` for a content block; `U` when the judge could not answer.
     axis: &'static str,
@@ -2301,6 +2304,8 @@ fn rung_two(
     // turn. `used` is fresh every turn, and refusing a lane with 38 executed commands on "only 1
     // real command(s) in this whole run" is exactly what the issue is.
     earlier: usize,
+    // #821: the open goals' text, so check (1) can tell a not-found PROOF from a failure.
+    goals: &[String],
 ) -> crate::verify::CodeFallback {
     if used.is_empty() {
         return crate::verify::CodeFallback::Unreachable;
@@ -2308,7 +2313,7 @@ fn rung_two(
     // #731 (A): the intent is derived HERE, from the log plus the operator's declared maintenance
     // paths — never handed in by the model, which could otherwise opt its own turn out of the gate.
     let intent = crate::verify::turn_intent(settings, used);
-    crate::verify::code_evidence(used, previous, evidence, intent, earlier)
+    crate::verify::code_evidence(used, previous, evidence, intent, earlier, goals)
 }
 
 // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
@@ -5407,6 +5412,13 @@ impl Agent {
         // run be refused forever, which is the runaway `timeout-detection.md` §10 calls a
         // regression.
         let mut unproved_end_turns: u32 = 0;
+        // #821: how many times this run has handed the refusal allowance BACK. The operator's ruling
+        // is that a spent verification budget must never end the job by itself, so a spent budget
+        // re-arms the model instead of settling the run — but re-arming unconditionally IS the loop
+        // the budget exists to catch, so the grant is capped (one). Run-scoped: it is a bound on
+        // endings inside one run, while the refusal count itself lives on the task ledger because a
+        // monitor WAKE starts a new run over the same work.
+        let mut refusal_regrants: u32 = 0;
         // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
         // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
         // model that answers it by not writing the file would be re-entered forever. Once is
@@ -6322,6 +6334,10 @@ impl Agent {
                             .unverified_summary()
                             .map(|summary| (ledger.task_key(), summary))
                     };
+                    // #821: kept past the notice so the ENDING names it too. The notice scrolls
+                    // past in a pane; the outcome sentence is what the operator and a harness
+                    // record, and "budget exhausted" alone does not say what was left unproven.
+                    let mut unproven = None;
                     if let Some((task, summary)) = spent {
                         jack_provider::debug::log(&format!(
                             "done-check: task={task} cannot-verify {summary}"
@@ -6329,6 +6345,7 @@ impl Agent {
                         if let Some(obs) = observer {
                             obs.notice(&format!("could not verify: {summary}"));
                         }
+                        unproven = Some(summary);
                     }
                     // **#647 (§A.3)**: this IS the spent path arriving one turn early, so it ends
                     // the same way. On `EndTurn` the run would read as a clean finish, and every
@@ -6338,7 +6355,12 @@ impl Agent {
                     let gate_outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
                     let outcome = match (&child_bound, gate_outcome) {
                         (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
-                        (_, TurnOutcome::EndTurn) => TurnOutcome::BudgetExhausted,
+                        // #821: the sentence must name the allowance AND the goal, so this ending
+                        // cannot be read as a tool-budget stop with nothing named.
+                        (_, TurnOutcome::EndTurn) => TurnOutcome::BudgetExhausted {
+                            budget: "refusal budget",
+                            unproven,
+                        },
                         (_, other) => other,
                     };
                     return Ok(RunResult {
@@ -7456,11 +7478,19 @@ impl Agent {
                 // #390: a verification child that has spent its tool budget gets ONE turn to
                 // report what it checked, then the run ends `BudgetExhausted` — it cannot keep
                 // running checks, and its text cannot be read as an "all clear".
+                //
+                // #821: the budget is named, so this is not confused with the refusal allowance —
+                // the causes are different and so is what an operator does about them. There is no
+                // goal text here (a verification child judges someone else's work), so `unproven`
+                // stays `None` and the sentence degrades honestly.
                 if self.verification_exhausted.load(Ordering::Relaxed) {
                     if self.verification_report_asked.swap(true, Ordering::Relaxed) {
                         return Ok(RunResult {
                             messages,
-                            outcome: TurnOutcome::BudgetExhausted,
+                            outcome: TurnOutcome::BudgetExhausted {
+                                budget: "verification tool budget",
+                                unproven: None,
+                            },
                             turns,
                             verified: false,
                             verified_reason: None,
@@ -7507,10 +7537,14 @@ impl Agent {
             // #390: a verification run that spent its tool budget is NOT a clean end. The model
             // replied after the budget stop, so its text is the report; the outcome still says
             // budget-exhausted, and the caller must not read the report as an "all clear".
+            // #821: named, like the report-asked site above.
             if self.verification_exhausted.load(Ordering::Relaxed) {
                 return Ok(RunResult {
                     messages,
-                    outcome: TurnOutcome::BudgetExhausted,
+                    outcome: TurnOutcome::BudgetExhausted {
+                        budget: "verification tool budget",
+                        unproven: None,
+                    },
                     turns,
                     verified: false,
                     verified_reason: None,
@@ -7725,7 +7759,7 @@ impl Agent {
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
-            // allowance is the run's (`verify.max_refusals`, default one), and a refusal with the
+            // allowance is the run's (`verify.max_refusals`, see DEFAULT_MAX_REFUSALS), and a refusal with the
             // allowance spent ends the run `BudgetExhausted` — "I ran out of turns to fix this" —
             // so a stubborn model cannot loop and the ending says which budget ran out. #445: an
             // unavailable judge is the same shape, so a turn that could never be judged is not
@@ -8076,10 +8110,91 @@ impl Agent {
             // asked first, which is what keeps a no-judge run from ending sooner than it did
             // before the #645 fix set.
             if let Some(decision) = deferred_ending {
+                // **#821 (operator's scope addition): a spent verification budget must NEVER end the
+                // job by itself.** Jack keeps working and finishes, naming precisely what it could
+                // not verify. So a spent budget is a RE-ARMING rather than the end: the allowance is
+                // handed back and the model gets a fresh run at the task with everything the gate
+                // learned (goals, citations) intact.
+                //
+                // Bounded by `refusal_regrants`, because handing it back unconditionally IS the loop
+                // the budget exists to catch. In practice a model that addresses the refusals settles
+                // well inside the first allowance (raise `max_refusals` rather than this if runs are
+                // being cut off with correctable work left). One grant, deliberately: it is the
+                // "never end on the counter" guarantee, not a second allowance.
+                let unproven = self.verify_ledger.lock_ok().unverified_summary();
+                let budget_spent_on_record = decision.decision != "unavailable";
+                let can_regrant =
+                    budget_spent_on_record && refusal_regrants < 1 && !decision.judge_unreachable;
+                if can_regrant {
+                    // `refusals` is already the count handed back out of the budget, which is why
+                    // the spent count is logged rather than a `+ 1` that would read past the
+                    // allowance.
+                    let spent = refusals;
+                    refusal_regrants += 1;
+                    // Both the loop's counter and the ledger's: the ledger is what the ending and the
+                    // next wake read, so re-arming only one would leave the two disagreeing.
+                    refusals = 0;
+                    self.verify_ledger.lock_ok().reset_refusals();
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-behaviour: axis={} refusals_spent={spent} of={} budget=regrant grant={refusal_regrants} reason={}",
+                        decision.axis,
+                        self.config.verify.max_refusals.max(1),
+                        decision.reason
+                    ));
+                    if let Some(obs) = observer {
+                        let what = unproven
+                            .as_deref()
+                            .map_or(String::new(), |summary| format!(" Unproven: {summary}"));
+                        obs.notice(&format!(
+                            "the verification budget was spent, so the run continues with the \
+                             allowance handed back rather than ending (grant {refusal_regrants} of \
+                             1).{what}"
+                        ));
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\nThe turn continues: the verification budget was spent, but a \
+                                 spent budget does not end the job. Work it to a real end and prove \
+                                 it — and where something genuinely cannot be verified, state \
+                                 plainly what it is.",
+                                decision.reason
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as every other refusal arm: a streamed retry can drop the very tool
+                    // call the continuation is asking the model to make.
+                    //
+                    // No `deferred_ending = None` here: the local is declared INSIDE the loop, so
+                    // `continue` re-creates it and the ending chosen below is what a fresh turn
+                    // reads. Re-assigning it was dead.
+                    force_non_stream = true;
+                    continue;
+                }
+                // The grant is spent (it has ended one run inside the allowance to no effect), so
+                // this is the end. #821: the ending names the allowance and the goal. Without both
+                // the operator saw "a budget this run needed was spent" and could name neither — so
+                // a refusal allowance, a tool budget and an unproved task all read the same.
                 let outcome = if decision.judge_unreachable {
+                    // Rung 4 names the missing authority already; the budget is not the story.
                     TurnOutcome::JudgeUnreachable
                 } else {
-                    TurnOutcome::BudgetExhausted
+                    if let Some(summary) = &unproven {
+                        if let Some(observer) = observer {
+                            observer.notice(&format!("stopped unproven: {summary}"));
+                        }
+                        // Named on the trace too, where it outlives the pane.
+                        jack_provider::debug::log(&format!(
+                            "done-check: ending unproven {summary}"
+                        ));
+                    }
+                    TurnOutcome::BudgetExhausted {
+                        budget: "refusal budget",
+                        unproven,
+                    }
                 };
                 return Ok(RunResult {
                     messages,
@@ -12839,49 +12954,6 @@ impl Agent {
         // Forked onto an OS thread for the same reason as the judge: the live transport blocks on
         // its own runtime, and a panicked derivation thread is "no criteria known", never a block.
         //
-        // #600: the four code-counted EXECUTION-EVIDENCE pre-checks. They run BEFORE the criteria
-        // derivation so a claim that plainly never executed anything is refused without paying for
-        // a judge side-call. Arming is the same flag as the general done-check, so with it off this
-        // block is not entered at all and the turn path is byte-identical to before.
-        //
-        // The cap is what makes this safe for a task that IS finished: once the rejections are
-        // spent the claim is let through and the ordinary gate below decides, so a genuinely
-        // complete run can never be locked out by a count it cannot change. The cap-reached case is
-        // EMITTED rather than silent, because the doc comment above requires a gate that stopped
-        // refusing to be distinguishable from a gate that passed.
-        if settings.done_check {
-            if evidence.rejections() >= crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS {
-                emit(
-                    crate::verify::AXIS_VERIFICATION,
-                    "skipped",
-                    None,
-                    "execution-evidence: rejection cap reached, letting the claim through",
-                );
-            }
-            // #731 (A): the intent is derived from the run's own log plus the operator's declared
-            // maintenance paths — never from anything the model said, which could otherwise opt its
-            // own turn out of the gate. It is computed here rather than taken from `rung_two` so the
-            // pre-check and the fallback rung cannot disagree about the same turn.
-            else if let Some(refusal) = evidence.check(
-                used,
-                previous,
-                crate::verify::turn_intent(settings, used),
-                earlier,
-            ) {
-                emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
-                return Some(StopDecision {
-                    axis: refusal.axis,
-                    reason: refusal.reason,
-                    score: Some(refusal.score),
-                    decision: "confirmed",
-                    evidence_refusal: true,
-                    // rung 2's own refusal, not rung 4's: the code found the fault.
-                    judge_unreachable: false,
-                    // The execution-evidence checks read the run's calls and results.
-                    cites_check: true,
-                });
-            }
-        }
         // **#768**: the goal list is derived ONCE per user task and then reused verbatim.
         //
         // The measured defect: every monitor wake was a fresh `run`, so this side-call ran again,
@@ -12938,6 +13010,61 @@ impl Agent {
         } else {
             None
         };
+        // #821: the open goals' text, read ONCE here so the pre-check below and both rung sites see
+        // the same list. The execution-evidence check needs it to tell a not-found PROOF from a
+        // failure — the operator's run was ended by "the last tool result was an ERROR" where that
+        // error was the proof that a removal goal held.
+        //
+        // Read AFTER the derivation on purpose: the list is the LEDGER's and the derivation above is
+        // what stores it, so a read placed before it sees an EMPTY list on the very claim the waiver
+        // exists for — every run's first claim — and refuses that claim anyway.
+        let goals = self.verify_ledger.lock_ok().goal_texts();
+        // #600: the four code-counted EXECUTION-EVIDENCE pre-checks. They run BEFORE the gate below
+        // so a claim that plainly never executed anything is refused without paying for a judge
+        // side-call. Arming is the same flag as the general done-check.
+        //
+        // The cap is what makes this safe for a task that IS finished: once the rejections are
+        // spent the claim is let through and the ordinary gate below decides, so a genuinely
+        // complete run can never be locked out by a count it cannot change. The cap-reached case is
+        // EMITTED rather than silent, because the doc comment above requires a gate that stopped
+        // refusing to be distinguishable from a gate that passed.
+        if settings.done_check {
+            if evidence.rejections() >= crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS {
+                emit(
+                    crate::verify::AXIS_VERIFICATION,
+                    "skipped",
+                    None,
+                    "execution-evidence: rejection cap reached, letting the claim through",
+                );
+            }
+            // #731 (A): the intent is derived from the run's own log plus the operator's declared
+            // maintenance paths — never from anything the model said, which could otherwise opt its
+            // own turn out of the gate. It is computed here rather than taken from `rung_two` so the
+            // pre-check and the fallback rung cannot disagree about the same turn.
+            else if let Some(refusal) = evidence.check(
+                used,
+                previous,
+                crate::verify::turn_intent(settings, used),
+                earlier,
+                // #821: the goal text, so this pre-check agrees with the rung about a not-found
+                // proof.
+                &goals,
+            ) {
+                emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
+                return Some(StopDecision {
+                    axis: refusal.axis,
+                    reason: refusal.reason,
+                    score: Some(refusal.score),
+                    decision: "confirmed",
+                    evidence_refusal: true,
+                    // rung 2's own refusal, not rung 4's: the code found the fault.
+                    judge_unreachable: false,
+                    // The execution-evidence checks read the run's calls and results.
+                    cites_check: true,
+                });
+            }
+        }
+
         // #608: the ACCEPTANCE-SURFACE check is **never retired by the deriver**. The old wiring
         // only code-checked an end-state when `derived.is_none()`, so a model that answered something
         // plausible permanently switched off the extractor looking at the same endpoint — and the
@@ -13125,7 +13252,7 @@ impl Agent {
             //
             // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
             // run whose judge answers perfectly well must not burn that cap for nothing.
-            let code_evidence = rung_two(used, previous, evidence, settings, earlier);
+            let code_evidence = rung_two(used, previous, evidence, settings, earlier, &goals);
             return rung_four(
                 observer,
                 Some(&self.stop_gate),
@@ -13182,7 +13309,7 @@ impl Agent {
                 // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
                 // so an unreachable judge degrades the verdict's resolution rather than its
                 // existence.
-                let code_evidence = rung_two(used, previous, evidence, settings, earlier);
+                let code_evidence = rung_two(used, previous, evidence, settings, earlier, &goals);
                 return rung_four(
                     observer,
                     Some(&self.stop_gate),
@@ -16044,7 +16171,7 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "no planner steer may be folded in when nothing is armed"
-        );
+            );
     }
 
     /// A `PlannerSplit` that records each time it is consulted, so a test can tell "the gate
@@ -16260,7 +16387,7 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "the plan must be folded into the turn as a steer"
-        );
+            );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16323,7 +16450,7 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "no steer on a linear frontier"
-        );
+            );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -19804,10 +19931,9 @@ mod tests {
             crate::read_budget::VERIFICATION_BUDGET,
             "checks past the budget must be refused, never executed"
         );
-        assert_eq!(
-            result.outcome,
-            TurnOutcome::BudgetExhausted,
-            "a spent verification budget is not a clean end"
+        assert!(
+            matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "a spent verification budget is not a clean end",
         );
         let refused = result
             .messages
@@ -21597,10 +21723,9 @@ mod tests {
         // The ending itself is unchanged: once A.4 has nothing left to ask, the gate's debt is
         // settled exactly as it was inline. Both halves matter — the ordering fix must not turn a
         // refusal into a pass, and must not invent a fifth ending name.
-        assert_eq!(
-            result.outcome,
-            TurnOutcome::BudgetExhausted,
-            "the settle keeps the gate's own ending name"
+        assert!(
+            matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "the settle keeps the gate's own ending name",
         );
         assert!(!result.verified, "a refused run is never recorded verified");
         witness(
@@ -26209,10 +26334,9 @@ mod tests {
         // The core assertion of #600: the run MUST NOT be reported as a success. #647: it ends with
         // the refusal budget SPENT (`BudgetExhausted`), which says the task is unfinished rather
         // than that the gate gave up.
-        assert_eq!(
-            run.outcome,
-            TurnOutcome::BudgetExhausted,
-            "a task naming an unexercised endpoint must not end success"
+        assert!(
+            matches!(run.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "the task answered nothing it asked for, so it must not be a success",
         );
         assert!(
             !run.verified,

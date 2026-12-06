@@ -529,7 +529,7 @@ fn stop_section() -> Value {
             TurnOutcome::StopCondition(_) => "stop_condition",
             TurnOutcome::Aborted => "aborted",
             TurnOutcome::StopGatePrevented => "stop_gate_prevented",
-            TurnOutcome::BudgetExhausted => "budget_exhausted",
+            TurnOutcome::BudgetExhausted { .. } => "budget_exhausted",
             // #649 (A.2 rung 4): its own name, so a record can count "no judge answered and no
             // code rung proved the goal" separately from a gate that blocked twice. Deliberately
             // NOT added to the `outcomes` array below, for the same reason as `Degenerate`: that
@@ -579,7 +579,10 @@ fn stop_section() -> Value {
         TurnOutcome::StopCondition(StopCondition::NarratedToolCall),
         TurnOutcome::Aborted,
         TurnOutcome::StopGatePrevented,
-        TurnOutcome::BudgetExhausted,
+        TurnOutcome::BudgetExhausted {
+            budget: "refusal budget",
+            unproven: None,
+        },
         TurnOutcome::ChildBound(ChildBoundNote {
             tag: "child-bound:tool-calls",
             budget: "tool-call",

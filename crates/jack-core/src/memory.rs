@@ -816,7 +816,7 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted
+        | TurnOutcome::BudgetExhausted { .. }
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn
         // produced no verified end — never an `end-turn`.
         | TurnOutcome::JudgeUnreachable

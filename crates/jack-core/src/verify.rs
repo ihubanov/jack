@@ -105,11 +105,21 @@ pub const CONFIRM_CHECK: &str = "verify_confirm";
 
 /// #647: how many turn-end refusals a run may hand back to the model by default.
 ///
-/// **One**, which is the shipped behaviour: the first refusal earns a correction turn, and a
-/// refusal with the budget spent ends the run `BudgetExhausted`. The cap is a setting
-/// ([`VerificationSettings::max_refusals`]) so a deployment can raise it; keeping the default at
-/// one is what leaves the shipped path's turn count unchanged.
-pub const DEFAULT_MAX_REFUSALS: u32 = 1;
+/// **#821: three, not one.** One was the shipped value and it is what made a spent budget END the
+/// job: the first refusal consumed the whole allowance, so the model got exactly one correction
+/// turn and the run died `BudgetExhausted` on the second refusal. The gate can refuse for distinct,
+/// individually-correctable facts (a stale terminal error, then a discarded command, then a single
+/// command), so a budget of one made the second fact unaddressable — the very shape #600 exists to
+/// catch ended the run early.
+///
+/// Three matches [`EXECUTION_EVIDENCE_MAX_REJECTIONS`], the sibling cap, and is a **loop catcher**
+/// rather than a target: a model that addresses each refusal should never reach it. The cap is a
+/// setting ([`VerificationSettings::max_refusals`]) so a deployment can raise it further.
+///
+/// A spent budget still does not end the job by itself — see the deferred ending in
+/// `Agent::run_with`, where the debt is settled only after the unproved-goal continuation has had
+/// its bounded say.
+pub const DEFAULT_MAX_REFUSALS: u32 = 3;
 
 /// The verdict's axis spelling for (A).
 pub const AXIS_VERIFICATION: &str = "A";
@@ -2151,15 +2161,41 @@ fn check_citations_inner(
             continue;
         };
         if call.failed {
-            unverified.push(Unverified::Failed {
-                text: criterion.text.clone(),
-                id,
-            });
+            // **#821: a FAILED call can still be the proof of an ABSENCE goal.** The operator's
+            // transcript is exactly this: "s1 is removed" was proved by re-running the removal, and
+            // the old code answered `no schedule 's1'` as an error — so the proof was counted as a
+            // failure and the turn ended on a budget message. The `Schedule` tool now reports an
+            // already-absent id as a success, but a removal can also surface as a not-found error
+            // from any other tool (`rm` of a missing file, a `git branch -d` already gone), so the
+            // gate tolerates it here too rather than relying on one tool's wording.
+            //
+            // Deliberately NOT a blanket waiver: only an absence goal is excused, and only on a
+            // not-found-shaped error. A removal that failed for another reason (a lock, a permission)
+            // still refuses.
+            let absence_proof = kinds
+                && goal_kind(&criterion.text) == GoalKind::Absence
+                && is_not_found(&call.excerpt);
+            if !absence_proof {
+                unverified.push(Unverified::Failed {
+                    text: criterion.text.clone(),
+                    id,
+                });
+            }
         } else if last_change.is_some_and(|boundary| id < boundary)
             // #814: an EVENT is not invalidated by what came after it. "The file was read" stays
             // true after the run writes the file, so its citation is not stale; a STATE or
             // ENGINEERING claim still is, because a later write really can invalidate those.
-            && !(kinds && goal_kind(&criterion.text) == GoalKind::Event)
+            //
+            // #821: an ABSENCE is exempt for the same reason an event is, and it is the defect this
+            // issue is about. "s1 is removed" was proved by a `Schedule list` showing none — and then
+            // an unrelated later change (re-arming a Monitor, a wake) moved the freshness boundary
+            // past it, so the proof aged out although nothing had touched the schedule store. Nothing
+            // that comes after can put the item back without falsifying the goal itself.
+            && !(kinds
+                && matches!(
+                    goal_kind(&criterion.text),
+                    GoalKind::Event | GoalKind::Absence
+                ))
         {
             unverified.push(Unverified::Stale {
                 text: criterion.text.clone(),
@@ -2282,6 +2318,15 @@ pub enum GoalKind {
     /// **The workspace is in a state** -- "the file contains X", "port 8080 serves the page". The
     /// strict rule is right here: a later write really can invalidate the citation.
     State,
+    /// **#821: an ABSENCE holds** -- "s1 is removed", "the temp file is gone", "the process is not
+    /// running". A removal goal is checked by re-running the removal, and once the thing is gone the
+    /// call that tries again is the proof: it reports "already absent" (a success, see the `Schedule`
+    /// tool's `remove`) or an empty listing. Two rules follow, and both are why this kind exists:
+    /// an absence claim is **not invalidated by a later change** (nothing that came after can put the
+    /// item back without the goal itself becoming false), and its citation is not stale. It is
+    /// separate from [`Self::Event`] because an event is refused only for section 4's BAR, while an
+    /// absence claim needs the staleness exemption as well.
+    Absence,
     /// **An end-state that must be measured** -- "the tests pass", "the build is green". Strict: an
     /// uncited one is refused, because a real check exists to run and the run can run it.
     Engineering,
@@ -2347,6 +2392,78 @@ const ENGINEERING_MARKERS: &[&str] = &[
     "benchmark",
 ];
 
+/// **#821**: the phrases that make a goal an **absence** claim — one that is true because something
+/// is no longer there.
+///
+/// Narrow and removal/absence-specific on purpose: [`ABSENCE_MARKERS`] is far too broad to classify
+/// with (it holds `not `, `no `, `is not`), so a State goal such as "the file contains X" would be
+/// swept in and its staleness check wrongly waived. Every entry here names an end-state whose
+/// evidence cannot be invalidated by later work — only by the thing coming back, which falsifies the
+/// goal rather than the evidence.
+const ABSENCE_GOAL_MARKERS: &[&str] = &[
+    "is removed",
+    "was removed",
+    "has been removed",
+    "have been removed",
+    "is deleted",
+    "was deleted",
+    "has been deleted",
+    "already absent",
+    "no longer exists",
+    "no longer present",
+    "is gone",
+    "are gone",
+    "is empty",
+    "are empty",
+    "no schedule",
+    "no schedules",
+    "remains empty",
+    "is stopped",
+    "was killed",
+    "has been killed",
+    "is not running",
+    "no longer running",
+    "is uninstalled",
+    "has been reverted",
+    "was reverted",
+];
+
+/// **#821**: does an error's text describe the thing being **not there** rather than a real failure?
+///
+/// This is the narrow test behind the one waiver the gate grants: for an ABSENCE goal, "not found" is
+/// the answer the goal wants, so it may not refuse the completion. Kept to not-found vocabulary —
+/// the words a remove/delete/kill reports — so a genuine failure (a lock, a permission, a network
+/// error on the same tool) still refuses.
+///
+/// Matched against the call's bounded `excerpt`, which is the RESULT text.
+#[must_use]
+pub fn is_not_found(result: &str) -> bool {
+    const NOT_FOUND_MARKERS: &[&str] = &[
+        "no such file",
+        "not found",
+        "no schedule",
+        "does not exist",
+        "doesn't exist",
+        "no longer exists",
+        "already absent",
+        "already removed",
+        "already deleted",
+        "is empty",
+        "are empty",
+        "nothing to remove",
+        "nothing to delete",
+        "no process",
+        "not running",
+        "unknown revision",
+        "no branch named",
+        "not a git repository", // not absence, but never a fault to fix for one of these goals
+    ];
+    let lower = result.to_ascii_lowercase();
+    NOT_FOUND_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// **#814: what kind of claim is this goal?**
 ///
 /// The order is the design and each step is load-bearing:
@@ -2356,8 +2473,10 @@ const ENGINEERING_MARKERS: &[&str] = &[
 /// 2. **engineering** -- before events, so "the tests were run" stays strict: its end-state is the
 ///    result, which only a measurement supplies.
 /// 3. **communicative** -- a reply-carrying goal in its general form.
-/// 4. **event** -- a one-shot action.
-/// 5. **state** -- the default, judged by the unchanged rules.
+/// 4. **absence** (#821) -- before events, so "s1 was removed" takes the staleness exemption that
+///    makes re-running the removal count as proof.
+/// 5. **event** -- a one-shot action.
+/// 6. **state** -- the default, judged by the unchanged rules.
 ///
 /// [`GoalKind::State`] being the fallback is what makes this safe to ship: a goal it cannot classify
 /// is graded exactly as before #814, so the classifier can only ever relax the goals it recognises.
@@ -2378,6 +2497,12 @@ pub fn goal_kind(text: &str) -> GoalKind {
         .any(|needle| lower.contains(needle))
     {
         return GoalKind::Communicative;
+    }
+    if ABSENCE_GOAL_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return GoalKind::Absence;
     }
     if EVENT_MARKERS.iter().any(|needle| lower.contains(needle)) {
         return GoalKind::Event;
@@ -3142,6 +3267,20 @@ impl VerifyLedger {
         self.refusals
     }
 
+    /// **#821**: hand the refusal allowance back — a spent budget must never end the job by itself.
+    ///
+    /// Called when a spent budget is about to settle the run, so the model gets one more full
+    /// allowance to finish with rather than the run dying on the counter. The goals and the
+    /// citation clock are untouched: this re-arms how many corrections are allowed, not what was
+    /// demanded, so nothing the gate learned is lost.
+    ///
+    /// Re-arming also restores the stop-loop invariant (#647 drops axis C once `refusals > 0`), which
+    /// is intended: the fresh allowance is a fresh chance to answer the full task, and it is spent
+    /// again from zero, so the loop stays bounded.
+    pub fn reset_refusals(&mut self) {
+        self.refusals = 0;
+    }
+
     /// Remember the unverified list from a refusal, so the ending can report it.
     pub fn record_unverified(&mut self, items: &[Unverified]) {
         let summary = unverified_summary(items);
@@ -3154,6 +3293,20 @@ impl VerifyLedger {
     #[must_use]
     pub fn unverified_summary(&self) -> Option<String> {
         self.unverified.clone()
+    }
+
+    /// **#821**: the TEXT of every goal still open, for the execution-evidence check.
+    ///
+    /// The check needs the goal wording to know a not-found answer is a *proof* (an absence goal)
+    /// rather than a failure, and it reads the whole goal list here — both the text and the citation
+    /// — not just the unproved half, so its answer does not depend on whether a refusal happened to
+    /// record anything. Empty when nothing was derived, which keeps the check's old behaviour.
+    #[must_use]
+    pub fn goal_texts(&self) -> Vec<String> {
+        self.criteria
+            .as_ref()
+            .map(|criteria| criteria.iter().map(|c| c.text.clone()).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -3386,19 +3539,32 @@ pub fn turn_intent(settings: &VerificationSettings, calls: &[ToolCall]) -> TurnI
 /// refresh that silently did not land is the one lie a lane cannot recover from, so exempting those
 /// would trade a false block for a false pass. The issue's sketch returned `None` for the whole
 /// function; this keeps the three checks that protect the write itself.
+///
+/// **#821**: `goals` is what check (1) reads to tell a proof from a failure. The operator's run ended
+/// on "the last tool result was an ERROR" where the error *was* the proof ("no schedule 's1' — the
+/// store is empty", after the done-check asked for the removal to be shown again). A not-found error
+/// is the answer an absence goal wants, so it may not refuse the claim. An empty `goals` slice keeps
+/// the old behaviour exactly.
 #[must_use]
 pub fn execution_evidence(
     calls: &[ToolCall],
     previous: PreviousTurn,
     intent: TurnIntent,
     earlier: usize,
+    goals: &[String],
 ) -> Option<StopVerdict> {
-    let refusal = terminal_error(calls)
+    // #821: ONE fact, read once, for the two checks it excuses. A not-found error on an absence
+    // goal is not a fault to fix and not "too little evidence" — it IS the evidence: the run asked
+    // for the thing and was told it is not there, which is precisely the end-state the goal names.
+    // So it excuses check (1) (the error is the answer) AND check (4) (the one command that
+    // produced it is the check the task wanted), and nothing else changes.
+    let proved_by_absence = proves_an_absence(calls, goals);
+    let refusal = terminal_error(calls, goals)
         .or_else(|| parse_error_no_command(previous))
         .or_else(|| discarded_commands(previous))
         .or_else(|| {
             // (4) is a completion-claim bar; a maintenance turn makes no completion claim.
-            if intent == TurnIntent::Maintenance {
+            if intent == TurnIntent::Maintenance || proved_by_absence {
                 None
             } else {
                 too_few_commands(calls, earlier)
@@ -3413,14 +3579,38 @@ pub fn execution_evidence(
     })
 }
 
+/// **#821**: did the run's last call PROVE an absence goal?
+///
+/// True only when all three hold: the last call failed, some open goal is an ABSENCE claim, and the
+/// failure says not-found. The run asked for the thing and was told it is not there — which is the
+/// end-state the goal names, so the error is the answer rather than a fault.
+///
+/// Deliberately narrow. A not-found failure against a STATE goal ("the file contains X") proves
+/// nothing, and is still refused by both checks.
+fn proves_an_absence(calls: &[ToolCall], goals: &[String]) -> bool {
+    let Some(last) = calls.last() else {
+        return false;
+    };
+    last.failed
+        && is_not_found(&last.excerpt)
+        && goals
+            .iter()
+            .any(|goal| goal_kind(goal) == GoalKind::Absence)
+}
+
 /// (1) A terminal error is visible in the last output.
 ///
 /// Reads the **last call the run made** rather than the last one that happened to succeed: a run
 /// that failed last and then stopped talking is exactly the shape this catches, and skipping back
 /// to an earlier success would excuse it.
-fn terminal_error(calls: &[ToolCall]) -> Option<EvidenceRefusal> {
+///
+/// **#821**: unless the last error is a *proof* — see [`proves_an_absence`].
+fn terminal_error(calls: &[ToolCall], goals: &[String]) -> Option<EvidenceRefusal> {
     let last = calls.last()?;
-    last.failed.then(|| EvidenceRefusal::TerminalError {
+    if !last.failed || proves_an_absence(calls, goals) {
+        return None;
+    }
+    Some(EvidenceRefusal::TerminalError {
         tool: last.name.clone(),
     })
 }
@@ -3529,17 +3719,21 @@ impl EvidenceBudget {
     /// The counter moves only when a check actually fires, so the budget is spent by real refusals
     /// rather than by completed claims. At the cap this returns `None` without consulting the
     /// checks at all — the claim is let through, which is the intentional escape hatch.
+    ///
+    /// **#821**: `goals` is the open goal text, read by check (1) so a not-found answer to an
+    /// absence goal is treated as the proof it is.
     pub fn check(
         &mut self,
         calls: &[ToolCall],
         previous: PreviousTurn,
         intent: TurnIntent,
         earlier: usize,
+        goals: &[String],
     ) -> Option<StopVerdict> {
         if self.rejections >= EXECUTION_EVIDENCE_MAX_REJECTIONS {
             return None;
         }
-        let verdict = execution_evidence(calls, previous, intent, earlier)?;
+        let verdict = execution_evidence(calls, previous, intent, earlier, goals)?;
         self.rejections += 1;
         Some(verdict)
     }
@@ -4151,8 +4345,9 @@ pub fn code_evidence(
     budget: &mut EvidenceBudget,
     intent: TurnIntent,
     earlier: usize,
+    goals: &[String],
 ) -> CodeFallback {
-    match budget.check(calls, previous, intent, earlier) {
+    match budget.check(calls, previous, intent, earlier, goals) {
         Some(verdict) => CodeFallback::Refused(verdict),
         None => CodeFallback::Unreachable,
     }
@@ -5985,7 +6180,7 @@ mod tests {
     fn a_failing_last_call_refuses_the_claim() {
         // Check (1). The run's own output ends on an error, so it cannot also be done.
         let calls = vec![ToolCall::new("Bash", true, "exit status 1")];
-        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0)
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[])
             .expect("a visible terminal error must refuse the claim");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
         assert_eq!(
@@ -6009,7 +6204,7 @@ mod tests {
             ToolCall::new("Bash", false, "ok").with_effect(1, true),
         ];
         assert_eq!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -6023,7 +6218,7 @@ mod tests {
             ran_command: false,
         };
         assert!(
-            execution_evidence(&[], faulted, TurnIntent::Task, 0).is_some(),
+            execution_evidence(&[], faulted, TurnIntent::Task, 0, &[]).is_some(),
             "a parse fault with nothing run must refuse"
         );
         let cleared = PreviousTurn {
@@ -6032,7 +6227,7 @@ mod tests {
             ran_command: true,
         };
         assert_eq!(
-            execution_evidence(&[], cleared, TurnIntent::Task, 0),
+            execution_evidence(&[], cleared, TurnIntent::Task, 0, &[]),
             None,
             "a command that actually ran makes the parse fault moot"
         );
@@ -6046,13 +6241,13 @@ mod tests {
             discarded: true,
             ran_command: false,
         };
-        assert!(execution_evidence(&[], discarded, TurnIntent::Task, 0).is_some());
+        assert!(execution_evidence(&[], discarded, TurnIntent::Task, 0, &[]).is_some());
         let ran = PreviousTurn {
             parse_fault: false,
             discarded: true,
             ran_command: true,
         };
-        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task, 0), None);
+        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task, 0, &[]), None);
     }
 
     #[test]
@@ -6062,15 +6257,54 @@ mod tests {
         let single = vec![acted("Edit")];
         assert_eq!(real_action_count(&single), 1);
         assert!(
-            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
+            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task, 0, &[])
+                .is_some(),
             "a one-action run must refuse the claim"
         );
         let two = vec![acted("Edit"), acted("Bash")];
         assert_eq!(real_action_count(&two), 2);
         assert_eq!(
-            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0),
+            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None,
             "two real actions clear check (4)"
+        );
+    }
+
+    #[test]
+    fn a_single_command_that_proves_an_absence_clears_check_four_too() {
+        // #821: the two checks are excused by ONE fact. A run that removed the thing and was told
+        // "not found" has done the task's own check — refusing it for "only one real command" is
+        // the same false block check (1) used to give, moved to the next check in the chain. The
+        // report's own trial was exactly this shape and died on it.
+        let calls = vec![ToolCall::new(
+            "Bash",
+            true,
+            "no schedule 's1' — the store is empty",
+        )];
+        assert_eq!(
+            real_action_count(&calls),
+            1,
+            "one command, the bar (4) refuses"
+        );
+        let absence = vec!["Schedule s1 is removed".to_string()];
+        assert_eq!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                0,
+                &absence
+            ),
+            None,
+            "the not-found answer is the check the absence goal asked for"
+        );
+        // Narrow, not a blanket "one failing command is fine": the same single command against a
+        // STATE goal is still refused.
+        let state = vec!["the config contains a version line".to_string()];
+        assert!(
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &state)
+                .is_some(),
+            "a not-found error proves nothing about a state goal"
         );
     }
 
@@ -6081,17 +6315,36 @@ mod tests {
         // was run-wide. The earlier total is what makes that sentence true.
         let this_turn = vec![acted("Edit")];
         assert!(
-            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
+            execution_evidence(
+                &this_turn,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                0,
+                &[]
+            )
+            .is_some(),
             "precondition: the turn count alone still refuses"
         );
         assert_eq!(
-            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 38),
+            execution_evidence(
+                &this_turn,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                38,
+                &[]
+            ),
             None,
             "a run whose earlier turns already acted is not refused for this turn's one call"
         );
         // One earlier action plus this one is two — the bar, not more.
         assert_eq!(
-            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 1),
+            execution_evidence(
+                &this_turn,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                1,
+                &[]
+            ),
             None
         );
     }
@@ -6101,11 +6354,11 @@ mod tests {
         // The other half of the same bug: a turn that made NO call at all. With earlier work done
         // the claim is not "nothing ran", so check (4) must not fire on an empty log.
         assert!(
-            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 0).is_none(),
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_none(),
             "precondition: an empty log alone is exempt (a research run)"
         );
         assert_eq!(
-            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 5),
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 5, &[]),
             None
         );
     }
@@ -6116,7 +6369,7 @@ mod tests {
         // read-only turn stays exempt.
         let research = vec![ToolCall::new("Grep", false, "3 matches")];
         assert_eq!(
-            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0),
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -6201,7 +6454,7 @@ mod tests {
         ];
         assert_eq!(real_action_count(&research), 0);
         assert_eq!(
-            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0),
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -6215,7 +6468,7 @@ mod tests {
         for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
             assert!(
                 budget
-                    .check(&failing, PreviousTurn::default(), TurnIntent::Task, 0)
+                    .check(&failing, PreviousTurn::default(), TurnIntent::Task, 0, &[])
                     .is_some(),
                 "rejection {} is still within the budget",
                 i + 1
@@ -6223,7 +6476,7 @@ mod tests {
         }
         assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
         assert_eq!(
-            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task, 0),
+            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None,
             "at the cap the claim is let through, whatever the checks say"
         );
@@ -6240,7 +6493,7 @@ mod tests {
         let mut budget = EvidenceBudget::new();
         let clean = vec![acted("Bash"), acted("Bash")];
         assert_eq!(
-            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task, 0),
+            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
         assert_eq!(budget.rejections(), 0);
@@ -6274,7 +6527,8 @@ mod tests {
                 &calls,
                 PreviousTurn::default(),
                 turn_intent(&settings, &calls),
-                0
+                0,
+                &[],
             ),
             None,
             "a resume write is not a completion claim, so the >1-action bar does not apply"
@@ -6293,7 +6547,8 @@ mod tests {
                 &calls,
                 PreviousTurn::default(),
                 turn_intent(&settings, &calls),
-                0
+                0,
+                &[],
             )
             .is_some(),
             "a one-action task claim must still be refused"
@@ -6307,7 +6562,7 @@ mod tests {
         let settings = VerificationSettings::default();
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_some(),
             "with no declaration there is no maintenance intent"
         );
     }
@@ -6323,7 +6578,7 @@ mod tests {
         let settings = with_maintenance_paths(&["/runs/lane-3"]);
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_some(),
             "one command is still one action"
         );
     }
@@ -6352,8 +6607,14 @@ mod tests {
         let settings = with_maintenance_paths(&["/runs/lane-3"]);
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Maintenance);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Maintenance, 0)
-                .is_some(),
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                TurnIntent::Maintenance,
+                0,
+                &[]
+            )
+            .is_some(),
             "a failed bookkeeping write still refuses"
         );
     }
@@ -6921,6 +7182,102 @@ mod tests {
             goal_kind("the file contains a version line"),
             GoalKind::State
         );
+    }
+
+    // --- #821: an ABSENCE goal is a kind of its own, and outcome/refusal/named-budget follow ------
+
+    #[test]
+    fn an_absence_goal_is_its_own_kind_and_outranks_an_event() {
+        // The operator's own criterion, and the vocabulary a removal really uses.
+        assert_eq!(goal_kind("Schedule s1 is removed"), GoalKind::Absence);
+        assert_eq!(goal_kind("s1 was removed"), GoalKind::Absence);
+        assert_eq!(goal_kind("the temp file is gone"), GoalKind::Absence);
+        assert_eq!(goal_kind("the store is empty"), GoalKind::Absence);
+        assert_eq!(
+            goal_kind("the dev server is not running"),
+            GoalKind::Absence
+        );
+        // ABSENCE is checked BEFORE EVENT, like ENGINEERING: "removed" reads like a one-shot event
+        // but it is the case that needs the staleness exemption, so it must not land on `Event`.
+        assert!(
+            ABSENCE_GOAL_MARKERS.iter().any(|m| m.contains("removed")),
+            "the ordering only matters while `removed` is an absence marker"
+        );
+        // The strict kinds are still not caught, and State is still the default.
+        assert_eq!(goal_kind("the tests pass"), GoalKind::Engineering);
+        assert_eq!(
+            goal_kind("the file contains a version line"),
+            GoalKind::State
+        );
+    }
+
+    #[test]
+    fn only_a_not_found_answer_reads_as_an_absence_proof() {
+        // The operator's exact result. This is the string that was read as a failure.
+        assert!(is_not_found("no schedule 's1' - the store is empty"));
+        assert!(is_not_found("already absent — the store is empty"));
+        assert!(is_not_found(
+            "rm: cannot remove 'x': No such file or directory"
+        ));
+        assert!(is_not_found("error: branch 'foo' not found"));
+        // A genuine failure on the same tools still refuses: these are NOT not-found.
+        assert!(!is_not_found("the file is locked by another process"));
+        assert!(!is_not_found("permission denied"));
+        assert!(is_not_found("no schedules found"), "plural, same proof");
+        assert!(!is_not_found("connection refused"));
+        assert!(!is_not_found(""));
+    }
+
+    #[test]
+    fn a_not_found_last_call_does_not_refuse_an_absence_goal_but_does_for_other_kinds() {
+        let failed = |excerpt: &str, id: usize| ToolCall {
+            name: "Schedule".to_string(),
+            failed: true,
+            excerpt: excerpt.to_string(),
+            input: String::new(),
+            id,
+            wrote: false,
+        };
+        let error = vec![failed("no schedule 's1' — the store is empty", 0)];
+
+        // The proof case: an absence goal, so check (1) does not fire.
+        let absence = vec!["Schedule s1 is removed".to_string()];
+        assert!(
+            terminal_error(&error, &absence).is_none(),
+            "the not-found answer is the proof an absence goal wants"
+        );
+        // The conservative case: the same log does not prove a state goal.
+        let state = vec!["the file contains a version line".to_string()];
+        assert!(terminal_error(&error, &state).is_some());
+        // And no goals at all keeps the shipped behaviour exactly.
+        assert!(terminal_error(&error, &[]).is_some());
+        // A real failure is refused even for an absence goal.
+        let locked = vec![failed("the file is locked", 0)];
+        assert!(terminal_error(&locked, &absence).is_some());
+    }
+
+    #[test]
+    fn the_spent_budget_footer_names_the_budget_and_the_goal() {
+        // #821 (3) + the operator's scope addition: the unnamed sentence must be gone.
+        let named = crate::stop::TurnOutcome::BudgetExhausted {
+            budget: "refusal budget",
+            unproven: Some("the tests pass".to_string()),
+        };
+        let footer = named.failure_detail(4).expect("a footer");
+        assert!(footer.contains("refusal budget"), "{footer}");
+        assert!(footer.contains("the tests pass"), "{footer}");
+        assert!(
+            !footer.contains("a budget this run needed was spent"),
+            "{footer}"
+        );
+        // A child's spend has no goal text and degrades honestly rather than inventing one.
+        let bare = crate::stop::TurnOutcome::BudgetExhausted {
+            budget: "verification tool budget",
+            unproven: None,
+        };
+        let footer = bare.failure_detail(4).expect("a footer");
+        assert!(footer.contains("verification tool budget"), "{footer}");
+        assert!(!footer.contains("without proving"), "{footer}");
     }
 
     #[test]

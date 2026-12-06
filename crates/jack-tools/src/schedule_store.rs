@@ -337,29 +337,47 @@ fn next_id(store: &ScheduleStore) -> String {
     format!("s{}", highest + 1)
 }
 
-/// Remove a schedule by id, returning the removed row.
+/// The outcome of a [`remove`] call.
+#[derive(Debug)]
+pub struct Removed {
+    /// The id that was asked for.
+    pub id: String,
+    /// The row that was removed, or `None` when the id was **already absent**.
+    pub schedule: Option<Schedule>,
+    /// The ids still in the store after the call (empty when nothing is left).
+    pub remaining: Vec<String>,
+}
+
+/// Remove a schedule by id, returning what happened to it.
+///
+/// **#821: an absent id is a SUCCESS, not an error.** A removal goal is stated as an end-state —
+/// "s1 is removed" — so re-running the removal is the natural way to prove it, and the store
+/// answering "no schedule 's1'" *is* the proof. Returning `Err` for that made the done-check read
+/// the proof as a failure: the #600 gate saw a failed last call, refused the completion, and the
+/// turn ended on an unnamed budget message. An already-absent id is reported as such
+/// ([`Removed::schedule`] is `None`, with [`Removed::remaining`] so the message can say what does
+/// exist), and no write happens because nothing changed.
 ///
 /// # Errors
 ///
-/// A lock, read or write failure, or an unknown id (named, with the ids that do exist).
-pub fn remove(config_home: &Path, id: &str) -> Result<Schedule, String> {
+/// A lock, read or write failure. An **unknown id is not one** (see above).
+pub fn remove(config_home: &Path, id: &str) -> Result<Removed, String> {
     let _lock = Lock::take(config_home)?;
     let mut store = load(config_home)?;
     let position = store
         .schedules
         .iter()
-        .position(|schedule| schedule.id == id)
-        .ok_or_else(|| {
-            let known: Vec<&str> = store.schedules.iter().map(|s| s.id.as_str()).collect();
-            if known.is_empty() {
-                format!("no schedule '{id}' — the store is empty")
-            } else {
-                format!("no schedule '{id}' — the store holds {}", known.join(", "))
-            }
-        })?;
-    let removed = store.schedules.remove(position);
-    save(config_home, &store)?;
-    Ok(removed)
+        .position(|schedule| schedule.id == id);
+    let schedule = position.map(|position| store.schedules.remove(position));
+    // Only a real removal changes the store; an already-absent id leaves it (and its mtime) alone.
+    if schedule.is_some() {
+        save(config_home, &store)?;
+    }
+    Ok(Removed {
+        id: id.to_string(),
+        schedule,
+        remaining: store.schedules.iter().map(|s| s.id.clone()).collect(),
+    })
 }
 
 /// One row that is due, as handed to the caller.
@@ -723,12 +741,42 @@ mod tests {
         assert_eq!(third.id, "s3", "a removed id must not be handed out again");
     }
 
+    /// #821: removing an absent id is a SUCCESS and reports what does exist, so a done-check that
+    /// re-runs the removal as its own proof reads the answer as proof rather than as a failure.
     #[test]
-    fn remove_names_the_unknown_id_and_what_does_exist() {
+    fn removing_an_absent_id_succeeds_and_names_what_does_exist() {
         let home = scratch("unknown");
         add(&home, "a".into(), 60_000, false, 0, None, None, None).expect("add");
-        let err = remove(&home, "s9").expect_err("unknown id");
-        assert!(err.contains("s9") && err.contains("s1"), "{err}");
+        let gone = remove(&home, "s9").expect("an absent id is not an error");
+        assert!(gone.schedule.is_none(), "nothing was removed: {gone:?}");
+        assert_eq!(
+            gone.remaining,
+            vec!["s1".to_string()],
+            "the store is unchanged"
+        );
+        // The store is untouched, so a real schedule is still there and still fires.
+        assert_eq!(load(&home).expect("load").schedules.len(), 1);
+    }
+
+    /// The empty case of the same rule, which is exactly the operator's transcript: removing from a
+    /// store that holds nothing succeeds and says the store is empty.
+    #[test]
+    fn removing_from_an_empty_store_succeeds_and_says_it_is_empty() {
+        let home = scratch("unknown-empty");
+        let gone = remove(&home, "s1").expect("an absent id is not an error");
+        assert!(gone.schedule.is_none());
+        assert!(gone.remaining.is_empty());
+    }
+
+    /// A real removal still reports the row it took out, so the two answers cannot be confused.
+    #[test]
+    fn removing_a_present_id_reports_the_row_it_took_out() {
+        let home = scratch("present");
+        add(&home, "a".into(), 60_000, false, 0, None, None, None).expect("add");
+        let gone = remove(&home, "s1").expect("remove");
+        assert_eq!(gone.schedule.expect("the removed row").prompt, "a");
+        assert!(gone.remaining.is_empty());
+        assert!(load(&home).expect("load").schedules.is_empty());
     }
 
     #[test]

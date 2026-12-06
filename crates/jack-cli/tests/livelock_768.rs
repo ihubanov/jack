@@ -20,12 +20,13 @@
 //!
 //! ## Why (3) is measured the way it is
 //!
-//! The shipped budget is `DEFAULT_MAX_REFUSALS = 1`, so refusal NUMBERS cannot climb — they cap at
-//! one. What distinguishes an inherited budget from a fresh one is the SHAPE of the ending: inside
-//! one run, `budget=spent` is always preceded by the refusal that used the allowance up, so a run
-//! that ends spent with no refusal handed back in it can only have found the allowance already
-//! gone. Across the session the two counts therefore differ — fewer refusals handed back than
-//! budgets spent. A regression (a per-run budget) makes them equal, one refusal per run.
+//! The shipped budget is small (`DEFAULT_MAX_REFUSALS = 3` since #821; it was 1 when this witness
+//! was written), so refusal NUMBERS cannot climb much within a run. What distinguishes an
+//! inherited budget from a fresh one is the SHAPE of the ending: inside one run, `budget=spent` is
+//! always preceded by the refusals that used the allowance up, so a run that ends spent with no
+//! refusal handed back in it can only have found the allowance already gone. Across the session the
+//! two counts therefore differ — fewer refusals handed back than budgets spent. A regression (a
+//! per-run budget) makes a second run start refusing again.
 //!
 //! ## Why the debug file and the gateway
 //!
@@ -538,10 +539,10 @@ fn a_stuck_watch_does_not_reset_the_goal_list_or_the_refusal_budget() {
 
     // --- (3) the refusal budget rides the TASK ---------------------------------------------------
     //
-    // `DEFAULT_MAX_REFUSALS = 1`, so numbers cap at one and cannot climb. The discriminator is the
-    // shape of the ending: inside a run, `budget=spent` follows the refusal that used the allowance
-    // up, so a run that ends spent with NO refusal handed back in it can only have found the
-    // allowance already gone. Across the session, refusals handed back < budgets spent.
+    // The discriminator is the shape of the ending: inside a run, `budget=spent` follows the
+    // refusals that used the allowance up, so a run that ends spent with NO refusal handed back in
+    // it can only have found the allowance already gone. Across the session, refusals handed back <
+    // budgets spent.
     let spent: Vec<&str> = trace
         .lines()
         .filter(|line| line.contains("stop-gate-refusal:") && line.contains("budget=spent"))
@@ -564,10 +565,10 @@ fn a_stuck_watch_does_not_reset_the_goal_list_or_the_refusal_budget() {
         "a budget cannot be spent without ever having handed a refusal back.\n{context}"
     );
     // **Not `handed_back < spent`.** That inequality is the ACROSS-run form of the inheritance
-    // claim — a fresh per-run allowance hands back one refusal per run, so equal counts would betray
-    // it — and this path never takes a second run, so here it can only ever be 1 and 1, which is
-    // what ONE run with `DEFAULT_MAX_REFUSALS = 1` correctly looks like. Asserting it would fail
-    // this witness for behaving exactly as designed.
+    // claim, and this path never takes a second run, so within it the two counts cannot separate:
+    // one run spends its own allowance, handing back exactly as many as it spends. Asserting the
+    // across-run inequality would fail this witness for behaving exactly as designed. (Under #821's
+    // larger allowance the same run simply hands back more before it spends — still equal counts.)
     //
     // Inheritance lives in `VerifyLedger` and is pinned there: `the_refusal_budget_rides_the_task_
     // and_resets_only_on_a_new_ask` and `a_refusal_found_in_an_earlier_run_still_ends_the_task_

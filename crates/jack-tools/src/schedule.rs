@@ -198,11 +198,26 @@ impl Tool for ScheduleTool {
                     return Outcome::error("`id` is required for remove — `list` reports the ids");
                 };
                 match schedule_store::remove(&home, id.trim()) {
-                    Ok(removed) => Outcome::ok(format!(
-                        "removed {} — was: {}",
-                        removed.id,
-                        removed.prompt.trim()
-                    )),
+                    // #821: an already-absent id is a SUCCESS, and says so in the same shape a
+                    // removal does. The operator's done-check asked for "s1 is removed", the proof
+                    // was exactly this message, and returning it as an error made the #600 gate
+                    // refuse a finished task.
+                    Ok(removed) => match removed.schedule {
+                        Some(schedule) => Outcome::ok(format!(
+                            "removed {} — was: {}",
+                            schedule.id,
+                            schedule.prompt.trim()
+                        )),
+                        None if removed.remaining.is_empty() => Outcome::ok(format!(
+                            "{} was already absent — the store is empty, so it stays removed",
+                            removed.id
+                        )),
+                        None => Outcome::ok(format!(
+                            "{} was already absent — the store holds {}, so it stays removed",
+                            removed.id,
+                            removed.remaining.join(", ")
+                        )),
+                    },
                     Err(reason) => Outcome::error(reason),
                 }
             }
@@ -413,6 +428,66 @@ mod tests {
         );
     }
 
+    /// **#821, the operator's exact sequence**: a removal goal is checked by re-running the removal,
+    /// and once the schedule is gone the answer must be a SUCCESS — that answer *is* the proof. It
+    /// also covers the empty store, which is the shape the transcript showed ("no schedule 's1' —
+    /// the store is empty" arriving as an error and being read as the task failing).
+    #[tokio::test]
+    async fn removing_an_already_absent_schedule_is_a_success() {
+        let home = scratch("absent");
+        let tool = ScheduleTool::with_config_home(&home);
+        tool.call(
+            json!({"action": "add", "prompt": "look at the pipeline", "everyMinutes": 10}),
+            &ctx(),
+        )
+        .await;
+        // First removal: the real thing.
+        assert!(ok_text(
+            &tool
+                .call(json!({"action": "remove", "id": "s1"}), &ctx())
+                .await
+        )
+        .contains("s1"));
+
+        // The done-check's re-proof: same call again, now absent, with the store empty.
+        let again = tool
+            .call(json!({"action": "remove", "id": "s1"}), &ctx())
+            .await;
+        assert!(
+            matches!(again, Outcome::Ok { .. }),
+            "an absent id must not be an error: {again:?}"
+        );
+        let text = ok_text(&again);
+        assert!(
+            text.contains("s1") && text.contains("already absent"),
+            "the message must name the id and that it was already gone: {text}"
+        );
+        assert!(
+            text.contains("empty"),
+            "and it must say the store is empty, which is the proof the goal holds: {text}"
+        );
+    }
+
+    /// The same rule where the store still holds OTHER schedules: the answer names them, so the
+    /// model is not told "the store is empty" when it is not.
+    #[tokio::test]
+    async fn removing_an_absent_schedule_names_what_still_exists() {
+        let home = scratch("absent-others");
+        let tool = ScheduleTool::with_config_home(&home);
+        tool.call(
+            json!({"action": "add", "prompt": "keep me", "everyMinutes": 10}),
+            &ctx(),
+        )
+        .await;
+        let out = tool
+            .call(json!({"action": "remove", "id": "s9"}), &ctx())
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        let text = ok_text(&out);
+        assert!(text.contains("s9") && text.contains("s1"), "{text}");
+        assert!(!text.contains("empty"), "the store holds s1: {text}");
+    }
+
     /// An empty store lists as words, not a bare `[]` — the model must be able to tell "nothing
     /// scheduled" from "the call failed".
     #[tokio::test]
@@ -463,7 +538,8 @@ mod tests {
         assert!(err_text(&out).contains("must not be blank"));
     }
 
-    /// An unknown removal is an error naming the ids that exist — a stale id does not do nothing.
+    /// An unknown removal NAMES the ids that exist, so a stale id is still an answer rather than a
+    /// silent no-op — #821 made it a success, but the naming is what makes it useful.
     #[tokio::test]
     async fn schedule_names_the_unknown_id_and_the_known_ones() {
         let home = scratch("unknown");
@@ -473,7 +549,8 @@ mod tests {
         let out = tool
             .call(json!({"action":"remove","id":"s7"}), &ctx())
             .await;
-        let text = err_text(&out);
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        let text = ok_text(&out);
         assert!(text.contains("s7") && text.contains("s1"), "{text}");
     }
 

@@ -440,6 +440,14 @@ async fn an_engineering_goal_still_needs_real_evidence() {
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(tool_turn("c2", "Bash", bash("cargo build")))
             .with_script(text_turn("Done — the parser fix is in."))
+            // #821: both spent allowances' worth of claims (3 + regrant + 3 + the ending claim),
+            // so the run ends on a SPENT budget rather than on an empty stream.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done.")),
     );
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion("the tests pass", None)])]);
@@ -455,10 +463,9 @@ async fn an_engineering_goal_still_needs_real_evidence() {
         steers.join("\n").contains("the tests pass"),
         "the steer names it: {steers:?}"
     );
-    assert_eq!(
-        result.outcome,
-        TurnOutcome::BudgetExhausted,
-        "and the budget is spent, as #600 says"
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+        "and the budget is spent, as #600 says",
     );
     assert!(!result.verified);
 }
