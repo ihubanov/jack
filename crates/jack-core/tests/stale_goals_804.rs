@@ -23,6 +23,7 @@ use jack_core::verify::{
 };
 use jack_core::{
     Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, VerificationSettings,
+    EMPTY_REPLY_RETRY_MAX,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
@@ -278,19 +279,25 @@ async fn a_new_ask_is_not_refused_for_the_previous_tasks_goals() {
         "the goals are derived from the CURRENT ask, not the session's first: {asked:?}"
     );
 
-    // And the steer must not cite the old task.
+    // And no steer may cite the old task. #821 raised the shipped allowance from 1 to 3, so the
+    // count is no longer the fact this row is about — the SCOPE is. Every steer the run hands back
+    // must be the new ask's, and there must be no more of them than the allowance.
     let steers = steers(&recorder);
-    assert_eq!(steers.len(), 1, "one bounded steer: {steers:?}");
+    assert!(!steers.is_empty(), "the new ask was demanded: {steers:?}");
     assert!(
-        steers[0].contains(NEW_ASK),
-        "the refusal quotes the new ask's goal: {}",
-        steers[0]
+        steers.len() <= DEFAULT_MAX_REFUSALS as usize,
+        "the steer count stays inside the allowance: {steers:?}"
     );
-    assert!(
-        !steers[0].contains("gpg") && !steers[0].contains("info.txt"),
-        "the finished GPG task's goal is not re-demanded: {}",
-        steers[0]
-    );
+    for steer in &steers {
+        assert!(
+            steer.contains(NEW_ASK),
+            "the refusal quotes the new ask's goal: {steer}"
+        );
+        assert!(
+            !steer.contains("gpg") && !steer.contains("info.txt"),
+            "the finished GPG task's goal is not re-demanded: {steer}"
+        );
+    }
 
     let _ = result;
 }
@@ -321,16 +328,23 @@ async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
         .expect("the run completes");
 
     let feedback = meta_feedback(&result.messages);
-    // Exactly ONE harness turn: the steer. A second one would be the `[empty-reply]` nudge, which is
-    // the thing this row is about.
-    assert_eq!(
-        feedback.len(),
-        1,
-        "the steer ends the goal instead of nudging again: {feedback:?}"
-    );
+    // The row is about the empty answer ENDING the goal instead of being nudged indefinitely.
+    //
+    // It used to be one turn: with the allowance at 1 the steer's own `refusals >= budget` held
+    // immediately, so the very first empty reply ended the run. #821 raised the allowance to 3, so
+    // the end-on-steer arm is gated on the budget being spent and the empty reply now walks #813's
+    // `[empty-reply]` ladder (3 tries) before it. What the row asserts is therefore the ENDING, not
+    // the absence of nudges: every harness turn is a steer carrying the goal, and the run ends on
+    // the empty reply instead of looping — which is the 36-empty-turns fault this row was filed for.
+    assert!(!feedback.is_empty(), "the goal was steered: {feedback:?}");
     assert!(
-        feedback[0].contains("Not verified yet"),
-        "the one harness turn is the steer: {feedback:?}"
+        feedback.iter().all(|one| one.contains("Not verified yet")),
+        "every harness turn is a steer for the goal: {feedback:?}"
+    );
+    // Bounded: the ladder is walked once, not repeated per refusal. Three tries plus the steer.
+    assert!(
+        feedback.len() <= EMPTY_REPLY_RETRY_MAX as usize + 1,
+        "the empty reply is nudged at most the ladder's length, then ends: {feedback:?}"
     );
 
     // The goal is not silently dropped: the run says it could not be verified.
@@ -417,14 +431,21 @@ async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
         "the folded digest is not part of the task: {asked:?}"
     );
 
-    // And the goals are the new ask's, not the day-one task's, however long the tail was.
+    // And the goals are the new ask's, not the day-one task's, however long the tail was. As in
+    // row 1 the count follows the allowance (#821 raised it to 3); every steer must be scoped to
+    // the new ask.
     let steers = steers(&recorder);
-    assert_eq!(steers.len(), 1, "one bounded steer: {steers:?}");
+    assert!(!steers.is_empty(), "the new ask was demanded: {steers:?}");
     assert!(
-        !steers[0].contains("gpg") && !steers[0].contains("info.txt"),
-        "20 turns of the old task later, its goals are still not re-demanded: {}",
-        steers[0]
+        steers.len() <= DEFAULT_MAX_REFUSALS as usize,
+        "the steer count stays inside the allowance: {steers:?}"
     );
+    for steer in &steers {
+        assert!(
+            !steer.contains("gpg") && !steer.contains("info.txt"),
+            "20 turns of the old task later, its goals are still not re-demanded: {steer}"
+        );
+    }
 
     let _ = result;
 }

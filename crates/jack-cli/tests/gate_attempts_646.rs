@@ -210,8 +210,11 @@ fn drive(label: &str, command: &str, session_id: &str) -> String {
             "bypassPermissions",
             "--model",
             "stub-lead-646",
+            // #821: the refusal allowance is 3 and is handed back once, so ending on the budget
+            // now takes up to 3 + 1 + 3 turns on top of the work turns. At the old cap of 4 the
+            // ceiling, not the budget, ended both arms and the pair came back `MaxTurns`.
             "--max-turns",
-            "4",
+            "20",
         ])
         .env("JACK_BASE_URL", &base_url)
         .env("JACK_CONFIG_DIR", &home.path)
@@ -356,10 +359,22 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
     // Both are refusals and neither is a pass. Asserting one shared name here would re-bake the
     // pre-#649 collapse that made "the work was not proved" and "nothing could judge it"
     // indistinguishable, which is exactly what A.2 removes.
-    assert_eq!(
-        exporting_end.get("outcome").and_then(|v| v.as_str()),
-        Some("BudgetExhausted"),
-        "the exporting arm is refused on rung 2's evidence finding, so its budget is what runs out"
+    // #821 defect 3: the outcome now CARRIES which budget was spent and what was left unproven, so
+    // it is compared as a name plus payload rather than as a bare word. The name is the rung-2
+    // ending and the payload names the allowance — a footer naming neither is the complaint the
+    // issue was filed about.
+    let exporting_outcome = exporting_end
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(
+        exporting_outcome.starts_with("BudgetExhausted"),
+        "the exporting arm is refused on rung 2's evidence finding, so its budget is what runs \
+         out (got {exporting_outcome})"
+    );
+    assert!(
+        exporting_outcome.contains("refusal budget"),
+        "the ending must name WHICH budget was spent: {exporting_outcome}"
     );
     assert_eq!(
         control_end.get("outcome").and_then(|v| v.as_str()),

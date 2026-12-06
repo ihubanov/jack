@@ -1870,7 +1870,11 @@ cannot answer, say why.";
 /// Three, so the two observed empties are survived with one try still in hand. Kept small on
 /// purpose: an empty reply is cheap to re-ask but a model that answers nothing ten times running is
 /// a different fault ([`EmptyStreamCounters`] counts it) and should end quickly.
-const EMPTY_REPLY_RETRY_MAX: u32 = 3;
+///
+/// `pub` so the integration rows that assert the ladder is walked ONCE (rather than per refusal,
+/// which #821's larger allowance would otherwise allow) bound themselves by the real number instead
+/// of a copied literal.
+pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
 
 /// The wait before an empty-completion retry. Doubles per try.
 ///
@@ -5419,6 +5423,13 @@ impl Agent {
         // endings inside one run, while the refusal count itself lives on the task ledger because a
         // monitor WAKE starts a new run over the same work.
         let mut refusal_regrants: u32 = 0;
+        // Did the stop gate ever refuse on the execution-evidence finding (rung 2) this run? The
+        // ending keys on it rather than on the LAST block's rung, because the two are not the same
+        // fact: rung 2 has its own cap, so a run refused three times on the evidence finding has
+        // later blocks fall through to the missing-judge rung. Read from the last block alone, such
+        // a run looked like a pure rung-4 run and ended naming the missing authority while saying
+        // nothing about the budget it had spent — which is #821's defect 3 exactly.
+        let mut refused_on_work = false;
         // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
         // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
         // model that answers it by not writing the file would be re-entered forever. Once is
@@ -7850,6 +7861,13 @@ impl Agent {
                         is_meta: true,
                     });
                     refusals = now;
+                    // #821: remember WHAT the run was refused on, not just that it was refused.
+                    // A refusal on any axis but the missing judge is a finding about the work; the
+                    // ending names the budget for those and keeps the rung-4 name for a run that
+                    // was only ever told the judge was unreachable.
+                    if decision.axis != crate::verify::AXIS_UNAVAILABLE {
+                        refused_on_work = true;
+                    }
                     // **#768**: the count is spent against the TASK, so the next wake of this same
                     // ask finds it spent instead of being handed a whole fresh budget.
                     self.verify_ledger.lock_ok().spend_refusal();
@@ -8122,9 +8140,16 @@ impl Agent {
                 // being cut off with correctable work left). One grant, deliberately: it is the
                 // "never end on the counter" guarantee, not a second allowance.
                 let unproven = self.verify_ledger.lock_ok().unverified_summary();
-                let budget_spent_on_record = decision.decision != "unavailable";
-                let can_regrant =
-                    budget_spent_on_record && refusal_regrants < 1 && !decision.judge_unreachable;
+                // A block reported on the UNAVAILABLE axis does not regrant: the judge is just as
+                // absent on a fresh allowance, so handing it back buys the same refusal again and
+                // only doubles the turns. Measured on the rung-4 rows: with the regrant the run
+                // walked 11 turns where 4 do.
+                //
+                // This narrows the REGRANT only. It does not decide the ENDING: a run that was also
+                // refused on the work still ends naming the spent budget (below), because that is
+                // the fact the operator needs and a rung-4 label alone could not say it.
+                let budget_spent_on_work = decision.decision != "unavailable";
+                let can_regrant = budget_spent_on_work && refusal_regrants < 1;
                 if can_regrant {
                     // `refusals` is already the count handed back out of the budget, which is why
                     // the spent count is logged rather than a `+ 1` that would read past the
@@ -8178,8 +8203,15 @@ impl Agent {
                 // this is the end. #821: the ending names the allowance and the goal. Without both
                 // the operator saw "a budget this run needed was spent" and could name neither — so
                 // a refusal allowance, a tool budget and an unproved task all read the same.
-                let outcome = if decision.judge_unreachable {
-                    // Rung 4 names the missing authority already; the budget is not the story.
+                // #821 defect 3: the ending names the budget and the unproven goal. Rung 4 names
+                // the missing authority and is kept as the reason text, but it may not REPLACE the
+                // budget name when the run was in fact refused on rung 2's evidence finding — a
+                // footer that says only "the judge was unreachable" leaves the operator unable to
+                // tell what ended the run, which is the complaint this issue was filed about.
+                let outcome = if decision.judge_unreachable && !refused_on_work {
+                    // A pure rung-4 run: the only thing the run was ever refused on is the
+                    // missing authority, so no allowance was spent on the work and the budget is
+                    // not the story.
                     TurnOutcome::JudgeUnreachable
                 } else {
                     if let Some(summary) = &unproven {
