@@ -18991,15 +18991,12 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             );
         }
         // (2) The bar itself: the fields that identify and date the session survive the cut.
-        let bar = rows
-            .iter()
-            .find(|r| is_cut_bar_row(r))
-            .unwrap_or_else(|| {
-                panic!(
-                    "the irc bar is not on screen at {cols} cols:\n{}",
-                    sess.grid_text()
-                )
-            });
+        let bar = rows.iter().find(|r| is_cut_bar_row(r)).unwrap_or_else(|| {
+            panic!(
+                "the irc bar is not on screen at {cols} cols:\n{}",
+                sess.grid_text()
+            )
+        });
         let clock = bar.trim_start().starts_with('[');
         assert!(
             clock,

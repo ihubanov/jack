@@ -80,7 +80,10 @@ static DISCLOSED: AtomicU32 = AtomicU32::new(0);
 /// actually proven rather than leaving the reader to add up `result:` lines.
 fn proven(what: &str) {
     let n = PROVEN.fetch_add(1, Ordering::SeqCst) + 1;
-    println!("PROVEN: {what} (proven so far: {n}, skipped: {})", SKIPPED.load(Ordering::SeqCst));
+    println!(
+        "PROVEN: {what} (proven so far: {n}, skipped: {})",
+        SKIPPED.load(Ordering::SeqCst)
+    );
 }
 
 /// Record one class the host could not establish a baseline for: counted and greppable.
