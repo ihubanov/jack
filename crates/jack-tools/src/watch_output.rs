@@ -1818,7 +1818,11 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
     // whose rc exports `TMPDIR` hands the watch command the operator's home instead.
     command_builder
         .arg("-c")
-        .arg(format!("{}; {}", crate::bash::tmpdir_reassert(), watch.target))
+        .arg(format!(
+            "{}; {}",
+            crate::bash::tmpdir_reassert(),
+            watch.target
+        ))
         .current_dir(&spec.ctx.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
