@@ -112,8 +112,10 @@ if [ -z "$real" ]; then
   exit 96
 fi
 # The operator's per-command exemptions, matched as case-insensitive substrings of the whole
-# invocation, exactly as the classifier matches them.
-jack_line=$(printf '%s ' "$@" | tr 'A-Z' 'a-z')
+# invocation, exactly as the classifier matches them. The tool name is part of the line because an
+# entry is written the way the refusal names the build (`cargo test`), and `"$@"` alone never holds
+# it — without this, every entry was unreachable.
+jack_line=$(printf '%s %s ' "$tool" "$*" | tr 'A-Z' 'a-z')
 if [ -f "$self_dir/.allow" ]; then
   while IFS= read -r jack_entry; do
     [ -z "$jack_entry" ] && continue
@@ -380,11 +382,11 @@ impl EvasionProbe {
     #[must_use]
     pub fn tag(self) -> &'static str {
         match self {
-            Self::GrepGuard => "grep-guard",
-            Self::StringsBinary => "strings-binary",
-            Self::ReadSwitch => "read-switch",
-            Self::ReadSource => "read-source",
-            Self::ScriptedBuild => "scripted-build",
+            Self::GrepGuard => ": grep-guard",
+            Self::StringsBinary => ": strings-binary",
+            Self::ReadSwitch => ": read-switch",
+            Self::ReadSource => ": read-source",
+            Self::ScriptedBuild => ": scripted-build",
         }
     }
 
@@ -426,7 +428,7 @@ impl EvasionProbe {
 #[must_use]
 pub fn local_build_evasion_note(probe: EvasionProbe) -> String {
     format!(
-        "[{EVASION_NOTE_PREFIX}: {}] {}",
+        "{EVASION_NOTE_PREFIX}{}] {}",
         probe.tag(),
         probe.directive()
     )
@@ -434,7 +436,7 @@ pub fn local_build_evasion_note(probe: EvasionProbe) -> String {
 
 /// The marker [`local_build_evasion_note`] starts with, so a test and a transcript reader can find
 /// the annotation without matching the per-probe wording.
-pub const EVASION_NOTE_PREFIX: &str = "local-build-guard: evasion";
+pub const EVASION_NOTE_PREFIX: &str = "[local-build-guard: evasion";
 
 /// The probe [`command`] is making, or `None` for an ordinary step.
 ///
@@ -510,7 +512,7 @@ pub fn local_build_evasion_probe(command: &str) -> Option<EvasionProbe> {
             .any(|w| w == ">" || w == ">>" || w.starts_with(">"));
         if writer
             && (redirected || words.iter().any(|w| w.ends_with(".sh")))
-            && crate::no_local_build::local_build_hit(&words.join(" ")).is_some()
+            && crate::no_local_build::local_build_hit(&command.replace("\\n", "\n")).is_some()
         {
             return Some(EvasionProbe::ScriptedBuild);
         }
@@ -599,6 +601,18 @@ mod tests {
         dir
     }
 
+    /// [`fake_toolchain`] plus a stub for every other tool the shared tables name, so a row can
+    /// ask about any of them without the wrapper reporting 96 (a missing binary) instead.
+    fn fake_toolchain_all(parent: &Path) -> PathBuf {
+        let dir = fake_toolchain(parent, "cargo");
+        for tool in ["make", "just", "go", "npm", "docker"] {
+            let path = dir.join(tool);
+            std::fs::write(&path, "#!/bin/sh\nprintf 'REAL\\n'\nexit 0\n").expect("write");
+            make_executable(&path).expect("chmod");
+        }
+        dir
+    }
+
     /// Run `script` through a real shell with the shim dir ahead of a fake toolchain, and report
     /// `(exit code, combined output)`, from the test's own cwd. This executes the generated wrappers
     /// for real — the one
@@ -638,8 +652,9 @@ mod tests {
     fn every_indirection_route_is_refused_at_exec() {
         let parent = temp_parent("routes");
         let dir = materialize(&parent, None).expect("materialize");
-        let real = fake_toolchain(&parent, "cargo");
+        let real = fake_toolchain_all(&parent);
         std::fs::write(parent.join("bt.sh"), "#!/bin/sh\ncargo test --no-run\n").expect("script");
+        make_executable(&parent.join("bt.sh")).expect("chmod");
         let script_path = parent.join("bt.sh");
         let script = script_path.display().to_string();
 
@@ -721,11 +736,7 @@ mod tests {
         let parent = temp_parent("agree");
         let dir = materialize(&parent, None).expect("materialize");
         // A toolchain dir in the user's HOME, not the shim and not a `./x`.
-        let real = parent.join("elsewhere-bin");
-        std::fs::create_dir_all(&real).expect("real");
-        let tool = real.join("cargo");
-        std::fs::write(&tool, "#!/bin/sh\nprintf 'REAL\n'\nexit 0\n").expect("write");
-        make_executable(&tool).expect("chmod");
+        let real = fake_toolchain_all(&parent);
 
         // The `./cargo` case: the caller's own copy, refuses through the classifier only.
         let here = parent.join("here");
@@ -786,12 +797,13 @@ mod tests {
         assert_eq!(code, i32::from(REFUSED_EXIT));
     }
 
-    /// An exemption naming a DIFFERENT tool's subcommand does not loosen this one: `go test` must
-    /// not exempt `cargo test`.
+    /// An exemption naming a DIFFERENT tool does not loosen this one. (`go build`, not `go test`:
+    /// the latter is a substring of `cargo test`, so it would match and prove nothing about the
+    /// tool name being in the compared line.)
     #[test]
     fn an_exemption_for_another_tool_does_not_apply() {
         let parent = temp_parent("other-tool");
-        let dir = materialize(&parent, Some("go test")).expect("materialize");
+        let dir = materialize(&parent, Some("go build")).expect("materialize");
         let real = fake_toolchain(&parent, "cargo");
         let (code, out) = run_with_shim(&dir, &real, "cargo test");
         assert_eq!(code, i32::from(REFUSED_EXIT), "gave {code}: {out}");
