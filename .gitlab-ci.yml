@@ -2617,6 +2617,12 @@ feature-mcp-remote:
 # tests actually EXECUTE in CI, not just locally. Same self-guard as above — skips cleanly
 # while the crate does not declare the feature; never masks a failure. Deps build on the
 # default image, so `.cargo-job` suffices (no 1.98 needed).
+#
+# #709: a host that cannot confine SKIPS the cases with a witness instead of hard-failing them —
+# and the job still fails if a capable host proves nothing, so the skip can never become the
+# silent-green it was meant to replace. `bundle-sandbox-gate` below stays advisory for the older
+# host reason (x86 kernel under Docker-on-macOS); this job is on a real Linux runner and does not
+# take `allow_failure`.
 feature-linux-sandbox:
   extends: .cargo-job
   stage: test
@@ -2634,11 +2640,39 @@ feature-linux-sandbox:
       if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
         echo "linux-sandbox feature present — building + testing it"
         cargo build -p jack-sandbox --features linux-sandbox
-        # `-- --nocapture` so the escape suite's output — including the
-        # `namespaces_supported()` probe and the not-attempted disclosure — is RECORDED in
-        # the CI log (cargo hides a *passing* test's stdout otherwise, which would leave the
-        # security proof's environment unrecorded and its gaps invisible).
-        cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
+        # `-- --nocapture` so the escape suite's output — including the capability verdict,
+        # the `namespaces_supported()` probe, the skip witnesses and the not-attempted
+        # disclosure — is RECORDED in the CI log (cargo hides a *passing* test's stdout
+        # otherwise, which would leave the security proof's environment unrecorded and its
+        # gaps invisible).
+        LOG=$(mktemp)
+        if ! cargo test -p jack-sandbox --features linux-sandbox -- --nocapture >"$LOG" 2>&1; then
+          cat "$LOG"
+          echo "ERROR: the confinement suite failed (see the log above)"
+          exit 1
+        fi
+        cat "$LOG"
+        # #709 non-vacuity, the other half of the skip: an unprovable host must SAY so (the suite
+        # prints `CAPABILITY: unproven — <mechanism>`), and a capable host must have proven at
+        # least one class — otherwise a suite that skipped everything, or whose gate silently
+        # stopped running, would report green having proved nothing. The escape/failure verdicts
+        # are unaffected: a wrong result still exits non-zero above.
+        if grep -q 'CAPABILITY: capable' "$LOG"; then
+          proven=$(grep -c '^PROVEN: ' "$LOG" || true)
+          if [ "${proven:-0}" -eq 0 ]; then
+            echo "ERROR: this host is capable of confinement but no class was PROVEN —" \
+                 "the suite is green and vacuous"
+            exit 1
+          fi
+          echo "non-vacuity: capable host, $proven class(es) proven"
+        elif grep -q 'CAPABILITY: unproven' "$LOG"; then
+          echo "non-vacuity: host cannot confine — unproven, witness:"
+          grep -m1 'CAPABILITY: unproven' "$LOG"
+          echo "non-vacuity: classes disclosed, not denied: $(grep -c '^DISCLOSED: ' "$LOG" || true)"
+        else
+          echo "ERROR: neither capability verdict was printed — the gate did not run"
+          exit 1
+        fi
       else
         echo "linux-sandbox feature not declared yet — skipping"
       fi

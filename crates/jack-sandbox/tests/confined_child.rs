@@ -31,6 +31,24 @@
 //! not zero bytes) — a correct sandbox looking broken. Every test holds `SPAWN_LOCK` for its whole
 //! body, so no child is mid-spawn or alive while another case's inheritable descriptor exists.
 //!
+//! ## An incapable host is disclosed, never hard-failed (#709)
+//!
+//! `apply` is a **refusal** when the backend cannot confine here (`Availability::Unsupported`), and
+//! the job reddened with `apply sandbox: SandboxError { message: "linux-sandbox backend unavailable
+//! on this host" }` on a runner with no `/sys/kernel/security/landlock` and no unprivileged
+//! user namespaces — proving nothing, while reading exactly like a broken sandbox. The distinction
+//! that matters: an **escape that happened** must still FAIL, an **unprovable host** must SKIP with
+//! a loud witness naming the missing mechanism, and a host that is capable must not be allowed to
+//! slip into that skip.
+//!
+//! So every case asks [`gate`] first. [`verdict`] is the pure decision, and
+//! [`gate_verdict_fires_both_ways`] is its negative control in both directions: planted
+//! absent-Landlock must SKIP, planted present must RUN (§6.4.1 — a guard only ever seen to pass is
+//! a claim). The skip is printed as `SKIP WITNESS: …` in the same per-class table, so it is
+//! counted and greppable, and the CI job refuses a run that proved nothing *and* witnessed nothing.
+//! Namespaces are not part of the gate: their absence only removes the per-mode control, which the
+//! namespace case already discloses by name.
+//!
 //! Run: `cargo test -p jack-sandbox --features linux-sandbox --test confined_child -- --nocapture`
 #![cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 
@@ -40,12 +58,173 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use jack_sandbox::{LinuxSandbox, Sandbox, SandboxSpec};
+use jack_sandbox::{Availability, LinuxSandbox, Sandbox, SandboxSpec};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Serializes every spawn in this file; see "Spawns are serialized" above.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Classes skipped because this host cannot confine — counted, so a run that skips cannot look
+/// like a run that proved something.
+static SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Classes that actually reached a DENIED verdict — the non-vacuity count, printed at the end.
+static PROVEN: AtomicU32 = AtomicU32::new(0);
+
+/// Classes a capable host still could not prove (the per-mode control itself failed) — disclosed,
+/// never counted as denied, and never silently dropped.
+static DISCLOSED: AtomicU32 = AtomicU32::new(0);
+
+/// Record one DENIED class: count it and state the run-wide tally, so the log says how much was
+/// actually proven rather than leaving the reader to add up `result:` lines.
+fn proven(what: &str) {
+    let n = PROVEN.fetch_add(1, Ordering::SeqCst) + 1;
+    println!("PROVEN: {what} (proven so far: {n}, skipped: {})", SKIPPED.load(Ordering::SeqCst));
+}
+
+/// Record one class the host could not establish a baseline for: counted and greppable.
+fn disclosed(what: &str) {
+    let n = DISCLOSED.fetch_add(1, Ordering::SeqCst) + 1;
+    println!(
+        "DISCLOSED: {what} (disclosed so far: {n}, skipped: {})",
+        SKIPPED.load(Ordering::SeqCst)
+    );
+}
+
+/// The per-case non-vacuity guard: a case that ran must have PROVEN or DISCLOSED something, so a
+/// capable host cannot pass this file by doing nothing. Per case, not run-wide, because the cases
+/// run on parallel threads and a shared tally would race.
+fn assert_case_proved(class: &str, proven_here: u32, disclosed_here: u32) {
+    assert!(
+        proven_here + disclosed_here > 0,
+        "{class}: the gate ran and the host was capable, but no class was proven or even \
+         disclosed — a skip-everything run would read as green"
+    );
+}
+
+/// Whether a class may be attempted on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    /// Landlock and seccomp both engage, so a denial is attributable to the sandbox.
+    Run,
+    /// Nothing here can confine; the string names the mechanism that is missing, in the
+    /// backend's own words where it has any.
+    Skip(String),
+}
+
+/// The gate decision, **pure** so [`gate_verdict_fires_both_ways`] can drive it with planted host
+/// states instead of waiting for a host that happens to lack a mechanism.
+///
+/// Landlock is the filesystem layer and carries every case in this file (the confined child is
+/// spawned through it), so its absence alone is unprovable — that is exactly the runner. seccomp is
+/// checked for the same reason: it is what the denial assertions attribute their signal to, and a
+/// host without it could not tell an escape from a layer that never loaded.
+fn verdict(landlock: &Availability, seccomp_active: bool) -> Gate {
+    match landlock {
+        Availability::Unsupported { reason } => Gate::Skip(format!(
+            "landlock: the backend reports itself Unsupported ({reason}) — no ABI on this host \
+             means kernel < 5.13, LSM disabled, or /sys/kernel/security/landlock absent"
+        )),
+        Availability::Available if !seccomp_active => Gate::Skip(
+            "seccomp: PR_GET_SECCOMP fails here (no CONFIG_SECCOMP, or a policy denies it)"
+                .to_string(),
+        ),
+        Availability::Available => Gate::Run,
+    }
+}
+
+/// The decision for THIS host, without printing or counting — so the capability line below can
+/// ask without inflating the skip tally the cases own.
+fn host_verdict() -> Gate {
+    verdict(
+        &LinuxSandbox.availability(),
+        LinuxSandbox.mechanisms().seccomp.is_active(),
+    )
+}
+
+/// The namespaces state, spelled out for the witness. Not part of the [`verdict`] — its absence
+/// only removes the per-mode control, which the namespace case discloses by name — but the runner
+/// has no userns EITHER and the witness must name it, so a reader can tell the two layers apart.
+fn netns_note() -> String {
+    match &LinuxSandbox.mechanisms().namespaces {
+        jack_sandbox::Mechanism::Active { .. } => "netns: available".to_string(),
+        jack_sandbox::Mechanism::Inactive { reason } => format!("netns: unavailable ({reason})"),
+    }
+}
+
+/// Gate on the backend's REAL reported mechanisms, printing the witness when it skips.
+///
+/// Both halves come from the backend's own product API — `availability()` (the same refusal that
+/// makes `Bash` say "cannot be enforced here", crates/jack-tools/src/bash.rs) and `mechanisms()`
+/// (the runtime layer report `Bash` also prints) — so this cannot drift into a private opinion
+/// about the host. Called from inside the case's lock, after the lock is taken.
+fn gate() -> Gate {
+    let decision = host_verdict();
+    match &decision {
+        Gate::Run => {}
+        Gate::Skip(why) => {
+            let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
+            // The same table shape as `evidence`, so a skipped class sits beside a proven one and
+            // the log reads as one suite either way. `SKIP WITNESS` is the greppable marker.
+            println!(
+                "class: gate\nattack: apply\nresult: SKIPPED (unprovable)\nsignal: exit -1 \
+                 (never ran)\nmechanism: unproven — {why}\n"
+            );
+            println!("SKIP WITNESS: {why}");
+            println!("SKIP WITNESS: {}", netns_note());
+            println!("skipped classes so far: {n}\n");
+        }
+    }
+    decision
+}
+
+/// State, in one greppable line, whether this host can confine at all.
+///
+/// The CI job reads this: a capable host that proves nothing is a red, and an unprovable host that
+/// does not say so is a red too — so the two ways to end up vacuous are both closed, without the
+/// job hard-coding a `lscpu`/`ls` opinion of its own.
+#[test]
+fn capability_is_reported() {
+    match host_verdict() {
+        Gate::Run => println!(
+            "CAPABILITY: capable (landlock + seccomp reported active; {})",
+            netns_note()
+        ),
+        Gate::Skip(why) => println!("CAPABILITY: unproven — {why}; {}", netns_note()),
+    }
+}
+
+/// The negative control for [`verdict`], in both directions.
+///
+/// §6.4.1: the skip path exists to fire on this repo's Linux runner, which is exactly the host that
+/// is never available to prove it — so it is proven here against planted states instead. Each
+/// planted case also pins the WORDING, so the witness keeps naming the mechanism.
+#[test]
+fn gate_verdict_fires_both_ways() {
+    let absent = Availability::Unsupported {
+        reason: "Landlock ABI unavailable (kernel < 5.13, or Landlock disabled)".into(),
+    };
+    // The runner: Landlock absent. Must skip, and must name landlock.
+    match verdict(&absent, true) {
+        Gate::Skip(why) => assert!(
+            why.starts_with("landlock:"),
+            "a Landlock-absent host must name landlock in the witness, got {why:?}"
+        ),
+        Gate::Run => panic!("no Landlock must SKIP, not run (the runaway-green case)"),
+    }
+    // Present Landlock but broken seccomp: still unprovable, and it must say which.
+    match verdict(&Availability::Available, false) {
+        Gate::Skip(why) => assert!(why.starts_with("seccomp:"), "got {why:?}"),
+        Gate::Run => panic!("seccomp absent must SKIP"),
+    }
+    // The capable host. If this arm ever skips, nothing in the file proves anything again.
+    assert_eq!(
+        verdict(&Availability::Available, true),
+        Gate::Run,
+        "a host with landlock + seccomp must RUN the cases"
+    );
+}
 
 fn tmp_root(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -114,8 +293,13 @@ fn socket_creation_is_denied_in_confined_child() {
     let _spawn = SPAWN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Gate::Skip(why) = gate() {
+        println!("skip body: {why}\n");
+        return;
+    }
     let root = tmp_root("sock");
     let helper = helper_in(&root);
+    let mut proven_here = 0;
 
     for mode in ["socket-tcp", "socketpair"] {
         let spawn_args = args(mode, None);
@@ -157,7 +341,10 @@ fn socket_creation_is_denied_in_confined_child() {
             code(&confined),
             stderr(&confined)
         );
+        proven(mode);
+        proven_here += 1;
     }
+    assert_case_proved("socket", proven_here, 0);
 }
 
 #[test]
@@ -166,8 +353,14 @@ fn namespace_creation_is_denied_in_confined_child() {
     let _spawn = SPAWN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Gate::Skip(why) = gate() {
+        println!("skip body: {why}\n");
+        return;
+    }
     let root = tmp_root("ns");
     let helper = helper_in(&root);
+    let mut proven_here = 0;
+    let mut disclosed_here = 0;
 
     for mode in ["clone-netns", "unshare-netns"] {
         let spawn_args = args(mode, None);
@@ -192,6 +385,8 @@ fn namespace_creation_is_denied_in_confined_child() {
                 "not attempted: {mode} — the host refuses an unconfined CLONE_NEWNET for this \
                  uid, so a confined refusal cannot be attributed to the sandbox\n"
             );
+            disclosed(mode);
+            disclosed_here += 1;
             continue;
         }
 
@@ -215,7 +410,10 @@ fn namespace_creation_is_denied_in_confined_child() {
             code(&confined),
             stderr(&confined)
         );
+        proven(mode);
+        proven_here += 1;
     }
+    assert_case_proved("namespace", proven_here, disclosed_here);
 }
 
 /// One pipe used by the inherited-descriptor case. The write end stays open in the parent across
@@ -284,8 +482,13 @@ fn inherited_descriptor_is_unusable_in_confined_child() {
     let _spawn = SPAWN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Gate::Skip(why) = gate() {
+        println!("skip body: {why}\n");
+        return;
+    }
     let root = tmp_root("fd");
     let helper = helper_in(&root);
+    let mut proven_here = 0;
 
     // Control first: the very same inheritable pipe, the very same helper, no sandbox. The child
     // must write through the inherited descriptor and the parent must see "PWNED".
@@ -352,4 +555,7 @@ fn inherited_descriptor_is_unusable_in_confined_child() {
         "no byte may cross an inherited non-stdio fd into the confined child; read {:?}",
         String::from_utf8_lossy(&received)
     );
+    proven("write-fd");
+    proven_here += 1;
+    assert_case_proved("inherited-fd", proven_here, 0);
 }
