@@ -41,3 +41,50 @@ mkdir -p "$CACHE/cargo-home" "$CACHE/target"
 # The workspace `target` must point at the shared one, so absolute `target/...` paths resolve.
 # `-n` keeps a pre-existing link from nesting a second one inside it.
 ln -sfn "$CACHE/target" "$GITHUB_WORKSPACE/target"
+
+# --- x86_64 emulation: a PROVISIONED HOST PREREQUISITE (#709 round 5) ------------------------
+# `build` emits an `x86_64-unknown-linux-musl` artifact (see its comment: the artifact stays
+# x86_64 on purpose, one artifact for every install target), and the artifact jobs then EXECUTE
+# it — `jack --version`, `install.sh`'s smoke, `jack-hunch`, the conformance probes. But every
+# self-hosted runner here is an ARM64 Jetson, so without a qemu-x86_64 binfmt handler the kernel
+# cannot run that binary at all: run 47683887922 died across ~15 jobs with
+# `OSError: [Errno 8] Exec format error` and `Syntax error: "(" unexpected` (the shell reporting
+# through a binary it had already failed to exec), each job naming its own symptom and none
+# naming the shared cause.
+#
+# A cross-COMPILED artifact is not proof of cross-RUNNABLE, and only this step knows both.
+#
+# The handler is a PROPERTY OF THE HOST, not of the job: these ARM64 runners are provisioned
+# with it once, by hand, and CI never changes the host as root. So this step only CHECKS for it
+# — no registration into /proc, no package manager — and when the handler is absent it names the
+# one-time provisioning command for a human instead of running it. Prerequisite page:
+# docs/ci/709-x86_64-emulation-prerequisite.md.
+#
+# FATAL ONLY WHERE IT MATTERS, and the workspace says where that is. A job that never touches the
+# artifact (lint, docs, most unit tests) must not go red for emulation, so an unprovisioned host is
+# only a warning there. But an artifact job comes back later reporting `Exec format error` from
+# some line in its own script — the symptom, three steps after the cause — and the run reads as an
+# unrelated breakage. This step already knows the cause; it must be allowed to say it.
+#
+# The evidence is already on disk: every artifact job's `fetch the build artifact` step runs BEFORE
+# this one, so the tarball is present exactly when the job is about to exec a binary it cannot run.
+# No job gained a step and no marker file is threaded between them.
+#
+# ABSENT IS NOT THE SAME AS MISSING. If the job fetched the `build-artifacts` artifact and it holds
+# no `jack-*-linux-x64.tar.gz`, the artifact job's own `<job> produced no artifact` message is the
+# true one and this step stays quiet — naming emulation there would be a wrong cause.
+if [ "$(uname -m)" = "aarch64" ]; then
+    if [ -f /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
+        echo "runner-env: x86_64 emulation registered"
+    elif [ -d "$GITHUB_WORKSPACE/dist" ] \
+        && compgen -G "$GITHUB_WORKSPACE/dist/*-linux-x64.tar.gz" >/dev/null; then
+        # This job has the x86_64 artifact in hand and will exec it: say the cause, once, and stop
+        # here rather than letting it die at a later line with the symptom alone.
+        echo "runner-env: NO x86_64 EMULATION — this ARM64 runner has no qemu-x86_64 binfmt handler, so build's x86_64-unknown-linux-musl artifact cannot be exec'd here. Provision this host ONCE by hand: sudo apt-get install -y qemu-user-static" >&2
+        echo "runner-env: FAILING this job here, because it fetched that artifact and would exec it." >&2
+        exit 1
+    else
+        echo "runner-env: NO x86_64 EMULATION — this ARM64 runner has no qemu-x86_64 binfmt handler, so build's x86_64-unknown-linux-musl artifact cannot be exec'd here. Provision this host ONCE by hand: sudo apt-get install -y qemu-user-static" >&2
+        echo "runner-env: not fatal for this job — it fetched no x86_64 artifact." >&2
+    fi
+fi

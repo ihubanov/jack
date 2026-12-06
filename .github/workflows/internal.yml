@@ -15,6 +15,11 @@
 # jobs need host state (the built binary, a PTY, docker, the git tree). Each job's comment
 # names its toolchain need; the hosts are PROVISIONED and the jobs now run.
 #
+# X86_64 EMULATION IS A HOST FACT, NOT A STEP. `build` emits x86_64 on purpose and the jobs
+# after it EXEC that binary on an ARM64 Jetson, so the host carries a qemu-x86_64 binfmt handler,
+# provisioned once by hand (`sudo apt-get install -y qemu-user-static`); ops/ci-runner-env.sh only
+# CHECKS for it. See docs/ci/709-x86_64-emulation-prerequisite.md.
+#
 # THREE THINGS THIS FILE DOES THAT GITLAB DID NOT (#709), and one it must do BECAUSE GitLab's
 # equivalent is a variable GitHub does not have (GIT_DEPTH, section below):
 #  1. Every job's FIRST step is `actions/checkout`, which GitLab did implicitly. A self-hosted
@@ -950,7 +955,12 @@ jobs:
           set -e
           for rpt in docs/evidence/*/report.md; do
             d="$(dirname "$rpt")"
-            [ -f "$d/reference-screen.txt" ] && [ -f "$d/jack-screen.txt" ] || continue
+            # `A && B || continue` (SC2015): the `continue` also runs when only the second test
+            # fails. Skipping a directory that has one capture but not the other is what is meant,
+            # but the shape does not say it — say it.
+            if [ ! -f "$d/reference-screen.txt" ] || [ ! -f "$d/jack-screen.txt" ]; then
+              continue
+            fi
             python3 conformance/tools/side_by_side.py --report-only \
               --ref-screen "$d/reference-screen.txt" \
               --jack-screen "$d/jack-screen.txt" \
@@ -1925,7 +1935,37 @@ jobs:
           fi
           if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
             echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
-            cargo test -p jack-tools --features linux-sandbox -- --nocapture
+            # Same contract one layer up: `bash_confinement` drives the real tool, and on a host
+            # whose backend refuses to confine every confinement-on call returns an error, so the
+            # cases disclose instead of failing. The file prints `CAPABILITY:` on BOTH paths and
+            # this job requires one, for the reason the escape suite above does: unproven must be
+            # SAID (an unproven host that stays quiet is a red), and a capable host must not be
+            # vacuous (a capable host that proves nothing is a red).
+            BLOG=$(mktemp)
+            if ! cargo test -p jack-tools --features linux-sandbox -- --nocapture >"$BLOG" 2>&1; then
+              cat "$BLOG"
+              echo "ERROR: the Bash confinement suite failed (see the log above)"
+              exit 1
+            fi
+            cat "$BLOG"
+            if grep -q 'CAPABILITY: capable' "$BLOG"; then
+              # The eight carrying cases each print a `permitted command result`/`reach probe
+              # result`/... line only once they get past the gate, so a capable host that skipped
+              # them all shows up as a missing proof rather than a green.
+              proved=$(grep -c -E '^(reach probe|permitted command|write-outside|socket|bypass)' "$BLOG" || true)
+              if [ "${proved:-0}" -eq 0 ]; then
+                echo "ERROR: this host is capable of confinement but no case was PROVEN —" \
+                     "the suite is green and vacuous"
+                exit 1
+              fi
+              echo "non-vacuity: capable host, $proved case line(s)"
+            elif grep -q 'CAPABILITY: unproven' "$BLOG"; then
+              echo "non-vacuity: host cannot confine — unproven, witness:"
+              grep -m1 'CAPABILITY: unproven' "$BLOG"
+            else
+              echo "ERROR: neither capability verdict was printed by the Bash suite"
+              exit 1
+            fi
           else
             echo "jack-tools does not forward linux-sandbox — skipping"
           fi
@@ -3223,10 +3263,13 @@ jobs:
           set -eu
           PY_URL=$(sed -n 's/^PYTHON_RUNTIME_URL=//p' bundle.lock | head -1)
           PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' bundle.lock | head -1)
-          [ -n "$PY_URL" ] && [ -n "$PY_SHA" ] || {
+          # `if`/`then`, not `[ … ] && [ … ] || { …; }` — shellcheck SC2015: in an `A && B || C`
+          # chain the `C` branch also runs when only the second test fails. Here that is what was
+          # meant, but the shape does not say it, and the linter is right to refuse it.
+          if [ -z "$PY_URL" ] || [ -z "$PY_SHA" ]; then
             echo "build: bundle.lock names no PYTHON_RUNTIME_URL/SHA256 — refusing to build a judge-less bundle (#516)" >&2
             exit 1
-          }
+          fi
           echo "build: fetching python runtime $PY_URL"
           curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
           echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -

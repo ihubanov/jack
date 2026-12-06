@@ -164,8 +164,11 @@ jobs:
           set -eu
           PY_URL=$(sed -n 's/^PYTHON_RUNTIME_URL=//p' bundle.lock | head -1)
           PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' bundle.lock | head -1)
-          [ -n "$PY_URL" ] && [ -n "$PY_SHA" ] || {
-            echo "build: bundle.lock names no PYTHON_RUNTIME_URL/SHA256 — refusing to build a judge-less bundle"; exit 1; }
+          # `if`/`then`, not `[ … ] && [ … ] || { …; }` (shellcheck SC2015).
+          if [ -z "$PY_URL" ] || [ -z "$PY_SHA" ]; then
+            echo "build: bundle.lock names no PYTHON_RUNTIME_URL/SHA256 — refusing to build a judge-less bundle"
+            exit 1
+          fi
           echo "build: fetching the pinned python runtime"
           curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
           echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -

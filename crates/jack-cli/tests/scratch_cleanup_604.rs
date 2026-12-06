@@ -239,10 +239,22 @@ fn the_print_driver_removes_the_session_scratch_dir() {
          tree to remove and this gate would be vacuous:\n{body}"
     );
     let leaf = live_scratch_path(body).expect("the reported path parses");
-    assert!(
-        std::path::Path::new(&leaf).starts_with(&tmp_root),
-        "the session's TMPDIR `{leaf}` must be under this gate's temp root `{}` — otherwise the \
-         dir being removed is not the one the session used",
+    // The leaf must be exactly the one THIS gate's temp root resolves to — asked of the resolver
+    // rather than restated, so the layout (including the #777 `/tmp` shortening, and the 4-hex root
+    // token it carries) cannot drift away from this check.
+    //
+    // `p7198` reddened here with `/tmp/jack-1000/s/4d8ca5fb99c4` against a `tmproot` under this
+    // worktree: a runner's `TMPDIR` is deep enough that the resolver shortens, so a
+    // `starts_with(tmp_root)` test alone refuses the product working as designed. The uid is this
+    // process's own because the child runs as the same user, and the project is `home` because the
+    // child's cwd is `home`.
+    let uid = jack_core::scratch::current_uid(&tmp_root);
+    let expected = jack_core::scratch::resolve(&tmp_root, &uid, &home, SESSION);
+    assert_eq!(
+        std::path::Path::new(&leaf),
+        expected,
+        "the session's TMPDIR `{leaf}` must be where this gate's temp root `{}` resolves — \
+         otherwise the dir being removed is not the one the session used",
         tmp_root.display()
     );
 
