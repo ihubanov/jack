@@ -384,10 +384,19 @@ esac
 # so the local fleet can build the >=1.88 dependency tree while CI's 1.98 uses the default.
 # shellcheck disable=SC2086
 CARGO_CMD=${CARGO:-cargo}
+# `cargo zigbuild` IS the subcommand: `cargo-zigbuild` takes build's own arguments directly and
+# rejects a trailing `build` word with `unexpected argument 'build' found` (exit 2, job
+# 145942491798 — the x86_64 musl leg, which only reaches this line once the tag fetch works).
+# A plain `cargo` (and `cargo +toolchain`) does need the word, so add it only for those.
+case " $CARGO_CMD " in
+    *zigbuild*) BUILD_WORD="" ;;
+    *) BUILD_WORD="build" ;;
+esac
 echo "release: building $TRIPLE (artifact $ARTIFACT_SLUG)$([ -n "$RUSTFLAGS_EXTRA" ] && echo " via $RUSTFLAGS_EXTRA")"
+# shellcheck disable=SC2086
 RUSTFLAGS="${RUSTFLAGS:-} ${RUSTFLAGS_EXTRA}" \
     CARGO_INCREMENTAL=0 \
-    $CARGO_CMD build "${BUILD_FLAGS[@]}"
+    $CARGO_CMD $BUILD_WORD "${BUILD_FLAGS[@]}"
 
 [ -x "$BINARY" ] || { echo "release: expected binary at $BINARY" >&2; exit 1; }
 

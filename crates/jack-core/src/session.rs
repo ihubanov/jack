@@ -1660,6 +1660,27 @@ mod tests {
         dir
     }
 
+    /// Wait, bounded, for `id` to read as FREE once its holder was dropped (#784).
+    ///
+    /// Dropping a [`Session`] closes its lock fd, which is atomic against THIS process — but not
+    /// against the rest of the process tree. `fork` dups every descriptor, and opening a session
+    /// runs `git rev-parse` (see `detect_git_branch`), so a concurrently starting test's child
+    /// sitting between `fork` and `exec` still holds this lock's open file description and the
+    /// session reads as held for those few milliseconds. Re-opening synchronously therefore races
+    /// every parallel spawn; `resume` takes the lock with `LOCK_NB`, so the loser is refused with
+    /// `WouldBlock`. Waiting costs microseconds in the ordinary case and the deadline still fails a
+    /// genuinely leaked lock instead of papering over one.
+    fn wait_free(store: &SessionStore, id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.holder_of(id).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id} never read as free after its holder was dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn slug_replaces_every_slash() {
         assert_eq!(project_slug(Path::new("/tmp/jsess/cwd")), "-tmp-jsess-cwd");
@@ -1977,6 +1998,10 @@ mod tests {
         assert!(after_first.1.is_some(), "a chain head after turn one");
 
         {
+            // The first handle is dropped, but its lock fd may still be duplicated into a
+            // `git rev-parse` child that has not reached `exec` yet (see `wait_free`); `resume`
+            // takes the lock `LOCK_NB` and would otherwise be refused with `WouldBlock`.
+            wait_free(&store, &id);
             let mut s = store.resume(&id).unwrap();
             assert_eq!(
                 s.history().unwrap().len(),

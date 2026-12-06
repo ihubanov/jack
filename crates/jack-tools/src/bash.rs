@@ -208,6 +208,16 @@ pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
 /// a documented hole. Kept as one list so no spawn site can set a different pair.
 pub(crate) const SCRATCH_TMPDIR_VARS: [&str; 2] = ["TMPDIR", "TMP"];
 
+/// #709: the shell-startup-proof copy of the scratch dir.
+///
+/// The `TMPDIR`/`TMP` writes above are inherited env, so a **startup file re-exports over them**:
+/// zsh sources `~/.zshenv` after the exec env is set, and the runner's contains
+/// `export TMPDIR=/home/u/Documents/tmp`, which is why the gh-runner saw the home dir while
+/// `TMP` — nothing re-exports it — stayed correct (job 145930761274). The same code passes on
+/// GitLab only because those jobs run in a container with a different `HOME`. So the value is
+/// carried under a name no rc file knows, and [`SCRIPT_PROGRAM`] re-asserts from it after startup.
+const SCRATCH_TMPDIR_CARRIER: &str = "JACK_BASH_TMPDIR";
+
 /// #604: point a child's `TMPDIR`/`TMP` at `dir`, before `spawn`.
 ///
 /// Called at every spawn site in this module — foreground [`run`], background
@@ -232,6 +242,7 @@ pub(crate) fn apply_scratch_tmpdir(cmd: &mut Command, dir: Option<&Path>) {
     for var in SCRATCH_TMPDIR_VARS {
         cmd.env(var, dir);
     }
+    cmd.env(SCRATCH_TMPDIR_CARRIER, dir);
 }
 
 /// #745: start the child in its **own session**, so it has no controlling terminal.
@@ -293,8 +304,28 @@ const SCRIPT_ENV: &str = "JACK_BASH_SCRIPT";
 /// `__jack_bash_script` is visible to the command while it runs (it is a shell variable, NOT argv,
 /// so it cannot be matched by a cmdline sweep), and a shell that prints its own position in a
 /// diagnostic prints `(eval):1:` where it printed `zsh:1:` (zsh only; no fixture pins that text).
-const SCRIPT_PROGRAM: &str =
-    "__jack_bash_script=$JACK_BASH_SCRIPT; unset JACK_BASH_SCRIPT; eval \"$__jack_bash_script\"";
+///
+/// #709: it also re-asserts the scratch temp dir here, **after** the startup files have run, and
+/// unsets its own carrier so the command cannot see it. This is the point where the re-assert has
+/// to happen: the `TMPDIR`/`TMP` writes in [`apply_scratch_tmpdir`] are inherited env, and zsh
+/// sources `~/.zshenv` afterwards, so a runner whose rc exports `TMPDIR` overwrote the scratch dir
+/// and the tool handed the operator's home to the command.
+const SCRIPT_PROGRAM: &str = "__jack_bash_script=$JACK_BASH_SCRIPT; \
+unset JACK_BASH_SCRIPT; __jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
+if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
+export TMPDIR TMP; unset __jack_bash_tmpdir; fi; eval \"$__jack_bash_script\"";
+
+/// #709: the same re-assert as [`SCRIPT_PROGRAM`], for the tools that run a bare `-c <command>`
+/// instead of a carried script ([`MonitorTool`](crate::monitor::MonitorTool) and
+/// [`WatchOutputTool`](crate::watch_output::WatchOutputTool)). They take the same spawn arguments
+/// as `Bash` and are subject to the same startup-file override, so they need the same prefix; there
+/// is no script carrier to fold it into. The body is a runtime `[ -n ... ]` test rather than a
+/// build-time choice, so the text is fixed and harmless when no scratch dir was set.
+pub(crate) fn tmpdir_reassert() -> &'static str {
+    "__jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
+if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
+export TMPDIR TMP; unset __jack_bash_tmpdir; fi"
+}
 
 /// #680: start `cmd` on `script` with the **script text carried out of band**, never in argv.
 ///
@@ -2724,7 +2755,11 @@ mod tests {
         };
         let out = Bash::new()
             .call(
-                json!({ "command": "printf '%s\\n%s\\n' \"$TMPDIR\" \"$TMP\"" }),
+                // #709: three lines — the two vars, then the carrier, which the command must NOT
+                // be able to see (the program strips it before the script runs).
+                json!({
+                    "command": "printf '%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$TMP\" \"$JACK_BASH_TMPDIR\""
+                }),
                 &ctx,
             )
             .await;
@@ -2745,6 +2780,12 @@ mod tests {
                         "{var} must point at the session scratch dir; stdout was {stdout:?}"
                     );
                 }
+                assert_eq!(
+                    seen.get(2).copied().unwrap_or_default(),
+                    "",
+                    "JACK_BASH_TMPDIR is an implementation carrier and must not leak; stdout was \
+                     {stdout:?}"
+                );
             }
             other => panic!("expected Ok, got {other:?}"),
         }

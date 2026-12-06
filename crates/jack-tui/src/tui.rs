@@ -3486,6 +3486,13 @@ impl<B: Backend> TuiUi<B> {
     /// list growing without bound in a long session.
     const BAR_NOTICE_CAP: usize = 8;
 
+    /// #771: the fewest cells a SET status keeps before an identity field gives way. The status is
+    /// the row's only free-form cell and the one the operator reads for *why*; a lone `…` says the
+    /// notice was cut but not what it said, and a field pushing the whole notice off the bar is the
+    /// very defect the fitter exists to stop. Past this budget a field is shed WHOLE instead, so
+    /// the cut always lands in the notice and never behind it.
+    const STATUS_FLOOR: usize = 24;
+
     /// #771: move the one-time tip cursor. Settle a tip whose hold expired into
     /// [`Self::tips_shown`], then raise the next unshown one.
     fn advance_tip(&self) {
@@ -3574,14 +3581,13 @@ impl<B: Backend> TuiUi<B> {
             // #738: the irc bar is a colour block with its own field set; its `status` already
             // rides the end of the row.
             //
-            // #771: and it is fitted like the default bar. This was the arm with the actual defect
-            // — its free-text status is appended past a full set of fields with nothing truncating,
-            // so one long notice pushed `[Act]` and the rest off the terminal edge. The identity
-            // fields are built FIRST and the status is last, so parking the cut at the tail is
-            // exactly the fixed-priority order the issue asks for: the fields survive, the notice
-            // ends in `…`. The full text still reaches the transcript, so nothing is lost.
-            let spans = self.irc_status_spans(theme, status, working);
-            return fit_spans(spans, bar_width as usize, true);
+            // #771: the fit lives INSIDE `irc_status_spans`, because the status must be fitted
+            // against what the surviving fields leave. Fitting the whole row in one pass cut the
+            // last span wherever the budget ran out, so a field that filled the row took the status
+            // with it and the `…` landed on a bracket. The fields are still built first and are
+            // higher priority — the status only claims `STATUS_FLOOR` cells before one gives way —
+            // but the cut now always lands in the notice, which is the shape the issue promises.
+            return self.irc_status_spans(theme, status, working, bar_width as usize);
         }
         let two_line = self.status_lines() >= 2;
         // The precedence the row has always had: a stop label, then the `copied` ack. A live notice
@@ -3788,11 +3794,20 @@ impl<B: Backend> TuiUi<B> {
     /// actually running, so the bar answers *what* is running and never draws a `0 sh`.
     ///
     /// Called only when the active theme is `irc`; the default row is untouched.
+    ///
+    /// #771: `width` is the row's own, and the fit happens **here** rather than on the finished
+    /// row. A set status reserves [`Self::STATUS_FLOOR`] cells first — the fields are earlier in
+    /// the vector and keep priority, but they are shed WHOLE once they would leave the notice
+    /// below the floor — and the notice is then cut to what is left, with the `…` on its own last
+    /// visible cell. Cutting the whole row in one pass instead put the `…` on whichever span the
+    /// budget happened to run out in, so a long-enough field dropped the status outright and read
+    /// as a cut *field* rather than a cut status.
     fn irc_status_spans(
         &self,
         theme: &Theme,
         status: &str,
         working: Option<(u64, TurnMetrics)>,
+        width: usize,
     ) -> Vec<Span<'static>> {
         let clock = header_clock(
             std::env::var(CLOCK_ENV).ok().as_deref(),
@@ -3800,32 +3815,34 @@ impl<B: Backend> TuiUi<B> {
         );
         let text_style = Style::default().fg(theme.resolve(Token::StatusBarBracket));
         let field_style = Style::default().fg(theme.resolve(Token::StatusText));
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let push_field = |spans: &mut Vec<Span<'static>>, text: &str| {
-            spans.push(Span::styled("[", text_style));
-            spans.push(Span::styled(text.to_string(), field_style));
-            spans.push(Span::styled("]", text_style));
-            spans.push(Span::raw(" "));
+        // #771: fields are collected as WHOLE groups (`[`, text, `]`, separator space) so a field
+        // that cannot fit is shed entire rather than left as a dangling `[run: 1 ag` — the
+        // dead-advertisement class a half field belongs to.
+        let mut fields: Vec<Vec<Span<'static>>> = Vec::new();
+        let field_group = |text: &str, style: Style| -> Vec<Span<'static>> {
+            vec![
+                Span::styled("[", text_style),
+                Span::styled(text.to_string(), style),
+                Span::styled("]", text_style),
+                Span::raw(" "),
+            ]
         };
         // The clock is the first field, bracketed like the rest and in the grey stamp hue.
-        spans.push(Span::styled("[", text_style));
-        spans.push(Span::styled(
-            crate::irc::hhmm(&clock),
+        fields.push(field_group(
+            &crate::irc::hhmm(&clock),
             Style::default().fg(theme.resolve(Token::Timestamp)),
         ));
-        spans.push(Span::styled("]", text_style));
-        spans.push(Span::raw(" "));
-        push_field(
-            &mut spans,
+        fields.push(field_group(
             &crate::irc::members_field(&self.nick.lock().unwrap()),
-        );
+            field_style,
+        ));
         let label = self.session_label.lock().unwrap().clone();
         if !label.is_empty() {
-            push_field(&mut spans, &label);
+            fields.push(field_group(&label, field_style));
         }
         let model = self.model.lock().unwrap().clone();
         if !model.is_empty() {
-            push_field(&mut spans, &crate::irc::model_field(&model));
+            fields.push(field_group(&crate::irc::model_field(&model), field_style));
         }
         // #754: the live turn state. Without this the bar showed only `[Lag]`/`[Act]`, and `Act`
         // exists only while a TOOL runs — so a long model call painted an idle screen and the
@@ -3856,14 +3873,14 @@ impl<B: Backend> TuiUi<B> {
                 metrics.output_tokens,
                 metrics.is_stalled() && !tool_running,
             ) {
-                push_field(&mut spans, &text);
+                fields.push(field_group(&text, field_style));
             }
         }
         // Lag: the live turn's own latency when it has one, else the last one observed.
         let live_lag = working.and_then(|(_, m)| m.time_to_first_token_ms);
         let lag = live_lag.or(*self.last_lag_ms.lock().unwrap());
         if let Some(text) = crate::irc::lag_field(lag) {
-            push_field(&mut spans, &text);
+            fields.push(field_group(&text, field_style));
         }
         // Act: everything running right now, broken down by kind (#772 §3) — the turn's own calls
         // in flight, live sub-agents, background shells and armed monitors. Each count is read from
@@ -3886,28 +3903,79 @@ impl<B: Backend> TuiUi<B> {
             self.monitor_rows.lock().unwrap().len(),
         );
         if let Some(text) = crate::irc::act_field(acts.0, acts.1, acts.2, acts.3) {
-            push_field(&mut spans, &text);
-        }
-        if !status.is_empty() {
-            spans.push(Span::styled(
-                status.to_string(),
-                Style::default().fg(theme.resolve(Token::StatusText)),
-            ));
+            fields.push(field_group(&text, field_style));
         }
         // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
         // idle bar is the dead-key class #145/T-50 bans. The key comes from the live keymap, so a
         // rebind renames it and an unbound interrupt drops the hint instead of naming a dead key.
         // Bracketed like every other cell on this bar, but in the hint token: it is advice, not a
         // measurement, and reads as such next to `[Lag]`.
+        //
+        // Built BEFORE the fit and pushed LAST among the fields, so it keeps the fields' priority:
+        // it is shed only after the identity fields, and never in place of the status.
         if working.is_some() {
             if let Some(hint) = self.keymap.lock().unwrap().interrupt_hint() {
-                spans.push(Span::styled("[", text_style));
-                spans.push(Span::styled(
-                    hint,
-                    Style::default().fg(theme.resolve(Token::Hint)),
-                ));
-                spans.push(Span::styled("]", text_style));
+                fields.push(vec![
+                    Span::styled("[", text_style),
+                    Span::styled(hint, Style::default().fg(theme.resolve(Token::Hint))),
+                    Span::styled("]", text_style),
+                ]);
             }
+        }
+
+        // #771: fit the fields to what the status leaves. The clock and the member pair are the
+        // row's identity anchors and are never shed — the same two gate148 pins — so only the
+        // fields AFTER them are fitted. With no status (idle, or a working row whose own state is
+        // all on this row) they take the whole width; a field that does not fit is shed whole and
+        // the tail marks the cut.
+        let budget = if status.is_empty() {
+            width
+        } else {
+            width.saturating_sub(Self::STATUS_FLOOR)
+        };
+        let mut used = 0usize;
+        let mut shed = false;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (i, group) in fields.into_iter().enumerate() {
+            let len: usize = group.iter().map(|s| s.content.chars().count()).sum();
+            let mandatory = i < 2;
+            if mandatory || (!shed && used + len <= budget) {
+                used += len;
+                spans.extend(group);
+            } else {
+                shed = true;
+            }
+        }
+
+        if status.is_empty() {
+            if shed {
+                cut_mark(&mut spans);
+            }
+            return spans;
+        }
+
+        // The separator between the last surviving field and the notice. Dropped when nothing
+        // survived (the row cannot open with a space) and when the field already carries one (its
+        // own trailing separator), so the notice never starts two cells in.
+        let spaced = spans.last().is_some_and(|s| s.content.ends_with(' '));
+        if !spans.is_empty() && !spaced {
+            spans.push(Span::raw(" "));
+        }
+        // The notice keeps `STATUS_FLOOR` cells at least. When even that is not there the fields
+        // above were already shed to honour it, so what remains is the floor itself.
+        let room = width.saturating_sub(used + usize::from(!spans.is_empty() && !spaced));
+        let notice = fit_chars(status, room);
+        if notice.is_empty() {
+            // No cell left for even the `…`: the mandatory fields alone fill the row, so a bare
+            // separator would be the last thing drawn.
+            if !spaced {
+                spans.pop();
+            }
+        } else {
+            spans.push(Span::styled(
+                notice,
+                Style::default().fg(theme.resolve(Token::StatusText)),
+            ));
         }
         spans
     }
@@ -7627,6 +7695,43 @@ fn fit_spans(spans: Vec<Span<'static>>, width: usize, ellipsis: bool) -> Vec<Spa
         }
     }
     out
+}
+
+/// Cut `text` to at most `room` cells, marking the cut with a trailing `…` (#771).
+///
+/// The `…` is counted INSIDE the budget and lands on the last visible cell, so the result never
+/// overflows the row it was measured against. Trailing space goes first — a cut that kept the
+/// blank after a field and then dropped the mark would look fitted, not cut — and a `room` of
+/// zero draws nothing rather than a lone `…` wider than its cell.
+fn fit_chars(text: &str, room: usize) -> String {
+    let len = text.chars().count();
+    if len <= room {
+        return text.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let head: String = text.chars().take(room - 1).collect();
+    format!("{}\u{2026}", head.trim_end())
+}
+
+/// Replace the last span's tail with a `…` (#771) — the idle row's marker when a field was shed.
+///
+/// Nothing is popped: the mark stands where the missing field would have been, so a row that lost
+/// its whole tail reads as cut rather than as a bar that simply ended. A row with no spans at all
+/// gets the bare mark.
+fn cut_mark(spans: &mut Vec<Span<'static>>) {
+    match spans.last_mut() {
+        Some(last) => {
+            let trimmed = last
+                .content
+                .trim_end()
+                .trim_end_matches('\u{b7}')
+                .trim_end();
+            last.content = format!("{trimmed}\u{2026}").into();
+        }
+        None => spans.push(Span::raw("\u{2026}")),
+    }
 }
 
 /// The composer prompt's colour, by **input mode** (spec §9.2, T-42).
@@ -16117,6 +16222,70 @@ mod tests {
         );
         ui.set_composer("");
         assert_eq!(ui.composer_cursor_col(), 0);
+    }
+
+    /// #771: a SET status keeps a floor of cells even when the fields would eat the whole row.
+    ///
+    /// The defect: the fitter cut the finished row at the width, so a bar whose fields already
+    /// reached the edge had nothing left for the notice — it was DROPPED, and the `…` was drawn on
+    /// the last field (`[run: 1 ag…`). That reads as a cut field, not a cut status, and says nothing
+    /// about why the turn ended. The fix sheds fields WHOLE to leave the status `STATUS_FLOOR` cells
+    /// and puts the mark in the notice.
+    ///
+    /// The session label is the lever: it is a field, and a long one pushes the bar past the frame
+    /// at this width, exactly as a long model id would.
+    #[tokio::test]
+    async fn a_set_status_survives_a_bar_whose_fields_fill_the_row() {
+        let ui = TuiUi::new(TestBackend::new(52, 10));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("ivo");
+        ui.set_session_label("a-session-label-long-enough-to-fill-the-barrow-771");
+        ui.set_model("a-long-model-id/provider-name");
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "t1".into(),
+        })
+        .await;
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::Error,
+            detail: Some(
+                "a budget this run needed was spent, so anything it did not check is unverified"
+                    .into(),
+            ),
+        })
+        .await;
+
+        let text = frame(&ui);
+        let bar = text
+            .lines()
+            .find(|line| line.contains("ivo(+jack)"))
+            .unwrap_or_else(|| panic!("the irc bar is not on screen:\n{text}"))
+            .to_string();
+        // The row still fits the frame.
+        assert!(
+            bar.trim_end().chars().count() <= 52,
+            "the bar overflowed the frame:\n{bar:?}"
+        );
+        // The status is present and marks its own cut, rather than being dropped.
+        assert!(
+            bar.contains("a budget"),
+            "a set status was dropped instead of cut (#771):\n{bar:?}"
+        );
+        assert!(
+            bar.trim_end().ends_with('\u{2026}'),
+            "the cut status must end in an `…` (#771):\n{bar:?}"
+        );
+        // Exactly one cell between the last field and the notice.
+        assert!(
+            !bar.contains("]  a budget"),
+            "the notice was pushed two cells off the field:\n{bar:?}"
+        );
+        // The identity fields the rule protects are intact — no field was cut mid-way.
+        assert!(
+            bar.starts_with('[') && bar.contains("[ivo(+jack)]"),
+            "an identity field gave way before the status did (#771):\n{bar:?}"
+        );
     }
 
     /// #738: a click must step over the prompt lead the ACTIVE theme actually paints. The default
