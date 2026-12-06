@@ -175,6 +175,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         max_refusals: jack_core::verify::DEFAULT_MAX_REFUSALS,
         // #661 (B): off, so these rows measure §10.2 and not the relay fix.
         stop_gate_relay: false,
+        // #814: off, so these rows measure §10.2 and not the per-kind rules.
+        goal_kinds: false,
         // #680 lever 2 (1): off, so a judge block refuses exactly as it did before the switch.
         refusal_evidence: false,
         // #680 lever 2 (2): off, so this row measures the shipped path.

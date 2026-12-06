@@ -206,6 +206,8 @@ fn settings() -> VerificationSettings {
         done_check: true,
         max_refusals: DEFAULT_MAX_REFUSALS,
         stop_gate_relay: false,
+        // #814: off, so these rows measure #804's scoping on the shipped rules.
+        goal_kinds: false,
         refusal_evidence: false,
         skip_verified: false,
         pregate_tools: Vec::new(),
