@@ -646,7 +646,7 @@ mod tests {
         for (label, cmd) in [
             ("plain", "cargo test --no-run".to_string()),
             ("sh script", format!("sh {script}")),
-            ("dot-slash", format!("{script}")),
+            ("dot-slash", script.clone()),
             ("bash -c", "bash -c 'cargo test'".to_string()),
             ("nested sh -c", "sh -c 'cargo build'".to_string()),
             ("subshell", "(cargo test)".to_string()),
@@ -694,7 +694,7 @@ mod tests {
         let real_tool = real.join("cargo").display().to_string();
 
         for (label, cmd) in [
-            ("metadata", format!("cargo metadata --format-version 1")),
+            ("metadata", "cargo metadata --format-version 1".to_string()),
             ("version", "cargo --version".to_string()),
             ("bare", "cargo".to_string()),
         ] {
