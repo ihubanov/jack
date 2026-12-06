@@ -34,7 +34,18 @@ pub enum TurnOutcome {
     /// #390: a **verification** child spent its whole tool budget. The run is hard-stopped rather
     /// than allowed to keep running checks or to end on a text reply that could read as "all
     /// clear": whatever the verifier did not check is unverified, never a pass.
-    BudgetExhausted,
+    ///
+    /// **#821** added the payload. The bare variant forced one sentence on every cause ("a budget
+    /// this run needed was spent") and named neither which budget nor what was left unproven, so the
+    /// ending the operator actually saw could not be acted on. `budget` names the allowance and
+    /// `unproven` names the goal — `None` only where the caller genuinely has no goal text (a child's
+    /// tool spend), so the sentence degrades honestly instead of inventing one.
+    BudgetExhausted {
+        /// Which allowance ran out, in the operator's words ("refusal budget", "tool budget").
+        budget: &'static str,
+        /// What was demanded and never proved, when the caller knows.
+        unproven: Option<String>,
+    },
     /// #441: a child hit the **child progress bound** (wall clock or total tool calls) and was given
     /// its one no-tools write-up turn. The run still produced a usable PARTIAL report — the harness
     /// note is appended to it for the lead — so this is a bound stop, **not** a harness error. It is
@@ -97,10 +108,20 @@ impl TurnOutcome {
             // #390 (a verification child's tool budget) and #647 (a run's done-check refusal
             // budget) both end here, so the sentence names a budget rather than only the tool one —
             // and stays honest that whatever went unchecked is unverified.
-            TurnOutcome::BudgetExhausted => Some(
-                "a budget this run needed was spent, so anything it did not check is unverified"
-                    .to_string(),
-            ),
+            //
+            // **#821: the sentence must name WHICH budget and WHAT was left unproven.** The
+            // operator's transcript ended on this bare sentence and it named neither, so the
+            // operator could not tell a tool budget from a refusal allowance, nor what the run had
+            // failed to show. Both halves ride the variant so no caller has to re-derive them.
+            TurnOutcome::BudgetExhausted { budget, unproven } => Some(match unproven {
+                Some(unproven) => format!(
+                    "the run spent its {budget}; it stopped without proving {unproven}, which is \
+                     therefore unverified"
+                ),
+                None => {
+                    format!("the run spent its {budget}; anything it did not check is unverified")
+                }
+            }),
             // #441: the bound note on the child's report is the lead-facing reason; this sentence
             // says the same thing in the UI/transcript vocabulary. It must NOT read as a harness
             // failure: the child produced findings, it was stopped before it could finish.

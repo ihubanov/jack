@@ -5317,7 +5317,7 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted
+        | TurnOutcome::BudgetExhausted { .. }
         | TurnOutcome::ChildBound(_)
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn is
         // not a finish. The cause travels in `failure_detail`.

@@ -171,7 +171,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         confirm,
         pregate_tools: Vec::new(),
         done_check: false,
-        // #647: the shipped refusal budget — one correction turn, then the run stops.
+        // #647: the shipped refusal budget. #821: three refusals, and a spent budget hands the
+        // allowance back once before the run may end.
         max_refusals: jack_core::verify::DEFAULT_MAX_REFUSALS,
         // #661 (B): off, so these rows measure §10.2 and not the relay fix.
         stop_gate_relay: false,
@@ -308,9 +309,18 @@ async fn a_confirmed_block_gets_one_correction_turn_then_concludes() {
 async fn a_second_confident_failure_spends_the_budget() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            // #821: enough claims for BOTH allowances. The shipped budget is three refusals, a
+            // spent budget hands the allowance back once, and the ending lands on the claim AFTER
+            // the re-armed allowance — eight claims in all (3 + regrant + 3 + the ending). A run
+            // that ran out of script would end on an empty stream instead of a spent budget.
             .with_script(text_turn("done — fixed it"))
-            .with_script(text_turn("done — definitely fixed it"))
-            .with_script(text_turn("third reply, never requested")),
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — the ending claim")),
     );
     let failing = probs(&[
         (AXIS_A_CHECK, 0.05),
@@ -324,16 +334,15 @@ async fn a_second_confident_failure_spends_the_budget() {
         .await
         .expect("the run terminates");
 
-    // #647: the second refusal finds the run's budget (one, the shipped default) spent, so the run
+    // #647: the shipped budget (three) is spent, handed back once (#821), spent again, and the run
     // ends `BudgetExhausted` — the task is unfinished — rather than the anonymous prevention.
-    assert_eq!(
-        result.outcome,
-        TurnOutcome::BudgetExhausted,
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
         "a second confident failure spends the refusal budget"
     );
-    assert_eq!(result.turns, 2, "the loop does not ask a third time");
+    assert_eq!(result.turns, 8, "the loop does not ask a ninth time");
     assert!(!result.verified, "a prevented turn is never verified");
-    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(provider.requests().len(), 8);
     assert_eq!(
         observed(&recorder)
             .last()
@@ -352,10 +361,14 @@ async fn a_refusal_names_its_remaining_budget() {
     // after the last one ends the run because the budget is spent.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            // #821: two allowances' worth of claims (2 + regrant + 2 + the ending claim), so the
+            // run ends on the SPENT budget and not on an empty stream.
             .with_script(text_turn("done — fixed it"))
             .with_script(text_turn("done — still fixed, I think"))
             .with_script(text_turn("done — and again"))
-            .with_script(text_turn("checked: the suite passes")),
+            .with_script(text_turn("done — and again"))
+            .with_script(text_turn("done — and again"))
+            .with_script(text_turn("done — and again")),
     );
     let failing = probs(&[
         (AXIS_A_CHECK, 0.05),
@@ -383,7 +396,11 @@ async fn a_refusal_names_its_remaining_budget() {
         .map(text_of)
         .filter(|text| text.contains("refusal "))
         .collect();
-    assert_eq!(refusals_seen.len(), 2, "one steer per correction turn");
+    assert_eq!(
+        refusals_seen.len(),
+        4,
+        "one steer per correction turn, per allowance"
+    );
     assert!(
         refusals_seen[0].contains("refusal 1 of 2"),
         "the first refusal names its count and the budget: {}",
@@ -394,17 +411,27 @@ async fn a_refusal_names_its_remaining_budget() {
         "the second refusal names the last of the budget: {}",
         refusals_seen[1]
     );
-    assert_eq!(
-        result.outcome,
-        TurnOutcome::BudgetExhausted,
+    // #821: the re-armed allowance counts from one again, which is what "handed back" means.
+    assert!(
+        refusals_seen[2].contains("refusal 1 of 2"),
+        "the re-armed allowance restarts the count: {}",
+        refusals_seen[2]
+    );
+    assert!(
+        refusals_seen[3].contains("refusal 2 of 2"),
+        "and names its own last: {}",
+        refusals_seen[3]
+    );
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
         "the block after the last allowed refusal finds the budget spent"
     );
     assert_eq!(
-        result.turns, 3,
-        "two correction turns, then the ending: the fourth script is never requested"
+        result.turns, 6,
+        "two correction turns, the re-arming, two more, then the ending"
     );
-    assert_eq!(provider.requests().len(), 3);
-    witness("WITNESS #647 refusal=counted budget=2 outcome=budget-exhausted turns=3");
+    assert_eq!(provider.requests().len(), 6);
+    witness("WITNESS #647 refusal=counted budget=2 outcome=budget-exhausted turns=6");
 }
 
 #[tokio::test]
@@ -644,6 +671,11 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
                 serde_json::json!({ "file_path": "src/parser.rs", "old": "a", "new": "b" }),
             ))
             .with_script(text_turn("done — the parser bug is fixed"))
+            // #821: the chain refuses every claim until the allowance is spent, and a
+            // judge-unreachable block does not regrant — three refusals, then the ending claim. A
+            // shorter script would end the run on the empty stream instead.
+            .with_script(text_turn("done — definitely fixed"))
+            .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed")),
     );
     let recorder = Recorder::default();
@@ -794,6 +826,13 @@ async fn a_gate_on_without_a_judge_is_not_a_silent_pass() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(text_turn("done — I fixed it"))
+            // #821: both allowances' worth of claims — the budget is spent by refusing, and a run
+            // that ran out of script would end on an empty stream instead of the spent budget.
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
             .with_script(text_turn("done — still fixed")),
     );
     let recorder = Recorder::default();
@@ -802,8 +841,18 @@ async fn a_gate_on_without_a_judge_is_not_a_silent_pass() {
         .await
         .expect("the run terminates");
 
-    assert_eq!(result.outcome, TurnOutcome::BudgetExhausted);
-    assert_eq!(result.turns, 2);
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+        "{:?}",
+        result.outcome
+    );
+    // #821: FOUR, not eight — a judge-unreachable block does not regrant (the missing authority is
+    // the finding, so handing the allowance back would only buy the same refusal again): three
+    // refusals, then the claim that finds the budget spent.
+    assert_eq!(
+        result.turns, 4,
+        "three refusals, then the claim that spends the budget"
+    );
     assert!(!result.verified);
     let text = result
         .messages
@@ -820,7 +869,7 @@ async fn a_gate_on_without_a_judge_is_not_a_silent_pass() {
         observed(&recorder).first().cloned(),
         Some(("U".to_string(), "unavailable".to_string()))
     );
-    witness("WITNESS #445 judge=unarmed outcome=stop-gate-prevented turns=2 verified=false");
+    witness("WITNESS #445 judge=unarmed outcome=stop-gate-prevented turns=4 verified=false");
 }
 
 #[tokio::test]
@@ -921,7 +970,9 @@ impl LineRecorder {
 }
 
 fn red_ci_blocked_arm(sink: &Arc<TurnSink>) -> Agent {
-    // One tool round (red CI), then the same unchecked "done" twice: block, correction, block.
+    // One tool round (red CI), then the same unchecked "done" over and over: block, correction,
+    // block. #821: enough claims that the SPENT budget — not a dry stream — is what ends the run,
+    // since a spent allowance now hands itself back once.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn(
@@ -930,6 +981,12 @@ fn red_ci_blocked_arm(sink: &Arc<TurnSink>) -> Agent {
                 serde_json::json!({ "command": "cargo test" }),
             ))
             .with_script(text_turn("Fixes #303 — tests pass"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified"))
             .with_script(text_turn("Fixes #303 — tests pass, verified")),
     );
     let failing = probs(&[
@@ -987,16 +1044,15 @@ async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
         .await
         .expect("the run terminates");
 
-    // #647: the second refusal spends the run's budget, so the ending says the task is unfinished.
-    assert_eq!(
-        blocked.outcome,
-        TurnOutcome::BudgetExhausted,
+    // #647: the fourth refusal spends the run's budget, so the ending says the task is unfinished.
+    assert!(
+        matches!(blocked.outcome, TurnOutcome::BudgetExhausted { .. }),
         "a second confident failure spends the refusal budget"
     );
     assert!(!blocked.verified, "a refused turn is never verified");
     assert_eq!(
-        blocked.turns, 3,
-        "one tool round, the claim, and its one correction turn"
+        blocked.turns, 9,
+        "one tool round, then both spent allowances, ending on the claim after the second"
     );
     assert_eq!(
         *sink.finish_calls.lock().unwrap(),
@@ -1147,8 +1203,16 @@ async fn a_refused_twice_turn_reports_a_spent_budget_and_a_prevented_ending() {
     // important verdict of the run was the one the tally could not see.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            // #821: both allowances' worth of claims, so the budget is genuinely spent rather
+            // than the stream running dry.
             .with_script(text_turn("done — fixed it"))
-            .with_script(text_turn("done — definitely fixed it")),
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — still fixed"))
+            .with_script(text_turn("done — the ending claim")),
     );
     let failing = probs(&[
         (AXIS_A_CHECK, 0.05),
@@ -1162,9 +1226,8 @@ async fn a_refused_twice_turn_reports_a_spent_budget_and_a_prevented_ending() {
         .await
         .expect("the run terminates");
 
-    assert_eq!(
-        result.outcome,
-        TurnOutcome::BudgetExhausted,
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
         "the refusal budget is spent, and the ending NAMES that"
     );
     assert!(!result.verified, "a prevented turn is never verified");
@@ -1173,13 +1236,17 @@ async fn a_refused_twice_turn_reports_a_spent_budget_and_a_prevented_ending() {
     assert!(facts.decided());
     assert_eq!(
         facts.refusals(),
-        1,
-        "exactly one refusal was handed back before the budget ran out"
+        6,
+        "six refusals were handed back — three per allowance — before the budget ran out"
     );
     // The budget blocks on the SECOND evaluation, which is refused and then prevented rather than
     // handed back: the refusal count and the evaluation count differ by design, and that difference
     // is the budget being spent.
-    assert_eq!(facts.evaluations(), 2, "refused once, then blocked again");
+    assert_eq!(
+        facts.evaluations(),
+        8,
+        "one per claim: six handed back, the regrant, then the block that ends it"
+    );
     assert_eq!(
         facts
             .verdicts()
@@ -1188,7 +1255,7 @@ async fn a_refused_twice_turn_reports_a_spent_budget_and_a_prevented_ending() {
         Some(("A", "prevented")),
         "the run's LAST decision is reported, not dropped as it was before #659"
     );
-    witness("WITNESS #659 ending=refusal-budget evaluations=2 refusals=1 prevented=true");
+    witness("WITNESS #659 ending=refusal-budget evaluations=8 refusals=6 prevented=true");
 }
 
 #[tokio::test]
@@ -1251,6 +1318,13 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
                 serde_json::json!({"path": "src/parser.rs"}),
             ))
             .with_script(claim())
+            // #821: the chain refuses every claim until both allowances are spent; a short script
+            // ends the run on the empty stream instead.
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
             .with_script(claim()),
     );
     // Armed gate, NO judge transport: the arm the code chain runs for.
@@ -1296,15 +1370,17 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
     // authority and not about the work. That combination is exactly what the frame could not
     // express before #659: the ending and the gate's final decision are two different facts, and
     // the decision count is not the evaluation count.
+    // #821: the shipped allowance is three, and a judge-unreachable block does NOT regrant, so the
+    // gate looks four times and hands back three refusals before the fourth finds the budget spent.
     assert_eq!(
         facts.evaluations(),
-        2,
-        "the gate looked at the claim, then at the correction turn"
+        4,
+        "one evaluation per claim, through the whole allowance to the spent one"
     );
     assert_eq!(
         facts.refusals(),
-        1,
-        "one refusal handed back, naming the judge"
+        3,
+        "three refusals handed back, each naming the judge"
     );
     let verdicts: Vec<(&str, &str)> = facts
         .verdicts()
@@ -1316,6 +1392,8 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
         [
             ("U", "unavailable"),
             ("U", "unavailable"),
+            ("U", "unavailable"),
+            ("U", "unavailable"),
             ("U", "prevented")
         ],
         "each evaluation reports the missing authority, then the spent budget prevents the turn"
@@ -1324,7 +1402,7 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
         !facts.verdicts().iter().any(|record| record.verdict == "ok"),
         "no evaluation of an unjudged turn may read as a pass"
     );
-    witness("WITNESS #659 ending=judge-unreachable decided=true refusals=1 last=prevented");
+    witness("WITNESS #659 ending=judge-unreachable decided=true refusals=3 last=prevented");
 }
 
 /// #679: a judge that is **reached** but whose reply carries no usable verdict.

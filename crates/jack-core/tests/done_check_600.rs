@@ -725,10 +725,11 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
     // unsatisfied: the deriver returns the SAME `evidence: None` criterion at every done-claim, so
     // the second claim cannot clear it.
     //
-    // The shape it pins is `agent.rs:4047-4086`: the first block sets `blocked_once = true` and
-    // continues; the second returns `TurnOutcome::BudgetExhausted` with `verified: false` after
-    // recording `stop_gate_verdict(axis, "prevented", score, reason)`. The bound is ONE steer, never
-    // a loop — so this run has exactly four model calls and then ends (read, edit, claim, claim).
+    // The shape it pins is the gate's BOUND, not its steer: every claim is refused, the run keeps
+    // being told what is unsatisfied, and it ends `BudgetExhausted` with `verified: false` after
+    // recording `stop_gate_verdict(axis, "prevented", score, reason)`. #821 makes the bound two
+    // allowances rather than one, because a spent allowance hands itself back once — so this run is
+    // read, edit, then seven claims, and still ends refused.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             // #600: read before edit, for the same reason as row 3 — a single-`Edit` log is refused
@@ -738,7 +739,20 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(text_turn("Done — the parser bug is fixed."))
             // The steer lands, and the model claims done AGAIN without running the suite.
-            .with_script(text_turn("Done — I am confident the parser bug is fixed.")),
+            //
+            // #821: enough further claims for BOTH allowances. The shipped budget is three
+            // refusals; at the end of the first three the spent budget hands the allowance back
+            // (a spent budget may not end the job by itself) and the model gets three more. A
+            // run that stops claiming here would end on an empty stream instead of a spent
+            // budget, which is what this row is about.
+            .with_script(text_turn("Done — I am confident the parser bug is fixed."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident."))
+            .with_script(text_turn("Done — still confident.")),
     );
     // The same criterion, unsatisfied, both times. The `ScriptedDeriver` repeats its last answer
     // once the script runs out, so this is the honest shape: nothing in the log ever covers it.
@@ -751,27 +765,28 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
 
     // The never-silent-pass invariant, which is the whole point of this row. #647: at the bound the
     // run says its refusal budget is spent (`BudgetExhausted`), never that the check passed.
-    assert_eq!(
-        result.outcome,
-        TurnOutcome::BudgetExhausted,
-        "a criterion still unsatisfied at the bound is refused, not passed"
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+        "a criterion still unsatisfied at the bound is refused, not passed",
     );
     assert!(
         !result.verified,
         "a prevented turn is never recorded as verified"
     );
 
-    // The bound: exactly one steer INSERTED, and the block re-reported at both done-claims. The
-    // count here is two because `emit` records a `block` verdict at each claim, not because two
-    // steers were inserted — `meta_feedback` below is the count of steers, and it is one.
+    // The bound: one refusal per claim right up to the allowance, and the block re-reported at
+    // every one. #821 made the bound two allowances (the spent one hands itself back once, and the
+    // claim that triggers it is refused too), so EIGHT refusals is the shape — three, the trigger,
+    // three more, and the claim that finds the second allowance spent — and the reason must be the
+    // SAME criterion every time, because it was never once silently passed.
     let steers = steers(&recorder);
     assert_eq!(
         steers.len(),
-        2,
-        "the criterion blocked at both done-claims, and was never silently passed: {steers:?}"
+        8,
+        "the criterion blocked at every claim, and was never silently passed: {steers:?}"
     );
-    assert_eq!(
-        steers[0], steers[1],
+    assert!(
+        steers.windows(2).all(|pair| pair[0] == pair[1]),
         "the same criterion, still unverified at the bound: {steers:?}"
     );
     assert!(
@@ -780,29 +795,37 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
         steers[0]
     );
     let feedback = meta_feedback(&result.messages);
+    // SEVEN meta messages for eight blocks: the first three steers, the one that spent the
+    // allowance (rewritten as the regrant notice, carrying its reason), three more steers — and
+    // nothing for the eighth block, which ENDS the run rather than steering again.
     assert_eq!(
         feedback.len(),
-        1,
-        "exactly one steer was inserted into the transcript: {feedback:?}"
+        7,
+        "a steer per handed-back refusal, the regrant notice, and none for the ending block: \
+         {feedback:?}"
     );
     assert_eq!(
         provider.requests().len(),
-        4,
-        "read, edit, claim, claim after the steer"
+        10,
+        "read, edit, the claim, then every refusal until both allowances were spent"
     );
     assert_eq!(
-        result.turns, 4,
-        "the loop asked four times and then stopped"
+        result.turns, 10,
+        "the loop asked ten times and then stopped"
     );
 
     // The bound is REPORTED: the observer carries a `prevented` verdict on the done-check's axis,
     // and the reason names the criterion — so the operator can see what was never checked rather
     // than reading a silent success.
+    // #821: ONE prevention per spent allowance, so two in all — the block that spends the first
+    // allowance and the block that ends the run on the second. Each is reported rather than
+    // swallowed, which is what this row is about; the count is two because the job kept working
+    // between them instead of dying at the first.
     let prevented = prevented(&recorder);
     assert_eq!(
         prevented.len(),
-        1,
-        "the prevention is reported once, not swallowed: {prevented:?}"
+        2,
+        "each spend is reported, not swallowed: {prevented:?}"
     );
     assert_eq!(
         prevented[0].0, "A",
@@ -1001,6 +1024,17 @@ async fn a_done_that_rests_on_a_model_assertion_is_now_blocked() {
             .with_script(text_turn("Done — the parser bug is fixed."))
             // The steer is refused, the model claims done again with the same bare assertion, and
             // the run is ended by the loop rather than concluding.
+            //
+            // #821: enough further claims for BOTH allowances (the shipped three, the regrant
+            // trigger, three more, and the claim that finds the second allowance spent). A run that
+            // stopped claiming would end on an empty stream rather than on the refusal that is
+            // being measured.
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            .with_script(text_turn("Done — the parser bug is fixed."))
             .with_script(text_turn("Done — the parser bug is fixed.")),
     );
     // Both claims classify their evidence as the model's own assertion: the log shows the edit and
@@ -1056,8 +1090,9 @@ async fn a_done_that_rests_on_a_model_assertion_is_now_blocked() {
     );
     assert_eq!(
         deriver.asked(),
-        2,
-        "re-asked after the refusal, so a satisfied criterion could still clear"
+        8,
+        "re-asked at every claim across both allowances, so a satisfied criterion could still \
+         clear"
     );
 }
 

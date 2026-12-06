@@ -4971,7 +4971,7 @@ fn emit_result(
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted
+        | TurnOutcome::BudgetExhausted { .. }
         | TurnOutcome::ChildBound(_)
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
         // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
@@ -5662,9 +5662,12 @@ fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, 
             "refusal_budget",
             Some("the gate refused again after its refusal budget was spent".to_string()),
         ),
-        TurnOutcome::BudgetExhausted => (
+        // #821: the named sentence, so a bench row and the pane say WHICH allowance went and what
+        // was left unproven rather than the generic footer.
+        TurnOutcome::BudgetExhausted { .. } => (
             "refusal_budget",
-            Some("the refusal budget was spent with the work still unproven".to_string()),
+            // `stop_gate_ending` has no turn count and this sentence never quotes one.
+            outcome.failure_detail(0),
         ),
         TurnOutcome::ChildBound(bound) => (
             "child_bound",

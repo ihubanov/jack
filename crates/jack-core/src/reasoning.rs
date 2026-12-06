@@ -1323,7 +1323,7 @@ fn situation_match(situations: &[&str], current: &str, cue: &str) -> Option<bool
 /// `declare-done` taken on an unproven surface produces no ending of its own: it is an ordinary
 /// alternative, and the run carries on. What happens next is the stop path in `agent.rs`, and it is
 /// **not** the turn allowance: the gate refuses an unproven end of turn up to the run's refusal
-/// limit (`verify.max_refusals`, default one) and then **accepts** it, ending the run with a
+/// limit (`verify.max_refusals`) and then **accepts** it, ending the run with a
 /// refusal-budget ending — `BudgetExhausted`, or `JudgeUnreachable` when no judge could settle the
 /// block (`agent.rs`: the deferred ending settled after the A.4 site). That is
 /// **`stopped-unproven`**: the run was allowed to stop with work left, having spent neither its
@@ -9886,7 +9886,7 @@ pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Op
         TurnOutcome::StopGatePrevented => Some(Outcome::StoppedUnproven),
         // F3: an allowance was spent. Which allowance (#390's tool budget, #647's refusal budget)
         // does not change the wall: the run stopped short of finishing with budget gone.
-        TurnOutcome::BudgetExhausted => Some(Outcome::OutOfBudget),
+        TurnOutcome::BudgetExhausted { .. } => Some(Outcome::OutOfBudget),
         // F3: a harness cap. A wall, but not a spent allowance — the run was stopped short.
         TurnOutcome::MaxTurns | TurnOutcome::ChildBound(_) => Some(Outcome::StalledOut),
         // F4: the approach produced output the harness had to throw away, twice. `Stuck` is this

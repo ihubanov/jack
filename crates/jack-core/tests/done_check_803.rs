@@ -414,7 +414,10 @@ async fn an_uncited_real_criterion_still_refuses_alongside_the_absence_ones() {
     );
     // It is refused at each claim and the budget is spent at the end — unchanged #600 behaviour
     // for a criterion that really is unverified.
-    assert_eq!(result.outcome, TurnOutcome::BudgetExhausted);
+    assert!(matches!(
+        result.outcome,
+        TurnOutcome::BudgetExhausted { .. }
+    ));
     assert!(!result.verified);
 }
 
@@ -448,4 +451,185 @@ async fn a_spent_budget_still_reports_rather_than_passing() {
         prevented(&recorder)
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
+}
+
+// --- #821 (a): an absent-target result is the PROOF of an absence goal, not a failure ----------
+//
+// The operator's 3T transcript, reduced to the loop's decision. The done-check asked for "Schedule s1
+// is removed" to be re-proven; the model re-ran the removal; the tool answered `no schedule 's1' —
+// the store is empty` *as an error*; and the #600 stop-gate refused the finished task on the ground
+// that "the last tool result was an ERROR". Two separate rules have to hold for that to be a pass,
+// and this row exercises both: the result must not be read as a failure for an ABSENCE goal, and the
+// citation must not be aged out by an unrelated later change.
+
+fn absence_runner(content: &str) -> StubToolRunner {
+    StubToolRunner::failing(content)
+}
+
+/// Settings with #814's goal kinds ON, because the absence rules are exactly what they gate.
+fn kinds_settings() -> VerificationSettings {
+    VerificationSettings {
+        goal_kinds: true,
+        ..done_check_settings()
+    }
+}
+
+fn kinds_agent(
+    provider: SharedStub,
+    deriver: Arc<ScriptedDeriver>,
+    runner: StubToolRunner,
+) -> Agent {
+    Agent::new(Box::new(provider), config(kinds_settings()))
+        .with_tools(
+            vec![
+                tool_definition("Bash"),
+                tool_definition("Edit"),
+                tool_definition("Read"),
+            ],
+            Box::new(runner),
+        )
+        .with_verify_judge(Some(Arc::new(PermissiveJudge) as Arc<dyn JudgeTransport>))
+        .with_criteria_deriver(Some(Arc::new(SpannedDeriver::new(
+            deriver as Arc<dyn CriteriaDeriver>,
+        )) as Arc<dyn CriteriaDeriver>))
+}
+
+#[tokio::test]
+async fn an_absent_target_error_is_success_for_an_absence_goal() {
+    // The exact sequence: the goal is an absence claim, the last call is the re-run of the removal,
+    // and its result is the not-found error that IS the proof. Nothing may refuse the claim: not
+    // check (1) (`terminal_error`), and not the absence forgiver in the citation checker.
+    //
+    // The stub fails EVERY call, which is what makes this sharp — the not-found text is the only
+    // thing standing between the run and a refusal.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack schedule remove s1")))
+            .with_script(text_turn("Removed s1."))
+            .with_script(text_turn("Confirmed: s1 is removed.")),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "Schedule s1 is removed",
+        Some(0),
+    )])]);
+    let recorder = Recorder::default();
+    let result = kinds_agent(
+        provider,
+        deriver.clone(),
+        absence_runner("no schedule 's1' — the store is empty"),
+    )
+    .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run completes");
+
+    assert!(
+        steers(&recorder).is_empty(),
+        "the not-found answer IS the proof of an absence goal: {:?}",
+        steers(&recorder)
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(deriver.asked(), 1, "the criterion never blocked");
+}
+
+#[tokio::test]
+async fn a_not_found_error_for_a_present_goal_still_refuses() {
+    // The conservative direction: the same failing call does NOT prove a STATE goal, so the waiver
+    // cannot be a blanket "errors are fine now".
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack schedule list")))
+            // Every claim is refused on the same failing call, and both allowances must run out
+            // before the run can end — so the script carries a claim per refusal plus the ending.
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done.")),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "the parser fix is in the working tree",
+        Some(0),
+    )])]);
+    let recorder = Recorder::default();
+    let result = kinds_agent(
+        provider,
+        deriver.clone(),
+        absence_runner("no schedule 's1' — the store is empty"),
+    )
+    .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run terminates");
+
+    assert!(
+        !steers(&recorder).is_empty(),
+        "a not-found error proves nothing about a state goal"
+    );
+    assert!(
+        matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+        "refused to the end: {:?}",
+        result.outcome
+    );
+    assert!(!result.verified);
+}
+
+#[tokio::test]
+async fn a_spent_budget_ends_on_a_footer_that_names_the_budget_and_the_goal() {
+    // #821 (3) and the operator's scope addition, together: the run may NOT end on the bare "a
+    // budget this run needed was spent". The ending has to name the allowance and the goal, and it
+    // has to be reachable — a spent budget hands the allowance back once, then settles.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
+            // Both allowances' worth of claims (3 + regrant + 3 + the ending claim).
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done.")),
+    );
+    // An uncited engineering end-state: provable, but only if the suite is run, and the model never
+    // runs it. Every claim is refused until both allowances are gone.
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion("the tests pass", None)])]);
+    let recorder = Recorder::default();
+    let result = kinds_agent(provider, deriver.clone(), StubToolRunner::returning("ok"))
+        .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    let outcome = &result.outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::BudgetExhausted { .. }),
+        "the run ends on a spent budget: {outcome:?}"
+    );
+    let footer = outcome
+        .failure_detail(result.turns)
+        .expect("a named footer");
+    assert!(
+        footer.contains("refusal budget"),
+        "the footer must name WHICH budget: {footer}"
+    );
+    assert!(
+        footer.contains("the tests pass"),
+        "the footer must name what was left unproven: {footer}"
+    );
+    assert!(
+        !footer.contains("a budget this run needed was spent"),
+        "and it must not be the old unnamed sentence: {footer}"
+    );
+    // The grant is visible: the model was told the allowance came back rather than the run dying.
+    // The model-facing sentence is "a spent budget does not end the job" (the "handed back" wording
+    // is on the observer notice, which the model never sees), so that is what is matched.
+    assert!(
+        meta_feedback(&result.messages)
+            .iter()
+            .any(|text| text.contains("a spent budget does not end the job")),
+        "the spent budget re-armed the run once: {:?}",
+        meta_feedback(&result.messages)
+    );
 }
