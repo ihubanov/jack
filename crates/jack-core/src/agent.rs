@@ -760,6 +760,26 @@ const EMPTY_CAP_RETRY: &str = "[output-cap] Your last turn reached the output to
 /// `min` only pulls a doubled value down, and retrying cannot go below what was just spent.
 const CAP_RETRY_MAX_TOKENS: u32 = 64_000;
 
+/// #815: the effort level a headless run drops to when raising the output cap was not enough.
+///
+/// Scenario the escape exists for: a reasoned model at `effort=high` and a 30k+ cap spends the
+/// WHOLE budget inside hidden reasoning, returns zero blocks, and ends the round. In an unattended
+/// (`--print`) run that round is the run — there is no user to say "go on" — so a benchmark burned
+/// its turns on empty rounds and ended with nothing written. Raising the cap is the first answer
+/// (the #599 retry already doubles once); when the model overshoots even the ceiling, the only
+/// lever left is to ask for LESS thinking, and `low` is the one level this tree has a measured
+/// wire number for (`crate::think_policy`, `Reasoning Effort: 25`).
+const CAP_ESCAPE_EFFORT: &str = "low";
+
+/// #815: how many escape rounds one run may spend in total, so a model that over-thinks at every
+/// setting still ends instead of looping.
+///
+/// Two, because the escape has two rungs (raise the cap to the ceiling, then drop the effort) and a
+/// rung may already be spent when the other is reached — a deployment whose configured cap is at or
+/// above the ceiling has nothing left to raise. Each rung is additionally guarded so it can fire
+/// only once, so the pair cannot re-arm itself and the bound is 2 rounds per run, not 2 per rung.
+const CAP_ESCAPE_ROUNDS: u32 = 2;
+
 /// #564: how many windows of ONE monitor stay verbatim in the lead's history.
 ///
 /// A monitor deposits a window every sample interval for as long as it runs, and each one is folded
@@ -5256,6 +5276,13 @@ impl Agent {
         // reasoning model at the same cap would spend the same budget on the same thinking and
         // land in the same place — a retry that changes nothing but the latency.
         let mut call_max_tokens = self.config.max_tokens;
+        // #815: how many escape rounds this run has spent (raise to the ceiling, then lower the
+        // effort) and the per-call effort an escape LOWERED, which wins over the session effort for
+        // the escape round. Both are loop locals for the same reason `call_max_tokens` is: the
+        // override belongs to the request, and the run's other calls must not inherit it. Only a
+        // headless run ever spends these, so an interactive session is byte-identical.
+        let mut cap_escapes: u32 = 0;
+        let mut cap_escape_effort: Option<&'static str> = None;
         // #515: a reply in a language the user does not read is discarded and regenerated. Bounded
         // PER TURN, by the operator ruling: "one redo per turn. If the redo also fails, show it with
         // a visible `[language guard]` marker." Cleared whenever a turn is accepted, so a long
@@ -5735,6 +5762,7 @@ impl Agent {
                         selection.as_ref(),
                         streamed,
                         call_max_tokens,
+                        cap_escape_effort,
                         observer,
                         &active_model,
                         cancel,
@@ -5769,6 +5797,7 @@ impl Agent {
                                         selection.as_ref(),
                                         streamed,
                                         call_max_tokens,
+                                        cap_escape_effort,
                                         observer,
                                         fallback,
                                         cancel,
@@ -5849,6 +5878,7 @@ impl Agent {
                                 selection.as_ref(),
                                 streamed,
                                 call_max_tokens,
+                                cap_escape_effort,
                                 observer,
                                 &active_model,
                                 cancel,
@@ -5937,6 +5967,7 @@ impl Agent {
                             selection.as_ref(),
                             false,
                             call_max_tokens,
+                            cap_escape_effort,
                             observer,
                             &active_model,
                             cancel,
@@ -6115,6 +6146,88 @@ impl Agent {
                         text: EMPTY_CAP_RETRY.to_string(),
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #815: the #599 retry above is ONE round, and in a headless run the round after it
+            // used to be the END — an empty `max_tokens` turn bought the run a bigger cap, and if
+            // the model over-thought even that, `action=end` closed it. A `--print` run has no
+            // reader to say "go on", so a benchmark lost the turn AND the run: 6/6 trials hit this
+            // and two ended on it. An unattended run therefore gets a bounded escape ladder, one
+            // rung per round, before it is allowed to end:
+            //
+            //   1. raise the cap to the ceiling, if the retry has not already reached it — this
+            //      rung needs no wire support and applies to every unattended run;
+            //   2. drop the round's effort to [`CAP_ESCAPE_EFFORT`], which asks for less thinking
+            //      instead of more room — the case a bigger cap cannot fix, and only a wire that
+            //      accepts an effort hint can honour it.
+            //
+            // Both rungs are bounded (`CAP_ESCAPE_ROUNDS`, and the raise stops at the ceiling), so
+            // a model that always burns the cap still terminates. Interactive sessions keep the
+            // shipped one-retry behaviour byte-for-byte: a reader is present to answer.
+            // `call_max_tokens < ceiling` is the raise's own guard: the ceiling is never below the
+            // cap, so once the cap has reached it the raise has nothing left to do and the effort
+            // rung is the only one available — which is exactly the ladder.
+            let escape_raise_available = self.config.dispatch.headless
+                && cap_escapes < CAP_ESCAPE_ROUNDS
+                && call_max_tokens < CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
+            let escape_effort_available = self.config.dispatch.headless
+                && cap_escapes < CAP_ESCAPE_ROUNDS
+                && self.provider.accepts_effort();
+            if empty_capped && (escape_raise_available || escape_effort_available) {
+                let ceiling = CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
+                let cause = last_turn.empty_cause();
+                if escape_raise_available {
+                    let raised = ceiling;
+                    cap_escapes += 1;
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} reasoning_tokens={} cause={cause} \
+                         action=escape-raise max_tokens={call_max_tokens} -> {raised}",
+                        last_turn.stop_word(),
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: raising the output budget to the ceiling \
+                             ({call_max_tokens} -> {raised} tokens) instead of ending"
+                        ));
+                    }
+                    call_max_tokens = raised;
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: EMPTY_CAP_RETRY.to_string(),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    continue;
+                }
+                // The cap is already at its ceiling, so a bigger budget is spent — ask for less
+                // thinking instead. The override is sticky for the REST of this run: a run that
+                // overshot the ceiling is one the cheaper setting has to carry home, and dropping
+                // back to the expensive setting between rounds would re-spend the budget it just
+                // escaped from.
+                cap_escapes += 1;
+                cap_escape_effort = Some(CAP_ESCAPE_EFFORT);
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} reasoning_tokens={} cause={cause} \
+                     action=escape-effort effort->{CAP_ESCAPE_EFFORT}",
+                    last_turn.stop_word(),
+                    last_turn.reasoning_tokens,
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{cause} — unattended run: the budget is already at its ceiling, retrying \
+                         at effort `{CAP_ESCAPE_EFFORT}` instead of ending"
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: EMPTY_CAP_RETRY.to_string(),
+                    }],
                     is_meta: true,
                 });
                 continue;
@@ -8545,6 +8658,8 @@ impl Agent {
         selection: Option<&ToolSelection>,
         streamed: bool,
         max_tokens: u32,
+        // #815: an escape round's own effort, winning over the session's for that call only.
+        escape_effort: Option<&'static str>,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         attempt: u32,
@@ -8702,6 +8817,13 @@ impl Agent {
             ),
             _ => None,
         };
+        // #815: an escape round states its OWN effort, and it wins over both arms above. The
+        // escape is armed only when the wire accepts an effort hint (`accepts_effort`) and only
+        // after a round proved the budget is spent inside hidden reasoning, so a wire that can
+        // honour nothing — and every ordinary round — keeps the level it had. A Thinking-policy
+        // round that would otherwise state nothing now states the drop, which is the whole point:
+        // the session effort standing unchanged is exactly what overshot the cap.
+        let effort = escape_effort.or(effort);
         let options = CallOptions {
             thinking: think_mode,
             effort,
@@ -8900,6 +9022,7 @@ impl Agent {
         selection: Option<&ToolSelection>,
         streamed: bool,
         max_tokens: u32,
+        escape_effort: Option<&'static str>,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         cancel: Option<&CancelToken>,
@@ -8921,8 +9044,16 @@ impl Agent {
             attempt += 1;
             match self
                 .stream_turn(
-                    messages, advertised, selection, streamed, max_tokens, observer, model,
-                    attempt, cancel,
+                    messages,
+                    advertised,
+                    selection,
+                    streamed,
+                    max_tokens,
+                    escape_effort,
+                    observer,
+                    model,
+                    attempt,
+                    cancel,
                 )
                 .await
             {
@@ -16904,6 +17035,110 @@ mod tests {
             requests[1].max_tokens, configured,
             "the retry must not go BELOW the cap it is retrying: {} vs {}",
             requests[1].max_tokens, requests[0].max_tokens
+        );
+    }
+
+    /// #815: an UNATTENDED run that has already spent its one cap retry does not end on a second
+    /// empty `max_tokens` round — it drops the round's effort and tries again.
+    ///
+    /// In a `--print` run nobody is at the keyboard, so the second empty round used to be the end of
+    /// the run itself: the model over-thought the cap, the cap was already at its ceiling (this test
+    /// configures one above the ceiling, where the raise has nothing left to give), and the run
+    /// closed having produced nothing. The escape asks the model to think LESS instead, and the
+    /// third call finally writes the answer.
+    #[tokio::test]
+    async fn an_unattended_second_empty_cap_round_lowers_the_effort_instead_of_ending_the_run() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the answer the user was waiting for")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // At the ceiling already, so the escape must reach its SECOND rung.
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the escape round answers");
+
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            3,
+            "cap, its #599 retry, and the one effort escape"
+        );
+        assert_eq!(
+            options[2].effort,
+            Some(CAP_ESCAPE_EFFORT),
+            "the escape round asks for less thinking; the two before it state no effort"
+        );
+        assert_eq!(options[0].effort, None, "the ordinary round is unchanged");
+        assert_eq!(run.verdict("stub-model").subtype(), "success");
+    }
+
+    /// #815: an INTERACTIVE run keeps the shipped behaviour — a reader is present, so the second
+    /// empty cap round still ends the run and no effort escape is spent. This is the pairing that
+    /// proves the escape is scoped to unattended runs rather than changing every session.
+    #[tokio::test]
+    async fn an_interactive_second_empty_cap_round_still_ends_the_run() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                ..Default::default()
+            },
+        );
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run ends rather than escapes");
+
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            2,
+            "cap and its retry — no third escape call was spent"
+        );
+        assert!(
+            options.iter().all(|option| option.effort.is_none()),
+            "an interactive run states no escape effort"
         );
     }
 
