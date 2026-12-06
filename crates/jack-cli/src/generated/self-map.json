@@ -671,6 +671,10 @@
           "path": "crates/jack-core/src/repeat_nudge.rs"
         },
         {
+          "name": "JACK_REPEAT_SHRINK",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_RERANK_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },

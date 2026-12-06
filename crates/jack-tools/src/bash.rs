@@ -2472,9 +2472,12 @@ fn repeat_read_only_segment(segment: &str) -> bool {
         let Some(sub) = tokens.get(1) else {
             return false; // a bare `git` is `git help`, which pages
         };
+        // `--output` writes a file, so the read is not the only thing a re-run does. Both spellings
+        // count: the bare flag (`--output f`), the joined one (`--output=f`), and the short `-o`.
         return READ_ONLY_GIT.contains(sub)
-            && !tokens.contains(&"--output")
-            && !tokens.contains(&"-o");
+            && !tokens
+                .iter()
+                .any(|t| *t == "-o" || t.starts_with("--output"));
     }
     if word == "ssh" {
         // `ssh [-o opt]… [-i id]… <target> '<remote command>'`. The remote command is judged by
@@ -4903,6 +4906,10 @@ mod tests {
             "date -u +%H:%M:%S; glab api \"/projects/13/pipelines/12907\"",
             "glab mr view 12",
             "curl https://example.com/x",
+            // A discard redirect names no file, so it cannot be what a re-run changed. `2>&1` is
+            // stripped like `2>/dev/null` before the segments are judged; #817's own example
+            // carries `2>/dev/null`.
+            "cat a 2>&1",
         ] {
             assert!(repeat_read_only(ok), "{ok:?} must be cacheable");
         }
@@ -4920,7 +4927,6 @@ mod tests {
             "git branch -d x",
             "git remote add o url",
             "cat a > out.txt",
-            "cat a 2>&1",
             "sed -i 's/a/b/' f",
             "git log --output=log.txt",
             "cd sub",
