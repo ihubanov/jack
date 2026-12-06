@@ -15877,24 +15877,35 @@ fn gate114_ctrl_a_moves_the_caret_to_the_line_start() {
 /// seconds. The first one is deliberately an HOUR period so it survives its own firing and its
 /// `fires` counter can be read back from disk, which is a stabler proof of "once, not twice" than
 /// counting rows on a scrolling screen; the second is removed at human speed and must stay silent.
+///
+/// #820: the rows carry an owner, and the session is booted with exactly that id via `--session-id`.
+/// A row written straight to the file has no owner unless the seed says so, and an ownerless row is
+/// held by every lane (it is shown, never fired) — so without the owner here this gate would sit on
+/// a held notice forever instead of waking.
 #[test]
 fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
     let _serial = pty_lock();
     let home = private_home("626-schedule");
     let store_path = home.join("schedules.json");
+    // A literal UUID: `--session-id` is UUID-checked. Fixed rather than generated so the same value
+    // can be written into the seed above and compared if the failure message is ever printed.
+    let owner = "0f6c1d2a-6a2b-4c3d-9e4f-1a2b3c4d5e6f";
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after the epoch")
         .as_millis() as u64;
     // Written before boot, so the FIRST idle tick already sees row 1 due; row 2 waits long enough
-    // for the removal turn below to land first.
+    // for the removal turn below to land first. That margin is not a formality: the fired turn and
+    // the removal turn each take a served round trip, and the removal turn alone was MEASURED at
+    // ~56 s on a loaded runner — so both 20 s and 60 s let s2 come due mid-turn were a coin toss.
+    // 180 s is clear of two slow turns with room to spare.
     let store = format!(
         r#"{{"schedules":[
-            {{"id":"s1","prompt":"G115_FIRE_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0}},
-            {{"id":"s2","prompt":"G115_CANCELLED_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0}}
+            {{"id":"s1","prompt":"G115_FIRE_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0,"owner_session":"{owner}","owner_cwd":"/work/g115"}},
+            {{"id":"s2","prompt":"G115_CANCELLED_MARK","every_ms":3600000,"next_fire_ms":{},"once":false,"fires":0,"owner_session":"{owner}","owner_cwd":"/work/g115"}}
         ]}}"#,
         now.saturating_sub(1_000),
-        now + 20_000
+        now + 180_000
     );
     std::fs::write(&store_path, store).expect("seed the schedule store");
 
@@ -15903,7 +15914,7 @@ fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
         tool_use_turn_body("c626", "Schedule", r#"{"action":"remove","id":"s2"}"#),
         text_turn_body("G115_REMOVED_ACK"),
     ]);
-    let sess = Session::start(&base, &home);
+    let sess = Session::start_with(&base, &home, &["--session-id", owner]);
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G115_FIRE_MARK")),
         "the due schedule never woke the idle session (#626) — grid:\n{}",
@@ -15912,6 +15923,14 @@ fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the fired turn never handed the composer back — grid:\n{}",
+        sess.grid_text()
+    );
+    // The composer comes back the moment the prompt is QUEUED, which is before the fired turn has
+    // streamed at all — submitting here would queue the removal behind a turn that has not started.
+    // Wait for the fired turn to actually answer first, so the removal is a turn of its own.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G115_FIRED_ACK")),
+        "the fired turn never completed — grid:\n{}",
         sess.grid_text()
     );
 
@@ -15936,12 +15955,18 @@ fn gate115_a_due_schedule_fires_once_and_a_removed_one_never_fires() {
 
     // Past row 2's original due time: it was removed, so nothing may fire for it, and nothing may
     // fire a second time for row 1 either. The wait is computed from the clock rather than fixed,
-    // so a slow boot cannot spend row 2's whole margin before the removal lands.
-    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    while jack_tools::schedule_store::now_ms() < now + 21_000 {
+    // so a slow boot cannot spend row 2's whole margin before the removal lands — which means the
+    // deadline cannot be a flat constant either: it has to be whatever remains of the margin plus
+    // slack, or a fast run (the removal landing early) sits waiting well past a flat budget and
+    // overruns a test that is actually behaving.
+    let due_ms = now + 181_000;
+    let remaining = due_ms.saturating_sub(jack_tools::schedule_store::now_ms());
+    let deadline =
+        std::time::Instant::now() + Duration::from_millis(remaining.saturating_add(30_000));
+    while jack_tools::schedule_store::now_ms() < due_ms {
         assert!(
             std::time::Instant::now() < deadline,
-            "waiting for the cancelled schedule's due time overran 25 s — grid:\n{}",
+            "waiting for the cancelled schedule's due time overran the margin + 30 s — grid:\n{}",
             sess.grid_text()
         );
         std::thread::sleep(Duration::from_millis(250));
