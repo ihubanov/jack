@@ -14,6 +14,10 @@
 //!   differ (docker's seccomp can block `unshare`). Tracked in #48.
 //! - A class whose attack needs a binary absent on this host is reported as **not attempted**
 //!   (never silently counted as denied).
+//! - A host with **no confining backend at all** (no Landlock, no unprivileged namespaces — the
+//!   Linux CI runner, #709) SKIPS the whole sweep with a witness naming the missing mechanism
+//!   instead of reddening as though the sandbox were broken: with nothing able to deny, no class
+//!   here is provable. The verdict itself is unchanged — an attack that was ALLOWED still fails.
 //!
 //! Run: `cargo test -p jack-sandbox --features linux-sandbox --test escape_suite -- --nocapture`
 #![cfg(all(target_os = "linux", feature = "linux-sandbox"))]
@@ -23,9 +27,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use jack_sandbox::{LinuxSandbox, Sandbox, SandboxSpec};
+use jack_sandbox::{Availability, LinuxSandbox, Mechanism, Sandbox, SandboxSpec};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Classes that actually reached a DENIED verdict — the non-vacuity count, printed at the end.
+static PROVEN: AtomicU32 = AtomicU32::new(0);
 
 fn tmp_root(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -122,18 +129,96 @@ fn check(
         signal,
         mechanism,
     });
+    if !allowed {
+        // Never for an ALLOWED: the test fails on that anyway, so the count stays honest.
+        proven(class);
+    }
 }
 
 fn not_attempted(ev: &mut Vec<String>, class: &str, reason: &str) {
     ev.push(format!("not attempted: {class} — {reason}"));
 }
 
+/// Pair the DENIED verdicts with a run-wide count, so a run that proves nothing is visible as
+/// such rather than reading as a clean sweep.
+fn proven(class: &str) {
+    let n = PROVEN.fetch_add(1, Ordering::SeqCst) + 1;
+    println!("PROVEN: {class} (denied so far: {n})");
+}
+
+/// The namespaces state, spelled out for the witness: not part of the decision (their absence only
+/// removes the per-mode control), but the runner lacks a userns TOO and the reader must be able to
+/// tell the two layers apart.
+fn netns_note() -> String {
+    match &LinuxSandbox.mechanisms().namespaces {
+        Mechanism::Active { .. } => "netns: available".to_string(),
+        Mechanism::Inactive { reason } => format!("netns: unavailable ({reason})"),
+    }
+}
+
+/// Whether this host can prove anything here — **pure**, so [`escape_gate_verdict_fires_both_ways`]
+/// can drive it with planted states instead of waiting for a host that happens to lack a mechanism.
+///
+/// `None` means RUN. `Some(witness)` means nothing below is provable: Landlock is the filesystem
+/// layer every class is enforced by, and seccomp is what the denial signals are attributed to, so a
+/// host without either would report a pass it never established. Reached through the backend's own
+/// `availability()`/`mechanisms()` — the same report `confined_child.rs` gates on and the same
+/// refusal that makes `Bash` say "cannot be enforced here" — so the two suites cannot disagree.
+fn unprovable(landlock: &Availability, seccomp_active: bool) -> Option<String> {
+    match landlock {
+        Availability::Unsupported { reason } => Some(format!(
+            "landlock: the backend reports itself Unsupported ({reason}) — no ABI on this host \
+             means kernel < 5.13, LSM disabled, or /sys/kernel/security/landlock absent"
+        )),
+        Availability::Available if !seccomp_active => Some(
+            "seccomp: PR_GET_SECCOMP fails here (no CONFIG_SECCOMP, or a policy denies it)"
+                .to_string(),
+        ),
+        Availability::Available => None,
+    }
+}
+
+/// The negative control for [`unprovable`], both ways (§6.4.1: the skip path exists for the CI
+/// runner, which is exactly the host never available to prove it).
+#[test]
+fn escape_gate_verdict_fires_both_ways() {
+    let absent = Availability::Unsupported {
+        reason: "Landlock ABI unavailable (kernel < 5.13, or Landlock disabled)".into(),
+    };
+    // The runner: Landlock absent. Must skip, and must name landlock.
+    match unprovable(&absent, true) {
+        Some(why) => assert!(
+            why.starts_with("landlock:"),
+            "a Landlock-absent host must name landlock in the witness, got {why:?}"
+        ),
+        None => panic!("no Landlock must SKIP, not run (the runaway-green case)"),
+    }
+    // Present Landlock, broken seccomp: still unprovable, and it must say which.
+    match unprovable(&Availability::Available, false) {
+        Some(why) => assert!(why.starts_with("seccomp:"), "got {why:?}"),
+        None => panic!("seccomp absent must SKIP"),
+    }
+    // The capable host. If this arm ever skips, the sweep proves nothing again.
+    assert!(
+        unprovable(&Availability::Available, true).is_none(),
+        "a host with landlock + seccomp must RUN the sweep"
+    );
+}
+
 #[test]
 fn adversarial_escape_suite() {
-    assert!(
-        LinuxSandbox.availability().is_available(),
-        "Landlock unavailable on this host — the escape gate requires a confining backend"
-    );
+    // #709: an incapable host cannot prove an escape DENIED, and used to red here while reading
+    // exactly like a broken sandbox. Skip with a witness naming the missing mechanism — the
+    // escape verdict below is untouched, so an attack actually ALLOWED still fails the gate.
+    let landlock = LinuxSandbox.availability();
+    if let Some(why) = unprovable(&landlock, LinuxSandbox.mechanisms().seccomp.is_active()) {
+        println!("CAPABILITY: unproven — {why}");
+        println!("SKIP WITNESS: {why}");
+        println!("SKIP WITNESS: {}", netns_note());
+        println!("\n===== sandbox escape gate (issue #45) — SKIPPED, this host cannot confine =====");
+        return;
+    }
+    println!("CAPABILITY: capable (landlock + seccomp reported active)");
 
     // Environment probe (informational, non-asserting): does the namespace layer engage HERE?
     // Records CI-container vs dev-host behaviour instead of assuming they match (see #48).
