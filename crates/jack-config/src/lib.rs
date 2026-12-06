@@ -749,6 +749,136 @@ pub fn repeat_shrink_from_env() -> bool {
     repeat_shrink_enabled(env_first_set(REPEAT_SHRINK_KEYS).as_deref())
 }
 
+/// The switch that forbids a **local build** (#823): `JACK_NO_LOCAL_BUILD`.
+///
+/// #823's floor already has a mode spelling — `JACK_LOCAL_BUILD=remote`, beside the classifier in
+/// `jack-perm` — which says *which* machine this is. This is the boolean twin, for a deployment
+/// that only needs one bit: a container, a lane whose runner does the compiling, a trial box. A
+/// truthy value forbids a local build, exactly as `remote` does: the `Bash` call that would compile
+/// is refused at the permission seam and the refusal names the remote route instead.
+///
+/// A launch site that also knows the #823 mode spelling (`JACK_LOCAL_BUILD=remote`) calls
+/// [`resolve_no_local_build`] rather than reading either name alone: the boolean switch is asked
+/// first, so an explicit `0` says "this machine is fine" even when an inherited environment names
+/// `remote` — the nearest explicit statement wins, the same direction [`first_set`] takes — while a
+/// value that is not one of the boolean words at all (`remote` itself, or a typo of it) falls
+/// through to the mode spelling instead of reading as `false`.
+///
+/// **OFF by default**, and off is byte-identical: unset, empty and **every malformed value** leave
+/// the pre-#823 path — nothing is refused, and a machine that never opted in does not start
+/// refusing commands.
+pub const NO_LOCAL_BUILD_KEYS: &[&str] = &["JACK_NO_LOCAL_BUILD"];
+
+/// Whether an explicit `JACK_NO_LOCAL_BUILD` value forbids local builds.
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty and **every malformed value** leave the floor disarmed — a
+/// typo must never start refusing commands, which is the property the switch is graded on. Pure, so
+/// the rule is tested without mutating — or racing on — the process environment.
+#[must_use]
+pub fn no_local_build_enabled(value: Option<&str>) -> bool {
+    is_truthy(value)
+}
+
+/// Whether `value` is one of the eight boolean words — the four truthy ones and the four offs.
+///
+/// The complement of [`no_local_build_enabled`]'s enabling arm, widened to the offs, because
+/// [`resolve_no_local_build`] has to tell "this switch said off" from "this switch said something
+/// else entirely" — a distinction truthiness alone cannot draw.
+#[must_use]
+pub fn is_boolean_value(value: Option<&str>) -> bool {
+    is_truthy(value) || is_falsey(value)
+}
+
+/// Whether `value` is a value ANY rung of [`resolve_no_local_build`] understands: the eight boolean
+/// words, the `remote` mode spelling beside them, and the explicit `allow`.
+///
+/// A rung concludes on one of these and falls through on anything else, so a typo at a high rung
+/// never masquerades as an answer while a recognised value still wins from wherever it is set.
+///
+/// `allow` is here for the #823 review's sake: an operator who writes `JACK_NO_LOCAL_BUILD=allow`
+/// means "not on this machine, whatever else is set", so it must CONCLUDE the rung as an off
+/// rather than fall through and be re-armed by a `remote` inherited from a lower one.
+#[must_use]
+pub fn is_recognised_value(value: Option<&str>) -> bool {
+    is_boolean_value(value) || value.is_some_and(is_remote) || value.is_some_and(is_allow)
+}
+
+/// Whether an explicit value forbids local builds — the whole #823 ladder, in one place.
+///
+/// The three inputs are the three carriers a launch site has, highest priority first: the boolean
+/// switch (`JACK_NO_LOCAL_BUILD`), the mode word (`JACK_LOCAL_BUILD`), the settings value
+/// (`policy.local_build`). Each is consulted only when the one above it is absent or not a value of
+/// the right shape, so a deployment that sets one of them never has to know the others exist.
+///
+/// **`remote` forbids**, as it does at the floor itself: it is the mode spelling #823's classifier
+/// already reads, and the boolean is only its one-bit twin. So every rung accepts `remote` as well
+/// as its own vocabulary — a lane that sets the mode word in the boolean's name, or the reverse,
+/// still gets the floor it asked for. Anything unrecognised at the LAST rung also leaves the floor
+/// disarmed, keeping the pre-#823 behaviour.
+#[must_use]
+pub fn resolve_no_local_build(
+    switch: Option<&str>,
+    mode: Option<&str>,
+    setting: Option<&str>,
+) -> bool {
+    if is_recognised_value(switch) {
+        return no_local_build_enabled(switch) || switch.is_some_and(is_remote);
+    }
+    if let Some(mode) = mode.filter(|m| !m.trim().is_empty()) {
+        return is_remote(mode);
+    }
+    match setting {
+        Some(setting) => no_local_build_enabled(Some(setting)) || is_remote(setting),
+        None => false,
+    }
+}
+
+/// Whether `value` is the #823 mode word that forbids a build — `remote`, trimmed and
+/// case-insensitive, and nothing else.
+#[must_use]
+pub fn is_remote(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("remote")
+}
+
+/// Whether `value` is the explicit permission word — `allow`, trimmed and case-insensitive.
+///
+/// The counterpart of [`is_remote`], and the operator's way out: `remote`/`on`/`1` arm the floor,
+/// `allow` says "yes, but let it through here". It exists so the escape is a launch value and never
+/// a word in the judged command (#823 review finding 1).
+#[must_use]
+pub fn is_allow(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("allow")
+}
+
+/// `1`/`true`/`yes`/`on`, trimmed and case-insensitive.
+fn is_truthy(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// `0`/`false`/`no`/`off`, trimmed and case-insensitive.
+fn is_falsey(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
+}
+
+/// Resolve the local-build switch from the process environment (see [`NO_LOCAL_BUILD_KEYS`]).
+///
+/// Read **once** per launch, never re-read mid-session (#304's stability rule): a floor that
+/// changed halfway through a session would be neither armed nor disarmed.
+///
+/// This is the switch alone — a site that knows the #823 mode spelling wants
+/// [`resolve_no_local_build`], which also gives an unrecognised value somewhere to land.
+#[must_use]
+pub fn no_local_build_from_env() -> bool {
+    no_local_build_enabled(env_first_set(NO_LOCAL_BUILD_KEYS).as_deref())
+}
+
 /// The switch for **#680 step 2**: cap how many characters of each tool's description are
 /// advertised — `JACK_TOOL_DESC_CAP`.
 ///
@@ -1408,6 +1538,107 @@ mod tests {
         }
     }
 
+    /// #823: the local-build switch is OFF unless explicitly truthy, exactly like every other Jack
+    /// switch. A typo must never start refusing commands, and here the refusal is a compile the
+    /// model was about to run. Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn no_local_build_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("nonsense"),
+            Some("remote"),
+            Some("2"),
+        ] {
+            assert!(
+                !no_local_build_enabled(off),
+                "{off:?} must leave local builds ALLOWED"
+            );
+        }
+        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+            assert!(
+                no_local_build_enabled(Some(on)),
+                "{on:?} must forbid local builds"
+            );
+        }
+    }
+
+    /// #823: the ladder itself. The three rungs are the three carriers a launch site has, and the
+    /// property that matters is that only a RECOGNISED boolean at the top can conclude the
+    /// resolution — a malformed `JACK_NO_LOCAL_BUILD` must fall through to the mode spelling rather
+    /// than read as "not truthy, therefore allowed", which would disarm a floor the operator meant
+    /// to keep. Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn resolve_no_local_build_prefers_the_nearest_explicit_statement() {
+        // The boolean switch, when it really is a boolean, decides outright.
+        assert!(resolve_no_local_build(Some("1"), None, None));
+        assert!(!resolve_no_local_build(
+            Some("0"),
+            Some("remote"),
+            Some("1")
+        ));
+        assert!(!resolve_no_local_build(Some(" false "), None, None));
+        // Not a boolean word → the mode spelling is consulted, `remote` and its typo alike.
+        assert!(resolve_no_local_build(Some("remot"), Some("remote"), None));
+        assert!(resolve_no_local_build(Some("remote"), None, None));
+        assert!(!resolve_no_local_build(Some("remot"), Some("local"), None));
+        // No switch value at all → the mode word alone.
+        assert!(resolve_no_local_build(None, Some(" Remote "), None));
+        assert!(!resolve_no_local_build(None, Some(""), None));
+        // Nothing above the settings rung → that rung, which takes a boolean or the mode word.
+        assert!(resolve_no_local_build(None, None, Some("on")));
+        assert!(resolve_no_local_build(None, None, Some("remote")));
+        assert!(!resolve_no_local_build(Some("nonsense"), None, Some("0")));
+        // Nothing set anywhere → the pre-#823 path, disarmed.
+        assert!(!resolve_no_local_build(None, None, None));
+        assert!(!resolve_no_local_build(
+            Some(""),
+            Some("   "),
+            Some("nonsense")
+        ));
+    }
+
+    /// #823 review finding 1: `allow` is the operator's explicit escape, and it must CONCLUDE the
+    /// rung rather than fall through — writing it at the top has to beat a `remote` that a lower
+    /// rung still carries, or the escape would be silently re-armed by an inherited value.
+    #[test]
+    fn allow_is_an_explicit_off_at_every_rung() {
+        // At the switch rung, against `remote` below it.
+        assert!(!resolve_no_local_build(
+            Some("allow"),
+            Some("remote"),
+            Some("remote")
+        ));
+        assert!(!resolve_no_local_build(Some(" ALLOW "), None, None));
+        // At the mode rung, against a `remote` setting below it.
+        assert!(!resolve_no_local_build(None, Some("allow"), Some("remote")));
+        // At the settings rung.
+        assert!(!resolve_no_local_build(None, None, Some("allow")));
+        // `remote` still wins where it is stated, and `allow` is not a boolean word.
+        assert!(resolve_no_local_build(Some("remote"), Some("allow"), None));
+        assert!(!is_boolean_value(Some("allow")));
+    }
+
+    /// The boolean words are exactly the four truthy ones and the four offs — `remote` is a value,
+    /// but NOT a boolean, and telling those apart is what [`resolve_no_local_build`] is built on.
+    #[test]
+    fn only_the_eight_boolean_words_count_as_a_boolean() {
+        for yes in ["1", "true", "YES", "On", " on "] {
+            assert!(is_boolean_value(Some(yes)), "{yes:?} is a boolean word");
+        }
+        for no in ["0", "false", "NO", "Off", " off "] {
+            assert!(is_boolean_value(Some(no)), "{no:?} is a boolean word");
+        }
+        for other in [None, Some(""), Some("   "), Some("remote"), Some("remot")] {
+            assert!(!is_boolean_value(other), "{other:?} is NOT a boolean word");
+        }
+    }
+
     /// #680 step 2: the description cap is OFF unless a POSITIVE integer is given. A typo must
     /// never silently rewrite the text a model is told about a tool, so every malformed value —
     /// including `0` and a negative — leaves the surface untouched. Pure, so no test mutates (or
@@ -1749,6 +1980,8 @@ mod tests {
             THINK_POLICY_KEYS,
             // #661: the capped effort the `budget` policy states. Jack's own name, like every knob.
             THINK_BUDGET_EFFORT_KEYS,
+            // #823: the local-build switch. Jack's own name, like every other knob.
+            NO_LOCAL_BUILD_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(

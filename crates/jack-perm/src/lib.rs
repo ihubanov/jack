@@ -35,6 +35,7 @@ use serde_json::Value;
 
 mod builtin_redirect;
 mod credentials;
+mod no_local_build;
 mod readonly;
 mod rules;
 mod ssh_guard;
@@ -46,6 +47,12 @@ pub use builtin_redirect::{
 };
 pub use credentials::{
     CredentialStoreEngine, CREDENTIAL_STORE_DENIAL_PREFIX, CREDENTIAL_STORE_DENIAL_REASON,
+};
+pub use no_local_build::{
+    local_build_allow_listed, local_build_denial_reason, local_build_forbidden, local_build_hit,
+    local_build_hit_with_allow, LocalBuildEngine, LOCAL_BUILD_ALLOW_ENV,
+    LOCAL_BUILD_ALLOW_ENV_KEYS, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV, LOCAL_BUILD_ENV_KEYS,
+    LOCAL_BUILD_REMOTE_PATH,
 };
 pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,

@@ -3784,7 +3784,19 @@ async fn prepare(
         BuiltinRedirectEngine::new(Arc::new(engine_from_env(mode, allowed_tools)))
             .enabled(redirect_enabled),
     );
-    let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(builtin_redirect));
+    // #823: the local-build floor is OUTERMOST, above even the credential floor. A build is not
+    // refused because of the session's policy but because of the MACHINE, so no mode — least of
+    // all `bypassPermissions` — may wave one through. Inert unless `JACK_LOCAL_BUILD=remote` (or
+    // `policy.local_build`), where a build is refused with the remote path named instead.
+    let local_build_forbidden = local_build_forbidden_from(&settings_layers);
+    let local_build_allow = local_build_allow_from();
+    let engine: Arc<dyn PermissionEngine> = Arc::new(
+        jack_perm::LocalBuildEngine::new(
+            Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+            local_build_forbidden,
+        )
+        .allow(local_build_allow.clone()),
+    );
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
@@ -4067,6 +4079,12 @@ async fn prepare(
         // #744: the skill catalog names, so an `Agent` call naming a skill is redirected to the
         // `Skill` tool rather than refused as an unknown agent type.
         crate::skills::skill_names(&discovered),
+        // #823: the session's resolved local-build posture, so a spawned child arms the same floor
+        // and a `cargo test` from a sub-agent is refused by the same rule the lead answers to.
+        local_build_forbidden,
+        // …and the operator's per-command exemptions, so a child inherits the session's escape too
+        // rather than refusing a command the operator already exempted for the lead.
+        local_build_allow.clone(),
         // #420: the same registry the `SendMessage` runner above holds — a named spawn is
         // continuable, and a name never silently resumes one.
         Some(Arc::clone(&spawned)),
@@ -6333,6 +6351,46 @@ fn engine_from_env_with_latch(
     }
 }
 
+// ============================================================================================
+// #823 — the local-build floor: the launch-side RESOLVER.
+//
+// The classifier and the engine live in `jack-perm` (`no_local_build.rs`), beside the other
+// policy floors; what stays here is only the part that needs this crate's settings plumbing —
+// reading the switch off the environment or the `policy.local_build` key. The floor is INERT
+// unless the machine opts in: an untuned machine constructs the decorator and changes nothing.
+// ============================================================================================
+
+/// Resolve [`jack_perm::local_build_forbidden`] for this launch, from the three carriers in
+/// priority order: the boolean switch `JACK_NO_LOCAL_BUILD`, the mode word `JACK_LOCAL_BUILD`, then
+/// the settings key `policy.local_build`.
+///
+/// The ladder itself is [`jack_config::resolve_no_local_build`], so the precedence is stated once
+/// rather than here. Read once at construction, like every other Jack switch (#304's stability
+/// rule): a floor that changed halfway through a session would be neither armed nor disarmed.
+pub(crate) fn local_build_forbidden_from(layers: &jack_config::SettingsLayers) -> bool {
+    let setting = match crate::session_facts::resolved_setting(layers, "policy.local_build") {
+        Some(Value::Bool(on)) => Some(if on { "1" } else { "0" }.to_string()),
+        Some(Value::String(raw)) => Some(raw),
+        _ => None,
+    };
+    jack_config::resolve_no_local_build(
+        jack_config::env_first_set(jack_config::NO_LOCAL_BUILD_KEYS).as_deref(),
+        jack_config::env_first_set(jack_perm::LOCAL_BUILD_ENV_KEYS).as_deref(),
+        setting.as_deref(),
+    )
+}
+
+/// Read `JACK_LOCAL_BUILD_ALLOW` for this launch — the operator's per-command exemptions, a
+/// comma-separated substring list. `None` when unset, like the switch itself, so an untuned
+/// launch passes `None` straight through and the list costs nothing.
+///
+/// Also launch-time, read once, and never derived from the command: that is the property that
+/// matters (#823 review finding 1) — a model can type anything and still not exempt itself.
+pub(crate) fn local_build_allow_from() -> Option<String> {
+    jack_config::env_first_set(jack_perm::LOCAL_BUILD_ALLOW_ENV_KEYS)
+        .filter(|v| !v.trim().is_empty())
+}
+
 /// Resolve the launch's effective [`PermissionMode`] from the CLI (#255).
 ///
 /// `--no-guardrails` (`skip_permissions`) forces [`PermissionMode::BypassPermissions`] — the
@@ -6756,6 +6814,107 @@ mod engine_tests {
             Decision::Allow,
             "an ordinary file read still succeeds"
         );
+    }
+
+    /// THE ENGINE TABLE (#823): the floor is evaluated with the session's real decorator stack
+    /// under it, and it wins over every layer of it.
+    ///
+    /// The tests above pin the floor against `allow_all`, which proves the floor refuses but says
+    /// nothing about its POSITION. The incident was a rule a lower layer answered over, so each row
+    /// rebuilds the production `-p` chain in its real order — `engine_from_env` innermost, then the
+    /// built-in-redirect floor, then the credential-store floor, then `LocalBuildEngine` outermost.
+    /// The `bypassPermissions` row is the load-bearing one: an allow-all inner engine must not be
+    /// able to wave a build through from underneath.
+    ///
+    /// Each row asserts the refusal is OURS by the stable prefix, and that the inner floors still
+    /// own what they own on requests the floor does not touch — so a decorator dropped or reordered
+    /// turns a row red instead of passing vacuously.
+    #[tokio::test]
+    async fn the_floor_is_outermost_over_the_real_engine_chain() {
+        let command = |c: &str| PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Bash".into(),
+            input: json!({ "command": c }),
+        };
+        let read = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": "/home/u/.git-credentials" }),
+        };
+        // Rows are (label, mode, redirect armed): the credential floor is always wired, the way
+        // production wires it, and the last row proves the order does not rest on the redirect floor.
+        let rows = [
+            ("default", PermissionMode::Default, true),
+            ("plan", PermissionMode::Plan, true),
+            ("acceptEdits", PermissionMode::AcceptEdits, true),
+            ("dontAsk", PermissionMode::DontAsk, true),
+            ("bypassPermissions", PermissionMode::BypassPermissions, true),
+            ("redirect disarmed", PermissionMode::Default, false),
+        ];
+        for (label, mode, redirect_armed) in rows {
+            let engine: Arc<dyn PermissionEngine> = {
+                let _guard = env_guard();
+                std::env::remove_var("JACK_PERM_DENY");
+                std::env::remove_var("JACK_PERM_ASK");
+                let policy = Arc::new(engine_from_env(mode, &[]));
+                let redirect = Arc::new(BuiltinRedirectEngine::new(policy).enabled(redirect_armed));
+                let credential = Arc::new(CredentialStoreEngine::new(redirect));
+                Arc::new(jack_perm::LocalBuildEngine::new(credential, true))
+            };
+            // THIS floor answers the build, whatever mode and whatever sits under it.
+            match engine
+                .evaluate(&command("cargo test --tests"), &ctx())
+                .await
+            {
+                Decision::Deny { reason } => assert!(
+                    reason.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+                    "{label}: the OUTERMOST floor must answer a build, got {reason:?}"
+                ),
+                other => panic!("{label}: a local build must be refused, got {other:?}"),
+            }
+            // A non-build falls through to the layer that owns it, unchanged.
+            //
+            // With the redirect floor DISARMED nothing below claims a browser stand-in, so it is
+            // ALLOWED and the row asserts the only thing it can: our floor did not take it.
+            // `BuiltinRedirectEngine::evaluate` returns early unless `enabled`, so demanding a
+            // redirect denial here is what made the disarmed row red.
+            match engine
+                .evaluate(
+                    &command("google-chrome --headless --screenshot=x.png a.html"),
+                    &ctx(),
+                )
+                .await
+            {
+                Decision::Deny { reason } => assert!(
+                    redirect_armed && reason.contains("builtin-redirect-guard"),
+                    "{label}: a browser stand-in belongs to the redirect floor when armed \
+                     (armed={redirect_armed}), and our floor must not take it, got {reason:?}"
+                ),
+                // Disarmed is the ONLY row where a fall-through is the correct answer.
+                Decision::Allow if !redirect_armed => {}
+                other => panic!(
+                    "{label}: a browser stand-in must be refused below the floor (armed=\
+                     {redirect_armed}), got {other:?}"
+                ),
+            }
+            match engine.evaluate(&read, &ctx()).await {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("credential-store-guard"),
+                    "{label}: a credential read belongs to the credential floor, got {reason:?}"
+                ),
+                other => panic!(
+                    "{label}: a credential read must be refused below the floor, got {other:?}"
+                ),
+            }
+            // …and an ordinary mutating Bash reaches the mode engine: no floor claims it.
+            match engine.evaluate(&bash("rm -rf /tmp/x"), &ctx()).await {
+                Decision::Deny { reason } => assert!(
+                    !reason.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+                    "{label}: a non-build must not be refused by the floor, got {reason:?}"
+                ),
+                Decision::Allow | Decision::Ask { .. } => {}
+            }
+        }
     }
 
     /// Serializes the tests that touch process-global env (`JACK_PERM_DENY` / `JACK_PERM_ASK`).
