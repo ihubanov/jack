@@ -62,6 +62,12 @@
 # CI: `gate.sh` runs `bash judge-gate.sh --self-test` — it needs no container, no prefix, no model
 # and no harbor, and it exercises BOTH the pass and the red direction.
 #
+# PORTABLE TIMER (#818): the bench host is a Mac, which ships no GNU coreutils, so a bare `timeout`
+# here died 127 and the gate blamed the judge. The timer is therefore RESOLVED at startup — `timeout`,
+# else `gtimeout`, else a portable bash watchdog with coreutils' own contract and exit 124 — and is
+# invoked as `$TIMEOUT`. The self-test proves the fallback with coreutils hidden, and proves the
+# timer load-bearing with a timerless control. See `resolve_timeout`.
+#
 # Exit: 0 the judge answered and was counted; 1 the judge verdict failed; 2 usage; 3 a named input
 # preflight failed; 4 the container/engine could not run.
 set -uo pipefail
@@ -89,6 +95,97 @@ say() { printf '%s\n' "$*"; }
 
 pfail() { printf 'PREFLIGHT FAIL: %s\n' "$*" >&2; }
 
+# --- the timeout implementation -----------------------------------------------------------------
+# `timeout` is GNU coreutils and macOS ships no coreutils (#818). There the gate died with
+# `judge-gate.sh: line 296: timeout: command not found`, the in-container run exited 127 and the gate
+# printed a GATE FAIL that named nothing about the judge — a false red for a host that only spells it
+# differently. The perl shim that got the run through by hand (calls=3 verdicts=2) is the proof the
+# gate was fine and the CALL was the bug.
+#
+# So resolve ONE implementation at startup and invoke it through `$TIMEOUT` everywhere below. The bare
+# word `timeout` is the first CANDIDATE, not the contract.
+#
+# The fallback is a script and not a shell function because the call site is
+# `"$TIMEOUT" -k 10 SECS engine …` — one shape for all three, and a command word is what that shape
+# can invoke. It honours coreutils' own contract: SIGTERM at the budget, SIGKILL `-k` seconds later,
+# exit 124 when the timer fired, the child's own status otherwise. The 124 handling at the call site
+# and in the self-test is therefore untouched by whichever implementation is chosen.
+#
+# The self-test drives the fallback the way the bench host hits it: by running the gate under a PATH
+# that carries neither binary, so the fallback is reached because `timeout` is ABSENT rather than
+# because a variable said so. JUDGE_GATE_NO_COREUTILS_TIMEOUT=1 does the same by name and is the
+# belt-and-braces form, for a host whose PATH cannot be trimmed. JUDGE_GATE_TIMEOUT_BROKEN=1 installs
+# a fallback with NO timer, so the timeout case must go red — a fallback only ever seen to pass is a
+# claim, and this is what proves the 124 comes from the timer rather than from the engine.
+TIMEOUT=""
+TIMEOUT_DIR=""
+
+resolve_timeout() {
+  local cand
+  if [ -z "${JUDGE_GATE_NO_COREUTILS_TIMEOUT:-}" ]; then
+    for cand in timeout gtimeout; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        TIMEOUT="$(command -v "$cand")"
+        say "   timeout implementation: $cand ($TIMEOUT)"
+        return 0
+      fi
+    done
+  fi
+  TIMEOUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/judge-gate-timeout.XXXXXX")" || return 1
+  TIMEOUT="$TIMEOUT_DIR/timeout"
+  if [ -n "${JUDGE_GATE_TIMEOUT_BROKEN:-}" ]; then
+    # The negative control: the right interface, no timer at all.
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-k" ] && shift 2\nshift\nexec "$@"\n' >"$TIMEOUT"
+    chmod +x "$TIMEOUT"
+    say "   timeout implementation: BROKEN fallback (no timer; JUDGE_GATE_TIMEOUT_BROKEN)"
+    return 0
+  fi
+  cat >"$TIMEOUT" <<'SHTIMEOUT'
+#!/usr/bin/env bash
+# Portable stand-in for coreutils `timeout` on hosts without coreutils (macOS — #818).
+# Usage: timeout [-k KILL_AFTER] SECS CMD [ARG...]. SIGTERM at SECS, SIGKILL KILL_AFTER seconds
+# later, 124 if the timer fired, the child's own status otherwise. Deliberately bash-3.2-safe: the
+# bench host's /bin/bash is 3.2, so no `wait -n`, no associative arrays, integer seconds only.
+set -u
+kill_after=0
+if [ "${1:-}" = "-k" ]; then kill_after="${2:-0}"; shift 2 || exit 125; fi
+secs="${1:-}"
+[ -n "$secs" ] || { echo "judge-gate timeout: usage: timeout [-k N] SECS CMD..." >&2; exit 125; }
+shift
+[ $# -gt 0 ] || { echo "judge-gate timeout: no command given" >&2; exit 125; }
+
+# A FLAG FILE and not $?, because a TERM'd child also exits 128+15 and a 143 read back as "it timed
+# out" is a different code from the 124 the call site and the self-test handle. mktemp CREATES the
+# file, so it is removed after: existence is the flag, and a leftover path would mark every run as a
+# timeout.
+fired="$(mktemp "${TMPDIR:-/tmp}/judge-gate-fired.XXXXXX")" || exit 125
+rm -f "$fired"
+
+"$@" &
+pid=$!
+(
+  sleep "$secs"
+  : >"$fired"
+  kill -TERM "$pid" 2>/dev/null
+  [ "$kill_after" -gt 0 ] && { sleep "$kill_after"; kill -KILL "$pid" 2>/dev/null; }
+) &
+watcher=$!
+
+rc=0
+wait "$pid" || rc=$?
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+timed_out=0
+[ -e "$fired" ] && timed_out=1
+rm -f "$fired"
+[ "$timed_out" -eq 1 ] && exit 124
+exit "$rc"
+SHTIMEOUT
+  chmod +x "$TIMEOUT" || return 1
+  say "   timeout implementation: portable fallback (bash watchdog; no coreutils timeout found)"
+  return 0
+}
+
 #: Cleanup targets. SCRIPT-level and pre-initialised, because an EXIT trap that reads a `main` local
 #: reads it AFTER the function is gone (which under `set -u` is "unbound variable", not empty).
 #: `WORK` is the scratch the run writes into, `CONTAINER` the container to remove.
@@ -99,6 +196,7 @@ cleanup() {
   [ -n "$WORK" ] && rm -rf "$WORK"
   [ -n "$CONTAINER" ] && [ -n "$ENGINE" ] &&
     "$ENGINE" rm -f "$CONTAINER" >/dev/null 2>&1
+  [ -n "$TIMEOUT_DIR" ] && rm -rf "$TIMEOUT_DIR"
   return 0
 }
 
@@ -293,7 +391,7 @@ run_container() {
   # `cleanup` removes the container even on a kill; `--rm` only covers a normal exit.
   # stderr is the one child-side account that survives today (see the #815 header note): it is kept
   # in the host-side scratch and printed on failure, never silently dropped.
-  timeout -k 10 "$timeout" "$engine" "${argv[@]}" >"$out/stdout.txt" 2>"$out/stderr.txt"
+  "$TIMEOUT" -k 10 "$timeout" "$engine" "${argv[@]}" >"$out/stdout.txt" 2>"$out/stderr.txt"
   local rc=$?
   return "$rc"
 }
@@ -355,6 +453,12 @@ main() {
   # One EXIT trap for both the scratch and the container, on script-level state so it survives
   # `main` returning (see `cleanup`).
   trap cleanup EXIT
+
+  # After the trap, so the fallback's own scratch is cleaned up with the rest.
+  if ! resolve_timeout; then
+    echo "GATE FAIL: no usable timeout implementation and the fallback could not be written" >&2
+    exit 4
+  fi
 
   say
   say "== one throwaway container ($engine, $platform, $image) with the job's mounts"
@@ -724,6 +828,14 @@ if forced:
         import time
         time.sleep(60)
     raise SystemExit(int(forced))
+# A HANG that finally exits 99, so "was there a timer AT ALL?" is answerable. `engine_rc=124` cannot
+# answer it: that engine exits 124 by itself, so a timerless implementation looks identical after the
+# full sleep. Here a timer kills the run at the budget (124); without one the sleep finishes and the
+# run exits 99, which the gate scores as a verdict failure.
+if case.get("engine_hang"):
+    import time
+    time.sleep(10)
+    raise SystemExit(99)
 mounts, env = [], dict(os.environ)
 i, cmd = 0, None
 takes_value = {"--name", "--platform", "--workdir", "--network", "--image"}
@@ -771,28 +883,58 @@ PYENGINE
   # exit 0 or the trap would look like a failure.
   printf '#!/bin/sh\nexit 0\n' >"$tmp/fake-rm"; chmod +x "$tmp/fake-rm"
 
+  # --- a PATH carrying NEITHER `timeout` nor `gtimeout`: the arm64 bench host's reality, and what
+  # the #818 cases below run under. A bin dir of symlinks to just the tools a run needs, so the
+  # fallback is reached because the binary is ABSENT and not because a variable said so. `bash` and
+  # `python3` must be here: the gate is spawned as `bash …` and every stub is `#!/usr/bin/env python3`,
+  # both of which resolve through PATH. `mktemp` and `sleep` are what the fallback itself needs.
+  local nobin="$tmp/nobin"
+  mkdir -p "$nobin"
+  local tool toolpath
+  for tool in bash sh env dirname basename python3 mktemp sleep rm cat cp mv tail head wc grep \
+              sed ln mkdir chmod touch true false; do
+    toolpath="$(command -v "$tool" 2>/dev/null)" || continue
+    ln -sf "$toolpath" "$nobin/$tool"
+  done
+  if [ ! -e "$nobin/timeout" ] && [ ! -e "$nobin/gtimeout" ] && [ -x "$nobin/bash" ]; then
+    ok "the fallback PATH carries neither timeout nor gtimeout"
+  else
+    bad "the fallback PATH still carries a coreutils timeout, or has no bash"
+  fi
+
   local casefile="$tmp/case"
   # Where the stub jack records trust. Absent at the start of every case: the container is fresh, so
   # a run must trust its own scratch before jack will start — that is the control for the bug where
   # `--trust-workspace` was bolted onto the run and exited without ever running a turn.
   export JACK_TRUST_RECORD="$tmp/trust-record"
-  # run_case <label> <want-rc> <case-lines...>
-  run_case() {
+  # run_case <label> <want-rc> <case-lines...> — on this host's PATH.
+  run_case() { _run_case "$PATH" "$@"; }
+  # run_case_nobin <label> <want-rc> <case-lines...> — on a PATH with no timeout/gtimeout, i.e. the
+  # bench host. This is what proves the fallback: with no binary to find, resolving one is the only
+  # way the case can reach 124 at all.
+  run_case_nobin() { _run_case "$nobin" "$@"; }
+  _run_case() {
+    local rpath="$1"; shift
     local label="$1" want="$2"; shift 2
     printf '%s\n' "$@" >"$casefile"
     local got=0
     # A case line `model=<id>` picks the stub backend; `timeout=<s>` shortens the run so the 124
-    # (timeout) path is reachable without waiting the default.
-    local model="stub-judge" tmo=180
+    # (timeout) path is reachable without waiting the default; `tmo_impl=broken` installs the
+    # fallback with its timer removed, the negative control. It reaches the child only, so the
+    # self-test's own environment is untouched. The fallback itself needs no switch: the #818 cases
+    # run under a PATH that simply has no `timeout`/`gtimeout` (run_case_nobin).
+    local model="stub-judge" tmo=180 tmoimpl=""
     local line
     while read -r line; do
       case "$line" in
-        model=*)   model="${line#model=}" ;;
-        timeout=*) tmo="${line#timeout=}" ;;
+        model=*)           model="${line#model=}" ;;
+        timeout=*)         tmo="${line#timeout=}" ;;
+        tmo_impl=broken)   tmoimpl="JUDGE_GATE_TIMEOUT_BROKEN=1" ;;
       esac
     done <"$casefile"
     rm -f "$JACK_TRUST_RECORD"
-    STUB_CASE="$casefile" JACK_API_KEY=stub \
+    # shellcheck disable=SC2086  # tmoimpl is deliberately a LIST of assignments, unquoted
+    env PATH="$rpath" $tmoimpl STUB_CASE="$casefile" JACK_API_KEY=[REDACTED] \
       bash "$here/judge-gate.sh" \
         --engine "$tmp/fake-engine" --image stub \
         --prefix "$prefix" --judge-tree "$judge" --judge-config "$jcfg" \
@@ -808,6 +950,16 @@ PYENGINE
   grep -q 'a real verdict was recorded' "$tmp/green.out" \
     && ok "green case printed the verdict witness" \
     || bad "green case did not print the verdict witness"
+  # The implementation is REPORTED, not just used: which one ran is a property of the host and a
+  # silent swap is exactly how the bug stayed invisible. On a host with coreutils it must be the real
+  # one; where neither exists the fallback is correct, so this half is conditional.
+  if command -v timeout >/dev/null 2>&1; then
+    grep -q 'timeout implementation: timeout (' "$tmp/green.out" \
+      && ok "coreutils timeout is preferred when the host has it" \
+      || bad "the host has timeout but the gate did not use it"
+  else
+    ok "no coreutils timeout on this host, so the fallback is the expected choice"
+  fi
 
   # 2. RED — the #815 hole itself: the smoke passes (it runs on the inner transport, outside the
   # counting wrapper) and the session then produces NO verdict. A gate that read only the smoke
@@ -858,6 +1010,34 @@ PYENGINE
     && ok "a timeout (124) is named, with the budget" \
     || bad "the timeout was not named with its budget"
 
+  # 4e/4f. #818 — the SAME timeout behaviour through the portable fallback, on a PATH with no
+  # `timeout` and no `gtimeout`: the macOS bench host's, and the case that would have caught this bug.
+  # They hang and finally exit 99 rather than using `engine_rc=124`, because an engine that exits 124
+  # by itself looks identical with or without a timer and so cannot prove a timer exists. Here only a
+  # live timer yields 124 -> exit 4; a timerless fallback sleeps the full 10s, exits 99, and the gate
+  # scores that as a verdict failure (exit 1).
+  run_case_nobin fallback-timeout 4 "smoke=ok" "verdicts=1" "engine_hang=1" "timeout=2"
+  grep -q 'portable fallback' "$tmp/fallback-timeout.out" \
+    && ok "with no timeout/gtimeout on PATH the portable fallback is chosen, and says so" \
+    || bad "the fallback was not chosen on a PATH without coreutils"
+  grep -q 'timed out after 2s' "$tmp/fallback-timeout.out" \
+    && ok "the FALLBACK fired the timer and named the budget (124 through it)" \
+    || bad "the fallback did not time the run out"
+
+  # A quiet run through the fallback still passes: one that 124'd everything would satisfy the case
+  # above and be useless.
+  run_case_nobin fallback-green 0 "smoke=ok" "verdicts=1"
+  grep -q 'a real verdict was recorded' "$tmp/fallback-green.out" \
+    && ok "a run through the fallback passes unchanged" \
+    || bad "the fallback broke a run that should pass"
+
+  # The NEGATIVE CONTROL for the pair above: same hang, same 2s budget, a fallback with NO timer. If
+  # they passed for any reason other than the timer, this would pass too — it must not.
+  run_case_nobin broken-fallback-timeout 1 "smoke=ok" "verdicts=1" "engine_hang=1" "timeout=2" \
+    "tmo_impl=broken"
+  grep -q 'timed out after' "$tmp/broken-fallback-timeout.out" \
+    && bad "the timerless fallback was named as a timeout, and it must not be" \
+    || ok "with no timer the same hang is NOT a timeout, so the timer is load-bearing"
   # 5. RED — preflight, and it must NOT start a container: a prefix without bin/jack is the
   # brainless mount, refused by name (exit 3).
   local bare="$tmp/bare"; mkdir -p "$bare/bin" "$bare/lib/jack"
