@@ -950,6 +950,17 @@ impl DynmemStore {
         self
     }
 
+    /// Mark the store armed without attaching a tier — the "armed but inert" state.
+    ///
+    /// `(dense_armed, dense)` is two separate questions, and this is what sets them apart: the
+    /// switch can be on while no embedder resolved, which is the misconfiguration the one-time
+    /// notice reports.
+    #[must_use]
+    pub fn with_dense_armed(mut self, armed: bool) -> Self {
+        self.dense_armed = armed;
+        self
+    }
+
     /// The dense tier's counters as one line — the raw form, without the switch consulted.
     #[must_use]
     pub fn dense_summary(&self) -> Option<String> {
