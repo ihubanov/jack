@@ -357,13 +357,13 @@ fn run_arm(label: &str, session: &str, steer: Option<&str>) -> Ran {
     let base_url = serve_gateway();
     let home = scratch_home(label);
     // NOT under `home`: a unix `sun_path` is 108 bytes INCLUDING the NUL, and the CI runner's
-    // scratch root is long. Measured on gh-runner, this arm's home is
-    // `/home/sniffski/Documents/gh-runner/jack-internal/tmp/jack-727-held-on-21167-0-<nanos>`
-    // (99 bytes), and `held-727-on.sock` pushed the socket past the limit. `peer.bind` then
-    // failed, `run_held` returns `ExitCode::from(1)` BEFORE it reads a single stdin frame, and
-    // the run emitted the startup `init` and nothing else — no turn, so no terminal `result`.
-    // Both arms died identically (the OFF arm shares no code with the switch under test, so it
-    // went red with the ON arm), in a quarter of a second, reporting only `init`.
+    // scratch root is long. Measured on the runner, this arm's home is
+    // `<home>/Documents/gh-runner/jack-internal/tmp/jack-727-held-on-21167-0-<nanos>` (99 bytes),
+    // and `held-727-on.sock` pushed the socket past the limit. `peer.bind` then failed, `run_held`
+    // returns `ExitCode::from(1)` BEFORE it reads a single stdin frame, and the run emitted the
+    // startup `init` and nothing else — no turn, so no terminal `result`. Both arms died
+    // identically (the OFF arm shares no code with the switch under test, so it went red with the
+    // ON arm), in a quarter of a second, reporting only `init`.
     //
     // The temp dir keeps the path far under the limit. The pid and label keep this binary's two
     // arms — and any concurrent run — off each other's socket, which is what the per-arm home
