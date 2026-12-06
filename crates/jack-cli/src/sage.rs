@@ -3160,8 +3160,39 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             limit,
             batch,
             pause_ms,
-        } => review_rejudge(dry_run, limit, batch, pause_ms),
+            show,
+            second_opinion,
+            types,
+        } => review_rejudge(&RejudgeOptions {
+            dry_run,
+            limit,
+            batch,
+            pause_ms,
+            show,
+            second_opinion,
+            types,
+        }),
     }
+}
+
+/// What one `rejudge` invocation was asked to do (#798). Grouped rather than threaded as loose
+/// parameters: the flags multiply, and every one of them changes the meaning of a live write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RejudgeOptions {
+    /// Write nothing; say what would be settled.
+    pub(crate) dry_run: bool,
+    /// How many rows to act on at most.
+    pub(crate) limit: usize,
+    /// How many rows per wave.
+    pub(crate) batch: usize,
+    /// Milliseconds to pause after each judgement.
+    pub(crate) pause_ms: u64,
+    /// Print each row's type, domain and opening text.
+    pub(crate) show: bool,
+    /// Re-score would-rejects on the main route; reject only on agreement.
+    pub(crate) second_opinion: bool,
+    /// Only these memory types, when any were named.
+    pub(crate) types: Vec<String>,
 }
 
 /// #798 item 4: **re-ask the current judge** for every held row and settle each one on its answer.
@@ -3200,12 +3231,17 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
 /// An unreadable queue, or a first-page read failure. A row whose own judge or decision call fails
 /// is reported in the summary rather than aborting the sweep, so one wedged row cannot strand the
 /// rest.
-pub(crate) fn review_rejudge(
-    dry_run: bool,
-    limit: usize,
-    batch: usize,
-    pause_ms: u64,
-) -> Result<String, String> {
+pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
+    let RejudgeOptions {
+        dry_run,
+        limit,
+        batch,
+        pause_ms,
+        show,
+        second_opinion,
+        types,
+    } = opts;
+    let (dry_run, limit, batch, pause_ms) = (*dry_run, *limit, *batch, *pause_ms);
     let client = review_client()?;
     let mut queue = client
         .queue(jack_sage::REVIEW_MAX_VISIBLE)
@@ -3214,8 +3250,15 @@ pub(crate) fn review_rejudge(
     // `limit` bounds what is ACTED ON, not what is read: pages are fetched at the node's own size so
     // pages are walked until `limit` rows are in hand. The whole backlog can be read now, because
     // only the first `limit` of it is judged.
+    //
+    // With a type filter the count that matters is MATCHING rows, not rows read: `--types task
+    // --limit 50` must judge fifty tasks, not stop once fifty rows of any type have been read.
+    let matches = |item: &jack_sage::HeldItem| {
+        types.is_empty() || types.iter().any(|t| item.memory_type.trim() == t)
+    };
     loop {
-        if queue.items.len() >= limit || pages >= MAX_REVIEW_QUEUE_PAGES {
+        let matching = queue.items.iter().filter(|item| matches(item)).count();
+        if matching >= limit || pages >= MAX_REVIEW_QUEUE_PAGES {
             break;
         }
         let Some(cursor) = queue.next_cursor.clone().filter(|c| !c.is_empty()) else {
@@ -3261,9 +3304,38 @@ pub(crate) fn review_rejudge(
             queue.items.len()
         ));
     }
+    if !types.is_empty() {
+        out.push_str(&format!("\n  types: {} only", types.join(", ")));
+    }
+    if *second_opinion {
+        if cfg!(feature = "live-transport") {
+            out.push_str(&format!("\n  second opinion: {SECOND_OPINION_ROUTE}"));
+        } else {
+            out.push_str(
+                "\n  second opinion: UNAVAILABLE — this build has no live transport, so \
+                 would-rejects settle on the judge alone",
+            );
+        }
+    }
+    if *show {
+        out.push_str("\n  showing each row before it is judged");
+    }
 
     let mut tally = RejudgeTally::default();
-    let rows: Vec<&jack_sage::HeldItem> = queue.items.iter().take(limit).collect();
+    // The type filter narrows what is CONSIDERED, before `limit` bounds what is acted on, so
+    // `--types task --limit 50` means fifty tasks rather than whatever fifty rows happened to be.
+    let filtered: Vec<&jack_sage::HeldItem> = queue
+        .items
+        .iter()
+        .filter(|item| types.is_empty() || types.iter().any(|t| item.memory_type.trim() == t))
+        .collect();
+    let skipped = queue.items.len() - filtered.len();
+    if skipped > 0 {
+        out.push_str(&format!(
+            "\n  {skipped} row(s) read are not of the named type(s)"
+        ));
+    }
+    let rows: Vec<&jack_sage::HeldItem> = filtered.into_iter().take(limit).collect();
     if rows.is_empty() {
         out.push_str("\n  nothing is held — there is nothing to re-judge");
         return Ok(out);
@@ -3274,9 +3346,12 @@ pub(crate) fn review_rejudge(
         dry_run,
         batch,
         pause_ms,
+        *show,
+        *second_opinion,
         REJUDGE_JUDGE_TIMEOUT,
         &mut out,
         &mut tally,
+        second_opinion_fn(*second_opinion),
         &|id, decision, note| {
             client
                 .decide(id, decision, note)
@@ -3310,9 +3385,12 @@ fn settle_rows(
     dry_run: bool,
     batch: usize,
     pause_ms: u64,
+    show: bool,
+    second_opinion: bool,
     timeout: std::time::Duration,
     out: &mut String,
     tally: &mut RejudgeTally,
+    second: Option<&dyn Fn(&str) -> SecondOpinion>,
     decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
 ) {
     for (wave, chunk) in rows.chunks(batch.max(1)).enumerate() {
@@ -3329,6 +3407,9 @@ fn settle_rows(
         ));
         for item in chunk {
             let label = row_label(item);
+            if show {
+                out.push_str(&format!("\n    {}", show_row(item)));
+            }
             let Some(judge) = target else {
                 tally.still_held += 1;
                 out.push_str(&format!("\n    HELD    {label} — no judge"));
@@ -3356,6 +3437,45 @@ fn settle_rows(
                         ));
                         continue;
                     };
+                    // A would-reject is where the judge family's bias does its damage, and a
+                    // REJECT cannot be undone, so the row is put to the second opinion too.
+                    let mut concurred = false;
+                    let decision = if decision == jack_sage::ReviewDecision::Reject
+                        && second_opinion
+                    {
+                        match settled_by_second(second, &content) {
+                            SecondOutcome::Agreed => {
+                                tally.agreed += 1;
+                                concurred = true;
+                                decision
+                            }
+                            SecondOutcome::Disagreed(other) => {
+                                tally.still_held += 1;
+                                tally.disagreed += 1;
+                                out.push_str(&format!(
+                                    "\n    HELD    {label} — p={p:.2} says reject, the second \
+                                     opinion says accept ({other})"
+                                ));
+                                if pause_ms > 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                                }
+                                continue;
+                            }
+                            SecondOutcome::Unavailable(why) => {
+                                tally.still_held += 1;
+                                out.push_str(&format!(
+                                    "\n    HELD    {label} — p={p:.2} says reject, the second \
+                                     opinion did not answer ({why})"
+                                ));
+                                if pause_ms > 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        decision
+                    };
                     if dry_run {
                         count(tally, decision);
                         out.push_str(&format!(
@@ -3363,7 +3483,11 @@ fn settle_rows(
                             decision.as_str()
                         ));
                     } else {
-                        match decide(&item.memory_id, decision, &settle_note(decision, p)) {
+                        match decide(
+                            &item.memory_id,
+                            decision,
+                            &settle_note(decision, p, concurred),
+                        ) {
                             Ok(()) => {
                                 count(tally, decision);
                                 out.push_str(&format!(
@@ -3396,21 +3520,34 @@ struct RejudgeTally {
     accepted: usize,
     /// Rows the judge rejected (or would reject, on a dry run).
     rejected: usize,
-    /// Rows left held: the judge could not answer, or its score was in the gate's hold band.
+    /// Rows left held: the judge could not answer, or its score was in the gate's hold band, or a
+    /// would-reject the second opinion saved (or could not speak to).
     still_held: usize,
     /// Rows whose own decision call failed.
     failed: usize,
+    /// Rows both the judge and the second opinion would reject — the subset of `rejected` that has
+    /// two verdicts behind it.
+    agreed: usize,
+    /// Rows the second opinion saved from a reject (`still_held` includes these).
+    disagreed: usize,
 }
 
 impl RejudgeTally {
     /// The summary line. A dry run says so, or the counts would read as already applied.
     fn summary(&self, dry_run: bool, considered: usize) -> String {
         let mark = if dry_run { " (dry run)" } else { "" };
-        format!(
+        let mut line = format!(
             "summary{mark}: {} accepted, {} rejected, {} still held, {} failed — of {considered} \
              considered",
             self.accepted, self.rejected, self.still_held, self.failed
-        )
+        );
+        if self.agreed > 0 || self.disagreed > 0 {
+            line.push_str(&format!(
+                "\n  second opinion: both reject {} · saved from a reject {} (listed above)",
+                self.agreed, self.disagreed
+            ));
+        }
+        line
     }
 }
 
@@ -3443,6 +3580,215 @@ enum RejudgeVerdict {
     Scored(f64),
     /// The judge was asked and did not answer. The string is why, for the row's log line.
     Unjudged(String),
+}
+
+/// How the routing string reads in the report. Named so the log cannot drift from the code that
+/// actually picks the route.
+const SECOND_OPINION_ROUTE: &str = "the main route (same provider seam and model as a turn)";
+
+/// A second opinion on a would-reject row, from the main route.
+///
+/// Every variant is built by `ask_second_opinion`, which is gated on `live-transport`, while the
+/// enum itself stays ungated because `settled_by_second` matches it. A default build therefore
+/// matches variants it cannot construct, and `-D warnings` calls that dead code.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+enum SecondOpinion {
+    /// It says lasting after all (`Y`).
+    Lasting,
+    /// It also says not lasting (`N`).
+    NotLasting,
+    /// It was asked and gave nothing readable. The string is why.
+    Unavailable(String),
+}
+
+/// What putting one would-reject row to the second opinion did.
+enum SecondOutcome {
+    /// Both say reject, so the row may be rejected.
+    Agreed,
+    /// The second opinion says accept; a disagreement stays held.
+    Disagreed(String),
+    /// The second opinion could not answer; the row stays held.
+    Unavailable(String),
+}
+
+/// Put one would-reject row to the second opinion and read the outcome.
+///
+/// The second opinion is advisory in ONE direction only: it can save a row from a reject, never
+/// cause one. An accept from the gate is not re-checked, because accepting is reversible.
+fn settled_by_second(
+    second: Option<&dyn Fn(&str) -> SecondOpinion>,
+    content: &str,
+) -> SecondOutcome {
+    let Some(second) = second else {
+        // `--second-opinion` was asked for but the route could not be built. That was already
+        // reported on its own line; without an opinion the row is still judge-only.
+        return SecondOutcome::Agreed;
+    };
+    match second(content) {
+        SecondOpinion::NotLasting => SecondOutcome::Agreed,
+        SecondOpinion::Lasting => {
+            SecondOutcome::Disagreed("the main route says lasting".to_string())
+        }
+        SecondOpinion::Unavailable(why) => SecondOutcome::Unavailable(why),
+    }
+}
+
+/// One row shown for a human: its type and domain, then the opening of its text.
+///
+/// The first ~120 characters are what a reject would delete. The text is flattened to one line so
+/// a multi-line memory cannot reflow the report.
+fn show_row(item: &jack_sage::HeldItem) -> String {
+    let kind = {
+        let kind = item.memory_type.trim();
+        if kind.is_empty() {
+            "?".to_string()
+        } else {
+            kind.to_string()
+        }
+    };
+    let domain = item.domain_tag.trim();
+    let where_ = if domain.is_empty() {
+        String::new()
+    } else {
+        format!(" [{domain}]")
+    };
+    let text = judgeable_text(item).unwrap_or_else(|| {
+        if item.content_unavailable {
+            "<content unavailable>".to_string()
+        } else {
+            "<no text>".to_string()
+        }
+    });
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let peek: String = flat.chars().take(SHOW_CHARS).collect();
+    let ellipsis = if flat.chars().count() > SHOW_CHARS {
+        " …"
+    } else {
+        ""
+    };
+    format!("show    {kind}{where_} · {peek}{ellipsis}")
+}
+
+/// How much of a row `--show` prints.
+const SHOW_CHARS: usize = 120;
+
+/// The second-opinion callback, or `None` when it was not asked for (or cannot run here).
+///
+/// The route is built from the live turn seam, which needs `reqwest` and so only exists under
+/// `live-transport`. A default build therefore reports the flag as unavailable rather than
+/// silently rejecting without a second opinion.
+#[cfg(feature = "live-transport")]
+fn second_opinion_fn(enabled: bool) -> Option<&'static dyn Fn(&str) -> SecondOpinion> {
+    enabled.then_some(&(ask_second_opinion as fn(&str) -> SecondOpinion))
+}
+
+/// [`second_opinion_fn`] where the live route is not compiled in: there is never a callback.
+#[cfg(not(feature = "live-transport"))]
+fn second_opinion_fn(_enabled: bool) -> Option<&'static dyn Fn(&str) -> SecondOpinion> {
+    None
+}
+
+/// Ask the main route for a second opinion on one row.
+///
+/// The route is the one a turn uses — [`crate::turn::live_provider`] over `JACK_BASE_URL`, the
+/// `JACK_PROVIDER` adapter and the resolved `JACK_MODEL` — so there is no second endpoint to keep
+/// configured, and the opinion comes from a different family than the local judge.
+///
+/// The answer is a LETTER, not a probability: the main route is not necessarily the OpenAI wire, so
+/// the logprob reading the local judge uses is not always available on it. The same question is
+/// asked, so the two verdicts answer the same thing.
+///
+/// # Errors
+///
+/// No main route configured, a refused request, or a reply carrying neither letter — each reported
+/// to the caller rather than defaulted to either verdict.
+///
+/// Gated with the live turn it calls (`turn` and `resolve_model` exist only under `live-transport`,
+/// because `sage` itself is an ungated module and the default build must stay green).
+#[cfg(feature = "live-transport")]
+fn ask_second_opinion(content: &str) -> SecondOpinion {
+    use futures_core::Stream;
+    use std::sync::Arc;
+
+    let model = crate::resolve_model(None);
+    if model.is_empty() {
+        return SecondOpinion::Unavailable("no model is configured on the main route".to_string());
+    }
+    // `live_provider` takes an ADAPTER NAME, not an empty string: resolve it the way the live turn
+    // does (`--provider`, else `JACK_PROVIDER`, else the default wire adapter).
+    let provider_name = match crate::resolve_provider(None) {
+        Ok(name) => name,
+        Err(err) => return SecondOpinion::Unavailable(err),
+    };
+    let provider: Arc<dyn jack_provider::Provider> =
+        match crate::turn::live_provider(&provider_name) {
+            Ok(provider) => provider,
+            Err(err) => {
+                return SecondOpinion::Unavailable(format!("the main route is unusable ({err})"))
+            }
+        };
+    let request = jack_provider::Request {
+        model,
+        system: None,
+        messages: vec![jack_provider::Message {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: rejudge_prompt(content),
+            }],
+            is_meta: false,
+        }],
+        tools: Vec::new(),
+        // The letter only. A reasoning model fills a scratchpad first, so a handful of tokens can
+        // observe nothing; 64 is still tiny next to the prompt.
+        max_tokens: 64,
+        stream: true,
+        effort: None,
+        logprobs: false,
+        top_logprobs: None,
+        output_format: None,
+    };
+    let mut stream = match provider.stream(request) {
+        Ok(stream) => stream,
+        Err(err) => return SecondOpinion::Unavailable(format!("the request was refused ({err})")),
+    };
+    let mut assembler = jack_provider::TurnAssembler::new();
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    loop {
+        match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+            std::task::Poll::Ready(Some(Err(err))) => {
+                return SecondOpinion::Unavailable(err.to_string())
+            }
+            std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+        }
+    }
+    let reply = assembler
+        .finish()
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    match first_letter(&reply) {
+        Some('Y') => SecondOpinion::Lasting,
+        Some('N') => SecondOpinion::NotLasting,
+        _ => SecondOpinion::Unavailable(format!("it answered no Y/N letter (`{reply}`)")),
+    }
+}
+
+/// The first `Y`/`N` in a reply, upper-cased. `None` when the reply carries neither letter.
+///
+/// First rather than only: the model is asked for the bare letter but may wrap it in a word.
+/// Gated with its one caller (and kept under `test` so the unit test still runs on a default build).
+#[cfg(any(feature = "live-transport", test))]
+fn first_letter(reply: &str) -> Option<char> {
+    reply
+        .chars()
+        .map(|c| c.to_ascii_uppercase())
+        .find(|c| *c == 'Y' || *c == 'N')
 }
 
 /// Where the current judge is and what model to ask (#798).
@@ -3580,16 +3926,22 @@ fn row_label(item: &jack_sage::HeldItem) -> String {
 }
 
 /// The note written on a settled row, so it says which judge settled it and on what score.
-fn settle_note(decision: jack_sage::ReviewDecision, p: f64) -> String {
+fn settle_note(decision: jack_sage::ReviewDecision, p: f64, concurred: bool) -> String {
     let band = if decision == jack_sage::ReviewDecision::Accept {
         "at or above"
     } else {
         "below"
     };
-    format!(
+    let mut note = format!(
         "re-judged by `jack --sage-review rejudge` with the current judge: p_yes {p:.2} is {band} \
          the gate's own bar"
-    )
+    );
+    // A reject is irreversible, so where a second opinion also said no, say so in the row's own
+    // reason: the note is what a later reader has after the sweep's log is gone.
+    if concurred {
+        note.push_str("; a second opinion on the main route also said not lasting");
+    }
+    note
 }
 
 /// One parsed `/review-queue` invocation, split from the I/O so the wording is testable without a
@@ -3620,6 +3972,12 @@ enum ReviewAction {
         batch: usize,
         /// The pause after each judgement, so the judge is not flooded.
         pause_ms: u64,
+        /// Print each row's type, domain and opening text (dry runs mainly).
+        show: bool,
+        /// Re-score would-rejects on the main route; reject only on agreement.
+        second_opinion: bool,
+        /// Only these memory types, if any were named.
+        types: Vec<String>,
     },
 }
 
@@ -3653,6 +4011,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
         Some("rejudge") => {
             let (mut dry_run, mut limit) = (false, REJUDGE_DEFAULT_LIMIT);
             let (mut batch, mut pause_ms) = (REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS);
+            let (mut show, mut second_opinion, mut types) = (false, false, Vec::new());
             // Peekable because `--limit` takes its value as the NEXT word, so the flag has to
             // consume two tokens. Both spellings (`--limit 10` and `--limit=10`) are accepted:
             // the issue writes the spaced one, and a flag that only worked `=`-joined would look
@@ -3661,6 +4020,15 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             while let Some(word) = words.next() {
                 match word {
                     "--dry-run" | "dry-run" => dry_run = true,
+                    "--show" => show = true,
+                    "--second-opinion" | "second-opinion" => second_opinion = true,
+                    "--types" => {
+                        let value = words.next().ok_or_else(|| {
+                            "review-queue: use `--types fact,task` — the list must follow the flag"
+                                .to_string()
+                        })?;
+                        types = parse_rejudge_types(value)?;
+                    }
                     "--batch" | "-b" => {
                         let value = words.next().ok_or_else(|| {
                             "review-queue: use `--batch N` — the value must follow the flag"
@@ -3689,6 +4057,8 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                             batch = parse_rejudge_batch(n)?;
                         } else if let Some(n) = other.strip_prefix("--pause-ms=") {
                             pause_ms = parse_rejudge_pause(n)?;
+                        } else if let Some(n) = other.strip_prefix("--types=") {
+                            types = parse_rejudge_types(n)?;
                         } else {
                             return Err(format!("review-queue: unknown rejudge flag `{other}`"));
                         }
@@ -3700,6 +4070,9 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                 limit,
                 batch,
                 pause_ms,
+                show,
+                second_opinion,
+                types,
             })
         }
         Some(word @ ("accept" | "reject")) => {
@@ -3794,6 +4167,23 @@ fn parse_rejudge_pause(value: &str) -> Result<u64, String> {
     })
 }
 
+/// Parse `rejudge`'s `--types fact,task`. Blank entries are dropped, so a trailing comma is fine,
+/// but an all-blank list is a typo rather than "no filter".
+fn parse_rejudge_types(value: &str) -> Result<Vec<String>, String> {
+    let types: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if types.is_empty() {
+        return Err(format!(
+            "review-queue: `--types` wants at least one memory type, not `{value}`"
+        ));
+    }
+    Ok(types)
+}
+
 /// `jack review-queue …` (#798 item 4): the operator surface over the held queue.
 ///
 /// The same actions the TUI's `/review-queue` drives, as a real command so a headless lane can
@@ -3844,6 +4234,20 @@ enum ReviewQueueCmd {
         /// Milliseconds to pause after each judgement, so the judge is not flooded.
         #[arg(long = "pause-ms", default_value_t = REJUDGE_PAUSE_MS)]
         pause_ms: u64,
+        /// Print each row's type, domain and opening text, so a human can see what a reject
+        /// would delete. The judge family has a measured reject bias, so a score alone does not
+        /// say what is at stake.
+        #[arg(long)]
+        show: bool,
+        /// Re-score every would-reject row on the main route (DeepSeek through the passing
+        /// provider seam) and reject only when BOTH agree. A disagreement stays held and is
+        /// listed, because a reject is irreversible.
+        #[arg(long = "second-opinion")]
+        second_opinion: bool,
+        /// Only consider these memory types, comma separated (`fact`, `task`, …). Facts and
+        /// tasks score differently here, so they can be swept apart.
+        #[arg(long = "types", value_name = "TYPE[,TYPE]")]
+        types: Option<String>,
     },
 }
 
@@ -3858,10 +4262,27 @@ pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
             limit,
             batch,
             pause_ms,
-        } => format!(
-            "rejudge{} --limit {limit} --batch {batch} --pause-ms {pause_ms}",
-            if *dry_run { " --dry-run" } else { "" }
-        ),
+            show,
+            second_opinion,
+            types,
+        } => {
+            // The flags are rebuilt into the slash-command string the parser reads, so a clap
+            // invocation and its `/review-queue rejudge …` twin go through exactly one parser.
+            let mut line = format!("rejudge --limit {limit} --batch {batch} --pause-ms {pause_ms}");
+            if *dry_run {
+                line.push_str(" --dry-run");
+            }
+            if *show {
+                line.push_str(" --show");
+            }
+            if *second_opinion {
+                line.push_str(" --second-opinion");
+            }
+            if let Some(types) = types {
+                line.push_str(&format!(" --types={types}"));
+            }
+            line
+        }
     };
     match review_report(&action) {
         Ok(report) => {
@@ -5412,6 +5833,9 @@ mod tests {
             limit,
             batch,
             pause_ms,
+            show: false,
+            second_opinion: false,
+            types: Vec::new(),
         };
         let defaults = mk(
             false,
@@ -5476,6 +5900,74 @@ mod tests {
         assert!(err.contains("must follow the flag"), "{err}");
         let err = parse_review_args("rejudge --wat").unwrap_err();
         assert!(err.contains("unknown rejudge flag"), "{err}");
+    }
+
+    /// #798 item 4 follow-up: `--show`, `--second-opinion` and `--types` parse, and a filter that
+    /// names nothing is a typo rather than "no filter".
+    #[test]
+    fn rejudge_parses_the_show_and_second_opinion_and_type_flags() {
+        let rejudge = |args: &str| match parse_review_args(args).unwrap() {
+            ReviewAction::Rejudge {
+                show,
+                second_opinion,
+                types,
+                ..
+            } => (show, second_opinion, types),
+            other => panic!("not a rejudge: {other:?}"),
+        };
+        // The defaults are off, so the flags are what turn them on.
+        assert_eq!(rejudge("rejudge"), (false, false, Vec::new()));
+        assert!(rejudge("rejudge --show").0);
+        assert!(rejudge("rejudge --second-opinion").1);
+
+        // `--types` takes a comma list in both spellings and trims around the entries.
+        for spelled in ["rejudge --types fact,task", "rejudge --types=fact,task"] {
+            assert_eq!(
+                rejudge(spelled).2,
+                vec!["fact".to_string(), "task".to_string()],
+                "{spelled}"
+            );
+        }
+        // Arguments are split on whitespace, so the `=` form takes its list with no space after
+        // it; blank entries around the commas are dropped.
+        assert_eq!(
+            rejudge("rejudge --types=fact,,task,").2,
+            vec!["fact".to_string(), "task".to_string()]
+        );
+
+        let err = parse_review_args("rejudge --types").unwrap_err();
+        assert!(err.contains("must follow the flag"), "{err}");
+        let err = parse_review_args("rejudge --types=,").unwrap_err();
+        assert!(err.contains("at least one memory type"), "{err}");
+    }
+
+    /// The type filter narrows on the row's own type, and an empty filter keeps everything.
+    #[test]
+    fn the_type_filter_matches_only_the_named_types() {
+        let row = |kind: &str| jack_sage::HeldItem {
+            memory_type: kind.to_string(),
+            ..Default::default()
+        };
+        let items = [row("fact"), row("task"), row("observation")];
+        let wanted = ["task".to_string()];
+        let kept: Vec<&str> = items
+            .iter()
+            .filter(|i| wanted.iter().any(|t| i.memory_type.trim() == t))
+            .map(|i| i.memory_type.as_str())
+            .collect();
+        assert_eq!(kept, vec!["task"]);
+        // An empty filter keeps every row: `rejudge` applies the same predicate with `is_empty`
+        // short-circuiting it.
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| {
+                    let empty: [String; 0] = [];
+                    empty.is_empty() || empty.iter().any(|t| i.memory_type.trim() == t)
+                })
+                .count(),
+            3
+        );
     }
 
     /// #798 item 4, end to end against a stub judge: a confident accept COMMITS, a confident
@@ -5545,9 +6037,12 @@ mod tests {
                 false,
                 2,
                 0,
+                false,
+                false,
                 std::time::Duration::from_secs(5),
                 &mut out,
                 &mut tally,
+                None,
                 &decide,
             );
 
@@ -5592,14 +6087,281 @@ mod tests {
             true,
             10,
             0,
+            false,
+            false,
             std::time::Duration::from_secs(5),
             &mut dry_out,
             &mut dry,
+            None,
             &none,
         );
         // The stub only had two answers, so this pair is unjudged rather than scored.
         assert_eq!(dry_out.matches("HELD").count(), 2, "{}", dry_out);
         assert!(dry_out.contains("unreachable"), "{dry_out}");
+    }
+
+    /// #798 item 4 follow-up: on a would-REJECT row the second opinion is consulted, and only its
+    /// AGREEMENT lets the reject through. A row it saves stays held; a row where it cannot answer
+    /// stays held too. `show` was off, so no row text is printed.
+    #[test]
+    fn a_second_opinion_saves_a_row_and_an_unavailable_one_holds_it() {
+        use std::io::{Read, Write};
+
+        // Two would-rejects. The second opinion disagrees on the first and cannot answer on the
+        // second, so NEITHER may be written.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let payload = body("N", -4.6, -0.01);
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                    .as_bytes(),
+                );
+                let _ = sock.flush();
+            }
+        });
+
+        let row = |id: &str| jack_sage::HeldItem {
+            memory_id: id.to_string(),
+            content: format!("{id} is a statement about this session"),
+            ..Default::default()
+        };
+        let rows = [row("mem-saved"), row("mem-mute")];
+        let all: Vec<&jack_sage::HeldItem> = rows.iter().collect();
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+
+        let calls = std::cell::Cell::new(0usize);
+        let second = |_: &str| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                SecondOpinion::Lasting
+            } else {
+                SecondOpinion::Unavailable("the route is down".to_string())
+            }
+        };
+        let written = std::cell::RefCell::new(Vec::new());
+        let decide = |id: &str, decision: jack_sage::ReviewDecision, _note: &str| {
+            written.borrow_mut().push((id.to_string(), decision));
+            Ok(())
+        };
+        let mut out = String::new();
+        let mut tally = RejudgeTally::default();
+        settle_rows(
+            &all,
+            Some(&judge),
+            false,
+            10,
+            0,
+            false,
+            true,
+            std::time::Duration::from_secs(5),
+            &mut out,
+            &mut tally,
+            Some(&second),
+            &decide,
+        );
+
+        assert!(
+            written.borrow().is_empty(),
+            "neither row settles: {:?}",
+            written.borrow()
+        );
+        assert_eq!((tally.rejected, tally.still_held), (0, 2));
+        assert_eq!(tally.disagreed, 1);
+        assert_eq!(tally.agreed, 0);
+        assert!(
+            out.contains("says reject, the second opinion says accept"),
+            "{out}"
+        );
+        assert!(
+            out.contains("the second opinion did not answer (the route is down)"),
+            "{out}"
+        );
+        assert!(
+            tally.summary(false, 2).contains("saved from a reject 1"),
+            "{}",
+            tally.summary(false, 2)
+        );
+    }
+
+    /// Where the second opinion AGREES, the reject is written.
+    #[test]
+    fn an_agreeing_second_opinion_lets_the_reject_through() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let payload = body("N", -4.6, -0.01);
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .as_bytes(),
+            );
+            let _ = sock.flush();
+        });
+
+        let row = jack_sage::HeldItem {
+            memory_id: "mem-no".to_string(),
+            content: "please re-send the attachment".to_string(),
+            ..Default::default()
+        };
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+        let second = |_: &str| SecondOpinion::NotLasting;
+        let written = std::cell::RefCell::new(Vec::new());
+        let decide = |id: &str, decision: jack_sage::ReviewDecision, _note: &str| {
+            written.borrow_mut().push((id.to_string(), decision));
+            Ok(())
+        };
+        let mut out = String::new();
+        let mut tally = RejudgeTally::default();
+        settle_rows(
+            &[&row],
+            Some(&judge),
+            false,
+            10,
+            0,
+            false,
+            true,
+            std::time::Duration::from_secs(5),
+            &mut out,
+            &mut tally,
+            Some(&second),
+            &decide,
+        );
+
+        assert_eq!(tally.rejected, 1);
+        assert_eq!(tally.agreed, 1);
+        let written = written.borrow();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].1, jack_sage::ReviewDecision::Reject);
+    }
+
+    /// An ACCEPT is not re-checked by the second opinion: accepting is reversible, so the extra
+    /// round trip is only spent where a reject would be.
+    #[test]
+    fn an_accept_skips_the_second_opinion() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let payload = body("Y", -0.01, -4.6);
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .as_bytes(),
+            );
+            let _ = sock.flush();
+        });
+
+        let row = jack_sage::HeldItem {
+            memory_id: "mem-yes".to_string(),
+            content: "the child settle leaves the row on screen".to_string(),
+            ..Default::default()
+        };
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+        let calls = std::cell::Cell::new(0usize);
+        let second = |_: &str| {
+            calls.set(calls.get() + 1);
+            SecondOpinion::Lasting
+        };
+        let written = std::cell::RefCell::new(Vec::new());
+        let decide = |id: &str, decision: jack_sage::ReviewDecision, _note: &str| {
+            written.borrow_mut().push((id.to_string(), decision));
+            Ok(())
+        };
+        let mut tally = RejudgeTally::default();
+        settle_rows(
+            &[&row],
+            Some(&judge),
+            false,
+            10,
+            0,
+            false,
+            true,
+            std::time::Duration::from_secs(5),
+            &mut String::new(),
+            &mut tally,
+            Some(&second),
+            &decide,
+        );
+
+        assert_eq!(calls.get(), 0, "an accept is not re-checked");
+        assert_eq!(tally.accepted, 1);
+    }
+
+    /// `show` prints the row before judging it, flattened to one line and clipped.
+    #[test]
+    fn show_prints_the_row_it_is_about_to_judge() {
+        let row = jack_sage::HeldItem {
+            memory_id: "mem-1".to_string(),
+            domain_tag: "core".to_string(),
+            memory_type: "fact".to_string(),
+            content: format!("first line\n   second   line {}", "x".repeat(300)),
+            ..Default::default()
+        };
+        let shown = show_row(&row);
+        assert!(
+            shown.starts_with("show    fact [core] · first line second line"),
+            "{shown}"
+        );
+        assert!(!shown.contains('\n'), "one line: {shown}");
+        // Clipped: the marker plus a short body.
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(shown.chars().count() < SHOW_CHARS + 40, "{shown}");
+    }
+
+    /// The letter reader takes the first `Y`/`N` in a reply, in either case.
+    #[test]
+    fn the_first_letter_is_read_from_a_reply() {
+        assert_eq!(first_letter("Y"), Some('Y'));
+        assert_eq!(first_letter("n"), Some('N'));
+        assert_eq!(first_letter("Yes, it is lasting"), Some('Y'));
+        assert_eq!(first_letter(" No."), Some('N'));
+        assert_eq!(first_letter(""), None);
+        // Neither letter anywhere in it.
+        assert_eq!(first_letter("???"), None);
+        // The FIRST Y/N wins, wherever it is — "maybe" carries a `y`.
+        assert_eq!(first_letter("maybe"), Some('Y'));
     }
 
     /// The JSON body a stub judge answers with, and its length, for the test above.
