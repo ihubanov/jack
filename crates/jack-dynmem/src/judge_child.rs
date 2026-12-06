@@ -74,6 +74,18 @@ pub const STDERR_TAIL_LINES: usize = 5;
 /// boundary and marked with an ellipsis so the record stays one bounded line.
 pub const STDERR_LINE_CAP: usize = 400;
 
+/// How many times the death diagnostic re-reads the stderr ring waiting for it to settle, and how
+/// long it waits between reads (#815).
+///
+/// The stderr reader is its own thread, so a child that exited microseconds ago usually has not
+/// been drained yet; reading once recorded `stderr=(none)` for a child that had screamed forty
+/// lines. Ten polls at a millisecond apiece stop at two consecutive equal readings — a normal child
+/// settles in one or two, and even a wedged reader costs only 10 ms inside the gate.
+pub const DEATH_DRAIN_POLLS: usize = 10;
+
+/// How long each of those re-reads waits before looking again (#815).
+pub const DEATH_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// The provision manifest's **release lock** (#224).
 ///
 /// Provisioning resolves the latest child release into `ref`; when it could not reach the release
@@ -1495,6 +1507,28 @@ fn death_diagnostic(child: &mut Child, tail: &Mutex<VecDeque<String>>) -> String
         Ok(None) => "still-running".to_string(),
         Err(err) => format!("status-unavailable ({err})"),
     };
+    // The reader is a separate thread, so a child that has just exited has usually not had its
+    // stderr drained into the ring yet — reading straight away records `stderr=(none)` for a child
+    // that screamed forty lines. Only a child that has STOPPED can be drained to a fixpoint (its
+    // pipe is at EOF); a still-running one is read as it is. Bounded, because this runs inside the
+    // gate and a wedged reader must not hold a verdict.
+    if child.try_wait().ok().flatten().is_some() {
+        let mut settled = 0;
+        let mut previous = usize::MAX;
+        for _ in 0..DEATH_DRAIN_POLLS {
+            let len = tail.lock().map(|ring| ring.len()).unwrap_or(0);
+            if len == previous {
+                settled += 1;
+                if settled == 2 {
+                    break;
+                }
+            } else {
+                settled = 0;
+                previous = len;
+            }
+            std::thread::sleep(DEATH_DRAIN_POLL);
+        }
+    }
     let lines: Vec<String> = tail
         .lock()
         .map(|ring| {

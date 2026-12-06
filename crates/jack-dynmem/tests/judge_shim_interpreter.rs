@@ -123,7 +123,10 @@ fn an_unrunnable_bundled_interpreter_falls_through_to_the_host() {
     write_exec(&prefix.bundled(), "#!/bin/sh\nexit 3\n");
 
     let (code, recorded) = prefix.run();
-    assert_eq!(code, 0, "the host interpreter answered, so the shim must exit 0");
+    assert_eq!(
+        code, 0,
+        "the host interpreter answered, so the shim must exit 0"
+    );
     assert!(
         recorded.contains("hunch.pyz"),
         "the host interpreter must receive the zipapp as its argument, got {recorded:?}"
@@ -168,7 +171,11 @@ fn no_runnable_interpreter_fails_loudly() {
         .env("PATH", empty.display().to_string())
         .output()
         .expect("run the shim");
-    assert_eq!(out.status.code(), Some(127), "127 is the shim's own refusal code");
+    assert_eq!(
+        out.status.code(),
+        Some(127),
+        "127 is the shim's own refusal code"
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("no interpreter"),
         "the refusal names its cause on stderr"
