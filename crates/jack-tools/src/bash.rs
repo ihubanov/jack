@@ -1561,6 +1561,9 @@ fn spawn_background(
     _cwd: &Path,
     _shell: &str,
     _scratch_tmpdir: Option<&Path>,
+    // #827: accepted so the CALL is the same shape as the unix one; unused, since the refusal
+    // here is the platform itself rather than a toolchain.
+    _shim_path: Option<&Path>,
     _spec: Option<&SandboxSpec>,
     _background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
