@@ -4287,13 +4287,22 @@ pub async fn run_interactive(
                                         ("cancel", id) => {
                                             match schedule_store::remove(&config_home, id) {
                                                 Ok(removed) => {
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: format!(
+                                                    // #821 made an absent id a success too, so
+                                                    // the notice says which of the two it was.
+                                                    let said = match &removed.schedule {
+                                                        Some(row) => format!(
                                                             "cancelled {} — was: {}",
                                                             removed.id,
-                                                            removed.prompt.trim()
+                                                            row.prompt.trim()
                                                         ),
+                                                        None => format!(
+                                                            "{} was already gone",
+                                                            removed.id
+                                                        ),
+                                                    };
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message: said,
                                                     })
                                                     .await;
                                                 }
