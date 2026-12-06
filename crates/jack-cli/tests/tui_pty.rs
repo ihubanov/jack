@@ -18884,15 +18884,19 @@ fn gate151_the_spinner_is_a_fixed_width_breath_beside_the_verb() {
     sess.quit();
 }
 
-/// Is `row` the `irc` status bar? It leads with the `[hh:mm]` clock field, which has top priority
-/// and so survives every shed.
+/// Is `row` the `irc` bar carrying a CUT status — the one row this gate must catch?
 ///
-/// The transcript note quoting a failure ("[error] provider: model call failed: …") also leads with
-/// a bracketed word, so a bare leading `[` picks the wrong row at 80 cols; a five-cell clock cannot.
-/// `[zoe(+` is no better — at 60 cols the fields shed down to the clock and the nick is gone (#771
-/// sheds whole fields, and the nick goes before the status gets its floor).
-fn is_bar_row(row: &str) -> bool {
-    let rest = row.trim_start();
+/// Two things are required, and both used to be narrower anchors that are width-dependent:
+///   * it leads with the `[hh:mm]` clock field, which has top priority and so survives every shed.
+///     The transcript note quoting the same failure ("[error] provider: model call failed: …")
+///     leads with a bracketed word too, so a bare `[` would pick the wrong row — a five-cell clock
+///     cannot match it. `[zoe(+` is no better: at 60 cols the fields shed down to the clock and the
+///     nick is gone (#771 sheds whole fields, and the nick goes before the status gets its floor).
+///   * it ends in the `…` the fit puts on the status's last visible cell. The words cannot serve:
+///     at 60 cols the status is cut to about eleven cells with the fields up, so `model call
+///     failed` never appears and a search for it waits out the whole deadline.
+fn is_cut_bar_row(row: &str) -> bool {
+    let rest = row.trim_start().trim_end();
     let bytes = rest.as_bytes();
     rest.starts_with('[')
         && bytes.len() > 5
@@ -18901,6 +18905,7 @@ fn is_bar_row(row: &str) -> bool {
         && bytes[3] == b':'
         && bytes[4].is_ascii_digit()
         && bytes[5].is_ascii_digit()
+        && rest.ends_with('\u{2026}')
 }
 
 /// GATE 148 (#771) — the `irc` bar never draws past the frame; the identity fields survive.
@@ -18953,23 +18958,23 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         // opposite way at 80 cols: it read the bar AFTER the status was replaced and asserted on an
         // empty row the product had drawn correctly a frame earlier.
         //
-        // The row must lead with the clock field `[` as well as hold the words, which is what
-        // separates the bar from the transcript note quoting the same message at any width — at 60
-        // cols the fields shed down to the clock and the nick, so `[zoe(+` is NOT a safe anchor.
+        // Both anchors the first versions used were width-dependent and so wrong:
+        //   * the words `model call failed` do not fit at 60 cols — the status is cut to what is
+        //     left after the fields, about eleven cells, so a search for them waits forever;
+        //   * `[zoe(+` does not fit either, because the fields shed down to the clock and the nick.
+        // What holds at both widths is the SHAPE the fix promises: a bar row — clock-led, so the
+        // transcript note quoting the same text cannot match — finished by the cut mark.
         let deadline = Instant::now() + Duration::from_secs(PTY_DEADLINE_SECS);
         let mut rows = vec![String::new()];
         loop {
             let grid = sess.grid_rows();
-            if grid
-                .iter()
-                .any(|r| is_bar_row(r) && r.contains("model call failed"))
-            {
+            if grid.iter().any(|r| is_cut_bar_row(r)) {
                 rows = grid;
                 break;
             }
             if Instant::now() >= deadline {
                 panic!(
-                    "no bar row ever carried the failure status at {cols} cols:\n{}",
+                    "no bar row ever carried the CUT failure status at {cols} cols:\n{}",
                     sess.grid_text()
                 );
             }
@@ -18988,7 +18993,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         // (2) The bar itself: the fields that identify and date the session survive the cut.
         let bar = rows
             .iter()
-            .find(|r| is_bar_row(r) && r.contains("model call failed"))
+            .find(|r| is_cut_bar_row(r))
             .unwrap_or_else(|| {
                 panic!(
                     "the irc bar is not on screen at {cols} cols:\n{}",
