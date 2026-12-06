@@ -1814,9 +1814,11 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
         .try_clone()
         .map_err(|err| format!("cannot open the watch log twice: {err}"))?;
     let mut command_builder = Command::new(crate::bash::profile_shell());
+    // #709: re-assert the scratch temp dir after the shell's startup files have run, or a runner
+    // whose rc exports `TMPDIR` hands the watch command the operator's home instead.
     command_builder
         .arg("-c")
-        .arg(&watch.target)
+        .arg(format!("{}; {}", crate::bash::tmpdir_reassert(), watch.target))
         .current_dir(&spec.ctx.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))

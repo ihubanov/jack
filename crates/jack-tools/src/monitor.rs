@@ -473,9 +473,11 @@ impl Tool for MonitorTool {
         // the same context fields, so a monitor cannot widen what the session allows.
         let spec = self.confinement.then(|| crate::bash::sandbox_spec(ctx));
         let mut command_builder = Command::new(&self.shell);
+        // #709: re-assert the scratch temp dir after the shell's startup files have run, or a
+        // runner whose rc exports `TMPDIR` hands the script the operator's home instead.
         command_builder
             .arg("-c")
-            .arg(&command)
+            .arg(format!("{}; {}", crate::bash::tmpdir_reassert(), command))
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
