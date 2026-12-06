@@ -219,6 +219,7 @@ nothing", the opposite of what happened.
 | `smoke.py` | the activation gate; 2-3 trials per arm, fails on an inert or leaking arm |
 | `harbor_smoke.py` | the same gate one layer down: 2 trials per arm THROUGH harbor, from the prefix |
 | `analysis.py` | per-arm per-task counts, repeats aggregated, seeded paired CI |
+| `fixtures/ab815/` | clean-room job dirs + expected readings that pin the AB scorer |
 | `gate.sh` | CI: proves all of the above still works, with no binary, prefix or model |
 | `../jobs/` | where `render_jobs.py` writes the yamls (generated, not committed) |
 
@@ -323,6 +324,69 @@ queue, and if the ON arm comes back inert, the adapter is the first place to loo
 - **Unmeasured is never zero.** Everywhere: an absent counter block, an absent
   `reasoning_directives` field on a trial with no `result` frame, a trial with no `result.json`,
   a rate over zero valid trials.
+
+## The A/B scorer, and the fixtures that pin it
+
+`analysis.py`'s AB mode scores two harbor job dirs — arm R and arm J — in one command and prints,
+per task, a binary pass and a second number from `verifier/ctrf.json`. Both reductions, the seeded
+paired interval and every exclusion are computed by that mode; the rules below are what it encodes
+and what `fixtures/ab815/` exists to hold still.
+
+**The test fraction is secondary, and stays out of the pass rate.** The pass rate is the verdict:
+`reward_valid` plus the verifier's reward, reduced over valid repeats. The test fraction — the share
+of `results.tests[]` whose `status` is `passed` — is the resolution under that verdict, and it is
+reported on its own line rather than averaged into the pass. Folding it in would let a task that
+went 9/10 on the tests and still lost the reward read as almost a pass, and it would make the
+primary metric change scale whenever a task's test count changed. It is the number that says
+"closer" when the verdict says "no", and nothing more.
+
+**An invalid trial leaves BOTH metrics AND the pairs.** A trial is invalid on any of four reasons,
+and they are counted per arm, by reason, so the exclusion is auditable rather than a number:
+
+| reason | the trial's own evidence |
+| --- | --- |
+| `reward_valid_false` | `result.json` says `reward_valid: false` |
+| `no_reward` | no `verifier_result.rewards.reward` |
+| `listed_invalid` | its dir name is in `INVALID-<arm>.txt` |
+| `judge_unavailable` | `agent/jack-debug.log` has `STARTUP SMOKE FAILED`, or a judge block with zero verdicts |
+
+`judge_unavailable` is the `#815` signature: a judge that never answered scores the arm on a
+verifier alone and looks like a treatment effect if left in. The rule is `judge_health`'s (the
+module the adapter's own gate uses), not a second reading of the sink, so the two cannot disagree
+about what a dead judge is. Two neighbouring states are deliberately NOT invalid, because blaming
+them would charge an arm for the operator's configuration: a judge left deliberately OFF writes no
+judge line at all, and a trial with no debug sink cannot be judged on the rule and is counted as
+`unjudgeable` instead. Both counts are printed beside the invalid ones.
+
+An invalid trial is dropped from its arm's rate, from the test fraction, and from the pair — a pair
+only keeps tasks measured on both sides, so an invalid repeat drops the whole task for both arms.
+
+`INVALID-<arm>.txt` sits in the job dir, one trial-dir name per line, `#` comments allowed. It is
+written by hand after reading the run; the other three reasons are read from the trial itself.
+
+**Load is flagged, never excluded.** `LOAD-WINDOWS.txt` (passed with `--load-windows`) carries the
+other work on a shared host as `2026-12-05T22:51Z START` / `2026-12-05T22:53Z STOP` pairs. A trial
+whose agent window overlaps any interval is FLAGGED and stays in the numbers — a build beside a
+trial is a reason to look, not a reason to drop. Trials with no agent window are counted as
+`unflaggable` rather than assumed clean.
+
+**An absent test file is unreported, never zero.** `tests: []`, a missing `ctrf.json`, or a trial
+with no `verifier/` at all leaves the fraction `unreported`; the test mean is over the trials that
+actually reported, and that count is printed beside it so it can never be read against the wrong
+denominator. A zero would claim "every test failed", which is exactly what a missing file does not
+say.
+
+`fixtures/ab815/` is the clean room: tiny synthetic job dirs, no benchmark data, one case per rule,
+each rule exercised in BOTH arms. `EXPECTED.md` records the expected reading per case, says next to
+each number whether it is counted or excluded, and derives the arm means by hand — so the values
+are calculated, not copied off a run. `run.sh` greps those expectations out of the doc itself and
+fails on any drift; `gate.sh` runs it, then corrupts one value in a temporary copy and requires it
+to go red, because a fixture runner that can only pass is decoration.
+
+**What the fixtures do not claim.** They say the scorer's arithmetic is the arithmetic the doc
+derives. They do not say either arm helps, do not cover harbor's own collection, and are not a
+substitute for a green `harbor_smoke.py` on the bench host — the trials are hand-written to
+harbor's shape, not produced by it.
 
 ## What this directory does not do
 

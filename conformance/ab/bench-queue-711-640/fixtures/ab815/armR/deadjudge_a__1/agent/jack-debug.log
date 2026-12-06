@@ -1,0 +1,2 @@
+2026-12-05T23:10:00.000Z [DEBUG] [#1] [hunch] STARTUP SMOKE FAILED: judge UNAVAILABLE -- no calibrated answer
+2026-12-05T23:10:00.000Z [DEBUG] [#2] tool-call name=Bash call_id=c1 outcome=ok duration_ms=60000 agent=main x
