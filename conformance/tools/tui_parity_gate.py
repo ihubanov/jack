@@ -2141,11 +2141,42 @@ _LAYER_CALL = re.compile(r"^\s*»\s+")
 _LAYER_TAIL = re.compile(r"[✔✘]\s*\w+.*·\s*\d+\s+lines?\b")
 _TRUNC_RE = re.compile(r"… \+\d+ chars?\s*$")
 
+# The THIRD shape: the `toxic` DEFAULT theme's server-notice tool row, `-:- jack reads: <path>`
+# with the verdict as a bracketed tag (`crates/jack-tui/src/irc.rs:118`, painted at
+# `crates/jack-tui/src/tui.rs:4745`). It is not a variant of the two above: it has no `»` lead and
+# no parenthesis envelope, so before this the rule found NO call row on a default-theme grid and
+# red on a perfectly correct capture ("no tool-call row (● or » Read)"). That is the same
+# printed-shape-with-a-green-job failure the block comment above is about, so the arm is a third
+# measured shape rather than a loose glyph test.
+#
+# MEASURED, not invented: `capture-u6` of CI pipeline 47601481143, job `tui-parity` — the grid the
+# rule red on — carries exactly
+#     [00:00] -:- jack reads: /tmp/tui-parity-fixture/long-tool-result.json   [ok 0.0s]
+# `toxic` became the default in #795 (`theme.rs:256`), which is why an unpinned chain records it.
+# The verb is a separate, inflected word (`reads`/`runs`/`edits`) chosen by
+# `crate::irc::tool_verb`, so the tool is matched by mapping name → verb exactly as the renderer
+# does; a substring test would miss `Bash`→`runs`, `WebFetch`→`fetches` and `Task`→`dispatches`,
+# while a prefix test alone would accept `Read` on a `reads` row from any other tool.
+_TOXIC_CALL = re.compile(r"^(?:\[\d\d:\d\d\]\s+)?-:-\s+jack\s+\w+:")
+_TOXIC_TAIL = re.compile(r"\[(?:ok|err|denied)\b[^\]]*\]\s*$")
+_TOOL_VERBS = {
+    "bash": "runs", "read": "reads", "write": "writes", "edit": "edits", "grep": "greps",
+    "glob": "globs", "webfetch": "fetches", "websearch": "searches", "task": "dispatches",
+}
+
+
+def _is_toxic_call_of(row, tool):
+    """True when `row` is a `-:-` call row for `tool` — the verb is the tool's own (§`_TOOL_VERBS`)."""
+    verb = _TOOL_VERBS.get(tool.lower(), "runs")
+    return bool(_TOXIC_CALL.match(row)) and f"{verb}:" in row.split("-:-", 1)[-1]
+
 
 def _is_call_row(row, tool):
     if "●" in row and tool in row:
         return True
-    return bool(_LAYER_CALL.match(row)) and tool.lower() in row.lower()
+    if _LAYER_CALL.match(row) and tool.lower() in row.lower():
+        return True
+    return _is_toxic_call_of(row, tool)
 
 
 def check_tool_block(raw_rows, tool="Read", require_truncation=True):
@@ -2155,13 +2186,19 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
     asserted three ways, each of which the pre-fold renderer failed: the lead-in carries payload,
     every continuation row is indented, and a long result ends in a truncation marker. For the
     layer shape the result is collapsed into the call row, so the arm asserts that tail and that
-    no long payload is painted flush-left beneath the call.
+    no long payload is painted flush-left beneath the call. The toxic default's `-:-` row is the
+    same COLLAPSED posture in its own spelling, so it is judged by the same two assertions with
+    the verdict in a bracket tag; see [`_TOXIC_CALL`].
     """
     calls = [i for i, r in enumerate(raw_rows) if _is_call_row(r, tool)]
     if not calls:
-        return False, f"no tool-call row (● or » {tool}) in the RAW grid"
+        return False, (f"no tool-call row (●, » or -:- {tool}) in the RAW grid")
     call = calls[0]
-    if _LAYER_CALL.match(raw_rows[call]) and "●" not in raw_rows[call]:
+    toxic = bool(_TOXIC_CALL.match(raw_rows[call]))
+    if toxic and not _TOXIC_TAIL.search(raw_rows[call]):
+        return False, "the -:- call row carries no verdict tag ([ok …]): " \
+            + repr(raw_rows[call][:64])
+    if not toxic and _LAYER_CALL.match(raw_rows[call]) and "●" not in raw_rows[call]:
         if not _LAYER_TAIL.search(raw_rows[call]):
             return False, "the » call row carries no result tail (✔/✘ … · N lines): " \
                 + repr(raw_rows[call][:64])
@@ -2173,6 +2210,19 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
         for r in block:
             if r.lstrip().startswith(("{", '"')):
                 return False, "a layer call paints its result flush-left beneath the call: " \
+                    + repr(r[:24])
+        return True, ""
+    if toxic:
+        # The verdict is on the row, so the result is collapsed exactly as the layer shape's is:
+        # assert no payload was painted under it. Unlike the layer arm the block is bounded by the
+        # first blank AND by the next `-:-`/speaker row, because the measured `-:-` grid puts the
+        # reply layer directly under the call with no blank between (rows 30-31 of the
+        # 47601481143 artifact), so a bare blank-row bound would swallow the reply.
+        for r in raw_rows[call + 1:]:
+            if not r.strip() or _TOXIC_CALL.match(r) or r.startswith("["):
+                break
+            if r.lstrip().startswith(("{", '"')):
+                return False, "a -:- call paints its result flush-left beneath the call: " \
                     + repr(r[:24])
         return True, ""
     leads = [i for i, r in enumerate(raw_rows) if i > call and _lead_of(r)]
@@ -2223,7 +2273,7 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
 # No row COUNT is asserted: the body is `card_body`'s lines and each folds to
 # ceil(min(len, ROW_SHOW)/ROW_WRAP) rows, so the count moves with the fixture while the shape does
 # not. Row counts are the brittle thing to pin here, not the indentation.
-_FOLD_CALL = re.compile(r"^\s*[»▶]\s+")
+_FOLD_CALL = re.compile(r"^\s*[»▶]\s+|^(?:\[\d\d:\d\d\]\s+)?-:-\s")
 _FOLD_CONT = "     "          # TOOL_RESULT_CONT: five spaces, payload at column 5
 
 
@@ -2234,11 +2284,21 @@ def check_folded_block(raw_rows, tool="Read"):
     long logical row must carry a truncation marker. See the block comment above for why this
     cannot be folded into `check_tool_block`.
     """
-    calls = [i for i, r in enumerate(raw_rows) if _FOLD_CALL.match(r) and tool.lower() in r.lower()]
+    calls = [i for i, r in enumerate(raw_rows)
+             if _FOLD_CALL.match(r) and (tool.lower() in r.lower()
+                                         or _is_toxic_call_of(r, tool))]
     if not calls:
-        return False, f"no call row (» or ▶ {tool}) in the RAW grid"
+        return False, f"no call row (», ▶ or -:- {tool}) in the RAW grid"
     call = calls[0]
-    if not _LAYER_TAIL.search(raw_rows[call]):
+    # The verdict is a `✔/✘ … · N lines` tail on the `»` shapes and a `[ok …]`/`[err …]` tag on the
+    # toxic default's `-:-` row (`tui.rs:4745`). Both are asserted: on the toxic row the tag is the
+    # ONLY result cell, so a capture that lost it has lost the outcome and must not pass on the
+    # body alone.
+    if _TOXIC_CALL.match(raw_rows[call]):
+        if not _TOXIC_TAIL.search(raw_rows[call]):
+            return False, "the -:- call row carries no verdict tag ([ok …]): " \
+                + repr(raw_rows[call][:64])
+    elif not _LAYER_TAIL.search(raw_rows[call]):
         return False, "the call row carries no result tail (✔/✘ … · N lines): " \
             + repr(raw_rows[call][:64])
     leads = [i for i, r in enumerate(raw_rows) if i > call and _lead_of(r)]
@@ -4711,6 +4771,65 @@ def self_test():
             ok("a » call row with no result tail is rejected on its own")
         else:
             bad("a » call row without a · N lines tail must be rejected")
+        # The #795 toxic DEFAULT shape, sampled verbatim from the raw grid of CI pipeline
+        # 47601481143 job tui-parity (rows 30-32 of the `capture-u6` submit sidecar) — the exact
+        # grid the rule red on with "no tool-call row". `toxic` is the default since #795, so this
+        # is the shape most captures will actually carry; the arm exists so the third known shape
+        # cannot be dropped again without a red self-test.
+        toxic_rows = [
+            "[00:00] <sniffski> read the long tool result fixture",
+            "[00:00] -:- jack reads: /tmp/tui-parity-fixture/long-tool-result.json   [ok 0.0s]",
+            "[00:00] <jack>",
+            "               PARITYOK",
+            "",
+        ]
+        toxic_ok, why_toxic = check_tool_block(toxic_rows)
+        if toxic_ok:
+            ok("the tool-block rule ACCEPTS the measured -:- default-theme grid")
+        else:
+            bad(f"the -:- grid must pass the tool-block rule: {why_toxic}")
+        # Planted negatives, one per thing the -:- arm asserts: the verdict tag, and a payload that
+        # floods the pane, so widening to a new lead never means accepting a dump or a tagless row.
+        if not check_tool_block([
+            toxic_rows[0],
+            "[00:00] -:- jack reads: /tmp/tui-parity-fixture/long-tool-result.json",
+            toxic_rows[2], "", ])[0]:
+            ok("a -:- call row with no verdict tag is rejected on its own")
+        else:
+            bad("a -:- call row without an [ok …] tag must be rejected")
+        if not check_tool_block([
+            toxic_rows[0],
+            "[00:00] -:- jack runs: cargo test   [ok 0.4s]",
+            '{"matches":["crates/jack-tui/src/tool_render.rs:1:0"]',
+            "", ], tool="Bash")[0]:
+            ok("a -:- call painting its payload flush-left is rejected")
+        else:
+            bad("a -:- call must not pass while its payload floods the grid")
+        # The toxic FOLD side: the same block expanded hangs at column 5, so the fold rule must
+        # accept it and must still reject the collapsed grid it just passed the block rule on.
+        toxic_folded = [
+            toxic_rows[0],
+            "[00:00] -:- jack reads: /tmp/tui-parity-fixture/long-tool-result.json   [ok 0.0s]",
+            '  ↳  {"matches":["crates/jack-tui/src/tool_render.rs:1:0","crates/jack-tui/src/tool_',
+            '     render.rs:2:0","crates/jack-tui/src/tool_render.rs:3:0"] … +825 chars',
+            toxic_rows[2], toxic_rows[3], "",
+        ]
+        try:
+            rc, why = check_folded_block(toxic_folded)
+            if rc:
+                ok("the fold rule ACCEPTS the measured -:- expanded block")
+            else:
+                bad(f"the -:- expanded block must pass the fold rule: {why}")
+            if not check_folded_block(toxic_rows)[0]:
+                ok("the fold rule REJECTS the -:- collapsed grid")
+            else:
+                bad("a COLLAPSED -:- grid passed the fold rule — the rule is blind")
+            if not check_folded_block(toxic_folded[:2] + [toxic_rows[2], toxic_rows[3], ""])[0]:
+                ok("the fold rule rejects a -:- row carrying no verdict tag")
+            else:
+                bad("a -:- fold row with no [ok …] tag must be rejected")
+        except NameError:
+            bad("check_folded_block is not defined")
         # The U6 FOLD rule. The REJECT arm is measured: these rows are the committed collapsed grid
         # from `capture-160x40-u6/002-main-g3caea861/submit.raw.txt` (rows 29-31), i.e. a capture
         # that never expanded. The ACCEPT arm is DERIVED from the renderer's own constants
