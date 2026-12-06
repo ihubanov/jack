@@ -700,6 +700,14 @@ struct Cli {
     #[arg(long = "fire-schedules", hide = true)]
     fire_schedules: bool,
 
+    // #820: the session an off-terminal run acts AS. Drives both halves of the cross-session gate —
+    // `--invoke-tool Schedule` arms rows for this session, and `--fire-schedules` fires only this
+    // session's rows — so two runs with different values in one cwd can prove the isolation without
+    // a terminal. Absent keeps the identity-free pre-#820 behaviour.
+    /// The session to arm and fire schedules as.
+    #[arg(long = "schedule-owner", value_name = "session-id", hide = true)]
+    schedule_owner: Option<String>,
+
     // Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print the
     // classified outcome. Empty and broken are distinct (empty prints the "no memories matched"
     // line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden — not part of
@@ -2173,6 +2181,7 @@ async fn run(cli: Cli) -> ExitCode {
             &cli.add_dir,
             &cli.plugin_dir,
             cli.invoke_tool_commit,
+            cli.schedule_owner.as_deref(),
         )
         .await;
     }
@@ -2183,12 +2192,22 @@ async fn run(cli: Cli) -> ExitCode {
 
     // #626: one idle-tick pass, printing what came due — the off-terminal half of the gate. Exit 0
     // whether or not anything fired (an idle pass is not a failure); only a store fault is 1.
+    // #820: `--schedule-owner` narrows the pass to that session's rows; the rows it holds back are
+    // printed too, so the gate can assert what a non-owner sees.
     if cli.fire_schedules {
         let home = config_home();
-        return match jack_tools::schedule_store::fire(&home, jack_tools::schedule_store::now_ms()) {
+        let owner = cli.schedule_owner.as_deref();
+        return match jack_tools::schedule_store::fire_owned(
+            &home,
+            jack_tools::schedule_store::now_ms(),
+            owner,
+        ) {
             Ok(fired) => {
                 for due in &fired.due {
                     println!("{}", due.text);
+                }
+                for held in &fired.held {
+                    println!("-!- schedule {} held for another session", held.id);
                 }
                 ExitCode::SUCCESS
             }
@@ -2782,6 +2801,7 @@ async fn invoke_tool(
     add_dir: &[PathBuf],
     plugin_dirs: &[PathBuf],
     commit: bool,
+    schedule_owner: Option<&str>,
 ) -> ExitCode {
     let input: Value = match input_json {
         None => json!({}),
@@ -2821,7 +2841,18 @@ async fn invoke_tool(
     }
     // #626: the shipped `Schedule` register (a live launch and the dump both do it), so
     // `--invoke-tool Schedule` drives the real tool and its durable store rather than a copy.
-    set.register(Arc::new(jack_tools::ScheduleTool::new()));
+    // #820: armed for `--schedule-owner` when one was named, so the cross-session gate can arm a
+    // row for one session and watch another refuse it.
+    let schedule = match schedule_owner {
+        Some(session) => jack_tools::ScheduleTool::new().with_owner(
+            session.to_string(),
+            std::env::current_dir()
+                .map(|cwd| cwd.display().to_string())
+                .unwrap_or_default(),
+        ),
+        None => jack_tools::ScheduleTool::new(),
+    };
+    set.register(Arc::new(schedule));
     // #314: the self-map tool, the same register every live launch and both dumps perform, so
     // `--invoke-tool self_map` drives the real tool (its embedded artifact and its redacted live
     // overlay) rather than a harness copy.

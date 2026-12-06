@@ -3492,7 +3492,11 @@ async fn prepare(
     // #626: `Schedule` takes the same capture-less route (the tool capture has no `Schedule`). A
     // `-p` turn has no idle tick to fire it, but the store is shared, so a schedule added here is
     // picked up by the next interactive session on this config home rather than lost.
-    set.register(Arc::new(jack_tools::ScheduleTool::new()));
+    // #820: armed for THIS session, so the interactive lane that later fires it holds the row
+    // rather than running it as its own — a `-p` row belongs to the run that asked for it.
+    set.register(Arc::new(
+        jack_tools::ScheduleTool::new().with_owner(plan.id.clone(), cwd.display().to_string()),
+    ));
     // #314: the self-map tool. Also capture-less, so it takes the same route as `Config` and
     // `Schedule` above. Registered here rather than in `default_set` because the capture has no
     // `self_map` row, and BEFORE the removal below so `--disallowed-tools self_map` still wins.

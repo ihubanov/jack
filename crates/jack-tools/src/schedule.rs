@@ -52,13 +52,17 @@ const ACTIONS: [&str; 3] = ["add", "list", "remove"];
 #[derive(Debug, Clone, Default)]
 pub struct ScheduleTool {
     config_home: Option<PathBuf>,
+    /// #820: who this tool arms rows for. `None` stores an ownerless row (an embedder with no
+    /// session); a live lane sets it from its own session id and cwd so its tick can find them.
+    owner: Option<schedule_store::Owner>,
 }
 
 impl ScheduleTool {
-    /// The production form: the config home resolves per call from `JACK_CONFIG_DIR`/`$HOME`.
+    /// The production form: the config home resolves per call from `JACK_CONFIG_DIR`/`$HOME`, and
+    /// rows are armed ownerless unless [`Self::with_owner`] names a session.
     #[must_use]
     pub fn new() -> Self {
-        Self { config_home: None }
+        Self::default()
     }
 
     /// A store pinned to `home` — unit tests and an embedder that owns its own home.
@@ -66,7 +70,18 @@ impl ScheduleTool {
     pub fn with_config_home(home: impl Into<PathBuf>) -> Self {
         Self {
             config_home: Some(home.into()),
+            owner: None,
         }
+    }
+
+    /// #820: arm rows for `session` in `cwd`, so only that session's tick fires them.
+    #[must_use]
+    pub fn with_owner(mut self, session: impl Into<String>, cwd: impl Into<String>) -> Self {
+        self.owner = Some(schedule_store::Owner {
+            session: session.into(),
+            cwd: cwd.into(),
+        });
+        self
     }
 
     /// The config home for this call: the pinned one, or the real one resolved now.
@@ -177,7 +192,7 @@ impl Tool for ScheduleTool {
                 Ok(store) => Outcome::ok(schedule_store::render(&store, now)),
                 Err(reason) => Outcome::error(reason),
             },
-            "add" => add(&home, &input, now),
+            "add" => add(&home, &input, now, self.owner.as_ref()),
             "remove" => {
                 let Some(id) = input.get("id").and_then(Value::as_str) else {
                     return Outcome::error("`id` is required for remove — `list` reports the ids");
@@ -200,7 +215,12 @@ impl Tool for ScheduleTool {
 }
 
 /// The `add` half: validate, store, and report the id and the fire time.
-fn add(home: &Path, input: &Value, now: u64) -> Outcome {
+fn add(
+    home: &Path,
+    input: &Value,
+    now: u64,
+    owner: Option<&schedule_store::Owner>,
+) -> Outcome {
     let Some(prompt) = input
         .get("prompt")
         .and_then(Value::as_str)
@@ -266,6 +286,7 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
         now,
         max_fires,
         expires,
+        owner,
     ) {
         Ok(stored) => {
             let mut said = format!(
@@ -286,6 +307,10 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
                     (at.saturating_sub(now)) / 60_000
                 ));
             }
+            let owner_label = owner.map(schedule_store::Owner::label);
+            if let Some(label) = &owner_label {
+                said.push_str(&format!(", owned by {label}"));
+            }
             Outcome::ok_with_data(
                 said,
                 json!({
@@ -295,6 +320,9 @@ fn add(home: &Path, input: &Value, now: u64) -> Outcome {
                     "once": stored.once,
                     "max_fires": stored.max_fires,
                     "expires_at_ms": stored.expires_at_ms,
+                    // #820: the arming session, or null for an ownerless row — the field the
+                    // cross-session gate reads back.
+                    "owner": stored.owner_session,
                 }),
             )
         }
@@ -583,6 +611,41 @@ mod tests {
         let listed = tool.call(json!({"action":"list"}), &ctx()).await;
         assert!(
             ok_text(&listed).contains("expires in"),
+            "{}",
+            ok_text(&listed)
+        );
+    }
+
+    /// #820: a tool armed with an owner stamps it on the row, so the session that added it is the
+    /// only one that can fire it, and the listing says which project it belongs to.
+    #[tokio::test]
+    async fn schedule_arms_the_row_for_the_owning_session() {
+        let home = scratch("owner");
+        let tool = ScheduleTool::with_config_home(&home).with_owner("3T-download", "/work/fdef");
+        let added = tool
+            .call(json!({"action":"add","prompt":"p","everyMinutes":5}), &ctx())
+            .await;
+        assert_eq!(data_of(&added)["owner"], "3T-download");
+        let listed = tool.call(json!({"action":"list"}), &ctx()).await;
+        assert!(
+            ok_text(&listed).contains(", owner fdef"),
+            "{}",
+            ok_text(&listed)
+        );
+    }
+
+    /// A tool with no owner is the embedder/test case: the row stays ownerless and says so.
+    #[tokio::test]
+    async fn schedule_without_an_owner_stores_an_ownerless_row() {
+        let home = scratch("noowner");
+        let tool = ScheduleTool::with_config_home(&home);
+        let added = tool
+            .call(json!({"action":"add","prompt":"p","everyMinutes":5}), &ctx())
+            .await;
+        assert!(data_of(&added)["owner"].is_null(), "{added:?}");
+        let listed = tool.call(json!({"action":"list"}), &ctx()).await;
+        assert!(
+            ok_text(&listed).contains("ownerless"),
             "{}",
             ok_text(&listed)
         );

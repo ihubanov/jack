@@ -44,13 +44,20 @@ fn home(label: &str) -> Home {
 
 /// The tool's own JSON outcome. Exit 0 is a completed call; the status field carries the verdict.
 fn schedule(home: &Home, input: Value) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .args(["--invoke-tool", "Schedule", "--input"])
+    schedule_as(home, None, input)
+}
+
+/// #820: the same call, made AS `session`, so the row it arms carries that owner.
+fn schedule_as(home: &Home, session: Option<&str>, input: Value) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.args(["--invoke-tool", "Schedule", "--input"])
         .arg(input.to_string())
         .env("JACK_CONFIG_DIR", home)
-        .env("HOME", home)
-        .output()
-        .expect("run jack");
+        .env("HOME", home);
+    if let Some(session) = session {
+        cmd.args(["--schedule-owner", session]);
+    }
+    let out = cmd.output().expect("run jack");
     assert!(
         out.status.success(),
         "a completed tool call must exit 0: {}",
@@ -61,12 +68,19 @@ fn schedule(home: &Home, input: Value) -> Value {
 
 /// One idle-tick pass: the lines of every row that came due, with the exit code.
 fn fire(home: &Home) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .arg("--fire-schedules")
+    fire_as(home, None)
+}
+
+/// #820: one idle-tick pass AS a session, or identity-free when `session` is `None`.
+fn fire_as(home: &Home, session: Option<&str>) -> (bool, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.arg("--fire-schedules")
         .env("JACK_CONFIG_DIR", home)
-        .env("HOME", home)
-        .output()
-        .expect("run jack --fire-schedules");
+        .env("HOME", home);
+    if let Some(session) = session {
+        cmd.args(["--schedule-owner", session]);
+    }
+    let out = cmd.output().expect("run jack --fire-schedules");
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -263,4 +277,47 @@ fn the_cap_bounds_are_enforced() {
         serde_json::json!({"action": "add", "prompt": "p", "everyMinutes": 1, "maxFires": 1}),
     );
     assert_eq!(raised["data"]["max_fires"], 2, "{raised}");
+}
+
+/// #820: a row armed by one session is held by another session's pass and fired by its own — the
+/// s1 defect (a schedule armed in a BB84 lane ran in an unrelated one) at the binary seam.
+#[test]
+fn an_owned_row_is_held_for_another_session_and_fired_for_its_owner() {
+    let home = home("owner");
+
+    let added = schedule_as(
+        &home,
+        Some("3T-download"),
+        serde_json::json!({"action": "add", "prompt": "check the download", "everyMinutes": 1}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(added["data"]["owner"], "3T-download", "{added}");
+    let id = id_of(&added);
+
+    // Readable in the record: the owner is durable, not a call-local detail.
+    assert_eq!(store(&home)["schedules"][0]["owner_session"], "3T-download");
+    let listed = schedule(&home, serde_json::json!({"action": "list"}));
+    assert!(
+        listed["content"].as_str().unwrap().contains("owner"),
+        "the list names the owner: {listed}"
+    );
+
+    // A different session sees it due and leaves it alone; it stays stored and still due.
+    patch(&home, &id, &[("next_fire_ms", 1)]);
+    let (ok, other) = fire_as(&home, Some("some-other-lane"));
+    assert!(ok);
+    assert!(
+        other.contains("held for another session"),
+        "the non-owner reports it as held: {other}"
+    );
+    assert!(
+        !other.contains("check the download]"),
+        "and does not run it: {other}"
+    );
+    assert_eq!(store(&home)["schedules"].as_array().unwrap().len(), 1);
+
+    // Its own session fires it, with no further patching — held, not consumed or rescheduled.
+    let (ok, mine) = fire_as(&home, Some("3T-download"));
+    assert!(ok);
+    assert!(mine.contains("check the download"), "{mine}");
 }
