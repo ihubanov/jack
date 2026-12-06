@@ -56,12 +56,12 @@ fn sock_name(pid: u32, seq: u64) -> String {
 /// `think_budget_661.rs`, `repeat_nudge_680.rs`). The budget test below pins both halves.
 ///
 /// What it was: `home.join("held-329.sock")`, `home` being the per-run
-/// `jack-held-sigint-329-<pid>-<nanos>` scratch dir. That fits under a short `/tmp`, but the
-/// runner's `TMPDIR` is ~55 bytes, so the measured path
-/// `/home/sniffski/Documents/gh-runner/jack-internal/tmp/jack-held-sigint-329-1874337-1796549436014597578/held-329.sock`
-/// is 118. The child died before its first bind with `error: peer inbox: path must be shorter than
-/// SUN_LEN`, and the run reddened on the "exited without an observed bind" arm — a harness failure
-/// wearing a product failure's clothes (runner 146026968385).
+/// `jack-held-sigint-329-<pid>-<nanos>` scratch dir. That fits under a short `/tmp`, but a CI
+/// runner's `TMPDIR` is deep, so the measured path (115 bytes, home shortened to `/home/u` here)
+/// `/home/u/Documents/gh-runner/jack-internal/tmp/jack-held-sigint-329-1874337-1796549436014597578/held-329.sock`
+/// overruns `SUN_LEN`. The child died before its first bind with
+/// `error: peer inbox: path must be shorter than SUN_LEN`, and the run reddened on the "exited
+/// without an observed bind" arm — a harness failure wearing a product failure's clothes.
 ///
 /// Deliberately NOT `/tmp`, unlike `cli.rs`/`tui_pty.rs`: the rest of this test's tree already lives
 /// under `$TMPDIR`, and one root keeps a run's debris in one place. [`sock_name`] is what makes
