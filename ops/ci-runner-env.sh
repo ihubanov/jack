@@ -42,40 +42,31 @@ mkdir -p "$CACHE/cargo-home" "$CACHE/target"
 # `-n` keeps a pre-existing link from nesting a second one inside it.
 ln -sfn "$CACHE/target" "$GITHUB_WORKSPACE/target"
 
-# --- x86_64 emulation (#709 round 5) ---------------------------------------------------------
+# --- x86_64 emulation: a PROVISIONED HOST PREREQUISITE (#709 round 5) ------------------------
 # `build` emits an `x86_64-unknown-linux-musl` artifact (see its comment: the artifact stays
-# x86_64 on purpose), and the artifact jobs then EXECUTE it — `jack --version`, `install.sh`'s
-# smoke, `jack-hunch`, the conformance probes. But every self-hosted runner here is an ARM64
-# Jetson, so without a binfmt handler the kernel cannot run that binary at all: run 47683887922
-# died across ~15 jobs with `OSError: [Errno 8] Exec format error` and `Syntax error: "("
-# unexpected` (the shell reporting through a binary it had already failed to exec), each job
-# naming its own symptom and none naming the shared cause.
+# x86_64 on purpose, one artifact for every install target), and the artifact jobs then EXECUTE
+# it — `jack --version`, `install.sh`'s smoke, `jack-hunch`, the conformance probes. But every
+# self-hosted runner here is an ARM64 Jetson, so without a qemu-x86_64 binfmt handler the kernel
+# cannot run that binary at all: run 47683887922 died across ~15 jobs with
+# `OSError: [Errno 8] Exec format error` and `Syntax error: "(" unexpected` (the shell reporting
+# through a binary it had already failed to exec), each job naming its own symptom and none
+# naming the shared cause.
 #
 # A cross-COMPILED artifact is not proof of cross-RUNNABLE, and only this step knows both.
+#
+# The handler is a PROPERTY OF THE HOST, not of the job: these ARM64 runners are provisioned
+# with it once, by hand, and CI never changes the host as root. So this step only CHECKS for it
+# — no registration into /proc, no package manager — and when the handler is absent it names the
+# one-time provisioning command for a human instead of running it. Prerequisite page:
+# docs/ci/709-x86_64-emulation-prerequisite.md.
+#
 # Deliberately NOT fatal: a job that never touches the artifact (lint, docs, most unit tests)
-# must not go red because emulation is absent, so an unregisterable host gets a warning and the
-# jobs that do need it fail on their own terms.
-if [ "$(uname -m)" = "aarch64" ] && [ -d /proc/sys/fs/binfmt_misc ]; then
+# must not go red because emulation is absent, so an unprovisioned host gets a loud warning on
+# stderr and the jobs that do need the artifact fail on their own terms.
+if [ "$(uname -m)" = "aarch64" ]; then
     if [ -f /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
-        echo "runner-env: x86_64 emulation already registered"
-    elif command -v qemu-x86_64-static >/dev/null 2>&1; then
-        # Register directly: the handler binary is already installed, so this is the cheap path
-        # and it needs no package manager round-trip on the hot job path.
-        printf '%s\n' \
-          ':qemu-x86_64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-x86_64-static:CF' \
-          | sudo -n tee /proc/sys/fs/binfmt_misc/register >/dev/null 2>&1 \
-          && echo "runner-env: registered x86_64 emulation" \
-          || echo "runner-env: WARNING could not register x86_64 emulation" >&2
-    elif command -v apt-get >/dev/null 2>&1; then
-        # qemu-user-static's postinst does the registration, so installing IS the fix when the
-        # handler is missing entirely.
-        if sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-user-static >/dev/null 2>&1 \
-            && [ -f /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
-            echo "runner-env: installed and registered x86_64 emulation"
-        else
-            echo "runner-env: WARNING no x86_64 emulation — artifact jobs will fail to exec" >&2
-        fi
+        echo "runner-env: x86_64 emulation registered"
     else
-        echo "runner-env: WARNING no x86_64 emulation — artifact jobs will fail to exec" >&2
+        echo "runner-env: NO x86_64 EMULATION — this ARM64 runner has no qemu-x86_64 binfmt handler, so build's x86_64-unknown-linux-musl artifact cannot be exec'd here. Provision this host ONCE by hand: sudo apt-get install -y qemu-user-static" >&2
     fi
 fi
