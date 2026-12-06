@@ -28,7 +28,7 @@
 #   scripts/install_bench_prefix.sh --ci-job 304765 --prefix ~/jack592/prefix-<sha256>
 #   scripts/install_bench_prefix.sh --url https://.../jack-0.2.0-linux-x64.tar.gz --prefix DIR
 #
-# Env: DOCKER (default docker), JACK_BUNDLE_PLATFORM (default linux/amd64)
+# Env: DOCKER (default docker), JACK_BUNDLE_PLATFORM (default: the HOST arch)
 # Exit: 0 prefix installed and both checks passed; 1 a named step failed; 2 usage.
 set -euo pipefail
 
@@ -37,7 +37,20 @@ say()  { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 
 DOCKER="${DOCKER:-docker}"
-PLATFORM="${JACK_BUNDLE_PLATFORM:-linux/amd64}"
+# #815: the platform used to be pinned to linux/amd64 whatever the host was. On an arm64 mac that
+# ran the install in an emulated amd64 container while the CI bundle was linux-arm64, so the
+# bundle's own bundled CPython could not be exec'd: `-x` passed, `exec` died ENOEXEC, `sh` reported
+# the corpse as "not found", and the judge child exited non-zero on EVERY call -- 112 trials of a
+# benchmark with no verdict came from this one default. Follow the host unless told otherwise; a
+# JACK_BUNDLE_PLATFORM still wins, so a deliberately cross-built bundle can be pinned.
+host_platform() {
+    case "$(uname -m)" in
+        arm64|aarch64) printf 'linux/arm64' ;;
+        x86_64|amd64)  printf 'linux/amd64' ;;
+        *)             printf 'linux/amd64' ;;
+    esac
+}
+PLATFORM="${JACK_BUNDLE_PLATFORM:-$(host_platform)}"
 BUNDLE=""; URL=""; CI_JOB=""; PREFIX=""; KEEP=0
 STATE=""; MAIN_SHA=""
 
@@ -162,6 +175,30 @@ for rel in bin/jack bin/sage-gui lib/jack/hunch.pyz; do
     fi
 done
 say "host prefix is a full bundle tree: bin/jack, bin/sage-gui, lib/jack/hunch.pyz"
+
+# --- 5b. PREFLIGHT the judge (#815) ---------------------------------------------------------
+#
+# A dead judge is not a visible failure at trial time: the library transport is fail-open, so every
+# judged behaviour (done-check, stop-check, verify gate) simply goes quiet and the run still
+# reports success. In the 2026-12-04 A/B that meant 112 trials with no verdict, published as if the
+# judge had been running. #802 now records `judge_unavailable` per trial, but recording it still
+# costs the whole run; this asks the question ONCE, here, before a single task starts.
+#
+# `--selftest` drives the real archive against its in-process stub, so it proves the child starts,
+# the shim resolves an interpreter, and the zipapp runs -- without needing the gateway or a key.
+# The layer that killed the field run was exactly this and nothing more: the child never got as far
+# as a network call.
+say "preflighting the judge child (arm64 host: bundled interpreter must be exec'able)"
+# Same platform as the install container: proving the shim in a DIFFERENT architecture than the
+# trials use would re-introduce the very mismatch this preflight is here to catch.
+if ! "$DOCKER" run --rm --platform "$PLATFORM" \
+        -v "$prefix_abs":/usr/local:ro \
+        --entrypoint /usr/local/bin/jack-hunch \
+        debian:bookworm-slim --selftest 2>&1 | tail -5; then
+    die "the judge child cannot answer in a $PLATFORM container -- the run would be JUDGE-LESS \
+on every trial (see the child's own words above; #815)"
+fi
+say "judge child answers its selftest in a $PLATFORM container"
 say "PASS: prefix ready at $prefix_abs"
 
 # --- 6. record the pin + health result, for the queue launcher to compare -------------------
