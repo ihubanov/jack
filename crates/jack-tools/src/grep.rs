@@ -565,6 +565,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 
@@ -701,6 +702,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
 
         // The whole sequence: files by path, then each file's hits by line.
@@ -842,6 +844,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         let out = run(json!({ "pattern": "alpha" }), &ctx).await;
 

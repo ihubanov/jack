@@ -716,6 +716,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 

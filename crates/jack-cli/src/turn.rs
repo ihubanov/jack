@@ -3820,6 +3820,16 @@ async fn prepare(
     // `policy.local_build`), where a build is refused with the remote path named instead.
     let local_build_forbidden = local_build_forbidden_from(&settings_layers);
     let local_build_allow = local_build_allow_from();
+    // #827: arm the exec-time half of the floor — a `PATH` shim dir of wrapper scripts — and put it
+    // on every child's `PATH`. Without it the floor only sees the command TEXT, and `sh build.sh`
+    // walks straight past it (the reported incident). Armed by the same resolved bool the engine
+    // above is armed with, so the two halves can never disagree about whether this session may
+    // build; parented on the session scratch dir when there is one, so it is removed with it.
+    let _shim_armed = jack_perm::apply_if_armed(
+        local_build_forbidden,
+        jack_core::scratch::session_scratch().as_deref(),
+        local_build_allow.as_deref(),
+    );
     let engine: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
             Arc::new(CredentialStoreEngine::new(builtin_redirect)),
@@ -6123,6 +6133,7 @@ impl ToolRunner for McpRunner {
                             // context, so a built-in MCP call and a built-in tool call in one
                             // session cannot see different temp dirs.
                             scratch_tmpdir: jack_core::scratch::session_scratch(),
+                            shim_path: jack_perm::session_shim(),
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -6149,6 +6160,7 @@ impl ToolRunner for McpRunner {
                 interviewer: None,
                 cancelled: cancel_signal(),
                 scratch_tmpdir: jack_core::scratch::session_scratch(),
+                shim_path: jack_perm::session_shim(),
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -6209,6 +6221,16 @@ pub(crate) struct PermittedRunner {
     /// the capability that answers it arrive in the SAME round. `None` for a runner with no
     /// selector (a task-less child, a test), where the redirect target is simply not pooled.
     selector: Option<Arc<dyn jack_core::deferred::ToolSelector>>,
+    /// #827 (B): whether a local-build refusal has already happened on this runner's turn.
+    ///
+    /// The refusal text now says "report or hand off", but a model that ignores it goes looking
+    /// for the guard instead — grepping `~/.jack`, `strings` on the binary, reading the rule's
+    /// source — and each probe costs a round to relearn what it was already told. Once this is
+    /// set, a tool call that is itself a probe ([`jack_perm::local_build_evasion_probe`]) is
+    /// annotated with the one-line directive, so the turn ends with a report rather than a search.
+    /// A counter rather than a flag: the runner is built per turn, and the count is what tells a
+    /// test it saw the same event twice.
+    build_refused: Arc<AtomicBool>,
 }
 
 impl PermittedRunner {
@@ -6226,6 +6248,7 @@ impl PermittedRunner {
             allowed_roots,
             background: Arc::new(OnceLock::new()),
             selector: None,
+            build_refused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -6268,8 +6291,29 @@ impl ToolRunner for PermittedRunner {
             // handles, but the answer is a plain session fact. A child factory in this process
             // reads this SAME value, so a sub-agent cannot mint a path under its own session id.
             scratch_tmpdir: jack_core::scratch::session_scratch(),
+            // #827: the session's shim dir, read from the process cell like the scratch dir above.
+            shim_path: jack_perm::session_shim(),
+        };
+        // #827 (B): is this call aimed at the guard rather than at the work? Only meaningful once
+        // a refusal has already happened on this turn — before that, a grep that happens to mention
+        // the switch is an ordinary step. Classified BEFORE the invoke so the annotation applies to
+        // the probe's own result, which is the round that would otherwise be spent re-learning it.
+        let probe = if self.build_refused.load(Ordering::Relaxed) {
+            input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .and_then(jack_perm::local_build_evasion_probe)
+        } else {
+            None
         };
         let outcome = self.runtime.invoke(tool, input.clone(), &ctx).await;
+        // The refusal arms the annotation for the rest of the turn. Keyed on the prefix so no other
+        // denial (a credential floor, a rules denial) can arm it — the two texts are distinct.
+        if let jack_tools::Outcome::Denied { reason } = &outcome {
+            if reason.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX) {
+                self.build_refused.store(true, Ordering::Relaxed);
+            }
+        }
         // #778: a built-in-redirect refusal names the tool that replaces what it refused. Loading
         // that tool HERE is what makes the refusal actionable rather than a dead end: the redirect
         // target is pooled, so without this the model would need a `find_tools` round-trip before
@@ -6284,7 +6328,16 @@ impl ToolRunner for PermittedRunner {
                 }
             }
         }
-        tool_output(outcome)
+        let mut output = tool_output(outcome);
+        // #827 (B): the evasion stop. The probe still RAN — this annotates it, it does not replace
+        // it — so a model that really does want the source still has the output, and one that was
+        // only looking for a way past is told in the same breath that there is none and that the
+        // turn should end in a report.
+        if let Some(probe) = probe {
+            output.content.push_str("\n\n");
+            output.content.push_str(jack_perm::local_build_evasion_note(probe));
+        }
+        output
     }
 }
 
@@ -7448,6 +7501,7 @@ mod engine_tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
     /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
@@ -7757,6 +7811,7 @@ mod tool_result_tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
     /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.

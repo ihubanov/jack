@@ -326,7 +326,10 @@ const SCRIPT_ENV: &str = "JACK_BASH_SCRIPT";
 const SCRIPT_PROGRAM: &str = "__jack_bash_script=$JACK_BASH_SCRIPT; \
 unset JACK_BASH_SCRIPT; __jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
 if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
-export TMPDIR TMP; unset __jack_bash_tmpdir; fi; eval \"$__jack_bash_script\"";
+export TMPDIR TMP; unset __jack_bash_tmpdir; fi; __jack_bash_shim=$JACK_BASH_SHIM_PATH; \
+unset JACK_BASH_SHIM_PATH; if [ -n \"$__jack_bash_shim\" ]; then \
+case \":$PATH:\" in \":$__jack_bash_shim:\"*) ;; *) PATH=$__jack_bash_shim:$PATH; export PATH ;; \
+esac; unset __jack_bash_shim; fi; eval \"$__jack_bash_script\"";
 
 /// #709: the same re-assert as [`SCRIPT_PROGRAM`], for the tools that run a bare `-c <command>`
 /// instead of a carried script ([`MonitorTool`](crate::monitor::MonitorTool) and
@@ -338,6 +341,58 @@ pub(crate) fn tmpdir_reassert() -> &'static str {
     "__jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
 if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
 export TMPDIR TMP; unset __jack_bash_tmpdir; fi"
+}
+
+/// #827: the shell-startup-proof copy of the local-build shim directory.
+///
+/// The `PATH` write in [`apply_shim_path`] is inherited env, and #709's lesson is exactly that a
+/// startup file re-exports over inherited env (zsh's `~/.zshenv` is sourced after the exec env is
+/// set). A runner whose rc sets `PATH=/opt/homebrew/bin:$PATH` would otherwise put its own `cargo`
+/// back in front of the shim on every call — the guard silently off for exactly the operator who
+/// has customised their shell. So the value travels under a name no rc knows and is restored after
+/// startup, the same mechanism as [`SCRATCH_TMPDIR_CARRIER`].
+const SHIM_PATH_CARRIER: &str = "JACK_BASH_SHIM_PATH";
+
+/// #827: the same re-assert as [`SHIM_PATH_CARRIER`], for the tools that run a bare `-c` — see
+/// [`tmpdir_reassert`] for why the body is a runtime test rather than a build-time choice.
+pub(crate) fn shim_path_reassert() -> &'static str {
+    "__jack_bash_shim=$JACK_BASH_SHIM_PATH; unset JACK_BASH_SHIM_PATH; \
+if [ -n \"$__jack_bash_shim\" ]; then case \":$PATH:\" in \":$__jack_bash_shim:\"*) ;; \
+*) PATH=$__jack_bash_shim:$PATH; export PATH ;; esac; unset __jack_bash_shim; fi"
+}
+
+/// #827: put the session's local-build shim FIRST on the child's `PATH`, before `spawn`.
+///
+/// This is the exec-time half of the floor: [`crate::bash`]'s text classifier reads the command
+/// line and cannot see a build behind a script name, a `-c` string, an `xargs` or a `Makefile`. A
+/// wrapper directory ahead of the real toolchain is reached however the command was assembled, so
+/// `sh /tmp/bt.sh` — the exact move that defeated the text guard — meets `cargo` as a shim.
+///
+/// Prepends rather than replaces: the rest of `PATH` stays, so every unguarded tool resolves
+/// normally. Only the CHILD's env is written — the parent's own `PATH` is untouched, so the
+/// session can still print and use it. `None` (a disarmed floor, an embedder, an old test) writes
+/// nothing and every pre-#827 spawn path stays byte-identical.
+///
+/// Called at the same sites as [`apply_scratch_tmpdir`] and for the same reason: the two must not
+/// be able to disagree about what a child runs under. The confinement hooks only arm on the
+/// `Command` and the env is fixed at exec, so a layer never depends on this write.
+pub(crate) fn apply_shim_path(cmd: &mut Command, shim: Option<&Path>) {
+    let Some(shim) = shim else {
+        return;
+    };
+    // The parent's `PATH` at spawn time is the base. A missing `PATH` is the empty-prefix case the
+    // shell treats as the current directory, so the join must not leave a bare `:` at the front.
+    let path = match std::env::var_os("PATH") {
+        Some(path) if !path.is_empty() => {
+            let mut joined = std::ffi::OsString::from(shim.as_os_str());
+            joined.push(":");
+            joined.push(path);
+            joined
+        }
+        _ => shim.as_os_str().to_os_string(),
+    };
+    cmd.env("PATH", path);
+    cmd.env(SHIM_PATH_CARRIER, shim);
 }
 
 /// #680: start `cmd` on `script` with the **script text carried out of band**, never in argv.
@@ -823,6 +878,7 @@ impl Tool for Bash {
                 &ctx.cwd,
                 &profile_shell(),
                 ctx.scratch_tmpdir.as_deref(),
+                ctx.shim_path.as_deref(),
                 spec.as_ref(),
                 background,
             );
@@ -890,6 +946,7 @@ impl Tool for Bash {
                     &profile_shell(),
                     ctx.output.clone(),
                     ctx.scratch_tmpdir.as_deref(),
+                    ctx.shim_path.as_deref(),
                     spec.as_ref(),
                     ctx.cancelled.clone(),
                     self.missing_tool_hint,
@@ -1332,6 +1389,8 @@ fn spawn_background(
     shell: &str,
     // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
     scratch_tmpdir: Option<&Path>,
+    // #827: the local-build shim dir prepended to the child's `PATH`; `None` leaves `PATH` alone.
+    shim_path: Option<&Path>,
     spec: Option<&SandboxSpec>,
     background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
@@ -1376,6 +1435,8 @@ fn spawn_background(
     // #604: the job's temp dir is the session scratch tree too — a background command writes just
     // as much as a foreground one does.
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
+    // #827: the shim ahead of the toolchain, on this child's `PATH` only.
+    apply_shim_path(&mut spawn, shim_path);
     // #745: its own SESSION — which subsumes the own-process-group this used to do (#431/#396):
     // `setsid` leaves the shell as leader of a fresh group whose id is its pid, so the job is still
     // addressable by group when it ends, AND the shell no longer holds the TUI's controlling
@@ -1580,6 +1641,8 @@ fn run(
     output: Option<crate::OutputSink>,
     // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
     scratch_tmpdir: Option<&Path>,
+    // #827: the local-build shim dir prepended to the child's `PATH`; `None` leaves `PATH` alone.
+    shim_path: Option<&Path>,
     spec: Option<&SandboxSpec>,
     // #480 (note 25663): the owning turn's stop signal. `None` is the whole pre-#480 path.
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -1608,6 +1671,8 @@ fn run(
     // #604: the temp dir an agent's command writes to is the session's scratch tree, set on the
     // child before the confinement hooks arm below.
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
+    // #827: the shim ahead of the toolchain, on this child's `PATH` only.
+    apply_shim_path(&mut spawn, shim_path);
     // #745: its own SESSION, which subsumes the own-process-group this used to be (#396). A
     // timeout or an exit still kills the descendants, because `setsid` leaves the shell as leader
     // of a fresh group whose id is its pid — and unlike a bare `process_group(0)` it also detaches
@@ -2717,6 +2782,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
     /// #680 fix 2: the four shell dialects' "not found" diagnostics all yield the command name.
@@ -2848,6 +2914,7 @@ mod tests {
                 seen.load(std::sync::atomic::Ordering::SeqCst)
             })),
             scratch_tmpdir: None,
+            shim_path: None,
         };
         let flipper = {
             let flag = std::sync::Arc::clone(&flag);
@@ -3384,6 +3451,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
@@ -3425,6 +3493,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: Some(scratch.clone()),
+            shim_path: None,
         };
         let out = Bash::new()
             .call(
@@ -3548,6 +3617,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         // A command whose side effect is visible, so "refused" cannot be confused with "ran".
         let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
@@ -3682,6 +3752,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         (ShellScratch(sinks), ctx)
     }
@@ -3700,6 +3771,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         let marker =
             std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));

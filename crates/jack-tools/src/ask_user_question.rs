@@ -374,8 +374,10 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         ctx.with_interviewer(interviewer)
+    _interviewer(interviewer)
     }
 
     /// Records the questions it was handed and answers them from a script.

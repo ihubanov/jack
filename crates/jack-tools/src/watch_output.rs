@@ -1819,8 +1819,9 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
     command_builder
         .arg("-c")
         .arg(format!(
-            "{}; {}",
+            "{}; {}; {}",
             crate::bash::tmpdir_reassert(),
+            crate::bash::shim_path_reassert(),
             watch.target
         ))
         .current_dir(&spec.ctx.cwd)
@@ -1832,6 +1833,8 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
     #[cfg(unix)]
     crate::bash::apply_own_session(&mut command_builder);
     crate::bash::apply_scratch_tmpdir(&mut command_builder, spec.ctx.scratch_tmpdir.as_deref());
+    // #827: a watch that reaches a compiler meets the same floor `Bash` does.
+    crate::bash::apply_shim_path(&mut command_builder, spec.ctx.shim_path.as_deref());
     if spec.confined {
         let sandbox = crate::bash::sandbox_spec(&spec.ctx);
         crate::bash::apply_confinement(&mut command_builder, &sandbox)?;
@@ -1927,6 +1930,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 

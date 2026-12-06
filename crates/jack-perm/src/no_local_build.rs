@@ -122,13 +122,32 @@ pub const LOCAL_BUILD_REMOTE_PATH: &str =
      `JACK_LOCAL_BUILD=allow` disarms it, `JACK_LOCAL_BUILD_ALLOW=<substring>[,<substring>]` \
      exempts matching commands only.";
 
+/// The policy sentence every refusal carries (#827), after the fact and before the route.
+///
+/// The refusal's shape IS the fix for #827's second half. #823's text said what was refused and
+/// where the work belonged, and a live model still read the refusal as an obstacle: it grepped
+/// `~/.jack` for the guard, ran `strings` on the jack binary, read this module's source, then found
+/// a script wrapper the text classifier cannot see and ran the build anyway. So the text now says
+/// in as many words that this is an **operator policy** with no route around it, states the routes
+/// a model reaches for next (a script wrapper, `sh -c`, an absolute path) as already refused, and
+/// names *report or hand off* — not "try something else" — as the next step.
+///
+/// A constant rather than inline text because [`crate::remote_shim`]'s wrapper scripts print this
+/// same sentence: one wording, one place, whichever door the build arrives through.
+pub const LOCAL_BUILD_POLICY: &str = "This is an OPERATOR POLICY, not a session preference: it is \
+not worked around, so do not go looking for a bypass and do not retry the same build another \
+way. A script wrapper (`sh build.sh`, `./build.sh`), `bash -c '…'`, a heredoc written to a file \
+and then run, `xargs`, `make`/`just` and an absolute path (`/usr/bin/cargo`) are ALL refused too \
+— every route that reaches a compiler is. Unless the command is on the remote path below, the \
+answer is a REPORT or a HAND-OFF, not another attempt.";
+
 /// The refusal text for a refused `hit` (the program and, when it has one, its subcommand).
 #[must_use]
 pub fn local_build_denial_reason(hit: &str) -> String {
     format!(
         "{LOCAL_BUILD_DENIAL_PREFIX}: `{hit}` is a LOCAL build, and local builds are forbidden \
-         here (#823) — the operator's laptop is power-capped and they are working on it. Run it on \
-         the remote instead: {LOCAL_BUILD_REMOTE_PATH}"
+         here (#823) — the operator's laptop is power-capped and they are working on it. \
+         {LOCAL_BUILD_POLICY} Run it on the remote instead: {LOCAL_BUILD_REMOTE_PATH}"
     )
 }
 
@@ -199,7 +218,7 @@ fn is_env_assignment(word: &str) -> bool {
 
 /// The bare name of a program word — the last path component (`/usr/bin/cargo` is `cargo`, and
 /// `./scripts/release.sh` is `release.sh`).
-fn program_name(word: &str) -> &str {
+pub(crate) fn program_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -644,7 +663,7 @@ fn local_build_segment_hit(words: &[String]) -> Option<String> {
 /// and no subcommand would ever be seen. Quoted text is carried through unsplit (and a newline
 /// inside quotes is data, not a boundary), so `sh -c 'a && b'` keeps its inner line for
 /// [`local_build_hit`] to recurse into.
-fn local_build_segments(command: &str) -> Vec<Vec<String>> {
+pub(crate) fn local_build_segments(command: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
