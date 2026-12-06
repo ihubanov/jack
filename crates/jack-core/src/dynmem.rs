@@ -177,6 +177,27 @@ const IDLE_BACKFILL_ROWS: usize = crate::transcript_dense::MAX_BACKFILL_INPUTS /
 /// if it fails alone, it is `Poisoned`.
 const MIN_BACKFILL_RETRY: usize = 1;
 
+/// #801 follow-up: how many times the live write queue re-offers a row that its worker could not
+/// embed.
+///
+/// A failed live batch used to be **discarded**, and the dedupe early-return in
+/// [`DynmemStore::record`] means the row is never offered again — so one failed batch was a set of
+/// permanently sparse rows, which is the operator's 21 → 33 creep. Re-queueing is the fix, and this
+/// is the bound on it: past three failed attempts a row is genuinely poisoned (the endpoint refuses
+/// it alone too) and is left sparse with the `backfill_poisoned` count naming it, because retrying it
+/// forever would keep the worker spinning against a dead endpoint.
+const LIVE_BACKFILL_ATTEMPTS: u8 = 3;
+
+/// #801 follow-up: how long [`DynmemStore::flush`] waits at the session exit for the worker it
+/// started to finish.
+///
+/// The exit drain used to run immediately, so it raced the thread and took an empty `pending` far
+/// more often than not — the vector was then parked into a process that had already left. The wait
+/// has to be long enough for one bulk-deadline batch (`bulk_timeout(32)` is 96 s, and that is the
+/// measured 71 s case) and short enough that a dead endpoint does not hang the exit. Two minutes is
+/// the ceiling plus the queue drain, still short enough to be logged as an exit rather than a hang.
+const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// #801: how many `record` calls pass between idle backlog passes.
 ///
 /// The trigger is a counter rather than a clock: `record` runs on the turn path and already holds
@@ -736,6 +757,19 @@ struct PendingVector {
     vector: Vec<f32>,
 }
 
+/// One row waiting for a vector on the **live write** path (#801 follow-up).
+///
+/// `attempts` is what makes a failed batch recoverable: before it existed the tuple was dropped on
+/// any failure and the dedupe early-return in [`DynmemStore::record`] never offered the row again,
+/// so a failed batch was a set of permanently sparse rows. The worker bumps it, and re-queues the
+/// row until [`LIVE_BACKFILL_ATTEMPTS`] is reached.
+#[derive(Debug, Clone)]
+struct QueuedRow {
+    id: String,
+    text: String,
+    attempts: u8,
+}
+
 /// Named rather than inlined because the field is a `Arc<Mutex<…>>` around it: the triple nesting
 /// is what clippy's `type_complexity` rejects, and the name also says what the pairs mean at the
 /// drain site in [`DynmemStore::record`].
@@ -806,13 +840,13 @@ pub struct DynmemStore {
     /// main-thread [`DynmemStore::record`] drains this list into [`set_vector`], which is a local
     /// append-and-index-update with no network on it.
     pending: Arc<Mutex<PendingVectors>>,
-    /// Rows written sparsely and **awaiting** a vector, as `(id, text)`, drained by the backfill
-    /// worker ([`DynmemStore::kick_backfill`]).
+    /// Rows written sparsely and **awaiting** a vector, drained by the backfill worker
+    /// ([`DynmemStore::kick_backfill`]).
     ///
     /// The queue is what lets one request carry a whole turn's writes: `record` is called per chunk,
     /// but the worker takes up to [`crate::transcript_dense::MAX_BACKFILL_INPUTS`] at a time, so a
     /// turn that writes six chunks costs one round trip rather than six.
-    queued: Arc<Mutex<Vec<(String, String)>>>,
+    queued: Arc<Mutex<Vec<QueuedRow>>>,
     /// #801: how far the **history backlog** sweep has got, as a row index into the store.
     ///
     /// Distinct from `queued`, which only ever carries rows *this* session wrote. The backlog is
@@ -1014,14 +1048,26 @@ impl DynmemStore {
         if self.dense.is_none() {
             return;
         }
+        self.push_queued(QueuedRow {
+            id: id.to_string(),
+            text: text.to_string(),
+            attempts: 0,
+        });
+        self.kick_backfill();
+    }
+
+    /// Append one row to the live queue, honouring [`BACKFILL_QUEUE_CAP`].
+    ///
+    /// Bounded so a long-lived session with a dead endpoint cannot grow this without limit. The cap
+    /// is a multiple of one batch, so a healthy worker drains the whole queue. A **retry** does not
+    /// come through here — the worker re-inserts at the front itself, under the same cap, so the
+    /// failing rows keep their place ahead of new work rather than falling behind it.
+    fn push_queued(&self, row: QueuedRow) {
         if let Ok(mut queued) = self.queued.lock() {
-            // Bounded so a long-lived session with a dead endpoint cannot grow this without limit.
-            // The cap is a multiple of one batch, so a healthy worker drains the whole queue.
             if queued.len() < BACKFILL_QUEUE_CAP {
-                queued.push((id.to_string(), text.to_string()));
+                queued.push(row);
             }
         }
-        self.kick_backfill();
     }
 
     /// Take the next bounded bite of the **backlog**, every [`IDLE_BACKFILL_EVERY`]th `record`
@@ -1077,6 +1123,9 @@ impl DynmemStore {
         };
         let pending = Arc::clone(&self.pending);
         let guard = Arc::clone(&self.sweeping);
+        let queued = Arc::clone(&self.queued);
+        let backfilling = Arc::clone(&self.backfilling);
+        let poisoned = Arc::clone(&self.poisoned_skipped);
         // #801: the in-flight marker, written before the thread starts and removed by its `Drop` on
         // every way out — a finished batch, a failed embed, a panic. `spawn` drops the closure on
         // error, so a failed spawn removes it too. Vitals reads this to say a pass is running.
@@ -1087,16 +1136,48 @@ impl DynmemStore {
             .spawn(move || {
                 let _active = active;
                 let texts: Vec<String> = batch.iter().map(|(_, _, text)| text.clone()).collect();
-                if let Some(vectors) = dense.embed_batch(&texts) {
-                    if let Ok(mut slots) = pending.lock() {
-                        for ((row, id, _), vector) in batch.iter().zip(vectors) {
+                // #801 follow-up: the isolating embed, so one poisoned row cannot lose the rows
+                // beside it. Its leaf is also a single row, so a full pass still costs a bounded
+                // number of requests.
+                let outcomes = dense.embed_isolating(&texts);
+                if let Ok(mut slots) = pending.lock() {
+                    for ((row, id, _), outcome) in batch.iter().zip(&outcomes) {
+                        if let crate::transcript_dense::RowOutcome::Landed(vector) = outcome {
                             slots.push(PendingVector {
                                 row: Some(*row),
                                 id: id.clone(),
-                                vector,
+                                vector: vector.clone(),
                             });
                         }
                     }
+                }
+                // A row the endpoint could not take ALONE is re-offered on the live queue: the drain
+                // advances the cursor past an unlanded row (it moves to `highest + 1`), so without
+                // this the row would be stranded sparse by the very pass that should have covered
+                // it. The live queue is where a bounded retry lives — and it needs a WORKER, or the
+                // rows would sit there until some later `record` happened to kick one, which a
+                // finished session may never make.
+                let mut re_queued = false;
+                if let Ok(mut rows) = queued.lock() {
+                    for ((_, id, text), outcome) in batch.iter().zip(&outcomes) {
+                        if matches!(outcome, crate::transcript_dense::RowOutcome::Poisoned(_)) {
+                            rows.push(QueuedRow {
+                                id: id.clone(),
+                                text: text.clone(),
+                                attempts: 0,
+                            });
+                            re_queued = true;
+                        }
+                    }
+                }
+                if re_queued {
+                    spawn_backfill_worker(
+                        backfilling,
+                        Arc::clone(&queued),
+                        Arc::clone(&pending),
+                        poisoned,
+                        dense,
+                    );
                 }
                 // Reset on every path: a guard left set would wedge the sweep forever.
                 guard.store(false, Ordering::Release);
@@ -1106,7 +1187,7 @@ impl DynmemStore {
         }
     }
 
-    /// Start one background backfill, if none is in flight (#706).
+    /// Spawn the one backfill worker, unless one is already in flight (#706).
     ///
     /// The same one-at-a-time discipline the dense reader uses (#434): a swap that finds the guard
     /// already set means a worker is running, and this call joins it instead of queueing a second
@@ -1116,52 +1197,121 @@ impl DynmemStore {
         let Some(dense) = self.dense.as_ref().map(Arc::clone) else {
             return;
         };
-        if self.backfilling.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let queued = Arc::clone(&self.queued);
-        let pending = Arc::clone(&self.pending);
-        let guard = Arc::clone(&self.backfilling);
-        let spawned = std::thread::Builder::new()
-            .name("jack-transcript-backfill".to_string())
-            .spawn(move || {
-                // Take one batch. A store that grew a long queue is handled by the next `record`
-                // kicking again — holding the guard across many batches would starve this session
-                // of the same endpoint the reader needs.
-                let batch: Vec<(String, String)> = match queued.lock() {
-                    // The bound is read BEFORE `drain` borrows the queue mutably: `rows.len()`
-                    // inside the `drain` argument would be an immutable borrow of the same value
-                    // the call is already borrowing mutably (E0502).
+        spawn_backfill_worker(
+            Arc::clone(&self.backfilling),
+            Arc::clone(&self.queued),
+            Arc::clone(&self.pending),
+            Arc::clone(&self.poisoned_skipped),
+            dense,
+        );
+    }
+}
+
+/// Start the one backfill worker (#706), if none is in flight.
+///
+/// Free rather than a method so the idle **sweep** can start a worker for the rows it re-queues: it
+/// runs on its own thread and holds no `&DynmemStore` (a worker may not touch the store — invariant
+/// 1), so it needs only these handles.
+///
+/// The guard is the only thing bounding concurrency, so every exit path clears it — a failed spawn
+/// here, and the `Drop`-free explicit store at the end of the closure. The closure cannot unwind
+/// without reaching its clear because the only panics possible are a poisoned lock, which the
+/// `.ok()`/`Err(_)` arms turn into an empty batch.
+fn spawn_backfill_worker(
+    guard: Arc<AtomicBool>,
+    queued: Arc<Mutex<Vec<QueuedRow>>>,
+    pending: Arc<Mutex<PendingVectors>>,
+    poisoned: Arc<AtomicUsize>,
+    dense: Arc<crate::transcript_dense::TranscriptDense>,
+) {
+    if guard.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let busy = Arc::clone(&guard);
+    let spawned = std::thread::Builder::new()
+        .name("jack-transcript-backfill".to_string())
+        .spawn(move || {
+            // Rounds of one batch each while there is work, so the retry a failed row goes back
+            // into is actually run by THIS thread instead of waiting for a later `record` that a
+            // single-turn session may never make. Bounded: every round takes at most
+            // `MAX_BACKFILL_INPUTS` rows and only failures come back, so a dead endpoint costs at
+            // most `LIVE_BACKFILL_ATTEMPTS` rounds per row and then stops.
+            for _ in 0..=LIVE_BACKFILL_ATTEMPTS {
+                // Take one batch. The bound is read BEFORE `drain` borrows the queue mutably:
+                // `rows.len()` inside the `drain` argument would be an immutable borrow of the same
+                // value the call is already borrowing mutably (E0502).
+                let batch: Vec<QueuedRow> = match queued.lock() {
                     Ok(mut rows) => {
                         let take = rows.len().min(crate::transcript_dense::MAX_BACKFILL_INPUTS);
                         rows.drain(..take).collect()
                     }
                     Err(_) => Vec::new(),
                 };
-                if !batch.is_empty() {
-                    let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
-                    if let Some(vectors) = dense.embed_batch(&texts) {
-                        if let Ok(mut slots) = pending.lock() {
-                            for ((id, _), vector) in batch.iter().zip(vectors) {
+                if batch.is_empty() {
+                    break;
+                }
+                let texts: Vec<String> = batch.iter().map(|row| row.text.clone()).collect();
+                // #801 follow-up: the ISOLATING embed, not `embed_batch`. `embed_batch` is the
+                // interactive shape — one 20 s deadline, no halving, no retry — and a full batch of
+                // long chunks measured 71 s against it (#810), so every full live batch timed out
+                // and was dropped with its vectors. This is the live-write half of the same defect
+                // #810 fixed for the bulk drain.
+                let outcomes = dense.embed_isolating(&texts);
+                let mut retry: Vec<QueuedRow> = Vec::new();
+                let mut slots = pending.lock().ok();
+                for (row, outcome) in batch.iter().zip(&outcomes) {
+                    match outcome {
+                        crate::transcript_dense::RowOutcome::Landed(vector) => {
+                            if let Some(slots) = slots.as_mut() {
                                 slots.push(PendingVector {
                                     row: None,
-                                    id: id.clone(),
-                                    vector,
+                                    id: row.id.clone(),
+                                    vector: vector.clone(),
                                 });
+                            }
+                        }
+                        // A row the endpoint could not take ALONE. There is no cursor here to skip
+                        // it with, so the only way it does not stay sparse forever is to offer it
+                        // again — the dedupe early-return in `record` never does so on its own.
+                        // Bounded, so a genuinely poisoned row cannot spin forever.
+                        crate::transcript_dense::RowOutcome::Poisoned(_) => {
+                            if row.attempts < LIVE_BACKFILL_ATTEMPTS {
+                                retry.push(QueuedRow {
+                                    attempts: row.attempts + 1,
+                                    ..row.clone()
+                                });
+                            } else {
+                                // The counters an operator's exit line already prints, because this
+                                // is the one arm that leaves the row sparse for good.
+                                poisoned.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
                 }
-                // Reset on every path, including a failed embed and a poisoned lock: a guard left
-                // set would wedge the tier forever.
-                guard.store(false, Ordering::Release);
-            });
-        if spawned.is_err() {
-            // A failed spawn must not leave the guard set, exactly as the reader's refresh must not.
-            self.backfilling.store(false, Ordering::Release);
-        }
+                drop(slots);
+                // Prepended, so the retries keep their relative order ahead of anything a concurrent
+                // `record` queued while this round ran.
+                if let Ok(mut rows) = queued.lock() {
+                    for row in retry.into_iter().rev() {
+                        if rows.len() < BACKFILL_QUEUE_CAP {
+                            rows.insert(0, row);
+                        }
+                    }
+                }
+            }
+            // Reset on every path, including a failed embed and a poisoned lock: a guard left set
+            // would wedge the tier forever.
+            busy.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        // A failed spawn must not leave the guard set, exactly as the reader's refresh must not.
+        guard.store(false, Ordering::Release);
     }
+}
 
+// Re-opened rather than moved: `spawn_backfill_worker` is free so the sweep thread can call it, and
+// splitting the type's methods across two blocks is how the free function sits between them.
+impl DynmemStore {
     /// Apply every vector a finished backfill computed (#706) — **main-thread only**.
     ///
     /// Called at the top of [`DynmemStore::record`] and again at the session exit
@@ -1231,6 +1381,38 @@ impl DynmemStore {
     pub fn flush(&self) -> usize {
         if self.dense.is_none() {
             return 0;
+        }
+        // #801 follow-up: wait, BOUNDED, for the worker before draining. Without this the exit drain
+        // races the thread it just started: `flush` would take an empty `pending` and the vector
+        // would be parked a moment later, into a process that is already leaving. That race is the
+        // single-turn half of this bug, and the retry loop above makes the worker live longer, so
+        // the wait is now load-bearing rather than incidental.
+        //
+        // The bound is a real deadline and not "spin until quiet": a dead endpoint must not turn a
+        // session exit into a hang, so whatever has not landed by then is simply left (the row stays
+        // sparse, and the credential-free bulk drain is still the recovery path).
+        //
+        // A queue with nobody working it is exactly the state a sweep's re-queue can leave, and also
+        // what a failed spawn leaves, so the loop re-kicks rather than only waiting: without that a
+        // kill between spawn and start would burn the whole deadline for nothing.
+        let deadline = std::time::Instant::now() + FLUSH_WAIT;
+        loop {
+            if self.backfilling.load(Ordering::Acquire) || self.sweeping.load(Ordering::Acquire) {
+                // A worker or a sweep is mid-flight: its vectors land in `pending` shortly.
+            } else if self
+                .queued
+                .lock()
+                .map(|rows| !rows.is_empty())
+                .unwrap_or(false)
+            {
+                self.kick_backfill();
+            } else {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let before = self.swept_written.load(Ordering::Relaxed);
         let mut store = self.store.lock_ok();
