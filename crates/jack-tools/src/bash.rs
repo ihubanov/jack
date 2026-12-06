@@ -529,6 +529,15 @@ pub struct Bash {
     poll_first: Duration,
     /// #816: the hold's hard cap, normally [`POLL_CAP`]. A field for the same reason.
     poll_cap: Duration,
+    /// #817: whether a read-only command repeated within [`REPEAT_WINDOW`] is answered from the
+    /// earlier result instead of being spawned again. Resolved once in [`Self::with_env`] from
+    /// [`jack_config::REPEAT_SHRINK_KEYS`]; `false` is the exact pre-#817 path, where nothing is
+    /// remembered and nothing is looked at.
+    repeat_shrink: bool,
+    /// #817: the per-session memory behind [`Self::repeat_shrink`]. Held on the tool and cloned by
+    /// `Arc`, exactly like [`Self::recent`], so it survives across the calls of one session without
+    /// a process global that two sessions in one process would share.
+    repeat: RepeatShrink,
 }
 
 impl Bash {
@@ -566,6 +575,10 @@ impl Bash {
             last_poll: Arc::new(Mutex::new(None)),
             poll_first: POLL_FIRST_DELAY,
             poll_cap: POLL_CAP,
+            // #817: OFF unless `JACK_REPEAT_SHRINK` says otherwise. Off is the pre-#817 path: no
+            // memory is consulted, no key is built, and every call spawns exactly as before.
+            repeat_shrink: jack_config::repeat_shrink_from_env(),
+            repeat: RepeatShrink::default(),
         }
     }
 
@@ -619,6 +632,18 @@ impl Bash {
     pub fn with_poll_schedule(mut self, first: Duration, cap: Duration) -> Self {
         self.poll_first = first;
         self.poll_cap = cap;
+        self
+    }
+
+    /// Override repeat shrink for this tool (#817).
+    ///
+    /// The session resolves it from [`jack_config::REPEAT_SHRINK_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_observe`] does. `false` is the
+    /// pre-#817 path: nothing is remembered and nothing is looked at.
+    #[must_use]
+    pub fn with_repeat_shrink(mut self, enabled: bool) -> Self {
+        self.repeat_shrink = enabled;
         self
     }
 
@@ -730,7 +755,7 @@ impl Tool for Bash {
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "For a poll: re-run this command now instead of holding for the output to change."
+                    "description": "Set to true to run this command now, whatever the session would otherwise reuse: it re-runs instead of holding for a poll's output to change, and re-runs instead of serving an identical earlier result from the transcript."
                 }
             }
         })
@@ -802,6 +827,52 @@ impl Tool for Bash {
                 background,
             );
         }
+        // #817: repeat shrink. A read-only command re-issued within [`REPEAT_WINDOW`] and whose
+        // earlier result SUCCEEDED is not spawned again: the earlier output is served back
+        // verbatim, marked with the round it came from, and `force` re-runs it. Order matters —
+        // this sits after the background dispatch (a job is never a cache hit: its result is
+        // delivered later through the report channel, not here) and before the spawn.
+        //
+        // Deferred to #816: a call re-issued on a TIMER to watch for a change (a poll) is #816's
+        // case, and no backoff is implemented here — the window is deliberately short so a poll's
+        // own re-issue is still a plain spawn once it falls out of it.
+        //
+        // The round advances on EVERY foreground call, not just the cacheable ones, so a mutating
+        // call in between still ages the entries around it. That is the `git status` after its own
+        // edits hazard the issue names: the window ages the entry, the marker says so, and `force`
+        // is the escape.
+        let round = self.repeat_shrink.then(|| self.repeat.next_round());
+        let force = input.get("force").and_then(Value::as_bool).unwrap_or(false);
+        // `armed` = worth remembering at all (the switch is on and the shape is read-only).
+        // `cacheable` = additionally allowed to ANSWER from memory, which `force` denies.
+        // Keeping the two apart is what lets `force` re-run AND refresh the entry it just proved
+        // stale, instead of leaving the stale bytes there to win the next plain repeat.
+        let armed = round.is_some() && repeat_read_only(command);
+        let cacheable = armed && !force;
+        let (key, cache_dir) = match armed {
+            true => {
+                let (key, cd_to) = repeat_key(command);
+                // A stripped `cd <dir>` moves the match's directory: `cd sub && cat f` must not be
+                // served for a later `cat f` at the session root.
+                let dir = match cd_to {
+                    Some(dir) => ctx.cwd.join(dir),
+                    None => ctx.cwd.clone(),
+                };
+                (key, dir)
+            }
+            false => (String::new(), ctx.cwd.clone()),
+        };
+        // `cacheable` already implies the switch is on, so `round` is `Some` here.
+        if let Some(round) = round.filter(|_| cacheable) {
+            if let Some((from, content, data)) = self.repeat.lookup(round, &cache_dir, &key) {
+                // `data` came back from the earlier call, so the structured `toolUseResult` is
+                // reused too; a caller reading `stdout` sees what a fresh run would have said.
+                return Outcome::Ok {
+                    content: format!("{content}\n\n{}", repeat_marker(from)),
+                    data,
+                };
+            }
+        }
         // #544: a foreground result has no output bound of its own — `run` returns every byte it
         // captured. An oversized one is spilled to disk here and the model is handed the path plus
         // a bounded preview, never the whole payload presented as if it were complete. A result
@@ -832,7 +903,7 @@ impl Tool for Bash {
         };
         let shape = poll_shape(command);
         let mut outcome = again(command);
-        if self.poll_backoff && !input.get("force").and_then(Value::as_bool).unwrap_or(false) {
+        if self.poll_backoff && !force {
             // #816: the hold only applies when the output is UNCHANGED — a clock moves in every
             // result, so "same command" alone would hold a poll that always says something new.
             match self.prior_output(&shape) {
@@ -861,6 +932,15 @@ impl Tool for Bash {
                 }
                 // Not a repeat: seed the comparison the next call will make.
                 None => self.remember_poll(&shape, &outcome),
+            }
+        }
+        // #817: only a SUCCESS is remembered — a retry after a failure is the point of the retry,
+        // so an errored call must spawn again. The content recorded is the BOUNDED one, so a later
+        // hit serves exactly the bytes the first call served.
+        if armed {
+            if let (Some(round), Outcome::Ok { content, data }) = (round, &outcome) {
+                self.repeat
+                    .record(round, &cache_dir, &key, content, data.as_ref());
             }
         }
         // #680: the command may have created paths the model will want to read back. Recorded AFTER
@@ -2188,6 +2268,307 @@ impl RecentDeaths {
         state.command = Some(command.to_string());
         state.opaque == OPAQUE_DEATHS_BEFORE_NUDGE
     }
+}
+
+/// #817: how many calls back a remembered result stays servable.
+///
+/// The issue's window is "3 rounds". The tool has no round number handed to it — `ToolContext`
+/// carries a call id, not a turn index, and plumbing one through ~100 construction sites would
+/// make this switch a cross-crate refactor — so the window is counted in the tool's OWN calls,
+/// which is the same thing on the shape that matters (one `Bash` call per round is the ordinary
+/// case). A round that fires several calls in parallel only makes the window shorter, never
+/// longer, so it stays conservative.
+const REPEAT_WINDOW: u64 = 3;
+
+/// #817: how many remembered results are kept before the oldest is dropped.
+///
+/// Small on purpose: the window already bounds how useful an entry can be, and this only stops the
+/// memory growing on a long session that never repeats anything.
+const REPEAT_MEMORY: usize = 16;
+
+/// #817: the commands whose FIRST word makes a segment read-only.
+///
+/// A conservative allowlist, never "does it look like it writes". A false cache hit (serving stale
+/// output for something that did change) is worse than a missed one, so the list holds only
+/// commands that cannot mutate the filesystem or the remote. Deliberately absent: `find` (`-delete`,
+/// `-exec`), `sed` without a check (handled separately for `-i`), `tee` (writes its argument),
+/// `sort`-into-a-file (`>` is rejected before the list is consulted), and every editor or build
+/// tool. `tail -f` is also absent — a follow never really "finishes".
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "basename", "cat", "cut", "date", "df", "dirname", "du", "echo", "egrep", "fgrep", "file",
+    "grep", "head", "hostname", "id", "jq", "ls", "nl", "od", "printenv", "printf", "pwd",
+    "realpath", "readlink", "sort", "stat", "tr", "true", "uname", "uniq", "uptime", "wc", "which",
+    "whoami",
+];
+
+/// #817: the `git` subcommands that only read.
+///
+/// Anything else — `branch` (has `-d`/`-m`), `config` (writes with no arguments), `remote`, `stash`
+/// — is left out rather than sniffed for the flag that would make it safe. A missed cache is free;
+/// serving a stale `git status` after the agent's own edit is not.
+const READ_ONLY_GIT: &[&str] = &[
+    "blame",
+    "describe",
+    "diff",
+    "log",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
+];
+
+/// #817: the per-session memory behind repeat shrink: what was run, where, and what came back.
+///
+/// Held on the tool and cloned by `Arc` (the [`RecentDeaths`] idiom) so it lives as long as the
+/// session's tool without a process global two sessions would share.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RepeatShrink(std::sync::Arc<std::sync::Mutex<RepeatMemory>>);
+
+#[derive(Debug, Default)]
+struct RepeatMemory {
+    /// The tool's own call ordinal, which stands in for the round (see [`REPEAT_WINDOW`]).
+    round: u64,
+    /// Oldest first, so expiry is a pop from the front.
+    seen: std::collections::VecDeque<RepeatEntry>,
+}
+
+#[derive(Debug)]
+struct RepeatEntry {
+    /// The round the result came from, which is what the marker names.
+    round: u64,
+    cwd: PathBuf,
+    key: String,
+    content: String,
+    data: Option<Value>,
+}
+
+impl RepeatShrink {
+    /// Enter the next call and return its round number.
+    fn next_round(&self) -> u64 {
+        let mut state = self.lock();
+        state.round = state.round.saturating_add(1);
+        state.round
+    }
+
+    /// The remembered result for `(key, cwd)` if one is still inside the window.
+    fn lookup(&self, round: u64, cwd: &Path, key: &str) -> Option<(u64, String, Option<Value>)> {
+        let mut state = self.lock();
+        while state
+            .seen
+            .front()
+            .is_some_and(|e| round.saturating_sub(e.round) > REPEAT_WINDOW)
+        {
+            state.seen.pop_front();
+        }
+        let hit = state.seen.iter().find(|e| e.key == key && e.cwd == cwd)?;
+        Some((hit.round, hit.content.clone(), hit.data.clone()))
+    }
+
+    /// Remember `(key, cwd) -> result` as of `round`.
+    ///
+    /// A repeat REPLACES the older entry rather than adding a second one, so a `force` re-run
+    /// refreshes what a later repeat is served instead of leaving the stale copy to win a `find`.
+    fn record(&self, round: u64, cwd: &Path, key: &str, content: &str, data: Option<&Value>) {
+        let mut state = self.lock();
+        state.seen.retain(|e| !(e.key == key && e.cwd == cwd));
+        state.seen.push_back(RepeatEntry {
+            round,
+            cwd: cwd.to_path_buf(),
+            key: key.to_string(),
+            content: content.to_string(),
+            data: data.cloned(),
+        });
+        while state.seen.len() > REPEAT_MEMORY {
+            state.seen.pop_front();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RepeatMemory> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// #817: the cache key for `command`, plus the directory a stripped `cd` moved it to.
+///
+/// The issue is explicit that the match must be on the NORMALISED command: `cd <dir> && date` and
+/// `date` are the same work, and matching the raw string would let the incidental `cd` defeat the
+/// whole switch. So a leading `cd <dir> &&` is stripped and its target becomes the effective
+/// directory — `cd sub && cat f` must not be served for a later `cat f` at the session root — and
+/// the remaining text has its runs of whitespace collapsed.
+fn repeat_key(command: &str) -> (String, Option<String>) {
+    let mut rest = command.trim();
+    let mut cd_to = None;
+    if let Some((dir, after)) = strip_cd_prefix(rest) {
+        cd_to = Some(dir.to_string());
+        rest = after;
+    }
+    (rest.split_whitespace().collect::<Vec<_>>().join(" "), cd_to)
+}
+
+/// `"cd <dir> && rest"` → `("<dir>", "rest")`, quotes honoured; `None` otherwise.
+fn strip_cd_prefix(command: &str) -> Option<(&str, &str)> {
+    let rest = command
+        .strip_prefix("cd")
+        .and_then(|r| r.strip_prefix(char::is_whitespace))?
+        .trim_start();
+    let (dir, after) = if let Some(inner) = rest.strip_prefix('\'') {
+        inner.split_once('\'')?
+    } else if let Some(inner) = rest.strip_prefix('"') {
+        inner.split_once('"')?
+    } else {
+        let at = rest.find(char::is_whitespace)?;
+        rest.split_at(at)
+    };
+    let after = after.trim_start().strip_prefix("&&")?.trim_start();
+    (!dir.is_empty() && !after.is_empty()).then_some((dir, after))
+}
+
+/// #817: whether `command` is a shape whose re-run cannot have changed anything by itself.
+///
+/// Every segment of the line must be read-only, because `a && b` is only as safe as `b`. A `>`
+/// anywhere rejects the line outright (a redirect can land in any file, including one the agent
+/// itself just wrote) — except for the two discard redirects, `2>/dev/null` and `2>&1`, which name
+/// no file at all. Those are stripped before the segments are judged: #817's own example carries
+/// `2>/dev/null`, so rejecting them would leave the feature failing on the case that motivated it.
+fn repeat_read_only(command: &str) -> bool {
+    // Judged on the NORMALISED form, so a leading `cd sub &&` is stripped before the segments are
+    // split — otherwise the `cd` itself becomes a segment and fails the allowlist, defeating the
+    // very shape the normalisation exists for.
+    let (normalised, _) = repeat_key(command);
+    let normalised = normalised.replace("2>/dev/null", " ").replace("2>&1", " ");
+    if normalised.contains('>') {
+        return false;
+    }
+    let mut saw_segment = false;
+    for segment in normalised.split([';', '|', '&']) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue; // `a && b` and `a || b` split into empty halves
+        }
+        saw_segment = true;
+        if !repeat_read_only_segment(segment) {
+            return false;
+        }
+    }
+    saw_segment
+}
+
+fn repeat_read_only_segment(segment: &str) -> bool {
+    // Quotes are trimmed from every word first: the outer split is on `;`/`|`/`&` and does not
+    // know about quoting, so an `ssh host 'a; b'` leaves its fragments carrying a dangling `'`.
+    // Each fragment is then judged on its own terms.
+    let tokens: Vec<&str> = segment.split_whitespace().map(trim_quotes).collect();
+    let Some(word) = tokens.first().copied() else {
+        return false;
+    };
+    // A pathed first word (`/bin/ls`) is not worth normalising away here; the allowlist compares
+    // the bare name.
+    if word.contains('/') || word.contains('=') {
+        return false;
+    }
+    if word == "git" {
+        let Some(sub) = tokens.get(1) else {
+            return false; // a bare `git` is `git help`, which pages
+        };
+        // `--output` writes a file, so the read is not the only thing a re-run does. Both spellings
+        // count: the bare flag (`--output f`), the joined one (`--output=f`), and the short `-o`.
+        return READ_ONLY_GIT.contains(sub)
+            && !tokens
+                .iter()
+                .any(|t| *t == "-o" || t.starts_with("--output"));
+    }
+    if word == "ssh" {
+        // `ssh [-o opt]… [-i id]… <target> '<remote command>'`. The remote command is judged by
+        // this same function, so a remote `rm` is refused exactly like a local one. A bare
+        // `ssh host` is an interactive session that never finishes, and `-t` allocates a tty.
+        let mut i = 1;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if token == "-t" || token == "-tt" {
+                return false;
+            }
+            if matches!(token, "-o" | "-i" | "-p" | "-l") {
+                i += 2; // the option's own value
+                continue;
+            }
+            if token.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            break; // the target
+        }
+        return tokens
+            .get(i + 1..)
+            .map(|remote| remote.join(" "))
+            .is_some_and(|remote| !remote.is_empty() && repeat_read_only(&remote));
+    }
+    if word == "glab" {
+        // Only `api` reads, and only until a verb or a field makes it a write. The read verbs are
+        // named rather than inferred, so a NEW glab subcommand is a missed cache, not a stale hit.
+        return match tokens.get(1).copied() {
+            Some("api") => !tokens.iter().any(|t| {
+                matches!(*t, "-X" | "--method" | "-f" | "--field")
+                    || t.starts_with("--method=")
+                    || t.starts_with("--field=")
+            }),
+            Some("issue" | "mr" | "ci" | "pipeline") => {
+                matches!(
+                    tokens.get(2).copied(),
+                    Some("view" | "list" | "status" | "diff")
+                )
+            }
+            _ => false,
+        };
+    }
+    if word == "curl" {
+        // A bare curl is a GET; a body, an upload, an explicit verb, or an output file is not.
+        // `-K` is excluded because the method and body can live in the file, unseen.
+        return !tokens.iter().any(|t| {
+            t.starts_with("-d")
+                || t.starts_with("-F")
+                || t.starts_with("-T")
+                || t.starts_with("-X")
+                || t.starts_with("-o")
+                || t.starts_with("-O")
+                || t.starts_with("-K")
+                || *t == "--output"
+                || *t == "--upload-file"
+        });
+    }
+    if word == "sed" {
+        // `sed` prints by default; it only writes when asked to edit in place.
+        return !tokens
+            .iter()
+            .any(|a| *a == "--in-place" || (a.starts_with("-i") && !a.starts_with("-n")));
+    }
+    if word.starts_with("python") {
+        // #817's own example pipes into `python3 -c '… json.load(sys.stdin) …'`, a pure stdin
+        // filter. `-c` is the only form accepted: a script PATH could do anything, and an
+        // interactive `python` never finishes.
+        return tokens.contains(&"-c");
+    }
+    READ_ONLY_COMMANDS.contains(&word)
+}
+
+/// Trim one layer of matching shell quotes from a word, so `'x'` compares as `x`.
+fn trim_quotes(word: &str) -> &str {
+    for quote in ['\'', '"'] {
+        if word.len() >= 2 && word.starts_with(quote) && word.ends_with(quote) {
+            return &word[1..word.len() - 1];
+        }
+        let trimmed = word.trim_start_matches(quote);
+        if trimmed.len() != word.len() {
+            return trimmed; // a fragment left with an unbalanced quote by the outer split
+        }
+    }
+    word
+}
+
+/// #817: the visible sentence a shrunk call carries, so the reuse is obvious in the transcript.
+fn repeat_marker(round: u64) -> String {
+    format!("(unchanged, cached from round {round}; pass force to re-run)")
 }
 
 /// Extract the command name from a shell's own "command not found" diagnostic (#680 fix 2).
@@ -4180,6 +4561,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #817: a private directory for one repeat-shrink test, so the two tests that both run `cat`
+    /// cannot see each other's files.
+    fn shrink_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-817-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the test directory is created");
+        dir
+    }
+
+    /// `ctx()` in `dir`.
+    fn ctx_in(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_path_buf(),
+            workspace_root: dir.to_path_buf(),
+            ..ctx()
+        }
+    }
+
+    /// #817 Dan-when 1: a second identical `cat` inside the window does NOT spawn. The file is
+    /// OVERWRITTEN between the two calls, so the stale bytes can only come from the memory — a real
+    /// run would have shown the new ones. The marker and the round it names ride on the result.
+    #[tokio::test]
+    async fn a_repeated_cat_inside_the_window_is_served_from_memory() {
+        let dir = shrink_dir("hit");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "first-contents").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let first = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content: first, .. } = first else {
+            panic!("the first call must run: {first:?}");
+        };
+        assert_eq!(first, "first-contents", "the first call spawns");
+
+        std::fs::write(&file, "second-contents").unwrap();
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("a repeat is still an Ok: {second:?}");
+        };
+        assert!(
+            content.starts_with("first-contents"),
+            "the earlier output is served verbatim: {content:?}"
+        );
+        assert!(
+            !content.contains("second-contents"),
+            "the call spawned again instead of using the memory: {content:?}"
+        );
+        // The structured `toolUseResult` is reused too, so the model's own `stdout` agrees.
+        assert_eq!(data.unwrap()["stdout"], "first-contents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817 Done-when 1, second half: the marker is present AND names the round it serves, so a
+    /// reuse is obvious in the transcript rather than looking like a fresh run.
+    #[tokio::test]
+    async fn the_cache_hit_carries_a_marker_naming_the_round() {
+        let dir = shrink_dir("marker");
+        std::fs::write(dir.join("f.txt"), "body").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = second else {
+            panic!("expected a served repeat: {second:?}");
+        };
+        assert!(
+            content.contains("(unchanged, cached from round 1; pass force to re-run)"),
+            "the marker must be visible and name the round: {content:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #816: the hold is interruptible. The owning turn's stop signal ends it inside its cap, so
     /// an Esc (or a peer/monitor wake) is never blocked behind a 60 s hold.
     #[tokio::test]
@@ -4275,5 +4736,296 @@ mod tests {
             "a forced poll returns bare, with no hold and no note: {text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: the marker escapes the hit. `force` re-runs — proven by the overwritten file coming
+    /// back — and refreshes the entry, so a plain repeat AFTER the forced run serves the fresh
+    /// bytes rather than the stale ones the force just disproved.
+    #[tokio::test]
+    async fn force_reruns_and_refreshes_the_entry() {
+        let dir = shrink_dir("force");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "stale").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        std::fs::write(&file, "fresh").unwrap();
+
+        let forced = bash
+            .call(
+                json!({ "command": "cat f.txt", "force": true }),
+                &ctx_in(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = forced else {
+            panic!("a forced re-run is an Ok: {forced:?}");
+        };
+        assert_eq!(content, "fresh", "force must spawn and show the new bytes");
+        assert!(
+            !content.contains("cached from round"),
+            "a forced run is not marked as served: {content:?}"
+        );
+
+        // The forced run refreshed the entry: an unforced repeat now serves `fresh`, not `stale`.
+        let after = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = after else {
+            panic!("expected a served repeat: {after:?}");
+        };
+        assert!(
+            content.starts_with("fresh"),
+            "the forced run must have refreshed the memory: {content:?}"
+        );
+        // The memory was refreshed by the FORCED call, so this plain repeat serves THAT result —
+        // round 2, not the stale round 1 the force disproved.
+        assert!(content.contains("cached from round 2"), "{content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: a mutating command is never served from memory. `mkdir` is not on the allowlist, so
+    /// both calls run and the second is unmarked. The second would also FAIL if it had been
+    /// skipped — but here it must genuinely succeed twice by running twice into distinct dirs.
+    #[tokio::test]
+    async fn a_mutating_command_is_never_cached() {
+        let dir = shrink_dir("mutate");
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        for name in ["a", "b"] {
+            let out = bash
+                .call(json!({ "command": format!("mkdir {name}") }), &ctx_in(&dir))
+                .await;
+            let Outcome::Ok { content, .. } = out else {
+                panic!("mkdir {name} must run: {out:?}");
+            };
+            assert!(
+                !content.contains("cached from round"),
+                "a write must not be served from memory: {content:?}"
+            );
+        }
+        assert!(dir.join("a").is_dir(), "the first mkdir really ran");
+        assert!(dir.join("b").is_dir(), "the second mkdir really ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: an errored first call is retried, not served — the retry after a failure is the whole
+    /// point of the retry. Both calls fail, and neither carries the marker.
+    #[tokio::test]
+    async fn an_errored_first_call_is_retried_rather_than_served() {
+        let dir = shrink_dir("error");
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let first = bash
+            .call(json!({ "command": "cat absent.txt" }), &ctx_in(&dir))
+            .await;
+        assert!(matches!(first, Outcome::Error { .. }), "{first:?}");
+
+        let second = bash
+            .call(json!({ "command": "cat absent.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Error { message } = second else {
+            panic!("an error is never remembered, so the retry runs and fails too: {second:?}");
+        };
+        assert!(
+            !message.contains("cached from round"),
+            "an error must not be served as a hit: {message:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: with the switch OFF (the default) nothing is remembered: both calls spawn, so the
+    /// overwritten file shows its NEW bytes and no marker appears. This is the byte-identical
+    /// pre-#817 path the opt-in rule requires.
+    #[tokio::test]
+    async fn with_the_switch_off_every_call_still_spawns() {
+        let dir = shrink_dir("off");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "one").unwrap();
+        let bash = Bash::new().with_repeat_shrink(false);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        std::fs::write(&file, "two").unwrap();
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = second else {
+            panic!("expected an Ok: {second:?}");
+        };
+        assert_eq!(content, "two", "the default must re-run, with no marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: the key is the NORMALISED command plus the directory — an incidental `cd` and
+    /// whitespace must not defeat the match, but a `cd` into another directory must not collide
+    /// with the same command at the session root.
+    #[test]
+    fn the_key_normalises_a_leading_cd_and_whitespace_but_keeps_the_directory() {
+        let (key, cd) = repeat_key("cd sub &&   cat   f.txt");
+        assert_eq!(
+            key, "cat f.txt",
+            "the cd and the spacing are normalised away"
+        );
+        assert_eq!(cd.as_deref(), Some("sub"), "the directory is carried apart");
+
+        let (bare, cd) = repeat_key("cat f.txt");
+        assert_eq!(bare, "cat f.txt");
+        assert_eq!(cd, None, "no cd means the session directory");
+
+        // A quoted target survives its spaces.
+        let (quoted, cd) = repeat_key("cd 'a dir' && cat f");
+        assert_eq!(quoted, "cat f");
+        assert_eq!(cd.as_deref(), Some("a dir"));
+        // A `cd` with no `&&` is not stripped: the rest of the line is a different command line.
+        assert_eq!(repeat_key("cd sub").0, "cd sub");
+    }
+
+    /// #817: the read-only test is the safety property, so it is graded directly on both sides —
+    /// every allowance must pass and every mutation shape must be refused.
+    #[test]
+    fn only_read_only_shapes_are_cacheable() {
+        for ok in [
+            "cat f",
+            "ls -la",
+            "grep -rn foo src",
+            "pwd",
+            "git status",
+            "git log --oneline -3",
+            "git diff",
+            "date -u +%H:%M:%S",
+            "hostname; uptime",
+            "cat a | head -5",
+            "cd sub && cat f",
+            "sed -n '1,5p' f",
+            // The two shapes #817 names by example: a remote read triple and a glab API read.
+            "ssh -o BatchMode=yes -o ServerAliveInterval=15 u@host 'hostname; uptime; df -h /'",
+            "glab api \"/projects/13/pipelines/12907\" 2>/dev/null | python3 -c 'print(1)'",
+            "date -u +%H:%M:%S; glab api \"/projects/13/pipelines/12907\"",
+            "glab mr view 12",
+            "curl https://example.com/x",
+            // A discard redirect names no file, so it cannot be what a re-run changed. `2>&1` is
+            // stripped like `2>/dev/null` before the segments are judged; #817's own example
+            // carries `2>/dev/null`.
+            "cat a 2>&1",
+        ] {
+            assert!(repeat_read_only(ok), "{ok:?} must be cacheable");
+        }
+        for no in [
+            "mkdir x",
+            "rm f",
+            "mv a b",
+            "touch f",
+            "make",
+            "cargo test",
+            "git add -A",
+            "git commit -m x",
+            "git checkout main",
+            "git stash push",
+            "git branch -d x",
+            "git remote add o url",
+            "cat a > out.txt",
+            "sed -i 's/a/b/' f",
+            "git log --output=log.txt",
+            "cd sub",
+            "curl -X POST example.com",
+            "ls; rm f",
+            "something-unknown",
+            "",
+            // The same two shapes, made to write: an ssh whose REMOTE command writes, a bare ssh
+            // (an interactive session that never finishes), a tty-allocating ssh, a glab that
+            // issues a method or a field, a POSTing curl, and a curl whose body is in a config.
+            "ssh u@host 'rm -rf build'",
+            "ssh u@host",
+            "ssh -t u@host 'uptime'",
+            "glab api -X POST \"/projects/13/pipelines\"",
+            "glab api --field ref=main \"/projects/13/pipelines\"",
+            "glab mr create -t x",
+            "glab issue close 4",
+            "curl -d 'a=1' example.com",
+            "curl -K cfg example.com",
+        ] {
+            assert!(!repeat_read_only(no), "{no:?} must NOT be cacheable");
+        }
+    }
+
+    /// #817: `force` is advertised to the model, and the schema still refuses extra properties.
+    #[tokio::test]
+    async fn the_schema_advertises_force() {
+        let schema = Bash::new().schema();
+        assert!(schema["properties"]["force"]["type"] == "boolean");
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    /// #817 measurement: the re-do share this lever removes, counted on a synthetic transcript
+    /// shaped like the #661 finding — a read-only status probe re-issued between other work.
+    ///
+    /// The figures here are the SHAPE of the #661 measurement (1,877 re-issued calls of 56,338 is
+    /// 3.33%), not a replay of it: the workload is generated, so this demonstrates the mechanism
+    /// and its direction, not the production number.
+    #[test]
+    fn the_repeat_share_of_a_status_heavy_transcript_collapses() {
+        // The probe `date -u` is re-issued repeatedly; `pwd`, `ls`, `git status` and `cat` are
+        // distinct reads, and the mutations between them are never cached. Two probes fall outside
+        // the window on purpose (rounds 6 and 19), so the test also pins that expiry, not just the
+        // hit.
+        let workload = [
+            "date -u",     // 1  runs
+            "date -u",     // 2  hit (served)
+            "date -u",     // 3  hit
+            "cargo test",  // 4  mutation
+            "cat a.txt",   // 5  runs
+            "date -u",     // 6  EXPIRED (the probe's run was round 1) -> runs
+            "mkdir x",     // 7  mutation
+            "git status",  // 8  runs
+            "date -u",     // 9  hit on round 6
+            "git status",  // 10 hit on round 8
+            "cargo build", // 11 mutation
+            "ls",          // 12 runs
+            "make",        // 13 mutation
+            "ls",          // 14 hit on round 12
+            "touch y",     // 15 mutation
+            "pwd",         // 16 runs
+            "pwd",         // 17 hit on round 16
+            "cargo test",  // 18 mutation
+            "date -u",     // 19 OUTSIDE the window (last run round 9) -> runs
+            "date -u",     // 20 hit on round 19
+        ];
+
+        // Walk the same rule the call path uses, against a fresh memory.
+        let memory = RepeatShrink::default();
+        let cwd = Path::new("/w");
+        let mut spawned = 0_usize;
+        for command in workload {
+            let round = memory.next_round();
+            let armed = repeat_read_only(command);
+            let key = repeat_key(command).0;
+            if armed && memory.lookup(round, cwd, &key).is_some() {
+                continue; // served: no spawn, which is the model call saved
+            }
+            spawned += 1;
+            if armed {
+                memory.record(round, cwd, &key, "out", None);
+            }
+        }
+
+        let served = workload.len() - spawned;
+        assert_eq!(
+            served, 7,
+            "7 of the 20 calls are inside the window and served"
+        );
+        assert_eq!(
+            spawned, 13,
+            "every mutation and every first/expired read still spawns"
+        );
+        // 7 in 20 is 35% here. #661's production figure was 3.33% because its transcripts are far
+        // more heterogeneous than this deliberately probe-heavy slice; the direction is what this
+        // test pins — a re-issued read stops costing a spawn.
+        assert!(
+            served * 100 / workload.len() >= 33,
+            "the re-do share must collapse, not merely shrink"
+        );
     }
 }

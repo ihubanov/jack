@@ -569,6 +569,24 @@ pub const MAX_OUTPUT_TOKENS_KEYS: &[&str] = &["JACK_MAX_OUTPUT_TOKENS"];
 /// depend on the other (`jack-tools` and `jack-core` are siblings; this crate is the shared seam).
 pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 
+/// The env name for **repeat shrink** (#817): `JACK_REPEAT_SHRINK`.
+///
+/// **OFF by default.** #817 measured 1,877 model calls — **3.33% of all model calls**, across 66
+/// sessions — that re-ran a command already in the agent's own transcript merely to re-learn what
+/// it already had: one identical `ssh ... 'hostname; uptime; ls ...'` re-issued 26 s and 50 s
+/// apart (`jack-1451235.txt:2573, 2604, 2908`), `date -u +%H:%M:%S; glab api ...` twice inside a
+/// few seconds. Nothing on that path needs the spawn or the reasoning pass that re-reads text.
+///
+/// On, the [`Bash`](jack_tools::bash) tool answers a repeat **it already has a successful result
+/// for**, when the call is a read-only shape and the previous result is still inside the window,
+/// with that result verbatim plus a marker naming the round it serves. It then does not spawn.
+/// `force` always re-runs. Off, not one byte of the pre-#817 path changes: nothing is remembered,
+/// nothing is looked at, and every call spawns exactly as it did before.
+///
+/// It lives here rather than in `jack-tools` so the switch follows every other Jack operating knob
+/// (and so a session can report it beside them). Jack's own name (#153 class 2).
+pub const REPEAT_SHRINK_KEYS: &[&str] = &["JACK_REPEAT_SHRINK"];
+
 /// The env name for the per-round **thinking policy** (#680 Lever B): `JACK_THINK_POLICY`.
 ///
 /// **OFF by default.** Unset (or empty) keeps today's behaviour exactly: the run states no
@@ -698,6 +716,20 @@ pub fn poll_backoff_enabled(value: Option<&str>) -> bool {
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// Whether an explicit `JACK_REPEAT_SHRINK` value turns repeat shrink on (#817).
+///
+/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
+/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
+/// never switch a behaviour on, and here the behaviour decides whether a command's own side effects
+/// are re-run. Pure, so the rule is tested without racing on process env.
+#[must_use]
+pub fn repeat_shrink_enabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// Resolve poll backoff from the process environment (see [`POLL_BACKOFF_KEYS`]).
 ///
 /// Read **once** per agent construction, never re-read mid-session (#304's stability rule): a hold
@@ -706,6 +738,15 @@ pub fn poll_backoff_enabled(value: Option<&str>) -> bool {
 #[must_use]
 pub fn poll_backoff_from_env() -> bool {
     poll_backoff_enabled(env_first_set(POLL_BACKOFF_KEYS).as_deref())
+}
+
+/// Resolve repeat shrink from the process environment (see [`REPEAT_SHRINK_KEYS`]).
+///
+/// Read **once** per tool construction, never re-read mid-session (#304's stability rule): a switch
+/// that flipped halfway would make a session's own account of its environment a lie.
+#[must_use]
+pub fn repeat_shrink_from_env() -> bool {
+    repeat_shrink_enabled(env_first_set(REPEAT_SHRINK_KEYS).as_deref())
 }
 
 /// The switch for **#680 step 2**: cap how many characters of each tool's description are
@@ -1337,6 +1378,36 @@ mod tests {
         }
     }
 
+    /// #817: repeat shrink is OFF unless explicitly truthy, exactly like every other Jack switch.
+    /// A typo must never switch on a behaviour that decides whether a command's side effects are
+    /// re-run. Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn repeat_shrink_is_off_unless_explicitly_truthy() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("nonsense"),
+            Some("2"),
+            Some("3"),
+        ] {
+            assert!(
+                !repeat_shrink_enabled(off),
+                "{off:?} must leave repeat shrink OFF"
+            );
+        }
+        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+            assert!(
+                repeat_shrink_enabled(Some(on)),
+                "{on:?} must turn repeat shrink ON"
+            );
+        }
+    }
+
     /// #680 step 2: the description cap is OFF unless a POSITIVE integer is given. A typo must
     /// never silently rewrite the text a model is told about a tool, so every malformed value —
     /// including `0` and a negative — leaves the surface untouched. Pure, so no test mutates (or
@@ -1672,6 +1743,8 @@ mod tests {
             DYN_MEM_CUELESS_BOUND_KEYS,
             // #680 Lever A: the output token cap. Jack's own name like every other knob.
             MAX_OUTPUT_TOKENS_KEYS,
+            // #817: repeat shrink. Jack's own name, like every other knob.
+            REPEAT_SHRINK_KEYS,
             // #680 Lever B: the per-round thinking policy. Jack's own name, like every knob.
             THINK_POLICY_KEYS,
             // #661: the capped effort the `budget` policy states. Jack's own name, like every knob.
