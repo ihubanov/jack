@@ -1551,13 +1551,18 @@ esac
 [ -n "$DIR" ] || DIR=.
 ZIP="$DIR/../lib/jack/hunch.pyz"
 BUNDLED="$DIR/../lib/jack/python/bin/python3"
-if [ -x "$BUNDLED" ]; then
+# An exec bit is not proof the interpreter RUNS: an arm64 bundle installed into an amd64 container
+# has the bit set and `exec` still dies ENOEXEC, which `sh` then reports as a mystery "not found"
+# (#815). Probe with one no-op run and let a wrong-arch bundle fall through to the host python3
+# instead of killing every judge call. The child is spawned once per session and shared, so this
+# costs one exec per session, not one per call.
+if [ -x "$BUNDLED" ] && "$BUNDLED" -c '' >/dev/null 2>&1; then
     exec "$BUNDLED" "$ZIP" "$@"
 fi
 if command -v python3 >/dev/null 2>&1; then
     exec python3 "$ZIP" "$@"
 fi
-echo "jack-hunch: no interpreter: the bundled Python runtime is missing and no python3 is on PATH (Hunch needs python3 >= 3.10; #516/#272)" >&2
+echo "jack-hunch: no interpreter: the bundled Python runtime is missing or cannot run here, and no python3 is on PATH (Hunch needs python3 >= 3.10; #516/#272/#815)" >&2
 exit 127
 SHIM
     chmod 0755 "$DESTDIR/jack-hunch" || die "failed to make $DESTDIR/jack-hunch executable"
