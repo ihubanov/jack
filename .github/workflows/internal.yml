@@ -15,6 +15,11 @@
 # jobs need host state (the built binary, a PTY, docker, the git tree). Each job's comment
 # names its toolchain need; the hosts are PROVISIONED and the jobs now run.
 #
+# X86_64 EMULATION IS A HOST FACT, NOT A STEP. `build` emits x86_64 on purpose and the jobs
+# after it EXEC that binary on an ARM64 Jetson, so the host carries a qemu-x86_64 binfmt handler,
+# provisioned once by hand (`sudo apt-get install -y qemu-user-static`); ops/ci-runner-env.sh only
+# CHECKS for it. See docs/ci/709-x86_64-emulation-prerequisite.md.
+#
 # THREE THINGS THIS FILE DOES THAT GITLAB DID NOT (#709), and one it must do BECAUSE GitLab's
 # equivalent is a variable GitHub does not have (GIT_DEPTH, section below):
 #  1. Every job's FIRST step is `actions/checkout`, which GitLab did implicitly. A self-hosted
