@@ -6855,6 +6855,11 @@ mod engine_tests {
                 other => panic!("{label}: a local build must be refused, got {other:?}"),
             }
             // A non-build falls through to the layer that owns it, unchanged.
+            //
+            // With the redirect floor DISARMED nothing below claims a browser stand-in, so it is
+            // ALLOWED and the row asserts the only thing it can: our floor did not take it.
+            // `BuiltinRedirectEngine::evaluate` returns early unless `enabled`, so demanding a
+            // redirect denial here is what made the disarmed row red.
             match engine
                 .evaluate(
                     &command("google-chrome --headless --screenshot=x.png a.html"),
@@ -6863,11 +6868,15 @@ mod engine_tests {
                 .await
             {
                 Decision::Deny { reason } => assert!(
-                    reason.contains("builtin-redirect-guard"),
-                    "{label}: a browser stand-in belongs to the redirect floor, got {reason:?}"
+                    redirect_armed && reason.contains("builtin-redirect-guard"),
+                    "{label}: a browser stand-in belongs to the redirect floor when armed \
+                     (armed={redirect_armed}), and our floor must not take it, got {reason:?}"
                 ),
+                // Disarmed is the ONLY row where a fall-through is the correct answer.
+                Decision::Allow if !redirect_armed => {}
                 other => panic!(
-                    "{label}: a browser stand-in must be refused below the floor, got {other:?}"
+                    "{label}: a browser stand-in must be refused below the floor (armed=\
+                     {redirect_armed}), got {other:?}"
                 ),
             }
             match engine.evaluate(&read, &ctx()).await {
