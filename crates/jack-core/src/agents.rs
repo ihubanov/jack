@@ -7798,25 +7798,25 @@ mod report_313_tests {
     /// error rides the result and is named in the tool result the lead receives.
     #[tokio::test]
     async fn a_failed_report_pass_is_named_in_what_the_lead_receives() {
+        /// The whole ladder: the first ask plus every retry (`EMPTY_REPLY_RETRY_MAX`), so the
+        /// first pass really does END EMPTY instead of spending the `Err` frame on a retry.
+        const EMPTY_TURNS: usize = 4;
         let factory = |_spec: &SubagentSpec| {
+            // #686: the first pass must still END EMPTY — that is this test's premise, because an
+            // empty report is what makes the #313 nudge pass run at all. #813 turned the single
+            // empty-reply retry into a bounded ladder, so one empty turn is no longer enough: the
+            // next retry would pop the `Err` frame and the run would fail as a provider error
+            // instead of stranding on the empty report and reaching the nudge pass.
+            let mut provider = StubProvider::new(Quirks::VANILLA);
+            for _ in 0..EMPTY_TURNS {
+                provider = provider.with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]);
+            }
             Agent::new(
-                Box::new(
-                    StubProvider::new(Quirks::VANILLA)
-                        // #686: the first pass must still END EMPTY — that is this test's premise,
-                        // because an empty report is what makes the #313 nudge pass run at all. The
-                        // empty reply now costs one retry, so the script needs a SECOND empty turn to
-                        // satisfy it; without that, the retry would consume the `Err` frame below and
-                        // the run would fail as a provider error instead of reaching the nudge pass.
-                        .with_script(vec![Event::MessageStop {
-                            stop_reason: StopReason::EndTurn,
-                        }])
-                        .with_script(vec![Event::MessageStop {
-                            stop_reason: StopReason::EndTurn,
-                        }])
-                        .with_frames(vec![Err(ProviderError::Protocol(
-                            "nudge pass rejected".into(),
-                        ))]),
-                ),
+                Box::new(provider.with_frames(vec![Err(ProviderError::Protocol(
+                    "nudge pass rejected".into(),
+                ))])),
                 crate::AgentConfig::default(),
             )
         };

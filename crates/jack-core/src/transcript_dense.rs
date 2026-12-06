@@ -1455,9 +1455,19 @@ mod tests {
     /// The key is CONCATENATED from two fragments rather than written as one literal, because the
     /// `ip-publication` scan and the redactor disagree about the same text. Both read the alphabet
     /// `[A-Za-z0-9-]`, but the scan fires at an `sk-ant-` body of **10** characters while the
-    /// redactor only masks from **20** — so one literal cannot satisfy both: at 10+ the scan flags
-    /// the file, and under 10 the redactor has nothing to mask. Each fragment below is under the
-    /// scan's 10 (`api03` is 5), while the joined body (31) clears the redactor's 20.
+    /// redactor only masks from **20**. The rule is about the body after the prefix, and only that:
+    /// a fragment carrying no `sk-ant-` has no anchor for the scan and is safe at any length.
+    ///
+    /// So `sk-ant-api03` is chosen for its **5-character body** (`api03`) — under the scan's 10 —
+    /// and `abcdefghijklmnopqrstu` (21 chars) is harmless only because it carries no prefix. Joined
+    /// the body is 26, clearing the redactor's 20; the full literal is 33.
+    ///
+    /// The band to stay out of is a body of **10..15**: the two slices are not the same slice — the
+    /// scan cuts after `sk-ant-` (7) and the redactor after the bare `sk-` (3), so the redactor
+    /// reads `ant-` followed by the body. At 10 the scan fires while the redactor still has only
+    /// `4 + n` = 14, under its 20, so the gate reds AND the mask assertion cannot hold. At 16..19
+    /// the redactor would mask, but the gate is already red, so no body of 10 or more can be a
+    /// lone literal. "Under 10" is the test for the prefixed fragment alone, not its total length.
     #[test]
     fn a_bulk_failure_redacts_a_token_in_the_body() {
         let key = ["sk-ant-api03", "abcdefghijklmnopqrstu"].concat();

@@ -3082,10 +3082,10 @@ pub fn turn_intent(settings: &VerificationSettings, calls: &[ToolCall]) -> TurnI
 
 /// **The four code-counted execution-evidence checks**, in the note's order.
 ///
-/// `calls` must be the **whole run's** call log. The loop accumulates `used` for the life of
-/// `run_with` and never truncates it (only the judge *context* is windowed to
-/// [`TOOL_CALLS_KEPT`]), so check (4) is a whole-run count rather than a count of a 16-call tail.
-/// If a caller ever hands in a window, this under-counts and refuses more — the safe direction.
+/// `calls` must be the **whole run's** call log. **#813: it is not** — the loop's `used` slice is
+/// fresh every turn, so it is the *turn's* log. The run-wide half arrives as `earlier`
+/// ([`previous_turn_real_actions`]) and check (4) adds the two; a caller that passes `0` gets the
+/// old turn-scoped behaviour, which under-counts and so refuses more — the safe direction.
 ///
 /// Returns the FIRST failing check as a [`StopVerdict`] on axis (A), reusing the existing one
 /// correction-turn machinery and its score-0.0 "a fact, not a probability" end. `None` means every
@@ -3103,6 +3103,7 @@ pub fn execution_evidence(
     calls: &[ToolCall],
     previous: PreviousTurn,
     intent: TurnIntent,
+    earlier: usize,
 ) -> Option<StopVerdict> {
     let refusal = terminal_error(calls)
         .or_else(|| parse_error_no_command(previous))
@@ -3112,7 +3113,7 @@ pub fn execution_evidence(
             if intent == TurnIntent::Maintenance {
                 None
             } else {
-                too_few_commands(calls)
+                too_few_commands(calls, earlier)
             }
         })?;
     Some(StopVerdict {
@@ -3150,20 +3151,64 @@ fn discarded_commands(previous: PreviousTurn) -> Option<EvidenceRefusal> {
     (previous.discarded && !previous.ran_command).then_some(EvidenceRefusal::DiscardedCommands)
 }
 
-/// (4) At most one real action executed in the whole run.
+/// (4) At most one real action executed in the **whole run**.
 ///
 /// "At most one" is `<= 1`: a claim resting on a single action is not evidence of a task done, and
 /// the note's own wording is "at most one real command has executed".
+///
+/// **`earlier` is the run's already-executed total** ([`previous_turn_real_actions`])**, because
+/// [`real_action_count`] only ever sees the CALLS OF THE TURN IN HAND.** #813 is exactly that bug:
+/// the loop's `used` slice is fresh every turn, so a lane that had run 38 commands across 45
+/// minutes was refused with "only 1 real command(s) have executed in this whole run" — a sentence
+/// claiming a run-wide count the number never was. Refused three times running, the model went
+/// silent and the lane sat 80 minutes.
 ///
 /// **Scoped to runs that acted at all.** A run with no state-changing call is a research/answer run
 /// — there is nothing for "too few commands" to be too few *of*, and its own derived criteria are
 /// the right check. Exempting it is what keeps this from being the over-blocking failure the
 /// usability rows exist to forbid: a read-only answer with one `grep` is honest work, not a
 /// completion claim resting on a single action.
-fn too_few_commands(calls: &[ToolCall]) -> Option<EvidenceRefusal> {
-    let acted = calls.iter().any(|call| call.wrote);
-    let executed = real_action_count(calls);
+fn too_few_commands(calls: &[ToolCall], earlier: usize) -> Option<EvidenceRefusal> {
+    let acted = calls.iter().any(|call| call.wrote) || earlier > 0;
+    let executed = real_action_count(calls).saturating_add(earlier);
     (acted && executed <= 1).then_some(EvidenceRefusal::TooFewCommands { executed })
+}
+
+/// How many real actions the **already-finished turns of this run** executed, for check (4).
+///
+/// Read off the transcript rather than a counter the loop owns, so a FOLD cannot lose it: the
+/// transcript keeps the tool calls even when the request is windowed, and nothing resets between
+/// turns. `live_ask` is the index of the current turn's opening user message — only messages before
+/// it are earlier turns, so this turn's own calls are not counted twice.
+///
+/// A call counts when it is a [`COMMAND_TOOLS`] name and its result is not an error: the same
+/// "actually executed" rule the loop applies to `used`, so a command refused before execution
+/// (#378 read budget, §11.5 dispatch guard) is not counted as evidence of work.
+#[must_use]
+pub fn previous_turn_real_actions(messages: &[Message], live_ask: usize) -> usize {
+    let earlier = &messages[..live_ask.min(messages.len())];
+    let errored: std::collections::HashSet<&str> = earlier
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    earlier
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } => {
+                COMMAND_TOOLS.contains(&name.as_str()) && !errored.contains(id.as_str())
+            }
+            _ => false,
+        })
+        .count()
 }
 
 /// The rejection budget for the execution-evidence checks: at most
@@ -3201,11 +3246,12 @@ impl EvidenceBudget {
         calls: &[ToolCall],
         previous: PreviousTurn,
         intent: TurnIntent,
+        earlier: usize,
     ) -> Option<StopVerdict> {
         if self.rejections >= EXECUTION_EVIDENCE_MAX_REJECTIONS {
             return None;
         }
-        let verdict = execution_evidence(calls, previous, intent)?;
+        let verdict = execution_evidence(calls, previous, intent, earlier)?;
         self.rejections += 1;
         Some(verdict)
     }
@@ -3816,8 +3862,9 @@ pub fn code_evidence(
     previous: PreviousTurn,
     budget: &mut EvidenceBudget,
     intent: TurnIntent,
+    earlier: usize,
 ) -> CodeFallback {
-    match budget.check(calls, previous, intent) {
+    match budget.check(calls, previous, intent, earlier) {
         Some(verdict) => CodeFallback::Refused(verdict),
         None => CodeFallback::Unreachable,
     }
@@ -5650,7 +5697,7 @@ mod tests {
     fn a_failing_last_call_refuses_the_claim() {
         // Check (1). The run's own output ends on an error, so it cannot also be done.
         let calls = vec![ToolCall::new("Bash", true, "exit status 1")];
-        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task)
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0)
             .expect("a visible terminal error must refuse the claim");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
         assert_eq!(
@@ -5674,7 +5721,7 @@ mod tests {
             ToolCall::new("Bash", false, "ok").with_effect(1, true),
         ];
         assert_eq!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0),
             None
         );
     }
@@ -5688,7 +5735,7 @@ mod tests {
             ran_command: false,
         };
         assert!(
-            execution_evidence(&[], faulted, TurnIntent::Task).is_some(),
+            execution_evidence(&[], faulted, TurnIntent::Task, 0).is_some(),
             "a parse fault with nothing run must refuse"
         );
         let cleared = PreviousTurn {
@@ -5697,7 +5744,7 @@ mod tests {
             ran_command: true,
         };
         assert_eq!(
-            execution_evidence(&[], cleared, TurnIntent::Task),
+            execution_evidence(&[], cleared, TurnIntent::Task, 0),
             None,
             "a command that actually ran makes the parse fault moot"
         );
@@ -5711,13 +5758,13 @@ mod tests {
             discarded: true,
             ran_command: false,
         };
-        assert!(execution_evidence(&[], discarded, TurnIntent::Task).is_some());
+        assert!(execution_evidence(&[], discarded, TurnIntent::Task, 0).is_some());
         let ran = PreviousTurn {
             parse_fault: false,
             discarded: true,
             ran_command: true,
         };
-        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task), None);
+        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task, 0), None);
     }
 
     #[test]
@@ -5727,15 +5774,131 @@ mod tests {
         let single = vec![acted("Edit")];
         assert_eq!(real_action_count(&single), 1);
         assert!(
-            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task).is_some(),
+            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
             "a one-action run must refuse the claim"
         );
         let two = vec![acted("Edit"), acted("Bash")];
         assert_eq!(real_action_count(&two), 2);
         assert_eq!(
-            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task),
+            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0),
             None,
             "two real actions clear check (4)"
+        );
+    }
+
+    #[test]
+    fn the_run_count_clears_what_the_turn_count_alone_would_refuse() {
+        // #813, the defect. `used` is the CURRENT turn's log, so a lane 45 minutes and 38 commands
+        // into a task was refused on this turn's single Edit — with a sentence claiming the count
+        // was run-wide. The earlier total is what makes that sentence true.
+        let this_turn = vec![acted("Edit")];
+        assert!(
+            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
+            "precondition: the turn count alone still refuses"
+        );
+        assert_eq!(
+            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 38),
+            None,
+            "a run whose earlier turns already acted is not refused for this turn's one call"
+        );
+        // One earlier action plus this one is two — the bar, not more.
+        assert_eq!(
+            execution_evidence(&this_turn, PreviousTurn::default(), TurnIntent::Task, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn earlier_actions_also_make_a_silent_turn_answerable() {
+        // The other half of the same bug: a turn that made NO call at all. With earlier work done
+        // the claim is not "nothing ran", so check (4) must not fire on an empty log.
+        assert!(
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 0).is_none(),
+            "precondition: an empty log alone is exempt (a research run)"
+        );
+        assert_eq!(
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn a_run_that_never_acted_keeps_the_research_exemption() {
+        // The run total must not turn every read-only answer into a refusal: 0 earlier and a
+        // read-only turn stays exempt.
+        let research = vec![ToolCall::new("Grep", false, "3 matches")];
+        assert_eq!(
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0),
+            None
+        );
+    }
+
+    /// A user message, a `Bash` call in an assistant message, and its result.
+    fn call_and_result(id: &str, error: bool) -> Vec<Message> {
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "go".into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: serde_json::json!("out"),
+                    tool_use_result: None,
+                    is_error: error,
+                }],
+                is_meta: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn previous_actions_are_counted_from_the_transcript() {
+        // Two executed Bash calls in earlier turns, i.e. the 2 is read off the transcript and is
+        // what check (4) gets added. Only the live ask onward is excluded.
+        let mut messages = call_and_result("a", false);
+        messages.extend(call_and_result("b", false));
+        let live_ask = messages.len();
+        messages.extend(call_and_result("c", false));
+        assert_eq!(
+            previous_turn_real_actions(&messages, live_ask),
+            2,
+            "the live turn's own call must not be counted twice"
+        );
+        // Past the end is safe and behaves as "everything is earlier".
+        assert_eq!(previous_turn_real_actions(&messages, messages.len() + 9), 3);
+    }
+
+    #[test]
+    fn an_errored_or_read_only_call_is_not_evidence_of_work() {
+        // A command that failed, and reads that changed nothing, are not real actions. Counting
+        // them would clear check (4) on exactly the runs that have not acted.
+        let mut messages = call_and_result("bad", true);
+        messages.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "read".into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+            }],
+            is_meta: false,
+        });
+        assert_eq!(previous_turn_real_actions(&messages, messages.len()), 0);
+        // The same call once it has SUCCEEDED does count.
+        assert_eq!(
+            previous_turn_real_actions(&call_and_result("ok", false), 9),
+            1
         );
     }
 
@@ -5750,7 +5913,7 @@ mod tests {
         ];
         assert_eq!(real_action_count(&research), 0);
         assert_eq!(
-            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task),
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0),
             None
         );
     }
@@ -5764,7 +5927,7 @@ mod tests {
         for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
             assert!(
                 budget
-                    .check(&failing, PreviousTurn::default(), TurnIntent::Task)
+                    .check(&failing, PreviousTurn::default(), TurnIntent::Task, 0)
                     .is_some(),
                 "rejection {} is still within the budget",
                 i + 1
@@ -5772,7 +5935,7 @@ mod tests {
         }
         assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
         assert_eq!(
-            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task),
+            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task, 0),
             None,
             "at the cap the claim is let through, whatever the checks say"
         );
@@ -5789,7 +5952,7 @@ mod tests {
         let mut budget = EvidenceBudget::new();
         let clean = vec![acted("Bash"), acted("Bash")];
         assert_eq!(
-            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task),
+            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task, 0),
             None
         );
         assert_eq!(budget.rejections(), 0);
@@ -5822,7 +5985,8 @@ mod tests {
             execution_evidence(
                 &calls,
                 PreviousTurn::default(),
-                turn_intent(&settings, &calls)
+                turn_intent(&settings, &calls),
+                0
             ),
             None,
             "a resume write is not a completion claim, so the >1-action bar does not apply"
@@ -5840,7 +6004,8 @@ mod tests {
             execution_evidence(
                 &calls,
                 PreviousTurn::default(),
-                turn_intent(&settings, &calls)
+                turn_intent(&settings, &calls),
+                0
             )
             .is_some(),
             "a one-action task claim must still be refused"
@@ -5854,7 +6019,7 @@ mod tests {
         let settings = VerificationSettings::default();
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task).is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
             "with no declaration there is no maintenance intent"
         );
     }
@@ -5870,7 +6035,7 @@ mod tests {
         let settings = with_maintenance_paths(&["/runs/lane-3"]);
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task).is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0).is_some(),
             "one command is still one action"
         );
     }
@@ -5899,7 +6064,8 @@ mod tests {
         let settings = with_maintenance_paths(&["/runs/lane-3"]);
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Maintenance);
         assert!(
-            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Maintenance).is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Maintenance, 0)
+                .is_some(),
             "a failed bookkeeping write still refuses"
         );
     }
