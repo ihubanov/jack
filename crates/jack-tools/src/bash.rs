@@ -212,7 +212,7 @@ pub(crate) const SCRATCH_TMPDIR_VARS: [&str; 2] = ["TMPDIR", "TMP"];
 ///
 /// The `TMPDIR`/`TMP` writes above are inherited env, so a **startup file re-exports over them**:
 /// zsh sources `~/.zshenv` after the exec env is set, and the runner's contains
-/// `export TMPDIR=/home/sniffski/Documents/tmp`, which is why the gh-runner saw the home dir while
+/// `export TMPDIR=/home/u/Documents/tmp`, which is why the gh-runner saw the home dir while
 /// `TMP` — nothing re-exports it — stayed correct (job 145930761274). The same code passes on
 /// GitLab only because those jobs run in a container with a different `HOME`. So the value is
 /// carried under a name no rc file knows, and [`SCRIPT_PROGRAM`] re-asserts from it after startup.
