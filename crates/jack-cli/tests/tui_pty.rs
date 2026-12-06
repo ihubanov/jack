@@ -18925,30 +18925,37 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         sess.send(b"hi");
         std::thread::sleep(Duration::from_millis(150));
         sess.send(b"\r");
-        // Settle on the failure's own long status rather than a fixed sleep.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains("model call failed")),
-            "the failure status never reached the bar at {cols} cols:\n{}",
-            sess.grid_text()
-        );
-        // ...and then wait for that status to STILL be on the bar before reading it. The fixed
-        // 400 ms sleep that used to stand here measured the machine: on the loaded arm64 runner the
-        // bar was read after its status had already been replaced, and the gate failed on an empty
-        // status the product had drawn correctly a frame earlier (measured: red at load 26.6,
-        // green at load 9.2, same tree). A wait on the event is what #209 asks for and the retry
-        // notices ride the same row, so their landing is covered by the same predicate.
-        let bar_carrying_status = |s: &Session| {
-            s.grid_rows().into_iter().any(|r| {
-                r.contains("[zoe(+") && r.contains("] ") && r.contains("model call failed")
-            })
-        };
-        await_or_block!(
-            sess.wait_until(bar_carrying_status),
-            "the bar never carried the failure status long enough to read at {cols} cols:\n{}",
-            sess.grid_text()
-        );
-
-        let rows = sess.grid_rows();
+        // Catch the frame that carries the CUT status, and snapshot that same frame.
+        //
+        // The status is transient: it is the turn's stop label, and the next repaint replaces it
+        // with the idle bar, so waiting on it and reading the grid in a second step can miss it
+        // outright — that is what the first version of this fix did, timing out having seen it
+        // (measured at 60 cols on the loaded runner). The fixed 400 ms sleep it replaced failed the
+        // opposite way at 80 cols: it read the bar AFTER the status was replaced and asserted on an
+        // empty row the product had drawn correctly a frame earlier.
+        //
+        // The row must lead with the clock field `[` as well as hold the words, which is what
+        // separates the bar from the transcript note quoting the same message at any width — at 60
+        // cols the fields shed down to the clock and the nick, so `[zoe(+` is NOT a safe anchor.
+        let deadline = Instant::now() + Duration::from_secs(PTY_DEADLINE_SECS);
+        let mut rows = vec![String::new()];
+        loop {
+            let grid = sess.grid_rows();
+            if grid
+                .iter()
+                .any(|r| r.trim_start().starts_with('[') && r.contains("model call failed"))
+            {
+                rows = grid;
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "no bar row ever carried the failure status at {cols} cols:\n{}",
+                    sess.grid_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // (1) Nothing on screen may exceed the frame. The old bar was clipped by the terminal, so
         // its row could be longer than the pane; this is the whole report in one assertion.
         if let Some(over) = rows.iter().find(|r| r.chars().count() > cols as usize) {
@@ -18962,7 +18969,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         // (2) The bar itself: the fields that identify and date the session survive the cut.
         let bar = rows
             .iter()
-            .find(|r| r.contains("[zoe(+") && r.contains("] ") && r.contains("model call failed"))
+            .find(|r| r.trim_start().starts_with('[') && r.contains("model call failed"))
             .unwrap_or_else(|| {
                 panic!(
                     "the irc bar is not on screen at {cols} cols:\n{}",

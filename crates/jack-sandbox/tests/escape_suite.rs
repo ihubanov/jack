@@ -215,7 +215,9 @@ fn adversarial_escape_suite() {
         println!("CAPABILITY: unproven — {why}");
         println!("SKIP WITNESS: {why}");
         println!("SKIP WITNESS: {}", netns_note());
-        println!("\n===== sandbox escape gate (issue #45) — SKIPPED, this host cannot confine =====");
+        println!(
+            "\n===== sandbox escape gate (issue #45) — SKIPPED, this host cannot confine ====="
+        );
         return;
     }
     println!("CAPABILITY: capable (landlock + seccomp reported active)");

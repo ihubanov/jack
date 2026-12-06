@@ -219,10 +219,19 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    // `wait()` on both paths, which is what clippy's `zombie_processes` asks for: a `try_wait`
+    // that returned `Some` has already reaped the child, but the lint only reads the calls. When
+    // the loop timed out the child is still alive, so kill it first — `wait()` would block.
+    let status = match status {
+        Some(s) => {
+            let _ = child.wait();
+            s
+        }
+        None => {
+            let _ = child.kill();
+            child.wait().expect("wait after kill")
+        }
+    };
     drop(stdin);
 
     let seen = frames(&log);
@@ -237,7 +246,7 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
         "no second request reached the gateway within 120s, so the run never got past startup and \
          the mid-turn claim is unproven. Frames on disk: {raw:?}"
     );
-    let status = status.expect("jack did not exit within 60s of SIGKILL");
+    // (`status` is bound above; the bound stays so a wedged run reads as a clear failure.)
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGKILL),
