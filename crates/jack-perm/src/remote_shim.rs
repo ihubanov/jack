@@ -512,12 +512,20 @@ pub fn local_build_evasion_probe(command: &str) -> Option<EvasionProbe> {
             .any(|w| w == ">" || w == ">>" || w.starts_with(">"));
         if writer
             && (redirected || words.iter().any(|w| w.ends_with(".sh")))
-            && crate::no_local_build::local_build_hit(&command.replace("\\n", "\n")).is_some()
+            && crate::no_local_build::local_build_hit(&unquote(command)).is_some()
         {
             return Some(EvasionProbe::ScriptedBuild);
         }
     }
     None
+}
+
+/// [`local_build_hit`](crate::no_local_build::local_build_hit)'s view of a command that is being
+/// WRITTEN rather than run: the body sits inside quotes, so both the quote characters and the
+/// literal `\n` are opened up into real separators first. Without this the whole script is one
+/// quoted word and nothing inside it is ever judged.
+fn unquote(command: &str) -> String {
+    command.replace("\\n", "\n").replace(['\'', '"'], " ")
 }
 
 /// Materialize the shim when `forbidden`, and publish it for the context builders.
@@ -665,7 +673,10 @@ mod tests {
             ("bash -c", "bash -c 'cargo test'".to_string()),
             ("nested sh -c", "sh -c 'cargo build'".to_string()),
             ("subshell", "(cargo test)".to_string()),
-            ("xargs", "printf 'cargo test\\n' | xargs".to_string()),
+            (
+                "xargs",
+                "printf 'test --no-run\\n' | xargs cargo".to_string(),
+            ),
             (
                 "python subprocess",
                 "python3 -c 'import subprocess;subprocess.run([\"cargo\",\"test\"])'".to_string(),
