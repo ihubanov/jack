@@ -6337,7 +6337,7 @@ impl ToolRunner for PermittedRunner {
             output.content.push_str("\n\n");
             output
                 .content
-                .push_str(jack_perm::local_build_evasion_note(probe));
+                .push_str(&jack_perm::local_build_evasion_note(probe));
         }
         output
     }
