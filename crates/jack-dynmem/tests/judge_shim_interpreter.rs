@@ -46,7 +46,11 @@ fn shim_source() -> String {
         shim.push_str(line);
         shim.push('\n');
     }
-    assert!(!shim.is_empty(), "no SHIM heredoc found in {}", install.display());
+    assert!(
+        !shim.is_empty(),
+        "no SHIM heredoc found in {}",
+        install.display()
+    );
     shim
 }
 
