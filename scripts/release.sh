@@ -57,6 +57,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
+# HOW THE BUNDLED JUDGE INTERPRETER MAY BE RUN is decided ONCE, from its ELF header (#709): the
+# only Linux runner is aarch64 while this artifact is x86_64-musl, so being able to EXECUTE the
+# staged interpreter is not a given. ops/py-run-mode.sh owns that decision (native / qemu /
+# inspect) and the e_machine gates behind it; every place below that needs the interpreter — the
+# #516 import trace, the post-strip probe, the post-prune witness — goes through the one mechanism
+# it sets up. `ops/` is bash-only tooling and is excluded from the export, which is why this is a
+# source (the build job has the checkout).
+# shellcheck source=../ops/py-run-mode.sh
+# shellcheck disable=SC1091
+. "$ROOT/ops/py-run-mode.sh"
+
 VERSION="${CI_COMMIT_TAG:-}"
 # SHIPPED default: musl-static (M8 decision, #99). Override with --target x86_64-unknown-linux-gnu
 # for the non-default glibc-static route.
@@ -559,6 +570,13 @@ fi
 # derived digest is recorded in the ARTIFACT's bundle.lock as PYTHON_RUNTIME_STAGED_SHA256 (below)
 # and install.sh verifies against it. The prune set is recorded in
 # docs/provenance/ci/516-bundled-python.md — keep the two in sync.
+#
+# RUN MODE (#709). Everything the prune needs — the import trace that authorises it, the
+# post-strip probe, the final witness — used to EXECUTE the staged interpreter. Under the aarch64
+# build job the staged one is x86_64, so both died with "Exec format error" (rc=126). The mode is
+# now decided from the ELF header alone (ops/py-run-mode.sh): native, explicit qemu, or `inspect`,
+# where the arch-independent work runs under a HOST interpreter and the build says out loud which
+# parts it therefore did NOT verify.
 sha256_hex() {  # sha256_hex <file> — hex digest to stdout; 1 when no digest tool exists
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d' ' -f1
@@ -616,6 +634,23 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
             { echo "release: ERROR: cannot extract $PYTHON_RUNTIME for pruning" >&2; exit 1; }
         [ -x "$PY_WORK/python/bin/python3" ] ||
             { echo "release: ERROR: $PYTHON_RUNTIME has no python/bin/python3 — refusing to prune an unexpected tree" >&2; exit 1; }
+        # HOW IT MAY BE RUN (#709) — decided ONCE, here, before anything executes it, and gated on
+        # the staged interpreter's OWN ELF header: a wrong arch is fatal in every mode, because the
+        # bundle would carry it to the consumer. The mode is native / qemu / inspect; inspect is not
+        # a pass, it is a different, stated verification (see the trace and probe below).
+        pymode_setup "$PY_WORK/python/bin/python3" "$PY_WORK/python" || {
+            echo "release: ERROR: cannot decide whether the staged interpreter can run here (#709)" >&2
+            exit 1
+        }
+        PY_BIN="$PY_WORK/python/bin/python3.12"
+        PY_LIBVER="$(basename "$PY_BIN" | sed -n 's/^python\([0-9]*\.[0-9]*\)$/\1/p')"
+        [ -n "$PY_LIBVER" ] ||
+            { echo "release: ERROR: cannot read the runtime's python version from $(basename "$PY_BIN") (#516)" >&2; exit 1; }
+        case "$PY_EXEC_MODE" in
+            inspect) PY_WHO="the HOST interpreter $PY_HOSTPY (the bundled one was NOT executed)" ;;
+            *)       PY_WHO="the bundled interpreter ($PY_EXEC_MODE)" ;;
+        esac
+        echo "release: interpreter RUN MODE: $PY_EXEC_MODE — $PY_EXEC_DETAIL$PY_EXEC_NOTE"
         [ -f "$PY_WORK/$PY_LIC_PATH" ] ||
             { echo "release: ERROR: the bundled runtime has no $PY_LIC_PATH — refusing to ship without its PSF-2.0 text (#516)" >&2; exit 1; }
         PY_KB_BEFORE="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
@@ -677,17 +712,28 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         PY_TRACE="$PY_WORK/.import-trace.txt"
         PY_TRACE_ERR="$PY_WORK/.import-trace.err"
         PY_TRACE_RC=0
-        TRACE_ROOT="$PY_WORK/python" "$PY_WORK/python/bin/python3" -I -B \
+        # The trace is ARCH-INDEPENDENT work: it runs the zipapp in-process and records which of
+        # its own modules come from where, so under `inspect` it runs under the host interpreter and
+        # is folded onto the BUNDLED layout afterwards. It stays the authority for every prune.
+        TRACE_ROOT="$PY_WORK/python"
+        export TRACE_ROOT
+        pymode_run "$PY_WORK/python/bin/python3" -I -B \
             "$ROOT/scripts/python-import-trace.py" "$STAGE/hunch.pyz" --selftest \
             > "$PY_TRACE" 2> "$PY_TRACE_ERR" || PY_TRACE_RC=$?
+        unset TRACE_ROOT
         [ "$PY_TRACE_RC" -eq 0 ] || {
-            echo "release: ERROR: hunch --selftest failed under the bundled interpreter (rc=$PY_TRACE_RC) — refusing to prune a runtime that cannot run the judge (#516)" >&2
+            echo "release: ERROR: hunch --selftest failed under $PY_WHO (rc=$PY_TRACE_RC, mode $PY_EXEC_MODE) — refusing to prune a runtime that cannot run the judge (#516)" >&2
             sed -n '1,40p' "$PY_TRACE_ERR" >&2
             exit 1
         }
+        if [ "$PY_EXEC_MODE" = inspect ]; then
+            # Fold the host stdlib prefixes to `lib/<ver>/`, or every candidate that lives in the
+            # stdlib would look UNIMPORTED and be pruned on evidence that could never match.
+            pymode_trace_fold "$PY_TRACE" "$PY_LIBVER" "$PY_HOSTPY"
+        fi
         PY_TRACE_N="$(awk '!/^#/ { n++ } END { print n+0 }' "$PY_TRACE")"
-        echo "release: python import trace — $PY_TRACE_N module paths from hunch --selftest under the bundled interpreter"
-        grep -m1 '^SELFTEST ' "$PY_TRACE_ERR" | sed 's/^/release: bundled interpreter: /' || true
+        echo "release: python import trace — $PY_TRACE_N module paths from hunch --selftest under $PY_WHO"
+        grep -m1 '^SELFTEST ' "$PY_TRACE_ERR" | sed "s|^|release: witness via $PY_WHO: |" || true
 
         # FAIL BOTH WAYS: a candidate the trace shows loaded is never deleted (below), and the
         # pruned tree must still pass the SAME --selftest after deletion. Either failure aborts
@@ -747,7 +793,6 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         # `undefined symbol: , version `. The Rust toolchain shipped by the SAME build image also
         # carries LLVM's objcopy, which preserves the layout. `LD_LIBRARY_PATH` points at that
         # toolchain's lib dir so `rust-objcopy` finds its `libLLVM`.
-        PY_BIN="$PY_WORK/python/bin/python3.12"
         [ -f "$PY_BIN" ] ||
             { echo "release: ERROR: the bundled runtime has no bin/python3.12 — refusing to ship an unmeasured interpreter (#516)" >&2; exit 1; }
         PY_RUSTC="$(command -v rustc || true)"
@@ -781,22 +826,45 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         # If the stripped run fails, restore the byte-identical unstripped binary and WARN — a size
         # regression is not a build failure. Only a runtime that cannot run even UNSTRIPPED is a
         # FAILURE, because then nothing shippable remains.
-        py_probe() {  # py_probe <python> <out> — 0 iff it starts AND the judge's selftest passes
+        #
+        # #709: in `inspect` mode NOTHING is executed, so an "Exec format error" can never be
+        # misread as a strip defect. The strip is then proven by INSPECTION instead
+        # (ops/py-run-mode.sh: same arch, .debug_* gone, unchanged load shape, byte-identical
+        # dynamic link tables), which is exactly what a strip defect breaks and exactly what an arch
+        # mismatch does not. A failure there is still a full rollback + WARN, never an abort: with
+        # the interpreter unrunnable, "also re-run it and see" cannot tell us anything new.
+        SELECTED_OUT="$PY_WORK/.selftest.out"
+        py_selftest() {  # py_selftest <python> <out> — run the judge's selftest through the mode
+            : > "$2"
+            pymode_run "$1" -I -B "$STAGE/hunch.pyz" --selftest > "$2" 2>&1
+        }
+        py_probe() {  # py_probe <python> <out> — 0 iff it STARTS and the judge's selftest passes
             : > "$2"  # never let a failed start leave a stale selftest log behind
             "$1" -I -B -c pass > /dev/null 2>&1 || return 1
-            "$1" -I -B "$STAGE/hunch.pyz" --selftest > "$2" 2>&1
+            py_selftest "$1" "$2"
         }
-        if py_probe "$PY_BIN" "$PY_WORK/.selftest.out"; then
-            echo "release: stripped bin/python3.12 debug info with rust-objcopy --strip-debug"
+        if [ "$PY_EXEC_MODE" = inspect ]; then
+            if pymode_strip_check "$PY_WORK/.python3.12.pre-strip" "$PY_BIN"; then
+                echo "release: stripped bin/python3.12 debug info with rust-objcopy --strip-debug (verified by INSPECTION — no start was possible on this host)"
+            else
+                echo "release: WARNING: the STRIPPED interpreter failed INSPECTION (not execution) — restoring the unstripped bin/python3.12 (#516)" >&2
+                cp -p "$PY_WORK/.python3.12.pre-strip" "$PY_BIN" ||
+                    { echo "release: ERROR: cannot restore the unstripped bin/python3.12 (#516)" >&2; exit 1; }
+                PY_STRIPPED=0
+                pymode_strip_check "$PY_WORK/.python3.12.pre-strip" "$PY_BIN" &&
+                    echo "release: WARNING: shipping the UNSTRIPPED bin/python3.12 — it is the byte-identical pre-strip file (#516)" >&2
+            fi
+        elif py_probe "$PY_BIN" "$SELECTED_OUT"; then
+            echo "release: stripped bin/python3.12 debug info with rust-objcopy --strip-debug (verified by a RUN under $PY_EXEC_MODE)"
         else
             echo "release: WARNING: the STRIPPED interpreter failed its run-probe — restoring the unstripped bin/python3.12 (a size regression is accepted over a broken judge) (#516)" >&2
-            sed -n '1,20p' "$PY_WORK/.selftest.out" >&2 || true
+            sed -n '1,20p' "$SELECTED_OUT" >&2 || true
             cp -p "$PY_WORK/.python3.12.pre-strip" "$PY_BIN" ||
                 { echo "release: ERROR: cannot restore the unstripped bin/python3.12 (#516)" >&2; exit 1; }
             PY_STRIPPED=0
-            py_probe "$PY_BIN" "$PY_WORK/.selftest.out" || {
+            py_probe "$PY_BIN" "$SELECTED_OUT" || {
                 echo "release: ERROR: bin/python3.12 does not run even UNSTRIPPED — refusing to ship a broken interpreter (#516)" >&2
-                sed -n '1,40p' "$PY_WORK/.selftest.out" >&2 || true
+                sed -n '1,40p' "$SELECTED_OUT" >&2 || true
                 exit 1
             }
             echo "release: WARNING: shipping the UNSTRIPPED bin/python3.12 — the unstripped run-probe (start + hunch --selftest) passes (#516)" >&2
@@ -807,9 +875,20 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         echo "release: bin/python3.12 $PY_BIN_KB_BEFORE KiB -> $PY_BIN_KB_AFTER KiB (stripped=$PY_STRIPPED)"
         echo "release: python runtime total unpacked before/after strip: $PY_KB_PRESTRIP KiB -> $PY_KB_AFTER_STRIP KiB (stripped=$PY_STRIPPED)"
 
-        # The pruned (and, when it was runnable, stripped) tree must still run the judge. The probe
-        # above ran this exact selftest; this prints the accepted witness line for the build trace.
-        grep -m1 '^SELFTEST ' "$PY_WORK/.selftest.out" | sed 's/^/release: pruned runtime: /' || true
+        # The pruned (and, when executed, stripped) tree must still run the judge. Executed modes
+        # already ran this exact selftest in the probe above; `inspect` has not, and must: the prune
+        # is what can break the judge, so the witness is regenerated here instead of skipped, and a
+        # failure is fatal. Its verdict is the HOST interpreter's, though — a failure could also be a
+        # host-python incompatibility, so the message names both.
+        if [ "$PY_EXEC_MODE" = inspect ]; then
+            py_selftest "$PY_BIN" "$SELECTED_OUT" || {
+                echo "release: ERROR: the PRUNED runtime fails hunch --selftest under the host interpreter (rc=$?, mode inspect) — a path the judge loads was pruned, or the host python is incompatible (#516)" >&2
+                sed -n '1,40p' "$SELECTED_OUT" >&2 || true
+                exit 1
+            }
+        fi
+        # The accepted witness line for the build trace, always labelled with WHO produced it.
+        grep -m1 '^SELFTEST ' "$SELECTED_OUT" | sed "s|^|release: witness via $PY_WHO: |" || true
         PY_PYC_AFTER="$(find "$PY_WORK/python" -type f -name '*.pyc' | wc -l | tr -d ' ')"
         [ "$PY_PYC_AFTER" = "$PY_PYC_BEFORE" ] || {
             echo "release: ERROR: the tracing runs wrote bytecode into the runtime ($PY_PYC_BEFORE -> $PY_PYC_AFTER .pyc) — the deterministic re-pack would not be reproducible (#516)" >&2
@@ -828,6 +907,18 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         echo "release: pruned python runtime $PY_VER ($PY_BYTES B download -> $PY_STAGED_BYTES B staged; $PY_KB_BEFORE KiB -> $PY_KB_AFTER KiB unpacked)"
         echo "release: python runtime upstream sha256=$PY_SHA staged sha256=$PY_STAGED_SHA"
     else
+        # Nothing below unpacks or runs this tree, so the arch of the one file that MUST be
+        # target-native is read straight out of the tarball and gated here (#709): a wrong-arch
+        # runtime would otherwise travel all the way to "Exec format error" on the consumer's CPU.
+        PY_MEMBER_TMP="$STAGE/.python3.member"
+        if ! tar -xOf "$PYTHON_RUNTIME" python/bin/python3 > "$PY_MEMBER_TMP" 2>/dev/null &&
+           ! tar -xOf "$PYTHON_RUNTIME" python/bin/python3.12 > "$PY_MEMBER_TMP" 2>/dev/null; then
+            echo "release: ERROR: $PYTHON_RUNTIME carries neither python/bin/python3 nor python/bin/python3.12 — cannot verify its arch (#709)" >&2
+            exit 1
+        fi
+        pymode_check_arch "$PY_MEMBER_TMP" "$(basename "$PYTHON_RUNTIME") python/bin/python3" ||
+            { echo "release: ERROR: the python runtime is not built for $TRIPLE (#709)" >&2; exit 1; }
+        rm -f "$PY_MEMBER_TMP"
         install -m 0644 "$PYTHON_RUNTIME" "$STAGE/python-runtime.tar.gz"
         PY_STAGED_SHA="$PY_SHA"
         if ! tar -xOf "$PYTHON_RUNTIME" "$PY_LIC_PATH" > "$STAGE/THIRD-PARTY-LICENSES/python.LICENSE" 2>/dev/null; then
