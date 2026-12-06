@@ -6335,7 +6335,9 @@ impl ToolRunner for PermittedRunner {
         // turn should end in a report.
         if let Some(probe) = probe {
             output.content.push_str("\n\n");
-            output.content.push_str(jack_perm::local_build_evasion_note(probe));
+            output
+                .content
+                .push_str(jack_perm::local_build_evasion_note(probe));
         }
         output
     }

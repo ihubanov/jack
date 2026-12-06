@@ -55,13 +55,14 @@ pub use no_local_build::{
     LOCAL_BUILD_ALLOW_ENV_KEYS, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV, LOCAL_BUILD_ENV_KEYS,
     LOCAL_BUILD_POLICY, LOCAL_BUILD_REMOTE_PATH,
 };
-pub use remote_shim::{
-    apply_if_armed, local_build_evasion_note, local_build_evasion_probe, session_shim, EvasionProbe,
-    EVASION_NOTE_PREFIX, GUARDED_TOOLS, NO_REAL_BINARY_EXIT, REFUSED_EXIT, SHIM_DIR_NAME,
-};
 pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,
+};
+pub use remote_shim::{
+    apply_if_armed, local_build_evasion_note, local_build_evasion_probe, session_shim,
+    EvasionProbe, EVASION_NOTE_PREFIX, GUARDED_TOOLS, NO_REAL_BINARY_EXIT, REFUSED_EXIT,
+    SHIM_DIR_NAME,
 };
 pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;

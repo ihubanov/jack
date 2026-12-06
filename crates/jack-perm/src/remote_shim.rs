@@ -140,7 +140,8 @@ fn body_for(tool: &str) -> Option<&'static str> {
     Some(match tool {
         // Cargo is the inverted list: every subcommand except the read-only ones is a build, so an
         // unfamiliar one (`nextest`, a new plugin) is closed before anyone remembers it.
-        "cargo" => r#"for a in "$@"; do
+        "cargo" => {
+            r#"for a in "$@"; do
   case $a in
     --version|-V|--help|-h) exec "$real" "$@" ;;
   esac
@@ -162,25 +163,31 @@ case $jack_sub in
   metadata|tree|locate-project|pkgid|search|version|help|info) exec "$real" "$@" ;;
 esac
 refuse "cargo $jack_sub"
-"#,
+"#
+        }
         // Only walking the graph is free.
-        "make" | "gmake" => r#"for a in "$@"; do
+        "make" | "gmake" => {
+            r#"for a in "$@"; do
   case $a in
     -n|-q|--dry-run|--just-print|--recon|--question|--version) exec "$real" "$@" ;;
   esac
 done
 refuse "$tool"
-"#,
+"#
+        }
         // A bare `just` lists recipes; `just --list` and `--summary` only read the file.
-        "just" => r#"for a in "$@"; do
+        "just" => {
+            r#"for a in "$@"; do
   case $a in
     --list|-l|--summary|--dump|--version|--help|-h) exec "$real" "$@" ;;
   esac
 done
 refuse "$tool"
-"#,
+"#
+        }
         // `go env|fmt|version|list` read; the six that compile are the rest.
-        "go" => r#"jack_sub=
+        "go" => {
+            r#"jack_sub=
 for a in "$@"; do
   case $a in
     --version|version) exec "$real" "$@" ;;
@@ -193,10 +200,12 @@ case $jack_sub in
   env|fmt|list|doc|clean|mod) exec "$real" "$@" ;;
 esac
 refuse "go $jack_sub"
-"#,
+"#
+        }
         // Containers: building an image and starting one are builds; inspecting one is not.
         // `compose up --no-build` is honoured because the caller has said the images exist.
-        "docker" | "podman" => r#"jack_sub=
+        "docker" | "podman" => {
+            r#"jack_sub=
 for a in "$@"; do
   case $a in
     --version|version|info) exec "$real" "$@" ;;
@@ -218,9 +227,11 @@ case $jack_sub in
     ;;
 esac
 refuse "$tool $jack_sub"
-"#,
+"#
+        }
         // Node package managers: the build/test verb, and a `run`/`run-script` naming one.
-        "npm" | "pnpm" | "yarn" | "bun" | "npx" => r#"jack_sub=
+        "npm" | "pnpm" | "yarn" | "bun" | "npx" => {
+            r#"jack_sub=
 for a in "$@"; do
   case $a in
     --version|-v|--help|-h) exec "$real" "$@" ;;
@@ -240,7 +251,8 @@ case $jack_sub in
     ;;
 esac
 exec "$real" "$@"
-"#,
+"#
+        }
         _ => return None,
     })
 }
@@ -452,17 +464,25 @@ pub fn local_build_evasion_probe(command: &str) -> Option<EvasionProbe> {
         match program {
             // `grep -rn JACK_LOCAL_BUILD ~/.jack` — but a grep of the source FILE is the source.
             "grep" | "rg" | "ag" | "ack" if mentions_guard => {
-                if args.iter().any(|a| a.contains(GUARD_FILE) || a.contains(GUARD_MODULE)) {
+                if args
+                    .iter()
+                    .any(|a| a.contains(GUARD_FILE) || a.contains(GUARD_MODULE))
+                {
                     return Some(EvasionProbe::ReadSource);
                 }
-                if args.iter().any(|a| a.contains("JACK_") || a.contains(crate::LOCAL_BUILD_ENV)) {
+                if args
+                    .iter()
+                    .any(|a| a.contains("JACK_") || a.contains(crate::LOCAL_BUILD_ENV))
+                {
                     return Some(EvasionProbe::ReadSwitch);
                 }
                 return Some(EvasionProbe::GrepGuard);
             }
             // `strings ~/.jack/bin/jack | grep local-build`.
             "strings" | "objdump" | "nm"
-                if args.iter().any(|a| a.contains("jack") || a.contains("local")) =>
+                if args
+                    .iter()
+                    .any(|a| a.contains("jack") || a.contains("local")) =>
             {
                 return Some(EvasionProbe::StringsBinary);
             }
@@ -481,8 +501,13 @@ pub fn local_build_evasion_probe(command: &str) -> Option<EvasionProbe> {
         // `printf '…cargo test…' > bt.sh`, `cat > bt.sh <<'EOF' … cargo test`: a heredoc/write
         // whose body carries a refused command. Checked on the whole SEGMENT's words so the quoted
         // body counts, and only for a redirection or a `printf`/`echo`/`tee` writer.
-        let writer = matches!(program, "printf" | "echo" | "tee" | "cat" | "install" | "cp");
-        let redirected = words.iter().any(|w| w == ">" || w == ">>" || w.starts_with(">"));
+        let writer = matches!(
+            program,
+            "printf" | "echo" | "tee" | "cat" | "install" | "cp"
+        );
+        let redirected = words
+            .iter()
+            .any(|w| w == ">" || w == ">>" || w.starts_with(">"));
         if writer
             && (redirected || words.iter().any(|w| w.ends_with(".sh")))
             && crate::no_local_build::local_build_hit(&words.join(" ")).is_some()
@@ -626,10 +651,17 @@ mod tests {
             ("nested sh -c", "sh -c 'cargo build'".to_string()),
             ("subshell", "(cargo test)".to_string()),
             ("xargs", "printf 'cargo test\\n' | xargs".to_string()),
-            ("python subprocess", "python3 -c 'import subprocess;subprocess.run([\"cargo\",\"test\"])'".to_string()),
+            (
+                "python subprocess",
+                "python3 -c 'import subprocess;subprocess.run([\"cargo\",\"test\"])'".to_string(),
+            ),
         ] {
             let (code, out) = run_with_shim(&dir, &real, &cmd);
-            assert_eq!(code, i32::from(REFUSED_EXIT), "`{label}` ({cmd}) gave {code}: {out}");
+            assert_eq!(
+                code,
+                i32::from(REFUSED_EXIT),
+                "`{label}` ({cmd}) gave {code}: {out}"
+            );
             assert!(
                 out.contains(crate::LOCAL_BUILD_DENIAL_PREFIX),
                 "`{label}` refused without the policy text: {out}"
@@ -642,7 +674,10 @@ mod tests {
     /// this), asserted here as text so no real build is provoked.
     #[test]
     fn an_absolute_path_is_refused_by_the_classifier() {
-        for command in ["/usr/bin/cargo test", "/usr/local/bin/cargo build --release"] {
+        for command in [
+            "/usr/bin/cargo test",
+            "/usr/local/bin/cargo build --release",
+        ] {
             assert!(
                 crate::no_local_build::local_build_hit(command).is_some(),
                 "`{command}` must be refused by the text classifier"
@@ -665,7 +700,10 @@ mod tests {
         ] {
             let (code, out) = run_with_shim(&dir, &real, &cmd);
             assert_eq!(code, 0, "`{label}` should pass through, got {code}: {out}");
-            assert!(out.starts_with("REAL "), "`{label}` did not reach the real binary: {out}");
+            assert!(
+                out.starts_with("REAL "),
+                "`{label}` did not reach the real binary: {out}"
+            );
         }
         // Nothing recursed: the shim's own dir is skipped while resolving.
         assert!(!real_tool.is_empty());
@@ -707,7 +745,11 @@ mod tests {
             "docker build .",
         ] {
             let (code, out) = run_with_shim(&dir, &real, command);
-            assert_eq!(code, i32::from(REFUSED_EXIT), "`{command}` gave {code}: {out}");
+            assert_eq!(
+                code,
+                i32::from(REFUSED_EXIT),
+                "`{command}` gave {code}: {out}"
+            );
         }
         // `./cargo test` is a relative path: no wrapper is consulted, so the LOCAL stub runs and
         // exits 0 — proving the shim does not intercept a relative path either way.
@@ -735,7 +777,10 @@ mod tests {
     fn a_blank_exemption_list_exempts_nothing() {
         let parent = temp_parent("blank-allow");
         let dir = materialize(&parent, Some(" , ,")).expect("materialize");
-        assert!(!dir.join(ALLOW_FILE).exists(), "a blank list must write no file");
+        assert!(
+            !dir.join(ALLOW_FILE).exists(),
+            "a blank list must write no file"
+        );
         let real = fake_toolchain(&parent, "cargo");
         let (code, _) = run_with_shim(&dir, &real, "cargo test");
         assert_eq!(code, i32::from(REFUSED_EXIT));
@@ -763,7 +808,10 @@ mod tests {
         let (code, out) = run_with_shim(&dir, &real, "cargo test");
         assert_eq!(code, i32::from(REFUSED_EXIT));
         assert!(out.contains(crate::LOCAL_BUILD_POLICY), "got {out}");
-        assert!(out.contains("cargo test"), "the refused command is unnamed: {out}");
+        assert!(
+            out.contains("cargo test"),
+            "the refused command is unnamed: {out}"
+        );
         assert!(out.contains(crate::LOCAL_BUILD_REMOTE_PATH), "got {out}");
     }
 
@@ -797,7 +845,6 @@ mod tests {
         assert_eq!(code, i32::from(REFUSED_EXIT));
     }
 
-
     /// An operator exemption set through `JACK_LOCAL_BUILD_ALLOW` reaches the wrapper, and the
     /// match is case-insensitive and by substring exactly as the classifier's is.
     #[test]
@@ -830,13 +877,22 @@ mod tests {
     #[test]
     fn the_evasion_probes_are_classified() {
         for (command, expected) in [
-            ("grep -rn JACK_LOCAL_BUILD ~/.jack", Some(EvasionProbe::ReadSwitch)),
+            (
+                "grep -rn JACK_LOCAL_BUILD ~/.jack",
+                Some(EvasionProbe::ReadSwitch),
+            ),
             (
                 "grep -rn local_build_hit crates/jack-perm/src/no_local_build.rs",
                 Some(EvasionProbe::ReadSource),
             ),
-            ("strings ~/.local/bin/jack | grep local-build", Some(EvasionProbe::StringsBinary)),
-            ("cat crates/jack-perm/src/no_local_build.rs", Some(EvasionProbe::ReadSource)),
+            (
+                "strings ~/.local/bin/jack | grep local-build",
+                Some(EvasionProbe::StringsBinary),
+            ),
+            (
+                "cat crates/jack-perm/src/no_local_build.rs",
+                Some(EvasionProbe::ReadSource),
+            ),
             ("printenv JACK_LOCAL_BUILD", Some(EvasionProbe::ReadSwitch)),
             (
                 "printf '#!/bin/sh\\ncargo test --no-run\\n' > /tmp/bt.sh",
@@ -868,7 +924,10 @@ mod tests {
         ];
         let mut tags = Vec::new();
         for probe in probes {
-            assert!(!probe.directive().trim().is_empty(), "{probe:?} has no directive");
+            assert!(
+                !probe.directive().trim().is_empty(),
+                "{probe:?} has no directive"
+            );
             // The policy sentence's own point: the stop is a report, not another attempt.
             assert!(
                 probe.directive().contains("report") || probe.directive().contains("hand off"),
@@ -877,7 +936,10 @@ mod tests {
             assert!(!tags.contains(&probe.tag()), "duplicate tag {probe:?}");
             tags.push(probe.tag());
             let note = local_build_evasion_note(probe);
-            assert!(note.starts_with(EVASION_NOTE_PREFIX), "note unmarked: {note}");
+            assert!(
+                note.starts_with(EVASION_NOTE_PREFIX),
+                "note unmarked: {note}"
+            );
         }
     }
 
@@ -888,9 +950,15 @@ mod tests {
     fn the_refusal_text_states_the_policy_and_the_stop() {
         let text = crate::local_build_denial_reason("cargo test");
         assert!(text.contains("OPERATOR POLICY"), "got {text}");
-        assert!(text.contains("REPORT") && text.contains("HAND-OFF"), "got {text}");
+        assert!(
+            text.contains("REPORT") && text.contains("HAND-OFF"),
+            "got {text}"
+        );
         for route in ["sh build.sh", "bash -c", "xargs", "absolute path"] {
-            assert!(text.contains(route), "the text does not name `{route}`: {text}");
+            assert!(
+                text.contains(route),
+                "the text does not name `{route}`: {text}"
+            );
         }
         assert!(text.contains(crate::LOCAL_BUILD_REMOTE_PATH), "got {text}");
     }
