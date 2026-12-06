@@ -1381,7 +1381,10 @@ const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 /// can exit first. Reporting at that exit announced completion while the live child still held its
 /// output, and the group kill that followed destroyed it. The supervisor now waits for the group
 /// to drain and reads the output then; `TaskStop` (which signals the group) still ends it early.
+// The same parameter set as [`run`] (it IS the foreground spawn path, minus the caller), so it
+// carries the same allow rather than a second struct that would drift from the one above.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_background(
     command: &str,
     description: &str,
