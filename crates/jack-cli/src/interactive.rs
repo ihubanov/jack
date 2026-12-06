@@ -52,7 +52,7 @@ use jack_perm::{
     WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
-use jack_tools::{Tool as _, ToolContext};
+use jack_tools::{schedule_store, Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
     PointerAction, PointerKind, RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,
@@ -320,16 +320,23 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
 /// lane is left untouched and reported by name instead — held, not stolen, so its owner's next idle
 /// tick still finds it due and runs it as the owner's turn in the owner's project.
 ///
-/// Returns one notice text per held row. They come back rather than being drawn here because
-/// `TuiUi::emit` is an `async fn` that MUTATES renderer state before it resolves: a synchronous
-/// callback would drop its future and the notice would never land. The caller is already async, so
-/// it awaits one emit per line.
-fn fire_due_schedules(
+/// #819: two things are drawn BESIDES the queued turn, because a schedule firing was otherwise
+/// silent — the row simply appeared in the queue and the honest answer to "did it ever fire?" was a
+/// guess. Each firing gets one settled notice, and the session's armed count is republished so the
+/// footer cell falls as the timer is consumed.
+///
+/// The count is read from the store on EVERY pass rather than moved by each caller: arming happens
+/// in a model turn, firing here and cancelling in a slash command, so the tick is the one place all
+/// three pass through. It is emitted only when it CHANGES, so an idle second costs a read and no
+/// frame.
+async fn fire_due_schedules<B: Backend + Send>(
     config_home: &std::path::Path,
-    session: &str,
     queue: &jack_core::PromptQueue,
-) -> Vec<String> {
-    let mut notices = Vec::new();
+    session: &str,
+    ui: &TuiUi<B>,
+    armed: &std::sync::atomic::AtomicUsize,
+    announced: &std::sync::Mutex<Vec<String>>,
+) {
     match jack_tools::schedule_store::fire_owned(
         config_home,
         jack_tools::schedule_store::now_ms(),
@@ -337,31 +344,98 @@ fn fire_due_schedules(
     ) {
         Ok(fired) if fired.due.is_empty() && fired.held.is_empty() => {}
         Ok(fired) => {
-            // #820: a row due under another lane is left alone and NAMED, so the operator can tell
-            // "armed and waiting for its owner" from "fired here" without opening the store.
-            for held in &fired.held {
-                notices.push(format!(
-                    "-!- schedule {} is due, held for its owner {}",
-                    held.id,
-                    held.owner_session
-                        .as_deref()
-                        .unwrap_or("(none: remove or re-add)")
-                ));
+            if !fired.due.is_empty() {
+                let text = fired
+                    .due
+                    .iter()
+                    .map(|due| due.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for due in &fired.due {
+                    // One row per firing, under the schedule's own id: the operator sees that the
+                    // timer ran even if the turn it caused is still queued behind their draft.
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Info,
+                        message: format!("schedule {} fired{}", due.id, due_suffix(due)),
+                    })
+                    .await;
+                }
+                queue.enqueue(jack_core::QueuedPrompt::new(text));
             }
-            if fired.due.is_empty() {
-                return notices;
+            // #820: a row that came due but belongs to another lane said nothing above — this
+            // session cannot fire it, so the operator is told it is waiting rather than watching a
+            // timer that never runs. A held row STAYS due, so it comes back on every tick; the
+            // notice is therefore drawn once per row, and the announced set is the held set, which
+            // lets a row announce again only after it has left and come back.
+            // The wording is built UNDER the lock and the awaits happen after it drops: a
+            // `std::sync` guard held across an `emit` is what clippy flags, and the set only has to
+            // be read and rewritten, never awaited on.
+            let fresh: Vec<String> = {
+                let mut said = announced.lock_ok();
+                let fresh: Vec<String> = fired
+                    .held
+                    .iter()
+                    .filter(|held| !said.contains(&held.id))
+                    .map(|held| {
+                        format!(
+                            "schedule {} held — owner {} is not running ({})",
+                            held.id,
+                            held_owner(held),
+                            held.prompt.trim().lines().next().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                *said = fired.held.iter().map(|held| held.id.clone()).collect();
+                fresh
+            };
+            for message in fresh {
+                ui.emit(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Info,
+                    message,
+                })
+                .await;
             }
-            let text = fired
-                .due
-                .iter()
-                .map(|due| due.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            queue.enqueue(jack_core::QueuedPrompt::new(text));
+            publish_armed_schedules(armed, fired.remaining, ui).await;
         }
         Err(err) => eprintln!("error: schedule: {err}"),
     }
-    notices
+}
+
+/// The label for the lane a held row waits for: the project name, else the head of the session id,
+/// else a plain "unknown" for an ownerless legacy record.
+fn held_owner(schedule: &jack_tools::schedule_store::Schedule) -> String {
+    let Some(session) = schedule.owner_session.as_deref() else {
+        return "none recorded".to_string();
+    };
+    match schedule.owner_cwd.as_deref() {
+        Some(cwd) => jack_tools::schedule_store::Owner {
+            session: session.to_string(),
+            cwd: cwd.to_string(),
+        }
+        .label(),
+        None => session.chars().take(8).collect(),
+    }
+}
+
+/// `" (last fire)"` for a row that went with this firing, and nothing otherwise.
+fn due_suffix(due: &jack_tools::schedule_store::Due) -> &'static str {
+    if due.last {
+        " (last fire)"
+    } else {
+        ""
+    }
+}
+
+/// #819: push the session's armed-schedule count when it differs from the last one pushed, so the
+/// footer cell tracks arm/fire/cancel without any of the three having to know about the bar.
+async fn publish_armed_schedules<B: Backend + Send>(
+    last: &std::sync::atomic::AtomicUsize,
+    now: usize,
+    ui: &TuiUi<B>,
+) {
+    if last.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+        ui.emit(UiEvent::SchedulesChanged { count: now }).await;
+    }
 }
 
 /// #552: wait for a relay burst to go quiet, with a ceiling on the TOTAL wait.
@@ -1587,11 +1661,15 @@ pub async fn run_interactive(
     // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
     // resolving the home a second time from the environment.
+    // #820: the tool is stamped with THIS session, so a row it arms is owned here and only this
+    // session's idle tick fires it. The id is resolved once at startup and is the same one the
+    // tick reads per pass; a `/resume` re-registers below with the adopted session.
+    // The owner cell is KEPT: the set is handed to the runtime below, so a `/resume` later cannot
+    // re-register the tool, and the cell is what it retargets instead of a stamp that goes stale.
+    let schedule_owner = jack_tools::owner_cell(plan.id.clone(), cwd.display().to_string());
     set.register(Arc::new(
         jack_tools::ScheduleTool::with_config_home(config_home.clone())
-            // #820: a row armed here belongs to THIS session, so a sibling lane's tick holds it
-            // instead of running it in another project with the wrong tools, cwd and memory.
-            .with_owner(plan.id.clone(), cwd.display().to_string()),
+            .with_owner_cell(Arc::clone(&schedule_owner)),
     ));
     // #314: the self-map tool, on the same capture-less route as `Config` and `Schedule` above.
     // It resolves its live facts per call (provider, model, trust, the skill set), and the
@@ -3456,6 +3534,11 @@ pub async fn run_interactive(
             }
         }
     }
+    // #819: the armed-schedule count last pushed to the footer. Held across turns so the cell is
+    // republished only when the number actually changes, and never once per idle tick.
+    let armed_schedules = AtomicUsize::new(0);
+    // #819/#820: the held schedules already announced, so a row that stays due is named once.
+    let announced_held = std::sync::Mutex::new(Vec::new());
     loop {
         // #799: the peer that woke THIS turn, and the body it is attributed with. `None` for every
         // operator submit and every report relay, so the two can never be confused downstream.
@@ -3611,14 +3694,34 @@ pub async fn run_interactive(
                     // #626: the same tick fires this session's due schedules. It shares the poll
                     // rather than adding a second timer: both are "something outside this process
                     // wants a turn", or have identical cost when idle (one read of a small file).
-                    // #820: it passes this session's own id, so it fires only ITS rows.
-                    for notice in fire_due_schedules(&config_home, &plan.id, &queued_prompts) {
-                        ui.emit(UiEvent::Notice {
-                            level: jack_tui::NoticeLevel::Info,
-                            message: notice,
-                        })
-                        .await;
+                    // #819: the session id is read HERE, not captured once, so a `/resume`
+                    // midway through the loop stamps later schedules with the session the operator
+                    // is now actually in rather than the one they left.
+                    let schedule_session = session
+                        .as_ref()
+                        .map(|s| s.lock_ok().id().to_string())
+                        .unwrap_or_else(|| plan.id.clone());
+                    // And the tool follows the same switch, so a row armed after a `/resume` is
+                    // owned by the session the operator is actually in.
+                    if let Ok(mut cell) = schedule_owner.lock() {
+                        if cell.as_ref().map(|owner| owner.session.as_str())
+                            != Some(schedule_session.as_str())
+                        {
+                            *cell = Some(jack_tools::schedule_store::Owner {
+                                session: schedule_session.clone(),
+                                cwd: cwd.display().to_string(),
+                            });
+                        }
                     }
+                    fire_due_schedules(
+                        &config_home,
+                        &queued_prompts,
+                        &schedule_session,
+                        &ui,
+                        &armed_schedules,
+                        &announced_held,
+                    )
+                    .await;
                     // #772 §2: an open background row's tail follows a file NO event in this process
                     // announces — the job writes it from its own process. The tick is the redraw
                     // that keeps it live, and it rides this poll rather than adding a timer, like
@@ -4113,6 +4216,104 @@ pub async fn run_interactive(
                                             .await;
                                         }
                                     }
+                                }
+                                None
+                            }
+                            // #819: `/schedules` is the operator's view of the timers this
+                            // session armed — the footer cell says HOW MANY, this says WHICH. Bare,
+                            // it lists; `cancel <id>` drops one and `cancel all` the lot.
+                            //
+                            // Only this session's rows are the live list (#820): another session's
+                            // are shown under a held heading, with their owner, because a due row
+                            // that belongs elsewhere will not fire here and looks broken otherwise.
+                            "schedules" => {
+                                let arg = slash_arg(cmd, word);
+                                let sid = session
+                                    .as_ref()
+                                    .map(|s| s.lock_ok().id().to_string())
+                                    .unwrap_or_else(|| plan.id.clone());
+                                let (verb, rest) = match arg.split_once(char::is_whitespace) {
+                                    Some((verb, rest)) => (verb, rest.trim()),
+                                    None => (arg, ""),
+                                };
+                                match schedule_store::load(&config_home) {
+                                    Err(reason) => {
+                                        ui.emit(UiEvent::Error { message: reason }).await;
+                                    }
+                                    Ok(store) => match (verb, rest) {
+                                        ("", _) => {
+                                            let listed = schedule_store::render_scoped(
+                                                &store,
+                                                schedule_store::now_ms(),
+                                                Some(&sid),
+                                            );
+                                            ui.emit(UiEvent::Report { text: listed }).await;
+                                        }
+                                        ("cancel", "all") => {
+                                            match schedule_store::remove_mine(&config_home, &sid) {
+                                                Ok(0) => {
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message:
+                                                            "cancelled nothing — this session \
+                                                                  has no schedules"
+                                                                .into(),
+                                                    })
+                                                    .await;
+                                                }
+                                                Ok(n) => {
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message: format!(
+                                                            "cancelled {n} schedule(s) of this session"
+                                                        ),
+                                                    })
+                                                    .await;
+                                                }
+                                                Err(reason) => {
+                                                    ui.emit(UiEvent::Error { message: reason })
+                                                        .await;
+                                                }
+                                            }
+                                            crate::notice_sink::emit("");
+                                        }
+                                        ("cancel", "") => {
+                                            ui.emit(UiEvent::Error {
+                                                message: "/schedules cancel needs an id or `all`"
+                                                    .into(),
+                                            })
+                                            .await;
+                                        }
+                                        ("cancel", id) => {
+                                            match schedule_store::remove(&config_home, id) {
+                                                Ok(removed) => {
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message: format!(
+                                                            "cancelled {} — was: {}",
+                                                            removed.id,
+                                                            removed.prompt.trim()
+                                                        ),
+                                                    })
+                                                    .await;
+                                                }
+                                                Err(reason) => {
+                                                    ui.emit(UiEvent::Error { message: reason })
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                        (other, _) => {
+                                            ui.emit(UiEvent::Error {
+                                                message: format!(
+                                                    "/schedules {other} is not a subcommand — use \
+                                                     `/schedules`, `/schedules cancel <id>`, or \
+                                                     `/schedules cancel all`"
+                                                ),
+                                            })
+                                            .await;
+                                        }
+                                    },
                                 }
                                 None
                             }

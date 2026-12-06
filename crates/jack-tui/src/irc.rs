@@ -207,8 +207,21 @@ pub fn lag_field(ms: Option<u64>) -> Option<String> {
 ///
 /// Compact on purpose (`run: 1 agent, 2 sh, 1 mon` — the shape the issue pins): a bar cell is
 /// scarce, so `sh`/`mon` are fixed abbreviations while `agent` keeps its noun and pluralises.
+///
+/// #819: `schedules` is the one count that is not something *running* — an armed timer waits — and
+/// it belongs here anyway, because this is the only bar cell that says the session has live work
+/// owed. It is drawn at rest for exactly that reason (the others vanish with nothing running), so a
+/// session that promised a later look says so instead of looking idle. `sched` is the abbreviation,
+/// like `sh`/`mon`, and it is counted from THIS session's rows only (#820), so another lane's timers
+/// never appear as this one's promise.
 #[must_use]
-pub fn act_field(tools: usize, agents: usize, shells: usize, monitors: usize) -> Option<String> {
+pub fn act_field(
+    tools: usize,
+    agents: usize,
+    shells: usize,
+    monitors: usize,
+    schedules: usize,
+) -> Option<String> {
     let count =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts: Vec<String> = Vec::new();
@@ -223,6 +236,9 @@ pub fn act_field(tools: usize, agents: usize, shells: usize, monitors: usize) ->
     }
     if monitors > 0 {
         parts.push(format!("{monitors} mon"));
+    }
+    if schedules > 0 {
+        parts.push(format!("{schedules} sched"));
     }
     (!parts.is_empty()).then(|| format!("run: {}", parts.join(", ")))
 }
@@ -545,7 +561,7 @@ mod tests {
         assert_eq!(lag_field(Some(400)).as_deref(), Some("Lag 0.4"));
         assert_eq!(lag_field(None), None);
         // Nothing running: no field at all, so a quiet row stays short.
-        assert_eq!(act_field(0, 0, 0, 0), None);
+        assert_eq!(act_field(0, 0, 0, 0, 0), None);
     }
 
     /// #772 §3: the field names WHAT is running, in the compact shape the issue pins
@@ -553,22 +569,42 @@ mod tests {
     /// as `0 sh`. The `agent` count pluralises; the `sh`/`mon` abbreviations never do.
     #[test]
     fn act_field_breaks_the_total_down_by_kind() {
-        assert_eq!(act_field(1, 0, 0, 0).as_deref(), Some("run: 1 tool"));
+        assert_eq!(act_field(1, 0, 0, 0, 0).as_deref(), Some("run: 1 tool"));
         assert_eq!(
-            act_field(1, 0, 2, 1).as_deref(),
+            act_field(1, 0, 2, 1, 0).as_deref(),
             Some("run: 1 tool, 2 sh, 1 mon")
         );
-        assert_eq!(act_field(0, 1, 0, 0).as_deref(), Some("run: 1 agent"));
+        assert_eq!(act_field(0, 1, 0, 0, 0).as_deref(), Some("run: 1 agent"));
         assert_eq!(
-            act_field(0, 2, 3, 2).as_deref(),
+            act_field(0, 2, 3, 2, 0).as_deref(),
             Some("run: 2 agents, 3 sh, 2 mon")
         );
-        assert_eq!(act_field(0, 0, 0, 1).as_deref(), Some("run: 1 mon"));
+        assert_eq!(act_field(0, 0, 0, 1, 0).as_deref(), Some("run: 1 mon"));
         assert_eq!(
-            act_field(0, 0, 1, 0).as_deref(),
+            act_field(0, 0, 1, 0, 0).as_deref(),
             Some("run: 1 sh"),
             "a single shell is not `1 shs`"
         );
+    }
+
+    /// #819: a schedule is the one kind that is NOT running — it waits. It is therefore the one
+    /// kind that draws on an otherwise idle bar, which is the whole point: a session that promised
+    /// a later look must not look idle. It rides the run cell rather than a second cell, and it
+    /// sits last so the running kinds come first.
+    #[test]
+    fn act_field_draws_armed_schedules_and_does_so_at_rest() {
+        assert_eq!(
+            act_field(0, 0, 0, 0, 1).as_deref(),
+            Some("run: 1 sched"),
+            "an armed timer draws with nothing running at all"
+        );
+        assert_eq!(
+            act_field(1, 0, 0, 0, 2).as_deref(),
+            Some("run: 1 tool, 2 sched")
+        );
+        // Pluralises like `agent` rather than staying bare like `sh`/`mon`, since `1 sched` alone
+        // would read as a truncation.
+        assert_eq!(act_field(0, 0, 0, 0, 3).as_deref(), Some("run: 3 sched"));
     }
 
     /// #754: the bar must carry the live turn state, and it must carry **exactly** what the default

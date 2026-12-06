@@ -980,6 +980,11 @@ pub struct TuiUi<B: Backend> {
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
     monitors: Mutex<usize>,
+    /// #819: SCHEDULES armed by this session, pushed by the runner's `SchedulesChanged`. Unlike
+    /// every other count on the run cell these are not running — they are waiting — so the cell is
+    /// drawn at rest from this value, which is what stops a session that promised a later look from
+    /// looking idle.
+    schedules: Mutex<usize>,
     /// #685: the newest notice that landed while a turn was RUNNING, drawn on the status row.
     ///
     /// The pane used to learn about a background report only once its turn had ENDED, so a
@@ -1483,6 +1488,7 @@ impl<B: Backend> TuiUi<B> {
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
             monitors: Mutex::new(0),
+            schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
@@ -3901,8 +3907,9 @@ impl<B: Backend> TuiUi<B> {
                 .filter(|row| row.kind == crate::KIND_SHELL)
                 .count(),
             self.monitor_rows.lock().unwrap().len(),
+            *self.schedules.lock().unwrap(),
         );
-        if let Some(text) = crate::irc::act_field(acts.0, acts.1, acts.2, acts.3) {
+        if let Some(text) = crate::irc::act_field(acts.0, acts.1, acts.2, acts.3, acts.4) {
             fields.push(field_group(&text, field_style));
         }
         // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
@@ -10349,6 +10356,12 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // that produced the count, so the panel can list a watch under the `description` it
             // was armed with. They are held apart from `background_rows`: the two lists have
             // different producers and neither may overwrite the other.
+            // #819: the armed-schedule count. It shares this spot because it is the same shape of
+            // fact — a live-row figure the renderer cannot derive — and it is drawn at rest, so a
+            // cleared count has to reach the bar on its own (the `notice` flag above covers that).
+            UiEvent::SchedulesChanged { count } => {
+                *self.schedules.lock().unwrap() = count;
+            }
             UiEvent::MonitorsChanged { count, rows } => {
                 *self.monitors.lock().unwrap() = count;
                 *self.monitor_rows.lock().unwrap() = rows;

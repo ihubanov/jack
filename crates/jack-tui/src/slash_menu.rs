@@ -80,6 +80,12 @@ pub const COMMANDS: &[Command] = &[
         name: "/status",
         description: "show this session's full id and transcript path",
     },
+    // #819: the footer run cell says HOW MANY timers are armed; this says which they are, and is
+    // the only way to cancel them without a model turn.
+    Command {
+        name: "/schedules",
+        description: "list this session's armed schedules; `/schedules cancel <id>|all`",
+    },
     Command {
         name: "/quit",
         description: "end the session",

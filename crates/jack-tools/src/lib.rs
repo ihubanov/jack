@@ -685,7 +685,7 @@ pub use notebook_edit::NotebookEdit;
 pub use outside_read::{OutsideRead, Posture, OUTSIDE_READ_ENV};
 pub use read::Read;
 pub use runtime::ToolRuntime;
-pub use schedule::ScheduleTool;
+pub use schedule::{owner_cell, ScheduleTool};
 pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};
 pub use todo::TodoWrite;
 pub use watch_output::{
