@@ -39,6 +39,7 @@ use std::task::{Context, Poll};
 use futures_core::Stream;
 use serde_json::{json, Value};
 
+use crate::effort::{EffortWire, Hint};
 use crate::event::{
     ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
     TopLogprob,
@@ -252,7 +253,7 @@ pub fn encode_request_with_sampling(
     thinking: Option<&str>,
     sampling: &Sampling,
 ) -> Result<WireRequest, ProviderError> {
-    encode_request_with_knobs(base_url, request, thinking, sampling, None, None)
+    encode_request_with_knobs(base_url, request, thinking, sampling, None, None, false)
 }
 
 /// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
@@ -271,20 +272,61 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
-    encode_request_with_knobs(base_url, request, thinking, &Sampling::NONE, None, None)
+    encode_request_with_knobs(
+        base_url,
+        request,
+        thinking,
+        &Sampling::NONE,
+        None,
+        None,
+        false,
+    )
 }
 
-/// The numeric reasoning hint this wire's chat template reads for an effort level, or `None` when
-/// the level has no measured number.
+/// #822: emit the effort hint on the field and in the token the **target model's family** reads.
 ///
-/// The template takes a NUMBER, `Reasoning Effort: N`, not the level name — `low` is **25**. Only
-/// levels with a measured number are mapped: emitting a guessed number would silently ask the model
-/// for a budget nobody measured, which is the failure mode this whole switch exists to avoid.
-#[must_use]
-fn effort_hint(level: &str) -> Option<u32> {
-    match level {
-        "low" => Some(25),
-        _ => None,
+/// The family comes from `request.model` and decides three things at once — the field the hint
+/// rides, the token it carries, and whether it is emitted at all:
+///
+/// - [`EffortWire::DeepSeek`]: the NUMERIC chat-template hint, `chat_template_kwargs:
+///   {"reasoning_effort": 25}`. This is what shipped before #822, byte for byte.
+/// - [`EffortWire::Qwen`]: the same key as an enum STRING (`low`/`high`/`xhigh`/`off`), because
+///   Qwen validates it and answers 400 to the number.
+/// - [`EffortWire::OpenAi`]: the TOP-LEVEL `reasoning_effort`, which is the only field that shape
+///   reads.
+///
+/// A level the family cannot express emits NOTHING rather than a guessed value, which is the
+/// failure mode this whole decision exists to avoid. A hint the caller marked `native` (a level the
+/// backend itself named) is stated verbatim — re-translating it would undo what the backend asked
+/// for.
+///
+/// The caller has already resolved the run-wide `JACK_REASONING_EFFORT` override (#808) into the
+/// hint it passes, so what arrives here is the level that actually goes out.
+fn emit_effort(
+    model: &str,
+    hint: Hint<'_>,
+    chat_template: &mut serde_json::Map<String, Value>,
+    body: &mut serde_json::Map<String, Value>,
+) {
+    let wire = crate::effort::family_for(model);
+    let Some(token) = hint.token(wire) else {
+        return;
+    };
+    // A numeric token is only ever legal on the DeepSeek template, where it is a JSON NUMBER; every
+    // other token is a string.
+    let numeric = token
+        .parse::<u32>()
+        .ok()
+        .filter(|_| wire == EffortWire::DeepSeek);
+    match wire {
+        // The DeepSeek and Qwen templates read the SAME key, so they differ only in the token.
+        EffortWire::DeepSeek | EffortWire::Qwen => {
+            let value = numeric.map_or_else(|| json!(token), |number| json!(number));
+            chat_template.insert("reasoning_effort".into(), value);
+        }
+        EffortWire::OpenAi => {
+            body.insert("reasoning_effort".into(), json!(token));
+        }
     }
 }
 
@@ -307,6 +349,7 @@ fn encode_request_with_knobs(
     sampling: &Sampling,
     temperature: Option<f64>,
     effort: Option<&str>,
+    suppress_effort: bool,
 ) -> Result<WireRequest, ProviderError> {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -367,16 +410,21 @@ fn encode_request_with_knobs(
         }
         _ => {}
     }
-    // #640: a side call's per-call **effort hint** rides this SAME object — never the top-level
-    // `reasoning_effort`, which was measured to *raise* output tokens (548 against 372 median,
-    // #597). The value is the NUMERIC hint the chat template reads, `Reasoning Effort: N`, not the
-    // level name: `low` is **25**. Measured on the gateway with a real rewrite-shaped prompt at
-    // temperature 0, the numeric hint cut completion tokens from 496 (unhinted) to 355, which is
-    // the reduction the rewrite ladder exists to buy. A level with no measured number emits no
-    // field at all rather than inventing one.
-    if let Some(hint) = effort.and_then(effort_hint) {
-        chat_template.insert("reasoning_effort".into(), json!(hint));
-    }
+    // #640: a side call's per-call **effort hint**. #822: WHICH field it rides and which token it
+    // carries depends on the target model's family — the numeric chat-template hint for DeepSeek,
+    // the same key as an enum STRING for Qwen, and the TOP-LEVEL `reasoning_effort` for an
+    // OpenAI-style model. See [`emit_effort`], which also logs a drop when the family cannot
+    // express the level instead of inventing one.
+    //
+    // `suppress_effort` is the one-shot repair after a backend refused a value: the hint is dropped
+    // entirely (`Hint::suppressed` has no level), which is the only thing that is guaranteed to be
+    // accepted once a value has already failed.
+    let hint = if suppress_effort {
+        Hint::suppressed()
+    } else {
+        effort.map_or_else(Hint::default, Hint::level)
+    };
+    emit_effort(&request.model, hint, &mut chat_template, &mut body);
     if !chat_template.is_empty() {
         body.insert("chat_template_kwargs".into(), Value::Object(chat_template));
     }
@@ -1271,6 +1319,7 @@ impl OpenAiCompat {
                 self.sampling.as_ref().unwrap_or(&Sampling::NONE),
                 options.temperature(),
                 options.effort,
+                options.suppress_effort,
             )?
         };
         let body = match attempt {
@@ -1322,6 +1371,7 @@ mod tests {
                 &sampling,
                 None,
                 None,
+                false,
             )
             .unwrap()
             .body,
@@ -1347,6 +1397,7 @@ mod tests {
             &Sampling::NONE,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(plain.body, with_none.body);
@@ -2395,6 +2446,67 @@ mod tests {
         );
     }
 
+    /// #822: the one-shot repair sets `suppress_effort`, and that must leave **no** effort field
+    /// behind on either shape — not the chat-template key on a Qwen target, and not the top-level
+    /// field on an OpenAI-style one. A repair that silently re-emitted the refused value would be
+    /// the same failure twice.
+    #[test]
+    fn a_suppressed_effort_emits_no_hint_on_any_family() {
+        for model in ["Qwen4-35B-A3B-uncensored", "gpt-5", "deepseek-v3"] {
+            let request = Request {
+                model: model.into(),
+                system: None,
+                messages: vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text: "hi".into() }],
+                    is_meta: false,
+                }],
+                tools: vec![],
+                max_tokens: 32,
+                stream: true,
+                effort: None,
+                logprobs: false,
+                top_logprobs: None,
+                output_format: None,
+            };
+            let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+            let seen = std::sync::Arc::clone(&recorded.0);
+            let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+            let _stream = adapter
+                .stream_with(
+                    request,
+                    CallOptions {
+                        thinking: Some("enabled"),
+                        effort: Some("low"),
+                        suppress_effort: true,
+                        ..CallOptions::NONE
+                    },
+                )
+                .unwrap();
+
+            let sent = seen
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the adapter sent a body");
+            let body: Value = serde_json::from_str(&sent.body).unwrap();
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "no top-level hint for {model}: {body}"
+            );
+            assert!(
+                body["chat_template_kwargs"]
+                    .get("reasoning_effort")
+                    .is_none(),
+                "no chat-template hint for {model}: {body}"
+            );
+            assert!(
+                body["chat_template_kwargs"]["enable_thinking"].is_boolean(),
+                "the drop must remove only the effort, not thinking: {body}"
+            );
+        }
+    }
+
     #[test]
     fn the_effort_switch_changes_cost_not_quality_and_only_the_wire_shape() {
         // #640 is a COST change: it must not touch the temperature, the caps' meaning, or add a
@@ -2444,8 +2556,9 @@ mod tests {
             hinted["chat_template_kwargs"],
             json!({ "enable_thinking": true, "reasoning_effort": 25 })
         );
-        // A level with no measured number emits no hint rather than inventing one.
-        let unmapped = encode(CallOptions::side_with_effort("enabled", 3, "max"));
+        // A level the family cannot express emits no hint rather than inventing one. (`max` is no
+        // longer a valid example here: it translates to the ladder's top percent.)
+        let unmapped = encode(CallOptions::side_with_effort("enabled", 3, "ultra"));
         assert_eq!(
             unmapped["chat_template_kwargs"],
             json!({ "enable_thinking": true }),

@@ -21,6 +21,7 @@
 
 pub mod cancel;
 pub mod debug;
+pub mod effort;
 mod egress;
 mod event;
 #[cfg(feature = "live-transport")]
@@ -278,6 +279,13 @@ pub struct CallOptions {
     /// it must ignore this field rather than invent a field of its own — on the OpenAI-compatible
     /// wire `reasoning_effort` was measured to *raise* output tokens (#597, #640).
     pub effort: Option<&'static str>,
+    /// #822: send **no** effort hint at all for this call, the run-wide `JACK_REASONING_EFFORT`
+    /// override included.
+    ///
+    /// The one-shot repair after a backend rejected an effort value sets this so its retry carries
+    /// no hint rather than the value that just failed. `false` is the old behaviour, so every
+    /// existing caller is unchanged.
+    pub suppress_effort: bool,
 }
 
 impl CallOptions {
@@ -286,6 +294,7 @@ impl CallOptions {
         thinking: None,
         temperature_tenths: None,
         effort: None,
+        suppress_effort: false,
     };
 
     /// A side call that runs at `temperature_tenths` with `thinking` set explicitly, and no
@@ -296,6 +305,7 @@ impl CallOptions {
             thinking: Some(thinking),
             temperature_tenths: Some(temperature_tenths),
             effort: None,
+            suppress_effort: false,
         }
     }
 
@@ -314,6 +324,7 @@ impl CallOptions {
             thinking: Some(thinking),
             temperature_tenths: Some(temperature_tenths),
             effort: Some(effort),
+            suppress_effort: false,
         }
     }
 
