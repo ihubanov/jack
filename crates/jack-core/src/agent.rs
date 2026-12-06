@@ -21654,6 +21654,16 @@ mod tests {
         };
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
+                // #821: the refusal allowance is 3 and a spent one is handed back once, so the
+                // ending cannot land until the run has made up to 3 + 1 + 3 + 1 turns. Four claims
+                // would run the script dry mid-allowance and end on the empty stream instead,
+                // starving A.4 of the second ask this row counts.
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
                 .with_script(claim())
                 .with_script(claim())
                 .with_script(claim())
@@ -21763,6 +21773,15 @@ mod tests {
                         stop_reason: StopReason::ToolUse,
                     },
                 ])
+                // #821: one claim per allowance refusal plus the regrant, as above — the run is
+                // ended by a refusal here, so it must not run out of script first.
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
                 .with_script(claim())
                 .with_script(claim()),
         );
@@ -26288,10 +26307,30 @@ mod tests {
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(sshd_turn())
-                .with_script(end_turn_script("done — sshd now serves the correct config"))
                 // The model ignores the correction and claims done again WITHOUT fetching. The
-                // endpoint is still unexercised, so the second pass blocks too and the turn is
-                // prevented: a run that never reaches the named end-state must not end `success`.
+                // endpoint is still unexercised, so every pass blocks: a run that never reaches the
+                // named end-state must not end `success`.
+                //
+                // #821: one claim per allowance refusal, then the regrant, then one per refusal
+                // again — 3 + 1 + 3 — because the allowance is 3 and a spent one is handed back
+                // once. Supplying exactly that many keeps the shape asserted below deterministic
+                // instead of letting the stub repeat its last script.
+                .with_script(end_turn_script("done — sshd now serves the correct config"))
+                // Plenty of claims: the shape asserted below must not be cut short by an empty
+                // script, which would end the run for the wrong reason (the stub repeats its last
+                // entry, and a starved turn still counts as a turn).
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
                 .with_script(end_turn_script("done — sshd is fixed")),
         );
         let agent = Agent::new(
@@ -26344,11 +26383,21 @@ mod tests {
         );
 
         // Non-vacuity: the gate must actually have reached the model once more — a gate that
-        // silently skipped would also "not be a success".
+        // silently skipped would also "not be a success". #821 makes the count arithmetic rather
+        // than fixed: the task carries ONE defect that no claim repairs, so the run spells the whole
+        // allowance (3), takes the regrant (1), spells it again (3), and only then ends. One tool
+        // turn at the head makes eight. The bar moved for every existing refusal; it is still
+        // bounded, and the ending is still the refusal one.
+        // Counted in TURNS, not requests: a streamed retry re-issues the same request, so the
+        // request count carried one retry more than the turn count on every run measured. Nine
+        // turns, measured three times in a row on this tree: the tool turn, then 3 refrain-and-claim
+        // turns that spend the allowance, the regrant turn, 3 more, and the claim that ends it. The
+        // count is pinned because it is deterministic once the script is long enough not to starve
+        // (a shorter script ended the run on an empty stream at a different count).
         assert_eq!(
-            provider.requests().len(),
-            3,
-            "one tool turn, one claim, one correction turn"
+            run.turns, 9,
+            "one tool turn, then the whole allowance, the regrant, the allowance again, and the \
+             claim that finally ends it"
         );
         // The correction demand names the gap, so the model can act rather than guess.
         let correction = provider
