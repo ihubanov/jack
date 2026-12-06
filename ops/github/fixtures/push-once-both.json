@@ -1,0 +1,80 @@
+{
+  "prs": [
+    {
+      "number": 7,
+      "state": "OPEN",
+      "isDraft": false,
+      "labels": [
+        {
+          "name": "by-jack",
+          "color": "1D76DB"
+        }
+      ],
+      "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "baseRefName": "main",
+      "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "title": "Relates to #709: x",
+      "body": "body text",
+      "mergeable": "MERGEABLE",
+      "mergeStateStatus": "CLEAN",
+      "statusCheckRollup": [
+        {
+          "__typename": "CheckRun",
+          "name": "test",
+          "status": "COMPLETED",
+          "conclusion": "SUCCESS",
+          "workflow": "ci"
+        }
+      ],
+      "files": [
+        {
+          "path": "a.rs",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "autoMergeRequest": null,
+      "mergedAt": null,
+      "url": "https://github.com/o/r/pull/7",
+      "commits": [
+        {
+          "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "messageHeadline": "Relates to #709: x"
+        },
+        {
+          "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "messageHeadline": "Relates to #709: earlier"
+        }
+      ],
+      "changedFiles": 1,
+      "additions": 1,
+      "deletions": 0
+    }
+  ],
+  "checks_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+    "check_runs": [
+      {
+        "__typename": "CheckRun",
+        "name": "test",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "workflow": "ci",
+        "id": 1
+      }
+    ]
+  },
+  "checks_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+    "check_runs": [
+      {
+        "__typename": "CheckRun",
+        "name": "test",
+        "status": "QUEUED",
+        "conclusion": "",
+        "workflow": "ci",
+        "id": 2
+      }
+    ]
+  },
+  "cancel_1": {},
+  "cancel_2": {}
+}
