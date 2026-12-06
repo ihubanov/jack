@@ -666,26 +666,35 @@ mod tests {
         let script_path = parent.join("bt.sh");
         let script = script_path.display().to_string();
 
-        for (label, cmd) in [
-            ("plain", "cargo test --no-run".to_string()),
-            ("sh script", format!("sh {script}")),
-            ("dot-slash", script.clone()),
-            ("bash -c", "bash -c 'cargo test'".to_string()),
-            ("nested sh -c", "sh -c 'cargo build'".to_string()),
-            ("subshell", "(cargo test)".to_string()),
+        // xargs maps a child's exit 1-125 to 123, so the code asserted is the WRAPPER's, reached
+        // through whatever the intermediate does with it — the refusal TEXT is what must always
+        // arrive, and that is asserted for every row regardless.
+        for (label, cmd, code_expected) in [
+            ("plain", "cargo test --no-run".to_string(), REFUSED_EXIT),
+            ("sh script", format!("sh {script}"), REFUSED_EXIT),
+            ("dot-slash", script.clone(), REFUSED_EXIT),
+            ("bash -c", "bash -c 'cargo test'".to_string(), REFUSED_EXIT),
+            (
+                "nested sh -c",
+                "sh -c 'cargo build'".to_string(),
+                REFUSED_EXIT,
+            ),
+            ("subshell", "(cargo test)".to_string(), REFUSED_EXIT),
             (
                 "xargs",
                 "printf 'test --no-run\\n' | xargs cargo".to_string(),
+                123,
             ),
             (
                 "python subprocess",
                 "python3 -c 'import subprocess;subprocess.run([\"cargo\",\"test\"])'".to_string(),
+                REFUSED_EXIT,
             ),
         ] {
             let (code, out) = run_with_shim(&dir, &real, &cmd);
             assert_eq!(
                 code,
-                i32::from(REFUSED_EXIT),
+                i32::from(code_expected),
                 "`{label}` ({cmd}) gave {code}: {out}"
             );
             assert!(
