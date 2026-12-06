@@ -128,7 +128,10 @@ def co_author(pr):
 
 # -- transport -----------------------------------------------------------------------------------
 def pr_for_import(gh, number, key="import_pr"):
-    return json.loads(gh._call(["pr", "view", str(number), "-R", PUBLIC, "--json", FIELDS], key))
+    """Parsed through `ghlib.parse_json`: a contributor's PR body is free text and may carry a raw
+    control character (a tab or an ESC pasted in), which strict `json.loads` rejects."""
+    return G.parse_json(gh._call(["pr", "view", str(number), "-R", PUBLIC, "--json", FIELDS], key),
+                        "PR #%s" % number, want=dict)
 
 
 def pr_diff(gh, number, key="import_diff"):
@@ -137,8 +140,11 @@ def pr_diff(gh, number, key="import_diff"):
 
 def product_tree(gh, sha, key="product_tree"):
     """The public repo's file list at the merge head. `gh api` prints JSON text, so it is parsed
-    here rather than assumed to be a dict."""
-    out = json.loads(gh._call(["api", "repos/%s/git/trees/%s?recursive=1" % (PUBLIC, sha)], key))
+    here rather than assumed to be a dict. The path names PUBLIC explicitly: `{repo_path}` would
+    spell in the internal repo, and this is the one call that must cross."""
+    out = G.parse_json(
+        gh._call(["api", "repos/%s/git/trees/%s?recursive=1" % (PUBLIC, sha)], key),
+        "product tree at %s" % sha, want=dict)
     return {e["path"] for e in out.get("tree") or [] if e.get("type") == "blob"}
 
 
@@ -147,7 +153,7 @@ def find_imported(gh, number, key="internal_prs"):
     raw = gh._call(["pr", "list", "-R", INTERNAL, "--state", "all", "--limit", "200",
                     "--search", "in:body %s" % marker(number), "--json", "number,body,state"], key)
     want = marker(number)
-    for pr in json.loads(raw):
+    for pr in G.parse_json(raw, "search for %s" % want, want=list):
         if want in (pr.get("body") or ""):
             return pr
     return None
@@ -341,6 +347,32 @@ def self_test(say=print):
           and not any("pr" == a[0] and "create" in a for a in log), " | ".join(out))
     check("the skip still reports which internal PR holds it", any("#5" in l for l in out),
           " | ".join(out))
+
+    # Transport shape. `Gh` appends `-R internal` to a call that has none, but import names PUBLIC
+    # itself; gh honours the LAST -R, so a duplicated flag would quietly retarget every public read
+    # to the internal repo and import would read the wrong PR.
+    check("each call carries exactly ONE -R", all(a.count("-R") == 1 for a in log),
+          " | ".join(" ".join(a) for a in log if a.count("-R") != 1))
+    check("the public PR read names the PUBLIC repo",
+          any("-R" in a and a[a.index("-R") + 1] == PUBLIC for a in log), " | ".join(map(str, log)))
+    check("the internal marker search names the INTERNAL repo",
+          any("list" in a and a[a.index("-R") + 1] == INTERNAL for a in log), "")
+
+    # Rule 6: a contributor body is free text and can arrive with a raw control character in it.
+    # This run reaches the tree fetch, so the cross-repo api path is checked here too.
+    ctl = dict(PR, body=(PR.get("body") or "") + "\n\ttabbed\rand an ESC \x1b[0m here")
+    fx = {"import_pr": json.dumps(ctl, ensure_ascii=False), "internal_prs": "[]",
+          "import_diff": PATCH,
+          "product_tree": json.dumps({"tree": [{"path": "src/a.rs", "type": "blob"}]})}
+    log = []
+    out = []
+    code = run(12, True, fixture=fx, log=log, say=out.append, pub_map=PUBMAP, intl_map=INTLMAP)
+    check("a PR body carrying raw control chars still parses and plans",
+          code == G.EXIT_OK and any("would" in l for l in out), " | ".join(out))
+    check("the tree read spells PUBLIC into the api path, not internal",
+          any("repos/%s/" % PUBLIC in " ".join(a) for a in log)
+          and not any("repos/%s/" % INTERNAL in " ".join(a) for a in log),
+          " | ".join(" ".join(a) for a in log))
 
     # the state file is the second half: it catches a PR the search cannot see (unindexed body)
     st = tempfile.mkdtemp(prefix="import-state-")

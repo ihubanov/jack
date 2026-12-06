@@ -90,12 +90,17 @@ def apply(gh, dry=False, say=print):
 
 
 def live_gh(log=None):
-    """A real gh. `gh label create` is the only write; its stderr says 'already exists'."""
+    """A real gh. `gh label create` is the only write; its stderr says 'already exists'.
+
+    `-R` is explicit: labels belong to the INTERNAL repo, and a bare call would resolve through
+    this checkout's git remote, which is the GitLab fleet.
+    """
     import subprocess
 
     class Live(Gh):
         def create(self, name, colour, desc, force):
-            args = ["gh", "label", "create", name, "--color", colour, "--description", desc]
+            args = ["gh", "label", "create", name, "--color", colour, "--description", desc,
+                    "-R", G.INTERNAL_REPO]
             if force:
                 args.append("--force")
             if log is not None:

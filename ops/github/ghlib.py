@@ -168,9 +168,16 @@ class Gh:
         `path` marks an `api` endpoint. `gh api` has no `-R`, so the repo is spelled INTO the path
         there; every other subcommand carries `-R`. Both mean the same thing and both name the
         repo, which is what stops a bare number resolving off the remote.
+
+        A caller may name its OWN repo (import reads the PUBLIC one). `-R` is then NOT appended
+        again: gh takes the LAST `-R`, so a silently duplicated flag would retarget the call to the
+        internal repo and drop exactly the cross-repo read import exists for.
         """
-        args = ([a.replace("{repo_path}", self.repo) for a in args] if path
-                else list(args) + (["-R", self.repo] if self.repo else []))
+        args = list(args)
+        if path:
+            args = [a.replace("{repo_path}", self.repo) for a in args]
+        elif self.repo and "-R" not in args:
+            args += ["-R", self.repo]
         if self.log is not None:
             self.log.append(tuple(args))
         if self.fixture is not None:
