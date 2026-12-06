@@ -217,6 +217,7 @@ nothing", the opposite of what happened.
 | `render_jobs.py` | renders one harbor yaml per arm from `arms.py`, mounting an installed prefix |
 | `install_bench_prefix.sh` | installs a CI bundle into a prefix on the bench host, then pins + health-checks it |
 | `smoke.py` | the activation gate; 2-3 trials per arm, fails on an inert or leaking arm |
+| `judge-gate.sh` | the pre-launch judge gate: one container with the job's mounts, fails unless the judge answers AND a verdict is counted |
 | `harbor_smoke.py` | the same gate one layer down: 2 trials per arm THROUGH harbor, from the prefix |
 | `analysis.py` | per-arm per-task counts, repeats aggregated, seeded paired CI |
 | `fixtures/ab815/` | clean-room job dirs + expected readings that pin the AB scorer |
@@ -255,9 +256,38 @@ python3 render_jobs.py \
 It prints the exact `harbor run` line for each arm. **The supervisor launches; this directory
 never does.**
 
-**2. Pass the two activation gates before spending a block.** The first proves the switches reach a
-process; the second proves the arm keys and the prefix reach jack *inside a harbor container* and
-that the counters still arrive on the trial's terminal frame:
+**2. Prove the judge is ALIVE in a container, then pass the two activation gates before spending a
+block.**
+
+**(2a) Every harness arm must pass `judge-gate.sh` first.** This is the step that comes before all
+the others, and it is not optional. On 2026-12-04 a Qwen4 arm ran six trials with the judge dead
+inside the container while the host-side smoke was green — the container is a different machine and
+`JACK_JUDGE_MODE=library` is fail-open, so a missing child or an unwritable config degrades to "no
+judge" without failing the run. An arm launched with the judge dead is an arm scored on its verifier
+alone:
+
+```sh
+# on the bench host, once per prefix + judge config, before rendering a block
+bash judge-gate.sh \
+    --prefix ~/jack592/prefix-<sha256> \
+    --judge-tree ~/jack592/judge-prefix-661-35A \
+    --judge-config ~/jack592/judge-config-661-35A \
+    --base-url http://172.30.40.9:9510 --model nvidia/DeepSeek-V4.1-Flash-NVFP4
+```
+
+It starts one throwaway container **with the job's own mounts**, runs one tiny `jack --print`, and
+passes only if the startup smoke reports the judge AVAILABLE *and* `judge counters` records a real
+verdict (`verdicts >= 1`). The smoke line alone is not enough: the probe runs on the inner transport
+before the counting wrapper, so it can answer while every counted call fails. Exit 0 is alive; a
+non-zero exit prints the child's exit code and the last stderr lines and is a **do not launch**.
+`--platform` defaults to `linux/arm64`; pass `linux/amd64` elsewhere.
+
+It activates the judge and nothing more — it is not an A/B result, and it does not cover a judge
+that dies mid-block, which is why `judge_health.py` still runs over the finished trials.
+
+**(2b) The two activation gates.** The first proves the switches reach a process; the second proves
+the arm keys and the prefix reach jack *inside a harbor container* and that the counters still
+arrive on the trial's terminal frame:
 
 ```sh
 # (a) the switches reach a process -- on the Jetson, where a live binary and an endpoint exist

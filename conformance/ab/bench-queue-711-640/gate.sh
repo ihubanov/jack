@@ -113,6 +113,18 @@ else
 fi
 
 echo
+echo "== judge-gate self-test: the judge must be proven alive IN A CONTAINER, in BOTH directions"
+# #815: the activation gate below proves a switch reaches a process, and the smoke below proves it
+# reaches jack inside harbor — but both run where the ENDPOINT is reachable. The judge can be
+# reachable from here and dead in the container (that is exactly what happened), so the pre-launch
+# judge gate carries its own assertion engine and its own green/red controls.
+if bash judge-gate.sh --self-test >/dev/null; then
+  ok "judge-gate passes on a live judge and rejects smoke-only, silent, failed and crashed runs"
+else
+  fail "judge-gate is wrong (run: bash judge-gate.sh --self-test)"
+fi
+
+echo
 echo "== analysis self-test: repeats aggregate, invalid is excluded, absence is not zero"
 if python3 analysis.py --self-test >/dev/null; then
   ok "analysis reductions and validity rule"
