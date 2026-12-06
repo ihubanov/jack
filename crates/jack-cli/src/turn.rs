@@ -3789,10 +3789,14 @@ async fn prepare(
     // all `bypassPermissions` — may wave one through. Inert unless `JACK_LOCAL_BUILD=remote` (or
     // `policy.local_build`), where a build is refused with the remote path named instead.
     let local_build_forbidden = local_build_forbidden_from(&settings_layers);
-    let engine: Arc<dyn PermissionEngine> = Arc::new(jack_perm::LocalBuildEngine::new(
-        Arc::new(CredentialStoreEngine::new(builtin_redirect)),
-        local_build_forbidden,
-    ));
+    let local_build_allow = local_build_allow_from();
+    let engine: Arc<dyn PermissionEngine> = Arc::new(
+        jack_perm::LocalBuildEngine::new(
+            Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+            local_build_forbidden,
+        )
+        .allow(local_build_allow.clone()),
+    );
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
@@ -4078,6 +4082,9 @@ async fn prepare(
         // #823: the session's resolved local-build posture, so a spawned child arms the same floor
         // and a `cargo test` from a sub-agent is refused by the same rule the lead answers to.
         local_build_forbidden,
+        // …and the operator's per-command exemptions, so a child inherits the session's escape too
+        // rather than refusing a command the operator already exempted for the lead.
+        local_build_allow.clone(),
         // #420: the same registry the `SendMessage` runner above holds — a named spawn is
         // continuable, and a name never silently resumes one.
         Some(Arc::clone(&spawned)),
@@ -6371,6 +6378,17 @@ pub(crate) fn local_build_forbidden_from(layers: &jack_config::SettingsLayers) -
         jack_config::env_first_set(jack_perm::LOCAL_BUILD_ENV_KEYS).as_deref(),
         setting.as_deref(),
     )
+}
+
+/// Read `JACK_LOCAL_BUILD_ALLOW` for this launch — the operator's per-command exemptions, a
+/// comma-separated substring list. `None` when unset, like the switch itself, so an untuned
+/// launch passes `None` straight through and the list costs nothing.
+///
+/// Also launch-time, read once, and never derived from the command: that is the property that
+/// matters (#823 review finding 1) — a model can type anything and still not exempt itself.
+pub(crate) fn local_build_allow_from() -> Option<String> {
+    jack_config::env_first_set(jack_perm::LOCAL_BUILD_ALLOW_ENV_KEYS)
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// Resolve the launch's effective [`PermissionMode`] from the CLI (#255).

@@ -479,6 +479,10 @@
           "path": "crates/jack-perm/src/no_local_build.rs"
         },
         {
+          "name": "JACK_LOCAL_BUILD_ALLOW",
+          "path": "crates/jack-perm/src/no_local_build.rs"
+        },
+        {
           "name": "JACK_MALFORMED_TOOL_CALL_ROUNDS",
           "path": "crates/jack-core/src/malformed.rs"
         },

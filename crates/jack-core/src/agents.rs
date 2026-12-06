@@ -1591,10 +1591,12 @@ pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
 pub const LOCAL_BUILD_STANDING_RULE: &str = "- Do NOT run a local build, test or format here \
      (`cargo build|test|check|clippy|fmt`, `rustc`, `rustfmt`, `make`, `tsc`, …): this machine is \
      power-capped and the operator is working on it (#823). A `Bash` call naming one is refused at \
-     the permission seam with the route. Push the branch and let CI build and test it — nothing is \
-     gained by running it here. Read-only `cargo metadata` / `tree` / `locate-project` / `pkgid` / \
-     `search` / `--version` never invokes rustc and is fine. For one genuine need, append \
-     `# jack:allow-local-build` to the command.";
+     the permission seam with the route, and so is a container that builds here (`docker run` with \
+     a toolchain image, or one mounting the tree). Push the branch and let CI build and test it — \
+     nothing is gained by running it here. Read-only `cargo metadata` / `tree` / `locate-project` / \
+     `pkgid` / `search` / `--version` never invokes rustc and is fine. You cannot opt out yourself: \
+     the escape is the operator's launch setting (`JACK_LOCAL_BUILD=allow`, or \
+     `JACK_LOCAL_BUILD_ALLOW=<substring>`), never a word you add to the command.";
 
 /// The carriage point for the lead's **standing constraints** (#823 ask 1): the project/user rules
 /// files the lead's own prompt carries (P-12) are re-stated to the child, verbatim, so a spawn is
@@ -7303,7 +7305,10 @@ mod tests {
         assert!(armed.contains(LOCAL_BUILD_STANDING_RULE), "{armed}");
         // The rule must name what to stop AND the route, or it only teaches avoidance.
         assert!(armed.contains("cargo build"), "{armed}");
-        assert!(armed.contains("allow-local-build"), "{armed}");
+        assert!(armed.contains("JACK_LOCAL_BUILD=allow"), "{armed}");
+        // …and that the escape is the operator's, not something the worker types.
+        assert!(armed.contains("JACK_LOCAL_BUILD_ALLOW"), "{armed}");
+        assert!(!armed.contains("append `# jack:"), "{armed}");
         // Exactly once: emphasis would be a second instruction, not a louder one.
         assert_eq!(
             armed.matches(LOCAL_BUILD_STANDING_RULE).count(),

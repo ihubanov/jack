@@ -791,13 +791,17 @@ pub fn is_boolean_value(value: Option<&str>) -> bool {
 }
 
 /// Whether `value` is a value ANY rung of [`resolve_no_local_build`] understands: the eight boolean
-/// words, or the `remote` mode spelling beside them.
+/// words, the `remote` mode spelling beside them, and the explicit `allow`.
 ///
 /// A rung concludes on one of these and falls through on anything else, so a typo at a high rung
 /// never masquerades as an answer while a recognised value still wins from wherever it is set.
+///
+/// `allow` is here for the #823 review's sake: an operator who writes `JACK_NO_LOCAL_BUILD=allow`
+/// means "not on this machine, whatever else is set", so it must CONCLUDE the rung as an off
+/// rather than fall through and be re-armed by a `remote` inherited from a lower one.
 #[must_use]
 pub fn is_recognised_value(value: Option<&str>) -> bool {
-    is_boolean_value(value) || value.is_some_and(is_remote)
+    is_boolean_value(value) || value.is_some_and(is_remote) || value.is_some_and(is_allow)
 }
 
 /// Whether an explicit value forbids local builds — the whole #823 ladder, in one place.
@@ -835,6 +839,16 @@ pub fn resolve_no_local_build(
 #[must_use]
 pub fn is_remote(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("remote")
+}
+
+/// Whether `value` is the explicit permission word — `allow`, trimmed and case-insensitive.
+///
+/// The counterpart of [`is_remote`], and the operator's way out: `remote`/`on`/`1` arm the floor,
+/// `allow` says "yes, but let it through here". It exists so the escape is a launch value and never
+/// a word in the judged command (#823 review finding 1).
+#[must_use]
+pub fn is_allow(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("allow")
 }
 
 /// `1`/`true`/`yes`/`on`, trimmed and case-insensitive.
@@ -1587,6 +1601,27 @@ mod tests {
             Some("   "),
             Some("nonsense")
         ));
+    }
+
+    /// #823 review finding 1: `allow` is the operator's explicit escape, and it must CONCLUDE the
+    /// rung rather than fall through — writing it at the top has to beat a `remote` that a lower
+    /// rung still carries, or the escape would be silently re-armed by an inherited value.
+    #[test]
+    fn allow_is_an_explicit_off_at_every_rung() {
+        // At the switch rung, against `remote` below it.
+        assert!(!resolve_no_local_build(
+            Some("allow"),
+            Some("remote"),
+            Some("remote")
+        ));
+        assert!(!resolve_no_local_build(Some(" ALLOW "), None, None));
+        // At the mode rung, against a `remote` setting below it.
+        assert!(!resolve_no_local_build(None, Some("allow"), Some("remote")));
+        // At the settings rung.
+        assert!(!resolve_no_local_build(None, None, Some("allow")));
+        // `remote` still wins where it is stated, and `allow` is not a boolean word.
+        assert!(resolve_no_local_build(Some("remote"), Some("allow"), None));
+        assert!(!is_boolean_value(Some("allow")));
     }
 
     /// The boolean words are exactly the four truthy ones and the four offs — `remote` is a value,

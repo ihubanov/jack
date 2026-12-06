@@ -1921,10 +1921,14 @@ pub async fn run_interactive(
     // `bypassPermissions` — may wave one through. Inert unless `JACK_LOCAL_BUILD=remote` (or
     // `policy.local_build`), where a build is refused with the remote path named instead.
     let local_build_forbidden = crate::turn::local_build_forbidden_from(&settings_layers);
-    let engine: Arc<dyn PermissionEngine> = Arc::new(jack_perm::LocalBuildEngine::new(
-        Arc::new(CredentialStoreEngine::new(gated)),
-        local_build_forbidden,
-    ));
+    let local_build_allow = crate::turn::local_build_allow_from();
+    let engine: Arc<dyn PermissionEngine> = Arc::new(
+        jack_perm::LocalBuildEngine::new(
+            Arc::new(CredentialStoreEngine::new(gated)),
+            local_build_forbidden,
+        )
+        .allow(local_build_allow.clone()),
+    );
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
@@ -2445,6 +2449,8 @@ pub async fn run_interactive(
         // #823: the session's resolved local-build posture, so a spawned child arms the same floor
         // — the interactive host's children are refused a build exactly as the `-p` ones are.
         local_build_forbidden,
+        // …and inherit the operator's per-command exemptions for the same reason.
+        local_build_allow.clone(),
         // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
         // `Agent` tool spawned is continuable from this surface too (#341).
         Some(Arc::clone(&spawned)),

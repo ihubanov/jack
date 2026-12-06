@@ -20,11 +20,17 @@
 //! `bypassPermissions` — may wave a build through. There is also no posture in which a build is
 //! free, which is why it sits inside nothing, unlike the read-only fence.
 //!
-//! ## When it is armed
+//! ## When it is armed, and how it is escaped (both OPERATOR-only)
 //!
 //! Only when the session says so ([`LOCAL_BUILD_ENV`] = `remote`, or the settings key
 //! `policy.local_build`). An untuned machine constructs the decorator and changes nothing, byte
 //! for byte: a machine that never opted in must not start refusing builds.
+//!
+//! The escape is a launch-time value too, never a word in the command being judged — a marker the
+//! model types is still model-judges, because the model can always add it:
+//!
+//! - `JACK_LOCAL_BUILD=allow` disarms the floor for the launch (the switch's own vocabulary);
+//! - `JACK_LOCAL_BUILD_ALLOW=<substring>[,<substring>]` exempts only the commands that match.
 //!
 //! ## What is refused
 //!
@@ -34,7 +40,10 @@
 //!   `cargo nextest` is closed before anyone remembers it (#412's lesson, in code);
 //! - `rustc`, `rustfmt`, `rustdoc`, the C/C++ compilers and linkers, `cmake`, `tsc`, `pytest`,
 //!   `make` (but not `make -n` / `-q`, which only walk the graph);
-//! - `docker`/`podman` `build` / `buildx` / `image` and `compose build`;
+//! - `docker`/`podman` `build` / `buildx` / `image`, and **every route that builds inside a
+//!   container**: `run` / `exec` / `start` / `compose run` whose own command is a build, whose
+//!   image (or compose service) is a toolchain image in [`TOOLCHAIN_IMAGES`], or which bind-mounts
+//!   the host tree; plus `compose up` unless `--no-build`;
 //! - `go build|test|vet|run|install|generate`;
 //! - `npm`/`pnpm`/`yarn`/`bun` `test`, and `run <build-ish script>`.
 //!
@@ -52,7 +61,7 @@
 //! A refusal that only says "no" teaches the model to retry; a refusal that names the route
 //! changes the route. Every refusal names the fleet's remote path for this repository — the
 //! `jetson-check.sh` / `jetson-fmt.sh` wrappers, which sync the worktree to the Jetson and run
-//! there — plus the runner that tests the branch, and the escape marker.
+//! there — plus the runner that tests the branch, and the two operator switches.
 //!
 //! ## Declared limits
 //!
@@ -71,7 +80,8 @@ use serde_json::Value;
 use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest};
 
 /// The switch that forbids local builds. Only the exact value `remote` arms the floor; absent,
-/// empty or malformed keeps the pre-#823 behaviour.
+/// empty or malformed keeps the pre-#823 behaviour, and any other value (`local`, `allow`, …) is
+/// the explicit way for the OPERATOR to say so at launch.
 pub const LOCAL_BUILD_ENV: &str = "JACK_LOCAL_BUILD";
 
 /// [`LOCAL_BUILD_ENV`] as the one-element key chain every Jack knob is read through, so a launch
@@ -79,10 +89,18 @@ pub const LOCAL_BUILD_ENV: &str = "JACK_LOCAL_BUILD";
 /// (`jack_config::NO_LOCAL_BUILD_KEYS`) and the name is not hard-coded in a second place.
 pub const LOCAL_BUILD_ENV_KEYS: &[&str] = &[LOCAL_BUILD_ENV];
 
-/// The escape marker that runs a refused command anyway — the same idiom, and the same
-/// greppability in the transcript, as [`crate::ALLOW_SHELL_MARKER`]. One genuine need (a bisect, a
-/// single crate's error text) gets through without disarming the floor for the session.
-pub const ALLOW_LOCAL_BUILD_MARKER: &str = "# jack:allow-local-build";
+/// The per-command exemption, also operator-set at launch: a comma-separated list of substrings,
+/// each matched case-insensitively against the command. The switch above is all-or-nothing for a
+/// session; this narrows the exception to the commands the operator actually meant (one bisect, one
+/// crate's error text) without disarming the floor for everything else.
+///
+/// Both of them are read from the LAUNCH environment and never from the command being judged —
+/// which is what makes the escape a rule instead of a judgement a model can talk itself out of.
+pub const LOCAL_BUILD_ALLOW_ENV: &str = "JACK_LOCAL_BUILD_ALLOW";
+
+/// [`LOCAL_BUILD_ALLOW_ENV`] as the key chain, for the same reason as
+/// [`LOCAL_BUILD_ENV_KEYS`].
+pub const LOCAL_BUILD_ALLOW_ENV_KEYS: &[&str] = &[LOCAL_BUILD_ALLOW_ENV];
 
 /// The stable rule id that prefixes every refusal, so a lane can tell this floor apart from a
 /// mode/rule denial and knows which rule fired.
@@ -100,7 +118,9 @@ pub const LOCAL_BUILD_REMOTE_PATH: &str =
      `bash /tmp/jack-fleet/jetson-fmt.sh` for formatting. For a test run, push the branch and let \
      the runner run `cargo test` in the pipeline — the artifact downloads from the job. Read-only \
      cargo (metadata / tree / locate-project / pkgid / search / --version) still runs here; it \
-     never invokes rustc. For one genuine need, append `# jack:allow-local-build` to the command.";
+     never invokes rustc. The escape is the operator's, set at launch, not a word in the command: \
+     `JACK_LOCAL_BUILD=allow` disarms it, `JACK_LOCAL_BUILD_ALLOW=<substring>[,<substring>]` \
+     exempts matching commands only.";
 
 /// The refusal text for a refused `hit` (the program and, when it has one, its subcommand).
 #[must_use]
@@ -262,19 +282,181 @@ fn cargo_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
     None
 }
 
+/// Docker flags that consume the NEXT word as their value, so that word is never read as the image
+/// (`docker run -v $PWD:/w rust cargo test` mounts a worktree and still names the image `rust`).
+fn docker_flag_takes_value(flag: &str) -> bool {
+    !flag.contains('=')
+        && matches!(
+            flag,
+            "-v" | "--volume"
+                | "-e"
+                | "--env"
+                | "-w"
+                | "--workdir"
+                | "--entrypoint"
+                | "--name"
+                | "--mount"
+                | "-p"
+                | "--publish"
+                | "--network"
+                | "-u"
+                | "--user"
+                | "--platform"
+                | "--env-file"
+                | "--label"
+                | "-l"
+                | "--add-host"
+                | "--cap-add"
+                | "--device"
+        )
+}
+
+/// Directories a mount is usually a throwaway drop, not the operator's sources: bind-mounting one
+/// of these and echoing a file is not a build.
+const THROWAWAY_MOUNTS: &[&str] = &["/tmp", "/var", "/dev", "/proc", "/sys", "/run", "/etc"];
+
+/// Whether a `-v` value mounts the working SOURCES — the operator's own tree — rather than a named
+/// volume or a scratch directory. `$PWD:/w`, `.:/w` and `/home/u/src:/w` are sources;
+/// `cargo-cache:/w` and `/tmp:/x` are not.
+fn is_source_mount(word: &str) -> bool {
+    let host = word
+        .trim_start_matches("source=")
+        .trim_start_matches("type=bind,")
+        .trim();
+    if THROWAWAY_MOUNTS
+        .iter()
+        .any(|d| host == *d || host.starts_with(&format!("{d}/")))
+    {
+        return false;
+    }
+    host == "."
+        || host == ".."
+        || host == "~"
+        || host == "$PWD"
+        || host == "${PWD}"
+        || host.starts_with("./")
+        || host.starts_with("../")
+        || host.starts_with('/')
+        || host.starts_with("~/")
+        || host.starts_with('$')
+}
+
+/// Whether an option value bind-mounts the sources: `-v <host>:/w`, or `--mount type=bind,…`.
+fn is_bind_mount(word: &str) -> bool {
+    word.to_ascii_lowercase().contains("type=bind")
+        || word.split(':').next().is_some_and(is_source_mount)
+}
+
+/// Image names whose contents ARE a toolchain, so starting one is a local build by default.
+/// Compared against the repository component only, so a registry, a namespace and a tag are all
+/// irrelevant (`docker.io/library/rust:1.78` and `oven/bun:1` both match).
+const TOOLCHAIN_IMAGES: &[&str] = &[
+    "rust",
+    "golang",
+    "go",
+    "node",
+    "npm",
+    "yarn",
+    "pnpm",
+    "bun",
+    "deno",
+    "denoland",
+    "gcc",
+    "clang",
+    "llvm",
+    "zig",
+    "python",
+    "pypy",
+    "openjdk",
+    "temurin",
+    "jdk",
+    "gradle",
+    "maven",
+    "dotnet",
+    "msbuild",
+    "ruby",
+    "php",
+    "composer",
+    "elixir",
+    "erlang",
+    "ghc",
+    "haskell",
+    "stack",
+    "swift",
+    "buildpack-deps",
+];
+
+/// Whether `word` names a toolchain image (`rust:1.78`, `oven/bun`) after the registry, namespace,
+/// tag and digest are stripped.
+fn is_toolchain_image(word: &str) -> bool {
+    let word = word.split('@').next().unwrap_or(word);
+    let last = word.rsplit('/').next().unwrap_or(word);
+    let repository = last.split(':').next().unwrap_or(last);
+    TOOLCHAIN_IMAGES.contains(&repository)
+}
+
+/// The hit for a CONTAINER invocation (`run`/`exec`/`compose run`/`compose up`), or `None`.
+///
+/// A container builds whenever — in order of specificity — its own command under the image is a
+/// build (`docker run img cargo test`), the image (or, for compose, the service) is a toolchain
+/// image, or the container bind-mounts the host tree so a build inside reaches the operator's
+/// files. This is the incident class #823 names, not a guess at intent: all three are a compile on
+/// this machine whichever process happens to fork the compiler.
+fn container_build_hit(args: &[&str], named: &str) -> Option<String> {
+    let mut index = 0;
+    let mut bind = false;
+    // Only the container's OWN flag region is scanned — the words after the image are that
+    // container's command, and a path argument there (`cat /x/f`) is not a bind mount.
+    while let Some(word) = args.get(index) {
+        if !word.starts_with('-') || *word == "-" {
+            break;
+        }
+        // `--mount=type=bind,…` / `-v $PWD:/w` carry their value INLINE, so the flag itself is
+        // read for the shape as well as the word that follows it.
+        if is_bind_mount(word) {
+            bind = true;
+        }
+        let takes_value = docker_flag_takes_value(word);
+        index += 1;
+        if takes_value {
+            if let Some(value) = args.get(index) {
+                if is_bind_mount(value) {
+                    bind = true;
+                }
+            }
+            index += 1;
+        }
+    }
+    let subject = args.get(index).copied();
+    let command = args.get(index + 1..).unwrap_or_default();
+    // The command under the image is the most specific statement there is.
+    if let Some(hit) = (!command.is_empty())
+        .then(|| local_build_hit(&command.join(" ")))
+        .flatten()
+    {
+        return Some(hit);
+    }
+    if subject.is_some_and(is_toolchain_image) {
+        return Some(subject.unwrap_or(named).to_string());
+    }
+    // A worktree bind mount means whatever runs inside compiles the operator's own sources, even
+    // when the image is a plain distro and the command is a script name this floor cannot read.
+    bind.then_some(subject.unwrap_or(named).to_string())
+}
+
 /// The hit for one program, or `None` when that program does not build.
 ///
 /// `Some(None)` means "this program builds, and it has no subcommand worth naming" (a compiler);
-/// `Some(Some(sub))` names it (`cargo test`). The returned subcommand is borrowed from `args`
-/// (only `cargo` has one worth naming), so `'a` is the ELEMENTS' lifetime, not the slice's.
-fn local_build_in<'a>(program: &str, args: &[&'a str]) -> Option<Option<&'a str>> {
+/// `Some(Some(sub))` names it (`cargo test`). Owned, so an arm may SYNTHESISE the label — the
+/// container arm names the image it read rather than a word borrowed from `args`.
+fn local_build_in(program: &str, args: &[&str]) -> Option<Option<String>> {
     if is_build_query(args) {
         return None;
     }
     let first = args.first().copied().unwrap_or_default();
-    let bare = |sub: &'a str| Some(Some(sub));
+    let bare = |sub: &str| Some(Some(sub.to_string()));
     match program {
-        "cargo" => cargo_subcommand(args).map(Some),
+        "cargo" => cargo_subcommand(args).map(|sub| Some(sub.to_string())),
         // Compilers, formatters and doc drivers: any non-query invocation builds.
         "rustc" | "rustfmt" | "rustdoc" | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++"
         | "clang-cl" | "nasm" | "ld" | "ld.lld" | "ld.gold" | "lld" | "cmake" | "tsc"
@@ -294,12 +476,33 @@ fn local_build_in<'a>(program: &str, args: &[&'a str]) -> Option<Option<&'a str>
             });
             (!rehearsed).then_some(None)
         }
-        // `docker build`, `docker buildx build`, `docker compose build`.
-        "docker" | "podman" => match (first, args.get(1).copied()) {
-            ("build" | "buildx" | "image", _) => bare("build"),
-            ("compose", Some("build")) => bare("compose build"),
-            _ => None,
-        },
+        // Containers: building an image, and every route that runs a build INSIDE one.
+        "docker" | "podman" => {
+            // `docker container run` is the long spelling of `docker run`.
+            let rest = if first == "container" {
+                &args[1..]
+            } else {
+                args
+            };
+            match rest.first().copied().unwrap_or_default() {
+                "build" | "buildx" | "image" => bare("build"),
+                "run" | "exec" | "start" => container_build_hit(&rest[1..], program).map(Some),
+                "compose" => match rest.get(1).copied() {
+                    Some("build") => bare("compose build"),
+                    Some("run") => {
+                        container_build_hit(rest.get(2..).unwrap_or_default(), program).map(Some)
+                    }
+                    // `compose up` starts the stack, which builds any image it has to — unless the
+                    // caller says the images are already there.
+                    Some("up") => {
+                        let prebuilt = rest.contains(&"--no-build");
+                        (!prebuilt).then(|| Some("compose up".to_string()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
         // Go: the six that compile, assemble or run a binary.
         "go" => match first {
             "build" | "test" | "vet" | "run" | "install" | "generate" => bare("build"),
@@ -317,14 +520,46 @@ fn local_build_in<'a>(program: &str, args: &[&'a str]) -> Option<Option<&'a str>
                         "build" | "test" | "check" | "lint" | "typecheck" | "compile"
                     )
                 })
-                .map(|_| Some("run")),
+                .map(|_| Some("run".to_string())),
             _ => None,
         },
         "python" | "python3" => {
-            (first == "-m" && args.get(1) == Some(&"pytest")).then_some(Some("pytest"))
+            (first == "-m" && args.get(1) == Some(&"pytest")).then(|| Some("pytest".to_string()))
         }
         _ => None,
     }
+}
+
+/// [`local_build_hit`], with the operator's launch-time allow-list consulted as well.
+///
+/// `allow` is the raw `JACK_LOCAL_BUILD_ALLOW` value — a comma-separated list of substrings, each
+/// matched case-insensitively against the command. It exists because the alternative (a marker the
+/// model types into the command) is a word the model can always add, which makes the escape a
+/// judgement rather than a rule. Here both halves of the escape are the operator's: a substring
+/// they allow for this launch, and the session switch for all of it.
+///
+/// Still no environment access — the value is passed in, so the rule stays testable.
+#[must_use]
+pub fn local_build_hit_with_allow(command: &str, allow: Option<&str>) -> Option<String> {
+    let hit = local_build_hit(command)?;
+    if allow.is_some_and(|allow| local_build_allow_listed(command, allow)) {
+        return None;
+    }
+    Some(hit)
+}
+
+/// Whether `command` matches one of the comma-separated substrings in `allow` (`JACK_LOCAL_BUILD_ALLOW`).
+///
+/// Blank entries are ignored, so a trailing comma is not an entry that matches everything — which
+/// would silently disarm the whole floor.
+#[must_use]
+pub fn local_build_allow_listed(command: &str, allow: &str) -> bool {
+    let command = command.to_ascii_lowercase();
+    allow
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| command.contains(&entry.to_ascii_lowercase()))
 }
 
 /// The hit for one command segment (already split on separators), or `None`.
@@ -465,13 +700,12 @@ fn local_build_segments(command: &str) -> Vec<Vec<String>> {
 /// Judge a `Bash` command against the #823 deny set.
 ///
 /// Returns the offending program (with its subcommand, e.g. `cargo test`) when the command
-/// builds, `None` when it does not — or when it carries [`ALLOW_LOCAL_BUILD_MARKER`]. Pure: no
-/// I/O and no environment, so a caller and a test both reason from the string alone.
+/// builds, `None` when it does not. Pure: no I/O and no environment, so a caller and a test both
+/// reason from the string alone — the command is the ONLY input, so nothing a model can type
+/// changes the verdict. Disarming is the operator's launch env; per-command opting out is
+/// [`local_build_hit_with_allow`].
 #[must_use]
 pub fn local_build_hit(command: &str) -> Option<String> {
-    if command.contains(ALLOW_LOCAL_BUILD_MARKER) {
-        return None;
-    }
     let segments = local_build_segments(command);
     let mut index = 0;
     while index < segments.len() {
@@ -517,16 +751,33 @@ fn heredoc_delimiter(segment: &[String]) -> Option<String> {
 /// Wrap the session's policy engine with this, outermost, so a `Bash` call that compiles is denied
 /// before the tool runs — for the lead and, because a child inherits the lead's engine, for every
 /// sub-agent too. `forbidden` false leaves the whole thing transparent.
+///
+/// Nothing here reads the command to decide whether the floor applies: `forbidden` and `allow` are
+/// both launch-time operator values (see [`LOCAL_BUILD_ALLOW_ENV`]), so a model cannot disarm the
+/// floor by adding a word to the command it is asking about.
 pub struct LocalBuildEngine {
     inner: Arc<dyn PermissionEngine>,
     forbidden: bool,
+    allow: Option<String>,
 }
 
 impl LocalBuildEngine {
     /// Constrain `inner` so a local build is refused while `forbidden` is set.
     #[must_use]
     pub fn new(inner: Arc<dyn PermissionEngine>, forbidden: bool) -> Self {
-        Self { inner, forbidden }
+        Self {
+            inner,
+            forbidden,
+            allow: None,
+        }
+    }
+
+    /// Exempt commands matching one of the comma-separated substrings in `allow`
+    /// (`JACK_LOCAL_BUILD_ALLOW`). Builder rather than a third `new` argument, so the call sites
+    /// that do not tune it keep reading as they did.
+    #[must_use]
+    pub fn allow(self, allow: Option<String>) -> Self {
+        Self { allow, ..self }
     }
 
     /// Whether the floor is armed — a diagnostic for tests and for the launch wiring.
@@ -541,7 +792,7 @@ impl PermissionEngine for LocalBuildEngine {
     async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
         if self.forbidden && request.tool == "Bash" {
             if let Some(command) = request.input.get("command").and_then(Value::as_str) {
-                if let Some(hit) = local_build_hit(command) {
+                if let Some(hit) = local_build_hit_with_allow(command, self.allow.as_deref()) {
                     return Decision::Deny {
                         reason: local_build_denial_reason(&hit),
                     };
@@ -559,9 +810,10 @@ impl PermissionEngine for LocalBuildEngine {
 #[cfg(test)]
 mod tests {
     use super::{
-        local_build_denial_reason, local_build_forbidden, local_build_hit, LocalBuildEngine,
-        ALLOW_LOCAL_BUILD_MARKER, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV, LOCAL_BUILD_ENV_KEYS,
-        LOCAL_BUILD_REMOTE_PATH,
+        local_build_allow_listed, local_build_denial_reason, local_build_forbidden,
+        local_build_hit, local_build_hit_with_allow, LocalBuildEngine, LOCAL_BUILD_ALLOW_ENV,
+        LOCAL_BUILD_ALLOW_ENV_KEYS, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV,
+        LOCAL_BUILD_ENV_KEYS, LOCAL_BUILD_REMOTE_PATH,
     };
     use crate::{
         Decision, PermissionContext, PermissionEngine, PermissionRequest, RulesEngine,
@@ -760,17 +1012,180 @@ mod tests {
         );
     }
 
-    /// The escape hatch: the marker anywhere in the line disarms the guard for that call only.
+    /// A command that merely CONTAINS the old marker is still refused, because the marker is no
+    /// longer read — that is the whole point of the change the review asked for. A model that
+    /// learned the old idiom cannot quietly re-arm itself by typing it.
     #[test]
-    fn the_allow_marker_lets_a_build_through() {
+    fn a_command_containing_the_old_marker_is_still_refused() {
+        for command in [
+            "cargo test # jack:allow-local-build",
+            "# jack:allow-local-build\ncargo build",
+            "cargo test # jack:allow-local-build (bisect)",
+        ] {
+            assert!(
+                local_build_hit(command).is_some(),
+                "`{command}` must still be refused while armed"
+            );
+        }
+    }
+
+    /// The operator's two escapes, and only those. `allow` is a substring list; a blank entry must
+    /// not match everything, or a trailing comma would disarm the floor.
+    #[test]
+    fn the_operator_allow_list_exempts_matching_commands_only() {
+        // Nothing listed: behaves exactly as the bare classifier.
         assert_eq!(
-            local_build_hit(&format!("cargo test {ALLOW_LOCAL_BUILD_MARKER}")),
+            local_build_hit_with_allow("cargo test", None).as_deref(),
+            Some("cargo test")
+        );
+        // A listed substring exempts, case-insensitively, and the rest is still refused.
+        assert_eq!(
+            local_build_hit_with_allow("cargo test -p jack-core", Some("cargo test -p jack-core")),
             None
         );
         assert_eq!(
-            local_build_hit(&format!("{ALLOW_LOCAL_BUILD_MARKER} cargo build")),
+            local_build_hit_with_allow("cargo test", Some("  CARGO TEST  ")),
             None
         );
+        // A listed command exempts it; an unlisted one stays refused.
+        assert_eq!(
+            local_build_hit_with_allow("cargo build", Some("cargo test")),
+            Some("cargo build".to_string())
+        );
+        // Several entries, and an empty one among them.
+        assert_eq!(
+            local_build_hit_with_allow("cargo test", Some("nope,, cargo test")),
+            None
+        );
+        // A list of only blanks is not a list that matches everything.
+        assert_eq!(
+            local_build_hit_with_allow("cargo test", Some(",,")),
+            Some("cargo test".to_string())
+        );
+        // A non-build stays allowed whatever the list says.
+        assert_eq!(
+            local_build_hit_with_allow("git status", Some("cargo")),
+            None
+        );
+    }
+
+    /// The substring rule on its own: whole-command, case-insensitive, blanks ignored.
+    #[test]
+    fn the_allow_list_matches_substrings_case_insensitively() {
+        assert!(local_build_allow_listed("cargo test -p foo", "cargo test"));
+        assert!(local_build_allow_listed("CARGO TEST", "cargo test"));
+        assert!(local_build_allow_listed("cargo test", " nope , cargo , x "));
+        assert!(!local_build_allow_listed("cargo build", "cargo test"));
+        assert!(!local_build_allow_listed("cargo build", ""));
+        // A blank entry must not behave like "matches everything".
+        assert!(!local_build_allow_listed("cargo build", ",,"));
+    }
+
+    /// The marker warning is not the only difference: the allow list is the engine's, not the
+    /// classifier's, so an armed engine with a list refuses outside it and allows inside it.
+    #[tokio::test]
+    async fn the_engine_honours_the_operator_allow_list() {
+        let inner: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
+        let armed =
+            LocalBuildEngine::new(Arc::clone(&inner), true).allow(Some("cargo test".into()));
+        assert_eq!(
+            armed.evaluate(&bash("cargo test --tests"), &ctx()).await,
+            Decision::Allow,
+            "a listed command gets through"
+        );
+        assert!(matches!(
+            armed.evaluate(&bash("cargo build"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+        // …and the marker alone still refuses, because it is not read.
+        assert!(matches!(
+            armed
+                .evaluate(&bash("cargo build # jack:allow-local-build"), &ctx())
+                .await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// The Docker route (#823's incident class): a toolchain image running the build, and a
+    /// container that bind-mounts the worktree so a compile inside reaches the operator's files.
+    #[test]
+    fn the_docker_route_is_caught() {
+        for command in [
+            // A toolchain image, by name and by subcommand.
+            "docker run --rm rust cargo test",
+            "docker run --rm -v $PWD:/w rust cargo build --release",
+            "docker run --rm -w /w rust:1.78 cargo test --all",
+            "docker run --rm node npm test",
+            "docker run --rm golang go test ./...",
+            "docker run --rm oven/bun:1 bun test",
+            // The image alone is a toolchain, whatever it runs.
+            "docker run -it rust",
+            "docker run --rm --entrypoint bash rust",
+            "docker exec -it builder cargo test",
+            // A worktree bind mount, even for an image this floor cannot name.
+            "docker run --rm -v .:/w some/image ./ops/build.sh",
+            "docker run --rm -v /media/data/src:/w alpine ./x.sh",
+            "docker run --rm --mount type=bind,source=$PWD,target=/w alpine ./x.sh",
+            // Compose: a building subcommand, and `up` which builds what it lacks.
+            "docker compose run --rm rust cargo test",
+            "docker compose up -d",
+            // The long spelling, and podman.
+            "docker container run --rm rust cargo test",
+            "podman run --rm rust cargo test",
+        ] {
+            assert!(
+                local_build_hit(command).is_some(),
+                "`{command}` must be refused as a container build"
+            );
+        }
+    }
+
+    /// The container route is refused with the SAME text as a bare `cargo test`, not a variant of
+    /// it: the reader is told the rule, the command and the remote path whichever way the build is
+    /// reached, so a model that learns the message once can act on it anywhere.
+    #[tokio::test]
+    async fn a_container_build_is_refused_with_the_same_text() {
+        let inner: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
+        let armed = LocalBuildEngine::new(inner, true);
+        let Decision::Deny { reason } = armed
+            .evaluate(&bash("docker run --rm rust cargo test"), &ctx())
+            .await
+        else {
+            panic!("an armed floor must deny a container build");
+        };
+        assert!(reason.contains(LOCAL_BUILD_DENIAL_PREFIX), "got {reason:?}");
+        assert!(reason.contains("jetson-check.sh"), "got {reason:?}");
+        assert!(reason.contains(LOCAL_BUILD_REMOTE_PATH), "got {reason:?}");
+        // The same prefix and route as the bare form, so the two read as one rule.
+        let bare = local_build_denial_reason("cargo test");
+        assert_eq!(
+            reason.split(':').next(),
+            bare.split(':').next(),
+            "the container refusal must share the bare form's shape: {reason:?} vs {bare:?}"
+        );
+    }
+
+    /// The container half that must keep working.
+    #[test]
+    fn the_docker_half_that_is_not_a_build_stays_allowed() {
+        for command in [
+            "docker ps",
+            "docker images",
+            "docker compose ps",
+            "docker compose up --no-build -d",
+            "docker compose logs -f api",
+            "docker run --rm alpine echo hi",
+            "docker run --rm -v /tmp:/x alpine cat /x/f",
+            // A named volume, not a host bind.
+            "docker run --rm -v cargo-cache:/usr/local/cargo alpine echo hi",
+            "docker exec -it web sh",
+        ] {
+            assert_eq!(
+                local_build_hit(command),
+                None,
+                "`{command}` must stay allowed under the floor"
+            );
+        }
     }
 
     /// The switch: ONLY `remote` forbids. Unset, empty and malformed all keep the old behaviour,
@@ -785,11 +1200,12 @@ mod tests {
         assert!(!local_build_forbidden(None));
     }
 
-    /// The key chain a launch site reads is the one name the constant states, so the resolver in
-    /// `jack-cli` cannot drift from the switch string by hard-coding it a second time.
+    /// The key chain a launch site reads is the one name each constant states, so the resolvers in
+    /// `jack-cli` cannot drift from the switch strings by hard-coding them a second time.
     #[test]
-    fn the_key_chain_is_the_one_switch_name() {
+    fn the_key_chains_are_the_switch_names() {
         assert_eq!(LOCAL_BUILD_ENV_KEYS, &[LOCAL_BUILD_ENV]);
+        assert_eq!(LOCAL_BUILD_ALLOW_ENV_KEYS, &[LOCAL_BUILD_ALLOW_ENV]);
     }
 
     /// The refusal names the route, not just the rule. This is the floor's whole design: a model

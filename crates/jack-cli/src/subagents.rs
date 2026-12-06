@@ -532,6 +532,11 @@ struct ChildFactory {
     /// resolved ONCE per session (#304's stability rule) and a child spawned an hour in must run
     /// under the same posture the lead does rather than under whatever the env says by then.
     local_build_forbidden: bool,
+    /// #823: the operator's per-command exemptions (`JACK_LOCAL_BUILD_ALLOW`), threaded for the
+    /// same reason as the bool above — a child must run under the same posture the lead does.
+    /// Unlike the switch this is a list, so a command the operator exempted for the session is
+    /// exempt for the child too.
+    local_build_allow: Option<String>,
     /// #445: the session's §10.2 judge, so a child inherits the verification gate's *transport*
     /// along with its settings. The config is cloned into the child, but an `Arc<dyn …>` is not
     /// comparable and is not carried there; without this the install default (gate on) left every
@@ -856,10 +861,10 @@ impl ChildAgentFactory for ChildFactory {
         // test` with the rule and the remote path, so a read-only worker learns where the build
         // belongs instead of retrying against a fence. This is the decorator the #823 incident
         // needed: the refused sub-agent was a `general-purpose` child with a full engine.
-        let engine: Arc<dyn PermissionEngine> = Arc::new(jack_perm::LocalBuildEngine::new(
-            engine,
-            self.local_build_forbidden,
-        ));
+        let engine: Arc<dyn PermissionEngine> = Arc::new(
+            jack_perm::LocalBuildEngine::new(engine, self.local_build_forbidden)
+                .allow(self.local_build_allow.clone()),
+        );
         let mut config = self.config.clone();
         // #622: the child's model, resolved by ONE rule — the `Agent` call's own `model` wins, else
         // the agent definition's frontmatter pin, else the lead's. Before this the pin was parsed
@@ -1444,6 +1449,11 @@ pub fn agent_tool_runner(
     // later runs under the posture the session was launched with (#304's stability rule) and so a
     // test can arm the floor without touching process env.
     local_build_forbidden: bool,
+    // #823: the operator's per-command exemptions (`JACK_LOCAL_BUILD_ALLOW`), resolved once by the
+    // caller for the same reason as the switch above — a child must run under the posture the
+    // session was launched with, and `allow` is how the operator narrows the escape to the commands
+    // they meant instead of disarming the floor for the whole launch.
+    local_build_allow: Option<String>,
     // #420: the same registry the session's `SendMessage` runner holds, so a named spawn can be
     // continued by name instead of only being addressable through a file inbox no child reads.
     // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
@@ -1479,6 +1489,7 @@ pub fn agent_tool_runner(
         plugin_agents,
         skill_names,
         local_build_forbidden,
+        local_build_allow,
         verify_judge,
         // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
         // frame reports rather than on a copy nobody reads.
@@ -1616,6 +1627,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: builds are allowed — the untuned-machine posture, so nothing changes.
             local_build_forbidden: false,
+            local_build_allow: None,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -1980,6 +1992,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: builds are allowed — the untuned-machine posture, so nothing changes.
             local_build_forbidden: false,
+            local_build_allow: None,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2186,6 +2199,27 @@ mod tests {
         tool: &str,
         command: &str,
     ) -> (Vec<Request>, Vec<Message>) {
+        run_child_with_allow(
+            denied,
+            local_build_forbidden,
+            None,
+            subagent_type,
+            tool,
+            command,
+        )
+        .await
+    }
+
+    /// [`run_child_with`] plus the operator's per-command exemptions (#823), so a test can show a
+    /// child inheriting the session's allow list instead of only its switch.
+    async fn run_child_with_allow(
+        denied: crate::toolsel::DeniedTools,
+        local_build_forbidden: bool,
+        local_build_allow: Option<&str>,
+        subagent_type: &str,
+        tool: &str,
+        command: &str,
+    ) -> (Vec<Request>, Vec<Message>) {
         let stub = Arc::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(vec![
@@ -2227,6 +2261,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: the posture under test, threaded from the caller.
             local_build_forbidden,
+            local_build_allow: local_build_allow.map(str::to_string),
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2369,6 +2404,47 @@ mod tests {
                 "{ty}: the #823 refusal must name the remote path, got {result:?}"
             );
         }
+    }
+
+    /// #823 review finding 1, inheritance half: the operator's allow list reaches the child too.
+    ///
+    /// A child built its own engine, so without the field being threaded a spawn would quietly lose
+    /// the session's exemptions and refuse a command the operator had already allowed for the lead.
+    /// Both directions are asserted against the same armed posture, so this cannot pass by the
+    /// floor simply being disarmed.
+    #[tokio::test]
+    async fn a_child_inherits_the_operators_allow_list() {
+        let denied = crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new());
+        // Exempt: the listed command gets through even though the switch is on.
+        let (_, messages) = run_child_with_allow(
+            denied.clone(),
+            true,
+            Some("cargo test"),
+            "general-purpose",
+            "Bash",
+            "cargo test --tests",
+        )
+        .await;
+        let allowed = first_tool_result_text(&messages);
+        assert!(
+            !allowed.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "a command the operator exempted must pass in the child too, got {allowed:?}"
+        );
+        // Not exempt: an unlisted build is still refused under the same posture.
+        let (_, messages) = run_child_with_allow(
+            denied,
+            true,
+            Some("cargo test"),
+            "general-purpose",
+            "Bash",
+            "cargo build",
+        )
+        .await;
+        let refused = first_tool_result_text(&messages);
+        assert!(
+            refused.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "an unlisted build must still be refused in the child, got {refused:?}"
+        );
     }
 
     /// #823 control: with the switch OFF nothing changes — the same `cargo test` reaches the tool.
@@ -2525,6 +2601,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: builds are allowed — the untuned-machine posture, so nothing changes.
             local_build_forbidden: false,
+            local_build_allow: None,
             // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2709,6 +2786,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: builds are allowed — the untuned-machine posture, so nothing changes.
             local_build_forbidden: false,
+            local_build_allow: None,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3526,6 +3604,7 @@ mod tests {
             skill_names: Vec::new(),
             // #823: builds are allowed — the untuned-machine posture, so nothing changes.
             local_build_forbidden: false,
+            local_build_allow: None,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3866,6 +3945,7 @@ mod tests {
                 skill_names: Vec::new(),
                 // #823: builds are allowed — the untuned-machine posture, so nothing changes.
                 local_build_forbidden: false,
+                local_build_allow: None,
                 verify_judge: None,
                 reports: reports.clone(),
                 monitor_sink: None,
