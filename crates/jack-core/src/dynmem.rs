@@ -3836,7 +3836,7 @@ mod tests {
         // that happens to have JACK_EMBED_URL exported would otherwise resolve a real tier.
         let saved: Vec<Option<std::ffi::OsString>> = jack_config::EMBED_URL_KEYS
             .iter()
-            .map(|key| std::env::var_os(key))
+            .map(std::env::var_os)
             .collect();
         for key in jack_config::EMBED_URL_KEYS {
             std::env::remove_var(key);
