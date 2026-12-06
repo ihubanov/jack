@@ -2781,7 +2781,7 @@ pub async fn run_interactive(
     .with_criteria_deriver(Some(criteria_deriver))
     // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
     // `JACK_REASONING_AGENT` is off, so the shipped interactive path is unchanged.
-    .with_reasoning(reasoning);
+    .with_reasoning(reasoning.clone());
     // #201 + #697: the cross-session decisions tier — a short (below-budget) session still sees
     // SAGE recall. Wraps the transcript store armed above; the adapter is fail-open and bounds the
     // wire call so an unreachable node can never stall the turn.
@@ -2857,6 +2857,21 @@ pub async fn run_interactive(
         },
         None => Vec::new(),
     };
+    // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
+    // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
+    // agent inline, so it keeps its own copies of the same two things and calls the bare
+    // `task_end_lessons` instead.
+    //
+    // `reasoning` is cloned rather than moved so the exit path still holds the SAME window the
+    // agent was armed with — one store, one live set, exactly as `Prepared.reasoning` is documented.
+    // The graph path names the plan's journal, which is the `Some` case only: an unpersisted
+    // session has no file, and `task_graph_facts` answers the empty facts for `None`.
+    //
+    // `last_ending` is a REPLACE and not an append, for the reason the held driver gives: a
+    // multi-turn session's task is the session, and the ending that matters is the one it stopped
+    // on. It stays `None` for a session that never completed a turn, which teaches nothing.
+    let lesson_graph_path = plan.persist.then(|| store.graph_path(&plan.id));
+    let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
 
     // #809: the first frame is painted HERE, not in the constructor. By now the theme is resolved
     // and the session's history has been read, which are exactly the two facts the startup banner
@@ -5164,6 +5179,16 @@ pub async fn run_interactive(
                             "the turn is ending",
                             false,
                         );
+                        // #825: carry this turn's ending out of the loop, BEFORE `result.messages`
+                        // is moved below — the same four facts, in the same replace-not-append
+                        // shape, that the held driver carries to its own tail. The session end is
+                        // this surface's task end, and it is after the loop.
+                        last_ending = Some((
+                            result.outcome.clone(),
+                            result.verified,
+                            crate::turn::final_text(&result.messages),
+                            result.turns,
+                        ));
                         history = result.messages;
                     }
                     Some(Err(err)) => {
@@ -5441,6 +5466,33 @@ pub async fn run_interactive(
         eprintln!("error: {reason}");
     }
 
+    // #640 stage 5 on the LIVE surface (#825): the lesson write, which this driver alone was
+    // missing. It consulted all session and then dropped the ending, so an operator-armed lane
+    // learned nothing while its trace still read as armed — the inert the issue reports, on the one
+    // surface the operator actually runs.
+    //
+    // AFTER the loop and before the exit counters, for the reason the held driver gives: the session
+    // end is the task end, the loop is what knows the last ending, and every earlier write would
+    // race the turn that is still settling. The screen is already restored above, so a refusal that
+    // only knows how to speak through `eprintln!` lands somewhere visible.
+    //
+    // `None` reasoning (the window could not be armed) and `None` ending (never completed a turn)
+    // both write nothing; the helper's own switch test covers the third, default-off case.
+    if let (Some(window), Some((outcome, verified, final_state, turns))) =
+        (reasoning.as_ref(), last_ending)
+    {
+        if let Some(write) = crate::turn::task_end_lessons(
+            window,
+            lesson_graph_path.as_deref(),
+            &outcome,
+            verified,
+            turns,
+            final_state,
+        ) {
+            // Reported, never fatal, like every other lesson write.
+            crate::notice_sink::emit(&format!("reasoning agent: {}", write.as_str()));
+        }
+    }
     // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
     // fail-soft like every other write. The reason is a function of *why* the loop left: a fatal
     // input event is not a quit, and recording it as one would say the human chose to end a session

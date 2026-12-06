@@ -520,28 +520,77 @@ fn steer_mode_or_default(value: &str) -> SteerMode {
 // The Jack domains' DEFAULT VALUES — they fill a `DomainSpec`, and no rule reads them (§2.4).
 // ---------------------------------------------------------------------------------------------
 
+/// The slowest answer MEASURED on the operator's real main route, in milliseconds — the quantity the
+/// two ceilings below are DERIVED from instead of guessed (#825).
+///
+/// ## Why the old pair was inert
+///
+/// What the record had was a container endpoint answering in 565–600 ms, and the 400 / 800 pair was
+/// fitted to it (note 36649 on #640). The fit is right for a container and wrong for the route Jack
+/// actually runs on — the KAI gateway (DeepSeek V4.1 Flash), which answers in **seconds**. On
+/// 0.2.2657 the operator lane abandoned **78 of 78** directive calls at the 800 ms group ceiling and
+/// applied none; the whole fleet record is **1 107** "abandoned at its 800 ms" lines across eight
+/// lanes. A ceiling below the route's own floor is inert by construction: the arm then measures the
+/// parser fallback rather than the model, the one failure mode a ceiling must not have.
+///
+/// ## How this number was taken
+///
+/// Not read off a benchmark of a different deployment — **taken from the route itself**, on
+/// 2026-12-06, with the two call shapes this module actually makes (a 32-token directive call and a
+/// 4-token decision call, both thinking-off at the shipped temperatures), 110 calls in total against
+/// `JACK_BASE_URL`:
+///
+/// | shape | n | p50 | p90 | p99 | max |
+/// |---|---|---|---|---|
+/// | directive | 55 | 0.82 s | 1.34 s | 3.01 s | 3.01 s |
+/// | decision | 55 | 0.60 s | 1.60 s | 2.30 s | 2.30 s |
+///
+/// The median is ~0.7 s — close to the old 800 ms directive ceiling, which is why that pair lost
+/// every call once the route slowed — and the slow tail is ~3.0 s. This constant is that measured
+/// tail, rounded up to 3 100 ms so it clears the slowest answer actually observed.
+///
+/// This is a MEASUREMENT and not a preference. It is the number to re-take when the route changes;
+/// the ceilings are computed from it, so re-measuring moves them together and no caller has to know
+/// either value.
+pub const MEASURED_MAIN_ROUTE_ANSWER_MS: u64 = 3_100;
+
+/// The headroom the ceilings take over [`MEASURED_MAIN_ROUTE_ANSWER_MS`].
+///
+/// A ceiling must clear the route's **slow tail**, not its median — the 78-of-78 ablation was
+/// abandoned on calls that were going to answer — so the default is a multiple of the slowest
+/// measured answer rather than a copy of it. Two is the smallest integer that stays out of the
+/// median's own noise band, and erring high is cheap: an overrun still abstains, so a generous
+/// ceiling never invents a wrong pick.
+pub const CEILING_HEADROOM_FACTOR: u64 = 2;
+
 /// The tested whole-choice budget (§8.3, M6): the Jack default for
 /// [`LatencyBound::Budget::choice_ms`].
 ///
-/// Raised from 2 000 when [`JACK_DECISION_TIMEOUT_MS`] went to 1 500: the two ceilings are meant to
-/// fit inside this budget with headroom (M6), and 800 + 1 500 does not fit 2 000. Leaving the budget
-/// where it was would have made every choice overrun by construction on a slow endpoint, and the
-/// overrun arm abstains — so the ceiling fix would have read as a *worse* arm rather than a working
-/// one. 3 000 keeps the whole-choice guard above the sum with room for the code half.
-pub const JACK_CHOICE_BUDGET_MS: u64 = 3_000;
-/// One directive call's ceiling (§8.1). The four run **in parallel** against one deadline, so this
-/// is not multiplied by four. Overridable with [`ENV_REASONING_DIRECTIVE_MS`].
-pub const JACK_DIRECTIVE_TIMEOUT_MS: u64 = 800;
+/// Derived from the two ceilings plus one second of slack for the code half, because M6 says both
+/// ceilings fit inside this budget with headroom: a budget below their sum would make every choice
+/// overrun by construction on a slow endpoint, and the overrun arm abstains — so the ceiling fix
+/// would read as a *worse* arm rather than a working one. [`jack_bounds_with`] keeps the same
+/// invariant for an operator override, so a raised pair widens the budget rather than aborting on
+/// arrival.
+pub const JACK_CHOICE_BUDGET_MS: u64 =
+    JACK_DIRECTIVE_TIMEOUT_MS + JACK_DECISION_TIMEOUT_MS + 1_000;
+/// One directive call's ceiling (§8.1), derived from the measured route. The four run **in
+/// parallel** against one deadline, so this is not multiplied by four. Overridable with
+/// [`ENV_REASONING_DIRECTIVE_MS`].
+///
+/// **Raised from 800 (#825).** 800 was fitted to a container's 565–600 ms — below the real route's
+/// floor — so it abandoned every call on the operator lane.
+pub const JACK_DIRECTIVE_TIMEOUT_MS: u64 = MEASURED_MAIN_ROUTE_ANSWER_MS * CEILING_HEADROOM_FACTOR;
 /// The decision call's ceiling — it follows the directive join. Overridable with
 /// [`ENV_REASONING_DECISION_MS`].
 ///
-/// **Raised from 400 to 1 500 after the first recovery experiment** (note 36649 on #640). Every
-/// decision call in that run failed: the endpoint answers in 565–600 ms from inside a container, so
-/// a 400 ms ceiling aborted **every** call and *all* picks were the parser fallback. The arm then
-/// measured the fallback rather than the model, which is the one failure mode a ceiling must not
-/// have. The value is a **reachability** setting and not a quality claim: it is the smallest default
-/// that clears the measured container latency with margin.
-pub const JACK_DECISION_TIMEOUT_MS: u64 = 1_500;
+/// **Raised from 400 to 1 500 after the first recovery experiment** (note 36649 on #640), where a
+/// 400 ms ceiling aborted **every** call from inside a container and all picks were the parser
+/// fallback; then **replaced by the derived value here (#825)**, because 1 500 was still a container
+/// number. Both arms are the same in kind — a **reachability** setting, not a quality claim — and
+/// both were fitted to the wrong deployment: the first to a container's fast path, the second to
+/// nothing. It shares the directive ceiling's derivation so the two cannot drift apart.
+pub const JACK_DECISION_TIMEOUT_MS: u64 = MEASURED_MAIN_ROUTE_ANSWER_MS * CEILING_HEADROOM_FACTOR;
 /// The directive call's output cap (§9.1, tested).
 pub const JACK_DIRECTIVE_MAX_TOKENS: u32 = 32;
 /// The decision call's output cap (§9.2, tested). The answer is one label letter.
@@ -2107,6 +2156,13 @@ impl ReasoningWindow {
                     &self.scope,
                 );
                 jack_provider::debug::log(&line);
+                // #825: the per-choice line still appears, so "the store would not read" is a
+                // counted choice rather than a gap in the series.
+                jack_provider::debug::log(&choice_skip_line(
+                    seq,
+                    DECISION_STORE_FAILED,
+                    &self.scope,
+                ));
                 return None;
             }
         };
@@ -2122,6 +2178,7 @@ impl ReasoningWindow {
                 Option::None,
                 &self.scope,
             ));
+            jack_provider::debug::log(&choice_skip_line(seq, "no-live-lessons", &self.scope));
             return Option::None;
         }
         let Some(choice) = done_or_continue_choice(state, self.settings) else {
@@ -2133,6 +2190,7 @@ impl ReasoningWindow {
                 Option::None,
                 &self.scope,
             ));
+            jack_provider::debug::log(&choice_skip_line(seq, "no-choice", &self.scope));
             return Option::None;
         };
         // Dropping the auto traits here is the one coercion the seam needs: `consult` takes a plain
@@ -2178,6 +2236,10 @@ impl ReasoningWindow {
                 Some(&consultation.record),
                 &self.scope,
             ));
+            // #825: the per-CHOICE outcome beside the per-decision one, whichever arm ran. A choice
+            // whose directives were all abandoned is `answered=0` here and can still be
+            // `kind=consulted` above, which is the shape the silent inert had.
+            jack_provider::debug::log(&choice_line(seq, consultation, &self.scope));
         }
         consultation
     }
@@ -2227,6 +2289,13 @@ impl ReasoningWindow {
                     Option::None,
                     &self.scope,
                 ));
+                // #825: the per-choice line still appears, so "the store would not read" is a
+                // counted choice rather than a gap in the series.
+                jack_provider::debug::log(&choice_skip_line(
+                    seq,
+                    DECISION_STORE_FAILED,
+                    &self.scope,
+                ));
                 return None;
             }
         };
@@ -2239,6 +2308,7 @@ impl ReasoningWindow {
                 Option::None,
                 &self.scope,
             ));
+            jack_provider::debug::log(&choice_skip_line(seq, "no-live-lessons", &self.scope));
             return Option::None;
         }
         let Some(choice) = recovery_choice(state, self.settings) else {
@@ -2250,6 +2320,7 @@ impl ReasoningWindow {
                 Option::None,
                 &self.scope,
             ));
+            jack_provider::debug::log(&choice_skip_line(seq, "no-choice", &self.scope));
             return Option::None;
         };
         // The closed list is projected from code, never restated here (§5.4).
@@ -2327,6 +2398,9 @@ impl ReasoningWindow {
                     rule_armed,
                 ));
             }
+            // #825: the recovery seam's per-choice line, the same shape and the same reason as the
+            // done-or-continue one — the outcome of the choice, not only of its decision call.
+            jack_provider::debug::log(&choice_line(seq, consultation, &self.scope));
         }
         consultation
     }
@@ -9062,6 +9136,88 @@ fn decision_line(
     line
 }
 
+/// The greppable prefix of the per-choice line (#825). One `grep` finds every choice's outcome.
+///
+/// `choice-outcome` and not the bare `choice` the directive lines already carry
+/// (`jack: reasoning: choice {seq}: the directive call …`): those fire per *lesson*, several per
+/// choice, so a prefix they share would return a mixture and the series would not count choices.
+///
+/// Distinct from [`DECISION_PREFIX`] for the same reason: a decision line reports what the
+/// *decision call* did, this reports what the whole *choice* did, and folding them together would
+/// let a ceiling-abandoned decision and a choice whose directives all went unanswered share one
+/// count.
+pub const CHOICE_PREFIX: &str = "jack: reasoning: choice-outcome";
+
+/// The one per-choice line (#825): **consulted / answered / applied / abstained**, for every choice
+/// the window reaches, whatever the arm.
+///
+/// ## Why the four words and not the decision `kind=`
+///
+/// #825 was a silent inert: 78 of 78 directive calls abandoned at the 800 ms ceiling, and the
+/// operator lane looked exactly like a healthy arm because nothing counted the *outcome* of a
+/// choice. The decision line could not show it — a choice may have consulted four lessons, had all
+/// four abandoned, and still reach a decision call that answers, so `kind=consulted` on its own
+/// reads as a working unit. These four words separate that shape from a working one:
+///
+/// * `consulted` — directive calls this choice actually dispatched;
+/// * `answered` — of those, how many ever reported back (an answer *or* a refusal);
+/// * `applied` — how many replies the parser made a usable instruction of (the count the activation
+///   gate reads, #721) — `answered` without `applied` is lessons talking and the parser refusing;
+/// * `abstained` — whether the choice stood down, with `reason=` beside it so an abstain is
+///   attributable rather than inferred.
+///
+/// `answered` is the field the inert reads off: `consulted=4 answered=0` on every choice is a
+/// ceiling that is too small for the route and nothing else — a store with nothing to say is
+/// `consulted=0`, and a lesson set genuinely declining is `consulted=4 answered=4`.
+///
+/// A function for the same reason as its siblings: the line IS the deliverable, and a test can pin
+/// its shape without capturing a sink.
+fn choice_line(seq: u64, consultation: &Consultation, scope: &LessonScope) -> String {
+    // The CALLS, not the match set: a lesson can match and never be dispatched, and "consulted" has
+    // to mean the ones a call actually went out for or the ratio below is against the wrong base.
+    let consulted = u64::from(consultation.record.calls.directive);
+    // `unanswered` can name a lesson that never made it into `matched` (the join-failure arm), so
+    // the subtraction is saturating rather than assumed non-negative.
+    let answered = consulted.saturating_sub(consultation.unanswered.len() as u64);
+    let mut line = format!(
+        "{CHOICE_PREFIX} seq={seq} domain={} scope={} consulted={consulted} answered={answered} \
+         applied={} abstained={}",
+        scope.domain,
+        scope.lesson_domain(),
+        consultation.directives.applied,
+        if consultation.verdict.abstained { "yes" } else { "no" },
+    );
+    if let Some(reason) = &consultation.verdict.abstain_reason {
+        line.push_str(&format!(" reason={reason}"));
+    }
+    // The record's own inert code, when it has one: "the lessons had nothing to say" and "the calls
+    // never came back" are both `answered=0` shapes on a no-directive choice, and the code is what
+    // tells them apart.
+    if let Some(inert) = &consultation.record.inert_reason {
+        line.push_str(&format!(" inert={inert}"));
+    }
+    line
+}
+
+/// The same line for a choice that ended **before any consultation existed** (#825): the store
+/// would not read, the scope was cold, or there was no choice to make.
+///
+/// These arms return `None` from the window and so have no [`Consultation`] to read, but they are
+/// exactly the ones an operator most needs to see counted: "armed, and every choice was skipped" is
+/// indistinguishable from "not armed" without them. They carry `consulted=0 answered=0` rather than
+/// omitting the fields, so every per-choice line greps to the same shape.
+///
+/// `why` is the arm name the decision line uses for the same skip, so the two families join on
+/// `seq=` — the decision line then carries the detail (`reason=<error>`) the skip line only names.
+fn choice_skip_line(seq: u64, why: &str, scope: &LessonScope) -> String {
+    format!(
+        "{CHOICE_PREFIX} seq={seq} domain={} scope={} consulted=0 answered=0 applied=0 \
+         abstained=no reason={why}",
+        scope.domain,
+        scope.lesson_domain()
+    )
+}
+
 /// The reasoning agent's whole contribution to **one choice**: match, call, join, decide, record.
 ///
 /// This is the end of the half: it takes a [`Choice`] and the loaded lesson set, and returns a
@@ -12564,16 +12720,41 @@ mod tests {
         assert_eq!(defaults.decision_ms, JACK_DECISION_TIMEOUT_MS);
         assert_eq!(defaults.directive_ms, JACK_DIRECTIVE_TIMEOUT_MS);
 
-        // The raised decision default must clear the latency measured against the container
-        // endpoint (565–600 ms), or the next experiment aborts every call exactly as the first did.
-        // Written as a branch rather than `assert!`: the comparison is between constants, and
-        // `clippy::assertions_on_constants` is right that the assert macro is the wrong tool for a
-        // compile-time fact — the failure this guards against is a later edit, which arrives as a
-        // build that must not pass silently.
-        if JACK_DECISION_TIMEOUT_MS <= 600 {
+        // The defaults are DERIVED from the measured route (#825) and must clear its slowest
+        // recorded answer with headroom. A ceiling below the route's floor is inert by construction
+        // — the operator lane measured 78 of 78 directive calls abandoned at 800 ms — so this is
+        // the assertion that would have caught it. Written as a branch rather than `assert!`
+        // because the comparison is between constants and `clippy::assertions_on_constants` is right
+        // that the macro is the wrong tool for a compile-time fact; the failure it guards against is
+        // a later edit, which arrives as a build that must not pass silently.
+        if JACK_DIRECTIVE_TIMEOUT_MS < MEASURED_MAIN_ROUTE_ANSWER_MS {
             panic!(
-                "the decision ceiling must exceed the measured 565-600 ms container latency, \
-                 got {JACK_DECISION_TIMEOUT_MS} ms"
+                "the directive ceiling must clear the measured {MEASURED_MAIN_ROUTE_ANSWER_MS} ms \
+                 main-route answer, got {JACK_DIRECTIVE_TIMEOUT_MS} ms"
+            );
+        }
+        if JACK_DECISION_TIMEOUT_MS < MEASURED_MAIN_ROUTE_ANSWER_MS {
+            panic!(
+                "the decision ceiling must clear the measured {MEASURED_MAIN_ROUTE_ANSWER_MS} ms \
+                 main-route answer, got {JACK_DECISION_TIMEOUT_MS} ms"
+            );
+        }
+        // The measurement is the container latency's own successor: it must also stay above the
+        // 565–600 ms figure the earlier 400 / 800 pair was fitted to, or re-taking it later could
+        // quietly walk the ceilings back under the value that already failed once (note 36649).
+        if MEASURED_MAIN_ROUTE_ANSWER_MS <= 600 {
+            panic!(
+                "the measured route answer must exceed the 565-600 ms container latency it \
+                 replaces, got {MEASURED_MAIN_ROUTE_ANSWER_MS} ms"
+            );
+        }
+        // M6: the whole-choice budget clears the sum of the two ceilings, so no default run
+        // overruns by construction and abstains on arrival.
+        if JACK_CHOICE_BUDGET_MS <= JACK_DIRECTIVE_TIMEOUT_MS + JACK_DECISION_TIMEOUT_MS {
+            panic!(
+                "the choice budget {} ms must exceed the {JACK_DIRECTIVE_TIMEOUT_MS} + \
+                 {JACK_DECISION_TIMEOUT_MS} ms ceilings",
+                JACK_CHOICE_BUDGET_MS
             );
         }
 
@@ -12636,12 +12817,22 @@ mod tests {
     /// the two ceilings or the tested budget, whichever is larger (M6 headroom).
     #[test]
     fn raised_ceilings_widen_the_choice_budget() {
-        let bounds = jack_bounds_with(2_000, 3_000);
+        // A pair whose sum is ABOVE the tested budget, so the widening arm is the one exercised —
+        // with the derived defaults the tested budget is already large, and a pair below it would
+        // only prove the `max`, not the sum.
+        let raised = (JACK_CHOICE_BUDGET_MS, JACK_CHOICE_BUDGET_MS);
+        let bounds = jack_bounds_with(raised.0, raised.1);
         match bounds.latency {
             LatencyBound::Budget { choice_ms, .. } => assert_eq!(
-                choice_ms, 5_000,
+                choice_ms,
+                raised.0 + raised.1,
                 "a budget below the sum of the ceilings would abort every choice by construction"
             ),
+            LatencyBound::None => panic!("jack_bounds always declares a budget"),
+        }
+        // A small pair still gets the tested budget: no over-narrow choice for a fast endpoint.
+        match jack_bounds_with(1, 1).latency {
+            LatencyBound::Budget { choice_ms, .. } => assert_eq!(choice_ms, JACK_CHOICE_BUDGET_MS),
             LatencyBound::None => panic!("jack_bounds always declares a budget"),
         }
         // The tested pair still gets the tested budget: no regression for the default run.
@@ -14556,14 +14747,15 @@ mod tests {
         assert_eq!(
             spec.bounds.latency,
             LatencyBound::Budget {
-                // #640 note 36649: the decision ceiling was 400 ms and the endpoint answers in
-                // 565–600 ms from inside a container, so EVERY decision call was aborted and the
-                // first experiment measured the parser fallback instead of the model. 1 500 ms is
-                // the smallest default that clears that with margin; the whole-choice budget moved
-                // with it so 800 + 1 500 still fits with headroom (the M6 assertion below).
-                choice_ms: 3_000,
-                directive_ms: 800,
-                decision_ms: 1_500,
+                // #825: both ceilings are DERIVED from the measured main route rather than fitted to
+                // a container. The pair used to be 800 / 1 500 against a 565–600 ms container
+                // endpoint; that is below the real route's own floor, so the operator lane abandoned
+                // 78 of 78 directive calls at the 800 ms ceiling and applied none. The budget is the
+                // sum of the two plus the code half's slack, so the M6 headroom assertion below
+                // holds by construction rather than by a hand-kept number beside it.
+                choice_ms: JACK_CHOICE_BUDGET_MS,
+                directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
+                decision_ms: JACK_DECISION_TIMEOUT_MS,
             }
         );
         // The parallel fan-out plus the decision call must fit the budget with headroom (M6).
@@ -16535,6 +16727,60 @@ mod tests {
         assert!(
             line.contains("5 ms group ceiling"),
             "the diagnostic must name the number the operator has to raise; got {line:?}"
+        );
+    }
+
+    /// #825: the per-choice line reports **consulted / answered / applied / abstained** for the
+    /// choice, and the abandoned arm above is precisely the shape that read as healthy without it.
+    ///
+    /// `consulted=1` says the call was dispatched, `answered=0` says nothing came back, and both
+    /// are on ONE line — so an inert arm is greppable as a ratio rather than inferred by
+    /// subtracting two buckets that live in different log families.
+    #[test]
+    fn a_choice_line_reports_consulted_against_answered_so_an_inert_arm_is_visible() {
+        let provider = Arc::new(
+            SideProvider::new(vec![("retry later", Ok("PREFER A: it loops"))])
+                .sleeping(Duration::from_millis(250)),
+        );
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let mut choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        choice.domain.bounds.latency = LatencyBound::Budget {
+            choice_ms: 60_000,
+            directive_ms: 5,
+            decision_ms: 60_000,
+        };
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
+        let scope = LessonScope {
+            project: "p".into(),
+            role: "actor".into(),
+            domain: choice.domain.id.clone(),
+        };
+        let line = choice_line(0, &consultation, &scope);
+        assert!(
+            line.starts_with(CHOICE_PREFIX),
+            "the line carries the one greppable prefix; got {line:?}"
+        );
+        for field in ["consulted=1", "answered=0", "applied=0", "abstained=no"] {
+            assert!(line.contains(field), "the line must name `{field}`; got {line:?}");
+        }
+        assert!(
+            line.contains(&format!("inert={INERT_DIRECTIVE_UNANSWERED}")),
+            "the record's inert code rides the same line, so \"a broken call\" and \"nothing to \
+             say\" are not both `answered=0`; got {line:?}"
+        );
+
+        // The WORKING twin: the same choice with a ceiling that lets the call answer flips
+        // `answered`, so the pair of lines is the difference the operator reads.
+        choice.domain.bounds.latency = LatencyBound::Budget {
+            choice_ms: 60_000,
+            directive_ms: 60_000,
+            decision_ms: 60_000,
+        };
+        let answered = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
+        let line = choice_line(0, &answered, &scope);
+        assert!(
+            line.contains("answered=1") && line.contains("applied=1"),
+            "a call that answers and applies both counts; got {line:?}"
         );
     }
 
