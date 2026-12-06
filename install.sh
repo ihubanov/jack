@@ -1549,18 +1549,39 @@ case "$SELF" in
        case "$DIR" in */*) DIR=${DIR%/*} ;; *) DIR=. ;; esac ;;
 esac
 [ -n "$DIR" ] || DIR=.
-ZIP="$DIR/../lib/jack/hunch.pyz"
-BUNDLED="$DIR/../lib/jack/python/bin/python3"
+# Find the judge payload. The prefix layout puts `lib/jack` beside `bin`, but a benchmark mounts
+# the judge tree SEPARATELY and read-only at /opt/jack-judge (only `bin/jack-hunch`), while
+# `lib/jack` still comes from the prefix at /usr/local/lib/jack — so a self-relative-only lookup
+# computes /opt/jack-judge/bin/../lib/jack/hunch.pyz, which no mount provides, and the child dies
+# with "can't open file" on every call (#815). Search the sibling layout first (#516 keeps the
+# bundled interpreter preferred), then the well-known prefix lib dirs.
+find_payload() {
+    for base in "$DIR/.." "${JACK_PREFIX:-}" /usr/local /usr; do
+        [ -n "$base" ] || continue
+        if [ -f "$base/lib/jack/hunch.pyz" ]; then
+            printf '%s' "$base/lib/jack"
+            return 0
+        fi
+    done
+    return 1
+}
+LIBJACK=$(find_payload) || LIBJACK=
+ZIP="$LIBJACK/hunch.pyz"
+BUNDLED="$LIBJACK/python/bin/python3"
 # An exec bit is not proof the interpreter RUNS: an arm64 bundle installed into an amd64 container
 # has the bit set and `exec` still dies ENOEXEC, which `sh` then reports as a mystery "not found"
 # (#815). Probe with one no-op run and let a wrong-arch bundle fall through to the host python3
 # instead of killing every judge call. The child is spawned once per session and shared, so this
 # costs one exec per session, not one per call.
-if [ -x "$BUNDLED" ] && "$BUNDLED" -c '' >/dev/null 2>&1; then
+if [ -n "$LIBJACK" ] && [ -x "$BUNDLED" ] && "$BUNDLED" -c '' >/dev/null 2>&1; then
     exec "$BUNDLED" "$ZIP" "$@"
 fi
-if command -v python3 >/dev/null 2>&1; then
+if [ -n "$LIBJACK" ] && command -v python3 >/dev/null 2>&1; then
     exec python3 "$ZIP" "$@"
+fi
+if [ -z "$LIBJACK" ]; then
+    echo "jack-hunch: the judge payload hunch.pyz is missing: found no lib/jack beside $DIR/.., \$JACK_PREFIX, /usr/local or /usr. Mount the prefix lib/jack (#815)" >&2
+    exit 127
 fi
 echo "jack-hunch: no interpreter: the bundled Python runtime is missing or cannot run here, and no python3 is on PATH (Hunch needs python3 >= 3.10; #516/#272/#815)" >&2
 exit 127

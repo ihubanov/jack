@@ -62,51 +62,93 @@ fn write_exec(path: &Path, body: &str) {
 
 struct Prefix {
     root: PathBuf,
+    /// Where the shim lives. Beside `lib` in a real prefix, but a benchmark mounts the judge tree
+    /// separately, so a test can put it in its own tree (#815).
+    shim_dir: PathBuf,
+    /// Set as `JACK_PREFIX` when the payload is NOT beside the shim, so the well-known search
+    /// reaches it deterministically without depending on the runner's own `/usr/local`.
+    jack_prefix: Option<PathBuf>,
 }
 
 impl Prefix {
     /// A prefix whose shim resolves `../lib/jack/...` beside itself, exactly as installed.
     fn new(tag: &str) -> Self {
+        let root = Self::root(tag);
+        let shim_dir = root.join("bin");
+        std::fs::create_dir_all(&shim_dir).expect("mkdir bin");
+        write_exec(&shim_dir.join("jack-hunch"), &shim_source());
+        std::fs::create_dir_all(root.join("lib/jack")).expect("mkdir lib");
+        std::fs::write(root.join("lib/jack/hunch.pyz"), "PK\u{3}\u{4}").expect("zipapp");
+        Self {
+            root,
+            shim_dir,
+            jack_prefix: None,
+        }
+    }
+
+    /// The benchmark layout (#815): the judge tree is a SEPARATE read-only mount holding only
+    /// `bin/jack-hunch`, and the payload stays in the prefix. A shim that looks only beside itself
+    /// finds nothing here, which is what killed every judge call in the field.
+    fn separate_judge_tree(tag: &str) -> Self {
+        let root = Self::root(tag);
+        let shim_dir = root.join("judge/bin");
+        std::fs::create_dir_all(&shim_dir).expect("mkdir judge/bin");
+        write_exec(&shim_dir.join("jack-hunch"), &shim_source());
+        let prefix = root.join("prefix");
+        std::fs::create_dir_all(prefix.join("lib/jack")).expect("mkdir prefix lib");
+        std::fs::write(prefix.join("lib/jack/hunch.pyz"), "PK\u{3}\u{4}").expect("zipapp");
+        Self {
+            root,
+            shim_dir,
+            jack_prefix: Some(prefix),
+        }
+    }
+
+    fn root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "jack-shim-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("bin")).expect("mkdir bin");
-        write_exec(&root.join("bin/jack-hunch"), &shim_source());
-        std::fs::create_dir_all(root.join("lib/jack")).expect("mkdir lib");
-        std::fs::write(root.join("lib/jack/hunch.pyz"), "PK\u{3}\u{4}").expect("zipapp");
-        Self { root }
+        root
     }
 
     fn shim(&self) -> PathBuf {
-        self.root.join("bin/jack-hunch")
+        self.shim_dir.join("jack-hunch")
     }
 
     fn bundled(&self) -> PathBuf {
-        self.root.join("lib/jack/python/bin/python3")
+        let base = self
+            .jack_prefix
+            .clone()
+            .unwrap_or_else(|| self.root.clone());
+        base.join("lib/jack/python/bin/python3")
     }
 
     /// Run the shim with a host `python3` first on `PATH`. The script records its run in `marker`,
-    /// so "which interpreter ran" is observable without any Python.
+    /// so "which interpreter ran" is observable without any Python. It also REQUIRES its `.pyz`
+    /// argument to exist and exits 9 otherwise: a stub that exits 0 regardless would pass even
+    /// when the shim hands it a path no mount provides (#815).
     fn run(&self) -> (i32, String) {
         let marker = self.root.join("host-ran");
         let host_dir = self.root.join("hostbin");
         write_exec(
             &host_dir.join("python3"),
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
+                 for a in \"$@\"; do case \"$a\" in *.pyz) [ -f \"$a\" ] || exit 9;; esac; done\n\
+                 exit 0\n",
                 marker.display()
             ),
         );
         let path = format!("{}:/bin:/usr/bin", host_dir.display());
-        let out = Command::new("sh")
-            .arg(self.shim())
-            .arg("--selftest")
-            .env("PATH", path)
-            .output()
-            .expect("run the shim");
+        let mut cmd = Command::new("sh");
+        cmd.arg(self.shim()).arg("--selftest").env("PATH", path);
+        if let Some(prefix) = &self.jack_prefix {
+            cmd.env("JACK_PREFIX", prefix);
+        }
+        let out = cmd.output().expect("run the shim");
         let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
         (out.status.code().unwrap_or(-1), recorded)
     }
@@ -116,6 +158,35 @@ impl Drop for Prefix {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// #815, the layout that actually killed the field run: the judge tree is mounted SEPARATELY
+/// (only `bin/jack-hunch` at /opt/jack-judge) while the payload lives in the prefix. A shim that
+/// looks only beside itself computes `/opt/jack-judge/bin/../lib/jack/hunch.pyz`, which no mount
+/// provides, and python reports it as `can't open file` — exit 2 with a host python3 present, 127
+/// without one. Either way the smoke never gets a verdict and every trial runs judge-less.
+#[test]
+fn a_separately_mounted_judge_tree_still_finds_the_payload() {
+    let prefix = Prefix::separate_judge_tree("separate-tree");
+
+    let (code, recorded) = prefix.run();
+    assert_eq!(
+        code, 0,
+        "the shim must find the payload in the prefix, not only beside itself"
+    );
+    assert!(
+        recorded.contains("hunch.pyz"),
+        "the interpreter must receive the zipapp, got {recorded:?}"
+    );
+    assert!(
+        !prefix
+            .shim()
+            .parent()
+            .expect("a parent")
+            .join("../lib/jack/hunch.pyz")
+            .exists(),
+        "precondition: nothing may be found beside the shim in this layout"
+    );
 }
 
 /// #815: a bundled interpreter that is executable but cannot run must not kill the child while a
