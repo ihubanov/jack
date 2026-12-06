@@ -431,10 +431,14 @@ async fn an_engineering_goal_still_needs_real_evidence() {
     // The direction that matters most: classifying goals must not become a way to pass by saying
     // so. "the tests pass" is an engineering end-state — uncited, with a log to cite from — so it
     // is demanded exactly as #600 demanded it, and the budget is spent when the run never runs it.
+    // The `Bash` is here for the same reason as in rows 1 and 2, and matters MORE in a control: a
+    // Read+Edit log is one real action, so the row would otherwise be refused by #600's thin-log
+    // rule and would "pass" without the refusal ever resting on the engineering criterion.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Read", read("src/parser.rs")))
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
+            .with_script(tool_turn("c2", "Bash", bash("cargo build")))
             .with_script(text_turn("Done — the parser fix is in."))
             .with_script(text_turn("Done.")),
     );
