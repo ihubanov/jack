@@ -703,6 +703,15 @@ pub enum UiEvent {
         /// The turn that settled.
         turn: TurnId,
     },
+    /// #819: how many schedules THIS session has armed.
+    ///
+    /// Unlike #471's monitors these are not running — they wait for a later tick — so the footer
+    /// draws the count at rest, and a cleared count therefore has to reach the bar on its own. It
+    /// is pushed only when the count CHANGES, by whichever of arm, fire or cancel caused it.
+    SchedulesChanged {
+        /// Armed schedules owned by this session.
+        count: usize,
+    },
     /// #471: how many background monitors this session has live.
     ///
     /// Pushed by the runner from the monitor sink's own registry — a monitor is deliberately not a

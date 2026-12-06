@@ -80,6 +80,12 @@ pub const COMMANDS: &[Command] = &[
         name: "/status",
         description: "show this session's full id and transcript path",
     },
+    // #819: the footer run cell says HOW MANY timers are armed; this says which they are, and is
+    // the only way to cancel them without a model turn.
+    Command {
+        name: "/schedules",
+        description: "list this session's armed schedules; `/schedules cancel <id>|all`",
+    },
     Command {
         name: "/quit",
         description: "end the session",
@@ -267,6 +273,10 @@ mod tests {
                 "/resume",
                 "/rewind",
                 "/takeover",
+                // #819 added `/schedules` (s-ch-`e`-d-u-l-e-s), which the same #512 rule
+                // obliges the matcher to offer. Ten characters, so it sorts after
+                // `/takeover` (9) and before `/review-queue` (13).
+                "/schedules",
                 "/review-queue"
             ]
         );

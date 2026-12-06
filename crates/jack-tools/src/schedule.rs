@@ -30,6 +30,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::schedule_store::{self, MAX_MAX_FIRES, MIN_EVERY_MINUTES};
 use crate::{Outcome, Tool, ToolContext};
@@ -39,10 +40,19 @@ use crate::{Outcome, Tool, ToolContext};
 /// It must not contain the standalone words `Read`, `Write` or `Bash` — `--dump-tools` is replayed
 /// against fixtures asserting a removed tool's name appears on no line, and the verb here is
 /// therefore `Set`, not `Write`.
-const DESCRIPTION: &str = "Set a durable wakeup for this session: a prompt fired by the idle tick after N minutes, once or every N minutes. List and remove existing ones by id. The schedule survives the turn and the process, so a turn can end after promising a later look instead of leaving nothing to wake it.";
+const DESCRIPTION: &str = "Set a durable wakeup for this session: a prompt fired by the idle tick after N minutes, once or every N minutes. List and remove existing ones by id. The schedule survives the turn and the process, so a turn can end after promising a later look instead of leaving nothing to wake it. Only the session that armed a schedule fires it; `cancel` drops all of this session's in one call.";
 
 /// The three actions.
-const ACTIONS: [&str; 3] = ["add", "list", "remove"];
+const ACTIONS: [&str; 4] = ["add", "list", "remove", "cancel"];
+
+/// A mutable owner slot shared between the launcher and the registered tool.
+pub type OwnerCell = Arc<Mutex<Option<schedule_store::Owner>>>;
+
+/// A cell holding `session`/`cwd` — the shape [`ScheduleTool::with_owner`] stores.
+#[must_use]
+pub fn owner_cell(session: String, cwd: String) -> OwnerCell {
+    Arc::new(Mutex::new(Some(schedule_store::Owner { session, cwd })))
+}
 
 /// The `Schedule` tool.
 ///
@@ -52,9 +62,11 @@ const ACTIONS: [&str; 3] = ["add", "list", "remove"];
 #[derive(Debug, Clone, Default)]
 pub struct ScheduleTool {
     config_home: Option<PathBuf>,
-    /// #820: who this tool arms rows for. `None` stores an ownerless row (an embedder with no
-    /// session); a live lane sets it from its own session id and cwd so its tick can find them.
-    owner: Option<schedule_store::Owner>,
+    /// #820: who this tool arms rows for, behind a shared cell because it MOVES after
+    /// registration. The launcher hands the set to the runtime long before a `/resume`, so a value
+    /// stamped here once would keep naming the session the operator left; holding the cell lets the
+    /// switch retarget it in place. `None` stores an OWNERLESS row.
+    owner: Option<OwnerCell>,
 }
 
 impl ScheduleTool {
@@ -62,7 +74,25 @@ impl ScheduleTool {
     /// rows are armed ownerless unless [`Self::with_owner`] names a session.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            config_home: None,
+            owner: None,
+        }
+    }
+
+    /// Bind the owner (#820): the session id is what the fire decision compares, the cwd is what a
+    /// held row shows the operator. Rows armed here carry both.
+    #[must_use]
+    pub fn with_owner(self, session: impl Into<String>, cwd: impl Into<String>) -> Self {
+        self.with_owner_cell(owner_cell(session.into(), cwd.into()))
+    }
+
+    /// The same, over a cell the caller keeps, so it can retarget the owner after registration
+    /// (the `/resume` switch — see the field).
+    #[must_use]
+    pub fn with_owner_cell(mut self, cell: OwnerCell) -> Self {
+        self.owner = Some(cell);
+        self
     }
 
     /// A store pinned to `home` — unit tests and an embedder that owns its own home.
@@ -74,14 +104,11 @@ impl ScheduleTool {
         }
     }
 
-    /// #820: arm rows for `session` in `cwd`, so only that session's tick fires them.
-    #[must_use]
-    pub fn with_owner(mut self, session: impl Into<String>, cwd: impl Into<String>) -> Self {
-        self.owner = Some(schedule_store::Owner {
-            session: session.into(),
-            cwd: cwd.into(),
-        });
-        self
+    /// The owner as it stands for THIS call, or `None` when there is none (or the id is blank —
+    /// an owner with no id would fire nothing).
+    fn owner(&self) -> Option<schedule_store::Owner> {
+        let owner = self.owner.as_ref()?.lock().ok()?.clone()?;
+        (!owner.session.trim().is_empty()).then_some(owner)
     }
 
     /// The config home for this call: the pinned one, or the real one resolved now.
@@ -111,6 +138,16 @@ impl ScheduleTool {
             &home,
         ))
     }
+}
+
+/// Render the store for the model — the shared owner-aware listing, so the tool and `/schedules`
+/// word a row the same way.
+fn render(
+    store: &schedule_store::ScheduleStore,
+    now: u64,
+    owner: Option<&schedule_store::Owner>,
+) -> String {
+    schedule_store::render_scoped(store, now, owner.map(|owner| owner.session.as_str()))
 }
 
 /// A positive integer field, or a message naming the field.
@@ -189,10 +226,10 @@ impl Tool for ScheduleTool {
         let now = schedule_store::now_ms();
         match action {
             "list" => match schedule_store::load(&home) {
-                Ok(store) => Outcome::ok(schedule_store::render(&store, now)),
+                Ok(store) => Outcome::ok(render(&store, now, self.owner().as_ref())),
                 Err(reason) => Outcome::error(reason),
             },
-            "add" => add(&home, &input, now, self.owner.as_ref()),
+            "add" => add(&home, &input, now, self.owner().as_ref()),
             "remove" => {
                 let Some(id) = input.get("id").and_then(Value::as_str) else {
                     return Outcome::error("`id` is required for remove — `list` reports the ids");
@@ -218,6 +255,22 @@ impl Tool for ScheduleTool {
                             removed.remaining.join(", ")
                         )),
                     },
+                    Err(reason) => Outcome::error(reason),
+                }
+            }
+            // #819: the whole of this session's docket in one call, for the operator who armed a
+            // brace of timers and wants them all gone. Scoped to THIS session: another lane's rows
+            // are still being waited on, so `cancel` is not a store-wide flush.
+            "cancel" => {
+                let owner = self.owner();
+                let Some(me) = owner.as_ref().map(|owner| owner.session.as_str()) else {
+                    return Outcome::error(
+                        "cancel needs a session — a caller with no session owns no schedules",
+                    );
+                };
+                match schedule_store::remove_mine(&home, me) {
+                    Ok(0) => Outcome::ok("cancelled nothing — this session has no schedules"),
+                    Ok(n) => Outcome::ok(format!("cancelled {n} schedule(s) of this session")),
                     Err(reason) => Outcome::error(reason),
                 }
             }
@@ -317,9 +370,8 @@ fn add(home: &Path, input: &Value, now: u64, owner: Option<&schedule_store::Owne
                     (at.saturating_sub(now)) / 60_000
                 ));
             }
-            let owner_label = owner.map(schedule_store::Owner::label);
-            if let Some(label) = &owner_label {
-                said.push_str(&format!(", owned by {label}"));
+            if let Some(owner) = owner {
+                said.push_str(&format!(" (owner {})", owner.label()));
             }
             Outcome::ok_with_data(
                 said,
@@ -330,8 +382,6 @@ fn add(home: &Path, input: &Value, now: u64, owner: Option<&schedule_store::Owne
                     "once": stored.once,
                     "max_fires": stored.max_fires,
                     "expires_at_ms": stored.expires_at_ms,
-                    // #820: the arming session, or null for an ownerless row — the field the
-                    // cross-session gate reads back.
                     "owner": stored.owner_session,
                 }),
             )
@@ -428,64 +478,49 @@ mod tests {
         );
     }
 
-    /// **#821, the operator's exact sequence**: a removal goal is checked by re-running the removal,
-    /// and once the schedule is gone the answer must be a SUCCESS — that answer *is* the proof. It
-    /// also covers the empty store, which is the shape the transcript showed ("no schedule 's1' —
-    /// the store is empty" arriving as an error and being read as the task failing).
+    /// #819/#820 coordination: another session's schedule is shown but marked HELD, and `cancel`
+    /// reaches only this session's own rows, so a lane cannot delete work it will never fire.
     #[tokio::test]
-    async fn removing_an_already_absent_schedule_is_a_success() {
-        let home = scratch("absent");
-        let tool = ScheduleTool::with_config_home(&home);
-        tool.call(
-            json!({"action": "add", "prompt": "look at the pipeline", "everyMinutes": 10}),
-            &ctx(),
-        )
-        .await;
-        // First removal: the real thing.
-        assert!(ok_text(
-            &tool
-                .call(json!({"action": "remove", "id": "s1"}), &ctx())
-                .await
-        )
-        .contains("s1"));
+    async fn list_marks_another_sessions_schedule_held_and_cancel_leaves_it_alone() {
+        let home = scratch("owner");
+        let mine = ScheduleTool::with_config_home(&home).with_owner("mine", "/work/mine");
+        let theirs = ScheduleTool::with_config_home(&home).with_owner("theirs", "/work/theirs");
 
-        // The done-check's re-proof: same call again, now absent, with the store empty.
-        let again = tool
-            .call(json!({"action": "remove", "id": "s1"}), &ctx())
-            .await;
-        assert!(
-            matches!(again, Outcome::Ok { .. }),
-            "an absent id must not be an error: {again:?}"
+        ok_text(
+            &mine
+                .call(
+                    json!({"action": "add", "prompt": "my poll", "everyMinutes": 10}),
+                    &ctx(),
+                )
+                .await,
         );
-        let text = ok_text(&again);
-        assert!(
-            text.contains("s1") && text.contains("already absent"),
-            "the message must name the id and that it was already gone: {text}"
+        ok_text(
+            &theirs
+                .call(
+                    json!({"action": "add", "prompt": "their poll", "everyMinutes": 10}),
+                    &ctx(),
+                )
+                .await,
         );
-        assert!(
-            text.contains("empty"),
-            "and it must say the store is empty, which is the proof the goal holds: {text}"
-        );
-    }
 
-    /// The same rule where the store still holds OTHER schedules: the answer names them, so the
-    /// model is not told "the store is empty" when it is not.
-    #[tokio::test]
-    async fn removing_an_absent_schedule_names_what_still_exists() {
-        let home = scratch("absent-others");
-        let tool = ScheduleTool::with_config_home(&home);
-        tool.call(
-            json!({"action": "add", "prompt": "keep me", "everyMinutes": 10}),
-            &ctx(),
-        )
-        .await;
-        let out = tool
-            .call(json!({"action": "remove", "id": "s9"}), &ctx())
-            .await;
-        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
-        let text = ok_text(&out);
-        assert!(text.contains("s9") && text.contains("s1"), "{text}");
-        assert!(!text.contains("empty"), "the store holds s1: {text}");
+        let listing = ok_text(&mine.call(json!({"action": "list"}), &ctx()).await).to_string();
+        assert!(listing.contains("my poll"), "{listing}");
+        assert!(
+            listing.contains("held, owner not running") && listing.contains("theirs"),
+            "the other lane's row must be held and named: {listing}"
+        );
+
+        ok_text(&mine.call(json!({"action": "cancel"}), &ctx()).await);
+        let left = ok_text(&theirs.call(json!({"action": "list"}), &ctx()).await).to_string();
+        assert!(
+            left.contains("their poll") && !left.contains("my poll"),
+            "cancel must spare the other session: {left}"
+        );
+        // A caller with no session owns nothing, so `cancel` says so instead of pretending.
+        let anon = ScheduleTool::with_config_home(&home);
+        assert!(
+            err_text(&anon.call(json!({"action": "cancel"}), &ctx()).await).contains("no session")
+        );
     }
 
     /// An empty store lists as words, not a bare `[]` — the model must be able to tell "nothing

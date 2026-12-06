@@ -2196,6 +2196,8 @@ async fn run(cli: Cli) -> ExitCode {
     // printed too, so the gate can assert what a non-owner sees.
     if cli.fire_schedules {
         let home = config_home();
+        // #820: the off-terminal driver fires as `--schedule-owner` when it is given, and as
+        // nobody otherwise, so a row belonging to a running lane is held rather than double-fired.
         let owner = cli.schedule_owner.as_deref();
         return match jack_tools::schedule_store::fire_owned(
             &home,
