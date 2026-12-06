@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
 
 EXIT_OK = 0
 EXIT_CHECKLIST = 1
@@ -19,12 +20,26 @@ EXIT_NEEDS_UPDATE = 3
 EXIT_NOT_MERGEABLE = 4
 EXIT_GH = 5
 
+# --- rule 3: the ONLY repo the supervisor acts on -------------------------------------------------
+# `ihubanov/jack` is the public mirror: it has no checks the fleet trusts, no `by-jack` labels and,
+# crucially, no relation to this checkout's git remote (which is the GitLab fleet). A bare `gh pr
+# view 7` resolves through whatever remote the cwd happens to carry, so it is refused, and every
+# call names this repo explicitly instead.
+INTERNAL_REPO = "ihubanov/jack-internal"
+PUBLIC_REPO = "ihubanov/jack"
+
 # GitHub auto-closes from the PR TITLE, BODY and every commit subject on merge, and its pattern is
 # case-insensitive and matches anywhere — the same hazard as the GitLab guard (§10). The supervisor
 # gave this exact expression; it is used verbatim so both tools agree.
 CLOSING = re.compile(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)(\s+|\()#\d+")
 
+# A raw control character (all C0 and DEL). `json.loads` rejects these with strict=True, which is
+# the default, and `gh api` really does emit them: an MR body pasted with a tab or an ESC crash-landed
+# the GitLab watcher on 2026-11-28. Rule 2.
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+
 
 # The PR fields every read asks for. `mergeable`/`mergeStateStatus` are what GitHub computes
 # asynchronously, which is why the merge gate RETRIES instead of trusting the first read.
@@ -41,6 +56,87 @@ class GhError(RuntimeError):
     """gh itself failed, or the fixture has no such key. Never coerced into a pass."""
 
 
+def normalize_repo(ref):
+    """Canonical `owner/repo` spelling of a repo reference, or "" for an unusable one.
+
+    Every spelling of the same repo must fold to ONE string before any comparison, or a guard is
+    walked around with a character (the #483 technique on the GitLab side, and the reason the
+    guard's own `normalize()`/`norm_ref()` exist): `ihubanov%2Fjack`, `IHUBANOV/Jack`, a trailing
+    `.git`, a `https://github.com/…` URL, and surrounding slashes/whitespace are all the same repo.
+    Percent-decoding runs TWICE because `%252F` is a valid spelling of `/`.
+    """
+    if not ref:
+        return ""
+    s = ref.strip().strip("\"'")
+    s = urllib.parse.unquote(urllib.parse.unquote(s)).strip()
+    s = s.strip("/")
+    m = re.match(r"(?i)^(?:https?://(?:[^@/]*@)?github\.com/|(?:git@)?github\.com[:/])?([^/\s]+/[^/\s]+?)/?$", s)
+    if not m:
+        return ""
+    s = m.group(1).strip("/").lower()
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s
+
+
+def require_internal(ref):
+    """The canonical internal repo, or a GhError naming both repos.
+
+    Hard error, not a bool: every caller wants the canonical spelling back, and a caller that
+    forgets to check a bool is how the public repo gets acted on.
+    """
+    norm = normalize_repo(ref)
+    if norm == INTERNAL_REPO:
+        return INTERNAL_REPO
+    if norm == PUBLIC_REPO:
+        raise GhError("refusing %r: that is the PUBLIC repo — the supervisor only acts on %s"
+                      % (ref, INTERNAL_REPO))
+    if not norm:
+        raise GhError("refusing %r: a bare PR number / empty target resolves through the git "
+                      "remote (the GitLab fleet), not the internal repo — spell %s"
+                      % (ref, INTERNAL_REPO))
+    raise GhError("refusing %r: not %s (nor the public %s)" % (ref, INTERNAL_REPO, PUBLIC_REPO))
+
+
+def parse_json(raw, what="response", want=None):
+    """Tolerant JSON parse of `gh` output (rule 2).
+
+    `gh api` passes bodies through verbatim, so a control character inside a string (a tab or an
+    ESC pasted into a PR body) arrives raw and strict `json.loads` dies on it. Raw control chars are
+    escaped first — never stripped — so the string keeps its bytes, and so does a tab, which strict
+    JSON also rejects but which is far more common than the C0 range.
+
+    Anything still unparseable raises GhError with the SHAPE of the offence (the offset, and the
+    bytes around it) rather than the bare JSONDecodeError: a decoder message names no call and
+    reads as a bug in the caller. `want` pins the expected top-level type, because a dict read as a
+    list is the same class of surprise and equally fatal a few lines later.
+    """
+    if want is not None and not isinstance(raw, str):
+        raw = json.dumps(raw)
+    text = _escape_raw_controls(raw if isinstance(raw, str) else str(raw))
+    try:
+        out = json.loads(text, strict=False)
+    except ValueError as exc:
+        pos = getattr(exc, "pos", None) or 0
+        raise GhError("%s: unparseable JSON at offset %d (%s) — near %r"
+                      % (what, pos, exc, text[max(0, pos - 30):pos + 30]))
+    if want is not None and not isinstance(out, want):
+        raise GhError("%s: expected a JSON %s, got %s (%r)"
+                      % (what, want.__name__, type(out).__name__, text[:120]))
+    return out
+
+
+def _escape_raw_controls(text):
+    """Escape raw C0/DEL bytes that sit INSIDE the JSON, leaving tabs/CR/LF alone.
+
+    Tab, CR and LF are legal JSON whitespace, so escaping them everywhere is also correct — but
+    leaving them lets a multi-line payload stay readable in an error excerpt. Only the bytes strict
+    JSON rejects are rewritten, and `strict=False` then covers the tab-in-string case that the
+    escape would misplace.
+    """
+    return _CTRL.sub(lambda m: "\\u%04x" % ord(m.group(0)), text)
+
+
 def closing_hits(text):
     """Every closing-keyword match in `text`, as the matched spans' text."""
     return [m.group(0) for m in CLOSING.finditer(text or "")]
@@ -52,16 +148,29 @@ class Gh:
     In fixture mode a key maps to a recorded value, or to a LIST of values consumed in order (so a
     retry can be driven by playback: first read UNKNOWN, second MERGEABLE). An exhausted list keeps
     replaying its last entry, which is what a real read does once GitHub settles.
+
+    `repo` is validated HERE, in both modes, so a tool can never act on the public repo even when
+    a fixture masks the transport (rule 3). It defaults to the internal repo: a bare PR number is
+    exactly the case that would otherwise resolve through the git remote, which for this checkout
+    is the GitLab fleet.
     """
 
-    def __init__(self, fixture=None, log=None):
+    def __init__(self, fixture=None, log=None, repo=INTERNAL_REPO):
+        self.repo = require_internal(repo)
         self.fixture = fixture
         self.log = log
 
     # -- transport -------------------------------------------------------------------------------
-    def _call(self, args, key):
+    def _call(self, args, key, path=False):
         """One logical gh call: in fixture mode log the same argv shape a real call would use and
-        serve `key`, so a test's call-log is the real trace."""
+        serve `key`, so a test's call-log is the real trace.
+
+        `path` marks an `api` endpoint. `gh api` has no `-R`, so the repo is spelled INTO the path
+        there; every other subcommand carries `-R`. Both mean the same thing and both name the
+        repo, which is what stops a bare number resolving off the remote.
+        """
+        args = ([a.replace("{repo_path}", self.repo) for a in args] if path
+                else list(args) + (["-R", self.repo] if self.repo else []))
         if self.log is not None:
             self.log.append(tuple(args))
         if self.fixture is not None:
@@ -72,8 +181,8 @@ class Gh:
         if self.fixture is not None:
             raise AssertionError("fixture mode must be driven by key")
         try:
-            # `-R` is never passed: the tools run in the repo they supervise, exactly like the
-            # GitLab ones do with project 13.
+            # `-R` is carried explicitly: the tools run next to a GitLab remote, so the GitHub
+            # remote is not what a bare call would resolve. (See INTERNAL_REPO.)
             out = subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as exc:
             raise GhError("gh %s failed: %s" % (" ".join(args), exc))
@@ -90,30 +199,45 @@ class Gh:
         return self.fixture[key]
 
     # -- reads -----------------------------------------------------------------------------------
+    def _api(self, path, key):
+        """One `api` read. Tolerant parse (rule 2) and the repo spelled into the path (rule 3)."""
+        return parse_json(self._call(["api", "repos/{repo_path}/" + path.lstrip("/")], key,
+                                     path=True),
+                          "api " + path, want=dict)
+
+    def _pr_json(self, args, key, want):
+        """One `pr --json` read: the SAME tolerant parse and shape check real `gh` output needs.
+
+        `gh` prints `--json` output as text, so a parse that only runs in a caller would let every
+        read hand back a bare string in real mode while the fixtures (already decoded) look fine.
+        The parse lives here, once, so both modes hand back the same types.
+        """
+        return parse_json(self._call(args, key), "gh " + " ".join(args), want=want)
+
     def list_open(self, key="prs"):
         """Every OPEN PR. The state filter is explicit: a closed PR must not be judged READY."""
-        return self._call(["pr", "list", "--state", "open", "--limit", "200",
-                           "--json", LIST_FIELDS], key)
+        return self._pr_json(["pr", "list", "--state", "open", "--limit", "200",
+                              "--json", LIST_FIELDS], key, list)
 
     def pr(self, number, key="pr"):
-        return self._call(["pr", "view", str(number), "--json", PR_FIELDS], key)
+        return self._pr_json(["pr", "view", str(number), "--json", PR_FIELDS], key, dict)
 
     def commits(self, number, key="commits"):
         """Commit subjects. GitHub truncates at 100; the cap is reported, never silently assumed
         complete."""
-        raw = self._call(["pr", "view", str(number), "--json", "commits"], key)
+        raw = self._pr_json(["pr", "view", str(number), "--json", "commits"], key, list)
         return [((c.get("messageHeadline") or "")) for c in raw]
 
     def base_tip(self, pr, key="base_tip"):
         """The base branch's CURRENT tip — the 'did the base move under us' side."""
-        out = self._call(["api", "repos/{owner}/{repo}/branches/%s" % pr["baseRefName"]], key)
+        out = self._api("branches/%s" % urllib.parse.quote(pr["baseRefName"], safe=""), key)
         return (out.get("commit") or {}).get("sha")
 
     def base_files(self, pr, key="base_files"):
         """Files the BASE gained since this PR was opened (compare from the PR's recorded
         baseRefOid to the base head) — the half of the overlap that came from the other side."""
-        out = self._call(["api", "repos/{owner}/{repo}/compare/%s...%s"
-                          % (pr["baseRefOid"], pr["baseRefName"])], key)
+        out = self._api("compare/%s...%s" % (pr["baseRefOid"],
+                                             urllib.parse.quote(pr["baseRefName"], safe="")), key)
         return [f.get("filename") for f in out.get("files") or []]
 
     # -- writes ----------------------------------------------------------------------------------
@@ -128,8 +252,8 @@ class Gh:
 
     def merged_pr(self, number, key="after"):
         """Re-read after the merge: the transport is the only proof the merge happened."""
-        return self._call(["pr", "view", str(number), "--json", "state,mergedAt,headRefOid,"
-                           "mergeCommit"], key)
+        return self._pr_json(["pr", "view", str(number), "--json", "state,mergedAt,headRefOid,"
+                              "mergeCommit"], key, dict)
 
 
 def bucket(check):
@@ -208,7 +332,10 @@ def checklist(number, sha, pr, commits, base_files, base_tip, say):
     if fails:
         return "checklist", "checks failed at this sha: %s" % ", ".join(fails)
     if pending:
-        return "checklist", "checks still pending at this sha: %s" % ", ".join(pending)
+        # Its OWN verdict, not `checklist`: a pending rollup is what the retry loop waits on. A
+        # FAILED check is final at this sha, so it stays a plain refusal (retrying cannot help);
+        # a pending one just has not reported yet.
+        return "pending-checks", "checks still pending at this sha: %s" % ", ".join(pending)
     if notrun:
         return "checklist", ("checks that never ran (not a pass, #217): %s" % ", ".join(notrun))
 
@@ -232,7 +359,9 @@ def checklist(number, sha, pr, commits, base_files, base_tip, say):
 
 
 def load_fixture(name):
+    """A recorded payload, through the same tolerant parser real reads use — a fixture that could
+    not arrive from `gh` would prove nothing about the parse layer."""
     with open(os.path.join(FIXTURES, name + ".json")) as fh:
-        return json.load(fh)
+        return parse_json(fh.read(), "fixture " + name)
 
 
