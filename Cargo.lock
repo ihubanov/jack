@@ -979,6 +979,7 @@ name = "jack-dynmem"
 version = "0.2.0"
 dependencies = [
  "jack-config",
+ "jack-context",
  "jack-provider",
  "reqwest",
  "serde",

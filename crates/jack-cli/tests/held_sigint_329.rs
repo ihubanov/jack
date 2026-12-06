@@ -28,6 +28,92 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The `sun_path` size `bind` rejects at, the NUL included — macOS carries 104 and Linux 108, so
+/// the tighter number is the only safe one to measure against.
+const SUN_PATH: usize = 104;
+
+/// The socket's file name, split out so [`the_socket_path_fits_the_sun_path_budget`] measures the
+/// real format rather than a stale copy of it. Keep it short: `sun_path` is the whole budget.
+fn sock_name(pid: u32, seq: u64) -> String {
+    format!("j329-{pid}-{seq}.sock")
+}
+
+/// A peer-inbox socket path with headroom under `sun_path`, straight off `$TMPDIR`.
+///
+/// The harness socket and the product's inbox are the SAME socket: `--messaging-socket-path`
+/// reaches `SessionPeer::paths`, which uses the argument **verbatim in place of the per-uid
+/// default**, and `PeerInbox::bind` binds exactly that node. So the flag is the only route to the
+/// overrun — the product default (`<socket-dir>/<pid>.sock`, i.e. `/tmp/jack-<uid>/<pid>.sock`) is
+/// short by construction, at 25 bytes for a 10-digit uid.
+///
+/// The `#777: scratch path … is too long for a unix socket; shortening it` line in the failing
+/// child's stderr is a DIFFERENT path: it names the session **scratch** tree
+/// (`crates/jack-core/src/scratch.rs::resolve`), which the product already shortens and which the
+/// peer inbox never consults. Its presence in that log is incidental to this red, not its cause.
+/// A `--messaging-socket-path` is separately documented as taken and NOT validated
+/// (`docs/provenance/core/168-s6-flags.md`, twice), so the harness owns it here — the same
+/// conclusion, for the same reason, as the sibling held arms (`deadline_steer_606_held.rs`,
+/// `think_budget_661.rs`, `repeat_nudge_680.rs`). The budget test below pins both halves.
+///
+/// What it was: `home.join("held-329.sock")`, `home` being the per-run
+/// `jack-held-sigint-329-<pid>-<nanos>` scratch dir. That fits under a short `/tmp`, but a CI
+/// runner's `TMPDIR` is deep, so the measured path (115 bytes, home shortened to `/home/u` here)
+/// `/home/u/Documents/gh-runner/jack-internal/tmp/jack-held-sigint-329-1874337-1796549436014597578/held-329.sock`
+/// overruns `SUN_LEN`. The child died before its first bind with
+/// `error: peer inbox: path must be shorter than SUN_LEN`, and the run reddened on the "exited
+/// without an observed bind" arm — a harness failure wearing a product failure's clothes.
+///
+/// Deliberately NOT `/tmp`, unlike `cli.rs`/`tui_pty.rs`: the rest of this test's tree already lives
+/// under `$TMPDIR`, and one root keeps a run's debris in one place. [`sock_name`] is what makes
+/// that safe, and the process-wide counter keeps each of the sixteen iterations on its own node.
+fn sock_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    sock_path_under(
+        &std::env::temp_dir(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+/// [`sock_path`] decomposed, so the budget test can measure this host's real root AND the worst
+/// ids a run can produce.
+fn sock_path_under(root: &Path, pid: u32, seq: u64) -> PathBuf {
+    root.join(sock_name(pid, seq))
+}
+
+/// The regression guard for [`sock_path`] — and the evidence for which layer owns the fix.
+///
+/// Two claims, both at the WORST numbers a run can produce (a 10-digit pid, a 20-digit counter):
+/// the harness path must fit under THIS host's root, and the product's own default inbox must fit
+/// unaided. The second is what makes this a harness defect rather than a missing shortening in
+/// `PeerInbox::bind`. Unscoped: it forks nothing.
+#[test]
+fn the_socket_path_fits_the_sun_path_budget() {
+    let path = sock_path_under(&std::env::temp_dir(), u32::MAX, u64::MAX);
+    let len = path.to_string_lossy().len();
+    assert!(
+        len < SUN_PATH,
+        "a peer inbox must stay under the {SUN_PATH}-byte sun_path limit, but this shape is {len} \
+         bytes under {} — a --messaging-socket-path is taken as given, so an over-long one kills \
+         the child before its first bind: {}",
+        std::env::temp_dir().display(),
+        path.display()
+    );
+
+    // The product default the flag overrides, so the harness shape cannot creep back toward a path
+    // the product would have shortened by itself.
+    let default = Path::new("/tmp")
+        .join("jack-4294967295")
+        .join(format!("{}.sock", u32::MAX));
+    let len = default.to_string_lossy().len();
+    assert!(
+        len < SUN_PATH,
+        "the product's default inbox {} is {len} bytes and must fit {SUN_PATH}",
+        default.display()
+    );
+}
+
 /// The child's own last words. A red here must say WHY it never bound, not only that it didn't:
 /// the 105338 red carried no trust line and no child output, so trust, an early exit and a hung
 /// bind were indistinguishable from it.
@@ -53,7 +139,8 @@ fn sigint_on_a_held_session_unlinks_the_peer_socket_and_exits_130() {
 
 fn sigint_once() {
     let home = scratch("held-sigint-329");
-    let sock = home.join("held-329.sock");
+    // Not inside `home`: see [`sock_path`] for the sun_path budget.
+    let sock = sock_path();
 
     // #188: a fresh temp directory is NOT trusted, and the trust gate REFUSES a live session there
     // by design. Opt in the way a user does — record it with the config home pointed at THIS test's

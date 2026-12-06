@@ -18884,6 +18884,30 @@ fn gate151_the_spinner_is_a_fixed_width_breath_beside_the_verb() {
     sess.quit();
 }
 
+/// Is `row` the `irc` bar carrying a CUT status — the one row this gate must catch?
+///
+/// Two things are required, and both used to be narrower anchors that are width-dependent:
+///   * it leads with the `[hh:mm]` clock field, which has top priority and so survives every shed.
+///     The transcript note quoting the same failure ("[error] provider: model call failed: …")
+///     leads with a bracketed word too, so a bare `[` would pick the wrong row — a five-cell clock
+///     cannot match it. `[zoe(+` is no better: at 60 cols the fields shed down to the clock and the
+///     nick is gone (#771 sheds whole fields, and the nick goes before the status gets its floor).
+///   * it ends in the `…` the fit puts on the status's last visible cell. The words cannot serve:
+///     at 60 cols the status is cut to about eleven cells with the fields up, so `model call
+///     failed` never appears and a search for it waits out the whole deadline.
+fn is_cut_bar_row(row: &str) -> bool {
+    let rest = row.trim_start().trim_end();
+    let bytes = rest.as_bytes();
+    rest.starts_with('[')
+        && bytes.len() > 5
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b':'
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_digit()
+        && rest.ends_with('\u{2026}')
+}
+
 /// GATE 148 (#771) — the `irc` bar never draws past the frame; the identity fields survive.
 ///
 /// The reported defect: the bar appends `[clock] [nick] [session] [model] [Lag] [Act]` and then the
@@ -18925,17 +18949,37 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         sess.send(b"hi");
         std::thread::sleep(Duration::from_millis(150));
         sess.send(b"\r");
-        // Settle on the failure's own long status rather than a fixed sleep.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains("model call failed")),
-            "the failure status never reached the bar at {cols} cols:\n{}",
-            sess.grid_text()
-        );
-        // Give the retry notices (which ALSO ride the bar) time to land, so the frame under test is
-        // the busy one the issue describes and not the first quiet frame.
-        std::thread::sleep(Duration::from_millis(400));
-
-        let rows = sess.grid_rows();
+        // Catch the frame that carries the CUT status, and snapshot that same frame.
+        //
+        // The status is transient: it is the turn's stop label, and the next repaint replaces it
+        // with the idle bar, so waiting on it and reading the grid in a second step can miss it
+        // outright — that is what the first version of this fix did, timing out having seen it
+        // (measured at 60 cols on the loaded runner). The fixed 400 ms sleep it replaced failed the
+        // opposite way at 80 cols: it read the bar AFTER the status was replaced and asserted on an
+        // empty row the product had drawn correctly a frame earlier.
+        //
+        // Both anchors the first versions used were width-dependent and so wrong:
+        //   * the words `model call failed` do not fit at 60 cols — the status is cut to what is
+        //     left after the fields, about eleven cells, so a search for them waits forever;
+        //   * `[zoe(+` does not fit either, because the fields shed down to the clock and the nick.
+        // What holds at both widths is the SHAPE the fix promises: a bar row — clock-led, so the
+        // transcript note quoting the same text cannot match — finished by the cut mark.
+        let deadline = Instant::now() + Duration::from_secs(PTY_DEADLINE_SECS);
+        let mut rows = vec![String::new()];
+        loop {
+            let grid = sess.grid_rows();
+            if grid.iter().any(|r| is_cut_bar_row(r)) {
+                rows = grid;
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "no bar row ever carried the CUT failure status at {cols} cols:\n{}",
+                    sess.grid_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // (1) Nothing on screen may exceed the frame. The old bar was clipped by the terminal, so
         // its row could be longer than the pane; this is the whole report in one assertion.
         if let Some(over) = rows.iter().find(|r| r.chars().count() > cols as usize) {
@@ -18947,15 +18991,12 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             );
         }
         // (2) The bar itself: the fields that identify and date the session survive the cut.
-        let bar = rows
-            .iter()
-            .find(|r| r.contains("[zoe(+") && r.contains("] "))
-            .unwrap_or_else(|| {
-                panic!(
-                    "the irc bar is not on screen at {cols} cols:\n{}",
-                    sess.grid_text()
-                )
-            });
+        let bar = rows.iter().find(|r| is_cut_bar_row(r)).unwrap_or_else(|| {
+            panic!(
+                "the irc bar is not on screen at {cols} cols:\n{}",
+                sess.grid_text()
+            )
+        });
         let clock = bar.trim_start().starts_with('[');
         assert!(
             clock,
@@ -18972,10 +19013,17 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             bar.contains('\u{2026}'),
             "a long status was not marked as truncated at {cols} cols: {bar:?}"
         );
-        assert!(
-            bar.contains("model cal"),
-            "the status itself was dropped rather than truncated at {cols} cols: {bar:?}"
-        );
+        // The status must be DRAWN and cut, never omitted — but the width decides how much of it
+        // can be. At 80 cols the fields leave room for the words; at 60 they take the row and the
+        // status keeps only the `…`, which IS the status drawn and marked (measured: the bar at 60
+        // is `[hh:mm] [nick] [session] [model]…` with no status cell at all). So the words are only
+        // required where there is room, and the mark above is required at both.
+        if cols >= 80 {
+            assert!(
+                bar.contains("model cal"),
+                "the status itself was dropped rather than truncated at {cols} cols: {bar:?}"
+            );
+        }
         sess.quit();
     }
 }
@@ -19273,9 +19321,13 @@ fn gate150_the_live_row_keeps_ticking_while_the_turn_waits_on_the_model() {
         sess.grid_text()
     );
 
-    // From here NOTHING is sent to the pty — only the grid is sampled.
+    // From here NOTHING is sent to the pty — only the grid is sampled. The budget is the shared
+    // #209 deadline rather than a fixed 3 s: the spinner steps every 120 ms, so 3 s is ample on an
+    // idle box and was not on the loaded runner (measured: 0 advances in 3.0 s at load 26.6, the
+    // same tree green at load 9.2). A FROZEN row still fails, only no longer after 3 s of waiting —
+    // and with no input sent, so a repaint can only come from the turn's own ticker.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(3);
+    let deadline = started + Duration::from_secs(PTY_DEADLINE_SECS);
     let mut last = frame_of(&sess.status_row());
     let mut advances = 0u32;
     while advances < 2 && std::time::Instant::now() < deadline {

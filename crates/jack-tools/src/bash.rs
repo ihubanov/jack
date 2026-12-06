@@ -1837,7 +1837,44 @@ fn run(
                 // look can only be asked after the previous answer arrived, never on top of it.
                 if let (Some(due), Some(tail), None) = (next_look, live.as_ref(), pending.as_ref())
                 {
-                    if Instant::now() >= due {
+                    // #709: a look is taken on the INTERVAL, but only once the command has been
+                    // quiet for it.
+                    //
+                    // `due` is `started + interval`, and `started` is when this loop began — not
+                    // when the shell first spoke. On a contended runner the fork, the shell's own
+                    // startup and the command's first write all land well after that clock is
+                    // running, so a look fired on `due` lands almost on top of the first line and
+                    // asks the judge to decide from it. The measured shape was `elapsed: 155ms`
+                    // over a tail that had held its only line for 64ms, reported `repeating: false`
+                    // because one line is never yet a repeat — and `Abort` fired there. The
+                    // evidence line of the abort was then dropped ("stopped after 0s" with nothing
+                    // quoted). `since_new_line: 64ms` was in fact not a measure of the command's
+                    // silence at all, only of how late the look itself was.
+                    //
+                    // So the look waits for the silence it is about to claim. The bound on that
+                    // wait is the caller's OWN interval — adaptive, never a new fixed deadline
+                    // (#209): a look waits at most one further interval, whatever the reason it
+                    // was held. That bound is also what keeps a SILENT command observed: nothing
+                    // will ever stamp its tail, so once the interval is past the look fires, and a
+                    // hung `until` loop reaches the judge on the schedule it always had.
+                    //
+                    // The silence is read from the TAIL's own stamp, not from `since_new_line_since`
+                    // — that variable still holds `started` until the first look is built, so it
+                    // would report the whole call's age as quiet and defer nothing.
+                    //
+                    // The look still counts on its ORIGINAL slot (`next_look` is recomputed from
+                    // `look`, not from now), so a deferred look cannot stretch the cadence behind it
+                    // and the backoff is unchanged.
+                    let overdue = Instant::now().saturating_duration_since(due);
+                    // No stamp yet means either nothing has been printed (stay silent, wait for the
+                    // bound) or the tail is momentarily unlocked; treating both as "not quiet" is
+                    // the conservative side, and the bound still releases it.
+                    let quiet = tail
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.last_line_at())
+                        .map_or(overdue >= look_first, |at| at.elapsed() >= look_first);
+                    if Instant::now() >= due && quiet {
                         // Snapshot OUTSIDE the lock: the drain threads must never wait on a judge
                         // call, and the observer must never hold a lock it could deadlock on.
                         let (text, repeating, total, last_line) = match tail.lock() {
