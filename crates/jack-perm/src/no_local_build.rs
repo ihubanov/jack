@@ -1124,7 +1124,7 @@ mod tests {
             "docker exec -it builder cargo test",
             // A worktree bind mount, even for an image this floor cannot name.
             "docker run --rm -v .:/w some/image ./ops/build.sh",
-            "docker run --rm -v /media/data/src:/w alpine ./x.sh",
+            "docker run --rm -v /srv/src:/w alpine ./x.sh",
             "docker run --rm --mount type=bind,source=$PWD,target=/w alpine ./x.sh",
             // Compose: a building subcommand, and `up` which builds what it lacks.
             "docker compose run --rm rust cargo test",
