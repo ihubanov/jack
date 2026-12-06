@@ -5823,10 +5823,65 @@ const END_OF_TEXT_TOKEN: &str = "<|endoftext|>";
 /// evidence of what the model actually wrote, so the cleaner must not quietly normalise it.
 #[must_use]
 fn clean_reply(reply: &str) -> String {
-    if !reply.contains(END_OF_TEXT_TOKEN) {
-        return reply.to_string();
+    let scrubbed = strip_wrapper_tag(reply);
+    if !scrubbed.contains(END_OF_TEXT_TOKEN) {
+        return scrubbed.to_string();
     }
-    reply.replace(END_OF_TEXT_TOKEN, "").trim().to_string()
+    scrubbed.replace(END_OF_TEXT_TOKEN, "").trim().to_string()
+}
+
+/// Strip a wrapper element the model puts around a whole reply — `<answer>...</answer>` today, and
+/// in general any single leading `<tag>` with its matching closing tag (#826).
+///
+/// Left in, the tag does real damage rather than merely looking untidy, because the parsers below it
+/// take the FIRST letter or prefix they find:
+///
+/// * [`parse_decision`] reads the first ASCII alphabetic character, so `<answer>E` selects the `A`
+///   of `ANSWER` — a **wrong** label, not a missed one, whenever `A` is still on offer;
+/// * [`parse_directive`] prefix-matches the first line, so `<answer>PREFER: …` fails entirely;
+/// * [`parse_rewrite`] looks for the first `[`, which is why a wrapper does *not* break it — the
+///   strip is still applied for the single-letter and prefix parsers that share this cleaner.
+///
+/// Deliberately narrow: only a tag that opens the reply and has a matching closer at the end, so an
+/// ordinary reply that happens to contain `<` is untouched. A tag with no closer is still stripped
+/// from the front, since the common malformed case is the missing closer and its presence alone is
+/// what poisons the first-letter scan.
+#[must_use]
+fn strip_wrapper_tag(reply: &str) -> &str {
+    let start = reply.trim_start();
+    let Some(rest) = start.strip_prefix('<') else {
+        return reply;
+    };
+    let Some(close) = rest.find('>') else {
+        return reply;
+    };
+    let name = &rest[..close];
+    // `<answer>`, `<ANSWER>`, `<final_answer>`; not `</answer>`, `<a b>`, `<1>`.
+    if name.is_empty()
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return reply;
+    }
+    let body = &rest[close + 1..];
+    let body = match body.rfind("</") {
+        Some(open) => {
+            let candidate = body[open + 2..].trim_end();
+            let closing: String = candidate
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if closing.eq_ignore_ascii_case(name) {
+                &body[..open]
+            } else {
+                body
+            }
+        }
+        None => body,
+    };
+    body
 }
 
 /// Parse a directive call's reply: the **first line only**, and anything not starting `PREFER` or
@@ -14625,6 +14680,59 @@ mod tests {
             parse_decision("<|endoftext|>B", &remaining),
             Some(("B".to_string(), false)),
             "the token's letters must not be read as a label"
+        );
+    }
+
+    /// #826: a wrapper element the model puts around a whole reply must not poison the parsers.
+    /// `<answer>E` selects the `A` of ANSWER without the strip — a wrong label, not a miss.
+    #[test]
+    fn a_wrapper_tag_around_the_reply_does_not_poison_the_decision_label() {
+        // A is still on offer, so a first-letter scan would wrongly pick it.
+        let remaining = vec!["A".to_string(), "E".to_string()];
+        assert_eq!(
+            parse_decision("<answer>E</answer>", &remaining),
+            Some(("E".to_string(), false)),
+            "the wrapper's own A must not be read as the chosen label"
+        );
+    }
+
+    /// #826: an unterminated wrapper (the common malformed case) is stripped from the front too,
+    /// since its presence alone is what poisons the first-letter scan.
+    #[test]
+    fn an_unclosed_wrapper_tag_is_still_stripped() {
+        let remaining = vec!["A".to_string(), "C".to_string()];
+        assert_eq!(
+            parse_decision("<answer>C", &remaining),
+            Some(("C".to_string(), false))
+        );
+    }
+
+    /// #826: the directive parser prefix-matches its first line, so a wrapper tag around it must be
+    /// stripped or the whole call reads as "not relevant".
+    #[test]
+    fn a_wrapper_tag_does_not_make_a_directive_irrelevant() {
+        assert!(
+            matches!(
+                parse_directive("<answer>PREFER B: narrowing avoids the loop</answer>"),
+                ParsedDirective::Instruction {
+                    verb: DirectiveVerb::Prefer,
+                    ..
+                }
+            ),
+            "a wrapped instruction is still an instruction"
+        );
+    }
+
+    /// #826: the strip is narrow — an ordinary reply that merely contains `<` is left alone, and a
+    /// reply with no tag keeps its exact bytes.
+    #[test]
+    fn the_tag_strip_leaves_ordinary_replies_alone() {
+        assert_eq!(clean_reply("plain text"), "plain text");
+        assert_eq!(clean_reply("a < b"), "a < b");
+        let remaining = vec!["B".to_string()];
+        assert_eq!(
+            parse_decision("a < b, so B", &remaining),
+            Some(("B".to_string(), false))
         );
     }
 

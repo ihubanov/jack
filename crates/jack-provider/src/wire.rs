@@ -211,13 +211,44 @@ fn encode_request_with_knobs(
 ) -> WireRequest {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
-    if let Some(system) = &request.system {
+    // #826: `JACK_SYSTEM_PLACEMENT=user` moves the same text out of the top-level `system` field
+    // into a delimited prefix of the FIRST user message. It must move here too, or the switch would
+    // silently do nothing on this wire. The prefix is `take`n by that one message.
+    let placement = jack_config::system_placement();
+    let mut prefix = match (placement, &request.system) {
+        (jack_config::SystemPlacement::User, Some(system)) => {
+            Some(crate::openai::system_prefix(system))
+        }
+        _ => None,
+    };
+    if let (jack_config::SystemPlacement::System, Some(system)) = (placement, &request.system) {
         body.insert("system".into(), json!([{ "type": "text", "text": system }]));
     }
-    body.insert(
-        "messages".into(),
-        Value::Array(request.messages.iter().map(message_json).collect()),
-    );
+    let mut messages: Vec<Value> = request
+        .messages
+        .iter()
+        .map(|message| {
+            let carried = if message.role == Role::User {
+                prefix.take()
+            } else {
+                None
+            };
+            message_json(message, carried.as_deref())
+        })
+        .collect();
+    // A request with no user turn at all still carries the prefix, as its own text block — otherwise
+    // a `user` placement would send no system text whatsoever.
+    if let Some(prefix) = prefix {
+        messages.push(message_json(
+            &Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: prefix }],
+                is_meta: false,
+            },
+            None,
+        ));
+    }
+    body.insert("messages".into(), Value::Array(messages));
     body.insert(
         "tools".into(),
         Value::Array(request.tools.iter().map(tool_json).collect()),
@@ -307,11 +338,14 @@ fn role_str(role: Role) -> &'static str {
     }
 }
 
-fn message_json(message: &Message) -> Value {
-    json!({
-        "role": role_str(message.role),
-        "content": message.content.iter().filter_map(block_json).collect::<Vec<_>>(),
-    })
+fn message_json(message: &Message, prefix: Option<&str>) -> Value {
+    let mut content: Vec<Value> = Vec::new();
+    // #826: the carried system prefix leads this message's blocks, as a text block of its own.
+    if let Some(prefix) = prefix {
+        content.push(json!({ "type": "text", "text": prefix }));
+    }
+    content.extend(message.content.iter().filter_map(block_json));
+    json!({ "role": role_str(message.role), "content": content })
 }
 
 fn block_json(block: &ContentBlock) -> Option<Value> {
