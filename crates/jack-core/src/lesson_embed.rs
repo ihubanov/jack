@@ -1048,23 +1048,24 @@ mod tests {
     /// A refused connection is an ERROR that names the failure — never `Ok(vec![])`. An empty
     /// success would reach the operator as "no lesson matched", which is a different fact from "the
     /// embedder was not there".
+    ///
+    /// The port is closed right now, so connecting refuses rather than being slow and the test
+    /// needs no timing tolerance. `refused` runs the whole `rank` call against candidate ports, so
+    /// a port a sibling takes is retried rather than misread as a different failure.
     #[test]
     fn a_refused_connection_is_an_error_naming_the_failure() {
-        // A port that was just listening and is now closed: connecting refuses rather than being
-        // slow, so the test needs no timing tolerance.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = listener.local_addr().expect("an address").port();
-        drop(listener);
-        let similarity = EmbeddingSimilarity::new(
-            config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
-            LessonText::Default,
-            LessonEnvelope::default(),
-            Duration::from_secs(2),
-            Box::new(StdHttp),
-        );
-        let reason = similarity
-            .rank("an option leads retry", &lessons())
-            .expect_err("a refused connection is not an empty ranking");
+        let (port, reason) = refused(|port| {
+            let similarity = EmbeddingSimilarity::new(
+                config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
+                LessonText::Default,
+                LessonEnvelope::default(),
+                Duration::from_secs(2),
+                Box::new(StdHttp),
+            );
+            similarity
+                .rank("an option leads retry", &lessons())
+                .expect_err("a refused connection is not an empty ranking")
+        });
         assert!(
             reason.contains("refused"),
             "the reason must name the refusal: {reason}"
@@ -1236,21 +1237,14 @@ mod tests {
     /// (status line, `Content-Length`, body) end to end. No embedding endpoint is involved.
     #[test]
     fn the_std_transport_reads_a_real_http_response() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = listener.local_addr().expect("an address").port();
         let body =
             r#"{"data":[{"embedding":[1.0,0.0]},{"embedding":[1.0,0.0]},{"embedding":[0.0,1.0]}]}"#;
-        let response = format!(
+        // Through `serve`, not a hand-rolled accept/read/write, so the request is drained and the
+        // socket is held open: a bare `read` leaves the body queued and the close abortive.
+        let port = serve(format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        );
-        std::thread::spawn(move || {
-            if let Ok((mut socket, _)) = listener.accept() {
-                let mut buf = [0u8; 8192];
-                let _ = socket.read(&mut buf);
-                let _ = socket.write_all(response.as_bytes());
-            }
-        });
+        ));
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
@@ -1270,21 +1264,14 @@ mod tests {
     /// with `Transfer-Encoding: chunked`.
     #[test]
     fn the_std_transport_decodes_a_chunked_response() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = listener.local_addr().expect("an address").port();
         // The query's vector, then the one lesson's — two inputs, two vectors.
         let body = r#"{"data":[{"embedding":[1.0,0.0]},{"embedding":[1.0,0.0]}]}"#;
-        let response = format!(
+        // `serve` drains the request and holds the socket to a client-side close; a bare `read`
+        // here left the body queued and made the close abortive.
+        let port = serve(format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
-        );
-        std::thread::spawn(move || {
-            if let Ok((mut socket, _)) = listener.accept() {
-                let mut buf = [0u8; 8192];
-                let _ = socket.read(&mut buf);
-                let _ = socket.write_all(response.as_bytes());
-            }
-        });
+        ));
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
@@ -1365,22 +1352,63 @@ mod tests {
         // And a host the guard ALLOWS does reach the connect stage — here a closed loopback port,
         // which produces the transport's own "was refused" sentence. That is what shows the
         // absence above is the guard's short-circuit rather than a transport that never connects;
-        // it needs no DNS, so the test has no network dependence.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = listener.local_addr().expect("an address").port();
-        drop(listener);
-        let allowed = StdHttp
-            .post_json(
-                &format!("http://127.0.0.1:{port}/v1/embeddings"),
-                &[],
-                b"{}",
-                Duration::from_secs(1),
-            )
-            .expect_err("a closed port fails");
+        // it needs no DNS, so the test has no network dependence. The port comes from `refused`,
+        // which makes this very call: another test in this module binding `127.0.0.1:0` can be
+        // handed the port this test just dropped, and then the port believed closed is live and
+        // the connect lands in somebody else's fixture — the flake #812 records.
+        let (port, allowed) = refused(|port| post(port, Duration::from_secs(1)));
+        assert!(
+            !allowed.contains("could not resolve"),
+            "the endpoint is a loopback literal, so it cannot fail to resolve: {allowed}"
+        );
+        assert!(
+            allowed.contains(&format!("127.0.0.1:{port}")),
+            "the refusal names the endpoint: {allowed}"
+        );
         assert!(
             allowed.contains("was refused"),
             "the connect stage runs, and says so, for an allowed host: {allowed}"
         );
+    }
+
+    /// A port that is closed right now, plus the transport's own refusal for it, obtained by
+    /// running `attempt` against candidate ports until one really refuses.
+    ///
+    /// A bare `bind(127.0.0.1:0)` then `drop` returns a port the kernel has just released, and this
+    /// module's tests run in parallel: a sibling binding `127.0.0.1:0` between the drop and the
+    /// caller's `connect` can be handed the same port, so the port a test believes is closed is
+    /// live and bound to somebody else's fixture. The connect then **succeeds**, and the failure is
+    /// whatever that fixture does next rather than `ConnectionRefused` — `Connection reset by peer`
+    /// when it closes mid-exchange, which is what broke main pipeline 13141 (#812).
+    ///
+    /// So "closed" is not assumed from the drop: the caller's REAL call is what runs here
+    /// (`attempt`, given the port), so the exchange being asserted and the refusal that proves the
+    /// port was closed are the same exchange — there is no gap in which an assertion can be run
+    /// against a port that quietly stopped being closed. Bounded, because losing this race
+    /// repeatedly would otherwise hang.
+    fn refused(attempt: impl Fn(u16) -> String) -> (u16, String) {
+        for _ in 0..32 {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let port = listener.local_addr().expect("an address").port();
+            drop(listener);
+            let reason = attempt(port);
+            if reason.contains("was refused") {
+                return (port, reason);
+            }
+        }
+        panic!("32 loopback ports in a row were taken under this test; that is not a lost race");
+    }
+
+    /// The live transport's `post_json` to one loopback port, as its error sentence.
+    fn post(port: u16, timeout: Duration) -> String {
+        StdHttp
+            .post_json(
+                &format!("http://127.0.0.1:{port}/v1/embeddings"),
+                &[],
+                b"{}",
+                timeout,
+            )
+            .expect_err("a closed port fails")
     }
 
     /// Serve one canned HTTP response over a real loopback socket, with a canned request read
