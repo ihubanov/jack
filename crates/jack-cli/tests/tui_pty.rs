@@ -18931,9 +18931,22 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
             "the failure status never reached the bar at {cols} cols:\n{}",
             sess.grid_text()
         );
-        // Give the retry notices (which ALSO ride the bar) time to land, so the frame under test is
-        // the busy one the issue describes and not the first quiet frame.
-        std::thread::sleep(Duration::from_millis(400));
+        // ...and then wait for that status to STILL be on the bar before reading it. The fixed
+        // 400 ms sleep that used to stand here measured the machine: on the loaded arm64 runner the
+        // bar was read after its status had already been replaced, and the gate failed on an empty
+        // status the product had drawn correctly a frame earlier (measured: red at load 26.6,
+        // green at load 9.2, same tree). A wait on the event is what #209 asks for and the retry
+        // notices ride the same row, so their landing is covered by the same predicate.
+        let bar_carrying_status = |s: &Session| {
+            s.grid_rows().into_iter().any(|r| {
+                r.contains("[zoe(+") && r.contains("] ") && r.contains("model call failed")
+            })
+        };
+        await_or_block!(
+            sess.wait_until(bar_carrying_status),
+            "the bar never carried the failure status long enough to read at {cols} cols:\n{}",
+            sess.grid_text()
+        );
 
         let rows = sess.grid_rows();
         // (1) Nothing on screen may exceed the frame. The old bar was clipped by the terminal, so
@@ -18949,7 +18962,7 @@ fn gate148_a_long_status_never_pushes_the_activity_field_off_the_bar() {
         // (2) The bar itself: the fields that identify and date the session survive the cut.
         let bar = rows
             .iter()
-            .find(|r| r.contains("[zoe(+") && r.contains("] "))
+            .find(|r| r.contains("[zoe(+") && r.contains("] ") && r.contains("model call failed"))
             .unwrap_or_else(|| {
                 panic!(
                     "the irc bar is not on screen at {cols} cols:\n{}",
@@ -19273,9 +19286,13 @@ fn gate150_the_live_row_keeps_ticking_while_the_turn_waits_on_the_model() {
         sess.grid_text()
     );
 
-    // From here NOTHING is sent to the pty — only the grid is sampled.
+    // From here NOTHING is sent to the pty — only the grid is sampled. The budget is the shared
+    // #209 deadline rather than a fixed 3 s: the spinner steps every 120 ms, so 3 s is ample on an
+    // idle box and was not on the loaded runner (measured: 0 advances in 3.0 s at load 26.6, the
+    // same tree green at load 9.2). A FROZEN row still fails, only no longer after 3 s of waiting —
+    // and with no input sent, so a repaint can only come from the turn's own ticker.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(3);
+    let deadline = started + Duration::from_secs(PTY_DEADLINE_SECS);
     let mut last = frame_of(&sess.status_row());
     let mut advances = 0u32;
     while advances < 2 && std::time::Instant::now() < deadline {
