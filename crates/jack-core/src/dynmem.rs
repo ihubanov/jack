@@ -205,6 +205,31 @@ const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// the majority of turns untouched. A session of fewer than N turns simply never idles into one.
 const IDLE_BACKFILL_EVERY: u32 = 3;
 
+/// The `transcript-embed` line prefix (#801 follow-up), on the `[dynmem]` tag every dynmem record
+/// carries.
+///
+/// The gap this closes: the write path worked and logged **nothing**, and no line anywhere said
+/// `transcript-embed`, so a live session could not tell "the seam was never reached" from "the seam
+/// ran and the endpoint answered" — both read as an absence in the sink. One line per write-path
+/// embed makes the seam observable in the only place a TUI session can be read.
+fn embed_line(outcome: &str, id: &str, detail: &str) -> String {
+    format!("[dynmem] transcript-embed {outcome}: id={id} {detail}")
+}
+
+/// The one-time notice for a tier that is **armed but inert** (#801 follow-up).
+///
+/// `dense_armed` and `dense` are different questions: the first is the operator's switch, the second
+/// is whether an embedder actually resolved. Armed-with-nothing-resolved is a misconfiguration that
+/// otherwise looks exactly like the shipped default — every write sparse, and no reason given.
+fn inert_line() -> String {
+    format!(
+        "[dynmem] transcript-embed inert: JACK_TRANSCRIPT_DENSE is on but no embedder resolved, so \
+         every write stays sparse; set {} and {}",
+        jack_config::EMBED_URL_KEYS.join("/"),
+        jack_config::EMBED_MODEL_KEYS.join("/")
+    )
+}
+
 /// #801: the persisted resume cursor for the idle backlog backfill, beside the store it walks.
 ///
 /// A plain decimal row index. The store file is **append-only** and a supersede keeps the superseded
@@ -867,6 +892,18 @@ pub struct DynmemStore {
     ticks: Arc<AtomicU32>,
     /// At most one backlog sweep in flight.
     sweeping: Arc<AtomicBool>,
+    /// #801 follow-up: the debug sink the write path reports into, resolved **once** at construction.
+    ///
+    /// The bug this exists for: the write path worked and said nothing, and `transcript-embed`
+    /// appeared in no line at all, so a live session could not tell "never reached" from "reached
+    /// and working". Held as one resolved path rather than re-read per embed because the worker
+    /// threads may not touch the environment.
+    dense_debug: Option<Arc<PathBuf>>,
+    /// Set once the first write proves the tier is **inert** — armed, but with no embedder resolved.
+    ///
+    /// Per-write would be one line per chunk (the transcript loop replays the whole history every
+    /// request), so the notice is emitted once and then stays quiet.
+    inert_reported: Arc<AtomicBool>,
 }
 
 impl DynmemStore {
@@ -895,6 +932,8 @@ impl DynmemStore {
             poisoned_skipped: Arc::new(AtomicUsize::new(0)),
             ticks: Arc::new(AtomicU32::new(0)),
             sweeping: Arc::new(AtomicBool::new(false)),
+            dense_debug: jack_dynmem::debug::sink().map(Arc::new),
+            inert_reported: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -908,6 +947,17 @@ impl DynmemStore {
         // precisely to bypass it (the tests use it), so leaving `dense_armed` false here would make
         // an armed store look unarmed on its exit line (#714).
         self.dense_armed = true;
+        self
+    }
+
+    /// Mark the store armed without attaching a tier — the "armed but inert" state.
+    ///
+    /// `(dense_armed, dense)` is two separate questions, and this is what sets them apart: the
+    /// switch can be on while no embedder resolved, which is the misconfiguration the one-time
+    /// notice reports.
+    #[must_use]
+    pub fn with_dense_armed(mut self, armed: bool) -> Self {
+        self.dense_armed = armed;
         self
     }
 
@@ -1046,6 +1096,12 @@ impl DynmemStore {
     /// whatever it finds into one batch. Without an armed tier this returns before doing anything.
     fn queue_for_backfill(&self, id: &str, text: &str) {
         if self.dense.is_none() {
+            // Armed but inert: say so ONCE. Unarmed is the shipped default and must stay quiet, so
+            // the two reasons for "no tier" are kept distinct here rather than collapsed.
+            if self.dense_armed && !self.inert_reported.swap(true, Ordering::Relaxed) {
+                let sink = self.dense_debug.as_deref().map(PathBuf::as_path);
+                jack_dynmem::debug::emit(sink, &inert_line());
+            }
             return;
         }
         self.push_queued(QueuedRow {
@@ -1126,6 +1182,7 @@ impl DynmemStore {
         let queued = Arc::clone(&self.queued);
         let backfilling = Arc::clone(&self.backfilling);
         let poisoned = Arc::clone(&self.poisoned_skipped);
+        let sink = self.dense_debug.as_ref().map(Arc::clone);
         // #801: the in-flight marker, written before the thread starts and removed by its `Drop` on
         // every way out — a finished batch, a failed embed, a panic. `spawn` drops the closure on
         // error, so a failed spawn removes it too. Vitals reads this to say a pass is running.
@@ -1177,6 +1234,7 @@ impl DynmemStore {
                         Arc::clone(&pending),
                         poisoned,
                         dense,
+                        sink,
                     );
                 }
                 // Reset on every path: a guard left set would wedge the sweep forever.
@@ -1203,6 +1261,7 @@ impl DynmemStore {
             Arc::clone(&self.pending),
             Arc::clone(&self.poisoned_skipped),
             dense,
+            self.dense_debug.as_ref().map(Arc::clone),
         );
     }
 }
@@ -1223,6 +1282,7 @@ fn spawn_backfill_worker(
     pending: Arc<Mutex<PendingVectors>>,
     poisoned: Arc<AtomicUsize>,
     dense: Arc<crate::transcript_dense::TranscriptDense>,
+    sink: Option<Arc<PathBuf>>,
 ) {
     if guard.swap(true, Ordering::AcqRel) {
         return;
@@ -1269,13 +1329,29 @@ fn spawn_backfill_worker(
                                     vector: vector.clone(),
                                 });
                             }
+                            // #801 follow-up: the landed half of the per-embed record. Emitted here
+                            // rather than at the drain because this is the seam that actually
+                            // reached the endpoint — the drain only applies what this returned.
+                            jack_dynmem::debug::emit(
+                                sink.as_deref().map(PathBuf::as_path),
+                                &embed_line("landed", &row.id, &format!("dims={}", vector.len())),
+                            );
                         }
                         // A row the endpoint could not take ALONE. There is no cursor here to skip
                         // it with, so the only way it does not stay sparse forever is to offer it
                         // again — the dedupe early-return in `record` never does so on its own.
                         // Bounded, so a genuinely poisoned row cannot spin forever.
-                        crate::transcript_dense::RowOutcome::Poisoned(_) => {
-                            if row.attempts < LIVE_BACKFILL_ATTEMPTS {
+                        crate::transcript_dense::RowOutcome::Poisoned(cause) => {
+                            let retryable = row.attempts < LIVE_BACKFILL_ATTEMPTS;
+                            jack_dynmem::debug::emit(
+                                sink.as_deref().map(PathBuf::as_path),
+                                &embed_line(
+                                    if retryable { "retry" } else { "poisoned" },
+                                    &row.id,
+                                    &format!("attempt={} {cause}", row.attempts + 1),
+                                ),
+                            );
+                            if retryable {
                                 retry.push(QueuedRow {
                                     attempts: row.attempts + 1,
                                     ..row.clone()
@@ -3695,5 +3771,114 @@ mod tests {
         let store = seed(&dir, &[("a", "a chunk long enough to be real")]);
         assert_eq!(store.backfill_batch(4), BatchOutcome::Unarmed);
         assert_eq!(read_cursor(&store_dir), 0);
+    }
+
+    /// A transport that answers every request with one canned vector.
+    struct AlwaysEmbed;
+
+    impl crate::lesson_embed::EmbedTransport for AlwaysEmbed {
+        fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&'static str, String)],
+            _body: &[u8],
+            _timeout: Duration,
+        ) -> Result<crate::lesson_embed::Reply, String> {
+            Ok(crate::lesson_embed::Reply {
+                status: 200,
+                body: br#"{"data":[{"embedding":[0.5,0.5]}]}"#.to_vec(),
+            })
+        }
+    }
+
+    /// A write-path embed leaves a `transcript-embed` record in the sink (#801 follow-up).
+    ///
+    /// This is the observability the bug turned on: the seam worked and said nothing, and no line
+    /// anywhere carried `transcript-embed`, so a live session could not tell "never reached" from
+    /// "reached and fine". The test drives the REAL `record` path through a stub transport and
+    /// asserts on the sink file, so a line wired to the wrong seam (or dropped again) reds here.
+    #[test]
+    fn a_write_path_embed_writes_a_transcript_embed_line() {
+        let _switch = SwitchGuard::set(Some("1"));
+        let dir = scratch("embed-line");
+        let sink = dir.join("debug.log");
+        // SAFETY: the guard is held, and no other test reads this key concurrently.
+        std::env::set_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0], &sink);
+        let tier = std::sync::Arc::new(crate::transcript_dense::TranscriptDense::new(
+            jack_dynmem::embed::EmbedConfig {
+                url: "http://embed.test/v1/embeddings".into(),
+                model: "m".into(),
+                api_key: None,
+                max_tokens: None,
+            },
+            std::sync::Arc::new(AlwaysEmbed),
+        ));
+        let store = DynmemStore::open(&dir).with_dense(tier);
+        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        assert_eq!(store.flush(), 1, "the vector reaches disk");
+        std::env::remove_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0]);
+        let logged = std::fs::read_to_string(&sink).expect("sink written");
+        assert!(
+            logged.contains("transcript-embed landed: id=sess:u0 dims=2"),
+            "one landed line per write-path embed: {logged}"
+        );
+    }
+
+    /// An armed-but-inert store says so **once**, and an unarmed one stays quiet.
+    ///
+    /// The two reasons for "no tier" need different words: unarmed is the shipped default and must
+    /// not disturb a normal sink, while armed-with-no-embedder is a misconfiguration that otherwise
+    /// looks exactly like it — every write sparse, no reason given.
+    #[test]
+    fn an_armed_but_inert_store_says_so_once_and_an_unarmed_one_is_silent() {
+        let _switch = SwitchGuard::set(None);
+        // Clear the endpoint keys: "armed with no embedder" is exactly this state, and a process
+        // that happens to have JACK_EMBED_URL exported would otherwise resolve a real tier.
+        let saved: Vec<Option<std::ffi::OsString>> = jack_config::EMBED_URL_KEYS
+            .iter()
+            .map(std::env::var_os)
+            .collect();
+        for key in jack_config::EMBED_URL_KEYS {
+            std::env::remove_var(key);
+        }
+        let dir = scratch("inert-line");
+        let sink = dir.join("debug.log");
+        // SAFETY: the guard is held.
+        std::env::set_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0], &sink);
+
+        // Unarmed: no tier and no switch — no line.
+        let unarmed = DynmemStore::open(&dir);
+        unarmed.record("sess", "sess:a", "a chunk long enough to be a real one");
+        assert!(
+            !sink.exists()
+                || !std::fs::read_to_string(&sink)
+                    .unwrap()
+                    .contains("transcript-embed"),
+            "the shipped default must stay quiet"
+        );
+
+        // Armed with no embedder: one line, and only one however many writes follow.
+        let armed = DynmemStore::open(&dir).with_dense_armed(true);
+        armed.record("sess", "sess:b", "a chunk long enough to be a real one");
+        armed.record("sess", "sess:c", "another chunk long enough to be real");
+        // Restore the environment BEFORE asserting, so a failing assertion cannot leak the cleared
+        // keys into another test.
+        for (key, value) in jack_config::EMBED_URL_KEYS.iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        std::env::remove_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0]);
+        let logged = std::fs::read_to_string(&sink).expect("sink written");
+        assert_eq!(
+            logged.matches("transcript-embed inert").count(),
+            1,
+            "the notice is once per session, not once per chunk: {logged}"
+        );
+        assert!(
+            logged.contains("JACK_EMBED_URL"),
+            "and it names the missing key"
+        );
     }
 }
