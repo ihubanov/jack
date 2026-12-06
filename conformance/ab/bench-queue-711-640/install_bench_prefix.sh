@@ -191,14 +191,23 @@ say "host prefix is a full bundle tree: bin/jack, bin/sage-gui, lib/jack/hunch.p
 say "preflighting the judge child (arm64 host: bundled interpreter must be exec'able)"
 # Same platform as the install container: proving the shim in a DIFFERENT architecture than the
 # trials use would re-introduce the very mismatch this preflight is here to catch.
+#
+# RUN IT FROM THE MOUNT THE TRIALS USE (#815). The trials put the judge tree ALONE at
+# /opt/jack-judge -- only `bin/jack-hunch`; `lib/jack` stays in the prefix at /usr/local/lib/jack
+# (render_jobs.py:410-432 validates just that one file). Testing `/usr/local/bin/jack-hunch` asks
+# the question about a layout the trials never use: there `lib` IS a sibling, so a payload path
+# resolved relative to the shim works, and the 2026-12-04 run passed this preflight while every
+# trial child died with `can't open file .../bin/../lib/jack/hunch.pyz`. Reproduce the real split
+# here or the same false pass returns.
 if ! "$DOCKER" run --rm --platform "$PLATFORM" \
         -v "$prefix_abs":/usr/local:ro \
-        --entrypoint /usr/local/bin/jack-hunch \
+        -v "$prefix_abs/bin/jack-hunch":/opt/jack-judge/bin/jack-hunch:ro \
+        --entrypoint /opt/jack-judge/bin/jack-hunch \
         debian:bookworm-slim --selftest 2>&1 | tail -5; then
     die "the judge child cannot answer in a $PLATFORM container -- the run would be JUDGE-LESS \
 on every trial (see the child's own words above; #815)"
 fi
-say "judge child answers its selftest in a $PLATFORM container"
+say "judge child answers its selftest from the /opt/jack-judge mount in a $PLATFORM container"
 say "PASS: prefix ready at $prefix_abs"
 
 # --- 6. record the pin + health result, for the queue launcher to compare -------------------

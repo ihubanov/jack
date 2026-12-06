@@ -213,6 +213,40 @@ if [ -n "$SETS" ] && [ "${SETS//,/ }" != "$ORDER" ]; then
 fi
 
 started=()
+
+# --- the judge gate (#815), ONCE, before any set spends a block -------------------------------
+#
+# These directories never launch by themselves; but judge-gate.sh was only ever a README step, so
+# nothing ENFORCED it -- and an arm launched with the judge dead is an arm scored on its verifier
+# alone while the run still reports success (2026-12-04: 112 trials, no verdict). The queue knows
+# the prefix, the judge tree and the judge config, which is every mount the gate needs, so the rule
+# can live here instead of in an operator's memory.
+#
+# It runs with the JOB's own mounts (judge tree alone under /opt/jack-judge, `lib/jack` still in
+# the prefix) and passes only on a real counted verdict -- the layout that killed the field run,
+# which the old `/usr/local/bin/jack-hunch` preflight could not see. A refusal here starts nothing.
+if [ -n "${JUDGE_PREFIX:-}" ] && [ -n "${JUDGE_CONFIG:-}" ]; then
+    say "judge gate: proving the judge answers IN A CONTAINER before the first set"
+    # The endpoint and model come from render_jobs.py, NOT a literal here: those are what the yamls
+    # embed, so a second copy could quietly gate a different endpoint than the trials dial. The
+    # gate imports the module and prints both, so the pair it proves is the pair that will run.
+    endpoint="$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import render_jobs as r
+print(r.MODEL_BASE_URL, r.MODEL_NAME)
+' "$HERE")" || die "could not read MODEL_BASE_URL/MODEL_NAME from render_jobs.py"
+    gate_args=(--prefix "$PREFIX" --judge-tree "$JUDGE_PREFIX" --judge-config "$JUDGE_CONFIG"
+               --base-url "${endpoint% *}" --model "${endpoint#* }")
+    # `if`, not an AND-list: an absent optional flag must not abort (see the PLAN_ARGS note).
+    if [ -n "${LESSONS:-}" ]; then gate_args+=(--lessons "$LESSONS"); fi
+    bash "$HERE/judge-gate.sh" "${gate_args[@]}" \
+        || die "judge-gate REFUSED: the judge does not answer with these mounts -- an arm launched now would be JUDGE-LESS on every trial (#815)"
+    say "judge gate PASS: the judge answers from a container with the job's mounts"
+else
+    say "judge gate SKIPPED: no JUDGE_PREFIX/JUDGE_CONFIG -- the library judge will be inert"
+fi
+
 for set_name in $ORDER; do
     remaining="${ORDER#*"$set_name"}"
 
