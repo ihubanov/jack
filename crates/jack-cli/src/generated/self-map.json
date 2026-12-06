@@ -475,6 +475,10 @@
           "path": "crates/jack-sage/src/embed_server.rs"
         },
         {
+          "name": "JACK_LOCAL_BUILD",
+          "path": "crates/jack-perm/src/no_local_build.rs"
+        },
+        {
           "name": "JACK_MALFORMED_TOOL_CALL_ROUNDS",
           "path": "crates/jack-core/src/malformed.rs"
         },
@@ -533,6 +537,10 @@
         {
           "name": "JACK_NODE_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_NO_LOCAL_BUILD",
+          "path": "crates/jack-config/src/lib.rs"
         },
         {
           "name": "JACK_OUTPUT_STYLE",
