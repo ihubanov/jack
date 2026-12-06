@@ -383,6 +383,22 @@ pub fn plugin_agent_definitions(roots: &[std::path::PathBuf]) -> Vec<jack_core::
     plugin_payloads(roots).agent_defs
 }
 
+/// Every agent a session can spawn: the plugin roots' own, then the ones the **installed Squire**
+/// ships (#797), named `squire:<agent>`.
+///
+/// Squire's agents are appended rather than merged into the plugin scan because they come from a
+/// machine-wide installation, not from a `--plugin-dir` the caller passed. The prefix is what keeps
+/// them clear of a same-named plugin or built-in agent, so nothing is shadowed by adding them.
+pub fn plugin_agent_definitions_all(roots: &[std::path::PathBuf]) -> Vec<jack_core::PluginAgent> {
+    let mut defs = plugin_agent_definitions(roots);
+    if let Some(source) =
+        crate::squire_assets::home().and_then(|home| crate::squire_assets::resolve(&home))
+    {
+        defs.extend(source.agent_definitions());
+    }
+    defs
+}
+
 /// Everything one or more session plugin roots carry (#282, spec §2.7–§2.8).
 ///
 /// Each kind is discovered **independently** from its default directory under the root and a root

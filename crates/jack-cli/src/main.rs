@@ -89,6 +89,9 @@ mod sage_db_snapshot;
 mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
 mod skills;
+// The **installed** Squire's own skills and agents (#797), read out of the Squire on this
+// machine — never a copy compiled into Jack, so they always match the version the tools launch.
+mod squire_assets;
 // The capped, searchable skill and agent-type catalogs (#762): the inline budget, the
 // `find_skills`/`find_agents` search tools, and the catalog telemetry line.
 mod catalog;
@@ -2805,7 +2808,7 @@ async fn invoke_tool(
         // #744: armed with this session's agent roster, so `--invoke-tool Skill` with an agent's
         // name answers "that is an agent; use the Agent tool" — the same wording a live turn gets,
         // which is what makes the redirect observable without a model.
-        let roster = plugin_cmd::plugin_agent_definitions(plugin_dirs);
+        let roster = plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
         // #762: the same two search tools a live launch registers, armed with the same full set —
         // `--invoke-tool find_skills` must find what `--invoke-tool Skill` can load.
         set.register(Arc::new(skills::SkillTool::with_agent_names(

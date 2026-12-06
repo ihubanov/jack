@@ -900,7 +900,7 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
 /// the reminder and the per-type list both include them. Without the flag the output is
 /// byte-identical to the built-in-only surface.
 pub fn dump_agents(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     let mut defs: Vec<Value> = jack_core::SUBAGENT_TYPES
         .iter()
         .map(|t| {
@@ -984,8 +984,8 @@ pub fn dump_egress(addresses: &[String], json_out: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `jack agents` (#169) — the `agents` subcommand: a roster of the configured agents in up to three
-/// groups (`User agents:` / `Plugin agents:` / `Built-in agents:`), each entry
+/// `jack agents` (#169) — the `agents` subcommand: a roster of the configured agents in up to four
+/// groups (`User agents:` / `Plugin agents:` / `Squire agents:` / `Built-in agents:`), each entry
 /// `  <name> · <model>` (middle dot U+00B7).
 ///
 /// **A group's heading prints only when that group has entries** — the group lines are
@@ -1010,6 +1010,21 @@ pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
     };
     let user: Vec<(String, String)> = Vec::new();
     let plugin: Vec<(String, String)> = crate::plugin_cmd::plugin_agents(plugin_dirs);
+    // #797: the agents the **installed Squire** ships. Config-gated like every other group, so a
+    // machine with no Squire prints exactly what it printed before.
+    let squire: Vec<(String, String)> = crate::squire_assets::home()
+        .and_then(|home| crate::squire_assets::resolve(&home))
+        .map(|source| {
+            source
+                .agents()
+                .into_iter()
+                .map(|agent| {
+                    let model = agent.model.unwrap_or_else(|| "inherit".to_string());
+                    (format!("squire:{}", agent.name), model)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let builtin: Vec<(String, String)> = jack_core::SUBAGENT_TYPES
         .iter()
         .map(|name| {
@@ -1021,6 +1036,7 @@ pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
     let groups = [
         ("User agents:", &user),
         ("Plugin agents:", &plugin),
+        ("Squire agents:", &squire),
         ("Built-in agents:", &builtin),
     ];
     let total: usize = groups.iter().map(|(_, group)| group.len()).sum();

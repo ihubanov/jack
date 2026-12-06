@@ -1249,6 +1249,7 @@
       "file": "SKILL.md",
       "sources": [
         "bundled",
+        "squire",
         "managed",
         "user",
         "project",

@@ -991,7 +991,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     //
     // #762 item 3: the reminder is capped like the skill catalogue, from the session's own layers
     // and env. Under the cap the bytes are unchanged; over it the tail moves behind `find_agents`.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
         &prep.cwd,
         &prep.config_home,
@@ -2210,7 +2210,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // pushed once here, not per turn. A resumed transcript that already carries it is left alone.
     // #388d: the `--plugin-dir` agents join the same reminder.
     // #762 item 3: the same cap as `-p`, resolved from the session's layers and env.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
         &prep.cwd,
         &prep.config_home,
@@ -3584,7 +3584,7 @@ async fn prepare(
     // resolves to that agent's own body and tools. Empty without the flag. Declared HERE, ahead of
     // the `Skill` tool, because #744's misname redirect needs this session's real roster: a `Skill`
     // call naming an agent must say so, and the roster is the only place that knows the names.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     let discovered = Arc::new(crate::skills::discovered(&config_home, &cwd, plugin_dirs));
     if !discovered.is_empty() {
         set.register(Arc::new(crate::skills::SkillTool::with_agent_names(

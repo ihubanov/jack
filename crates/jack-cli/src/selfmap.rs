@@ -910,6 +910,8 @@ fn is_jack_env(s: &str) -> bool {
 fn skills_section() -> Value {
     let sources: Vec<&str> = [
         SkillSource::Bundled,
+        // #797: the installed Squire's own, directly above `bundled`.
+        SkillSource::Squire,
         SkillSource::Managed,
         SkillSource::User,
         SkillSource::Project,

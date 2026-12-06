@@ -1718,7 +1718,7 @@ pub async fn run_interactive(
         // an agent answers "that is an agent; use the Agent tool" instead of a bare "no skill
         // named". The roster is resolved here rather than reused from the `Agent` wiring below,
         // which runs later in this function.
-        let roster = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+        let roster = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
         set.register(Arc::new(crate::skills::SkillTool::with_agent_names(
             // `discovered` is still needed below, at the `Agent` factory, for #744's mirror
             // redirect (an `Agent` call naming a skill). Cloned rather than re-discovered so the
@@ -2342,7 +2342,7 @@ pub async fn run_interactive(
     };
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     // #794: the routing posture over the SAME discovery and roster the tools above resolve
     // against. Off unless `JACK_ROUTE_ENFORCE`, and an empty catalogue when off — the control
     // arm's request is then byte-identical to the pre-#794 one.
@@ -2795,7 +2795,7 @@ pub async fn run_interactive(
     // join the same reminder (a stale one is replaced, so a resume still advertises them).
     // #762 item 3: the reminder is capped like the skill catalogue, and the tail moves behind
     // `find_agents`. Under the cap the bytes are the pre-#762 ones.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
     let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
         &cwd,
         &config_home,
