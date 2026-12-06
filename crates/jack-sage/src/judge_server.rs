@@ -557,6 +557,112 @@ fn first_choice_content(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// What a **re-judge** call got back (#798 item 4).
+///
+/// Distinct from [`JudgeHealth`], which answers "can this judge judge at all". A re-judge needs a
+/// NUMBER to settle a row on, and the case that matters is the one a health probe cannot express:
+/// the judge answered, but with a letter and no probability.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RejudgeAnswer {
+    /// The judge answered, and its probability that the row is yes is this.
+    Scored(f64),
+    /// The judge did not answer, or answered without a verdict. The string says why.
+    Unjudged(String),
+}
+
+/// Ask the judge ONE question and read the answer's probability (#798 item 4).
+///
+/// The verdict is read the way SAGE's own client reads it, from `logprobs`: the accepted token's
+/// alternatives carry the `Y` and `N` log-probabilities, and the ratio between the pair is the
+/// probability the judge meant. That is why the answer is not just a letter — a bare `Y` says
+/// nothing about how confident the judge was, and settling a row on it would apply the gate's
+/// numeric bars to an answer that never had a number.
+///
+/// The route, the one-token budget, the temperature and `reasoning_effort: none` are the gate
+/// probe's own, so a re-judge is the call SAGE makes rather than a second kind of request. A
+/// non-2xx, unreadable JSON, or a reply with no letter and no `logprobs` is [`RejudgeAnswer::Unjudged`]
+/// — the fail-safe direction, because the caller then leaves the row held.
+#[must_use]
+pub fn ask_judge_probability(
+    base_url: &str,
+    model: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> RejudgeAnswer {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return RejudgeAnswer::Unjudged("the node reported no judge URL".to_string());
+    }
+    let url = format!("{base}{JUDGE_CHAT_PATH}");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": prompt }],
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": false,
+        // The probability. Without these two the reply is a letter and nothing more.
+        "logprobs": true,
+        "top_logprobs": 5,
+        "reasoning_effort": "none",
+        "keep_alive": -1,
+    }))
+    .unwrap_or_default();
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
+    let response = match crate::http::request_timeout(&url, "POST", &headers, &body, timeout) {
+        Ok(response) => response,
+        Err(err) => return RejudgeAnswer::Unjudged(format!("judge unreachable ({err})")),
+    };
+    if !(200..300).contains(&response.status) {
+        return RejudgeAnswer::Unjudged(format!("judge answered HTTP {}", response.status));
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&response.body) else {
+        return RejudgeAnswer::Unjudged("judge answered unreadable JSON".to_string());
+    };
+    match verdict_probability(&value) {
+        Some(p) => RejudgeAnswer::Scored(p),
+        None => RejudgeAnswer::Unjudged("the judge answered no readable Y/N verdict".to_string()),
+    }
+}
+
+/// P(yes) from one judged reply, or `None` when the reply carries no readable verdict.
+///
+/// Pure, so the arithmetic is a unit test rather than a live judge. Reads the first token's
+/// `top_logprobs` twice — once for `Y`, once for `N` — and normalises between the pair. A token
+/// carrying the single letter on either side counts, in either case. A reply with neither letter,
+/// or one whose `logprobs` are absent, is not a verdict.
+fn verdict_probability(value: &Value) -> Option<f64> {
+    let alternatives = value
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("logprobs")?
+        .get("content")?
+        .as_array()?
+        .first()?
+        .get("top_logprobs")?
+        .as_array()?;
+    let logprob_of = |letter: &str| {
+        alternatives.iter().find_map(|alt| {
+            let token = alt.get("token").and_then(Value::as_str)?;
+            if token.trim().eq_ignore_ascii_case(letter) {
+                alt.get("logprob").and_then(Value::as_f64)
+            } else {
+                None
+            }
+        })
+    };
+    let (yes, no) = (logprob_of("Y")?, logprob_of("N")?);
+    // Softmax over just these two letters: `exp` is monotone, so their difference is all that
+    // matters, and subtracting the larger keeps the exponent in range.
+    let (hi, lo, invert) = if yes > no {
+        (yes, no, false)
+    } else {
+        (no, yes, true)
+    };
+    let p_hi = 1.0 / (1.0 + (lo - hi).exp());
+    Some(if invert { 1.0 - p_hi } else { p_hi })
+}
+
 /// Ask the managed judge to answer one token. This is the same OpenAI-compatible route SAGE's own
 /// `hunch.LocalClient` asks, so a success means the model that will judge writes actually loaded
 /// and produced the VERDICT it was asked for; a non-2xx, a body with no choice, an answer that is
@@ -2649,8 +2755,157 @@ mod tests {
         }
     }
 
-    /// #525: the warm-up sends THE TAG the node was booted with (the derived GPU tag here) and a
-    /// tiny prompt, and only a real answer counts as "warmed".
+    /// #798 item 4: the probability is read from `logprobs` and is symmetric between the letters,
+    /// so the two bars are applied to the same quantity rather than to whichever letter happened
+    /// to come first.
+    #[test]
+    fn the_verdict_probability_reads_logprobs_both_ways() {
+        // The measured shape from the managed judge: `N` accepted at lp -0.21, `Y` at -1.68.
+        // The answer is N and the probability of yes is therefore the SMALLER one (~0.19).
+        let no_answer = serde_json::json!({
+            "choices": [{
+                "message": { "content": "N" },
+                "logprobs": { "content": [{ "token": "N", "logprob": -0.21, "top_logprobs": [
+                    { "token": "N", "logprob": -0.21 },
+                    { "token": "Y", "logprob": -1.677 },
+                ]}]}
+            }]
+        });
+        let p = verdict_probability(&no_answer).expect("a measured reply has a probability");
+        assert!(
+            (p - 0.1875).abs() < 0.005,
+            "p_yes should be about 0.19 (the complement of the accepted N), got {p}"
+        );
+
+        // The same alternatives with the letters swapped must give the complement, so the reading
+        // cannot depend on position.
+        let swapped = serde_json::json!({
+            "choices": [{
+                "message": { "content": "N" },
+                "logprobs": { "content": [{ "token": "N", "logprob": -0.21, "top_logprobs": [
+                    { "token": "Y", "logprob": -0.21 },
+                    { "token": "N", "logprob": -1.677 },
+                ]}]}
+            }]
+        });
+        let q = verdict_probability(&swapped).expect("order does not matter");
+        assert!(
+            (p + q - 1.0).abs() < 1e-9,
+            "p={p} and q={q} must be complements"
+        );
+
+        // A confident Y is well past the accept bar; a confident N is under the reject bar.
+        let strong = |yes: f64, no: f64| {
+            serde_json::json!({"choices": [{ "logprobs": { "content": [{
+            "token": "Y", "top_logprobs": [
+                { "token": "Y", "logprob": yes }, { "token": "N", "logprob": no },
+            ]}]}}]})
+        };
+        assert!(verdict_probability(&strong(-0.01, -5.0)).unwrap() > 0.99);
+        assert!(verdict_probability(&strong(-5.0, -0.01)).unwrap() < 0.01);
+    }
+
+    /// #798 item 4: a reply with no readable verdict is not judged, and NOT read as a confident
+    /// answer — that is what keeps the row held instead of settling it on a guess.
+    #[test]
+    fn a_reply_without_a_verdict_score_is_unjudged() {
+        for body in [
+            // No logprobs at all: the letter alone carries no probability.
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+            // Logprobs, but only one letter present — no ratio to take.
+            r#"{"choices":[{"logprobs":{"content":[{"token":"Y","top_logprobs":[{"token":"Y","logprob":-0.1}]}]}}]}"#,
+            // A token outside the alphabet.
+            r#"{"choices":[{"logprobs":{"content":[{"token":"Maybe","top_logprobs":[{"token":"Maybe","logprob":-0.1},{"token":"Y","logprob":-1.0}]}]}}]}"#,
+            // A 2xx with no choices at all.
+            r#"{"choices":[]}"#,
+        ] {
+            let value: Value = serde_json::from_str(body).expect("the fixture is JSON");
+            assert_eq!(verdict_probability(&value), None, "{body}");
+        }
+        // Token CASE is not a mismatch: the alphabet is trimmed and case-folded like SAGE's.
+        let upper = serde_json::json!({"choices": [{"logprobs": {"content": [{
+        "token": "Y", "top_logprobs": [
+            { "token": "y", "logprob": -0.1 }, { "token": "n", "logprob": -2.0 },
+        ]}]}}]});
+        assert!(verdict_probability(&upper).unwrap() > 0.5);
+    }
+
+    /// #798 item 4, over the wire: a judge that answers is SCORED, a judge that is not there is
+    /// UNJUDGED, and the request carries the `logprobs` the probability needs — asserted on the
+    /// body the stub actually received, not assumed.
+    #[test]
+    fn a_scored_answer_is_read_and_a_dead_judge_is_unjudged() {
+        let body = r#"{"choices":[{"message":{"content":"Y"},"logprobs":{"content":[{"token":"Y","logprob":-0.01,"top_logprobs":[{"token":"Y","logprob":-0.01},{"token":"N","logprob":-4.6}]}]}}]}"#;
+        let (base, seen) = serve_many(vec![http_response("200 OK", body)]);
+        let answer =
+            ask_judge_probability(&base, JUDGE_MODEL, "is it lasting?", Duration::from_secs(5));
+        match answer {
+            RejudgeAnswer::Scored(p) => assert!(p > 0.98, "a strong Y scores high: {p}"),
+            other => panic!("a real verdict must be scored, got {other:?}"),
+        }
+        let request = seen.lock().expect("the stub recorded a request").join("\n");
+        assert!(
+            request.contains("logprobs"),
+            "the probability must be requested: {request}"
+        );
+        assert!(
+            request.contains("is it lasting?"),
+            "the prompt is forwarded: {request}"
+        );
+        assert!(
+            request.contains(JUDGE_MODEL),
+            "the pinned model is used: {request}"
+        );
+
+        // Nothing listening: the row stays held with a reason, and settlement never guesses.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+            let addr = listener.local_addr().expect("address");
+            drop(listener);
+            format!("http://{addr}")
+        };
+        match ask_judge_probability(&closed, JUDGE_MODEL, "x", Duration::from_secs(2)) {
+            RejudgeAnswer::Unjudged(why) => assert!(why.contains("unreachable"), "{why}"),
+            other => panic!("a dead judge must be unjudged, got {other:?}"),
+        }
+
+        // A 2xx with no verdict is unjudged too, rather than scored at a default.
+        let (base, _) = serve_many(vec![http_response("200 OK", r#"{"choices":[]}"#)]);
+        assert!(matches!(
+            ask_judge_probability(&base, JUDGE_MODEL, "x", Duration::from_secs(5)),
+            RejudgeAnswer::Unjudged(_)
+        ));
+    }
+
+    /// #798 item 4: a judge that accepts the connection and then hangs is a TIMEOUT, not a hang —
+    /// the sweep's own deadline applies, and the row stays held.
+    #[test]
+    fn a_hanging_judge_times_out_and_stays_unjudged() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a holding stub");
+        let addr = listener.local_addr().expect("address");
+        // Accept the connection and never answer it.
+        std::thread::spawn(move || {
+            let held = listener.accept();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        match ask_judge_probability(
+            &format!("http://{addr}"),
+            JUDGE_MODEL,
+            "x",
+            Duration::from_millis(400),
+        ) {
+            RejudgeAnswer::Unjudged(why) => assert!(why.contains("unreachable"), "{why}"),
+            other => panic!("a hanging judge must be unjudged, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the call's own deadline bounds it, took {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn the_warm_up_asks_for_the_effective_tag_and_reports_the_load() {
         let (url, seen) = serve_many(vec![http_response(

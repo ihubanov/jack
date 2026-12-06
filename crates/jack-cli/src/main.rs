@@ -1189,6 +1189,15 @@ enum TopSubcommand {
     /// Reclaim stale worktrees and scratch dirs (reports unless --delete)
     #[command(hide = true)]
     Gc(crate::gc::GcArgs),
+    // #798 item 4: `review-queue` ACTS — the operator surface over memories the SAGE gate holds.
+    // HIDDEN like `gc`/`sage`/`herdr`: it is the headless twin of the TUI's `/review-queue` slash
+    // command, so the pinned `--help` command list is unchanged. Its `rejudge` leaf re-asks the
+    // CURRENT judge and settles each row on the answer — the drain for a backlog the node never
+    // re-judges by itself. `list` is read-only; `rejudge` writes decisions unless `--dry-run`, and
+    // `accept`/`reject` write exactly one each.
+    /// List, accept, reject, or re-judge memories the SAGE gate holds for review
+    #[command(hide = true)]
+    ReviewQueue(crate::sage::ReviewQueueArgs),
     // #562 point 6: `judge verify` ACTS — it runs the bundled Hunch's own `qualify` over the
     // configured judge model and provider and reports what it measured. HIDDEN like
     // `sage`/`herdr`/`worktree-gc`: diagnostic control surface, absent from `--help`, so the
@@ -1365,6 +1374,13 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #604: `gc` is Jack's OWN command and it ACTS — `run()` handles it before this is
             // ever called. Reaching here means the dispatch order regressed.
             unreachable!("`gc` acts; refused_reason is never called with TopSubcommand::Gc")
+        }
+        TopSubcommand::ReviewQueue(_) => {
+            // #798 item 4: `review-queue` is Jack's OWN command and it ACTS — `run()` handles it
+            // before this is ever called. Reaching here means the dispatch order regressed.
+            unreachable!(
+                "`review-queue` acts; refused_reason is never called with TopSubcommand::ReviewQueue"
+            )
         }
         TopSubcommand::Judge { .. } => {
             // #562 point 6: `judge` is Jack's OWN command and it ACTS — `run()` handles it before
@@ -1755,6 +1771,12 @@ async fn run(cli: Cli) -> ExitCode {
     // and removes only with `--delete`, so an unqualified call is read-only by construction.
     if let Some(TopSubcommand::Gc(args)) = &cli.command {
         return gc::run(args);
+    }
+    // #798 item 4: `review-queue` ACTS — the held-memory operator surface. Below the plugin-dir
+    // guard like every acting arm (#280) and before the bucket-D block, which would otherwise print
+    // a refusal for a command that works.
+    if let Some(TopSubcommand::ReviewQueue(args)) = &cli.command {
+        return ExitCode::from(sage::run_review_queue(args));
     }
     // #562 point 6: Jack's OWN `judge verify` command ACTS — it runs the bundled Hunch's `qualify`
     // and reports the result. Below the plugin-dir guard like every acting arm (#280) and before
