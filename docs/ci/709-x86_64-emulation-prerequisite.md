@@ -42,9 +42,18 @@ test -f /proc/sys/fs/binfmt_misc/qemu-x86_64
 
 `ops/ci-runner-env.sh` runs exactly this test on an `aarch64` host, prints
 `runner-env: x86_64 emulation registered` when it passes, and otherwise prints one loud stderr line
-naming the command above. It is deliberately **not fatal**: a job that never touches the artifact
-(lint, docs, most unit tests) must not go red because emulation is absent. The jobs that do need the
-artifact fail on their own terms, with their own symptom — which is the point of the next section.
+naming the cause and the command above.
+
+Whether that is fatal depends on the job, and the workspace already says which kind it is. A job
+that never touches the artifact (lint, docs, most unit tests) gets a warning and carries on; it must
+not go red for host state it never uses. A job that **did** fetch the x86_64 artifact is about to
+exec it, and gets the same line followed by an immediate failure — so the run names emulation
+instead of surfacing an `Exec format error` from some later line of the job's own script.
+
+No job was given a step for this: every artifact job's `fetch the build artifact` step already runs
+before the runner-env step, so the tarball on disk is the evidence. Absent is not the same as
+missing, though — if the artifact downloaded but holds no `jack-*-linux-x64.tar.gz`, the job's own
+`produced no artifact` message is the true one and the emulation line stays quiet.
 
 ## Why: the failure this prevents
 
@@ -107,5 +116,5 @@ place by the time the binary is touched:
   arm64 end to end and needs no handler.
 - That the handler is sufficient for every binary a job execs. It covers x86_64 ELF; a job needing a
   foreign *interpreter* is a separate prerequisite.
-- That CI sees a *removed* handler as red. The check is a warning, by design; only the artifact jobs
-  go red, and only once they reach the exec.
+- That every job goes red on a removed handler. Only the jobs holding the x86_64 artifact do, and
+  they do at the runner-env step rather than at the exec; everything else warns and proceeds.

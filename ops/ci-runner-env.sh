@@ -60,13 +60,31 @@ ln -sfn "$CACHE/target" "$GITHUB_WORKSPACE/target"
 # one-time provisioning command for a human instead of running it. Prerequisite page:
 # docs/ci/709-x86_64-emulation-prerequisite.md.
 #
-# Deliberately NOT fatal: a job that never touches the artifact (lint, docs, most unit tests)
-# must not go red because emulation is absent, so an unprovisioned host gets a loud warning on
-# stderr and the jobs that do need the artifact fail on their own terms.
+# FATAL ONLY WHERE IT MATTERS, and the workspace says where that is. A job that never touches the
+# artifact (lint, docs, most unit tests) must not go red for emulation, so an unprovisioned host is
+# only a warning there. But an artifact job comes back later reporting `Exec format error` from
+# some line in its own script — the symptom, three steps after the cause — and the run reads as an
+# unrelated breakage. This step already knows the cause; it must be allowed to say it.
+#
+# The evidence is already on disk: every artifact job's `fetch the build artifact` step runs BEFORE
+# this one, so the tarball is present exactly when the job is about to exec a binary it cannot run.
+# No job gained a step and no marker file is threaded between them.
+#
+# ABSENT IS NOT THE SAME AS MISSING. If the job fetched the `build-artifacts` artifact and it holds
+# no `jack-*-linux-x64.tar.gz`, the artifact job's own `<job> produced no artifact` message is the
+# true one and this step stays quiet — naming emulation there would be a wrong cause.
 if [ "$(uname -m)" = "aarch64" ]; then
     if [ -f /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
         echo "runner-env: x86_64 emulation registered"
+    elif [ -d "$GITHUB_WORKSPACE/dist" ] \
+        && compgen -G "$GITHUB_WORKSPACE/dist/*-linux-x64.tar.gz" >/dev/null; then
+        # This job has the x86_64 artifact in hand and will exec it: say the cause, once, and stop
+        # here rather than letting it die at a later line with the symptom alone.
+        echo "runner-env: NO x86_64 EMULATION — this ARM64 runner has no qemu-x86_64 binfmt handler, so build's x86_64-unknown-linux-musl artifact cannot be exec'd here. Provision this host ONCE by hand: sudo apt-get install -y qemu-user-static" >&2
+        echo "runner-env: FAILING this job here, because it fetched that artifact and would exec it." >&2
+        exit 1
     else
         echo "runner-env: NO x86_64 EMULATION — this ARM64 runner has no qemu-x86_64 binfmt handler, so build's x86_64-unknown-linux-musl artifact cannot be exec'd here. Provision this host ONCE by hand: sudo apt-get install -y qemu-user-static" >&2
+        echo "runner-env: not fatal for this job — it fetched no x86_64 artifact." >&2
     fi
 fi
