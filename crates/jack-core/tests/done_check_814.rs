@@ -286,10 +286,20 @@ async fn the_bb84_brief_ends_cleanly() {
     // reply goal cites the write (call 1) rather than the read, so the two goals fail for two
     // different reasons instead of both failing for staleness: the read goal is refused because a
     // write came after it, the reply goal because its claim is a model assertion.
+    //
+    // The trailing `Bash` is not decoration. #600 also refuses a completion claim whose log holds
+    // "at most one real command" (`too_few_commands`), and a Read-then-Edit log is exactly one — so
+    // without it this row would report a #600 steer and measure nothing the issue is about. A lane
+    // that greps its resume before replying is the realistic shape and clears the bar.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Read", read(".jack/lanes/814/resume.md")))
             .with_script(tool_turn("c1", "Edit", edit(".jack/lanes/814/resume.md")))
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("grep -c READY .jack/lanes/814/resume.md"),
+            ))
             .with_script(text_turn("fleet-report READY"))
             .with_script(text_turn("fleet-report READY")),
     );
@@ -342,10 +352,13 @@ async fn a_read_goal_closes_on_the_read_even_after_later_edits() {
     // the read citation "older than the last write". That is the right test for a state claim and
     // the wrong one for an event: nothing after the read can un-read the file, so the citation is
     // still exactly the evidence the goal asked for.
+    // As in row 1: the `Bash` clears #600's one-real-command bar, which is a different check from
+    // the staleness this row is about.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Read", read("resume.md")))
             .with_script(tool_turn("c1", "Edit", edit("notes.md")))
+            .with_script(tool_turn("c2", "Bash", bash("wc -l resume.md")))
             .with_script(text_turn("Read the resume file; notes updated."))
             .with_script(text_turn("Done.")),
     );
