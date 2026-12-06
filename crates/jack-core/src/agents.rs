@@ -36,6 +36,7 @@ use crate::agent::{
 };
 use crate::dispatch::{classify_specialist, ordered_verb_matches, words, Specialist};
 use crate::hooks::SubagentHookSeam;
+use crate::prompt::MemoryFile;
 use crate::stop::TurnOutcome;
 use crate::MutexExt;
 
@@ -1580,6 +1581,52 @@ pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
 - Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call
   should just be "Let me read the file." with a period."####;
 
+/// The standing rule that a session which forbids local builds (#823) adds to every child's
+/// trailer. One line, and it names the rule, the reason and the route — a rule a worker reads
+/// after it already spent a turn on `cargo test` is a rule that arrived too late.
+///
+/// It rides the ASSEMBLY (like the #744 roster-first line), not the byte-locked
+/// [`SUBAGENT_TRAILER_NOTES`] fence: the document's §9 text has no local-build line and must stay
+/// verbatim (`the_trailer_is_the_spec_notes_fence`).
+pub const LOCAL_BUILD_STANDING_RULE: &str = "- Do NOT run a local build, test or format here \
+     (`cargo build|test|check|clippy|fmt`, `rustc`, `rustfmt`, `make`, `tsc`, …): this machine is \
+     power-capped and the operator is working on it (#823). A `Bash` call naming one is refused at \
+     the permission seam with the route. Push the branch and let CI build and test it — nothing is \
+     gained by running it here. Read-only `cargo metadata` / `tree` / `locate-project` / `pkgid` / \
+     `search` / `--version` never invokes rustc and is fine. For one genuine need, append \
+     `# jack:allow-local-build` to the command.";
+
+/// The carriage point for the lead's **standing constraints** (#823 ask 1): the project/user rules
+/// files the lead's own prompt carries (P-12) are re-stated to the child, verbatim, so a spawn is
+/// briefed with the rules the session runs under rather than with the task text alone.
+///
+/// The judge half of #823 (the engine floor) answers a build *after* it is attempted; this is the
+/// half that keeps a worker from attempting it, and it is the general form — the same rule that
+/// says "no laptop build" is a brief constraint, `JACK.md` is the project rules file, and both are
+/// rules a lead can be told and a child can be spawned without. It rides the ASSEMBLY beside the
+/// other two, not the byte-locked [`SUBAGENT_TRAILER_NOTES`] fence.
+#[must_use]
+pub fn subagent_standing_constraints(files: &[MemoryFile]) -> String {
+    let rendered: Vec<String> = files
+        .iter()
+        .filter(|file| !file.contents.trim().is_empty())
+        .map(|file| {
+            // The same source marker the lead's P-12 section uses, so a rule's provenance survives
+            // the hop and a child can cite the file it came from the way the lead could.
+            format!("Contents of {}:\n\n{}", file.path, file.contents.trim_end())
+        })
+        .collect();
+    if rendered.is_empty() {
+        return String::new();
+    }
+    format!("{SUBAGENT_CONSTRAINTS_HEADING}\n{}", rendered.join("\n\n"))
+}
+
+/// The heading the standing-constraints block opens with, so a child can tell a session rule from
+/// its own definition's prompt. Split out only to keep [`subagent_standing_constraints`] readable.
+pub const SUBAGENT_CONSTRAINTS_HEADING: &str = "# Standing constraints\nThese are the lead's \
+     project rules, carried down unchanged — they bind you too.\n";
+
 /// The environment trailer appended to **every** sub-agent, after its own prompt (spec §9): the
 /// [`SUBAGENT_TRAILER_NOTES`] fence, then the lead's environment block.
 ///
@@ -1591,11 +1638,47 @@ pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
 /// it rather than growing a second copy that drifts. It may be empty until that renderer lands.
 #[must_use]
 pub fn subagent_trailer(environment_block: &str) -> String {
+    subagent_trailer_with(environment_block, false)
+}
+
+/// [`subagent_trailer`] carrying this session's local-build posture (#823).
+///
+/// With `local_build_forbidden` the trailer also carries [`LOCAL_BUILD_STANDING_RULE`], so a child
+/// spawned under the switch is told the rule in the same breath the lead's prompt told the lead.
+/// The prompt half is not a substitute for the refusal at the engine seam (`LocalBuildEngine`) —
+/// the incident was a rule stated in the prompt and then talked past — it is the *explanation* the
+/// refusal would otherwise have to supply cold.
+#[must_use]
+pub fn subagent_trailer_with(environment_block: &str, local_build_forbidden: bool) -> String {
+    subagent_trailer_for(environment_block, local_build_forbidden, "")
+}
+
+/// The full trailer: [`subagent_trailer_with`], plus the lead's **standing constraints** (#823
+/// ask 1) verbatim from [`subagent_standing_constraints`].
+///
+/// Empty `standing_constraints` (a session with no rules file) is byte-identical to
+/// [`subagent_trailer_with`], so a bare session's child prompt does not move.
+#[must_use]
+pub fn subagent_trailer_for(
+    environment_block: &str,
+    local_build_forbidden: bool,
+    standing_constraints: &str,
+) -> String {
     let mut out = String::from(SUBAGENT_TRAILER_NOTES);
     // #744: the roster-first rule reaches children too. It rides the ASSEMBLY, not the fence above:
     // `SUBAGENT_TRAILER_NOTES` is a byte-locked spec fence (`the_trailer_is_the_spec_notes_fence`),
     // and this rule is Jack's own addition rather than the document's §9 text.
     out.push_str("\n- Check the roster before improvising: scan the skills catalog and the agent types\n  listed in this prompt, and use one that fits rather than re-deriving the procedure.");
+    // #823: the same reasoning for the build rule. It is stated only when the session forbids a
+    // local build, so an untuned machine's child prompt is byte-identical to before.
+    if local_build_forbidden {
+        out.push('\n');
+        out.push_str(LOCAL_BUILD_STANDING_RULE);
+    }
+    if !standing_constraints.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(standing_constraints);
+    }
     if !environment_block.is_empty() {
         out.push_str("\n\n");
         out.push_str(environment_block);
@@ -1612,8 +1695,40 @@ pub fn subagent_trailer(environment_block: &str) -> String {
 /// ruling) — the same single [`crate::prompt::apply_voice`] table the lead prompt uses.
 #[must_use]
 pub fn subagent_system_prompt(agent_type: Option<&str>, environment_block: &str) -> String {
+    subagent_system_prompt_with(agent_type, environment_block, false)
+}
+
+/// [`subagent_system_prompt`] carrying this session's local-build posture (#823) into the trailer
+/// via [`subagent_trailer_with`]. `false` is byte-identical to the old builder, so an untuned
+/// machine's child prompt does not move.
+#[must_use]
+pub fn subagent_system_prompt_with(
+    agent_type: Option<&str>,
+    environment_block: &str,
+    local_build_forbidden: bool,
+) -> String {
+    subagent_system_prompt_full(agent_type, environment_block, local_build_forbidden, "")
+}
+
+/// [`subagent_system_prompt_with`] carrying the lead's **standing constraints** (#823 ask 1) into
+/// the trailer via [`subagent_trailer_for`]. Empty constraints is byte-identical to
+/// [`subagent_system_prompt_with`], so a session with no rules file gains nothing.
+#[must_use]
+pub fn subagent_system_prompt_full(
+    agent_type: Option<&str>,
+    environment_block: &str,
+    local_build_forbidden: bool,
+    standing_constraints: &str,
+) -> String {
     let own = subagent_own_prompt(agent_type);
-    crate::prompt::apply_voice(&format!("{own}\n\n{}", subagent_trailer(environment_block)))
+    crate::prompt::apply_voice(&format!(
+        "{own}\n\n{}",
+        subagent_trailer_for(
+            environment_block,
+            local_build_forbidden,
+            standing_constraints
+        )
+    ))
 }
 
 /// The sub-agent's **own** system prompt (its definition's, or the [`FALLBACK_SUBAGENT_PROMPT`]),
@@ -1639,13 +1754,53 @@ pub fn subagent_system_prompt_resolved(
     plugin_agents: &[PluginAgent],
     environment_block: &str,
 ) -> String {
+    subagent_system_prompt_resolved_with(agent_type, plugin_agents, environment_block, false)
+}
+
+/// [`subagent_system_prompt_resolved`] carrying the session's local-build posture (#823) into the
+/// trailer for BOTH arms — a plugin agent body gets it too, since every child answers to the same
+/// permission seam. `false` is byte-identical to the old builder.
+#[must_use]
+pub fn subagent_system_prompt_resolved_with(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+    local_build_forbidden: bool,
+) -> String {
+    subagent_system_prompt_resolved_for(
+        agent_type,
+        plugin_agents,
+        environment_block,
+        local_build_forbidden,
+        &[],
+    )
+}
+
+/// The **full** child prompt (#823 ask 1, the general form): its own prompt and trailer, plus the
+/// lead's standing constraints — the project/user rules files it carries — restated verbatim.
+///
+/// This is the builder a spawn uses. [`subagent_system_prompt_resolved_with`] is the same call with
+/// no rules files, so a session without one keeps its old bytes and the two cannot drift.
+#[must_use]
+pub fn subagent_system_prompt_resolved_for(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+    local_build_forbidden: bool,
+    rules_files: &[MemoryFile],
+) -> String {
+    let constraints = subagent_standing_constraints(rules_files);
+    let trailer = |block: &str| subagent_trailer_for(block, local_build_forbidden, &constraints);
     match plugin_agent(agent_type, plugin_agents) {
-        Some(agent) => format!(
-            "{}\n\n{}",
-            agent.system,
-            subagent_trailer(environment_block)
+        // A plugin body is operator-authored content, not a scrubbed fence, so it is shipped
+        // verbatim — but it gets the same constraints and environment trailer every child does.
+        Some(agent) => format!("{}\n\n{}", agent.system, trailer(environment_block)),
+        None => subagent_system_prompt_full(
+            agent_type,
+            environment_block,
+            local_build_forbidden,
+            &constraints,
         ),
-        None => subagent_system_prompt(agent_type, environment_block),
     }
 }
 
@@ -7134,6 +7289,145 @@ mod tests {
         assert!(t.contains("agent types"), "{t}");
         // Exactly once: a second copy would be a second instruction, not emphasis.
         assert_eq!(t.matches("Check the roster").count(), 1, "{t}");
+    }
+
+    /// #823: a child spawned under the local-build switch is TOLD the rule, not just refused.
+    ///
+    /// The incident was a rule the lead's prompt already stated and the child never saw, so the
+    /// prompt half is part of the fix: the trailer carries the standing rule when — and only when —
+    /// the session forbids local builds. Both directions are asserted, so the arm cannot pass by
+    /// the rule leaking into an untuned machine's prompt.
+    #[test]
+    fn the_trailer_carries_the_local_build_rule_only_under_the_switch() {
+        let armed = subagent_system_prompt_with(Some("general-purpose"), "", true);
+        assert!(armed.contains(LOCAL_BUILD_STANDING_RULE), "{armed}");
+        // The rule must name what to stop AND the route, or it only teaches avoidance.
+        assert!(armed.contains("cargo build"), "{armed}");
+        assert!(armed.contains("allow-local-build"), "{armed}");
+        // Exactly once: emphasis would be a second instruction, not a louder one.
+        assert_eq!(
+            armed.matches(LOCAL_BUILD_STANDING_RULE).count(),
+            1,
+            "{armed}"
+        );
+
+        // A plugin body gets it too — every child answers to the same permission seam.
+        let plugin = PluginAgent {
+            name: "probe:builder".into(),
+            description: "probes builds".into(),
+            system: "You probe builds.".into(),
+            tools: None,
+            model: None,
+        };
+        let resolved = subagent_system_prompt_resolved_with(
+            Some("probe:builder"),
+            std::slice::from_ref(&plugin),
+            "",
+            true,
+        );
+        assert!(resolved.contains("You probe builds."), "{resolved}");
+        assert!(resolved.contains(LOCAL_BUILD_STANDING_RULE), "{resolved}");
+
+        // Unarmed, the child prompt is byte-identical to the pre-#823 builder.
+        assert_eq!(
+            subagent_system_prompt_with(Some("general-purpose"), "ENV", false),
+            subagent_system_prompt(Some("general-purpose"), "ENV"),
+        );
+        assert!(!subagent_trailer("").contains(LOCAL_BUILD_STANDING_RULE));
+    }
+
+    /// #823 ask 1: the lead's rules files reach the child **verbatim**, under a heading that marks
+    /// them as the lead's, so a spawn is briefed with the session's rules and not the task text
+    /// alone. The incident was a rule the lead had and the child did not (#709), so the carriage is
+    /// asserted on the child prompt itself, not just on the helper.
+    #[test]
+    fn the_child_prompt_carries_the_leads_rules_files() {
+        let files = [MemoryFile {
+            path: "/w/JACK.md".into(),
+            contents: "- Never push to main.\n- Label every MR by-jack.".into(),
+        }];
+        let constraints = subagent_standing_constraints(&files);
+        assert!(constraints.contains("/w/JACK.md"), "{constraints}");
+        // Verbatim, not summarised: a rule paraphrased is a rule re-derived.
+        assert!(constraints.contains("Never push to main."), "{constraints}");
+        assert!(
+            constraints.contains("Label every MR by-jack."),
+            "{constraints}"
+        );
+        assert!(
+            constraints.contains(SUBAGENT_CONSTRAINTS_HEADING),
+            "{constraints}"
+        );
+
+        let prompt =
+            subagent_system_prompt_resolved_for(Some("general-purpose"), &[], "ENV", false, &files);
+        assert!(prompt.contains("Never push to main."), "{prompt}");
+        // The constraints sit ABOVE the environment block, which stays the final bytes.
+        let at = prompt.find("Never push to main.").expect("rule present");
+        let env = prompt.find("ENV").expect("environment present");
+        assert!(
+            at < env,
+            "rules must precede the environment trailer:\n{prompt}"
+        );
+        assert!(prompt.ends_with("ENV"), "{prompt}");
+        // Exactly once, and never the empty heading on its own.
+        assert_eq!(prompt.matches("Never push to main.").count(), 1, "{prompt}");
+
+        // A plugin body gets the session's rules too — they bind every child identically.
+        let plugin = PluginAgent {
+            name: "probe:rules".into(),
+            description: "reads rules".into(),
+            system: "You read rules.".into(),
+            tools: None,
+            model: None,
+        };
+        let resolved = subagent_system_prompt_resolved_for(
+            Some("probe:rules"),
+            std::slice::from_ref(&plugin),
+            "ENV",
+            false,
+            &files,
+        );
+        assert!(resolved.contains("You read rules."), "{resolved}");
+        assert!(resolved.contains("Never push to main."), "{resolved}");
+    }
+
+    /// The no-rules session is byte-identical to the pre-#823 builder: no heading, no stray
+    /// separator, so a lane with no `JACK.md` gains nothing from the carriage.
+    #[test]
+    fn a_session_with_no_rules_file_adds_nothing() {
+        assert_eq!(subagent_standing_constraints(&[]), "");
+        // A blank file is the same as no file — an empty heading is worse than the rule it lacks.
+        assert_eq!(
+            subagent_standing_constraints(&[MemoryFile {
+                path: "/w/JACK.md".into(),
+                contents: "  \n\n".into(),
+            }]),
+            ""
+        );
+        assert_eq!(
+            subagent_system_prompt_resolved_for(Some("Plan"), &[], "ENV", false, &[]),
+            subagent_system_prompt_resolved_with(Some("Plan"), &[], "ENV", false),
+        );
+        assert!(!subagent_trailer("").contains(SUBAGENT_CONSTRAINTS_HEADING));
+    }
+
+    /// Both halves of #823 at once: a child under the switch AND the rules file carries both, the
+    /// build rule among the rules rather than dropped by it.
+    #[test]
+    fn the_build_rule_and_the_rules_file_ride_together() {
+        let files = [MemoryFile {
+            path: "/w/JACK.md".into(),
+            contents: "- No emojis.".into(),
+        }];
+        let prompt = subagent_system_prompt_resolved_for(Some("Explore"), &[], "", true, &files);
+        assert!(prompt.contains(LOCAL_BUILD_STANDING_RULE), "{prompt}");
+        assert!(prompt.contains("No emojis."), "{prompt}");
+        assert_eq!(
+            prompt.matches(LOCAL_BUILD_STANDING_RULE).count(),
+            1,
+            "{prompt}"
+        );
     }
 
     #[test]

@@ -523,6 +523,15 @@ struct ChildFactory {
     /// SKILL name is a wrong-TOOL mistake, and only this factory knows the skill names. Empty (no
     /// skill catalog, or an embedder) keeps the pre-#744 refusal exactly.
     skill_names: Vec<String>,
+    /// #823: whether this session forbids local builds. The child's engine chain arms the
+    /// local-build floor with it, so the refusal that reached the lead reaches the child too —
+    /// which is the whole point of the issue: the rule lived in the lead's prompt and in the
+    /// supervisor's hook, and neither could reach a running child.
+    ///
+    /// Carried as the resolved bool, not re-read from the environment here, because the switch is
+    /// resolved ONCE per session (#304's stability rule) and a child spawned an hour in must run
+    /// under the same posture the lead does rather than under whatever the env says by then.
+    local_build_forbidden: bool,
     /// #445: the session's §10.2 judge, so a child inherits the verification gate's *transport*
     /// along with its settings. The config is cloned into the child, but an `Arc<dyn …>` is not
     /// comparable and is not carried there; without this the install default (gate on) left every
@@ -839,6 +848,18 @@ impl ChildAgentFactory for ChildFactory {
         // outermost decorator for EVERY child, read-only included: the read-only engine would
         // refuse `jack` anyway, but with a reason that names no route, so the worker retries.
         let engine: Arc<dyn PermissionEngine> = Arc::new(NoNestedJackEngine::new(inner));
+        // #823: the local-build floor travels to every child, OUTSIDE the read-only fence.
+        //
+        // The child inherits the lead's engine, so this arm is partly belt-and-braces — but not
+        // only that: a read-only child's fence refuses a non-read-only `Bash` FIRST and with its
+        // own wording, which names no route. Outside it, the local-build floor answers `cargo
+        // test` with the rule and the remote path, so a read-only worker learns where the build
+        // belongs instead of retrying against a fence. This is the decorator the #823 incident
+        // needed: the refused sub-agent was a `general-purpose` child with a full engine.
+        let engine: Arc<dyn PermissionEngine> = Arc::new(jack_perm::LocalBuildEngine::new(
+            engine,
+            self.local_build_forbidden,
+        ));
         let mut config = self.config.clone();
         // #622: the child's model, resolved by ONE rule — the `Agent` call's own `model` wins, else
         // the agent definition's frontmatter pin, else the lead's. Before this the pin was parsed
@@ -946,10 +967,17 @@ impl ChildAgentFactory for ChildFactory {
             facts.is_worktree = true;
         }
         let environment_block = jack_core::prompt::environment_block(&facts);
-        config.system = Some(jack_core::subagent_system_prompt_resolved(
+        // #823: the child's prompt carries this session's standing constraints beside its trailer,
+        // so a worker that may not build is TOLD so in the same breath the lead was told, and the
+        // project rules the lead runs under are restated to it rather than left behind with the
+        // lead (ask 1). Both come from what the factory already holds — the resolved posture and
+        // the same `Facts` the lead's own P-12 section renders from — rather than a second channel.
+        config.system = Some(jack_core::agents::subagent_system_prompt_resolved_for(
             spec.subagent_type.as_deref(),
             &self.plugin_agents,
             &environment_block,
+            self.local_build_forbidden,
+            &facts.memory_files,
         ));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
             .with_tools(definitions, runner)
@@ -1411,6 +1439,11 @@ pub fn agent_tool_runner(
     // #744: this session's skill names, so an `Agent` call naming a skill is redirected to the
     // `Skill` tool instead of being refused as an unknown agent type.
     skill_names: Vec<String>,
+    // #823: whether this session forbids local builds, resolved once by the CALLER from the env
+    // switch / `policy.local_build`. Threaded rather than re-read inside `build` so a child spawned
+    // later runs under the posture the session was launched with (#304's stability rule) and so a
+    // test can arm the floor without touching process env.
+    local_build_forbidden: bool,
     // #420: the same registry the session's `SendMessage` runner holds, so a named spawn can be
     // continued by name instead of only being addressable through a file inbox no child reads.
     // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
@@ -1445,6 +1478,7 @@ pub fn agent_tool_runner(
         dynmem,
         plugin_agents,
         skill_names,
+        local_build_forbidden,
         verify_judge,
         // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
         // frame reports rather than on a copy nobody reads.
@@ -1580,6 +1614,8 @@ mod tests {
             plugin_agents,
             // #744: no skill catalog in these wiring tests, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -1826,6 +1862,58 @@ mod tests {
         assert!(!system.contains(jack_core::JACK_SYSTEM_PROMPT));
     }
 
+    /// #823 ask 1 asserted at the same child seam: the lead's rules files land on the spawned
+    /// child's prompt, verbatim and above the environment tail, so a worker is briefed with the
+    /// session's rules and not the task text alone. The incident was a rule the lead held and the
+    /// running child never saw (#709), so the assertion is on `ChildFactory::build`'s output.
+    #[test]
+    fn spawned_child_prompt_carries_the_leads_rules_file() {
+        let facts = Facts {
+            memory_files: vec![jack_core::prompt::MemoryFile {
+                path: "/work/project/JACK.md".into(),
+                contents: "- Never push to main.\n- Do not build on this laptop.".into(),
+            }],
+            ..facts()
+        };
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+
+        let child = factory(facts.clone()).build(&spec);
+        let system = child
+            .config()
+            .system
+            .as_deref()
+            .expect("the child carries a system prompt");
+
+        assert!(system.contains("Never push to main."), "{system}");
+        assert!(system.contains("Do not build on this laptop."), "{system}");
+        // The source marker rides along, so the rule can be traced to its file.
+        assert!(system.contains("/work/project/JACK.md"), "{system}");
+        // Above the environment block, which stays the final bytes.
+        let rule = system.find("Never push to main.").expect("rule present");
+        let env = system.find("# Environment").expect("environment present");
+        assert!(rule < env, "the rules must precede the trailer:\n{system}");
+        assert!(system.ends_with(&jack_core::prompt::environment_block(&facts)));
+    }
+
+    /// A session with no `JACK.md` puts no constraints heading on its children — the carriage is
+    /// free when unused, so an untuned lane's child prompt does not move.
+    #[test]
+    fn a_child_of_a_session_with_no_rules_file_gains_no_heading() {
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+        let child = factory(facts()).build(&spec);
+        let system = child.config().system.as_deref().expect("prompt");
+        assert!(
+            !system.contains(jack_core::agents::SUBAGENT_CONSTRAINTS_HEADING),
+            "{system}"
+        );
+    }
+
     /// A provider scripted to ask the child to run `command` through `Bash`, then finish.
     fn bash_write_provider(command: &str) -> StubProvider {
         StubProvider::new(Quirks::VANILLA)
@@ -1890,6 +1978,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #744: no skill catalog here, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2081,13 +2171,28 @@ mod tests {
         tool: &str,
         denied: crate::toolsel::DeniedTools,
     ) -> (Vec<Request>, Vec<Message>) {
+        run_child_with(denied, false, subagent_type, tool, "echo hi").await
+    }
+
+    /// [`run_child_with_denied`] generalised: the child is armed with `local_build_forbidden`
+    /// (#823) and asks for `tool` with an arbitrary `command`.
+    ///
+    /// Takes no process-env lock: the factory carries the flag resolved, so a test states the
+    /// posture instead of racing a sibling's `set_var`.
+    async fn run_child_with(
+        denied: crate::toolsel::DeniedTools,
+        local_build_forbidden: bool,
+        subagent_type: &str,
+        tool: &str,
+        command: &str,
+    ) -> (Vec<Request>, Vec<Message>) {
         let stub = Arc::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(vec![
                     Event::ToolCallDelta {
                         id: "c1".into(),
                         name: Some(tool.into()),
-                        arguments_json: json!({ "command": "echo hi" }).to_string(),
+                        arguments_json: json!({ "command": command }).to_string(),
                     },
                     Event::MessageStop {
                         stop_reason: StopReason::ToolUse,
@@ -2120,6 +2225,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #744: no skill catalog here, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: the posture under test, threaded from the caller.
+            local_build_forbidden,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2228,6 +2335,61 @@ mod tests {
                 "{ty}: an env-denied tool must be refused with the engine rule text, got {result:?}"
             );
         }
+    }
+
+    /// #823 acceptance: a child spawned under the switch is REFUSED `cargo test`, and the refusal
+    /// names the rule and the remote path.
+    ///
+    /// This is the incident's own shape: a `general-purpose` child that runs a build because the
+    /// lead's prompt said not to. The `Explore` arm proves the floor answers from OUTSIDE the
+    /// read-only fence too — a read-only child's fence would refuse the same call with its own
+    /// wording that names no route, so the floor is what makes the message useful.
+    #[tokio::test]
+    async fn a_child_under_the_switch_is_refused_cargo_test_with_the_rule_named() {
+        for ty in ["general-purpose", "Explore"] {
+            let (_, messages) = run_child_with(
+                crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                true,
+                ty,
+                "Bash",
+                "cargo test --tests",
+            )
+            .await;
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+                "{ty}: a build under the switch must be refused by the #823 rule, got {result:?}"
+            );
+            assert!(
+                result.contains("cargo test"),
+                "{ty}: the refusal must name what it refused, got {result:?}"
+            );
+            assert!(
+                result.contains("runner"),
+                "{ty}: the #823 refusal must name the remote path, got {result:?}"
+            );
+        }
+    }
+
+    /// #823 control: with the switch OFF nothing changes — the same `cargo test` reaches the tool.
+    ///
+    /// Without this arm the test above would pass if the floor refused every `Bash` call, so the
+    /// control is what makes the refusal attributable to the switch.
+    #[tokio::test]
+    async fn a_child_with_the_switch_off_still_runs_cargo_test() {
+        let (_, messages) = run_child_with(
+            crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            false,
+            "general-purpose",
+            "Bash",
+            "cargo test --tests",
+        )
+        .await;
+        let result = first_tool_result_text(&messages);
+        assert!(
+            !result.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "with the switch off the floor must stay transparent, got {result:?}"
+        );
     }
 
     /// #744 — the mirror of the `Skill` redirect: an `Agent` call whose `subagent_type` is a SKILL
@@ -2361,6 +2523,8 @@ mod tests {
             plugin_agents,
             // #744: no skill catalog here, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
             // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -2543,6 +2707,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #744: no skill catalog here, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3358,6 +3524,8 @@ mod tests {
             plugin_agents: Vec::new(),
             // #744: no skill catalog here, so the skill->agent redirect is unarmed.
             skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -3696,6 +3864,8 @@ mod tests {
                 plugin_agents: Vec::new(),
                 // #744: no skill catalog here, so the skill->agent redirect is unarmed.
                 skill_names: Vec::new(),
+                // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+                local_build_forbidden: false,
                 verify_judge: None,
                 reports: reports.clone(),
                 monitor_sink: None,
