@@ -264,6 +264,10 @@ fn stale(path: &Path) -> bool {
 /// # Errors
 ///
 /// A lock, read or write failure, or the [`MAX_SCHEDULES`] cap.
+// Eight parameters: the five flat ones, the two independent bounds, and the owner from #820. Each
+// is a distinct scalar the caller already has; a params struct would only move the call site's
+// noise into a struct literal.
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     config_home: &Path,
     prompt: String,
