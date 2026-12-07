@@ -2158,7 +2158,7 @@ impl SageSurface {
     /// `Some` when the queue was read, whatever it held. `None` when it could not be (the caller
     /// keeps its startup-probe fallback), when nothing was held, or when the gate is off.
     #[cfg(feature = "live-transport")]
-pub(crate) fn settle_holds(
+    pub(crate) fn settle_holds(
         &self,
         submitted: &[String],
         gate_active: bool,
@@ -2174,7 +2174,12 @@ pub(crate) fn settle_holds(
             // #831 rule 3/4: `None` here is "no main route in this build", never "unreachable" —
             // an unreachable route is `SecondOpinion::Unavailable`, which holds the row.
             second_opinion_fn(true),
-            &|id, decision, note| client.decide(id, decision, note).map(|_| ()).map_err(|e| e.to_string()),
+            &|id, decision, note| {
+                client
+                    .decide(id, decision, note)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
         ))
     }
 
@@ -4163,7 +4168,8 @@ fn settle_held_items(
             }
             Err(err) => {
                 out.failed += 1;
-                out.verdicts.push(format!("{note}; settling it failed: {err}"));
+                out.verdicts
+                    .push(format!("{note}; settling it failed: {err}"));
             }
         }
     }
