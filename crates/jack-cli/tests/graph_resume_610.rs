@@ -130,16 +130,13 @@ fn serve(first: String, hold_after_first: Duration) -> (String, Arc<Mutex<Vec<St
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
             // The inner `move` closure owns everything it touches, so `first` would be moved on
             // its FIRST connection and the loop could never serve a second (E0382). Clone it per
             // connection: the fan-out is one SSE turn per request, so the copy is trivial.
             let first = first.clone();
-            let n = served;
-            served += 1;
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();

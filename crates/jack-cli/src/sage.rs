@@ -3978,19 +3978,20 @@ fn replay_verdict(
         ArmVerdict::Hold(unjudged.to_string())
     } else {
         match main {
-            Some(route) => match main_route_settles(route(content)) {
+            Some(route) => match route(content) {
                 // The row LANDS. This is the arm the old gate never had, and the one that moves
                 // the score the local judge called a reject.
-                Some(GateVerdict::Accept) => {
+                SecondOpinion::Lasting => {
                     ArmVerdict::Accept("the main route says lasting".to_string())
                 }
-                Some(GateVerdict::Reject) => {
+                SecondOpinion::NotLasting => {
                     ArmVerdict::Reject("the main route says not lasting".to_string())
                 }
-                // Kept explicit rather than folded into the `None` arm: a route that answered
-                // HOLD did answer, and the line should not read as silence.
-                Some(GateVerdict::Hold) => ArmVerdict::Hold("the main route says hold".to_string()),
-                None => ArmVerdict::Hold("the main route did not answer".to_string()),
+                // Carries WHY: a route that answered with nothing is the whole reason this replay
+                // exists, and "did not answer" alone cannot tell an empty reply from a dead backend.
+                SecondOpinion::Unavailable(why) => {
+                    ArmVerdict::Hold(format!("the main route did not answer ({why})"))
+                }
             },
             None => ArmVerdict::Hold("no main route in this build".to_string()),
         }
@@ -4323,11 +4324,14 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
             is_meta: false,
         }],
         tools: Vec::new(),
-        // The letter only. A reasoning model fills a scratchpad first, and that scratchpad is NOT
-        // a text block, so too small a budget here yields a reply with no text at all (measured:
-        // 64 came back empty). 512 is still small next to the prompt but leaves room to finish
-        // reasoning and emit the letter.
-        max_tokens: 512,
+        // The answer is one letter, but the call has to afford the SCRATCHPAD that comes first. On a
+        // reasoning model 64 tokens went wholly into the reasoning pass and the reply arrived empty,
+        // which the gate then read as "no letter" — and a no-letter answer is a HOLD, so every row
+        // silently stayed held. The floor is the one the judge path already measured for this exact
+        // shape: `jack_dynmem::judge_provider::JUDGE_REASONING_BUDGET_TOKENS` is 512 from a
+        // `max_tokens=20` call that came back `length` with `content=null` against `400` returning a
+        // verdict (#679). A budget below the reasoning pass is not a cheap verdict, it is no verdict.
+        max_tokens: GATE_OPINION_MAX_TOKENS,
         stream: true,
         effort: None,
         logprobs: false,
@@ -4350,8 +4354,21 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
             std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
         }
     }
-    let reply = assembler
-        .finish()
+    let turn = assembler.finish();
+    opinion_from_turn(&turn)
+}
+
+/// Read the main route's answer out of a finished turn (#831).
+///
+/// Split from the network so a stub turn drives it with no provider: what it decides is the whole
+/// point of the arm, and it is exactly where a reasoning model breaks it. The letter is read from
+/// the ANSWER channel only — [`jack_provider::TurnAssembler`] keeps reasoning out of `blocks`
+/// (display-only, #T-24) — so a stray `Y` spelled out in the scratchpad cannot be mistaken for the
+/// verdict, while a model that spends the whole cap reasoning and answers nothing is NAMED as such
+/// instead of being read as a bare "no letter" hold.
+#[cfg(any(feature = "live-transport", test))]
+fn opinion_from_turn(turn: &jack_provider::AssistantTurn) -> SecondOpinion {
+    let reply = turn
         .blocks
         .iter()
         .filter_map(|block| match block {
@@ -4362,12 +4379,56 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
     match first_letter(&reply) {
         Some('Y') => SecondOpinion::Lasting,
         Some('N') => SecondOpinion::NotLasting,
-        // An empty reply is the distinct case worth naming: it usually means the token budget was
-        // spent on reasoning, so `() ` alone sends a reader looking in the wrong place.
-        _ if reply.trim().is_empty() => {
-            SecondOpinion::Unavailable("it answered nothing at all".to_string())
+        // An EMPTY reply is the failure this arm was measured to make: the budget went to thinking
+        // and nothing was left to answer with. Naming it — in the returned reason AND in the debug
+        // log the operator can read afterwards — is what stops it passing as "the route considered
+        // the row and said nothing", which settles as a hold with no trace of the real cause.
+        None if reply.trim().is_empty() => {
+            let cause = empty_opinion_cause(turn);
+            jack_provider::debug::log(&format!(
+                "jack-memory: the main route answered the gate's lasting question with an EMPTY \
+                 reply, so the row is held without a verdict: {cause}"
+            ));
+            SecondOpinion::Unavailable(format!("it answered nothing at all ({cause})"))
         }
         _ => SecondOpinion::Unavailable(format!("it answered no Y/N letter (`{reply}`)")),
+    }
+}
+
+/// The output cap for the gate's main-route question (#831).
+///
+/// One letter is the whole answer, but a reasoning model spends its budget on a scratchpad before
+/// writing one — a 64-token cap was measured to come back empty on EVERY row of a 50-row replay,
+/// which the gate then read as "no letter" and silently held. `!2029` raised the same call class for
+/// the same reason; this is the same floor.
+#[cfg(any(feature = "live-transport", test))]
+const GATE_OPINION_MAX_TOKENS: u32 = 512;
+
+/// Why a main-route reply carried no letter at all (#831).
+///
+/// Only called for an EMPTY reply, and it exists so the log names a cause instead of leaving the
+/// operator to infer one: a reply whose token budget was entirely consumed by hidden reasoning says
+/// so, with the figures that show it, and the cap is named for the raise that would fix it.
+/// `thinking_chars` and `stop_reason` are the assembler's own evidence (`#313`, the same pair the
+/// turn loop uses for its empty-turn cause), never a guess.
+#[cfg(any(feature = "live-transport", test))]
+fn empty_opinion_cause(turn: &jack_provider::AssistantTurn) -> String {
+    let cap = GATE_OPINION_MAX_TOKENS;
+    let stopped = turn
+        .stop_reason
+        .as_ref()
+        .map_or_else(|| "none stated".to_string(), |r| format!("{r:?}"));
+    if turn.thinking_chars > 0 {
+        format!(
+            "the model reasoned for {} character(s) and spent the {cap}-token cap before it wrote \
+             an answer (stop_reason={stopped})",
+            turn.thinking_chars
+        )
+    } else {
+        format!(
+            "it produced no text and reasoned for nothing (stop_reason={stopped}, cap {cap}) — the \
+             route may not be a chat model at all"
+        )
     }
 }
 
@@ -4475,19 +4536,6 @@ fn prefilter_accepts(p: Option<f64>) -> bool {
     p.is_some_and(|p| p >= REJUDGE_ACCEPT_AT)
 }
 
-/// What the MAIN ROUTE's answer settles the write on (#831).
-///
-/// It only ranges over `SecondOpinion`'s two verdicts, deliberately: an answer that is neither is
-/// not a verdict, so it can never reject. A reject needs `NotLasting` to have been *said*.
-#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
-fn main_route_settles(opinion: SecondOpinion) -> Option<GateVerdict> {
-    match opinion {
-        SecondOpinion::Lasting => Some(GateVerdict::Accept),
-        SecondOpinion::NotLasting => Some(GateVerdict::Reject),
-        SecondOpinion::Unavailable(_) => None,
-    }
-}
-
 /// Decide one write (#831). The whole rule is here and it needs no network.
 ///
 /// `local` is the LOCAL judge's score for the row, when the queue recorded one; `main` is the
@@ -4501,25 +4549,47 @@ fn main_route_settles(opinion: SecondOpinion) -> Option<GateVerdict> {
 /// * no main route at all holds too, so the local judge never rejects on its own anywhere;
 /// * `local_judge` off skips the pre-filter entirely, so `local` decides nothing and the main route
 ///   sees every row — the same rule, with the cheap arm unplugged.
-#[cfg(any(feature = "live-transport", test))]
+///
+/// The write path calls [`gate_verdict_reasoned`] because it needs the why; this thin form exists
+/// for the tests, which assert only the verdict.
+#[cfg(test)]
 fn gate_verdict(
     local: Option<f64>,
     content: &str,
     main: Option<&dyn Fn(&str) -> SecondOpinion>,
     local_judge: GateLocalJudge,
 ) -> GateVerdict {
+    gate_verdict_reasoned(local, content, main, local_judge).0
+}
+
+/// [`gate_verdict`], also returning WHY when the main route was asked and settled nothing.
+///
+/// The reason matters because "held" is two different facts: the route considered the row and gave
+/// no usable answer, or there was no route to ask. A row line that says only "held" cannot tell
+/// them apart, and the empty-reply case — the one a reasoning model makes when the cap is too small
+/// — then reads as an ordinary hold with no trace of its cause. `None` whenever the route either
+/// was not asked or did answer; the caller prints it only on a hold.
+#[cfg(any(feature = "live-transport", test))]
+fn gate_verdict_reasoned(
+    local: Option<f64>,
+    content: &str,
+    main: Option<&dyn Fn(&str) -> SecondOpinion>,
+    local_judge: GateLocalJudge,
+) -> (GateVerdict, Option<String>) {
     // Rule 4: the cheap arm never costs a main-route call, and it is the only arm that fires
     // without one. Switched off, it fires for nothing at all.
     if local_judge.armed() && prefilter_accepts(local) {
-        return GateVerdict::Accept;
+        return (GateVerdict::Accept, None);
     }
     let Some(main) = main else {
-        return GateVerdict::Hold;
+        return (GateVerdict::Hold, None);
     };
-    match main_route_settles(main(content)) {
-        Some(verdict) => verdict,
-        // The main route was asked and did not answer — never a reject.
-        None => GateVerdict::Hold,
+    match main(content) {
+        SecondOpinion::Lasting => (GateVerdict::Accept, None),
+        SecondOpinion::NotLasting => (GateVerdict::Reject, None),
+        // The main route was asked and did not answer — never a reject, and the reason travels
+        // with the hold so the row says which failure it was.
+        SecondOpinion::Unavailable(why) => (GateVerdict::Hold, Some(why)),
     }
 }
 
@@ -4595,10 +4665,16 @@ fn settle_held_items(
             out.verdicts.push(held_verdict_text(item));
             continue;
         };
-        let verdict = gate_verdict(local, &content, main, local_judge);
+        let (verdict, why) = gate_verdict_reasoned(local, &content, main, local_judge);
         if verdict == GateVerdict::Hold {
-            // A hold IS the node's verdict standing, so the row keeps the node's own reason.
-            out.verdicts.push(held_verdict_text(item));
+            // A hold IS the node's verdict standing, so the row keeps the node's own reason — but a
+            // hold the ROUTE caused names the route's failure too, otherwise an empty reply and an
+            // unreachable backend both read as the same silent hold.
+            let mut line = held_verdict_text(item);
+            if let Some(why) = why {
+                line.push_str(&format!(" (the main route settled nothing: {why})"));
+            }
+            out.verdicts.push(line);
             continue;
         }
         let decision = match verdict {
@@ -6364,9 +6440,11 @@ mod tests {
             .held_verdicts
             .first()
             .expect("the node's verdict must be carried");
-        assert_eq!(
-            verdict.as_str(),
-            "held for review: lasting-memory uncertain (p=0.66)",
+        // The node's reason is quoted VERBATIM at the head of the line — not prefixed, not
+        // re-scored. A route-caused hold is allowed one `(...)` suffix AFTER it naming the route's
+        // own failure, so the comparison is on the prefix rather than the whole string.
+        assert!(
+            verdict.starts_with("held for review: lasting-memory uncertain (p=0.66)"),
             "the node's verdict is quoted verbatim, not prefixed/re-scored: {verdict}"
         );
         assert_eq!(
@@ -6378,6 +6456,10 @@ mod tests {
             verdict.matches("p=0.66").count(),
             1,
             "the judge's probability is not duplicated: {verdict}"
+        );
+        assert!(
+            verdict.contains("no model is configured"),
+            "the route that settled nothing names why, so the hold is not silent: {verdict}"
         );
 
         let seen = seen.lock().unwrap().clone();
@@ -7554,7 +7636,12 @@ mod tests {
             "",
         );
         assert_eq!(c.new.reason(), "held");
-        assert_eq!(c.new.note(), " (the main route did not answer)");
+        // The route's own why is carried, not just "did not answer": an empty reply and a dead
+        // backend are the same verdict but not the same failure, and the line has to say which.
+        assert_eq!(
+            c.new.note(),
+            " (the main route did not answer (the route is down))"
+        );
         // But the OLD arm still rejects it, which is the damage the change is for.
         assert_eq!(c.old.reason(), "reject");
     }
@@ -7714,6 +7801,129 @@ mod tests {
             gate_verdict(Some(0.03), "anything", Some(&down), GateLocalJudge::On),
             GateVerdict::Hold,
             "a gate that cannot ask must not destroy the row"
+        );
+    }
+
+    /// A finished turn carrying `reasoning` first and then `answer`, the way a reasoning model
+    /// streams: the scratchpad arrives, the answer may or may not follow inside the cap.
+    fn turn_after_reasoning(
+        reasoning: &str,
+        answer: &str,
+        stop: jack_provider::StopReason,
+    ) -> jack_provider::AssistantTurn {
+        use jack_provider::{ContentBlock, Event, StopReason, TurnAssembler};
+        let mut asm = TurnAssembler::new();
+        for event in [
+            Event::ThinkingDelta {
+                text: reasoning.to_string(),
+            },
+            Event::TextDelta {
+                text: answer.to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ] {
+            asm.push(&event);
+        }
+        let mut turn = asm.finish();
+        turn.stop_reason = Some(stop);
+        debug_assert!(turn
+            .blocks
+            .iter()
+            .all(|b| matches!(b, ContentBlock::Text { .. })));
+        turn
+    }
+
+    /// #831 finding: the answer is read AFTER the reasoning, never instead of it.
+    ///
+    /// The measured failure was a 64-token cap on a reasoning model: the scratchpad ate the budget,
+    /// no letter followed, and the gate read the silence as a plain hold — every row stayed held and
+    /// nothing in the output said why. Both halves are pinned here: the letter still wins when it
+    /// arrives after the reasoning, and a reply that only reasoned is NAMED, with the reasoning size
+    /// and the stop reason that prove it, rather than reported as a bare "no letter".
+    #[test]
+    fn a_reasoning_reply_is_read_after_the_scratchpad_and_named_when_it_has_no_letter() {
+        // The scratchpad names both letters, so a naive read would see the `Y` in "yes it is
+        // lasting" and a naive fold-in of thinking would keep it even when the answer is `N`.
+        let reasoning = "Let me weigh this: is it lasting? Yes or No...";
+        let answered = turn_after_reasoning(reasoning, "N", jack_provider::StopReason::EndTurn);
+        assert!(
+            matches!(opinion_from_turn(&answered), SecondOpinion::NotLasting),
+            "the ANSWER's letter must win over the letters inside the reasoning"
+        );
+        let accepted = turn_after_reasoning(reasoning, "Y", jack_provider::StopReason::EndTurn);
+        assert!(matches!(
+            opinion_from_turn(&accepted),
+            SecondOpinion::Lasting
+        ));
+
+        // The measured failure: the cap landed INSIDE the reasoning, so there is no answer at all.
+        let starved = turn_after_reasoning(reasoning, "", jack_provider::StopReason::MaxTokens);
+        let SecondOpinion::Unavailable(why) = opinion_from_turn(&starved) else {
+            panic!("a starved reply must not read as a verdict");
+        };
+        assert!(
+            why.contains("nothing at all"),
+            "the empty reply is named: {why}"
+        );
+        assert!(
+            why.contains(&format!("{} character(s)", reasoning.chars().count())),
+            "the reasoning size is the evidence: {why}"
+        );
+        assert!(
+            why.contains("MaxTokens"),
+            "the stop reason is the evidence: {why}"
+        );
+        assert!(
+            why.contains(&GATE_OPINION_MAX_TOKENS.to_string()),
+            "the cap that was hit is named so the raise is obvious: {why}"
+        );
+        // And the cap really is above the one that failed.
+        const {
+            assert!(
+                GATE_OPINION_MAX_TOKENS >= 512,
+                "the 64-token cap that starved this arm must not come back"
+            )
+        };
+    }
+
+    /// A route that answers neither letter yet DID answer says so, and is not confused with the
+    /// empty case — the two reasons differ.
+    ///
+    /// The sample must avoid `y` and `n` entirely: [`first_letter`] scans for the first of the two
+    /// anywhere in the reply, so "maybe so" would be read as a `Y` (see the letter test above).
+    #[test]
+    fn a_nonempty_reply_with_no_letter_is_not_the_empty_case() {
+        let chatter = turn_after_reasoning(
+            "thinking",
+            "sure, quite so",
+            jack_provider::StopReason::EndTurn,
+        );
+        let SecondOpinion::Unavailable(why) = opinion_from_turn(&chatter) else {
+            panic!("chatter is not a verdict");
+        };
+        assert!(why.contains("no Y/N letter"), "{why}");
+        assert!(!why.contains("nothing at all"), "{why}");
+    }
+
+    /// The gate carries the route's why onto the held row, so the row line distinguishes an empty
+    /// reply from a dead backend — the two are the same VERDICT and different FAILURES.
+    #[test]
+    fn a_hold_caused_by_the_route_says_which_route_failure_it_was() {
+        let empty =
+            |_: &str| SecondOpinion::Unavailable("it answered nothing at all (starved)".into());
+        assert_eq!(
+            gate_verdict_reasoned(Some(0.03), "row", Some(&empty), GateLocalJudge::On),
+            (
+                GateVerdict::Hold,
+                Some("it answered nothing at all (starved)".to_string())
+            )
+        );
+        // No route in the build is a different thing, and carries no route reason.
+        assert_eq!(
+            gate_verdict_reasoned(Some(0.03), "row", None, GateLocalJudge::On),
+            (GateVerdict::Hold, None)
         );
     }
 

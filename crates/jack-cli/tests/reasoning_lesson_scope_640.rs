@@ -117,12 +117,9 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
-            let n = served;
-            served += 1;
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
@@ -461,5 +458,20 @@ fn a_named_dir_does_not_arm_the_agent_on_its_own() {
         0,
         "the store can be told where to read without the reasoning switch being on. \
          stderr: {stderr}"
+    );
+}
+
+/// THE COLD START: arming the agent with no seed anywhere consults nothing.
+///
+/// This is the arm that makes the mounted positive test evidence rather than coincidence — with the
+/// switch ON and an empty store, zero decision requests prove the one above was caused by the seed
+/// and not by the switch alone.
+#[test]
+fn an_armed_run_with_no_seed_consults_nothing() {
+    let (rows, stderr) = drive("cold", Some("1"), Seed::None);
+    assert_eq!(
+        decision_requests(&rows),
+        0,
+        "the agent was armed but no lessons exist, so no decision call may be spent. stderr: {stderr}"
     );
 }

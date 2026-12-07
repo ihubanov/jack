@@ -193,8 +193,11 @@ fn a_sigtermed_held_session_writes_its_frames_and_terminal_result_to_a_file() {
     }
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
     }
+    // `wait()` on EVERY path, so the handle is never left a zombie (clippy::zombie_processes). A
+    // child `try_wait` already reaped answers from the cached status, so this costs nothing in the
+    // ordinary case and is the reaping call itself on the wedge path.
+    let status = status.or_else(|| child.wait().ok());
     drop(stdin);
 
     let seen = frames(&log);

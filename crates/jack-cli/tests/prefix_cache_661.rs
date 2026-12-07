@@ -782,8 +782,8 @@ fn consecutive_requests_report_their_reusable_prefix() {
     // The byte table: total, longest common prefix, share, and the block the divergence lands in.
     println!("\n--- bytes (JSON body as sent) ---\n");
     println!(
-        "{:<6} {:>10} {:>10} {:>10} {:>8}  {}",
-        "pair", "prev B", "next B", "prefix B", "% prev", "first difference in"
+        "{:<6} {:>10} {:>10} {:>10} {:>8}  first difference in",
+        "pair", "prev B", "next B", "prefix B", "% prev"
     );
     let mut violations: Vec<String> = Vec::new();
     for (step, pair) in bodies.windows(2).enumerate() {

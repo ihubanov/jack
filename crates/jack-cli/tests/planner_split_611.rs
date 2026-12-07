@@ -156,33 +156,22 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 /// Every later request is answered by `later`: a planner request gets a plan, everything else gets
 /// plain text — so the lead cannot loop forever on tool calls, and a planner that IS called returns
 /// something a later request can be checked for.
-fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
-    serve_with_planner_reply(first, sse_text(PLAN_TEXT))
-}
-
-/// The same gateway, but with the planner's reply chosen by the caller.
 ///
-/// #655's decompose path pins a JSON schema, so a planner that honours it answers with NODES rather
-/// than a paragraph. Without this the only shape ever proven to reach a later request is the prose
-/// one, and the decompose path's whole claim — that a decomposition still steers the turn — would go
-/// unwitnessed.
-fn serve_with_planner_reply(
-    first: String,
-    planner_reply: String,
-) -> (String, Arc<Mutex<Vec<String>>>) {
+/// The planner's reply is chosen by the caller. #655's decompose path pins a JSON schema, so a
+/// planner that honours it answers with NODES rather than a paragraph. Without that the only shape
+/// ever proven to reach a later request is the prose one, and the decompose path's whole claim —
+/// that a decomposition still steers the turn — would go unwitnessed.
+fn serve(first: String, planner_reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
             let first = first.clone();
             let planner_reply = planner_reply.clone();
-            let n = served;
-            served += 1;
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
@@ -280,7 +269,7 @@ fn drive_with_planner_reply(
     planner_reply: String,
 ) -> (Vec<String>, PathBuf) {
     let home = scratch_home(label);
-    let (base_url, bodies) = serve_with_planner_reply(todo_turn(items), planner_reply);
+    let (base_url, bodies) = serve(todo_turn(items), planner_reply);
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
         .args([

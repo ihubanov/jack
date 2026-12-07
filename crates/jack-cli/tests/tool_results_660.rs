@@ -86,12 +86,9 @@ fn serve(first: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     std::thread::spawn(move || {
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let first = first.clone();
-            let n = served;
-            served += 1;
             std::thread::spawn(move || {
                 let _ = read_full_request(&mut sock);
                 let reply = if n == 0 { first.as_str() } else { DONE };
@@ -206,7 +203,7 @@ fn a_failing_and_a_succeeding_call_both_carry_their_result() {
     );
 
     let by_id = |id: &str| -> &serde_json::Value {
-        *results
+        results
             .iter()
             .find(|f| str_field(f, "tool_use_id") == id)
             .unwrap_or_else(|| panic!("no result frame joined to `{id}`:\n{stdout}"))

@@ -3042,7 +3042,7 @@ mod tests {
         let seam = jack_core::hooks::open_session_seam(
             &home,
             &cwd,
-            &[plugin.clone()],
+            std::slice::from_ref(&plugin),
             "session-585",
             None,
             None,

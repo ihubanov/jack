@@ -167,7 +167,7 @@ fn live_scratch_path(body: &str) -> Option<String> {
     let start = body.find(MARK_PATH)? + MARK_PATH.len() - 1;
     let rest = &body[start..];
     let end = rest
-        .find(|c| c == '"' || c == '\\' || c == ' ' || c == '\n')
+        .find(['"', '\\', ' ', '\n'])
         .unwrap_or(rest.len());
     Some(rest[..end].to_string())
 }

@@ -370,14 +370,12 @@ fn serve_seq(bodies: Vec<String>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     std::thread::spawn(move || {
-        let mut n = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             // Drain the WHOLE request before answering (#244): a close with unread bytes sends an
             // RST that aborts the client's body read ("error decoding response body").
             let _ = read_full_request(&mut sock);
             let body = bodies[n.min(bodies.len() - 1)].clone();
-            n += 1;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -667,8 +665,7 @@ fn serve_streaming_tool_turn(command: &str, parts: [String; 3]) -> String {
     let addr = listener.local_addr().expect("streaming gateway addr");
     let command = command.to_string();
     std::thread::spawn(move || {
-        let mut n = 0u32;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             // Drain the whole request (#244) before streaming the response.
             let _ = read_full_request(&mut sock);
@@ -712,7 +709,6 @@ fn serve_streaming_tool_turn(command: &str, parts: [String; 3]) -> String {
                 let _ = sock.write_all(tail.as_bytes());
                 let _ = sock.flush();
             }
-            n += 1;
         }
     });
     format!("http://{addr}")
@@ -6781,7 +6777,7 @@ fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
                 Some(route) => {
                     let replies = &script.children[route].1;
                     let index = {
-                        let mut n = child_i.entry(model.clone()).or_insert(0);
+                        let n = child_i.entry(model.clone()).or_insert(0);
                         let seen = *n;
                         *n += 1;
                         seen
@@ -8735,7 +8731,7 @@ fn accept_303_s2b_session_start_shadow_shape() {
     // legitimately leave one, so this asserts completion, never "a tmp can never exist".
     assert_eq!(
         shadow_dirents(&home),
-        [final_name.clone()],
+        std::slice::from_ref(&final_name),
         "the store holds more than the one final record — a stranded `active-<key>.json.tmp` after \
          a completed write, or a duplicate: {:?}",
         shadow_dirents(&home)
@@ -9538,7 +9534,7 @@ fn gate69_ctrl_o_expands_everything_once() {
             s.composer_row_index().is_some()
                 && !g.contains("^O to close")
                 && g.contains("thought")
-                && !g.contains(&a)
+                && !g.contains(a)
         }),
         "a second Ctrl+O did not re-collapse everything (#358):\n{}",
         sess.grid_text()
@@ -10206,8 +10202,7 @@ fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>)
     let cap = Arc::clone(&captured);
     let command = command.to_string();
     std::thread::spawn(move || {
-        let mut n = 0u32;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let raw = read_full_request(&mut sock);
             cap.lock()
@@ -10229,7 +10224,6 @@ fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>)
             );
             let _ = sock.write_all(response.as_bytes());
             let _ = sock.flush();
-            n += 1;
         }
     });
     (format!("http://{addr}"), captured)
@@ -11903,13 +11897,11 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
     std::thread::spawn(move || {
-        let mut n = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let request = read_full_request(&mut sock);
             recorder.lock().unwrap().push(request);
             let body = bodies[n.min(bodies.len() - 1)].clone();
-            n += 1;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -13627,9 +13619,12 @@ fn plugin_root_with_command(tag: &str, plugin: &str, stem: &str, body: &str) -> 
     root
 }
 
+/// Everything a mock gateway captured, shared with the test that reads it.
+type BodyLog = Arc<Mutex<Vec<u8>>>;
+
 /// As [`serve_capturing`], but also COUNTS connections — so a gate can assert a submission
 /// produced **no provider request at all** (#213's property, re-asserted for #535).
-fn serve_capturing_counted(reply: &str) -> (String, Arc<Mutex<Vec<u8>>>, Arc<Mutex<u32>>) {
+fn serve_capturing_counted(reply: &str) -> (String, BodyLog, Arc<Mutex<u32>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -17643,9 +17638,9 @@ fn gate136_the_display_clock_shows_local_time_unless_utc_is_asked_for() {
 /// The art's half-block fill. `░` (U+2591) is deliberately EXCLUDED: the one-row compact mark
 /// (` ░ jack ░`) is drawn from `░` alone, so a class containing it would match the fallback and make
 /// "the art was not drawn" untestable.
-/// #809: the `irc` art is the braille `jack` wordmark, so "this row carries art" is a braille cell
-/// — the block/quadrant ramp this used to name belongs to the retired 28-row brush picture.
-const BANNER_RAMP: &str = "\u{2800}-\u{28ff}";
+/// #809: the `irc` art is the braille `jack` wordmark, so "a row carries art" is a braille cell —
+/// the block/quadrant ramp a constant used to name belongs to the retired 28-row brush picture.
+/// The `ink` closure below carries that test where the grid is read.
 /// #809: the art's every row is inked (no blank spacer rows), so the picture is exactly this tall.
 const WORDMARK_ROWS: usize = 4;
 
@@ -17736,7 +17731,7 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
         ROWS,
     );
     assert!(
-        narrow.wait_until(|s| s.grid_text().lines().any(|l| ink(l))),
+        narrow.wait_until(|s| s.grid_text().lines().any(ink)),
         "the narrow irc splash drew no mark at all:\n{}",
         narrow.grid_text()
     );
@@ -17781,7 +17776,7 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
     );
     let tiny_grid = tiny.grid_text();
     assert!(
-        !tiny_grid.lines().any(|l| ink(l)),
+        !tiny_grid.lines().any(ink),
         "the art was still drawn in a frame below IRC_ART_MIN_WIDTH:\n{tiny_grid}"
     );
     tiny.quit();
@@ -17809,7 +17804,7 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
     );
     let short_grid = short.grid_text();
     assert!(
-        !short_grid.lines().any(|l| ink(l)),
+        !short_grid.lines().any(ink),
         "the art was still drawn in a frame too short to hold it:\n{short_grid}"
     );
     short.quit();
@@ -19340,7 +19335,7 @@ fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
         "the watch's tail does not show the poller's output (#772 §2):\n{}",
         sess.grid_text()
     );
-    witness(&format!("772-open: kinds=agent,shell,monitor"));
+    witness("772-open: kinds=agent,shell,monitor");
     sess.quit();
 }
 
