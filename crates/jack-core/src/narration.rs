@@ -685,7 +685,7 @@ pub fn register_live_stats(counters: std::sync::Arc<ConsentCounters>) {
 /// It carries the action and the REASON as separate fields so either can be counted alone: a run of
 /// `action=suppressed reason=classifier-failed` is an outage, while the same action on
 /// `reason=phrase` is the fix working.
-pub fn log_decision(round: u32, open_objectives: u32, intent: ForwardIntent) {
+pub fn log_decision(round: u32, open_objectives: usize, intent: ForwardIntent) {
     let action = match intent.decision {
         Decision::End => "suppressed",
         Decision::Continue => "continue",
@@ -696,7 +696,6 @@ pub fn log_decision(round: u32, open_objectives: u32, intent: ForwardIntent) {
         intent.signal.as_str()
     ));
 }
-
 
 /// The switch that arms [`decide_interactive`], following the house shape of the neighbouring
 /// gates (`JACK_VERIFY_GATE`): **default ON** — this is a fix, not an experiment — with any falsy
@@ -969,5 +968,220 @@ mod tests {
         // as a token, so a word merely containing it does not trip the list.
         assert!(is_conversational_reply("cool"));
         assert!(!is_conversational_reply("fixed"));
+    }
+
+    // ---- #863: a conditional offer is a valid stop -------------------------------------------------
+
+    /// A judge that answers a fixed score, or nothing at all (the outage).
+    struct FakeJudge(Option<f64>);
+
+    impl jack_dynmem::JudgeTransport for FakeJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            let id = checks.keys().next()?.clone();
+            self.0
+                .map(|score| std::collections::BTreeMap::from([(id, score)]))
+        }
+    }
+
+    /// `Option<&FakeJudge>` does not coerce to `Option<&dyn JudgeTransport>`, so name the seam.
+    fn dyn_judge(j: &FakeJudge) -> &dyn jack_dynmem::JudgeTransport {
+        j
+    }
+
+    #[test]
+    fn every_conditional_offer_form_is_an_ask() {
+        // The forms #863 names, each in the position it actually occurs: end of the final paragraph.
+        // None carries a `?`, which is why every test that existed before this one missed them.
+        for text in [
+            "Two things want attention. Say the word and I'll dig into the failure causes.",
+            "That is the cause. If you want, I can take the worker count the other way.",
+            "The queue is drained. Shall I run the fleet against the new build.",
+            "The build is up. Want me to run the wider suite against it.",
+            "The rollup is regenerated. Let me know and I'll push it.",
+            "Two paths here. Your call on which one we take.",
+            "The trace is attached. Just say go and I'll start the bisect.",
+            "Ready when you are. On your go I'll drop the old rows.",
+            "The diff is written. Waiting on your approval to merge.",
+            "Nothing else moved. Your green light and it ships.",
+        ] {
+            assert!(asks_the_user(text), "must read as an ask: {text}");
+        }
+    }
+
+    #[test]
+    fn an_announcement_with_no_tool_call_is_still_nudged() {
+        // The other direction: the defect #767 exists for must not be collateral damage.
+        for text in [
+            "I'll now run the test suite.",
+            "Next I'll check the fleet.",
+            "Let me start with the parser.",
+            "Now I'll read the config and the tests.",
+        ] {
+            assert!(!asks_the_user(text), "must NOT read as an ask: {text}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_reply_announced_step_plus_a_question_is_not_nudged() {
+        // The observed shape: a status report, an announced step, and the offer as the LATER clause
+        // of the SAME sentence. The offer wins — the user is the next actor.
+        let text = "Two things want attention: the runner is thrashing and a retry doubled the \
+                    cost. Say the word and I'll dig into the failure causes and see whether a \
+                    worker count change gets the speed back.";
+        assert!(asks_the_user(text));
+        assert_eq!(decide_interactive(text, true), Decision::End);
+    }
+
+    #[test]
+    fn the_scan_covers_the_final_paragraph_not_just_its_last_sentence() {
+        // The offer sits in the first sentence of the final paragraph, so a `last_sentence` scan
+        // would miss it. The paragraph before is settled and must not decide on its own.
+        let text =
+            "Done with the first pass.\n\nThe runner is thrashing. Say the word and I'll dig in.";
+        assert!(asks_the_user(text));
+        // A question two paragraphs back does NOT make the final announcement an ask.
+        let text = "Should I have used the other runner? Anyway.\n\nNext I'll read the parser.";
+        assert!(!asks_the_user(text));
+    }
+
+    #[test]
+    fn the_nudge_text_never_says_do_it_now_when_the_reply_asks_something() {
+        // #863 item 3. A reply carrying a question anywhere gets the consent-aware variant.
+        assert_eq!(
+            nudge_text("Say the word and I'll dig in. Already read the config."),
+            FORWARD_INTENT_CONTINUE_ASKED
+        );
+        assert_eq!(nudge_text("Shall I run it."), FORWARD_INTENT_CONTINUE_ASKED);
+        assert_eq!(
+            nudge_text("I'll now run the tests."),
+            FORWARD_INTENT_CONTINUE
+        );
+        // The old text is the one the model obeyed when it skipped consent, so it must not be the
+        // one chosen for an ask.
+        assert!(FORWARD_INTENT_CONTINUE.contains("do it now"));
+        assert!(!FORWARD_INTENT_CONTINUE_ASKED.contains("do it now"));
+        assert!(FORWARD_INTENT_CONTINUE_ASKED.contains("wait for it"));
+    }
+
+    #[tokio::test]
+    async fn the_phrase_fast_path_spends_no_model_call() {
+        // An offer the list knows is answered without asking Hunch, even with a judge armed that
+        // would say otherwise.
+        let judge = FakeJudge(Some(0.0));
+        let signal = classify_consent(
+            "Ready. Say the word and I'll start.",
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(signal, ConsentSignal::Phrase);
+        assert!(signal.stops());
+    }
+
+    #[tokio::test]
+    async fn a_committed_judge_answer_above_the_bar_stops_the_turn() {
+        let judge = FakeJudge(Some(0.95));
+        let signal = classify_consent(
+            "The runner is thrashing and the cost doubled.",
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(signal, ConsentSignal::Classifier);
+        assert!(signal.stops());
+        assert_eq!(
+            decide_interactive_asked("The runner is thrashing.", true, Some(dyn_judge(&judge)))
+                .await
+                .decision,
+            Decision::End
+        );
+    }
+
+    #[tokio::test]
+    async fn a_committed_judge_answer_below_the_bar_nudges() {
+        let judge = FakeJudge(Some(0.1));
+        let text = "I'll now run the test suite.";
+        let intent = decide_interactive_asked(text, true, Some(dyn_judge(&judge))).await;
+        assert_eq!(intent.signal, ConsentSignal::None);
+        assert_eq!(intent.decision, Decision::Continue);
+    }
+
+    #[tokio::test]
+    async fn every_doubt_lands_on_a_stop() {
+        // #863 item 2: a wrong nudge acts without consent; a missed one costs a message. So each
+        // doubt below must STOP.
+        let text = "The runner is thrashing and the cost doubled.";
+        // No transport armed at all.
+        assert_eq!(
+            classify_consent(text, None).await,
+            ConsentSignal::ClassifierFailed
+        );
+        // Armed and unreachable.
+        assert_eq!(
+            classify_consent(text, Some(dyn_judge(&FakeJudge(None)))).await,
+            ConsentSignal::ClassifierFailed
+        );
+        // Armed and unsure: a score strictly inside the band (`is_unsure` is exclusive on both
+        // edges, so `UNSURE_LOW` itself would already be a committed "no").
+        let unsure = (jack_dynmem::UNSURE_LOW + jack_dynmem::UNSURE_HIGH) / 2.0;
+        assert!(
+            jack_dynmem::is_unsure(unsure),
+            "fixture must be in the band"
+        );
+        assert_eq!(
+            classify_consent(text, Some(dyn_judge(&FakeJudge(Some(unsure))))).await,
+            ConsentSignal::LowConfidence
+        );
+        // And each of those really ends the turn.
+        for judge in [
+            None,
+            Some(dyn_judge(&FakeJudge(None))),
+            Some(dyn_judge(&FakeJudge(Some(unsure)))),
+        ] {
+            let intent = decide_interactive_asked(text, true, judge).await;
+            assert_eq!(intent.decision, Decision::End, "doubt must stop");
+            assert!(intent.signal.stops());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stated_completion_stops_before_the_classifier_is_spent() {
+        // The completion veto is decided by the text alone, so even an armed judge that would say
+        // "not an ask" does not turn a finished task into a continuation.
+        let judge = FakeJudge(Some(0.0));
+        let intent = decide_interactive_asked(
+            "The task is complete. I'll summarize what changed.",
+            true,
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(intent.decision, Decision::End);
+        // No open objective ends it too, with no call.
+        assert_eq!(
+            decide_interactive_asked("I'll run the tests.", false, Some(dyn_judge(&judge)))
+                .await
+                .decision,
+            Decision::End
+        );
+    }
+
+    #[test]
+    fn the_counters_count_both_sides() {
+        let counters = ConsentCounters::default();
+        assert!(!counters.snapshot().decided_anything());
+        counters.note(Decision::End);
+        counters.note(Decision::End);
+        counters.note(Decision::Continue);
+        let stats = counters.snapshot();
+        assert_eq!((stats.suppressed, stats.continued), (2, 1));
+        assert!(stats.decided_anything());
+        assert_eq!(
+            stats.debug_line(),
+            "forward-intent suppressed=2 continued=1"
+        );
     }
 }

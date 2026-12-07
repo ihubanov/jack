@@ -4003,7 +4003,10 @@ impl Agent {
     /// transport as an outage and stops, which is the issue's doubt rule. Armed with the session's
     /// own transport on the interactive lane; a headless run never reaches the arm.
     #[must_use]
-    pub fn with_consent_judge(mut self, judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>) -> Self {
+    pub fn with_consent_judge(
+        mut self,
+        judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    ) -> Self {
         self.consent_judge = judge;
         self
     }
