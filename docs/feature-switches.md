@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-203 switches.
+205 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -49,6 +49,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_OBSERVE` | #696 | off | The one switch that arms output observation for long Bash calls (#696). | #696 | experimental |
 | `JACK_BASH_SCRIPT` | #680 | unset | #680: the environment variable that carries a command's script text into its shell. | none | run-ending or operator-only (never default) |
+| `JACK_BASH_SHIM_PATH` | #827 | unset | #827: the shell-startup-proof copy of the local-build shim directory. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_TMPDIR` | #709 | unset | #709: the shell-startup-proof copy of the scratch dir. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_COMMIT` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_DATE` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
@@ -210,6 +211,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_STAGNATION` | #611 | off | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | experimental |
 | `JACK_STALL_SECS` | #306 | 300 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
 | `JACK_STALL_TERMINATE` | #680 | unset | The operator's switch for the terminating stall arm. | none | run-ending or operator-only (never default) |
+| `JACK_SYSTEM_PLACEMENT` | #826 | system | The env name for the system-prompt placement (#826): JACK_SYSTEM_PLACEMENT, one of system (the default) or user. | none | experimental |
 | `JACK_TAKEOVER_AGENTIC` | #793 | off | Jack's knob for this verb (JACK_TAKEOVER_AGENTIC), default off. | none | experimental |
 | `JACK_TEAM_XPROC_COUNT` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
 | `JACK_TEAM_XPROC_ROOT` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
@@ -261,7 +263,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_CWD_SNAPSHOT` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 
-### Experimental with no evidence yet (66) — each needs ONE measurement
+### Experimental with no evidence yet (67) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -323,6 +325,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_SESSION_SETUP_OVERLAP` | time to first request, overlapped vs serial |
 | `JACK_SHIPPED` | map rows describing shipped behaviour, spot-checked |
 | `JACK_STAGNATION` | turns that looped undetected, arms split on the switch |
+| `JACK_SYSTEM_PLACEMENT` | (measurement not yet named) |
 | `JACK_TAKEOVER_AGENTIC` | takeovers completed vs abandoned |
 | `JACK_TOOL_DESC_CAP` | prompt bytes saved against tool-selection errors |
 | `JACK_TRANSCRIPT_DENSE` | recall hit rate, dense vs sparse transcript |
@@ -347,7 +350,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (129)
+### Deliberately never default-on (130)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -362,6 +365,7 @@ the operator supplies the value.
 | `JACK_BACKGROUND_WAIT_SECS` | a numeric wait |
 | `JACK_BASE_URL` | value knob: unset means no override |
 | `JACK_BASH_SCRIPT` | carries a command's own script text |
+| `JACK_BASH_SHIM_PATH` | carries the shell shim dir into a child shell |
 | `JACK_BASH_TMPDIR` | carries the scratch dir into a child shell |
 | `JACK_BUILD_COMMIT` | baked at build time |
 | `JACK_BUILD_DATE` | baked at build time |

@@ -10,6 +10,7 @@ JACK_BACKGROUND_WAIT_SECS	never	unset	none		a numeric wait
 JACK_BASE_URL	never	unset	none		value knob: unset means no override
 JACK_BASH_OBSERVE	experimental	off	#696		
 JACK_BASH_SCRIPT	never	unset	none		carries a command's own script text
+JACK_BASH_SHIM_PATH	never	unset	none		carries the shell shim dir into a child shell
 JACK_BASH_TMPDIR	never	unset	none		carries the scratch dir into a child shell
 JACK_BUILD_COMMIT	never	unset	none		baked at build time
 JACK_BUILD_DATE	never	unset	none		baked at build time
@@ -171,6 +172,7 @@ JACK_SSH_ALLOW_HOSTS	never	unset	none		operator supplies allowed hosts
 JACK_STAGNATION	experimental	off	none	turns that looped undetected, arms split on the switch	
 JACK_STALL_SECS	never	300	none		a numeric limit
 JACK_STALL_TERMINATE	never	unset	none		ends a run by design; unset stays off until it is A/B'd
+JACK_SYSTEM_PLACEMENT	experimental	system	none		wins on a backend that sends a different body per request
 JACK_TAKEOVER_AGENTIC	experimental	off	none	takeovers completed vs abandoned	
 JACK_TEAM_XPROC_COUNT	never	unset	none		carried into a spawned xproc child
 JACK_TEAM_XPROC_ROOT	never	unset	none		carried into a spawned xproc child
