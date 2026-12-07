@@ -5163,6 +5163,22 @@ pub async fn run_interactive(
                             detail,
                         })
                         .await;
+                        // #851: a fired LOOP holds an overlap mark for exactly this window — from
+                        // the fire until the turn it caused ends. Without this clear the mark could
+                        // only ever lift by staleness, so a healthy loop would stall a full
+                        // interval plus the settle window between every iteration. The ids come
+                        // off the frame in the prompt, which is the only row a fired turn could
+                        // have been given; an ordinary turn carries none and costs one scan.
+                        for id in jack_tools::schedule_store::ids_in_fired_text(&text) {
+                            if let Err(err) = jack_tools::schedule_store::clear_running(
+                                &config_home,
+                                &id,
+                                jack_tools::schedule_store::now_ms(),
+                                None,
+                            ) {
+                                crate::notice_sink::emit(&format!("error: schedule: {err}"));
+                            }
+                        }
                         // #686: an empty final reply is NEVER a silent end on this surface. The `-p`
                         // driver prints `EmptyTurn::reason` on stderr, but the TUI draws no stderr,
                         // so a turn that ended with zero content blocks and no tool call used to
