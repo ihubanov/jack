@@ -306,7 +306,7 @@ fn run_arm(label: &str, think: Option<&str>, language: Option<&str>, session: &s
     // NOT inside the scratch home. A unix socket path is capped at `SUN_LEN` (108 bytes), and the
     // per-arm home is `$TMPDIR/jack-680-lb-<label>-<pid>-<seq>-<nanos>` — already near the cap, so
     // the longest label overran it and the child died before its first request with
-    // `peer inbox: path must be shorter than SUN_LEN` (measured on jetson-agx-orin: `positive` fit by
+    // `peer inbox: path must be shorter than SUN_LEN` (measured on an arm64 CI host: `positive` fit by
     // two bytes, `switch-off` did not). That is a test-harness failure, not a product one, and it
     // read as a behavioural difference between arms. Built straight from `$TMPDIR` instead.
     let socket = std::env::temp_dir().join(format!("j680lb-{}-{label}.sock", std::process::id()));
@@ -429,7 +429,7 @@ fn report(label: &str, ran: &Ran) {
 ///
 /// This is the arm that is RED before the fix. With the directive opaque to the classifier the
 /// continuation carried two blocks, answered `true`, and `adaptive` disabled ZERO rounds in six
-/// requests on jetson-agx-orin at `0ed5cb571` — the lever was inert in every language-configured
+/// requests on an arm64 CI host at `0ed5cb571` — the lever was inert in every language-configured
 /// session, which is the ordinary case.
 #[test]
 fn adaptive_turns_thinking_off_on_the_continuation_through_the_shipped_binary() {

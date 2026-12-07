@@ -760,7 +760,7 @@ mod tests {
     }
     /// #680: the shape that made the lever INERT, pinned as a unit test.
     ///
-    /// Measured on jetson-agx-orin at `0ed5cb571`: with a response language configured, every
+    /// Measured on an arm64 CI host at `0ed5cb571`: with a response language configured, every
     /// continuation request carried the tool result PLUS the #615 `<response-language>` directive,
     /// so the old two-block shape test answered ON and `adaptive` disabled **0** rounds in 6
     /// requests. The directive must be transparent — it says how to answer, not what to weigh.

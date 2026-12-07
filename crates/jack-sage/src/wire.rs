@@ -111,10 +111,13 @@ pub const NON_SEMANTIC_EMBEDDING_SPACE: &str = "hash";
 /// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
 /// `docs/provenance/core/140-sage-kanban-wiring.md`).
 pub const TASKS_PATH: &str = "/v1/memory/tasks";
-/// The observed `provider` field sent on recall (and submit).
+/// The `provider` value the SAGE node expects on recall (and submit). Kept verbatim: it is an
+/// identifier of the node's own protocol, not of this product, so renaming it would break
+/// interop with a node already running (#242 ruling 2 — the value stays, the name is ours).
 pub const OBSERVED_PROVIDER: &str = "beast-sage";
-/// The domain the captured agent's own writes carried (submit requires a non-empty domain;
-/// recall with `domain_tag: ""` searches across domains).
+/// The agent domain the node's own writes carry (submit requires a non-empty domain; recall
+/// with `domain_tag: ""` searches across domains). Protocol value of the node, kept verbatim
+/// for the same reason as [`OBSERVED_PROVIDER`].
 pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";
 
 /// The `facts` leaf appended to the base knowledge domain (#436 S3).

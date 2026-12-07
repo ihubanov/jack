@@ -1475,8 +1475,9 @@ fn node_operator_key_path(home: &Path) -> PathBuf {
     home.join("agent.key")
 }
 
-/// The first-party companion's home domain in the genesis-only bootstrap (#335). The node grants
-/// only this ONE domain; others need a Root-signed grant.
+/// The companion agent's home domain in the genesis-only bootstrap (#335). The node grants only
+/// this ONE domain; others need a Root-signed grant. Wire value of the node, kept verbatim:
+/// a node already bootstrapped knows this string, so renaming it would strand that node.
 const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
 
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).

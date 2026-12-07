@@ -3804,7 +3804,7 @@ pub fn unverified_summary(items: &[Unverified]) -> String {
 
 // --- #768: ONE goal list per user task, and a budget that belongs to the task ------------------
 //
-// The measured failure (issue #768, KAIv2 `pptp-fix`): a stuck background monitor re-woke the agent
+// The measured failure (issue #768, a downstream deployment's `pptp-fix` fleet): a stuck background monitor re-woke the agent
 // every one to two minutes, and **every wake was a fresh `run`**. Two per-RUN facts therefore reset
 // on every wake —
 //

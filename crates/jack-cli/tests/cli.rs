@@ -1013,8 +1013,8 @@ fn an_unknown_kind_is_ignored_with_a_warning_on_a_launch_and_roster_741() {
 // through the filter is attributable to that kind rather than to a shared helper.
 //
 // Which kinds: `lsp/`, `bin/`, `docs/` and `modes/` are what roots on this machine actually carry
-// beyond the consumed names (`bin/` in squire, demobaza and thedotmack; `docs/` in demobaza;
-// `modes/` in thedotmack), and `.lsp.json` is the root-level LSP declaration that sits beside an
+// beyond the consumed names (`bin/` in three downstream deployments; `docs/` in two of them;
+// `modes/` in one), and `.lsp.json` is the root-level LSP declaration that sits beside an
 // `lsp/` directory. `themes/`, `monitors/` and `vendor/` are the remaining top-level names a root is
 // known to carry. None of them is read by a payload kind here, which is the point: each must be
 // named with its path and ignored with a warning (#741), and none may cost the supported agent load.

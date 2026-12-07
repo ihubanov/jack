@@ -1,6 +1,6 @@
 //! #544: spill an oversized tool result to disk, and hand the model a path plus a bounded preview.
 //!
-//! Ivo's rule: Jack never answers from silently cut-off information. A result too large to return
+//! The operator's rule: Jack never answers from silently cut-off information. A result too large to return
 //! whole is **written to disk**, and the model receives a marker naming that file and carrying a
 //! bounded preview — so a cut result can never be read as a complete one. What was measured: lanes
 //! logged post-fold tails of up to 348,552 tokens against a 50,000 cap, with one tool result alone

@@ -10,7 +10,7 @@
 #
 # One command (hosts shown literally; the built-in default is redacted for publication, #106):
 #
-#   curl -fsSL https://<gitlab-host>/dreamteam/jack/-/raw/<tag>/bootstrap.sh | \
+#   curl -fsSL https://<gitlab-host>/<group>/<project>/-/raw/<tag>/bootstrap.sh | \
 #     JACK_BASE_URL=https://<gitlab-host>/api/v4/projects/13/packages/generic/jack \
 #     sh -s -- --version <tag>
 #

@@ -379,6 +379,15 @@ mod tests {
         }
     }
 
+    /// The two hosts the guard tests use. The product ships no host names
+    /// (`DEFAULT_ALLOW_HOSTS` is empty), so every allow case is an explicit override — the same
+    /// path an operator takes through `JACK_SSH_ALLOW_HOSTS`.
+    const FIXTURE_HOSTS: [&str; 2] = ["build.example", "ci-mac.example"];
+
+    fn fixture_ssh_policy() -> SshPolicy {
+        SshPolicy::default_allowlist().with_extra_hosts(FIXTURE_HOSTS)
+    }
+
     fn stub_runtime(name: &'static str) -> (ToolRuntime, Arc<AtomicUsize>) {
         let runs = Arc::new(AtomicUsize::new(0));
         let mut set = ToolSet::new();
@@ -393,7 +402,7 @@ mod tests {
             std::env::temp_dir(),
             WorkspaceTrust::Trusted,
         )
-        .with_ssh_policy(SshPolicy::default_allowlist());
+        .with_ssh_policy(fixture_ssh_policy());
         (rt, runs)
     }
 
@@ -438,9 +447,9 @@ mod tests {
     async fn ssh_guard_allows_an_allowlisted_host() {
         let (rt, runs) = stub_runtime("Bash");
         for command in [
-            "ssh -G jetson-agx-orin",
-            "ssh -o BatchMode=yes -o ConnectTimeout=8 fdef-mac-mini true",
-            "scp /tmp/x user@jetson-agx-orin:/tmp/x",
+            "ssh -G build.example",
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 ci-mac.example true",
+            "scp /tmp/x user@build.example:/tmp/x",
         ] {
             let out = rt
                 .invoke("Bash", json!({ "command": command }), &ctx())
@@ -505,7 +514,7 @@ mod tests {
             std::env::temp_dir(),
             WorkspaceTrust::Trusted,
         )
-        .with_ssh_policy(SshPolicy::default_allowlist());
+        .with_ssh_policy(fixture_ssh_policy());
         let out = rt
             .invoke("Read", json!({"file_path": "~/.ssh/config"}), &ctx())
             .await;
@@ -531,7 +540,7 @@ mod tests {
             std::env::temp_dir(),
             WorkspaceTrust::Trusted,
         )
-        .with_ssh_policy(SshPolicy::default_allowlist());
+        .with_ssh_policy(fixture_ssh_policy());
         let out = rt
             .invoke(
                 "Grep",
