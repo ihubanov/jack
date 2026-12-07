@@ -238,6 +238,123 @@ const CARD_CMD_MAX: usize = 4;
 /// agent tree share it; anything beyond is summarised rather than squeezing the conversation.
 const ACTIVITY_MAX: u16 = 12;
 
+/// The most rows the composer may grow to before it scrolls inside itself (#836).
+///
+/// It used to be one row per physical `\n`, so text typed past the right edge simply vanished and
+/// the operator could not see what they were typing. It now soft-wraps; this cap is what stops a
+/// long draft from eating the conversation — the box scrolls to keep the caret row visible
+/// instead of growing without bound. Eight rows is the issue's own suggestion, and is a third of
+/// the 24-row frame the composer is smallest expected to run in.
+const COMPOSER_MAX_ROWS: u16 = 8;
+
+/// One display row of the soft-wrapped composer (#836).
+///
+/// `caret_at` is `Some(col)` on AT MOST one row — the row the caret sits on — where `col` is the
+/// display column the terminal cursor is parked at. Carrying the caret here, rather than
+/// recomputing it at the draw, is what keeps the drawn row and the blinking cell in agreement.
+#[derive(Debug)]
+struct ComposerRow {
+    text: String,
+    caret_at: Option<u16>,
+}
+
+/// Soft-wrap one physical composer line to `width` DISPLAY columns (#836) — word-first, with a
+/// hard break only inside a word longer than a whole row.
+///
+/// Wrapping is by display width, not char count: a CJK glyph or emoji is two cells, so counting
+/// chars would let a row overrun the box by exactly those cells and clip again — the defect this
+/// fixes. A break is taken at a space only where one falls, so short words stay whole instead of
+/// scattering one per row.
+///
+/// `caret` is the caret's column within THIS line, or `None` when the caret is on another line.
+/// It is carried onto the row it falls in, so a caret sitting at a wrap point lands on the
+/// FOLLOWING row — where the next typed char will go — rather than at the previous row's end.
+fn wrap_line(line: &str, width: u16, caret: Option<usize>) -> Vec<ComposerRow> {
+    let width = width.max(1) as usize;
+    let chars: Vec<char> = line.chars().collect();
+    // Display column of every char boundary, plus the line's own total width at the end.
+    let mut col_of: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    let mut col = 0usize;
+    for c in &chars {
+        col_of.push(col);
+        col += Span::raw(c.to_string()).width();
+    }
+    col_of.push(col);
+    // The caret as a DISPLAY column, so it compares directly with the row budget.
+    let caret = caret.map(|c| col_of[c.min(chars.len())]);
+
+    let mut rows: Vec<ComposerRow> = Vec::new();
+    let mut start = 0usize; // char index this row begins at
+    let mut used = 0usize; // display width of this row so far
+    let mut break_at: Option<usize> = None; // last space in this row
+    let mut row_caret: Option<u16> = None;
+    // Once the caret has been placed on a row it must not be placed again, or the trailing
+    // row would carry a second mark and the cursor lookup would find the wrong one.
+    let mut caret_placed = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let w = col_of[i + 1] - col_of[i];
+        if used + w > width && used > 0 {
+            // This row is full. Break at the last space if the row has one, else inside the word.
+            let at = break_at.filter(|b| *b > start).unwrap_or(i);
+            if let Some(c) = caret {
+                if !caret_placed && c < col_of[at] {
+                    row_caret = Some(c.saturating_sub(col_of[start]) as u16);
+                    caret_placed = true;
+                }
+            }
+            rows.push(ComposerRow {
+                text: chars[start..at].iter().collect(),
+                caret_at: row_caret.take(),
+            });
+            // A break at a space drops it; a hard break keeps the char for the next row.
+            start = if chars[at] == ' ' { at + 1 } else { at };
+            used = 0;
+            break_at = None;
+            i = start;
+            continue;
+        }
+        if chars[i] == ' ' {
+            break_at = Some(i);
+        }
+        used += w;
+        i += 1;
+    }
+    if let Some(c) = caret {
+        // A caret at or past this last row's end clamps onto the row rather than vanishing.
+        if !caret_placed {
+            row_caret = Some(c.saturating_sub(col_of[start]) as u16);
+        }
+    }
+    rows.push(ComposerRow {
+        text: chars[start..].iter().collect(),
+        caret_at: row_caret,
+    });
+    rows
+}
+
+/// Every display row of the composer at `width` (#836) — each physical `\n` line wrapped, in
+/// order, with the caret carried onto the row it falls in. Always at least one row, so an empty
+/// composer still has a row to park the cursor on.
+///
+/// `caret` is a CHAR index, as everywhere in the composer; it is resolved to a (line, column) so
+/// only the row it truly lands in is marked.
+fn composer_rows(text: &str, width: u16, caret: usize) -> Vec<ComposerRow> {
+    let (caret_line, caret_col) = caret_line_col(text, caret);
+    let mut rows: Vec<ComposerRow> = Vec::new();
+    for (i, line) in text.split('\n').enumerate() {
+        let on_this = (i == caret_line).then_some(caret_col);
+        rows.extend(wrap_line(line, width, on_this));
+    }
+    if rows.is_empty() {
+        rows.push(ComposerRow {
+            text: String::new(),
+            caret_at: Some(0),
+        });
+    }
+    rows
+}
+
 /// The fixed-height tail of a running card (#319): the last [`CARD_TAIL`] *display* rows of the
 /// output, each folded to `inner` columns so the pane's right edge never cuts a line it could
 /// have wrapped. The work is bounded whatever the output size — only the last [`CARD_TAIL`]
@@ -1885,6 +2002,20 @@ impl<B: Backend> TuiUi<B> {
     /// while the text grew, because only the click handler ever wrote it).
     pub fn composer_cursor_col(&self) -> u16 {
         *self.composer_cursor.lock().unwrap()
+    }
+
+    /// The cells a composer row has for text at `frame_width` (#836): the frame less the prompt
+    /// lead, which only the FIRST row spends on `❯ ` and every later row spends on an indent of
+    /// the same width, so one width serves all of them.
+    ///
+    /// The draw, the wrapped-height measure and the caret park all ask here, so none of them can
+    /// wrap at a column another one does not — a mismatch would reserve the wrong row count or
+    /// park the cursor on a row the text never reached.
+    fn composer_inner_width(&self, frame_width: u16, theme: &Theme) -> u16 {
+        let nick = self.nick.lock().unwrap();
+        frame_width
+            .saturating_sub(composer_lead_width(theme, &nick))
+            .max(1)
     }
 
     /// The information header text (#190). The runner sets it once, since the renderer cannot know
@@ -6566,7 +6697,15 @@ impl<B: Backend> TuiUi<B> {
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
-            let composer_line_count = composer.split('\n').count().max(1) as u16;
+            // #836: the composer soft-wraps, so its height is the WRAPPED row count (capped), not
+            // one row per `\n`. The wrap must use the same inner width and lead the draw does,
+            // or the box would reserve a different number of rows than it paints.
+            let composer_w = self.composer_inner_width(f.area().width, &theme);
+            // Read the caret once: the wrap carries it onto a row and the park puts the cursor on
+            // the row it landed in, so the two cannot disagree about where it is.
+            let caret_char = *self.composer_cursor.lock().unwrap() as usize;
+            let c_rows = composer_rows(&composer, composer_w, caret_char);
+            let composer_line_count = (c_rows.len() as u16).clamp(1, COMPOSER_MAX_ROWS);
             // #319: running tool cards and the sub-agent tree are pinned directly above the input,
             // as their own pane. The transcript keeps `Min(1)`; when nothing is running the pane is
             // zero rows and the conversation gets them back.
@@ -7026,10 +7165,10 @@ impl<B: Backend> TuiUi<B> {
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
             f.render_widget(Paragraph::new(rule.clone()), chunks[4]);
-            // The composer prompt (#132, T-10/T-11): the chevron on the FIRST physical line, a
-            // two-cell continuation indent on the rest so a multiline buffer aligns under the text.
-            // One `Line` per physical line; ratatui's diff writes only the cells that changed.
-            let c_lines: Vec<&str> = composer.split('\n').collect();
+            // The composer prompt (#132, T-10/T-11): the chevron on the FIRST display row, a
+            // two-cell continuation indent on the rest so a wrapped or multiline buffer aligns
+            // under the text. #836: one `Line` per WRAPPED row, so text past the right edge wraps
+            // instead of vanishing off the side of the box.
             // T-42 (§9.2): a leading `!` puts the composer in **shell mode**, and the prompt
             // signals it by changing colour. The chevron GLYPH stays `❯` — the M5 liveness needle
             // and the #132 prompt assertions read it — so the mode is carried by colour alone;
@@ -7051,11 +7190,29 @@ impl<B: Backend> TuiUi<B> {
                 let nick = self.nick.lock().unwrap();
                 composer_lead_width(&theme, &nick)
             };
-            let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
-            for (i, l) in c_lines.iter().enumerate() {
+            // #836: the caret row is kept inside the box. A draft taller than the cap scrolls the
+            // VIEW to the caret rather than growing the frame; offset 0 while it fits, so a short
+            // draft is untouched and no pinned frame moves.
+            let caret_row = c_rows
+                .iter()
+                .position(|r| r.caret_at.is_some())
+                .unwrap_or(0);
+            let view_h = composer_line_count as usize;
+            let view_top = caret_row.saturating_sub(view_h.saturating_sub(1));
+            let mut c_spans: Vec<Line> = Vec::with_capacity(view_h);
+            for (drawn, (_, r)) in c_rows
+                .iter()
+                .enumerate()
+                .skip(view_top)
+                .take(view_h)
+                .enumerate()
+            {
                 // #738: the `irc` theme draws the short bracketed label instead of the chevron;
                 // every other theme keeps `❯ ` byte-for-byte, so the pinned frames are untouched.
-                let lead = if i == 0 {
+                // #836: the chevron goes on the FIRST DRAWN row, not on global row 0 — once a
+                // tall draft scrolls, row 0 is off screen and the in-box chevron (the M5 liveness
+                // needle) would leave the box with the top row it is expected to mark.
+                let lead = if drawn == 0 {
                     if theme.is_irc() {
                         Span::styled(
                             crate::irc::prompt_label(&self.nick.lock().unwrap()),
@@ -7069,7 +7226,7 @@ impl<B: Backend> TuiUi<B> {
                 } else {
                     Span::raw("  ")
                 };
-                c_spans.push(Line::from(vec![lead, Span::raw(l.to_string())]));
+                c_spans.push(Line::from(vec![lead, Span::raw(r.text.clone())]));
             }
             f.render_widget(Paragraph::new(c_spans), chunks[5]);
             // T-40: the permission-mode indicator, right-aligned on the composer's FIRST row — the
@@ -7078,7 +7235,10 @@ impl<B: Backend> TuiUi<B> {
             // mode actually in force (shift+tab is wired to the engine), never a decorative string.
             let mode = self.perm_mode.lock().unwrap().clone();
             let badge = format!(" {mode} ");
-            let first_line = c_lines.first().map_or(0, |l| l.chars().count()) as u16;
+            // #836: the row the badge would sit beside is the first DISPLAY row, not the first
+            // physical line — a wrapped draft's first row is at most `composer_w` cells, so
+            // measuring the unwrapped line would over-reserve and hide the badge needlessly.
+            let first_line = c_rows.first().map_or(0, |r| r.text.chars().count()) as u16;
             let badge_w = badge.chars().count() as u16;
             // #295 U4: the mode must never be unobservable. When the first composer line is long
             // there is no room beside it, and the badge used to be skipped entirely — so the mode
@@ -7144,11 +7304,13 @@ impl<B: Backend> TuiUi<B> {
             // index to its (line, column) so a multiline composer parks the cursor on the right
             // row. #738: it steps over `lead_w`, so under `irc` the caret lands after the whole
             // `[<nick>] > ` label rather than two cells into it.
-            let caret = *self.composer_cursor.lock().unwrap() as usize;
-            let (caret_line, caret_col) = caret_line_col(&composer, caret);
-            let cursor_x = (chunks[5].x + lead_w + caret_col as u16)
+            // #836: the caret's row and column come from the WRAPPED layout, and the row is the
+            // one actually on screen — a draft taller than the cap keeps the caret in the view,
+            // so the cursor is never parked on a row scrolled out of the box.
+            let caret_col = c_rows.get(caret_row).and_then(|r| r.caret_at).unwrap_or(0);
+            let cursor_x = (chunks[5].x + lead_w + caret_col)
                 .min(chunks[5].x + chunks[5].width.saturating_sub(1));
-            let cursor_y = (chunks[5].y + caret_line as u16)
+            let cursor_y = (chunks[5].y + caret_row.saturating_sub(view_top) as u16)
                 .min(chunks[5].y + chunks[5].height.saturating_sub(1));
             f.set_cursor_position((cursor_x, cursor_y));
             // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
@@ -16356,6 +16518,159 @@ mod tests {
         assert!(
             text.lines().any(|l| l.contains("  second")),
             "the second line needs the continuation indent (T-11):\n{text}"
+        );
+    }
+
+    /// #836: a long line WRAPS instead of running off the right edge. Before this the composer
+    /// drew the whole text into one `Line`, so everything past the frame width was simply not on
+    /// screen — the operator could not see what they were typing.
+    #[tokio::test]
+    async fn a_long_composer_line_wraps_inside_the_box() {
+        for width in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(width, 20));
+            let long = format!("HEAD{}", "x".repeat(300));
+            ui.set_composer(&long);
+            let text = frame(&ui);
+            // Both ends of the draft are on screen; the tail is what used to be clipped away.
+            assert!(
+                text.contains("HEADxxx"),
+                "the head is missing at {width}:\n{text}"
+            );
+            assert!(
+                text.contains(&"x".repeat(60)),
+                "no run of the draft survived whole at {width}:\n{text}"
+            );
+            // No rendered row may exceed the frame, or it is still being clipped.
+            for row in text.lines() {
+                assert!(
+                    row.chars().count() <= width as usize,
+                    "row wider than the {width}-col frame: {row:?}"
+                );
+            }
+        }
+    }
+
+    /// #836: a MULTI-LINE command keeps its line breaks — the regression that made a three-line
+    /// command read as a different command. Each line lands on its own row, and a line too long
+    /// for the frame wraps within it.
+    #[tokio::test]
+    async fn a_multiline_command_keeps_its_breaks_and_wraps() {
+        for width in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(width, 24));
+            let cmd = "ssh -o BatchMode=yes host 'L1_ALPHA'\nL2_BRAVO\nL3_CHARLIE";
+            ui.set_composer(cmd);
+            let text = frame(&ui);
+            for needle in ["L1_ALPHA", "L2_BRAVO", "L3_CHARLIE"] {
+                assert!(
+                    text.lines().any(|l| l.contains(needle)),
+                    "{needle} is not on its own row at {width}:\n{text}"
+                );
+            }
+            for row in text.lines() {
+                assert!(
+                    row.chars().count() <= width as usize,
+                    "row wider than the {width}-col frame: {row:?}"
+                );
+            }
+        }
+    }
+
+    /// #836: a draft taller than the cap scrolls the VIEW to the caret instead of growing the
+    /// frame without bound — and the caret stays inside the box.
+    #[tokio::test]
+    async fn an_over_tall_draft_scrolls_and_keeps_the_caret_visible() {
+        let ui = TuiUi::new(TestBackend::new(40, 24));
+        let draft = (0..20)
+            .map(|i| format!("R{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.set_composer(&draft);
+        let text = frame(&ui);
+        // The cap holds: the tallest rows are not all on screen...
+        assert!(!text.contains("R00"), "the view did not scroll:\n{text}");
+        // ...but the tail, where the caret is, is.
+        assert!(text.contains("R19"), "the caret row is off screen:\n{text}");
+        let (_, caret_y) = cursor_pos(&ui);
+        assert!(
+            caret_y < 24,
+            "the caret was parked outside the frame at y={caret_y}"
+        );
+    }
+
+    /// #836: every row `wrap_line` produces fits the budget — the whole point. A single
+    /// 300-char WORD has no space to break at, so it must hard-break; a `used > start` slip
+    /// (comparing a display width with a char index) would weld it back into one long row.
+    #[test]
+    fn every_wrapped_row_fits_the_budget() {
+        for width in [20u16, 78, 158] {
+            for text in [
+                "x".repeat(300),
+                "a ".repeat(150),
+                "the quick brown fox ".repeat(20),
+            ] {
+                let rows = wrap_line(&text, width, None);
+                assert!(rows.len() > 1, "no wrap at {width}: {rows:?}");
+                for r in &rows {
+                    let w = Span::raw(r.text.clone()).width();
+                    assert!(w <= width as usize, "row {w} > {width}: {:?}", r.text);
+                }
+                // Nothing is lost: the words survive the fold in order.
+                let joined: String = rows.iter().map(|r| r.text.clone()).collect();
+                let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert_eq!(squash(&joined), squash(&text));
+            }
+        }
+    }
+
+    /// #836: the caret is carried onto the row it falls in — exactly one row carries it, and a
+    /// caret AT a wrap point goes to the following row, where the next typed char will land.
+    #[test]
+    fn the_caret_follows_its_text_across_a_wrap() {
+        let text = "ab cd ef gh ij kl mn op";
+        let rows = wrap_line(text, 8, Some(6));
+        let marked: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.caret_at.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            marked.len(),
+            1,
+            "exactly one row carries the caret: {rows:?}"
+        );
+        // Offset 6 is the `e` of `ef`; whatever row holds it, the column must point at it.
+        let (i, col) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, r)| r.caret_at.map(|c| (i, c as usize)))
+            .unwrap();
+        let rest: Vec<char> = rows[i].text.chars().collect();
+        assert!(
+            rest[col..].iter().collect::<String>().starts_with("ef"),
+            "caret row {i} col {col} points at {:?}, not the expected `ef`",
+            rows[i].text
+        );
+    }
+
+    /// #836: the caret's column never reaches the row's end when a wrap point sits there, so the
+    /// terminal cursor is never parked one cell past the box's inner edge.
+    #[test]
+    fn a_caret_on_a_wrap_point_moves_to_the_next_row() {
+        let text = "abcdef ghij klmn";
+        let rows = wrap_line(text, 6, Some(6));
+        let (i, col) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(idx, r)| r.caret_at.map(|c| (idx, c as usize)))
+            .unwrap();
+        assert!(
+            col < rows[i].text.chars().count(),
+            "caret past the row: {rows:?}"
+        );
+        assert_eq!(
+            i, 1,
+            "the caret belongs on the row starting at the wrap, got {rows:?}"
         );
     }
 
