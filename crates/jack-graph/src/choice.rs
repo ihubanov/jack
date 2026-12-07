@@ -985,6 +985,12 @@ pub enum DropCheck {
     PreferredKindAbsent,
     /// §7.4.3: a `PREFER` that named an option the removals already took.
     NamesRemovedOption,
+    /// #825 / §5.1: the situation rule **refused** the directive because the lesson's cue names a
+    /// different situation than the one this decision is in. The rule working as designed, and the
+    /// check its AVOID half has dropped under since #640; #825 widened it to `PREFER` (the verb the
+    /// measured harm used) and made the drop the record of it, since a `PREFER` that is only skipped
+    /// would still be shown.
+    SituationMismatch,
     /// #825 / §5.5: the situation rule was armed and could not decide, because the failure could
     /// not be placed in the closed situation list, so the directive was **withheld** rather than
     /// applied. Its own check rather than a reuse of a mismatch, because the two are different
@@ -1004,11 +1010,12 @@ impl DropCheck {
             Self::OptionKindUnassigned => "option-kind-unassigned",
             Self::PreferredKindAbsent => "preferred-kind-absent",
             Self::NamesRemovedOption => "names-removed-option",
+            Self::SituationMismatch => "situation-mismatch",
             Self::SituationWithheld => "situation-withheld",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the seven checks.
+    /// Parse a wire word; `None` for anything outside the eight checks.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -1018,6 +1025,7 @@ impl DropCheck {
             "option-kind-unassigned" => Some(Self::OptionKindUnassigned),
             "preferred-kind-absent" => Some(Self::PreferredKindAbsent),
             "names-removed-option" => Some(Self::NamesRemovedOption),
+            "situation-mismatch" => Some(Self::SituationMismatch),
             "situation-withheld" => Some(Self::SituationWithheld),
             _ => None,
         }
@@ -2162,6 +2170,7 @@ mod tests {
             DropCheck::OptionKindUnassigned,
             DropCheck::PreferredKindAbsent,
             DropCheck::NamesRemovedOption,
+            DropCheck::SituationMismatch,
             DropCheck::SituationWithheld,
         ] {
             assert_eq!(DropCheck::parse(check.as_str()), Some(check));

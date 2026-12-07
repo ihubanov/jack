@@ -116,7 +116,8 @@ pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RUL
 /// Independent of the other three, for the same attribution reason: with the gate on and this off,
 /// the rewrite spends what it spent before.
 pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
-/// The fifth switch (#640 §5): the **situation-match rule** on the AVOID-removal path.
+/// The fifth switch (#640 §5): the **situation-match rule**, which refuses a directive whose lesson
+/// names a different situation than this decision's.
 ///
 /// Off by default and independent of the other four, for the attribution reason every arm here
 /// keeps: the recovery A/B varies the rule and nothing else, so with the gate on and this off the
@@ -127,6 +128,9 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// not merely rank badly — it empties the table. The rule restricts a **situation-named** lesson to
 /// the situation it names; a lesson that names **none** is unscoped and may still remove (§5.1,
 /// "the second clause is load-bearing and easy to drop").
+///
+/// It began as the AVOID-removal path only. Since #825 it refuses a `PREFER` too — the verb the
+/// measured harm used — and **withholds** when it is armed and cannot decide at all.
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
 /// The sixth switch: **how the recovery steer is worded** when a consult produces a pick
@@ -319,12 +323,14 @@ pub struct ReasoningSettings {
     /// one-line code rule, `GAIN-IS-THE-FIXED-RULE` is the pre-registered conclusion — so the rule
     /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
     pub fixed_rule: bool,
-    /// #640 §5: the **situation-match rule** on the AVOID-removal path. Off by default and
-    /// independent of the other four, so the recovery A/B varies this rule and nothing else.
+    /// #640 §5: the **situation-match rule**, which refuses a directive whose lesson names a
+    /// different situation than this decision's. Off by default and independent of the other four,
+    /// so the recovery A/B varies this rule and nothing else.
     ///
     /// A **scope** check (parse-and-compare against a closed list), not a similarity threshold: it
     /// restricts a situation-named lesson to the situation it names, while a lesson that names no
-    /// situation remains free to remove an option.
+    /// situation remains free to remove an option. Refuses both verbs, and withholds when armed
+    /// without a placeable decision (#825).
     pub situation_match: bool,
     /// The register the recovery steer is worded in ([`ENV_REASONING_STEER`]).
     ///
@@ -1263,9 +1269,36 @@ enum SituationVote {
     /// situation at all (an unscoped lesson is always allowed — §5.1 does not require every lesson
     /// to name one).
     Allow,
-    /// The directive is **withheld**: the cue names another situation, or the rule is armed and
-    /// could not decide. An `AVOID` then removes nothing; a `PREFER` is dropped rather than shown.
-    Refuse,
+    /// The directive is **refused because the cue names another situation** — a comparison that
+    /// happened and disagreed. An `AVOID` then removes nothing and a `PREFER` is dropped rather than
+    /// shown; the drop records [`DropCheck::SituationMismatch`], the rule working.
+    RefuseMismatch,
+    /// The directive is **withheld**: the rule is armed and the cue names a situation, but code
+    /// could not decide. The same consequence as [`Self::RefuseMismatch`] and a different finding,
+    /// so it drops under its own word ([`DropCheck::SituationWithheld`]) — that count is the
+    /// classifier failing and the number to drive down.
+    RefuseUnknown,
+}
+
+impl SituationVote {
+    /// Whether the directive is dropped. Both refusals drop it: an `AVOID` that only skipped its
+    /// removal would stay in `directives` and still be shown to the decision call, which is the harm
+    /// these variants exist for.
+    #[must_use]
+    fn refuses(self) -> bool {
+        matches!(self, Self::RefuseMismatch | Self::RefuseUnknown)
+    }
+
+    /// The `check` a refusal is DROPPED under — one per refusal, so the journal can tell the rule
+    /// working from the classifier failing. `None` for [`Self::Allow`], which is never dropped.
+    #[must_use]
+    fn refusal(self) -> Option<DropCheck> {
+        match self {
+            Self::Allow => None,
+            Self::RefuseMismatch => Some(DropCheck::SituationMismatch),
+            Self::RefuseUnknown => Some(DropCheck::SituationWithheld),
+        }
+    }
 }
 
 /// What the situation rule decided about ONE candidate lesson (§5.1).
@@ -1346,17 +1379,21 @@ impl SituationRule<'_> {
     /// * armed, cue names this situation → `Allow`, `fired`;
     /// * armed, cue names no situation at all → `Allow` and **not** counted: an unscoped lesson makes
     ///   no claim, so there is nothing to compare and nothing to withhold;
-    /// * armed, cue names another situation → `Refuse`, `overridden`;
-    /// * armed, cue names a situation but code cannot place this decision → `Refuse`, `withheld`.
+    /// * armed, cue names another situation → `RefuseMismatch`, `overridden`;
+    /// * armed, cue names a situation but code cannot place this decision → `RefuseUnknown`,
+    ///   `withheld`.
     ///
     /// The last two are separated by the cue's own names, which is why they cannot both be read off
     /// `classify_cue`'s `None`: that `None` covers both "unscoped" and "cannot decide". The cue is
     /// the only side of the comparison that is present in the unknown case, so it is asked directly.
     ///
-    /// Both refusals refuse **both** verbs. The override always did, for AVOID (it is #640's
-    /// measured half), and now for PREFER too: that is where the measured harm was (176 wrong
-    /// PREFERs against 45 right), and a PREFER from another situation is the same defect as an AVOID
-    /// from one. Extending the override is invisible to the #640 A/B, which runs with the rule OFF.
+    /// Both refusals refuse **both** verbs, and each drops under its own check — a mismatch is the
+    /// rule working and a withhold is the classifier failing, so one shared drop word would lose the
+    /// number the #825 record exists to drive down. Refusing the PREFER is the point rather than a
+    /// widening: the measured harm was other-situation PREFERs (176 wrong against 45 right), and a
+    /// PREFER from another situation is the same defect as an AVOID from one. A **known** mismatch
+    /// used to be AVOID-only, so the AVOID half is unchanged and only the PREFER moves; that is
+    /// invisible to the #640 A/B, which runs with the rule OFF.
     fn vote(self, cue: &str, tally: &mut SituationTally) -> SituationVote {
         let Self::On {
             situations,
@@ -1383,7 +1420,7 @@ impl SituationRule<'_> {
         // unscoped cue made no claim to check.
         if current.trim().is_empty() {
             tally.withheld += 1;
-            return SituationVote::Refuse;
+            return SituationVote::RefuseUnknown;
         }
         // Both conditions `classify_cue` needs are now known to hold, so it cannot answer `None`.
         match classify_cue(situations, current, &cue) {
@@ -1393,7 +1430,7 @@ impl SituationRule<'_> {
             }
             Some(CueScope::Other) => {
                 tally.overridden += 1;
-                SituationVote::Refuse
+                SituationVote::RefuseMismatch
             }
             Some(CueScope::Unscoped) | None => SituationVote::Allow,
         }
@@ -2519,20 +2556,24 @@ impl ReasoningWindow {
                     rule_armed,
                 ));
             }
-            // #825: a WITHHELD directive gets its line too, though it steered nothing.
+            // #825: a REFUSED directive gets its line too, though it steered nothing.
             //
-            // Without this the supervisor's requirement is unprovable: a withheld directive is in
+            // Without this the supervisor's requirement is unprovable: a refused directive is in
             // `dropped`, not `directives`, so logging only the emitted set would leave the very
             // case the issue is about — `match=unknown` under an armed rule — with no line at all,
             // and `unknown` would keep looking like "applied anyway". ` shown=no` marks it, and it
             // is appended rather than added to every line so a default-off run (which never
-            // withholds) keeps its bytes exactly for the #640 A/B.
-            for entry in consultation
-                .verdict
-                .dropped
-                .iter()
-                .filter(|entry| entry.check == DropCheck::SituationWithheld)
-            {
+            // refuses) keeps its bytes exactly for the #640 A/B.
+            //
+            // Both refusals are covered. `match=` already tells them apart (`no` is a mismatch,
+            // `unknown` a withhold), which is why the filter needs no check of its own beyond
+            // "this was a refusal": the refused set IS these two words.
+            for entry in consultation.verdict.dropped.iter().filter(|entry| {
+                matches!(
+                    entry.check,
+                    DropCheck::SituationMismatch | DropCheck::SituationWithheld
+                )
+            }) {
                 let cue = live
                     .lessons()
                     .iter()
@@ -5746,15 +5787,19 @@ pub fn adjudicate_with(
     // is never tallied twice and the AVOID guard and the PREFER filter cannot disagree about one
     // lesson.
     //
-    // This is where the rule stops being AVOID-only. A `PREFER` removes nothing, so the guard never
+    // This is where the rule stops being AVOID-only: a `PREFER` removes nothing, so the guard never
     // examined it — and PREFER is exactly the verb the measured harm used (176 wrong against 45
     // right). What "applied" means differs by verb: an `AVOID` is applied by removing an option, a
-    // `PREFER` by being shown to the decision call. Both are withheld when the rule cannot decide.
+    // `PREFER` by being shown to the decision call. Both are refused when the rule decides against
+    // them, and both sorts of refusal drop the directive below.
     //
-    // A **known** mismatch (`Other`) keeps its #640 meaning and still only affects `AVOID`: that half
-    // is a measured, shipped decision this issue does not reopen. Only the **unknown** answer — the
-    // rule is armed and the decision cannot be placed in the closed list — refuses both verbs, which
-    // is §5.5's inert case made strict instead of permissive.
+    // Both refusals refuse **both** verbs. That is a deliberate change to the #640 half, which was
+    // AVOID-only: the measured harm was other-situation PREFERs, so exempting them from the refusal
+    // left the very sample the 176 was counted on. The **AVOID** half is unchanged — a mismatch
+    // still refuses its removal exactly as before — so the #640 A/B (which runs with the rule OFF)
+    // cannot see any of this. The two refusals stay distinguishable on the record: a mismatch drops
+    // under `SituationMismatch` (the rule working) and an unknown match under `SituationWithheld`
+    // (the classifier failing, the number to drive down).
     let votes: Vec<SituationVote> = standing
         .iter()
         .map(|proposal| situation.vote(&proposal.lesson.cue, tally))
@@ -5776,7 +5821,7 @@ pub fn adjudicate_with(
     });
     if !every_option_avoided {
         for (proposal, vote) in standing.iter().zip(&votes) {
-            if proposal.directive.verb != DirectiveVerb::Avoid || *vote == SituationVote::Refuse {
+            if proposal.directive.verb != DirectiveVerb::Avoid || vote.refuses() {
                 continue;
             }
             let Some(option) = options.iter().find(|o| o.label == proposal.directive.label) else {
@@ -5817,15 +5862,16 @@ pub fn adjudicate_with(
     // The invariant this preserves: a directive is in exactly one of `directives` and `dropped`.
     //
     // #825: a REFUSED vote drops the directive here, before that precedence check and for both
-    // verbs. Dropping — rather than only skipping the removal — is what makes a withhold real: an
+    // verbs. Dropping — rather than only skipping the removal — is what makes a refusal real: an
     // AVOID that removes nothing stays in `directives` and is therefore still SHOWN to the decision
-    // call, so skipping only the removal would leave the harm in place. `SituationWithheld` names it.
+    // call, so skipping only the removal would leave the harm in place. The check is the vote's own
+    // ([`SituationVote::refusal`]), so a mismatch and a withhold stay tellable apart on the record.
     for (proposal, vote) in standing.iter().zip(&votes) {
         let directive = &proposal.directive;
-        if *vote == SituationVote::Refuse {
+        if let Some(check) = vote.refusal() {
             result.dropped.push(DroppedDirective {
                 directive: directive.clone(),
-                check: DropCheck::SituationWithheld,
+                check,
             });
             continue;
         }
@@ -9015,9 +9061,9 @@ fn malformed_directive_line(seq: u64, lesson_id: &str, raw: &str) -> String {
 /// The measured failure behind #640: every WRONG applied PREFER came from a lesson whose trigger
 /// names a **different** situation (176 other-situation vs 99 same-situation). Splitting an arm's
 /// directives by that fact needs it reported for **every** emitted directive — including PREFERs,
-/// which the guard does not even examine (the situation check sits inside the AVOID-only removal
-/// loop), and including runs where the guard is not armed at all, which is every default run and
-/// therefore the whole of the #640 A/B.
+/// which the guard did not examine at all when this field was added (the situation check then sat
+/// inside the AVOID-only removal loop), and including runs where the guard is not armed at all,
+/// which is every default run and therefore the whole of the #640 A/B.
 ///
 /// So `match=` never consults [`SituationRule`]'s arming. It compares the lesson's cue with the
 /// current situation directly, and reports the guard's own state in a **separate** field so the two
@@ -21580,21 +21626,32 @@ mod tests {
         assert_eq!(tally.withheld, 0, "there was nothing to withhold");
     }
 
-    /// A known mismatch stays AVOID-only (#825 does not reopen the measured #640 half): an
-    /// other-situation PREFER is still shown, though its AVOID is refused.
+    /// #825: a known mismatch refuses **both** verbs, and drops each under its own check.
+    ///
+    /// The #640 half was AVOID-only, and the widening is the point rather than a side effect: the
+    /// measured harm was other-situation **PREFERs** (176 wrong against 45 right), so refusing only
+    /// the AVOID left the verb the 176 was counted on untouched — the PREFER was dropped from the
+    /// removal yet still SHOWN to the decision call, which is exactly the steer being corrected.
+    ///
+    /// The AVOID arm below is the #640 contract and must not move: a mismatch still refuses its
+    /// removal, so this is a widening and not a rewrite. The two refusals drop under different
+    /// checks — `SituationMismatch` here (the rule working), `SituationWithheld` for the unplaceable
+    /// case (the classifier failing) — so the journal can still count them apart.
     #[test]
-    fn a_known_mismatch_still_only_refuses_an_avoid() {
+    fn a_known_mismatch_refuses_both_verbs() {
         let options = vec![
             alternative("A", "retry"),
             alternative("B", "narrow"),
             alternative("C", "stop"),
         ];
         let situations = ["wrong language", "repetition loop", "cut off"];
-        let lesson = a_recovery_lesson("l1", "after a repetition loop", "retry", None);
+        // BOTH verbs are declared: an AVOID-only lesson would be dropped as `NoKindDeclared`
+        // before the vote was ever consulted, and the test would pass without touching the rule.
+        let lesson = a_recovery_lesson("l1", "after a repetition loop", "retry", Some("retry"));
         let mut tally = SituationTally::default();
         let verdict = adjudicate_with(
             &options,
-            &[proposal(lesson, "A", DirectiveVerb::Prefer)],
+            &[proposal(lesson.clone(), "A", DirectiveVerb::Prefer)],
             None,
             SituationRule::On {
                 situations: &situations,
@@ -21603,11 +21660,44 @@ mod tests {
             &mut tally,
         );
         assert!(
-            verdict.directives.iter().any(|d| d.label == "A"),
-            "a mismatched PREFER is not withheld, only a mismatched AVOID is refused: {verdict:?}"
+            !verdict.directives.iter().any(|d| d.label == "A"),
+            "a mismatched PREFER is dropped, not merely skipped — skipping would leave it shown to \
+             the decision call: {verdict:?}"
         );
-        assert_eq!(tally.overridden, 0, "and it is not counted as an override");
-        assert_eq!(tally.withheld, 0);
+        assert_eq!(verdict.dropped[0].check, DropCheck::SituationMismatch);
+        assert_eq!(tally.overridden, 1, "the refusal is counted as an override");
+        assert_eq!(tally.withheld, 0, "a mismatch is not a withhold");
+        assert!(
+            tally.live(),
+            "there was a comparison, so the arm is readable"
+        );
+
+        // The #640 half: the same cue, as an AVOID. The option stays and the AVOID is refused.
+        //
+        // A different lesson, because check 4 drops an AVOID whose lesson also declares a `prefer`
+        // kind with no OTHER option of that kind on the table — with prefer and avoid both `retry`
+        // the avoided option is the only `retry` there is, so the drop would land on
+        // `PreferredKindAbsent` and the vote would never be consulted. Here `A` is still on offer as
+        // the preferred kind, so check 4 passes and only the situation rule can refuse.
+        let avoid_lesson =
+            a_recovery_lesson("l2", "after a repetition loop", "retry", Some("stop"));
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(avoid_lesson, "C", DirectiveVerb::Avoid)],
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "cut off",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.is_empty(),
+            "a mismatched AVOID must not remove: {verdict:?}"
+        );
+        assert_eq!(verdict.dropped[0].check, DropCheck::SituationMismatch);
+        assert_eq!(tally.overridden, 1);
     }
 
     /// The switch itself: off by default, and `JACK_REASONING_SITUATION_MATCH` is the only thing
