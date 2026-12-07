@@ -783,7 +783,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Thirteen SKIPs of fifteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Fifteen SKIPs of seventeen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `ceilings-clear-route` (#825)
@@ -797,7 +797,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // reason: a fresh `jack vitals` process runs no session, so it has no empty-stream counters.
     // `held-backlog` (#607) skips because there is no node to ask — and it must NEVER pass on that,
     // since a backlog nobody could read is exactly the silence #607 was filed about.
-    assert_eq!(report["skipped"], json!(13));
+    // `gate-verdict-source` and `gate-verdict-rate` (#831) skip with it: both read the same node, so
+    // with no node there is no arm to name and no window to count.
+    assert_eq!(report["skipped"], json!(15));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

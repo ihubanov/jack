@@ -4387,7 +4387,10 @@ fn first_letter(reply: &str) -> Option<char> {
 /// The gate used to settle a write on the LOCAL judge alone, which measured real, lasting memories
 /// at p=0.03-0.25 and so rejected them irreversibly. The main route now decides: the local judge is
 /// only a fast pre-filter, and it may accept on its own but never reject on its own.
-#[cfg(any(feature = "live-transport", test))]
+///
+/// Ungated, like [`SecondOpinion`], because the replay path and the verdict row read it outside a
+/// `live-transport` build; a non-live build still constructs every variant through them.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateVerdict {
     /// Land it (the node's queue then auto-commits the accept).
@@ -4403,7 +4406,7 @@ enum GateVerdict {
 /// Only the accept bar is consulted, because the re-judge thresholds are the gate's own and the
 /// happy path never needs a main-route call. A `p` in the hold band, or an unscoreable `p`, is not
 /// an accept and falls through.
-#[cfg(any(feature = "live-transport", test))]
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 fn prefilter_accepts(p: Option<f64>) -> bool {
     p.is_some_and(|p| p >= REJUDGE_ACCEPT_AT)
 }
@@ -4412,7 +4415,7 @@ fn prefilter_accepts(p: Option<f64>) -> bool {
 ///
 /// It only ranges over `SecondOpinion`'s two verdicts, deliberately: an answer that is neither is
 /// not a verdict, so it can never reject. A reject needs `NotLasting` to have been *said*.
-#[cfg(any(feature = "live-transport", test))]
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 fn main_route_settles(opinion: SecondOpinion) -> Option<GateVerdict> {
     match opinion {
         SecondOpinion::Lasting => Some(GateVerdict::Accept),
