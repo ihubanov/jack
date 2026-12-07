@@ -3426,10 +3426,14 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         out.push_str("\n  nothing is held — there is nothing to re-judge");
         return Ok(out);
     }
-    // The aim of the two arms is the main route; on a replay it is asked once per non-accepted
-    // row, so it is built once here rather than per row. `None` under `--second-opinion` alone is
-    // the flag's existing "not available in this build" case, reported on its own line above.
-    let main = second_opinion_fn(*replay || *second_opinion);
+    // The main route is built once here rather than per row: every row in `--accept-on-second`
+    // mode is asked of it, and a replay asks it once per non-accepted row.
+    //
+    // ALL THREE modes that use the route must be listed. `--accept-on-second` was missing, so it
+    // alone got `None` and every row was reported HELD as "this build has no main route" on a build
+    // that had one — a regression from !2033, where the route reached the mode through
+    // `--second-opinion`. Adding the flag here is the whole fix; the mode then behaves as designed.
+    let main = second_opinion_fn(route_is_wanted(*replay, *second_opinion, *accept_on_second));
     settle_rows(
         &rows,
         target.as_ref().ok(),
@@ -3444,6 +3448,7 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         &mut tally,
         main,
         *accept_on_second,
+        GateLocalJudge::from_env() == GateLocalJudge::On,
         &|id, decision, note| {
             client
                 .decide(id, decision, note)
@@ -3496,6 +3501,10 @@ fn settle_rows(
     tally: &mut RejudgeTally,
     second: Option<&dyn Fn(&str) -> SecondOpinion>,
     accept_on_second: bool,
+    // Whether the LOCAL judge may be asked at all (#864). Resolved once by the caller and threaded
+    // here rather than read per row, so a sweep cannot change switch mid-run and a test can drive
+    // both arms without touching the process environment.
+    local_judge: bool,
     decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
 ) {
     for (wave, chunk) in rows.chunks(batch.max(1)).enumerate() {
@@ -3549,7 +3558,7 @@ fn settle_rows(
             // `--accept-on-second` is its own rule, not the reject guard with a wider door: only
             // the main route can ACCEPT there, and nothing is ever rejected.
             if accept_on_second {
-                match settle_on_second(judge, second, &content, timeout) {
+                match settle_on_second(Some(judge), local_judge, second, &content, timeout) {
                     SecondSettle::Accept(note) => {
                         if dry_run {
                             tally.accepted += 1;
@@ -4135,12 +4144,19 @@ enum SecondSettle {
 /// that cannot answer, or a local judge that also did not answer. **Nothing is rejected here**,
 /// because a reject is the irreversible direction and this mode is the soft one.
 ///
-/// The local judge is still asked, so its verdict is on the record and an accept the judge already
+/// The local judge is asked so its verdict is on the record and an accept the judge already
 /// supported can say so; but it can no longer veto an accept. The remaining arm — the route says
 /// not-lasting while the judge itself scored the row at or above the accept bar — accepts on the
 /// JUDGE, because that is what the gate itself would have done with it.
+///
+/// **Except when the operator has switched the local judge off** ([`GATE_LOCAL_JUDGE_ENV`], #864).
+/// The judge is then not asked AT ALL, so a host with no GPU does not load a CPU model for the
+/// whole sweep; the note says the row was settled on the main route alone. The judge-scores-above-
+/// the-bar arm cannot fire without a judge, which is the point rather than a loss: with the switch
+/// off the gate would not have consulted that score either.
 fn settle_on_second(
-    judge: &JudgeTarget,
+    judge: Option<&JudgeTarget>,
+    local_judge: bool,
     second: Option<&dyn Fn(&str) -> SecondOpinion>,
     content: &str,
     timeout: std::time::Duration,
@@ -4153,15 +4169,28 @@ fn settle_on_second(
             "this build has no main route, so nothing can accept the row".to_string(),
         );
     };
-    let verdict = ask_judge(judge, content, timeout);
+    // Only asked when the switch allows it AND there is a judge to ask. Skipping the call is what
+    // keeps a CPU model unloaded for the sweep; the note then has to say so rather than imply a
+    // score nobody took.
+    let verdict = match judge {
+        Some(judge) if local_judge => Some(ask_judge(judge, content, timeout)),
+        _ => None,
+    };
     let opinion = second(content);
     // How the local judge answered, worded for the note: an accept must say which engine settled
     // it, and prose that shrugged at a contrary score would not be honest about it.
     let judge_says = match &verdict {
-        RejudgeVerdict::Scored(p) => format!("the local judge said p_yes {p:.2}"),
-        RejudgeVerdict::Unjudged(why) => format!("the local judge did not answer ({why})"),
+        Some(RejudgeVerdict::Scored(p)) => format!("the local judge said p_yes {p:.2}"),
+        Some(RejudgeVerdict::Unjudged(why)) => format!("the local judge did not answer ({why})"),
+        None => format!(
+            "the local judge was not asked ({GATE_LOCAL_JUDGE_ENV}=off), so the row was settled on \
+             the main route alone"
+        ),
     };
-    let judge_accepts = matches!(verdict, RejudgeVerdict::Scored(p) if p >= REJUDGE_ACCEPT_AT);
+    let judge_accepts = matches!(
+        verdict,
+        Some(RejudgeVerdict::Scored(p)) if p >= REJUDGE_ACCEPT_AT
+    );
     match opinion {
         SecondOpinion::Lasting if judge_accepts => SecondSettle::Accept(format!(
             "re-judged by `jack --sage-review rejudge --accept-on-second`: both engines say \
@@ -4244,6 +4273,17 @@ fn show_row(item: &jack_sage::HeldItem) -> String {
 
 /// How much of a row `--show` prints.
 const SHOW_CHARS: usize = 120;
+
+/// Whether any of the three modes that use the main route is running (#864).
+///
+/// A separate function because it is the exact thing the !2033 regression broke: the expression was
+/// written inline with two of the three flags, so `--accept-on-second` on its own built no route and
+/// every row was reported HELD as "this build has no main route". Kept pure so the flag set is
+/// testable in a default build, where [`second_opinion_fn`] is `None` whatever it is handed.
+#[must_use]
+fn route_is_wanted(replay: bool, second_opinion: bool, accept_on_second: bool) -> bool {
+    replay || second_opinion || accept_on_second
+}
 
 /// The second-opinion callback, or `None` when it was not asked for (or cannot run here).
 ///
@@ -7031,6 +7071,7 @@ mod tests {
                 &mut tally,
                 None,
                 false,
+                true,
                 &decide,
             );
 
@@ -7083,6 +7124,7 @@ mod tests {
             &mut dry,
             None,
             false,
+            true,
             &none,
         );
         // The stub only had two answers, so this pair is unjudged rather than scored.
@@ -7164,6 +7206,7 @@ mod tests {
             &mut tally,
             Some(&second),
             false,
+            true,
             &decide,
         );
 
@@ -7249,6 +7292,7 @@ mod tests {
             &mut tally,
             Some(&second),
             false,
+            true,
             &decide,
         );
 
@@ -7319,6 +7363,7 @@ mod tests {
             &mut tally,
             None,
             false,
+            true,
             &decide,
         );
 
@@ -7395,6 +7440,7 @@ mod tests {
             &mut tally,
             Some(&second),
             false,
+            true,
             &decide,
         );
 
@@ -7453,6 +7499,23 @@ mod tests {
         RejudgeTally,
         String,
     ) {
+        settle_one_with(judge, row, dry_run, second, accept_on_second, true)
+    }
+
+    /// [`settle_one`] with the local-judge switch spelled out, for the arms that take it away.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_one_with(
+        judge: &JudgeTarget,
+        row: &jack_sage::HeldItem,
+        dry_run: bool,
+        second: Option<&dyn Fn(&str) -> SecondOpinion>,
+        accept_on_second: bool,
+        local_judge: bool,
+    ) -> (
+        Vec<(String, jack_sage::ReviewDecision, String)>,
+        RejudgeTally,
+        String,
+    ) {
         let written = std::cell::RefCell::new(Vec::new());
         let decide = |id: &str, decision: jack_sage::ReviewDecision, note: &str| {
             written
@@ -7476,6 +7539,7 @@ mod tests {
             &mut tally,
             second,
             accept_on_second,
+            local_judge,
             &decide,
         );
         (written.into_inner(), tally, out)
@@ -7487,6 +7551,74 @@ mod tests {
             content: content.to_string(),
             ..Default::default()
         }
+    }
+
+    /// #864 regression: `--accept-on-second` ALONE must want the main route.
+    ///
+    /// The bug was an inline expression listing `replay` and `second_opinion` but not this flag, so
+    /// the mode that is nothing BUT the main route ran with no route and held every row as "this
+    /// build has no main route" — on a build that had one. Each flag is asserted on its own so a
+    /// future edit that drops one names which.
+    #[test]
+    fn every_mode_that_uses_the_main_route_asks_for_it() {
+        assert!(
+            route_is_wanted(false, false, true),
+            "--accept-on-second alone"
+        );
+        assert!(
+            route_is_wanted(false, true, false),
+            "--second-opinion alone"
+        );
+        assert!(route_is_wanted(true, false, false), "--replay alone");
+        assert!(!route_is_wanted(false, false, false), "no mode, no route");
+    }
+
+    /// #864: with the local judge switched off it is not asked AT ALL — the whole point being that a
+    /// GPU-less host does not load a CPU model for a sweep. The stub judge's counter proves the
+    /// request never went out, and the accept note says the row was settled on the route alone.
+    #[test]
+    fn the_switched_off_local_judge_is_never_asked() {
+        let calls = std::cell::Cell::new(0usize);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        // One accept means at most one request; a second connection would block forever if asked.
+        let counter = calls.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            counter.set(counter.get() + 1);
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            let payload = body("N", -4.6, -0.01);
+            let _ = std::io::Write::write_all(
+                &mut sock,
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .as_bytes(),
+            );
+        });
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+        let row = held("mem-noload", "a fact worth keeping");
+        let second = |_: &str| SecondOpinion::Lasting;
+        let (written, tally, out) =
+            settle_one_with(&judge, &row, false, Some(&second), true, false);
+
+        assert_eq!(calls.get(), 0, "the local judge was not asked: {out}");
+        assert_eq!(tally.accepted, 1, "{out}");
+        assert_eq!(written.len(), 1, "{out}");
+        let note = &written[0].2;
+        assert!(note.contains("was not asked"), "{note}");
+        assert!(note.contains("settled on the main route alone"), "{note}");
+        // A judge score that was never taken is not reported as one.
+        assert!(!note.contains("p_yes"), "{note}");
     }
 
     /// `--accept-on-second`, arm 1: the route says lasting and the local judge would have REJECTED
