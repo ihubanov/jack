@@ -16271,20 +16271,38 @@ fn paste_payload(bytes: usize, tag: &str) -> String {
 /// out of band behind the T-15 placeholder, so the placeholder — not the bytes — is what reaches
 /// the one-row composer.
 fn paste_landed(sess: &Session, payload: &str) -> bool {
-    let row = sess.composer_row();
     // EITHER landing shape counts. A paste that reaches the binary as one `Event::Paste` past the
     // T-15 threshold shows the placeholder; one whose wrapper was broken into literal keys shows
     // the text itself. Keying on the placeholder alone is VACUOUS for the literal case — the
     // predicate is then never true, so "the composer cleared" reads true from the first frame and
     // a swallowed Enter passes. Both shapes are checked so the predicate means "the payload is in
     // the composer" either way.
-    row.contains("[pasted #") || row.contains(payload_head(payload))
+    //
+    // #836: the composer WRAPS and scrolls to the caret, so a payload longer than the box shows
+    // only a middle slice of itself and the head scrolls off the top. Worse, `composer_row()` is
+    // the row carrying the lead, which is now the FIRST DRAWN row — never the row holding the
+    // tail — so a single-row read can miss both ends of a landed 2.3 kB brief. The whole frame is
+    // scanned instead: before submit the payload exists nowhere but the composer's view.
+    let frame = sess.grid_text();
+    frame.contains("[pasted #")
+        || frame.contains(payload_head(payload))
+        || frame.contains(payload_tail(payload))
 }
 
 /// The distinctive front of a payload — enough to identify it on the composer row without the
 /// comparison touching kilobytes on every frame.
 fn payload_head(payload: &str) -> &str {
     &payload[..payload.len().min(16)]
+}
+
+/// The distinctive BACK of a payload, for the wrapped case where the head has scrolled out of the
+/// composer's view. Split on a char boundary so a multibyte payload cannot panic the slice.
+fn payload_tail(payload: &str) -> &str {
+    let mut cut = payload.len().saturating_sub(16);
+    while cut < payload.len() && !payload.is_char_boundary(cut) {
+        cut += 1;
+    }
+    &payload[cut..]
 }
 
 /// Write `payload` in bounded chunks. A single `libc::write` of 8 kB can overfill the pty buffer
