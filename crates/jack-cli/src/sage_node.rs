@@ -1753,10 +1753,20 @@ fn http_request_operator(
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write request: {e}"))?;
     let raw = read_http_response(&mut stream)?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed response: no header terminator".to_string())?;
+    parse_operator_response(&raw)
+}
+
+/// Split one dashboard answer into `(status, body)`.
+///
+/// #857: the head terminator is OPTIONAL. A truncated answer still carries a status line and,
+/// usually, the node's own refusal text, and it is far more useful to hand both to the caller than
+/// to replace them with "malformed response: no header terminator" — the wording that hid the real
+/// cause on the install this issue comes from. An unterminated head simply has no body; a first
+/// line that is not a status line stays a named error, because a caller cannot act on a status it
+/// could not read.
+fn parse_operator_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
         .lines()
         .next()
@@ -1844,11 +1854,15 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
             Err(e) => return Err(format!("read response: {e}")),
         }
     }
-    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-        Ok(raw)
-    } else {
-        Err("read response: no header terminator".to_string())
+    // #857: a truncated answer is returned rather than dropped. The node can write a status line and
+    // a refusal body and still close unterminated; throwing those bytes away here is what made a
+    // node that HAD answered read as "read response: no header terminator", so the reranker save was
+    // declared unsendable and reranking was turned off. `http_request_operator` parses a head with
+    // or without its terminator; zero bytes stays a named error.
+    if raw.is_empty() {
+        return Err("read response: the node closed without answering".to_string());
     }
+    Ok(raw)
 }
 
 /// Status and FULL body of one loopback response, read to EOF (sized or chunked).
@@ -5756,7 +5770,7 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
             "log": log_path.display().to_string(),
         }),
     );
-    record_node_rerank(home, addr);
+    record_node_rerank(home, addr, "managed");
 }
 
 /// How long the off save's read-back may take to converge, and the poll granularity.
@@ -5765,6 +5779,11 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
 /// EFFECTIVE surface can lag by a beat. The verdict is a bounded poll, never one read.
 const RERANK_DISABLE_VERIFY: Duration = Duration::from_secs(5);
 const RERANK_DISABLE_POLL: Duration = Duration::from_millis(200);
+
+/// How many extra attempts a node-operator save gets after a TRANSPORT failure, and the pause
+/// between them (#857). A refusal is never retried; only a failure to complete the round-trip is.
+const RERANK_SAVE_ATTEMPTS: u32 = 2;
+const RERANK_SAVE_BACKOFF: Duration = Duration::from_millis(300);
 
 /// Poll the node's EFFECTIVE reranker settings until they report the reranker off, bounded by
 /// [`RERANK_DISABLE_VERIFY`]. Returns whether a read confirmed it, and the last miss for the log.
@@ -5781,6 +5800,46 @@ fn wait_rerank_disabled(addr: &str) -> (bool, Option<String>) {
         }
         std::thread::sleep(RERANK_DISABLE_POLL);
     }
+}
+
+/// Post one node-operator settings save, retrying a TRANSPORT failure a bounded number of times
+/// (#857).
+///
+/// A refusal is an answer and is returned at once — the node said something, and re-asking will
+/// repeat it. A transport failure is not an answer, and the observed one was intermittent: the node
+/// closes the connection mid-answer while it is still coming up, and the very next attempt lands.
+/// Without the retry one hiccup at start decided the whole session, and for a REMOTE reranker that
+/// means off for the run and a stale preference standing at the next boot — the opposite of the
+/// operator's explicit choice. The bound is small and fixed so a genuinely wedged node still fails
+/// inside the caller's budget.
+fn post_settings_retrying(
+    addr: &str,
+    key: &Path,
+    enabled: bool,
+    endpoint: Option<(&str, &str)>,
+    kind: RerankKind,
+) -> Result<(u16, String), String> {
+    let mut last = String::new();
+    for attempt in 0..=RERANK_SAVE_ATTEMPTS {
+        match post_reranker_settings(addr, key, enabled, endpoint, kind, RERANK_PROBE_TIMEOUT) {
+            Ok(answer) => return Ok(answer),
+            Err(reason) => {
+                last = reason;
+                if attempt < RERANK_SAVE_ATTEMPTS {
+                    jack_provider::debug::log(&format!(
+                        "jack-rerank: the node-operator save failed on attempt {} ({last}); \
+                         retrying",
+                        attempt + 1
+                    ));
+                    std::thread::sleep(RERANK_SAVE_BACKOFF);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "{last} (after {} attempts)",
+        RERANK_SAVE_ATTEMPTS + 1
+    ))
 }
 
 /// Make the node's reranker configuration say OFF, and prove it (#536).
@@ -5814,14 +5873,7 @@ fn disable_rerank(home: &Path, addr: &str, reason: &str) {
             key.display()
         ));
     } else {
-        match post_reranker_settings(
-            addr,
-            &key,
-            false,
-            None,
-            RerankKind::LlamaCpp,
-            RERANK_PROBE_TIMEOUT,
-        ) {
+        match post_settings_retrying(addr, &key, false, None, RerankKind::LlamaCpp) {
             Ok((status, _)) if (200..300).contains(&status) => posted = true,
             Ok((status, body)) => {
                 problem = Some(format!(
@@ -6267,7 +6319,7 @@ fn finish_remote_rerank(home: &Path, addr: &str, target: &RerankTarget) {
             );
             rerank_line(line.clone());
             write_rerank_node_note(home, &line);
-            record_node_rerank(home, addr);
+            record_node_rerank(home, addr, "remote");
         }
         // Accepted by the node but not provable from its report: recorded as unverified, the same
         // distinction the local path draws.
@@ -6481,13 +6533,12 @@ fn reconcile_jack_rerank_owner(
         );
         return JackRerankVerdict::Fallback;
     }
-    match post_reranker_settings(
+    match post_settings_retrying(
         addr,
         &key,
         true,
         Some((target.url.as_str(), target.model.as_str())),
         target.kind,
-        RERANK_PROBE_TIMEOUT,
     ) {
         Ok((status, _)) if (200..300).contains(&status) => {}
         Ok((status, body)) => {
@@ -6659,7 +6710,7 @@ fn verify_jack_rerank(home: &Path, addr: &str) {
             write_rerank_node_note(home, &line);
         }
     }
-    record_node_rerank(home, addr);
+    record_node_rerank(home, addr, "jack");
 }
 
 /// Stop a Jack-owned reranker recorded by a PREVIOUS node before this run starts its own.
@@ -7048,7 +7099,13 @@ fn write_rerank_value(home: &Path, record: serde_json::Value) {
 /// The setup/start route has already hot-swapped and persisted the managed settings, so this is a
 /// READ-BACK, not a reconciliation: it names what the node says it runs, and an `enabled:false`
 /// report after a successful start is called out as a silent fallback rather than banked as green.
-fn record_node_rerank(home: &Path, addr: &str) {
+///
+/// `tier` is what THIS path just arranged, and the line says it rather than always "managed"
+/// (#857): on a remote start the node's report is a plain health read that knows nothing about the
+/// tier, so a fixed "managed" wording printed "the node reports its managed reranker enabled" on a
+/// start that had just verified a REMOTE endpoint — the log then contradicted itself two lines
+/// apart, and the macOS report read it as the remote being silently overridden.
+fn record_node_rerank(home: &Path, addr: &str, tier: &str) {
     match read_node_rerank(addr) {
         NodeRerankRead::Reported(node) => {
             let now = if node.enabled {
@@ -7056,7 +7113,7 @@ fn record_node_rerank(home: &Path, addr: &str) {
             } else {
                 "off".to_string()
             };
-            let line = format!("Jack: the node reports its managed reranker {now}");
+            let line = format!("Jack: the node reports its {tier} reranker {now}");
             // The read-back is operator evidence of what the node ACTUALLY runs, so it rides the
             // tier line (stderr + debug log) rather than the debug log alone.
             rerank_line(line.clone());
@@ -11277,6 +11334,98 @@ mod tests {
                 "an operator request must carry no agent identity ({header}): {request:?}"
             );
         }
+    }
+
+    /// #857: the node answers a dashboard route only in the browser shape, and it can end that
+    /// answer WITHOUT a header terminator (a refused route closes after its status line). The
+    /// client must still succeed on the good shape and must still hand back the node's status and
+    /// reason on the bad one — throwing those bytes away is what made the reranker save report
+    /// `read response: no header terminator` and turn reranking off although the node had answered.
+    ///
+    /// The stub enforces the node's real rule rather than trusting the client: an `Origin` equal to
+    /// the request authority plus `Sec-Fetch-Site: same-origin` is admitted, anything else gets the
+    /// unterminated `403` the real router sends. Both arms are captured, so the good-path assertion
+    /// cannot pass vacuously on a stub that admits everything.
+    #[test]
+    fn a_same_origin_answer_is_read_and_an_unterminated_refusal_keeps_its_status() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let authority = addr.to_string();
+        let stub_authority = authority.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_full_http_request(&mut stream);
+                let same_origin = request.contains(&format!("Origin: http://{stub_authority}\r\n"))
+                    && request.contains("Sec-Fetch-Site: same-origin");
+                requests.push((same_origin, request));
+                if same_origin {
+                    write_full_http_response(&mut stream, r#"{"enabled":true}"#);
+                } else {
+                    // The refused shape the issue observed: ONE status line, then the close. No
+                    // blank line, no Content-Length, no body — the frame the old client threw away
+                    // with `read response: no header terminator`, taking the 403 with it. The
+                    // reason rides the status line, because an unterminated head HAS no body.
+                    stream
+                        .write_all(b"HTTP/1.1 403 Forbidden: operator authority required\r\n")
+                        .unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+            requests
+        });
+
+        // The good arm: an operator call carries the browser shape and reads the 200 back.
+        let good = http_request_operator(
+            &authority,
+            "GET",
+            "/v1/dashboard/settings/reranker",
+            &[],
+            Duration::from_secs(30),
+        )
+        .expect("a same-origin operator call must reach the stand-in");
+        assert_eq!(good.0, 200);
+        assert_eq!(good.1, br#"{"enabled":true}"#);
+
+        // The bad arm: the SAME route, dialled by hand with the same-origin headers left off. The
+        // stub refuses it in the real node's shape, and the refusal is kept — status and reason
+        // both — instead of collapsing to "no header terminator".
+        let mut bare = TcpStream::connect(&authority).expect("connect the stand-in");
+        bare.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        bare.write_all(
+            b"GET /v1/dashboard/settings/reranker HTTP/1.1\r\nHost: stub\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .unwrap();
+        bare.flush().unwrap();
+        let raw =
+            read_http_response(&mut bare).expect("an unterminated refusal is still an answer");
+        let (status, body) =
+            parse_operator_response(&raw).expect("the refusal must parse to a status");
+        assert_eq!(status, 403, "the node's status must survive: {raw:?}");
+        assert!(
+            body.is_empty(),
+            "an unterminated head carries no body, and must not be invented: {body:?}"
+        );
+        // The node's own words survive because the frame is kept at all: the old client returned
+        // the content-free `read response: no header terminator` and dropped every byte.
+        assert!(
+            String::from_utf8_lossy(&raw).contains("operator authority required"),
+            "the node's own reason must survive: {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].0,
+            "the operator call must have been same-origin"
+        );
+        assert!(!requests[1].0, "the bare call must not have been");
     }
 
     /// #335: the wipe prunes the node's per-identity records but keeps `agents/jack/agent.key`.

@@ -240,6 +240,10 @@ fn read_response<S: std::io::Read>(stream: &mut S, deadline: Instant) -> Result<
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut frame = Frame::Unframed;
+    // Whether the read stopped on a timeout rather than on the peer's close. The two are told
+    // apart in the empty-buffer error below, because they mean opposite things to a caller: a node
+    // that is still loading has simply not answered yet, and one that hung up has.
+    let mut timed_out = false;
     loop {
         if matches!(frame, Frame::Unframed) {
             if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -296,16 +300,33 @@ fn read_response<S: std::io::Read>(stream: &mut S, deadline: Instant) -> Result<
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                break
+                timed_out = true;
+                break;
             }
             Err(e) => return Err(format!("read response: {e}")),
         }
     }
-    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-        Ok(raw)
-    } else {
-        Err("read response: no header terminator".to_string())
+    // #857: an INCOMPLETE head is handed back, not thrown away. A node can write a status line and
+    // a body and still close before the frame is terminated (a refused dashboard route, an aborted
+    // handler). Discarding those bytes replaced the node's own `403 Forbidden: …` with the
+    // content-free `read response: no header terminator`, so the reason never reached the operator
+    // and reranking was turned off over a node that had in fact answered. Zero bytes is the one case
+    // with nothing to parse at all, and WHICH error it is depends on how the read ended:
+    //
+    // * a timeout means the peer is slow, not gone (a model still loading), and the judge's warm-up
+    //   classifies that as "still loading" by looking for the `no header terminator` wording, so
+    //   the wording is kept here deliberately;
+    // * a close means the node really did hang up without answering.
+    if raw.is_empty() {
+        return Err(if timed_out {
+            "read response: read timeout with no header terminator yet (the peer is still \
+             loading?)"
+                .to_string()
+        } else {
+            "read response: the node closed without answering".to_string()
+        });
     }
+    Ok(raw)
 }
 
 /// The browser `Origin` a request to `url` would carry: `<scheme>://<authority>`, exactly the tuple
@@ -317,12 +338,19 @@ pub(crate) fn origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", url.host_header))
 }
 
+/// Split a raw answer into its status and decoded body.
+///
+/// #857: the head terminator is OPTIONAL. A truncated answer still carries a status line and often
+/// the node's own reason, so the caller gets a status back and can report what the node said. The
+/// header block ends at the first blank line when there is one, and at end-of-buffer when there is
+/// not — an unterminated head simply has no body. A first line that is not a status line is still a
+/// named error, because a caller cannot act on a status it could not read.
 fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed response: no header terminator".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
+    let (head, raw_body) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(sep) => (&raw[..sep], &raw[sep + 4..]),
+        None => (raw, &raw[raw.len()..]),
+    };
+    let head = String::from_utf8_lossy(head);
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let status = status_line
@@ -330,7 +358,6 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("malformed status line: `{status_line}`"))?;
-
     let mut chunked = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -342,7 +369,6 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         }
     }
 
-    let raw_body = &raw[sep + 4..];
     let body = if chunked {
         decode_chunked(raw_body)?
     } else {
@@ -445,6 +471,44 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/x", addr.port());
         let err = request_timeout(&url, "GET", &[], b"", Duration::from_millis(200)).unwrap_err();
         assert!(err.contains("deadline elapsed"), "{err}");
+    }
+
+    /// #857: a node can answer with a status line and a refusal body and still close before the
+    /// frame is terminated. Those bytes ARE the answer: dropping them replaced the node's own
+    /// refusal with the content-free `read response: no header terminator`, which is the client
+    /// error the rerank save printed while turning reranking off over a node that had answered.
+    ///
+    /// Non-vacuous: before the fix `request` returned `Err` and the `expect` panics. An
+    /// unterminated head has no body, so the body is empty by construction.
+    #[test]
+    fn an_unterminated_refusal_keeps_its_status() {
+        let url = serve_once("HTTP/1.1 403 Forbidden: operator authority required\r\n");
+        let r = request(&url, "GET", &[], b"").expect("an unterminated refusal is still an answer");
+        assert_eq!(r.status, 403);
+        assert!(
+            r.body.is_empty(),
+            "an unterminated head has no body: {:?}",
+            r.body
+        );
+    }
+
+    /// The ONE case with nothing to parse at all. A timeout means the peer is SLOW, not gone (a
+    /// model still loading), and the judge's warm-up classifies "still loading" on exactly this
+    /// wording — so it must keep saying `no header terminator` rather than becoming a hard failure.
+    #[test]
+    fn an_empty_timeout_still_says_no_header_terminator() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            // Accept and answer nothing at all: a node whose model is still loading.
+            if let Ok((sock, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(3000));
+                drop(sock);
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/x", addr.port());
+        let err = request_timeout(&url, "GET", &[], b"", Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("no header terminator"), "{err}");
     }
 
     /// `https://` is a channel this client now speaks, so the scheme refusal must be reserved for
