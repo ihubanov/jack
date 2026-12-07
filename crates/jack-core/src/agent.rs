@@ -3245,6 +3245,15 @@ pub struct Agent {
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
     language_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #863: the judge that classifies an end-of-turn reply as asking the user to decide, so a
+    /// conditional offer stops the turn instead of triggering the "announced but stopped" nudge.
+    ///
+    /// `None` is not "no opinion": [`crate::narration::classify_consent`] reads a missing transport
+    /// as an OUTAGE and stops — the doubt rule. The phrase fast path still answers first, so even
+    /// an unarmed run suppresses the reported shape.
+    consent_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #863: how many turns the consent test stopped and how many it let continue, for `vitals`.
+    consent_stats: Arc<crate::narration::ConsentCounters>,
     /// #806: whether a caught drift is CORRECTED — the regenerated request restates the directive
     /// at its end and the operator gets a `-!-` notice. Off by default (see
     /// [`crate::language_guard::CorrectionSettings`]); `Copy`, so it is a plain field.
@@ -3586,6 +3595,8 @@ impl Agent {
             api_ms_spent: Arc::new(AtomicU64::new(0)),
             children_usage: Arc::new(Mutex::new(UsageTotals::default())),
             language_judge: None,
+            consent_judge: None,
+            consent_stats: Arc::new(crate::narration::ConsentCounters::default()),
             language_correction: crate::language_guard::CorrectionSettings::install_default(),
             language_restate: AtomicBool::new(false),
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
@@ -3616,6 +3627,8 @@ impl Agent {
         crate::language_guard::register_live_stats(Arc::clone(&agent.language_stats));
         // #725: publish the empty-stream tally for the same in-session `vitals` watch.
         crate::empty_stream::register_live_stats(Arc::clone(&agent.empty_stream));
+        // #863: publish the consent tally for the same watch.
+        crate::narration::register_live_stats(Arc::clone(&agent.consent_stats));
         agent
     }
 
@@ -3982,6 +3995,23 @@ impl Agent {
     ) -> Self {
         self.language_judge = judge;
         self
+    }
+
+    /// #863: arm the end-of-turn **consent** classifier with Hunch.
+    ///
+    /// `None` is not "no judge, so nudge": [`crate::narration::classify_consent`] treats a missing
+    /// transport as an outage and stops, which is the issue's doubt rule. Armed with the session's
+    /// own transport on the interactive lane; a headless run never reaches the arm.
+    #[must_use]
+    pub fn with_consent_judge(mut self, judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>) -> Self {
+        self.consent_judge = judge;
+        self
+    }
+
+    /// #863: this run's consent tally, for the `vitals` row and the exit summary.
+    #[must_use]
+    pub fn consent_stats(&self) -> crate::narration::ConsentStats {
+        self.consent_stats.snapshot()
     }
 
     /// #806: arm (or disarm) the drift **correction**.
@@ -7714,28 +7744,48 @@ impl Agent {
             //  (vii) `background_outstanding` is the #596 re-land carve-out, reused rather than
             //      recomputed — with a child live, ending is RIGHT and the relay turn carries the
             //      report, so continuing here would hold the run inside the loop and lose it.
-            let forward_intent = !self.config.dispatch.headless
+            //
+            // #863: (iii) widened from "the last sentence carries a `?` or an interrogative" to a
+            // CLASSIFIED question, because the shape that bypassed consent was a conditional offer
+            // — "Say the word and I'll dig into the failure causes" — which has no `?`, no
+            // interrogative, and matches "I'll". The classifier only runs when every other clause
+            // above has already passed, so a turn that could not continue for any other reason
+            // costs no call, and `decide_interactive_asked` fails toward STOP on every doubt.
+            let armed = !self.config.dispatch.headless
                 && self.config.narration.forward_intent
                 && open_objectives > 0
                 && !failed_call
                 && !permission_refused
                 && !background_outstanding
-                && forward_continues < crate::narration::INTERACTIVE_MAX_CONTINUATIONS
-                && crate::narration::decide_interactive(
-                    &turn_text(&turn.blocks),
+                && forward_continues < crate::narration::INTERACTIVE_MAX_CONTINUATIONS;
+            let forward_intent = if armed {
+                let said = turn_text(&turn.blocks);
+                let intent = crate::narration::decide_interactive_asked(
+                    &said,
                     open_objectives > 0,
-                ) == crate::narration::Decision::Continue;
-            if forward_intent {
+                    self.consent_judge.as_deref(),
+                )
+                .await;
+                // Counted and logged on BOTH answers, not only the firing: a suppression nobody
+                // counted is how #863 stayed invisible, and the line names the REASON so an outage
+                // (`reason=classifier-failed`) reads differently from the fix working
+                // (`reason=phrase`).
+                self.consent_stats.note(intent.decision);
+                crate::narration::log_decision(turns, open_objectives, intent);
+                if intent.decision == crate::narration::Decision::Continue {
+                    Some(said)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(said) = forward_intent {
                 forward_continues += 1;
                 // The re-prompt IS a fresh chance: the model is told to carry on, so a fault that
                 // held the arm back once must not also refuse it the chance it just asked for.
                 failed_call = false;
                 permission_refused = false;
-                jack_provider::debug::log(&format!(
-                    "forward-intent-tool-free-turn round={turns} \
-                     continues={forward_continues} open_objectives={open_objectives} \
-                     action=continue"
-                ));
                 if let Some(obs) = observer {
                     obs.notice(&format!(
                         "the reply announced a next step and stopped — re-prompting \
@@ -7743,10 +7793,13 @@ impl Agent {
                         crate::narration::INTERACTIVE_MAX_CONTINUATIONS
                     ));
                 }
+                // #863 item 3: the text itself differs when the reply asks the user something.
+                // "Do it now" is wrong for a reply that is WAITING on an answer — it is what the
+                // model obeyed when it skipped the operator's go-ahead in the report.
                 messages.push(Message {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
-                        text: crate::narration::FORWARD_INTENT_CONTINUE.to_string(),
+                        text: crate::narration::nudge_text(&said).to_string(),
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,

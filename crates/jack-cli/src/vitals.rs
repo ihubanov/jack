@@ -171,6 +171,14 @@ pub enum Expectation {
     /// [`Self::DenseTierEngaged`] and [`Self::LanguageDrift`], the evidence is the session's own live
     /// counters: a fresh `jack vitals` process has no session and SKIPs.
     EmptyStream,
+    /// The end-of-turn consent test's counters — #863 (a turn that asked the operator for the
+    /// go-ahead was nudged to "do it now" and acted without the answer).
+    ///
+    /// The test answers a valid stop; what needs a number is the RATIO. A session that suppresses
+    /// every nudge is a classifier that has stopped answering, while a normal one suppresses some
+    /// and continues some. A large `classifier-failed` share in the debug line is the outage form.
+    /// Its evidence is the session's own live counters, so a fresh `jack vitals` process SKIPs.
+    ForwardIntentConsent,
     /// The memory switch is the one the operator set — #726.
     ///
     /// The miss this exists for is an absence read as a fault: a sandbox that forbids Jack's SAGE
@@ -202,6 +210,7 @@ impl Expectation {
             Self::LanguageDrift => "language-drift",
             Self::HookCommandsResolve => "hook-commands-resolve",
             Self::EmptyStream => "empty-stream",
+            Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
         }
     }
@@ -253,6 +262,10 @@ impl Expectation {
             }
             Self::EmptyStream => {
                 "an empty stream is discarded and retried, and the counts are visible (#725)"
+            }
+            Self::ForwardIntentConsent => {
+                "a turn that asks the user to decide is not nudged to act, and both counts are \
+                 visible (#863)"
             }
             Self::MemoryMode => {
                 "the memory tier is the one JACK_MEMORY selects, and an absent tier is by \
@@ -330,6 +343,11 @@ impl Expectation {
             Self::MemoryMode => Some(
                 "set JACK_MEMORY to managed, remote or off — an unreadable value keeps memory \
                  MANAGED and is reported here",
+            ),
+            Self::ForwardIntentConsent => Some(
+                "a continued count with no suppressions means replies are being nudged even when \
+                 they ask: check JACK_FORWARD_INTENT_CONTINUE is not off and re-read the \
+                 `forward-intent-tool-free-turn … reason=` debug line",
             ),
         }
     }
@@ -497,6 +515,7 @@ pub fn run_all() -> Vec<Check> {
         check_language_drift(),
         check_hooks(config_home.as_deref()),
         check_empty_stream(),
+        check_forward_intent_consent(),
         check_memory_mode(),
     ]
 }
@@ -2354,6 +2373,53 @@ fn check_language_drift() -> Check {
 /// #725: the empty-stream row — retries spent, and turns stranded by an equally empty retry.
 fn check_empty_stream() -> Check {
     empty_stream_row(jack_core::empty_stream::live_stats())
+}
+
+/// #863: the consent row — turns a question stopped, versus turns that continued.
+fn check_forward_intent_consent() -> Check {
+    forward_intent_consent_row(jack_core::narration::live_stats())
+}
+
+/// The pure core of [`check_forward_intent_consent`]: no process handle, so every arm is testable.
+///
+/// The row reports the RATIO rather than one count, because neither number means anything alone: a
+/// session with suppressions is the fix working, while suppressions with NO continues is a
+/// classifier stuck on "stop". The reverse — continues and no suppression — is possible too (a run
+/// where every reply really did owe its next step) and is only worth a WARN, since it costs the
+/// user a message at most.
+fn forward_intent_consent_row(stats: Option<jack_core::narration::ConsentStats>) -> Check {
+    let expectation = Expectation::ForwardIntentConsent;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed an agent, so there are no counters to read; the \
+             row speaks inside a run",
+        );
+    };
+    // The counters in the module's own `--debug` line shape, so this row and the trace log are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if !stats.decided_anything() {
+        return Check::skip(
+            expectation,
+            format!("armed but no tool-free turn reached the test yet: {counters}"),
+        );
+    }
+    if stats.suppressed > 0 {
+        // A suppression is the correct answer to an ask, so this PASSES; the counters still ride
+        // the line so "the fix fired" is measured rather than assumed.
+        return Check::pass(
+            expectation,
+            format!(
+                "{} turn(s) asked the user and were left to wait: {counters}",
+                stats.suppressed
+            ),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!("every tool-free turn continued — none asked the user: {counters}"),
+    )
 }
 
 /// The pure core of [`check_empty_stream`]: no process handle, so every arm is testable.
