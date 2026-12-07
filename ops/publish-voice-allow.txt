@@ -139,3 +139,14 @@ crates/jack-cli/src/squire_assets.rs	//!    (`<home>/.claude/plugins/marketplace
 crates/jack-cli/src/squire_assets.rs	//!    `.claude-plugin/plugin.json` is Squire's own manifest.	Squire install layout (#797): names the manifest the version is read from; a doc line cannot interpolate the constant.
 crates/jack-cli/src/squire_assets.rs	/// Where the Squire Claude-plugin checkout lives under the user's home.	Squire install layout (#797): the doc line on the one constant holding the checkout subpath.
 crates/jack-cli/src/squire_assets.rs	pub(crate) const PLUGIN_SUBPATH: &str = ".claude/plugins/marketplaces/squire/plugin";	Squire install layout (#797): THE definition of the checkout subpath - the one line every reader goes through.
+crates/jack-cli/assets/herdr/agent-detection/jack.toml	#     `aliases`). `claude` is the label whose screen shape Jack shares, so it is	Kind file: herdr's `Agent` enum has no `jack`; `claude` is the label it resolves and whose screen shape Jack shares
+crates/jack-cli/assets/herdr/agent-detection/jack.toml	aliases = ["claude"]	Kind file: the alias herdr matches the file against, because a `jack.toml` is never read
+crates/jack-cli/src/herdr_cmd.rs	/// `lookup_agent` has no `jack` arm — so a file at `jack.toml` would never be read. `claude` is	Doc of `KIND_LABEL`: names the measured reason the label is not `jack`
+crates/jack-cli/src/herdr_cmd.rs	/// declares `aliases = ["claude"]` and lands as `claude.toml`. `--label` overrides this.	Doc of `KIND_LABEL`: states the alias and filename the kind file is installed under
+crates/jack-cli/src/herdr_cmd.rs	const KIND_LABEL: &str = "claude";	The install label constant itself
+crates/jack-cli/src/herdr_cmd.rs	    command.env("HERDR_AGENT", "claude");	The launcher sets the env hint herdr resolves, so the pane is detected as an agent at all
+crates/jack-cli/src/herdr_cmd.rs	    /// The label to install under. Defaults to herdr's `claude` label (see the verb's own doc).	`install-kind --label` help text, naming the default
+crates/jack-cli/tests/herdr_chat_kind_853.rs	    // `claude.toml`, NOT `jack.toml` — herdr only reads an override for an agent its own enum	Test comment: the case asserts the filename herdr actually reads
+crates/jack-cli/tests/herdr_chat_kind_853.rs	        .join("claude.toml");	Test: the asserted install path
+crates/jack-cli/tests/herdr_chat_kind_853.rs	        body.contains(r#"aliases = ["claude"]"#),	Test: asserts the installed file declares the alias
+crates/jack-cli/tests/herdr_chat_kind_853.rs	            .join("claude.toml")	Test: the XDG install path the file must land at

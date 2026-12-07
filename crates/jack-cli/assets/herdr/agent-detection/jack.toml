@@ -1,0 +1,96 @@
+# Jack's herdr agent-kind file (`jack herdr install-kind`).
+#
+# herdr reads these rules against the live bottom of a pane to decide whether the
+# agent in it is idle, working or blocked. Every matcher below fires on text Jack
+# really draws (the sources are named per rule), so nothing here is invented.
+#
+# Two facts force the shape of this file on herdr 0.8.2:
+#
+#   * herdr's own `Agent` enum has no `jack`, so a pane is only identified as an
+#     agent at all via the documented `HERDR_AGENT=<label>` hint (`jack herdr chat`
+#     sets it). The `id` stays `jack` for the day herdr learns the name.
+#   * an override file is looked up by herdr's *label* for an agent it already
+#     knows (an id that does not equal the label is accepted only through
+#     `aliases`). `claude` is the label whose screen shape Jack shares, so it is
+#     listed as an alias and is what the installer writes by default.
+id = "jack"
+version = "2026.12.07.1"
+min_engine_version = 3
+updated_at = "2026-12-07T00:00:00Z"
+aliases = ["claude"]
+
+# A permission or question prompt. It outranks working because a prompt can be
+# drawn while a turn is still legally running, and the prompt is the thing the
+# operator must act on.
+#
+# `Do you want to ` is the question line of every permission variant
+# (crates/jack-tui/src/permission_dialog.rs: `write_like`, `bash`, `plan_enter`,
+# `plan_exit`, `generic`). `✔ Submit` is the question dialog's chip-row submit
+# marker, and `Accessing workspace:` the workspace-trust header.
+[[rules]]
+id = "prompt_blocked"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(24)"
+visible_blocker = true
+any = [
+  { contains = ["Do you want to "] },
+  { contains = ["✔ Submit"] },
+  { contains = ["Accessing workspace:"] },
+]
+
+# The footer every permission dialog carries. Split out so the footer alone still
+# blocks if the question scrolled out of the region.
+[[rules]]
+id = "prompt_footer_blocked"
+state = "blocked"
+priority = 1190
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+contains = ["Esc to cancel"]
+
+# A live turn: the activity field is `<spinner> <Verb>`, where a spinner frame is
+# exactly three glyphs drawn from the breath ring
+# (crates/jack-tui/src/status.rs `SPINNER_FRAMES`: `.`, `ₒ`, `∘`, `ᵒ`, `°`) and the
+# verb follows the space (crates/jack-tui/src/irc.rs `activity_field`).
+[[rules]]
+id = "spinner_working"
+state = "working"
+priority = 1100
+region = "bottom_non_empty_lines(12)"
+visible_working = true
+line_regex = ['^[.\x{2092}\x{2218}\x{1d52}\x{b0}]{3} \S']
+
+# The interrupt hint, drawn bracketed while — and only while — a turn runs
+# (crates/jack-tui/src/tui.rs, from keymap `interrupt_hint`). Belt to the
+# spinner's braces: a reduced-motion or narrow terminal can shed the activity
+# field but never this.
+[[rules]]
+id = "interrupt_hint_working"
+state = "working"
+priority = 1090
+region = "bottom_non_empty_lines(12)"
+visible_working = true
+contains = ["esc to interrupt"]
+
+# Ready for input: a bare composer prompt at the bottom. Anchored with `\s*$` so a
+# permission option row (`❯ 1. Yes`) does not read as idle.
+[[rules]]
+id = "composer_idle"
+state = "idle"
+priority = 900
+region = "bottom_non_empty_lines(6)"
+visible_idle = true
+line_regex = ['^\x{276f}\s*$']
+
+# Fallback: Jack's wordmark or any other frame of a Jack session still means "a
+# Jack pane with nothing asking for you".
+[[rules]]
+id = "wordmark_unknown"
+state = "unknown"
+priority = 100
+region = "bottom_non_empty_lines(24)"
+any = [
+  { contains = ["herdr-web"] },
+  { contains = ["jack"] },
+]
