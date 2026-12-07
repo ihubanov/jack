@@ -166,9 +166,7 @@ fn scratch_home(label: &str) -> std::path::PathBuf {
 fn live_scratch_path(body: &str) -> Option<String> {
     let start = body.find(MARK_PATH)? + MARK_PATH.len() - 1;
     let rest = &body[start..];
-    let end = rest
-        .find(['"', '\\', ' ', '\n'])
-        .unwrap_or(rest.len());
+    let end = rest.find(['"', '\\', ' ', '\n']).unwrap_or(rest.len());
     Some(rest[..end].to_string())
 }
 
