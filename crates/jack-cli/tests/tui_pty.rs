@@ -3511,7 +3511,8 @@ fn gate72_a_release_copies_the_selection_and_clears_the_highlight() {
     let copied = await_copy(&sess);
     assert!(
         copied.contains(&label),
-        "the release copied no text from the dragged row ({label}): {copied:?}"
+        "the release copied no text from the dragged row ({label}): {copied:?}\nGRID:\n{}",
+        sess.grid_text()
     );
     await_or_block!(
         sess.wait_until(|s| s.reversed_rows().is_empty()),

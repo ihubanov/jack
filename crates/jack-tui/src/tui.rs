@@ -221,9 +221,19 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
 /// scrolls in place instead of pushing the conversation off the pane; the rest is one keypress
 /// away in the expand pager.
 const CARD_TAIL: usize = 4;
-/// A running card's total height: a top rule, the call header, [`CARD_TAIL`] tail rows and a
-/// bottom rule. The budget below counts in these whole blocks, so no frame is ever cut open.
-const CARD_HEIGHT: u16 = (CARD_TAIL as u16) + 3;
+/// The rows a running card spends on something other than its command and its output: a top rule,
+/// a bottom rule and the separation between command and output. A block is
+/// `CARD_CHROME + command rows + CARD_TAIL`, which VARIES (#832 made the command multi-row), so
+/// the budget below measures each block instead of assuming one height.
+const CARD_CHROME: usize = 3;
+/// The most **command** rows a running card will spend before the rest is capped behind a
+/// `… +K lines (ctrl+o)` marker (#832).
+///
+/// The pane budget ([`ACTIVITY_MAX`]) is shared with the agent tree, so a command cannot have all
+/// of it. Four rows reads a real multi-line command — the operator's own report was a three-line
+/// `H=…`, `timeout … ssh …` and `cd …; rm -rf …` — and still leaves the output tail and a second
+/// live card on screen. What the cap hides is one `ctrl+o` away, and the marker says so.
+const CARD_CMD_MAX: usize = 4;
 /// The most rows the pinned activity pane may take from the transcript (#319). Cards and the
 /// agent tree share it; anything beyond is summarised rather than squeezing the conversation.
 const ACTIVITY_MAX: u16 = 12;
@@ -232,8 +242,13 @@ const ACTIVITY_MAX: u16 = 12;
 /// output, each folded to `inner` columns so the pane's right edge never cuts a line it could
 /// have wrapped. The work is bounded whatever the output size — only the last [`CARD_TAIL`]
 /// logical lines are folded, and one over-long line keeps only its own tail, marked `…` at the
-/// front so the operator can see the row did not begin there. Rows are padded to exactly
-/// [`CARD_TAIL`], so a card's height does not depend on what it has printed.
+/// front so the operator can see the row did not begin there.
+///
+/// #832: rows are padded only as far as there is output — never to a full [`CARD_TAIL`] over an
+/// empty body. A card that has printed nothing is the box around its command, with no blank rows
+/// under it, and it GROWS to its four-row tail as output lands. Growth stops at [`CARD_TAIL`], so
+/// a chatty command still scrolls in place rather than pushing the conversation off the pane; the
+/// old constant padding is what left the operator staring at empty rows the box would not use.
 fn card_tail(full: &str, inner: usize) -> Vec<String> {
     let inner = inner.max(8);
     let logical: Vec<&str> = full.lines().collect();
@@ -263,10 +278,97 @@ fn card_tail(full: &str, inner: usize) -> Vec<String> {
             }
         }
     }
-    while rows.len() < CARD_TAIL {
-        rows.push(String::new());
+    // Keep the newest CARD_TAIL rows, but do not invent blank ones (#832): a card with no output
+    // yet shows none, and one with one line shows one.
+    let want = rows.len().min(CARD_TAIL);
+    rows.split_off(rows.len() - want)
+}
+
+/// The rows a running card's **command** takes (#832): line breaks preserved, every line folded
+/// to `inner` columns, and at most [`CARD_CMD_MAX`] content rows.
+///
+/// The old card put the whole summary into one ratatui [`Line`], and a `Line` never breaks on
+/// `\n` — so a multi-line command's lines ran together (`…/data/isiran` + `rm -f` read as
+/// `/data/isiranrm -f`, a different command) and that single row was then clipped at the pane
+/// edge while the box had empty rows below it. Folding happens here rather than in the paragraph
+/// so the row budget is exact and a card's height is known before it is drawn.
+///
+/// `stamp` is the spinner and elapsed clock. It rides the FIRST row, where the old header put it,
+/// so a one-line command renders exactly as before. When the rows overrun [`CARD_CMD_MAX`] the
+/// remainder becomes one `… +K lines (key)` marker, named with the LIVE key (T-50); a `None`
+/// hint leaves the key off rather than naming a chord that cannot be honoured.
+fn card_command(
+    summary: &str,
+    inner: usize,
+    stamp: &str,
+    hint: Option<&str>,
+) -> Vec<(String, bool)> {
+    let inner = inner.max(8);
+    let stamp_w = stamp.chars().count() + 3;
+    let mut logical: Vec<&str> = summary.split('\n').collect();
+    // A CRLF command would otherwise render a stray `\r` on every row.
+    for line in &mut logical {
+        if let Some(stripped) = line.strip_suffix('\r') {
+            *line = stripped;
+        }
     }
-    rows.split_off(rows.len() - CARD_TAIL)
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    for (index, line) in logical.iter().enumerate() {
+        // The first row also carries the clock, so it folds that much narrower — but never below
+        // a readable floor, whatever the stamp's own width came to.
+        let budget = if index == 0 {
+            inner.saturating_sub(stamp_w).max(8)
+        } else {
+            inner
+        };
+        if line.is_empty() {
+            rows.push((String::new(), false));
+            continue;
+        }
+        for chunk in line.chars().collect::<Vec<char>>().chunks(budget) {
+            rows.push((chunk.iter().collect(), false));
+        }
+    }
+    if let Some(first) = rows.first_mut() {
+        first.0.push_str("   ");
+        first.0.push_str(stamp);
+    }
+    // Anything that did not fit on one row — a broken command or a wrapped one — says where the
+    // whole of it is, IN the box. The cap marker alone was not enough: a line that folds to two
+    // rows trips no cap, and the operator was left with a command they could see was cut and no
+    // stated way to reach it. The hint names the LIVE key (T-50); a `None` binding still points at
+    // the transcript rather than naming a chord that does nothing.
+    let folded = rows.len() > 1;
+    if rows.len() > CARD_CMD_MAX {
+        let hidden = rows.len() - (CARD_CMD_MAX - 1);
+        rows.truncate(CARD_CMD_MAX - 1);
+        rows.push((
+            match hint {
+                Some(key) => format!("… +{hidden} lines ({key})"),
+                None => format!("… +{hidden} lines"),
+            },
+            true,
+        ));
+    }
+    if folded {
+        rows.push((
+            match hint {
+                Some(key) => format!("{key} shows the whole command"),
+                None => "the whole command is in the transcript".to_string(),
+            },
+            true,
+        ));
+    }
+    rows
+}
+
+/// One folded command row for a card degraded to a single line (an older live call): the head of
+/// the command and its clock, so a second in-flight call keeps its identity and its liveness.
+fn fold_one_command(head: &str, inner: usize, stamp: &str) -> String {
+    let inner = inner.max(8);
+    let budget = inner.saturating_sub(stamp.chars().count() + 3).max(8);
+    let kept: String = head.chars().take(budget).collect();
+    format!("{kept}   {stamp}")
 }
 
 /// One running tool call, rendered as its own tinted card in the pinned activity pane (#319).
@@ -5672,27 +5774,36 @@ impl<B: Backend> TuiUi<B> {
             }
             Line::from(spans)
         };
-        // Each card is built as one whole block of CARD_HEIGHT rows (a top rule, the header, the
-        // fixed tail, a bottom rule), so the pane budget below can drop a card but never split
-        // one: both frame rules travel with their body.
+        // #832: the command keeps its line breaks and folds inside the box, capped by a marker
+        // that names the live expand key. The cap is what stops a trailing heredoc from pushing
+        // the output tail out of the pane. Each card is still built as one whole block, so the
+        // budget below can drop a card but never split one: both rules travel with their body.
+        let expand_key = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(ComposerKey::ToggleTranscript)
+            .map(|key| key.label());
         let mut blocks: Vec<Vec<Line<'static>>> = Vec::with_capacity(cards.len());
         for card in &cards {
             let rule = "\u{2500}".repeat(w.saturating_sub(2));
-            let mut block: Vec<Line<'static>> = Vec::with_capacity(CARD_HEIGHT as usize);
-            block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
+            let elapsed = card.started.elapsed();
             // #766: the same `. o °` breath as the status row, so the card's mark and the row's
             // agree instead of carrying a second, hand-copied frame set that could drift — and so
             // reduced motion freezes both from one decision (`spinner_mark`).
-            let elapsed_ms = card.started.elapsed().as_millis() as u64;
-            block.push(row(
-                format!(
-                    "\u{2502} {}   {} {:.0}s",
-                    card.summary,
-                    crate::status::spinner_mark(elapsed_ms),
-                    card.started.elapsed().as_secs_f64()
-                ),
-                accent,
-            ));
+            let stamp = format!(
+                "{} {:.0}s",
+                crate::status::spinner_mark(elapsed.as_millis() as u64),
+                elapsed.as_secs_f64()
+            );
+            let mut block: Vec<Line<'static>> =
+                Vec::with_capacity(CARD_CHROME + CARD_CMD_MAX + CARD_TAIL);
+            block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
+            for (text, is_hint) in card_command(&card.summary, inner, &stamp, expand_key.as_deref())
+            {
+                let style = if is_hint { dim } else { accent };
+                block.push(row(format!("\u{2502} {text}"), style));
+            }
             for text in card_tail(&card.full, inner) {
                 block.push(row(format!("\u{2502} {text}"), body));
             }
@@ -5821,7 +5932,6 @@ impl<B: Backend> TuiUi<B> {
             )));
         }
         let cap = ACTIVITY_MAX as usize;
-        let card_h = CARD_HEIGHT as usize;
         // The pane's total is capped (#319). `out` holds the agent tree at this point and is
         // pinned above the composer, so it keeps its rows unless it would fill the pane alone.
         out.truncate(cap);
@@ -5836,9 +5946,12 @@ impl<B: Backend> TuiUi<B> {
         // can split a frame, which is how the old flat truncate left a card unclosed.
         let mut avail = cap - out.len();
         let mut full = 0;
-        for _ in blocks.iter().rev() {
-            if avail >= card_h {
-                avail -= card_h;
+        // #832: a block is no longer a fixed height (its command may take several rows), so each
+        // is measured. A block that does not fit is not started, which keeps a frame whole.
+        for block in blocks.iter().rev() {
+            let height = block.len();
+            if avail >= height {
+                avail -= height;
                 full += 1;
             } else {
                 break;
@@ -5851,7 +5964,17 @@ impl<B: Backend> TuiUi<B> {
             if i >= older {
                 merged.extend(block);
             } else if i >= older - compact {
-                merged.push(block[1].clone());
+                let elapsed = cards[i].started.elapsed();
+                let stamp = format!(
+                    "{} {:.0}s",
+                    crate::status::spinner_mark(elapsed.as_millis() as u64),
+                    elapsed.as_secs_f64()
+                );
+                let head = cards[i].summary.lines().next().unwrap_or("");
+                merged.push(row(
+                    format!("\u{2502} {}", fold_one_command(head, inner, &stamp)),
+                    accent,
+                ));
             }
         }
         // Cards are drawn ABOVE the agent tree, so each recorded index shifts by the card block's
@@ -11393,6 +11516,136 @@ mod tests {
         );
     }
 
+    /// #832: the running-command box keeps the command's LINE BREAKS and folds a long line inside
+    /// the box, instead of flattening everything into one row that joins the words together.
+    ///
+    /// The operator's report is the fixture: a three-line heredoc-ish deployment command whose
+    /// flattened form reads as a DIFFERENT command (`.../data/isiran` + `rm -f` renders
+    /// `/data/isiranrm -f`). Rendered at both 80 and 160 columns, because the defect was a single
+    /// row clipped at the pane edge, and a wide pane must not be the only one that works.
+    #[tokio::test]
+    async fn a_multiline_heredoc_command_keeps_its_breaks_inside_the_box() {
+        // The operator's own report, plus the shape they were writing: a heredoc. Flattened, the
+        // first two lines read as one command (`.../data/isiran` + `rm -f` becoming the bogus
+        // `/data/isiranrm -f`), which is the whole defect.
+        const CMD: &str = "H=FDEF-kai-base-camp-AD\n\
+            timeout 120 ssh -o BatchMode=yes isiran-builder \\\n\
+            'cd /data/isiran && rm -f state/stop; rm -rf state/claims state/active'\n\
+            cat > /tmp/notes.md <<'EOF'\n\
+            # deploy notes\n\
+            stop=1 claims=0\n\
+            EOF";
+        for width in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(width, 20));
+            ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+            ui.emit(UiEvent::ToolCallRequested {
+                turn: 1,
+                call_id: "multi".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({ "command": CMD }),
+            })
+            .await;
+            let text = frame(&ui);
+            // Each line that survives the row cap must START its own row: on one flattened row the
+            // first would run into the second with no separator at all.
+            for line in [
+                "H=FDEF-kai-base-camp-AD",
+                "timeout 120 ssh",
+                "cd /data/isiran",
+            ] {
+                assert!(
+                    text.lines().any(|row| row.contains(line)),
+                    "the command line {line:?} lost its own row at {width} cols: \n{text}"
+                );
+            }
+            // Seven lines overrun the cap, so the rest is CAPPED and said so — not silently cut.
+            assert!(
+                text.contains("\u{2026} +"),
+                "the heredoc overflows the cap and is marked at {width} cols: \n{text}"
+            );
+            // The box still frames the card.
+            assert!(
+                text.contains('\u{256d}') && text.contains('\u{2570}'),
+                "the card keeps its frame at {width} cols: \n{text}"
+            );
+        }
+    }
+
+    /// #832: a single 300-character line folds rather than being guillotined at the pane edge, and
+    /// the box shows the `ctrl+o` hint so the operator can reach the whole command.
+    #[tokio::test]
+    async fn a_very_long_command_wraps_and_caps_with_a_marker() {
+        let long = format!("echo {}", "A".repeat(296));
+        for width in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(width, 20));
+            ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+            ui.emit(UiEvent::ToolCallRequested {
+                turn: 1,
+                call_id: "long".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({ "command": long }),
+            })
+            .await;
+            let text = frame(&ui);
+            // The line is on screen and its tail is reachable by a STATED means: the hint row.
+            assert!(
+                text.contains("AAAA"),
+                "the long command is readable at {width} cols: \n{text}"
+            );
+            let label = ui
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(crate::keymap::ComposerKey::ToggleTranscript)
+                .map(|k| k.label())
+                .expect("expand is bound by default");
+            assert!(
+                text.contains(&format!("{label} shows the whole command")),
+                "the box states how to see all of it ({label:?}) at {width} cols: \n{text}"
+            );
+            // It folded onto more than one row, so the card is taller than the old fixed one.
+            assert!(
+                text.matches("\u{2502} ").count() > 2,
+                "the long command folded instead of clipping at {width} cols: \n{text}"
+            );
+        }
+    }
+
+    /// #832: the row cap names the live expand key, so the hidden command is discoverable — and a
+    /// rebound key is advertised under its new name (T-50), not a hard-coded `ctrl+o`.
+    #[tokio::test]
+    async fn an_overlong_command_caps_with_a_marker_naming_the_live_key() {
+        // Seven short lines, more than CARD_CMD_MAX, so the cap must fire.
+        let cmd: Vec<String> = (1..=7).map(|n| format!("echo LINE_{n}")).collect();
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "cap".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": cmd.join("\n") }),
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("\u{2026} +"),
+            "an over-long command is capped, never silently cut: \n{text}"
+        );
+        // The marker names the LIVE binding (T-50), so it follows a rebind instead of hard-coding
+        // one chord. Read the same table the renderer does rather than assume `^O`.
+        let label = ui
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(crate::keymap::ComposerKey::ToggleTranscript)
+            .map(|k| k.label())
+            .expect("expand is bound by default");
+        assert!(
+            text.contains(&format!("({label})")),
+            "the cap names the live expand key {label:?}: \n{text}"
+        );
+    }
+
     /// #293 (T-07): a tool call has an explicit **in-flight** tier between `ToolCallRequested` and
     /// `ToolCallFinished`, and the header commits exactly once.
     ///
@@ -11551,8 +11804,13 @@ mod tests {
         );
     }
 
-    /// #319: two calls in flight share a 12-row pane. The newest keeps its fixed-height card;
-    /// the older one degrades to its one-line call header, and no half-frame is ever drawn.
+    /// #319: two calls in flight share a 12-row pane. No half-frame is ever drawn, and a second
+    /// call is never invisible — at worst it degrades to its one-line call header.
+    ///
+    /// #832: the tail no longer pads over empty output, so these two small cards (one line each)
+    /// now BOTH fit in full where the padded fixed height had to drop the older to its header.
+    /// The blocking property is unchanged: frames open and close in equal number, and neither call
+    /// is hidden. What the cap still forces is covered by the older card staying reachable.
     #[tokio::test]
     async fn two_live_cards_never_split_a_frame_or_hide_a_call() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
@@ -11591,9 +11849,29 @@ mod tests {
         );
         assert_eq!(
             text.matches('\u{256d}').count(),
-            1,
-            "one fixed-height card fits the capped pane: \n{text}"
+            2,
+            "both small cards fit the capped pane once the tail stops padding (#832): \n{text}"
         );
+        // The padding that used to fill a card with blank rows is gone: with one line of output a
+        // card is command row, that output row, then its closing rule — nothing between them.
+        for (command, output) in [
+            ("$ sleep 30", "still running"),
+            ("$ make -j2", "still running"),
+        ] {
+            let rows: Vec<&str> = text.lines().collect();
+            let at = rows
+                .iter()
+                .position(|row| row.contains(command))
+                .unwrap_or_else(|| panic!("{command} is on screen: \n{text}"));
+            assert!(
+                rows[at + 1].contains(output),
+                "the output follows {command} directly, with no blank padding row: \n{text}"
+            );
+            assert!(
+                rows[at + 2].contains('\u{2570}'),
+                "the card closes right under its output: \n{text}"
+            );
+        }
     }
 
     /// #358 done-when (a): a turn of calls **with reasoning between them** is still ONE summary
