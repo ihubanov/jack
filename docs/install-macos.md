@@ -112,6 +112,10 @@ echo '[ -r ~/.config/jack/env ] && . ~/.config/jack/env' >> ~/.zprofile
 
 Never put a key in a shared file, a command line or a script that others can read.
 
+**For the fully wired setup** (memory with semantic recall, the background companion, and the
+verification and anti-loop checks), add the lines from
+[recommended-settings.md](recommended-settings.md) to the same env file.
+
 **About the memory judge:** on Linux, Jack's bundle includes a small local judge that decides
 which memories to keep. The macOS bundle does not ship it (it needs Python 3.10 or later, and
 macOS ships 3.9), so turn the gate off as above. Memories are then stored without a judge.

@@ -49,6 +49,17 @@ network path — that path needs a package base URL, a sibling binary does not.
 Local model tiers are off by default: `JACK_EMBED_LOCAL=fetch` opts into the
 pinned embedder, `JACK_RERANK=fetch` / `JACK_RERANK_CUDA=skip` the reranker.
 
+## Configure the endpoints and features
+
+Jack needs an OpenAI-compatible model endpoint, and optionally embeddings and reranking for
+memory. [recommended-settings.md](recommended-settings.md) has the full env file: endpoints, the
+memory judge, and the features the maintainers run with. Save it as `~/.config/jack/env`
+(`chmod 600`) and load it from your login profile:
+
+```bash
+echo '[ -r ~/.config/jack/env ] && . ~/.config/jack/env' >> ~/.profile
+```
+
 ## 4. First run
 
 Jack only starts a session in a directory you have trusted. Record it once:
