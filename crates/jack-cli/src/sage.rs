@@ -2180,6 +2180,7 @@ impl SageSurface {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             },
+            GateLocalJudge::from_env(),
         ))
     }
 
@@ -4401,6 +4402,69 @@ enum GateVerdict {
     Reject,
 }
 
+/// The operator switch that stops the LOCAL judge deciding a write at all (#831).
+///
+/// The pre-filter's whole benefit is that it is cheap, but cheap is not free: on the operator
+/// laptop the judge is a 5.1 GB CPU model, so every settled write cold-loads it again after it has
+/// been unloaded. With this off the recorded score is not consulted, every row goes to the main
+/// route, and the local model is never loaded.
+pub(crate) const GATE_LOCAL_JUDGE_ENV: &str = "JACK_GATE_LOCAL_JUDGE";
+
+/// Whether the local judge is allowed to decide a write (#831).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateLocalJudge {
+    /// Default: the local judge accepts a confident score without a main-route call.
+    On,
+    /// `JACK_GATE_LOCAL_JUDGE=off`: never consulted, so the main route decides every write.
+    Off,
+}
+
+impl GateLocalJudge {
+    /// The switch as the current process resolves it.
+    pub(crate) fn from_env() -> Self {
+        resolve_gate_local_judge(std::env::var(GATE_LOCAL_JUDGE_ENV).ok().as_deref()).0
+    }
+
+    /// Whether the pre-filter may fire at all.
+    fn armed(self) -> bool {
+        self == Self::On
+    }
+}
+
+/// Resolve the switch from its raw env value: the arm, plus the line to say about it (if any).
+///
+/// The same asymmetry as [`resolve_memory_tier`], for the same reason: only an explicit `off`
+/// changes anything, and an unreadable value falls back to the default `on`, because a typo must
+/// not silently take a decision away from the gate.
+pub(crate) fn resolve_gate_local_judge(raw: Option<&str>) -> (GateLocalJudge, Option<String>) {
+    let Some(value) = raw else {
+        return (GateLocalJudge::On, None);
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return (
+            GateLocalJudge::Off,
+            Some(format!(
+                "gate: the local judge is OFF — {GATE_LOCAL_JUDGE_ENV}=off, stated by the \
+                 operator, so the pre-filter never fires and the main route decides every write. \
+                 The local model is not loaded. Unset {GATE_LOCAL_JUDGE_ENV} or set it to `on` to \
+                 restore the cheap accept path."
+            )),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("on") {
+        return (GateLocalJudge::On, None);
+    }
+    (
+        GateLocalJudge::On,
+        Some(format!(
+            "warning: {GATE_LOCAL_JUDGE_ENV}=`{value}` is not a value this build reads (accepted: \
+             `on`, `off`), so the local judge stays ON. Set {GATE_LOCAL_JUDGE_ENV}=off if that is \
+             what you meant."
+        )),
+    )
+}
+
 /// The pre-filter's reading of the LOCAL judge's score, for the accept short-circuit.
 ///
 /// Only the accept bar is consulted, because the re-judge thresholds are the gate's own and the
@@ -4434,16 +4498,19 @@ fn main_route_settles(opinion: SecondOpinion) -> Option<GateVerdict> {
 ///   of a pre-filter that may only accept, and it bounds the per-write cost;
 /// * otherwise the main route decides — and it is the ONLY arm that can reject, because a reject is
 ///   irreversible. An answer that is neither verdict (unreachable, refused, no letter) holds;
-/// * no main route at all holds too, so the local judge never rejects on its own anywhere.
+/// * no main route at all holds too, so the local judge never rejects on its own anywhere;
+/// * `local_judge` off skips the pre-filter entirely, so `local` decides nothing and the main route
+///   sees every row — the same rule, with the cheap arm unplugged.
 #[cfg(any(feature = "live-transport", test))]
 fn gate_verdict(
     local: Option<f64>,
     content: &str,
     main: Option<&dyn Fn(&str) -> SecondOpinion>,
+    local_judge: GateLocalJudge,
 ) -> GateVerdict {
     // Rule 4: the cheap arm never costs a main-route call, and it is the only arm that fires
-    // without one.
-    if prefilter_accepts(local) {
+    // without one. Switched off, it fires for nothing at all.
+    if local_judge.armed() && prefilter_accepts(local) {
         return GateVerdict::Accept;
     }
     let Some(main) = main else {
@@ -4459,12 +4526,22 @@ fn gate_verdict(
 /// The audit note recorded on a row the write path settles (#831).
 ///
 /// The note is what a later reader has once the process log is gone, so it names the route that
-/// settled the row and, on the accept arm, that the node has not applied it yet.
+/// settled the row and, on the accept arm, that the node has not applied it yet. With the local
+/// judge switched off it says so instead of quoting a score the reader would otherwise assume was
+/// weighed.
 #[cfg(any(feature = "live-transport", test))]
-fn gate_route_note(verdict: GateVerdict, local: Option<f64>) -> String {
-    let local = match local {
-        Some(p) => format!("the local judge scored p={p:.2}, "),
-        None => "the local judge recorded no score, ".to_string(),
+fn gate_route_note(
+    verdict: GateVerdict,
+    local: Option<f64>,
+    local_judge: GateLocalJudge,
+) -> String {
+    let local = if !local_judge.armed() {
+        format!("the local judge is off ({GATE_LOCAL_JUDGE_ENV}=off), ")
+    } else {
+        match local {
+            Some(p) => format!("the local judge scored p={p:.2}, "),
+            None => "the local judge recorded no score, ".to_string(),
+        }
     };
     match verdict {
         GateVerdict::Accept => format!(
@@ -4507,6 +4584,7 @@ fn settle_held_items(
     items: &[jack_sage::HeldItem],
     main: Option<&dyn Fn(&str) -> SecondOpinion>,
     decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
+    local_judge: GateLocalJudge,
 ) -> HeldSettle {
     let mut out = HeldSettle::default();
     for item in items {
@@ -4517,7 +4595,7 @@ fn settle_held_items(
             out.verdicts.push(held_verdict_text(item));
             continue;
         };
-        let verdict = gate_verdict(local, &content, main);
+        let verdict = gate_verdict(local, &content, main, local_judge);
         if verdict == GateVerdict::Hold {
             // A hold IS the node's verdict standing, so the row keeps the node's own reason.
             out.verdicts.push(held_verdict_text(item));
@@ -4527,7 +4605,7 @@ fn settle_held_items(
             GateVerdict::Accept => jack_sage::ReviewDecision::Accept,
             _ => jack_sage::ReviewDecision::Reject,
         };
-        let note = gate_route_note(verdict, local);
+        let note = gate_route_note(verdict, local, local_judge);
         match decide(&item.memory_id, decision, &note) {
             Ok(()) => {
                 if decision == jack_sage::ReviewDecision::Accept {
@@ -7595,10 +7673,15 @@ mod tests {
     #[test]
     fn a_local_miss_the_main_route_calls_lasting_is_accepted_not_rejected() {
         let lasting = |_: &str| SecondOpinion::Lasting;
-        let verdict = gate_verdict(Some(0.10), "a CI fact worth keeping", Some(&lasting));
+        let verdict = gate_verdict(
+            Some(0.10),
+            "a CI fact worth keeping",
+            Some(&lasting),
+            GateLocalJudge::On,
+        );
         assert_eq!(verdict, GateVerdict::Accept);
         // And the note a later reader gets says which arm decided, not which arm guessed.
-        let note = gate_route_note(verdict, Some(0.10));
+        let note = gate_route_note(verdict, Some(0.10), GateLocalJudge::On);
         assert!(note.contains("says lasting"), "{note}");
         assert!(note.contains("p=0.10"), "{note}");
     }
@@ -7608,12 +7691,17 @@ mod tests {
     fn a_reject_needs_the_main_route_to_say_not_lasting() {
         let no = |_: &str| SecondOpinion::NotLasting;
         assert_eq!(
-            gate_verdict(Some(0.05), "a transient note", Some(&no)),
+            gate_verdict(
+                Some(0.05),
+                "a transient note",
+                Some(&no),
+                GateLocalJudge::On
+            ),
             GateVerdict::Reject
         );
         // The same score with no route at all only holds: the local judge can veto nothing.
         assert_eq!(
-            gate_verdict(Some(0.05), "a transient note", None),
+            gate_verdict(Some(0.05), "a transient note", None, GateLocalJudge::On),
             GateVerdict::Hold
         );
     }
@@ -7623,7 +7711,7 @@ mod tests {
     fn an_unreachable_main_route_holds_the_write() {
         let down = |_: &str| SecondOpinion::Unavailable("the route is down".to_string());
         assert_eq!(
-            gate_verdict(Some(0.03), "anything", Some(&down)),
+            gate_verdict(Some(0.03), "anything", Some(&down), GateLocalJudge::On),
             GateVerdict::Hold,
             "a gate that cannot ask must not destroy the row"
         );
@@ -7639,10 +7727,106 @@ mod tests {
             SecondOpinion::NotLasting
         };
         assert_eq!(
-            gate_verdict(Some(0.97), "a lasting decision", Some(&never)),
+            gate_verdict(
+                Some(0.97),
+                "a lasting decision",
+                Some(&never),
+                GateLocalJudge::On
+            ),
             GateVerdict::Accept
         );
         assert_eq!(asked.get(), 0, "the pre-filter must not spend a route call");
+    }
+
+    /// #831 review finding: with the local judge off, NO call reaches it.
+    ///
+    /// The recorded score is still on the row, so the pre-filter is the only thing that could use
+    /// it. Off, a confident 0.99 must not short-circuit: the main route is asked for that row and
+    /// the local model is never loaded. On, the same row never reaches the route at all — which is
+    /// the other half of the claim, and the reason the switch has to exist.
+    #[test]
+    fn the_off_switch_means_no_write_reaches_the_local_judge() {
+        let asked = std::cell::Cell::new(0usize);
+        let route = |_: &str| {
+            asked.set(asked.get() + 1);
+            SecondOpinion::Lasting
+        };
+        let confident = Some(0.99);
+
+        // OFF: the pre-filter fires for nothing, so every row is put to the route.
+        assert_eq!(
+            gate_verdict(confident, "any row", Some(&route), GateLocalJudge::Off),
+            GateVerdict::Accept
+        );
+        assert_eq!(
+            asked.get(),
+            1,
+            "with the judge off the route must be asked about a row the pre-filter would have taken"
+        );
+
+        // ON: the same row is taken by the local score and costs no route call.
+        asked.set(0);
+        assert_eq!(
+            gate_verdict(confident, "any row", Some(&route), GateLocalJudge::On),
+            GateVerdict::Accept
+        );
+        assert_eq!(
+            asked.get(),
+            0,
+            "the pre-filter must still short-circuit when on"
+        );
+    }
+
+    /// Off with no main route holds rather than falling back to the local score.
+    #[test]
+    fn the_off_switch_holds_when_there_is_no_route_to_take_over() {
+        assert_eq!(
+            gate_verdict(Some(0.99), "any row", None, GateLocalJudge::Off),
+            GateVerdict::Hold,
+            "a confident local score must not accept a write the off switch removed"
+        );
+    }
+
+    /// The note names the switch when it is off, instead of a score nothing weighed.
+    #[test]
+    fn a_settled_row_says_the_local_judge_was_off() {
+        let note = gate_route_note(GateVerdict::Accept, Some(0.99), GateLocalJudge::Off);
+        assert!(note.contains("local judge is off"), "{note}");
+        assert!(note.contains(GATE_LOCAL_JUDGE_ENV), "{note}");
+        assert!(
+            !note.contains("p=0.99"),
+            "a score nothing weighted must not read as if it were weighed: {note}"
+        );
+        // On, the score IS the record and must still be quoted.
+        let on = gate_route_note(GateVerdict::Accept, Some(0.99), GateLocalJudge::On);
+        assert!(on.contains("p=0.99"), "{on}");
+    }
+
+    /// The switch reads only an explicit `off`, like the memory-tier switch beside it.
+    #[test]
+    fn the_gate_local_judge_switch_reads_only_an_explicit_off() {
+        assert_eq!(
+            resolve_gate_local_judge(None).0,
+            GateLocalJudge::On,
+            "unset is the default"
+        );
+        assert_eq!(resolve_gate_local_judge(None).1, None, "unset is silent");
+        assert_eq!(resolve_gate_local_judge(Some("off")).0, GateLocalJudge::Off);
+        assert_eq!(
+            resolve_gate_local_judge(Some(" OFF ")).0,
+            GateLocalJudge::Off
+        );
+        assert_eq!(resolve_gate_local_judge(Some("on")).0, GateLocalJudge::On);
+        assert_eq!(resolve_gate_local_judge(Some("on")).1, None);
+        // An unreadable value keeps the judge ON and says so, rather than silently disabling it.
+        let (arm, line) = resolve_gate_local_judge(Some("maybe"));
+        assert_eq!(arm, GateLocalJudge::On);
+        let line = line.expect("a typo must be reported");
+        assert!(line.contains("stays ON"), "{line}");
+        // The off line names the variable, so the operator can undo it.
+        let (arm, line) = resolve_gate_local_judge(Some("off"));
+        assert_eq!(arm, GateLocalJudge::Off);
+        assert!(line.expect("off is stated").contains(GATE_LOCAL_JUDGE_ENV));
     }
 
     /// `show` prints the row before judging it, flattened to one line and clipped.

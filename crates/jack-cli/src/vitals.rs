@@ -1634,6 +1634,9 @@ struct VerdictSourceRead {
     gate_on: bool,
     /// The node's own verdict-cache namespace for its local judge, when it reports one.
     local_judge: String,
+    /// Whether the local judge is allowed to decide a write. `false` is
+    /// `JACK_GATE_LOCAL_JUDGE=off`: the pre-filter never fires and the main route sees every row.
+    local_judge_on: bool,
     /// The model the main route resolves, or empty when none is configured.
     main_route_model: String,
     /// Why the main route cannot be used, when a model is named but the adapter is refused.
@@ -1644,7 +1647,13 @@ impl VerdictSourceRead {
     /// The arm that would settle a verdict right now.
     fn source(&self) -> VerdictSource {
         if !self.main_route_model.is_empty() && self.main_route_problem.is_none() {
+            // The main route decides every row it is asked, and with the pre-filter off it is
+            // asked about every row: `MainRoute` is the shape either way.
             VerdictSource::MainRoute
+        } else if !self.local_judge_on {
+            // Nothing may accept and nothing may reject, so a write is stored unjudged. Reported as
+            // `Neither` rather than `LocalJudgeAlone`: the configured judge cannot fire.
+            VerdictSource::Neither
         } else if self.local_judge.is_empty() {
             VerdictSource::Neither
         } else {
@@ -1677,12 +1686,22 @@ fn verdict_source_row(read: Result<VerdictSourceRead, String>) -> Check {
     } else {
         format!("local judge {}", read.local_judge)
     };
+    // The mode is named on every line: the same source reads very differently depending on whether
+    // the pre-filter is armed, and a bare "the route decides" would hide a 5 GB CPU load.
+    let mode = if read.local_judge_on {
+        "the local judge is ON and may accept outright".to_string()
+    } else {
+        format!(
+            "the local judge is OFF ({}), so the pre-filter never fires and the local model is not \
+             loaded",
+            crate::sage::GATE_LOCAL_JUDGE_ENV
+        )
+    };
     match read.source() {
         VerdictSource::MainRoute => Check::pass(
             expectation,
             format!(
-                "the main route ({}) settles every verdict the {local} does not accept, so only \
-                 the main route may reject (#831)",
+                "{mode}: the main route ({}) settles every verdict, and only it may reject (#831)",
                 read.main_route_model
             ),
         ),
@@ -1696,6 +1715,15 @@ fn verdict_source_row(read: Result<VerdictSourceRead, String>) -> Check {
             }
             Check::warn(expectation, evidence)
         }
+        // Two ways to reach `Neither`, and they need different words: a switched-off judge with no
+        // route is a config the operator chose, an absent one is a node that cannot judge.
+        VerdictSource::Neither if !read.local_judge_on => Check::skip(
+            expectation,
+            format!(
+                "{mode}; no main route is configured either, so nothing settles a verdict and a \
+                 write is stored unjudged"
+            ),
+        ),
         VerdictSource::Neither => Check::skip(
             expectation,
             "neither a local judge nor a main route is configured, so nothing settles a verdict",
@@ -1767,6 +1795,7 @@ fn check_gate_verdict_source(config_home: Option<&Path>) -> Check {
     verdict_source_row(Ok(VerdictSourceRead {
         gate_on,
         local_judge,
+        local_judge_on: crate::sage::GateLocalJudge::from_env() == crate::sage::GateLocalJudge::On,
         main_route_model,
         main_route_problem,
     }))
@@ -3528,6 +3557,7 @@ mod tests {
         let read = |gate_on, local: &str, model: &str, problem: Option<&str>| VerdictSourceRead {
             gate_on,
             local_judge: local.to_string(),
+            local_judge_on: true,
             main_route_model: model.to_string(),
             main_route_problem: problem.map(str::to_string),
         };
@@ -3545,7 +3575,7 @@ mod tests {
         let routed = verdict_source_row(Ok(read(true, "local:abc123", "a-model", None)));
         assert_eq!(routed.level, Level::Pass, "{}", routed.evidence);
         assert!(
-            routed.evidence.contains("a-model") && routed.evidence.contains("only the main route"),
+            routed.evidence.contains("a-model") && routed.evidence.contains("only it may reject"),
             "{}",
             routed.evidence
         );
@@ -3577,6 +3607,55 @@ mod tests {
             verdict_source_row(Err("no node".to_string())).level,
             Level::Skip
         );
+    }
+
+    /// The switch is the operator's lever, so vitals must NAME it — in both directions.
+    ///
+    /// Off with a route is a PASS that says the local model is not loaded; off with no route is a
+    /// SKIP that says a write is stored unjudged, which is a different fault from the WARN above.
+    /// On, the line must not claim anything is off.
+    #[test]
+    fn the_source_row_names_the_local_judge_switch() {
+        let read = |on: bool, local: &str, model: &str| VerdictSourceRead {
+            gate_on: true,
+            local_judge: local.to_string(),
+            local_judge_on: on,
+            main_route_model: model.to_string(),
+            main_route_problem: None,
+        };
+
+        // Off, with a route: PASS, and the line says the local model is not loaded.
+        let off = verdict_source_row(Ok(read(false, "local:abc123", "a-model")));
+        assert_eq!(off.level, Level::Pass, "{}", off.evidence);
+        assert!(
+            off.evidence.contains("local judge is OFF"),
+            "{}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains(crate::sage::GATE_LOCAL_JUDGE_ENV),
+            "the line must name the switch that undoes it: {}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains("is not loaded"),
+            "the point of the switch is the model: {}",
+            off.evidence
+        );
+
+        // Off with no route: SKIP, and it says a write is stored unjudged — NOT the WARN arm.
+        let stranded = verdict_source_row(Ok(read(false, "local:abc123", "")));
+        assert_eq!(stranded.level, Level::Skip, "{}", stranded.evidence);
+        assert!(
+            stranded.evidence.contains("unjudged"),
+            "{}",
+            stranded.evidence
+        );
+
+        // On with a route: PASS, and nothing claims the judge is off.
+        let on = verdict_source_row(Ok(read(true, "local:abc123", "a-model")));
+        assert_eq!(on.level, Level::Pass, "{}", on.evidence);
+        assert!(on.evidence.contains("local judge is ON"), "{}", on.evidence);
     }
 
     // ---- #798 item 3: the banner's judge-health fact --------------------------------------
