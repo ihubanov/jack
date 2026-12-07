@@ -2103,52 +2103,79 @@ impl SageSurface {
         self.sage.client().transport().staged_contents()
     }
 
-    /// #448: the node's own verdict for each of THIS turn's submitted records that its memory
-    /// gate is holding.
+    /// The queue's rows for THIS turn's submitted records (#831), with their scores and ids.
     ///
-    /// The verdict is read from the node's operator review queue
-    /// (`GET /v1/dashboard/memory/review-queue`, [`jack_sage::ReviewClient`]), whose rows carry
-    /// the judge's `reason` and `p_yes` — the only captured surface that has them. The queue is
-    /// device-wide, so a row is attributed to this turn only by exact content; the submit
-    /// response's post-commit shape is unspecified (spec `sage-client.md` §3.2), so nothing is
-    /// read from it. A write the queue does not list is **not** reported held: the queue is what
-    /// the node actually says.
-    ///
-    /// `Some` when the node's queue was read — possibly with no matching row, which is the
-    /// queue's own answer. `None` when the gate is not active, nothing was submitted, or the
-    /// queue cannot be read (a loud `--debug` line names that case — a held write must not vanish
-    /// silently); the caller then falls back to the startup probe's reason rather than treating
-    /// an unreadable queue as "nothing was held for lack of a verdict".
+    /// The caller settles the row from the judge's `p_yes` and addresses the decision to its id,
+    /// so the rows are returned whole rather than flattened to words. Same guards, same
+    /// content attribution, same `None` contract as the read above.
     #[cfg(feature = "live-transport")]
-    pub(crate) fn held_verdicts(
+    fn held_items(
         &self,
         submitted: &[String],
         gate_active: bool,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<jack_sage::HeldItem>> {
         if submitted.is_empty() || !gate_active {
             return None;
         }
         let endpoint = self.sage.client().transport().node_endpoint()?;
-        let queue =
-            match jack_sage::ReviewClient::new(endpoint).queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
-                Ok(queue) => queue,
-                Err(err) => {
-                    jack_provider::debug::log(&format!(
-                    "jack-memory: the node's held-memory queue could not be read, so a write its \
-                     judge held may be counted as committed (#448): {err}"
-                ));
-                    return None;
-                }
-            };
+        let queue = self.review_queue(endpoint)?;
         let wanted: Vec<&str> = submitted.iter().map(|content| content.trim()).collect();
         Some(
             queue
                 .items
-                .iter()
+                .into_iter()
                 .filter(|item| !item.content_unavailable && wanted.contains(&item.content.trim()))
-                .map(held_verdict_text)
                 .collect(),
         )
+    }
+
+    /// The node's review queue, with an unreadable one named on `--debug` (#448).
+    ///
+    /// A held write must not vanish silently, so the miss is loud; `None` then means "the queue
+    /// could not be read", which every caller treats as its own case rather than as an empty
+    /// queue.
+    #[cfg(feature = "live-transport")]
+    fn review_queue(&self, endpoint: String) -> Option<jack_sage::ReviewQueue> {
+        match jack_sage::ReviewClient::new(endpoint).queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
+            Ok(queue) => Some(queue),
+            Err(err) => {
+                jack_provider::debug::log(&format!(
+                    "jack-memory: the node's held-memory queue could not be read, so a write its \
+                     judge held may be counted as committed (#448): {err}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// #831: settle THIS turn's held rows through the main route, at the verified turn end.
+    ///
+    /// The node's local judge holds a row it is unsure of; a hold is recoverable, but leaving a
+    /// lasting memory in a 1,500-row backlog is how the store stops growing. Each held row's own
+    /// verdict is therefore put to the main route by [`settle_held_items`] — the same operator
+    /// decide path `/review-queue` and `rejudge` use, never a resubmit.
+    ///
+    /// `Some` when the queue was read, whatever it held. `None` when it could not be (the caller
+    /// keeps its startup-probe fallback), when nothing was held, or when the gate is off.
+    #[cfg(feature = "live-transport")]
+pub(crate) fn settle_holds(
+        &self,
+        submitted: &[String],
+        gate_active: bool,
+    ) -> Option<HeldSettle> {
+        let items = self.held_items(submitted, gate_active)?;
+        if items.is_empty() {
+            return Some(HeldSettle::default());
+        }
+        let endpoint = self.sage.client().transport().node_endpoint()?;
+        let client = jack_sage::ReviewClient::new(endpoint);
+        Some(settle_held_items(
+            &items,
+            // #831 rule 3/4: `None` here is "no main route in this build", never "unreachable" —
+            // an unreachable route is `SecondOpinion::Unavailable`, which holds the row.
+            second_opinion_fn(true),
+            &|id, decision, note| client.decide(id, decision, note).map(|_| ()).map_err(|e| e.to_string()),
+        ))
     }
 
     /// `sage_backlog` (spec §5): Jack's task board, from the local store (#436).
@@ -2701,17 +2728,20 @@ impl SageMemorySink {
                     // to list something, and a record the gate is holding must not be reported
                     // durable because the submit returned 2xx.
                     let held = counts.held;
-                    // #448/#503: the verdict TEXT comes from the node — its judge's reason and
-                    // probability. Ask the queue FIRST: its reason is per-row, so it separates a
-                    // row the judge scored (`lasting-memory uncertain (p=…)`) from one it never
-                    // judged (`judge unavailable`). The startup probe is only a snapshot; it must
-                    // not label a later, judged hold as unjudged. Fall back to it only when the
-                    // queue cannot be read, which is the case it was written for.
+                    // #831: the rows the node's local judge held are settled HERE through the
+                    // main route — the local judge may only accept, so a row it scored at
+                    // p=0.03-0.25 for a lasting memory is not lost irreversibly. A row the main
+                    // route could not settle stays held and keeps the node's own reason.
+                    //
+                    // #448/#503: the verdict TEXT still comes from the node. Only a row that stays
+                    // held is quoted, so the judge's per-row reason survives; the startup probe is
+                    // the fallback when the queue cannot be read at all.
                     let (mut held_verdicts, unjudged) =
-                        match self.surface.held_verdicts(&submitted, gate_active) {
-                            Some(mut verdicts) => {
+                        match self.surface.settle_holds(&submitted, gate_active) {
+                            Some(settle) => {
                                 // Truncate BEFORE classifying: the count must describe the
                                 // verdicts the receipt will actually quote.
+                                let mut verdicts = settle.verdicts;
                                 verdicts.truncate(held);
                                 let unjudged = verdicts
                                     .iter()
@@ -3977,6 +4007,167 @@ fn first_letter(reply: &str) -> Option<char> {
         .chars()
         .map(|c| c.to_ascii_uppercase())
         .find(|c| *c == 'Y' || *c == 'N')
+}
+
+/// What happens to one write's verdict (#831).
+///
+/// The gate used to settle a write on the LOCAL judge alone, which measured real, lasting memories
+/// at p=0.03-0.25 and so rejected them irreversibly. The main route now decides: the local judge is
+/// only a fast pre-filter, and it may accept on its own but never reject on its own.
+#[cfg(any(feature = "live-transport", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateVerdict {
+    /// Land it (the node's queue then auto-commits the accept).
+    Accept,
+    /// Leave it `proposed` for review; never a reject.
+    Hold,
+    /// Reject it: irreversible, so this arm needs the main route's own "not lasting".
+    Reject,
+}
+
+/// The pre-filter's reading of the LOCAL judge's score, for the accept short-circuit.
+///
+/// Only the accept bar is consulted, because the re-judge thresholds are the gate's own and the
+/// happy path never needs a main-route call. A `p` in the hold band, or an unscoreable `p`, is not
+/// an accept and falls through.
+#[cfg(any(feature = "live-transport", test))]
+fn prefilter_accepts(p: Option<f64>) -> bool {
+    p.is_some_and(|p| p >= REJUDGE_ACCEPT_AT)
+}
+
+/// What the MAIN ROUTE's answer settles the write on (#831).
+///
+/// It only ranges over `SecondOpinion`'s two verdicts, deliberately: an answer that is neither is
+/// not a verdict, so it can never reject. A reject needs `NotLasting` to have been *said*.
+#[cfg(any(feature = "live-transport", test))]
+fn main_route_settles(opinion: SecondOpinion) -> Option<GateVerdict> {
+    match opinion {
+        SecondOpinion::Lasting => Some(GateVerdict::Accept),
+        SecondOpinion::NotLasting => Some(GateVerdict::Reject),
+        SecondOpinion::Unavailable(_) => None,
+    }
+}
+
+/// Decide one write (#831). The whole rule is here and it needs no network.
+///
+/// `local` is the LOCAL judge's score for the row, when the queue recorded one; `main` is the
+/// main-route verdict source, or `None` when there is no main route to ask (a build without the
+/// live transport). The closure captures the row's text, so the caller decides what is judged.
+///
+/// * a local-judge accept short-circuits to accept, without the main-route call: that is the point
+///   of a pre-filter that may only accept, and it bounds the per-write cost;
+/// * otherwise the main route decides — and it is the ONLY arm that can reject, because a reject is
+///   irreversible. An answer that is neither verdict (unreachable, refused, no letter) holds;
+/// * no main route at all holds too, so the local judge never rejects on its own anywhere.
+#[cfg(any(feature = "live-transport", test))]
+fn gate_verdict(
+    local: Option<f64>,
+    content: &str,
+    main: Option<&dyn Fn(&str) -> SecondOpinion>,
+) -> GateVerdict {
+    // Rule 4: the cheap arm never costs a main-route call, and it is the only arm that fires
+    // without one.
+    if local.is_some_and(prefilter_accepts) {
+        return GateVerdict::Accept;
+    }
+    let Some(main) = main else {
+        return GateVerdict::Hold;
+    };
+    match main_route_settles(main(content)) {
+        Some(verdict) => verdict,
+        // The main route was asked and did not answer — never a reject.
+        None => GateVerdict::Hold,
+    }
+}
+
+/// The audit note recorded on a row the write path settles (#831).
+///
+/// The note is what a later reader has once the process log is gone, so it names the route that
+/// settled the row and, on the accept arm, that the node has not applied it yet.
+#[cfg(any(feature = "live-transport", test))]
+fn gate_route_note(verdict: GateVerdict, local: Option<f64>) -> String {
+    let local = match local {
+        Some(p) => format!("the local judge scored p={p:.2}, "),
+        None => "the local judge recorded no score, ".to_string(),
+    };
+    match verdict {
+        GateVerdict::Accept => format!(
+            "{local}so the main route was asked and says lasting (#831): accepted, the node \
+             applies it on its next voter tick"
+        ),
+        GateVerdict::Reject => format!(
+            "{local}and the main route says not lasting (#831): rejected — a reject is \
+             irreversible and the main route is the only judge allowed to make one"
+        ),
+        GateVerdict::Hold => format!("{local}and the main route did not settle it (#831): held"),
+    }
+}
+
+/// How a batch of held rows settled (#831).
+#[cfg(any(feature = "live-transport", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeldSettle {
+    /// One verdict line per input row, in queue order: what it was settled on, or why it is held.
+    verdicts: Vec<String>,
+    /// Rows the main route accepted.
+    accepted: usize,
+    /// Rows the main route rejected.
+    rejected: usize,
+    /// Settled rows the node refused to apply (a 409 is the ordinary case: it was already done).
+    failed: usize,
+}
+
+/// Put each held row's verdict to the main route and settle it (#831).
+///
+/// Split from the turn end so a stub verdict source and a recording decision callback drive it with
+/// no node and no network. Everything load-bearing is here: the local score is only the pre-filter,
+/// the main route decides, and a row it could not settle stays held.
+///
+/// The `local` score is the node's own `p_yes`; a row it never scored (`p_yes` of zero, or the
+/// judge could not be asked) carries none, so it cannot short-circuit to accept and goes to the
+/// main route like any other non-accept.
+#[cfg(any(feature = "live-transport", test))]
+fn settle_held_items(
+    items: &[jack_sage::HeldItem],
+    main: Option<&dyn Fn(&str) -> SecondOpinion>,
+    decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
+) -> HeldSettle {
+    let mut out = HeldSettle::default();
+    for item in items {
+        // The queue's own score. A row the judge never scored carries none, so it cannot
+        // short-circuit to accept and is put to the main route like any other non-accept.
+        let local = (item.p_yes.is_finite() && item.p_yes > 0.0).then_some(item.p_yes);
+        let Some(content) = judgeable_text(item) else {
+            out.verdicts.push(held_verdict_text(item));
+            continue;
+        };
+        let verdict = gate_verdict(local, &content, main);
+        if verdict == GateVerdict::Hold {
+            // A hold IS the node's verdict standing, so the row keeps the node's own reason.
+            out.verdicts.push(held_verdict_text(item));
+            continue;
+        }
+        let decision = match verdict {
+            GateVerdict::Accept => jack_sage::ReviewDecision::Accept,
+            _ => jack_sage::ReviewDecision::Reject,
+        };
+        let note = gate_route_note(verdict, local);
+        match decide(&item.memory_id, decision, &note) {
+            Ok(()) => {
+                if decision == jack_sage::ReviewDecision::Accept {
+                    out.accepted += 1;
+                } else {
+                    out.rejected += 1;
+                }
+                out.verdicts.push(note);
+            }
+            Err(err) => {
+                out.failed += 1;
+                out.verdicts.push(format!("{note}; settling it failed: {err}"));
+            }
+        }
+    }
+    out
 }
 
 /// Where the current judge is and what model to ask (#798).
