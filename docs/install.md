@@ -72,3 +72,6 @@ install only.
 
 To run Jack on a Windows PC today, use WSL2 and the Linux x86-64 release:
 [install-windows.md](install-windows.md) is a step-by-step guide.
+
+For a step-by-step macOS install (memory, embeddings and reranking included), see
+[install-macos.md](install-macos.md).

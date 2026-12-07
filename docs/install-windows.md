@@ -107,7 +107,7 @@ Then restart WSL: `wsl --shutdown`.
 
 ## 5. Make systemd start reliably (slow disks)
 
-Jack's memory node runs under a systemd user scope. On slow hardware, for example a Linux disk
+Jack's memory node runs under a systemd user scope. Run this step only after systemd has finished booting (degraded returns). On slow hardware, for example a Linux disk
 on a spinning drive, WSL can log `/sbin/init failed to start within 10000ms`. The first command
 after a cold start then has no user session bus. Reduce boot work and keep the user session
 alive, as root inside Linux:
@@ -170,11 +170,10 @@ export SAGE_EMBEDDING_BASE_URL=https://<embeddings-endpoint>
 export SAGE_EMBEDDING_MODEL=<embedding-model-id>
 export SAGE_EMBEDDING_DIMENSION=<vector-size>           # e.g. 1024 or 1536, must match the model
 
-# Reranking (optional): a TEI-compatible endpoint
-export SAGE_RERANK_ENABLED=1
-export SAGE_RERANK_URL=https://<rerank-endpoint>        # base URL only
-export SAGE_RERANK_KIND=tei
-export SAGE_RERANK_TIMEOUT_MS=8000
+# Reranking (optional): a TEI-compatible endpoint. Jack configures the memory node from these.
+export JACK_RERANK_URL=https://<rerank-endpoint>        # base URL only
+export JACK_RERANK_KIND=tei
+export JACK_RERANK_MODEL=<rerank-model-id>
 
 # If a cold start left no session bus, run the memory node without a systemd scope
 [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] || export JACK_SAGE_NODE_NO_SCOPE=1
@@ -223,7 +222,7 @@ The first start takes longer while the memory node initialises. Later turns are 
 | `Failed to start the systemd user session` when WSL starts | Slow cold boot; apply step 5. The fallback line in step 7 covers it. |
 | Prompts arrive cut short when run as `wsl ... jack -p "..."` from PowerShell | PowerShell strips inner double quotes from native arguments. Run Jack interactively, or pass a script: `wsl -- bash -lc "echo <base64> \| base64 -d \| bash"`. |
 | `libgomp.so.1: cannot open shared object file` in `~/.jack/sage/rerankd.log` | `sudo apt install libgomp1`. |
-| A local reranker (`llama-server` on port 8082) starts although `SAGE_RERANK_URL` is set | Current builds can still start the bundled local reranker. On a slow CPU, keep `SAGE_RERANK_TIMEOUT_MS=8000` so it answers in time. |
+| A local reranker (`llama-server` on port 8082) runs although `JACK_RERANK_URL` is set | The memory node keeps the reranker mode it was started with. Close every Jack session, run `jack sage stop`, then start Jack again from a shell that has the env file loaded. |
 | Recall is keyword-only | No embeddings endpoint configured or reachable. Check step 7's embeddings lines. |
 | `wsl --install` fails with "Catastrophic failure" over SSH | Use the MSI route in step 3. |
 
