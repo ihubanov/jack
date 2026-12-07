@@ -568,6 +568,53 @@ mod tests {
         );
     }
 
+    /// #839: the approved "regular 4 even" art, verbatim from the issue, as the single source the
+    /// shipped asset must equal. Kept in the test rather than the generator so a regeneration that
+    /// drifts fails here, cell by cell, instead of reaching an operator's screen.
+    const APPROVED_ART: [&str; IRC_ART_HEIGHT] = [
+        " \u{2830}\u{2806}         \u{28f6}   ",
+        " \u{28b8}\u{2847}\u{2888}\u{28c9}\u{28d9}\u{2866}\u{2880}\u{287e}\u{2809}\u{2809} \u{28ff}\u{2874}\u{280b} ",
+        " \u{28b8}\u{2847}\u{28bb}\u{28e5}\u{2874}\u{28cf}\u{2808}\u{28b7}\u{28e4}\u{28e4} \u{28ff}\u{2819}\u{28a6}\u{2840}",
+        "\u{2820}\u{281e}\u{2801}             ",
+    ];
+
+    /// #839: EVERY rendition renders the approved art dot for dot.
+    ///
+    /// The shipped asset had drifted: an extra braille dot 7/8 (the bottom dot row) on rows 2-4 drew
+    /// a horizontal line through the middle of the word and an underline beneath it. Shape tests
+    /// passed throughout, because the count of rows and of inked cells never changed — only which
+    /// dots were inked. So this compares the dot grid itself, which is the only thing that could
+    /// have caught it.
+    #[test]
+    fn the_irc_art_matches_the_approved_dot_grid() {
+        for rendition in [Rendition::Primary, Rendition::Fallback16, Rendition::Mono] {
+            let parsed = irc_rows(rendition);
+            assert_eq!(parsed.len(), IRC_ART_HEIGHT, "{rendition:?}: art height");
+            for (r, expected) in APPROVED_ART.iter().enumerate() {
+                // Compare per column: a rendition may drop trailing blanks, but it may never move,
+                // add or lose a dot.
+                for (c, want) in expected.chars().enumerate() {
+                    let got = parsed[r]
+                        .get(c)
+                        .and_then(|cell| *cell)
+                        .map(|cell| cell.glyph);
+                    if want == ' ' {
+                        assert!(
+                            got.is_none(),
+                            "{rendition:?}: row {r} col {c} should be blank, got {got:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            got,
+                            Some(want),
+                            "{rendition:?}: row {r} col {c} differs from the approved art"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Every inked `irc` cell resolves to a token: an unrecognised index would leave a cell to draw
     /// in the default foreground and quietly lose its role.
     #[test]
