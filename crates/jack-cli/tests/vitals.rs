@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 15] = [
+const CHECK_IDS: [&str; 17] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -64,6 +64,10 @@ const CHECK_IDS: [&str; 15] = [
     // #607: beside the judge rows, because a held backlog is what the gate leaves behind when the
     // judge cannot answer or scores a write under the accept threshold.
     "held-backlog",
+    // #831: the two rows that explain the backlog above — WHO settled the verdict, and HOW OFTEN
+    // it held. They sit beside it because they are the same subject at two distances.
+    "gate-verdict-source",
+    "gate-verdict-rate",
     "binary-not-replaced",
     "lesson-store-loads",
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent

@@ -102,6 +102,26 @@ pub enum Expectation {
     /// re-scans every `proposed` row each tick (#603's idle CPU). This row is the count and the age
     /// that make the growth visible before a fortnight has passed.
     HeldBacklog,
+    /// The gate's verdict is settled by the arm that is allowed to settle it — #831.
+    ///
+    /// The miss: the gate's own local judge (a laptop-CPU model) scored lasting memories at
+    /// `p=0.03–0.25` where the main route kept 30 of 31, so writes that belonged in the store were
+    /// held instead. The fix routes the verdict through the main route, with the local judge
+    /// allowed at most to ACCEPT fast. A build or an environment where no main route is configured
+    /// is therefore back on the local judge alone — and nothing about that is visible on any other
+    /// surface, so it is its own row.
+    ///
+    /// Read from the state the gate itself records, never a second derivation: the node's
+    /// `memory_gate` block says whether a gate is even built, and the main route is the one
+    /// [`crate::resolve_model`] resolves — the same resolver the second-opinion seam uses.
+    GateVerdictSource,
+    /// The gate's accept/held/reject **rates** are visible over a recent window of writes — #831.
+    ///
+    /// The miss this exists for is a ratio nobody could see: held at 1,514 rows and the oldest 32
+    /// days old, while every surface reported only that holds were happening. A count alone cannot
+    /// say whether the gate is losing lasting memories or occasionally abstaining, so the row
+    /// names both sides and their ratio.
+    GateVerdictRate,
     /// The running binary still matches the one on disk — the stale-binary miss.
     BinaryNotReplaced,
     /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
@@ -173,6 +193,8 @@ impl Expectation {
             Self::JudgeOffHost => "judge-off-host",
             Self::ManagedJudgeAnswers => "managed-judge",
             Self::HeldBacklog => "held-backlog",
+            Self::GateVerdictSource => "gate-verdict-source",
+            Self::GateVerdictRate => "gate-verdict-rate",
             Self::BinaryNotReplaced => "binary-not-replaced",
             Self::LessonStoreLoads => "lesson-store-loads",
             Self::CeilingsClearRoute => "ceilings-clear-route",
@@ -205,6 +227,13 @@ impl Expectation {
             }
             Self::HeldBacklog => {
                 "the memory gate's held backlog is drained, not growing unseen (#607)"
+            }
+            Self::GateVerdictSource => {
+                "the gate's verdict is settled by the arm that may settle it — the main route \
+                 (#831)"
+            }
+            Self::GateVerdictRate => {
+                "the gate accepts more than it holds, and both rates are visible (#831)"
             }
             Self::BinaryNotReplaced => "the running binary still matches the one on disk",
             Self::LessonStoreLoads => {
@@ -260,10 +289,20 @@ impl Expectation {
                  `reject <id>` — or, if the rows should never have been held, fix the gate reason \
                  each row names",
             ),
+            Self::GateVerdictSource => Some(
+                "the gate's verdict is being settled by the local judge alone: name a main route \
+                 (JACK_MODEL plus the provider settings a turn uses) so a lasting memory the \
+                 local judge scores low is not held, and so nothing is ever rejected on the local \
+                 judge's word alone",
+            ),
+            Self::GateVerdictRate => Some(
+                "the gate is abstaining more than it accepts: read the held rows with \
+                 `/review-queue list` and settle the lasting ones (`accept <id>`), then check the \
+                 judge the verdict row names is the one deciding",
+            ),
             Self::BinaryNotReplaced => {
                 Some("restart Jack so the process matches the binary on disk")
-            }
-            Self::LessonStoreLoads => {
+            }            Self::LessonStoreLoads => {
                 Some("fix the seed under jack-lessons/<project>/<role>/recovery, or re-seed it")
             }
             Self::CeilingsClearRoute => Some(
@@ -449,6 +488,8 @@ pub fn run_all() -> Vec<Check> {
         check_judge(),
         check_managed_judge(config_home.as_deref()),
         check_held_backlog(config_home.as_deref()),
+        check_gate_verdict_source(config_home.as_deref()),
+        check_gate_verdict_rate(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1565,6 +1606,362 @@ fn check_held_backlog(config_home: Option<&Path>) -> Check {
             target.describe()
         ))),
     }
+}
+
+/// Which arm is allowed to settle one of the gate's verdicts (#831).
+///
+/// The arms are the ones the turn-end sink actually has, not a taxonomy invented here: the node's
+/// local judge always scores a write, and Jack's sink then settles what it held through the main
+/// route ([`crate::SageSurface::settle_holds`]). So the local judge is never absent — what varies
+/// is whether anything is allowed to override it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictSource {
+    /// The main route is configured, so it decides every row the local judge does not accept
+    /// outright. This is #831's fixed shape: the local judge may at most accept, and it is the
+    /// only arm that may reject.
+    MainRoute,
+    /// No main route: the local judge both accepts and rejects, alone. #831's defect.
+    LocalJudgeAlone,
+    /// Nothing that can decide is configured — no local judge on the node and no main route. A
+    /// write here is stored unjudged.
+    Neither,
+}
+
+/// What the gate and the main route look like from this process (#831).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerdictSourceRead {
+    /// Whether the node says its gate is built at all.
+    gate_on: bool,
+    /// The node's own verdict-cache namespace for its local judge, when it reports one.
+    local_judge: String,
+    /// The model the main route resolves, or empty when none is configured.
+    main_route_model: String,
+    /// Why the main route cannot be used, when a model is named but the adapter is refused.
+    main_route_problem: Option<String>,
+}
+
+impl VerdictSourceRead {
+    /// The arm that would settle a verdict right now.
+    fn source(&self) -> VerdictSource {
+        if !self.main_route_model.is_empty() && self.main_route_problem.is_none() {
+            VerdictSource::MainRoute
+        } else if self.local_judge.is_empty() {
+            VerdictSource::Neither
+        } else {
+            VerdictSource::LocalJudgeAlone
+        }
+    }
+}
+
+/// The pure core of [`check_gate_verdict_source`]: a read in, a verdict out.
+///
+/// WARN on [`VerdictSource::LocalJudgeAlone`], never FAIL, and deliberately: the gate still works
+/// — it holds what it is unsure of, and a hold is recoverable. What the WARN says is that a reject
+/// is now irreversible on the local judge's word, which is exactly the calibration #831 found
+/// wrong (p=0.03–0.25 on memories the main route kept 30 of 31 times). A FAIL would claim the
+/// gate is broken; it is not, it is mistuned.
+fn verdict_source_row(read: Result<VerdictSourceRead, String>) -> Check {
+    let expectation = Expectation::GateVerdictSource;
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return Check::skip(expectation, why),
+    };
+    if !read.gate_on {
+        return Check::skip(
+            expectation,
+            "the node reports its memory gate is not built, so no verdict is settled",
+        );
+    }
+    let local = if read.local_judge.is_empty() {
+        "no local judge".to_string()
+    } else {
+        format!("local judge {}", read.local_judge)
+    };
+    match read.source() {
+        VerdictSource::MainRoute => Check::pass(
+            expectation,
+            format!(
+                "the main route ({}) settles every verdict the {local} does not accept, so only \
+                 the main route may reject (#831)",
+                read.main_route_model
+            ),
+        ),
+        VerdictSource::LocalJudgeAlone => {
+            let mut evidence = format!(
+                "no main route is configured, so the {local} decides alone — it both accepts and \
+                 rejects, and a reject is irreversible"
+            );
+            if let Some(problem) = read.main_route_problem {
+                evidence.push_str(&format!("; the main route refuses to resolve: {problem}"));
+            }
+            Check::warn(expectation, evidence)
+        }
+        VerdictSource::Neither => Check::skip(
+            expectation,
+            "neither a local judge nor a main route is configured, so nothing settles a verdict",
+        ),
+    }
+}
+
+/// Is the gate's verdict settled by the arm that is allowed to settle it (#831)?
+///
+/// The two halves are read from where each actually lives, never re-derived:
+///
+/// * the gate and its local judge come from the node's own `memory_gate` block
+///   (`GET /v1/dashboard/health`), the identical witness [`check_managed_judge`] and
+///   [`jack_sage::judge_server::gate_report`] use — so a node whose gate is off is not reported as
+///   a mistuned one;
+/// * the main route is the pair a turn resolves ([`crate::resolve_model`] and
+///   [`crate::resolve_provider`]). Those two are gated to the features that run a turn, while this
+///   registry is unconditional, so this reads the same keys they do
+///   (`JACK_MODEL` / `JACK_PROVIDER`) directly and mirrors their resolution — a documented mirror,
+///   because the alternative is a row that cannot run in the build `jack vitals` ships in.
+fn check_gate_verdict_source(config_home: Option<&Path>) -> Check {
+    let read_gate = || -> Result<(bool, String), String> {
+        let target = node_target(config_home);
+        let Some(endpoint) = target.endpoint() else {
+            return Err(target.skip_reason());
+        };
+        let url = format!("{}/v1/dashboard/health", endpoint.trim_end_matches('/'));
+        let response = http_call(&url, "GET", &operator_headers(&url), b"").map_err(|err| {
+            format!(
+                "the node's {url} could not be read ({}): {err}",
+                target.describe()
+            )
+        })?;
+        if response.status != 200 {
+            return Err(format!(
+                "the node answered {url} with status {}",
+                response.status
+            ));
+        }
+        let body: Value = serde_json::from_slice(&response.body)
+            .map_err(|err| format!("the {url} body did not parse: {err}"))?;
+        match judge_server::gate_report(&body) {
+            // `Absent` is NOT `Off`: an older node cannot answer, so it must not read as off.
+            judge_server::GateReport::Absent => Err(format!(
+                "the node at {url} ({}) reports no memory_gate block (an older build?)",
+                target.describe()
+            )),
+            judge_server::GateReport::On => Ok((true, local_judge_of(&body))),
+            judge_server::GateReport::Off => Ok((false, String::new())),
+        }
+    };
+
+    let (gate_on, local_judge) = match read_gate() {
+        Ok(read) => read,
+        Err(why) => return verdict_source_row(Err(why)),
+    };
+    // The main route, resolved the same way the turn does. A model with a refused adapter is a
+    // route that exists on paper and not in practice, so it is carried as the problem, not as an
+    // empty result.
+    let main_route_model = jack_config::env_first_set(jack_config::MODEL_KEYS).unwrap_or_default();
+    let main_route_problem = if main_route_model.is_empty() {
+        None
+    } else {
+        let name = jack_config::env_first_set(jack_config::PROVIDER_KEYS)
+            .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());
+        (!jack_provider::ADAPTER_NAMES.contains(&name.as_str()))
+            .then(|| format!("unknown provider `{name}`"))
+    };
+    verdict_source_row(Ok(VerdictSourceRead {
+        gate_on,
+        local_judge,
+        main_route_model,
+        main_route_problem,
+    }))
+}
+
+/// The node's verdict-cache namespace for its local judge, from a `memory_gate` block.
+///
+/// Empty when the block carries none: an unreadable namespace is reported as "no local judge"
+/// rather than invented, so the source row cannot claim a judge the node never named.
+fn local_judge_of(body: &Value) -> String {
+    body.get("memory_gate")
+        .and_then(|gate| gate.get("judge_version"))
+        .and_then(Value::as_str)
+        .map_or("", str::trim)
+        .to_string()
+}
+
+/// How many of the newest writes the rate row measures (#831).
+///
+/// 50: a rate is a claim about the gate's CURRENT calibration, and 50 is recent enough to still be
+/// describing it while large enough that one abstention does not read as a trend. It is also under
+/// the node's own 200-row page clamp, so one read covers the whole window and no cursor follow is
+/// needed.
+const GATE_RATE_WINDOW: usize = 50;
+
+/// The statuses a rate is counted from. `committed` is an accept, `proposed` a hold.
+///
+/// A reject has no status of its own — the node realises it as `deprecated`, which is why the
+/// evidence says "rejected (deprecated)" rather than "rejected": a superseded REPLACES row is
+/// deprecated too, so this OVERSTATES rejects and never understates them. That is the safe
+/// direction for a row whose job is to show the gate is holding too much.
+const ACCEPTED_STATUS: &str = "committed";
+const REJECTED_STATUS: &str = "deprecated";
+
+/// The gate's rate over a recent window of writes (#831).
+///
+/// `PartialEq` only, no `Eq`: the oldest age is an `f64`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct GateRate {
+    /// Rows in the window the store committed.
+    accepted: u64,
+    /// Rows in the window still `proposed` (held by the gate).
+    held: u64,
+    /// Rows in the window deprecated.
+    rejected: u64,
+    /// Rows in the window in any other status.
+    other: u64,
+    /// The age of the oldest held row anywhere, when the voter reports one.
+    oldest_held_age_secs: Option<f64>,
+}
+
+impl GateRate {
+    /// How many writes the window actually held.
+    fn window(&self) -> u64 {
+        self.accepted + self.held + self.rejected + self.other
+    }
+}
+
+/// Count a `GET /v1/dashboard/memory/list?limit=N` body into a [`GateRate`].
+///
+/// `None` when the body carries no `memories` array: the same trap
+/// [`parse_held_backlog`] records — a body that does not answer must not read as an empty window.
+fn parse_gate_rate(body: &Value, oldest_held_age_secs: Option<f64>) -> Option<GateRate> {
+    let rows = body.get("memories")?.as_array()?;
+    let mut rate = GateRate {
+        oldest_held_age_secs,
+        ..GateRate::default()
+    };
+    for row in rows {
+        match row.get("status").and_then(Value::as_str).map(str::trim) {
+            Some(ACCEPTED_STATUS) => rate.accepted += 1,
+            Some("proposed") => rate.held += 1,
+            Some(REJECTED_STATUS) => rate.rejected += 1,
+            _ => rate.other += 1,
+        }
+    }
+    Some(rate)
+}
+
+/// The pure core of [`check_gate_verdict_rate`]: no socket, so every arm is a test.
+///
+/// WARN, not FAIL, when held outnumber accepted — and deliberately so. The gate holding a write is
+/// its designed behaviour; what #831 found was a RATIO (held far above accepted) that no surface
+/// named, not a broken gate. The counts on both sides are always shown, so the reading is
+/// actionable: "23 held against 5 accepted" says calibrate, while a bare "holds happening" does
+/// not. The age of the oldest held row rides along, because a ratio over 50 writes and a
+/// 32-day-old backlog are the same defect seen at two distances.
+fn gate_rate_row(read: Result<GateRate, String>) -> Check {
+    let expectation = Expectation::GateVerdictRate;
+    let Ok(rate) = &read else {
+        return Check::skip(expectation, read.unwrap_err());
+    };
+    let rate = *rate;
+    if rate.window() == 0 {
+        return Check::skip(
+            expectation,
+            "the store returned no writes in the window, so no rate was measured",
+        );
+    }
+    let age = rate.oldest_held_age_secs.map(humanise_age);
+    let backlog = match (&rate.oldest_held_age_secs, &age) {
+        (Some(_), Some(age)) if rate.held > 0 => {
+            format!("; the oldest held row anywhere is {age} old")
+        }
+        _ => String::new(),
+    };
+    let evidence = format!(
+        "over the last {} writes: {} accepted, {} held, {} rejected{backlog}",
+        rate.window(),
+        rate.accepted,
+        rate.held,
+        rate.rejected,
+    );
+    if rate.held > rate.accepted {
+        return Check::warn(
+            expectation,
+            format!(
+                "{evidence} — the gate is holding more than it accepts, so lasting memories are \
+                 landing in the backlog instead of the store (#831)"
+            ),
+        );
+    }
+    Check::pass(expectation, evidence)
+}
+
+/// Is the gate accepting more than it holds, and are both rates visible (#831)?
+///
+/// Two reads, both of the surfaces the backlog row already trusts: the newest
+/// [`GATE_RATE_WINDOW`] writes from the dashboard memory list, and the oldest held age from the
+/// node's own `voter` block on `/ready`. The counts come from the rows themselves, so they are
+/// per-window; the age comes from the voter, so it is about the whole store.
+fn check_gate_verdict_rate(config_home: Option<&Path>) -> Check {
+    let target = node_target(config_home);
+    let Some(endpoint) = target.endpoint() else {
+        return gate_rate_row(Err(target.skip_reason()));
+    };
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+
+    // The age first: a held count with no age still speaks, so an unreadable `/ready` withholds
+    // only the age and never the rate.
+    let ready_url = format!("{endpoint}/ready");
+    let oldest_held_age_secs = http_call(&ready_url, "GET", &[], b"")
+        .ok()
+        .filter(|response| response.status == 200)
+        .and_then(|response| serde_json::from_slice::<Value>(&response.body).ok())
+        .and_then(|body| parse_held_backlog(&body))
+        .map(|backlog| backlog.oldest_age_secs);
+
+    let list_url = format!("{endpoint}/v1/dashboard/memory/list?limit={GATE_RATE_WINDOW}");
+    let response = match http_call(&list_url, "GET", &operator_headers(&list_url), b"") {
+        Ok(response) => response,
+        Err(err) => {
+            return gate_rate_row(Err(format!(
+                "the store's {list_url} could not be read ({}): {err}",
+                target.describe()
+            )))
+        }
+    };
+    if response.status != 200 {
+        return gate_rate_row(Err(format!(
+            "the node answered {list_url} with status {}",
+            response.status
+        )));
+    }
+    let body: Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(err) => return gate_rate_row(Err(format!("the {list_url} body did not parse: {err}"))),
+    };
+    match parse_gate_rate(&body, oldest_held_age_secs) {
+        Some(rate) => gate_rate_row(Ok(rate)),
+        None => gate_rate_row(Err(format!(
+            "the node at {list_url} ({}) returned no memories array, so no rate could be counted",
+            target.describe()
+        ))),
+    }
+}
+
+/// The operator headers the dashboard memory routes need (#436).
+///
+/// The routes are operator-only: an unsigned request is a 403 (observed on this node), while the
+/// same-machine browser shape is admitted. This is the same trio `ReviewClient::operator_headers`
+/// sends, built here because that client is `pub(crate)` to `jack-sage` and this module carries
+/// its own HTTP.
+fn operator_headers(url: &str) -> Vec<(String, String)> {
+    let origin = parse_url(url)
+        .map(|parsed| match parsed.port {
+            80 => format!("http://{}", parsed.host),
+            port => format!("http://{}:{port}", parsed.host),
+        })
+        .unwrap_or_else(|_| url.to_string());
+    vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Origin".to_string(), origin),
+        ("Sec-Fetch-Site".to_string(), "same-origin".to_string()),
+    ]
 }
 
 /// Is the running binary the one on disk?
@@ -3030,6 +3427,155 @@ mod tests {
         assert!(
             fix.contains("review-queue") && fix.contains("accept"),
             "the fix must name the command that drains it: {fix}"
+        );
+    }
+
+    // ---- #831: the verdict's source and its rate --------------------------------------------
+
+    /// The counters are read off the rows' own `status`, so an unknown status is counted apart
+    /// rather than dropped — a window whose rows all failed to parse must not look empty.
+    #[test]
+    fn a_rate_is_counted_from_the_rows_own_status() {
+        let body = serde_json::json!({
+            "memories": [
+                {"status": "committed"},
+                {"status": "committed"},
+                {"status": "proposed"},
+                {"status": "deprecated"},
+                {"status": "challenged"},
+            ],
+        });
+        assert_eq!(
+            parse_gate_rate(&body, Some(60.0)),
+            Some(GateRate {
+                accepted: 2,
+                held: 1,
+                rejected: 1,
+                other: 1,
+                oldest_held_age_secs: Some(60.0),
+            })
+        );
+        // A body with no `memories` array says nothing, so it is not an empty window.
+        assert_eq!(
+            parse_gate_rate(&serde_json::json!({"status": "ready"}), None),
+            None
+        );
+    }
+
+    /// Non-vacuity for the rate row (#831). **The WARN arm is the fixture flipped**: the field's
+    /// own shape (5 accepted against 23 held, a 32-day-old backlog) WARNs, and the mirror of the
+    /// same window with the two sides swapped does not. So the row is not a constant that happens
+    /// to print the text the test greps for.
+    #[test]
+    fn the_rate_row_warns_only_when_held_outnumbers_accepted() {
+        let held_heavy = gate_rate_row(Ok(GateRate {
+            accepted: 5,
+            held: 23,
+            rejected: 22,
+            oldest_held_age_secs: Some(2_784_112.8),
+            ..GateRate::default()
+        }));
+        assert_eq!(held_heavy.expectation, Expectation::GateVerdictRate);
+        assert_eq!(held_heavy.level, Level::Warn, "{}", held_heavy.evidence);
+        assert!(
+            held_heavy.evidence.contains("5 accepted") && held_heavy.evidence.contains("23 held"),
+            "a WARN must state BOTH counts, or the reading is not actionable: {}",
+            held_heavy.evidence
+        );
+        assert!(
+            held_heavy.evidence.contains("32d"),
+            "a WARN must carry the oldest held row's age: {}",
+            held_heavy.evidence
+        );
+        assert!(
+            held_heavy.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+
+        // The mirror: the same 50-write window with the sides swapped, and no age. It passes, so
+        // the WARN above is the ratio and not the mere presence of a held row.
+        let accepted_heavy = gate_rate_row(Ok(GateRate {
+            accepted: 23,
+            held: 5,
+            rejected: 22,
+            oldest_held_age_secs: None,
+            ..GateRate::default()
+        }));
+        assert_eq!(
+            accepted_heavy.level,
+            Level::Pass,
+            "{}",
+            accepted_heavy.evidence
+        );
+        assert!(
+            !accepted_heavy.evidence.contains("oldest"),
+            "with no age the line must simply omit it: {}",
+            accepted_heavy.evidence
+        );
+
+        // An empty window and an unread one are SKIPs, never PASSes.
+        assert_eq!(gate_rate_row(Ok(GateRate::default())).level, Level::Skip);
+        let unread = gate_rate_row(Err("the store answered 403".to_string()));
+        assert_eq!(unread.level, Level::Skip, "{}", unread.evidence);
+        assert!(unread.evidence.contains("403"), "{}", unread.evidence);
+    }
+
+    /// Non-vacuity for the source row: the arm it exists to catch is the local judge deciding
+    /// ALONE, and every other arm is distinguished from it. WARN, not FAIL, because a hold is
+    /// recoverable — the fix is the mistuned local judge, not a broken gate.
+    #[test]
+    fn a_local_judge_deciding_alone_is_the_warned_source() {
+        let read = |gate_on, local: &str, model: &str, problem: Option<&str>| VerdictSourceRead {
+            gate_on,
+            local_judge: local.to_string(),
+            main_route_model: model.to_string(),
+            main_route_problem: problem.map(str::to_string),
+        };
+
+        let alone = verdict_source_row(Ok(read(true, "local:abc123", "", None)));
+        assert_eq!(alone.expectation, Expectation::GateVerdictSource);
+        assert_eq!(alone.level, Level::Warn, "{}", alone.evidence);
+        assert!(
+            alone.evidence.contains("local:abc123") && alone.evidence.contains("decides alone"),
+            "the WARN must name the judge and the defect: {}",
+            alone.evidence
+        );
+
+        // The main route deciding passes, and names itself as the settling arm.
+        let routed = verdict_source_row(Ok(read(true, "local:abc123", "a-model", None)));
+        assert_eq!(routed.level, Level::Pass, "{}", routed.evidence);
+        assert!(
+            routed.evidence.contains("a-model") && routed.evidence.contains("only the main route"),
+            "{}",
+            routed.evidence
+        );
+
+        // A model with a refused adapter is NOT a route, so it stays the warned arm and says so.
+        let refused = verdict_source_row(Ok(read(
+            true,
+            "local:abc123",
+            "a-model",
+            Some("unknown provider `nope`"),
+        )));
+        assert_eq!(refused.level, Level::Warn, "{}", refused.evidence);
+        assert!(
+            refused.evidence.contains("unknown provider"),
+            "{}",
+            refused.evidence
+        );
+
+        // Gate off, nothing configured, and an unreadable node are the three SKIPs.
+        assert_eq!(
+            verdict_source_row(Ok(read(false, "", "a-model", None))).level,
+            Level::Skip
+        );
+        assert_eq!(
+            verdict_source_row(Ok(read(true, "", "", None))).level,
+            Level::Skip
+        );
+        assert_eq!(
+            verdict_source_row(Err("no node".to_string())).level,
+            Level::Skip
         );
     }
 
