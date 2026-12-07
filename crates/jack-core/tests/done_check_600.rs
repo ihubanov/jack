@@ -227,6 +227,7 @@ fn done_check_settings() -> VerificationSettings {
         // #731 (A): nothing declared, so the maintenance intent never fires and these rows measure
         // the shipped #600 evidence bar — a single Write is still refused.
         maintenance_paths: Vec::new(),
+        ci_waiting: false,
     }
 }
 
@@ -972,6 +973,7 @@ async fn the_check_is_inert_with_its_flag_off() {
         deriver.clone(),
         VerificationSettings {
             done_check: false,
+            ci_waiting: false,
             ..done_check_settings()
         },
     )

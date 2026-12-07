@@ -85,6 +85,18 @@ pub enum TurnOutcome {
     /// have decided. **Never a pass** — an unproved goal with no judge is a refusal, not a
     /// self-certification.
     JudgeUnreachable,
+    /// **#833**: the turn ended **WAITING on CI** — the goals that were open cited CI runs that are
+    /// real and still going, and nothing in another correction turn could have changed that.
+    ///
+    /// Not a failure and not a pass: the work is done as far as it can be until the runs conclude.
+    /// Deliberately its own variant so a supervisor can tell "waiting for a pipeline" from "the gate
+    /// blocked" and from "the budget ran out" — which is exactly the confusion that let forty-one
+    /// refusal rounds end a healthy lane. Carries the runs, so the report names them instead of
+    /// saying "something is unverified".
+    Waiting {
+        /// The runs being waited on, as the answering calls named them.
+        runs: Vec<String>,
+    },
 }
 
 impl TurnOutcome {
@@ -150,6 +162,16 @@ impl TurnOutcome {
                  from this run (judge_unreachable); the turn is not verified"
                     .to_string(),
             ),
+            // #833: the runs are named, so the reader can go and look. "Waiting" must not read as a
+            // failure of the work — the work was done; the pipeline simply has not finished.
+            TurnOutcome::Waiting { runs } => {
+                Some(format!(
+                "the turn is waiting on CI ({}); the work is done as far as it can be until {} \
+                 conclude(s), and nothing is wrong",
+                runs.join(", "),
+                if runs.len() == 1 { "that run" } else { "those runs" }
+            ))
+            }
         }
     }
 }

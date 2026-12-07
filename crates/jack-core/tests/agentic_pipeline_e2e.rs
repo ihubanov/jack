@@ -376,6 +376,7 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 // #731 (A): nothing declared, so the maintenance intent never fires and this row
                 // measures the shipped #600 evidence bar.
                 maintenance_paths: Vec::new(),
+                ci_waiting: false,
             },
             ..Default::default()
         },
@@ -581,6 +582,7 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 // #731 (A): nothing declared, so the maintenance intent never fires and this row
                 // measures the shipped #600 evidence bar.
                 maintenance_paths: Vec::new(),
+                ci_waiting: false,
             },
             ..Default::default()
         },

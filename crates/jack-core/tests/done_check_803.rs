@@ -220,6 +220,7 @@ fn done_check_settings() -> VerificationSettings {
         refusal_evidence: false,
         skip_verified: false,
         maintenance_paths: Vec::new(),
+        ci_waiting: false,
     }
 }
 

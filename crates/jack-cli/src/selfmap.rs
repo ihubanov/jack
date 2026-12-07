@@ -553,6 +553,13 @@ fn stop_section() -> Value {
             // artifact, which this branch cannot regenerate (no local cargo, #412). The arm exists
             // so the compiler forces this site; the row follows at the next regeneration.
             TurnOutcome::MalformedToolCalls { .. } => "malformed_tool_calls",
+            // #833: the turn ended WAITING on a CI run. Its own name so a record can count a lane
+            // that stopped for a pipeline rather than for a defect — the confusion that let forty-one
+            // refusal rounds end a healthy run. Same treatment as the arms above: the `outcomes`
+            // array is read back into the committed generated artifact, which this branch cannot
+            // regenerate (no local cargo, #412), so the arm exists to force this site and the row
+            // follows at the next regeneration.
+            TurnOutcome::Waiting { .. } => "waiting",
         }
     }
     fn condition_name(c: &StopCondition) -> &'static str {

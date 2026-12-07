@@ -2165,6 +2165,20 @@ struct StopDecision {
     /// with this `false` does not refuse: the evidence behind that switch is that such refusals cost
     /// turns without naming anything the model could act on.
     cites_check: bool,
+    /// **#833**: every item of this block is [`crate::verify::Unverified::Waiting`] — the criteria
+    /// cite CI runs that are real and still going. Nothing was done wrong and nothing in a correction
+    /// turn can change the answer, so the caller ends the turn with a WAITING report naming the runs
+    /// instead of handing back a refusal the run would only repeat.
+    ///
+    /// Structural, set where the block is built from the items themselves — never by reading the
+    /// reason's prose.
+    waiting: bool,
+    /// **#833**: the runs behind a [`Self::waiting`] block, so the ending can name them.
+    runs: Vec<String>,
+    /// **#833**: this block repeated evidence the previous refusal already quoted — the same CI run,
+    /// in the same state, cited again. Another correction turn would buy the identical verdict, so the
+    /// caller ends the turn with the gap reported once instead of re-asking.
+    repeat: bool,
 }
 
 /// Report one stop-gate decision to the observer and the debug trace.
@@ -2371,6 +2385,10 @@ fn rung_four(
                 judge_unreachable: false,
                 // The code chain refused: the verdict was built from the run's own call log.
                 cites_check: true,
+                // The code chain's verdicts are defects, never CI rows still in flight.
+                waiting: false,
+                runs: Vec::new(),
+                repeat: false,
             });
         }
     }
@@ -2471,6 +2489,10 @@ fn rung_four(
         judge_unreachable: had_something_to_judge,
         // Rung 4: nothing on the run was checked — an authority is missing, which is the finding.
         cites_check: false,
+        // An authority is missing; no CI row was read.
+        waiting: false,
+        runs: Vec::new(),
+        repeat: false,
     })
 }
 
@@ -7831,7 +7853,19 @@ impl Agent {
                 // refusals ALREADY handed back, so the last one that still fits the budget says
                 // "refusal 1 of 1" and the next block finds the budget spent.
                 let budget = self.config.verify.max_refusals.max(1);
-                if refusals < budget {
+                // **#833**: a WAITING block — or one that merely repeated evidence already refused —
+                // spends no refusal round. Handing it back asks the model to show what it has just
+                // shown; a pending run stays pending for as long as it likes, so the round buys
+                // nothing. Deferred rather than returned so A.4 below still gets its bounded say,
+                // exactly as the spent-budget path is deferred for the #654 reason.
+                if decision.waiting || decision.repeat {
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} refusal={} of={budget} \
+                         defer=waiting waiting={} repeat={} reason={}",
+                        decision.axis, refusals, decision.waiting, decision.repeat, decision.reason
+                    ));
+                    deferred_ending = Some(decision);
+                } else if refusals < budget {
                     let now = refusals + 1;
                     let tail = if decision.decision == "unavailable" {
                         format!(
@@ -7875,71 +7909,72 @@ impl Agent {
                     self.stop_gate.lock_ok().count_refusal();
                     force_non_stream = true;
                     continue;
-                }
-                // The budget is spent: the gate refused as often as it was allowed to. This is a
-                // statement about the TASK — it is unfinished — not only about the gate, so the run
-                // ends `BudgetExhausted` rather than the anonymous prevent-continuation.
-                //
-                // #659: routed through the shared emitter rather than the observer directly, so this
-                // decision lands in the run's tally like every other one. Calling the observer here
-                // instead was how the last decision of a run came to be the one the frame could not
-                // report.
-                emit_stop_verdict(
-                    observer,
-                    Some(&self.stop_gate),
-                    decision.axis,
-                    "prevented",
-                    decision.score,
-                    &decision.reason,
-                );
-                jack_provider::debug::log(&format!(
-                    "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent reason={}",
-                    decision.axis, refusals, decision.reason
-                ));
-                // **#768**: a spent budget used to end the run with a bare "the budget ran out".
-                // The operator needs the other half — WHAT was never proved — because there is no
-                // correction turn left to say it, and a monitor wake may end the run before another
-                // one exists. The summary is read off the task ledger, so a refusal handed back in
-                // an EARLIER run of the same task still ends this one honestly, and the ending
-                // carries it on the trace plus the pane rather than inventing a new result field.
-                //
-                // Both reads happen under ONE guard: `lock_ok` is a plain `Mutex`, so taking it
-                // twice on this thread would deadlock the run rather than merely re-read a field.
-                let spent = {
-                    let ledger = self.verify_ledger.lock_ok();
-                    ledger
-                        .unverified_summary()
-                        .map(|summary| (ledger.task_key(), summary))
-                };
-                if let Some((task, summary)) = spent {
+                } else {
+                    // The budget is spent: the gate refused as often as it was allowed to. This is a
+                    // statement about the TASK — it is unfinished — not only about the gate, so the run
+                    // ends `BudgetExhausted` rather than the anonymous prevent-continuation.
+                    //
+                    // #659: routed through the shared emitter rather than the observer directly, so this
+                    // decision lands in the run's tally like every other one. Calling the observer here
+                    // instead was how the last decision of a run came to be the one the frame could not
+                    // report.
+                    emit_stop_verdict(
+                        observer,
+                        Some(&self.stop_gate),
+                        decision.axis,
+                        "prevented",
+                        decision.score,
+                        &decision.reason,
+                    );
                     jack_provider::debug::log(&format!(
-                        "done-check: task={task} budget=spent {summary}"
+                        "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent reason={}",
+                        decision.axis, refusals, decision.reason
                     ));
-                    if let Some(observer) = observer {
-                        observer.notice(&summary);
+                    // **#768**: a spent budget used to end the run with a bare "the budget ran out".
+                    // The operator needs the other half — WHAT was never proved — because there is no
+                    // correction turn left to say it, and a monitor wake may end the run before another
+                    // one exists. The summary is read off the task ledger, so a refusal handed back in
+                    // an EARLIER run of the same task still ends this one honestly, and the ending
+                    // carries it on the trace plus the pane rather than inventing a new result field.
+                    //
+                    // Both reads happen under ONE guard: `lock_ok` is a plain `Mutex`, so taking it
+                    // twice on this thread would deadlock the run rather than merely re-read a field.
+                    let spent = {
+                        let ledger = self.verify_ledger.lock_ok();
+                        ledger
+                            .unverified_summary()
+                            .map(|summary| (ledger.task_key(), summary))
+                    };
+                    if let Some((task, summary)) = spent {
+                        jack_provider::debug::log(&format!(
+                            "done-check: task={task} budget=spent {summary}"
+                        ));
+                        if let Some(observer) = observer {
+                            observer.notice(&summary);
+                        }
                     }
+                    // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
+                    // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
+                    // prevent-continuation. That is the ending whenever the model HAD something to fix.
+                    //
+                    // #649 (A.2 rung 4) narrows that one case: when the block came from the code chain
+                    // with no judge able to settle it, the correction turn could not have helped, so
+                    // "the budget ran out" misdescribes it and the ending is named for the missing
+                    // authority instead. Both are refusals; neither is a pass. They differ in WHICH
+                    // cause ended the run, which is the fact a per-trial record has to count.
+                    //
+                    // #654 (#645): the ending is unchanged, but this is NOT where it is emitted.
+                    // Deferring it past the A.4 block below is the whole fix. A.4 sits after this
+                    // `stop_verify` arm, and in the shape every benchmark container has — no judge
+                    // reachable — this branch is reached on the very next turn, so returning here ended
+                    // the run before A.4 could ask whether the goal was in fact proved. Measured on the
+                    // ab645 arms: the fix set made Jack stop about ten turns SOONER, because this
+                    // ending preempted #650's refusal on every trial. A no-judge run must never end
+                    // sooner than it did before the #645 fix set, so the debt is carried to the A.4
+                    // site and settled there — after A.4 has had its bounded say, or unchanged when A.4
+                    // has nothing left to ask.
+                    deferred_ending = Some(decision);
                 }
-                // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
-                // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
-                // prevent-continuation. That is the ending whenever the model HAD something to fix.
-                //
-                // #649 (A.2 rung 4) narrows that one case: when the block came from the code chain
-                // with no judge able to settle it, the correction turn could not have helped, so
-                // "the budget ran out" misdescribes it and the ending is named for the missing
-                // authority instead. Both are refusals; neither is a pass. They differ in WHICH
-                // cause ended the run, which is the fact a per-trial record has to count.
-                //
-                // #654 (#645): the ending is unchanged, but this is NOT where it is emitted.
-                // Deferring it past the A.4 block below is the whole fix. A.4 sits after this
-                // `stop_verify` arm, and in the shape every benchmark container has — no judge
-                // reachable — this branch is reached on the very next turn, so returning here ended
-                // the run before A.4 could ask whether the goal was in fact proved. Measured on the
-                // ab645 arms: the fix set made Jack stop about ten turns SOONER, because this
-                // ending preempted #650's refusal on every trial. A no-judge run must never end
-                // sooner than it did before the #645 fix set, so the debt is carried to the A.4
-                // site and settled there — after A.4 has had its bounded say, or unchanged when A.4
-                // has nothing left to ask.
-                deferred_ending = Some(decision);
             }
             // #650 (A.4): a headless `end_turn` is REFUSED while the goal has no proving artifact
             // and budget remains. Spec authority: `docs/spec/core/task-acceptance-surface.md` §A.4.
@@ -8128,6 +8163,53 @@ impl Agent {
             // asked first, which is what keeps a no-judge run from ending sooner than it did
             // before the #645 fix set.
             if let Some(decision) = deferred_ending {
+                // **#833 first, and ahead of the regrant.** These two do not want an allowance at
+                // all: the evidence is already in hand and unchanged, so another run of turns either
+                // re-shows a pending run (WAITING) or quotes the identical result again (repeat).
+                // Both end here reporting the gap once, which is the operator's ruling that a budget
+                // must never stop the job — with a CI gate it never gets the chance.
+                if decision.waiting || decision.repeat {
+                    let (outcome, line) = if decision.waiting {
+                        let runs = decision.runs.clone();
+                        (
+                            TurnOutcome::Waiting { runs: runs.clone() },
+                            format!(
+                                "waiting on CI run(s) {} — the work is done as far as it can be \
+                                 until they conclude",
+                                runs.join(", ")
+                            ),
+                        )
+                    } else {
+                        (
+                            TurnOutcome::BudgetExhausted {
+                                budget: "CI evidence (unchanged)",
+                                unproven: self.verify_ledger.lock_ok().unverified_summary(),
+                            },
+                            format!(
+                                "the same CI evidence refused twice; reporting the gap once rather \
+                                 than re-asking — {}",
+                                decision.reason
+                            ),
+                        )
+                    };
+                    jack_provider::debug::log(&format!(
+                        "done-check: ending ci_waiting={} repeat={} {line}",
+                        decision.waiting, decision.repeat
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&line);
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome,
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
                 // **#821 (operator's scope addition): a spent verification budget must NEVER end the
                 // job by itself.** Jack keeps working and finishes, naming precisely what it could
                 // not verify. So a spent budget is a RE-ARMING rather than the end: the allowance is
@@ -13093,6 +13175,10 @@ impl Agent {
                     judge_unreachable: false,
                     // The execution-evidence checks read the run's calls and results.
                     cites_check: true,
+                    // The pre-checks are about execution, not about a run still in flight.
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
                 });
             }
         }
@@ -13137,6 +13223,10 @@ impl Agent {
                     judge_unreachable: false,
                     // `surface_gaps` compared the task's named surface against the call log.
                     cites_check: true,
+                    // A surface mismatch is a defect whatever a CI run is doing.
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
                 });
             }
         }
@@ -13163,17 +13253,38 @@ impl Agent {
             // COMMUNICATIVE goal is settled against the reply rather than refused as an assertion.
             // A communicative goal needs the reply in hand, so that arm takes the reply whatever
             // `stop_gate_relay` says; the other arms keep the shape they had.
-            let unverified = match (settings.goal_kinds, settings.stop_gate_relay) {
+            // #833: which prove call runs is now a fourth axis on the same switch set — with
+            // `ci_waiting` armed a criterion satisfied only by a run still in flight becomes
+            // `Unverified::Waiting` instead of a §4 refusal, so the caller can end the turn rather
+            // than spend a correction round on a run that is already going.
+            let unverified = match (
+                settings.goal_kinds,
+                settings.stop_gate_relay,
+                settings.ci_waiting,
+            ) {
                 // Either switch wants the reply for its own reason, and both read it the same way.
-                (true, _) => {
+                (true, _, true) => {
+                    let reply = self.last_assistant_text(messages);
+                    crate::verify::prove_goal_in_kinded_against_reply_waiting(
+                        criteria, &task, used, &reply,
+                    )
+                }
+                (true, _, false) => {
                     let reply = self.last_assistant_text(messages);
                     crate::verify::prove_goal_in_kinded_against_reply(criteria, &task, used, &reply)
                 }
-                (false, true) => {
+                (false, true, true) => {
+                    let reply = self.last_assistant_text(messages);
+                    crate::verify::prove_goal_in_against_reply_waiting(
+                        criteria, &task, used, &reply,
+                    )
+                }
+                (false, true, false) => {
                     let reply = self.last_assistant_text(messages);
                     crate::verify::prove_goal_in_against_reply(criteria, &task, used, &reply)
                 }
-                (false, false) => crate::verify::prove_goal_in(criteria, &task, used),
+                (false, false, true) => crate::verify::prove_goal_in_waiting(criteria, &task, used),
+                (false, false, false) => crate::verify::prove_goal_in(criteria, &task, used),
             };
             if !unverified.is_empty() {
                 // Not a probability: the criterion is the request's own, and the call it cites is
@@ -13198,6 +13309,38 @@ impl Agent {
                 } else {
                     crate::verify::unverified_reason(&unverified)
                 };
+                // **#833**: are these items only WAITING? A CI run that is real and still going is
+                // not a fault, and a correction turn cannot change a pending run — so the run ends
+                // here with a report naming it instead of spending the budget asking again.
+                //
+                // `waiting` is set only when EVERY item is a wait; one real defect among them means
+                // there is work left to do and the refusal is the honest move.
+                let waiting = settings.ci_waiting
+                    && !unverified.is_empty()
+                    && unverified
+                        .iter()
+                        .all(|item| matches!(item, crate::verify::Unverified::Waiting { .. }));
+                // The runs a WAITING end names — read off the items, which carry them from the call
+                // that observed the run. Empty for every other shape.
+                let runs: Vec<String> = unverified
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::verify::Unverified::Waiting { run, .. } => Some(run.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                // #833 defect 3: has the evidence behind this block already refused the task? The
+                // signature comes from the whole log rather than one item — every citing call is in
+                // it, so a re-run shows up as a changed state and a new run id as a new id.
+                //
+                // Taken AFTER the verdict so the signature describes what was actually refused, and
+                // only when the block carries CI evidence at all; an ordinary refusal stores nothing
+                // and keeps refusing as it always did.
+                let signature = settings
+                    .ci_waiting
+                    .then(|| crate::verify::ci_run_signature(criteria, used))
+                    .flatten();
+                let repeat = self.verify_ledger.lock_ok().ci_signature_seen(signature);
                 // **#768**: remember WHAT was unproved on the task's ledger. The refusal is a
                 // correction turn the model may never get — a monitor wake can end this run before
                 // another turn — and the issued requirement is that such a run ends with an
@@ -13231,6 +13374,15 @@ impl Agent {
                     judge_unreachable: false,
                     // `prove_goal_in` cited the calls that were missing, failed or stale.
                     cites_check: true,
+                    // ...and, when every item was a wait, only because a run is still going.
+                    waiting,
+                    // Named so the WAITING report can say WHICH run the turn is waiting on.
+                    runs,
+                    // #833 defect 3: the same evidence refused twice. The signature is the cited
+                    // calls' run ids plus the state they were in, so a re-run that turned green moves
+                    // it and refuses normally; an unchanged one ends the turn with the gap reported
+                    // once instead of spending another round on the identical answer.
+                    repeat,
                 });
             }
             // #768 telemetry: the passing half of the per-round pair. Two lines with the same
@@ -13275,6 +13427,10 @@ impl Agent {
                     judge_unreachable: false,
                     // `unexercised_end_state` read the calls that did, or did not, reach it.
                     cites_check: true,
+                    // The end-state was simply not reached; that is never a waiting run.
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
                 });
             }
         }
@@ -13393,6 +13549,10 @@ impl Agent {
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
             cites_check: false,
+            // The judge's vote on its own; no CI row was read.
+            waiting: false,
+            runs: Vec::new(),
+            repeat: false,
         };
         // #680 lever 2 (1): an evidence-free refusal is a no-op. This is the one block that cites
         // no failing check — the judge's verdict is an opinion, and its `reason` is prose that
@@ -19182,6 +19342,7 @@ mod tests {
             AgentConfig {
                 verify: crate::verify::VerificationSettings {
                     skip_verified: true,
+                    ci_waiting: false,
                     ..crate::verify::VerificationSettings::default()
                 },
                 ..Default::default()
@@ -19262,6 +19423,7 @@ mod tests {
             AgentConfig {
                 verify: crate::verify::VerificationSettings {
                     skip_verified: true,
+                    ci_waiting: false,
                     ..crate::verify::VerificationSettings::default()
                 },
                 ..Default::default()
@@ -21711,6 +21873,7 @@ mod tests {
                 // returns early, so no ending can preempt A.4 at all.
                 verify: crate::verify::VerificationSettings {
                     gate: true,
+                    ci_waiting: false,
                     ..crate::verify::VerificationSettings::default()
                 },
                 dispatch: DispatchSettings {
@@ -21823,6 +21986,7 @@ mod tests {
                 model: "stub-model".into(),
                 verify: crate::verify::VerificationSettings {
                     gate: true,
+                    ci_waiting: false,
                     ..crate::verify::VerificationSettings::default()
                 },
                 dispatch: DispatchSettings {
@@ -26386,6 +26550,8 @@ mod tests {
                     // #731 (A): nothing declared, so the maintenance intent never fires and this
                     // row measures the shipped #600 evidence bar.
                     maintenance_paths: Vec::new(),
+                    // #833: off, likewise the shipped refusal path.
+                    ci_waiting: false,
                 },
                 ..Default::default()
             },

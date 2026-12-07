@@ -5616,7 +5616,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::Degenerate(_)
         // #658: the model could not format its tool-call arguments and the corrections ran out;
         // no answer exists, so it is an error. The cause travels in `failure_detail`.
-        | TurnOutcome::MalformedToolCalls { .. } => StopReason::Error,
+        | TurnOutcome::MalformedToolCalls { .. }
+        // #833: the turn is waiting on a CI run. Not a clean end — the evidence has not concluded —
+        // but not a defect either, and `failure_detail` says so in as many words.
+        | TurnOutcome::Waiting { .. } => StopReason::Error,
     }
 }
 

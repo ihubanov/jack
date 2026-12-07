@@ -194,6 +194,7 @@ JACK_TUI_CLOCK_ZONE	never	local	none		selects local or utc rendering
 JACK_TUI_ELAPSED_MS	never	unset	none		a capture harness pins the elapsed time
 JACK_TUI_EPOCH	never	unset	none		a capture harness pins the instant
 JACK_TUI_TEST_PANIC_THREAD	never	unset	none		a test harness knob
+JACK_VERIFY_CI_WAITING	experimental	off	none	true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn	
 JACK_VERIFY_CONFIRM	experimental	on	none	wrong verifications caught by the confirm pass	
 JACK_VERIFY_DONE_CHECK	experimental	off	none	premature 'done' turns caught	
 JACK_VERIFY_GATE	experimental	on	none	unverified turn ends reaching the operator	

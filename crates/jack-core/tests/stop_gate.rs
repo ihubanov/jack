@@ -185,6 +185,7 @@ fn gate(confirm: bool) -> VerificationSettings {
         // #731 (A): nothing declared, so the maintenance intent never fires and these rows measure
         // the shipped #600 evidence bar.
         maintenance_paths: Vec::new(),
+        ci_waiting: false,
     }
 }
 
@@ -1334,6 +1335,7 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
             model: "stub-model".into(),
             verify: VerificationSettings {
                 gate: true,
+                ci_waiting: false,
                 ..VerificationSettings::default()
             },
             dispatch: jack_core::DispatchSettings {

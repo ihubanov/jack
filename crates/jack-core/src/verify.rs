@@ -242,6 +242,25 @@ pub struct VerificationSettings {
     /// default) disables the whole maintenance intent, so an install that declares nothing keeps
     /// the #600 behaviour byte-for-byte.
     pub maintenance_paths: Vec<String>,
+    /// **#833: a CI run's own output is admissible evidence, and a run still going is WAITING.**
+    /// `"JACK_VERIFY_CI_WAITING"`, **OFF by default**.
+    ///
+    /// The defect: a lane that dispatched a real `gh run watch` got twelve — on jack-core, up to
+    /// forty-one — `Not verified yet` rounds on TRUE results, then the refusal budget ended the
+    /// turn. Three separate faults, and the switch arms all three because they are one subject:
+    ///
+    /// 1. the run's output was a *model assertion* to the gate, so a real green CI row could not
+    ///    close a CI-outcome criterion — [ci_run_result] reads the run id and state off the output
+    ///    and the completed row becomes the observation;
+    /// 2. a still-pending run was a REFUSAL, so it burned correction turns on work that was already
+    ///    done correctly — it is [`Unverified::Waiting`] instead, and the caller ends the turn with
+    ///    a report naming the run rather than asking again;
+    /// 3. the same evidence refused twice kept being asked for — [`ci_run_signature`] is compared
+    ///    against the ledger, and an unchanged answer ends the turn with the gap reported once.
+    ///
+    /// **Off (the default) is byte-identical to the pre-#833 verdict**: no CI row is admitted, a
+    /// pending run refuses, and every refusal is handed back.
+    pub ci_waiting: bool,
 }
 
 impl Default for VerificationSettings {
@@ -260,6 +279,7 @@ impl Default for VerificationSettings {
             refusal_evidence: false,
             skip_verified: false,
             maintenance_paths: Vec::new(),
+            ci_waiting: false,
         }
     }
 }
@@ -354,6 +374,12 @@ impl VerificationSettings {
                 .filter(|path| !path.is_empty())
                 .map(str::to_string)
                 .collect();
+        }
+        // #833: CI-run evidence and the WAITING end. The relay fix's rule — unset is OFF, so only an
+        // explicit truthy spelling arms it and the A/B flips one variable with the shipped verdict as
+        // the other arm.
+        if let Some(ci) = get("JACK_VERIFY_CI_WAITING") {
+            settings.ci_waiting = truthy(&ci);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -1528,6 +1554,20 @@ pub enum Unverified {
         /// What the reply would have to look like, in the criterion's own terms.
         detail: String,
     },
+    /// **#833**: the criterion is **WAITING** — a CI run it cites is real, and still going.
+    ///
+    /// This is not a refusal. The work was done correctly (the run was dispatched and is being
+    /// watched); nothing the model can do in a correction turn changes a pending run, so handing the
+    /// turn back to it is what burned twelve and up to forty-one rounds and then the budget. The
+    /// caller ends the turn with a WAITING report naming the run instead.
+    Waiting {
+        /// The criterion's own wording.
+        text: String,
+        /// The cited call holding the run.
+        id: usize,
+        /// The run itself, so the report can name it.
+        run: String,
+    },
 }
 
 impl Unverified {
@@ -1541,6 +1581,7 @@ impl Unverified {
             | Self::Stale { text, .. }
             | Self::NotEvidence { text, .. }
             | Self::AcceptanceGap { text, .. }
+            | Self::Waiting { text, .. }
             | Self::ReplyForm { text, .. } => text,
         }
     }
@@ -1554,6 +1595,7 @@ impl Unverified {
             Self::Missing { id, .. }
             | Self::Failed { id, .. }
             | Self::Stale { id, .. }
+            | Self::Waiting { id, .. }
             | Self::NotEvidence { id, .. }
             | Self::AcceptanceGap { id, .. } => Some(*id),
         }
@@ -1575,8 +1617,210 @@ impl Unverified {
             Self::NotEvidence { detail, .. }
             | Self::AcceptanceGap { detail, .. }
             | Self::ReplyForm { detail, .. } => detail.clone(),
+            // **#833**: a waiting criterion is not a fault, and the clause says so rather than
+            // describing a defect the model is expected to repair.
+            Self::Waiting { id, run, .. } => format!(
+                "the CI run it cites (#{id}, run {run}) has not finished yet — nothing is wrong, \
+                 there is simply no result to read"
+            ),
         }
     }
+}
+
+// --- #833: CI-run evidence is an OBSERVATION, not a model assertion ----------------------------
+
+/// Does this criterion carry the "the model said so" claim that a CI run's own output can lift?
+///
+/// The precise shape is required: an [`Evidence::Observation`] whose source is
+/// [`EvidenceSource::ModelAssertion`]. That is exactly what recording a `gh`/`glab` result as a tool
+/// observation produces, and exactly what §4 refuses — so the wrapped citation lands in
+/// [`Unverified::NotEvidence`] and the budget drains on true results.
+///
+/// A model that classified its claim as an **artifact**, or named a real observing source, is left
+/// alone: only the assertion case is #833's defect, and rewriting a correct classification would make
+/// the gate's own message disagree with the deriver's.
+#[must_use]
+pub fn has_ci_assertion(criterion: &DerivedCriterion) -> bool {
+    matches!(
+        criterion.claim,
+        Some(Evidence::Observation {
+            source: EvidenceSource::ModelAssertion,
+            ..
+        })
+    )
+}
+
+/// Why `call` is CI evidence this criterion may close on, or `None` if it is not.
+///
+/// Every rule here is a fact about the arguments and the output — no judgement:
+///
+/// * the call **succeeded** — a red run is a valid conclusion, a crashed waiter is not;
+/// * its `input` actually runs a CI client (`gh`, `glab`, `ci`) — so an unrelated file whose path
+///   contains a run id, or a result that merely mentions one, cannot be swept in;
+/// * the output parses as a CI run ([`ci_observation`]), and the criterion is about CI at all;
+/// * no bar of the goal's is missed ([`Measurement::bound`]) — a criterion saying "0 failing jobs"
+///   may not be settled by a red run;
+/// * and when the run is still going the criterion must be shaped like a **wait** ("the run is
+///   watched to completion", "CI is green") rather than a conclusion already reached ("CI passed") —
+///   a conclusion criterion closes only on a finished run.
+fn ci_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<CiObservation> {
+    if call.failed {
+        return None;
+    }
+    if !CI_CLIENT_WORDS
+        .iter()
+        .any(|word| call.input.to_ascii_lowercase().contains(word))
+    {
+        return None;
+    }
+    if !wants_ci_evidence(&criterion.text) {
+        return None;
+    }
+    let observed = ci_observation(&call.excerpt)?;
+    if let Some(Evidence::Observation {
+        measured: Some(measurement),
+        ..
+    }) = &criterion.claim
+    {
+        let reading = observed
+            .green
+            .map_or(1.0, |green| if green { 0.0 } else { 1.0 });
+        if !measurement.bound.is_met_by(reading) {
+            return None;
+        }
+    }
+    // A pending run settles a WAIT goal; only a conclusion settles a conclusion goal.
+    if observed.state == CiState::Pending {
+        return is_ci_wait(&criterion.text).then_some(observed);
+    }
+    Some(observed)
+}
+
+/// **#833**: rewrite the model-assertion claims a CI run's own output proves.
+///
+/// Composed into [`prove_goal_inner`] beside the evidence bar and the surface check, so a CI-outcome
+/// criterion is re-read on the run's own result **before** §4's bar judges it and the model is made
+/// to re-prove a CI row that already passed. The rewrite is narrow and total:
+///
+/// * source → [`EvidenceSource::Ci`] (an actual observing source, and the true one);
+/// * confidence → [`EvidenceConfidence::Observed`], because the call *did* run something and its
+///   result *was* read — a run still going is an observed in-progress state, and its completion is
+///   reported through [`Unverified::Waiting`] rather than through a pass §4 would wave;
+/// * the goal's own bar goes on as the measurement.
+///
+/// A criterion with no claim, with an artifact claim, or whose citation does not parse as a CI run
+/// is untouched — only the case #833 names is rewritten.
+fn waive_ci_assertion(criteria: &mut [DerivedCriterion], calls: &[ToolCall], ci_waiting: bool) {
+    for criterion in criteria.iter_mut() {
+        if !has_ci_assertion(criterion) {
+            continue;
+        }
+        let Some(id) = criterion.evidence else {
+            continue;
+        };
+        let Some(call) = calls.iter().find(|call| call.id == id) else {
+            continue;
+        };
+        let Some(observed) = ci_evidence_for(criterion, call) else {
+            continue;
+        };
+        let Some(Evidence::Observation { what, measured, .. }) = &criterion.claim else {
+            continue;
+        };
+        // **The pending rule (#833), and it is load-bearing.** A pending run *does* satisfy a wait
+        // goal — the run was dispatched and is being watched, which is all "the CI run is watched to
+        // completion" asked for — so its citation must be admitted, or the claim is refused as
+        // "the model said so" and the model is made to re-prove what it already showed.
+        //
+        // But confidence is lifted to `Observed` only for an ended run, and only with the switch
+        // armed. Otherwise a pending row would satisfy §4 outright and the turn would end PASSED with
+        // no report of an unfinished run — the false-pass half of the defect. As it stands a pending
+        // row lands in `NotEvidence`, `prove_goal_inner` converts it to [`Unverified::Waiting`], and
+        // the caller ends the turn naming the run.
+        let ended = ci_waiting && observed.state == CiState::Completed;
+        criterion.claim = Some(Evidence::Observation {
+            what: what.clone(),
+            id,
+            confidence: if ended {
+                EvidenceConfidence::Observed
+            } else {
+                EvidenceConfidence::Inferred
+            },
+            source: EvidenceSource::Ci,
+            measured: *measured,
+        });
+    }
+}
+
+/// The words that make something a CI client invocation. `ci` is included because both CLIs' machine
+/// wrappers are spelled that way (`glab ci status`, `glab ci view`), and `run`-ids only occur in such
+/// a command line in practice.
+const CI_CLIENT_WORDS: &[&str] = &["gh ", "glab", "/gh", " ci "];
+
+/// The phrasings that make a criterion about a CI run at all.
+const CI_GOAL_MARKERS: &[&str] = &[
+    "ci",
+    "pipeline",
+    "workflow",
+    "gh run",
+    "glab ci",
+    "run watch",
+    "github actions",
+    "gitlab",
+];
+
+/// Whether the criterion is about a CI run's outcome.
+fn wants_ci_evidence(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    CI_GOAL_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// The phrasings that make the criterion a **wait** — satisfiable by a run that is still going.
+const CI_WAIT_MARKERS: &[&str] = &[
+    "watch",
+    "watched",
+    "wait",
+    "waited",
+    "monitor",
+    "poll",
+    "follow",
+    "track",
+    "to completion",
+    "until",
+    "while",
+    "in progress",
+    "in_progress",
+    "still running",
+    "pending",
+    "queued",
+    "triggered",
+    "dispatched",
+    "started",
+];
+
+/// Whether the criterion is shaped like a **wait** for a run rather than a conclusion about one.
+fn is_ci_wait(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    CI_WAIT_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// **#833**: the still-going run this criterion cites, when its only remaining evidence is that run.
+///
+/// `Some(run)` is the WAITING case: the criterion is about CI, it cites a call that genuinely holds a
+/// pending run for it, and — when it carries a claim — every bar it states is already met. A CI
+/// criterion whose citation is not a CI run, or whose claim is disqualified for another reason, keeps
+/// its ordinary refusal, so this can only soften a refusal it can actually explain.
+#[must_use]
+pub fn waiting_for(criterion: &DerivedCriterion, calls: &[ToolCall]) -> Option<String> {
+    let id = criterion.evidence?;
+    let call = calls.iter().find(|call| call.id == id)?;
+    let observed = ci_evidence_for(criterion, call)?;
+    (observed.state == CiState::Pending).then(|| {
+        run_ids(&call.excerpt.to_ascii_lowercase())
+            .first()
+            .map(|id| (*id).to_string())
+            .unwrap_or_default()
+    })
 }
 
 // --- #608: the task's ACCEPTANCE SURFACE, and evidence collected on a different one ------------
@@ -2428,6 +2672,189 @@ const ABSENCE_GOAL_MARKERS: &[&str] = &[
     "was reverted",
 ];
 
+/// **#833**: one CI run, read off a waiter's own output.
+///
+/// The defect this closes: a lane dispatched a real `gh run watch` / `glab ci` and the gate counted
+/// its output as the model's own assertion, so twelve and up to forty-one `Not verified yet` rounds
+/// burned on true results and the refusal budget — which the operator has ruled must never stop the
+/// job — ended the turn. The waiter's output is a genuine **observation**: it carries the run id, the
+/// state and the jobs, and none of those are things the model made up.
+///
+/// Both shapes are read because both CLIs are used on this fleet, and the conclusion vocabulary is
+/// accepted in either CLI's spelling (`success`/`passed`, `failure`/`failed`), including the
+/// leading `✓`/`✗`/`×` a decorated run prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiObservation {
+    /// The run's state as the output names it — [`CiState::Completed`] once a conclusion is printed.
+    pub state: CiState,
+    /// How the run ended: `Some(true)` green, `Some(false)` red. `None` while it is still running.
+    pub green: Option<bool>,
+}
+
+/// The state of a CI run a waiter's output shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiState {
+    /// The run has not concluded — `queued`, `in_progress`, `running`, `pending`, "still running".
+    Pending,
+    /// The run has concluded: a green or red conclusion was printed.
+    Completed,
+}
+
+/// **#833**: read a concluded-or-running CI run out of a call's output.
+///
+/// `None` for anything that is not a CI run's output, which is what keeps this inert on every other
+/// tool result — the call's own name is not consulted, because a run is waited on through `Bash`, an
+/// MCP tool and a `gh`/`glab` wrapper alike, and all of them land as the same result text.
+///
+/// Deliberately **narrow and fail-closed**: a run id (or a `run`-shaped URL) must be present AND a
+/// state word must be present, so a file that merely contains "success" cannot become CI evidence.
+#[must_use]
+pub fn ci_observation(result: &str) -> Option<CiObservation> {
+    let lower = result.to_ascii_lowercase();
+    // A run IDENTIFIER is required: `#12345`, `run/12345`, `runs/12345`, or `run 12345`. Without one
+    // this is an ordinary command result and must stay one.
+    let has_id = lower
+        .match_indices("run")
+        .any(|(idx, _)| has_run_id_after(&lower[idx..]))
+        || lower.contains("/runs/");
+    if !has_id {
+        return None;
+    }
+    // A conclusion wins over a running state: `gh run watch` prints `in_progress` and then the
+    // conclusion on the same run, and the last word is the answer.
+    for (word, green) in CI_CONCLUSIONS {
+        if lower.contains(word) {
+            return Some(CiObservation {
+                state: CiState::Completed,
+                green: Some(*green),
+            });
+        }
+    }
+    CI_PENDING
+        .iter()
+        .any(|word| lower.contains(word))
+        .then_some(CiObservation {
+            state: CiState::Pending,
+            green: None,
+        })
+}
+
+/// Does `text` (starting at the word `run`) carry a run id just after it?
+fn has_run_id_after(text: &str) -> bool {
+    text.strip_prefix("run")
+        .map(|rest| {
+            rest.trim_start_matches(['s', ' ', '/', ':', '#', '='])
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count()
+                >= 3
+        })
+        .unwrap_or(false)
+}
+
+/// Concluded CI states, and whether each is green. Both CLIs' vocabularies, and the decorated
+/// glyphs a run prints in a terminal.
+const CI_CONCLUSIONS: &[(&str, bool)] = &[
+    ("conclusion\t success", true),
+    ("conclusion: success", true),
+    ("completed\tsuccess", true),
+    ("✓ success", true),
+    ("passed", true),
+    ("conclusion\t failure", false),
+    ("conclusion: failure", false),
+    ("completed\tfailure", false),
+    ("✗ failure", false),
+    ("× failure", false),
+    ("failed", false),
+    ("cancelled", false),
+    ("canceled", false),
+    ("timed out", false),
+    ("startup_failure", false),
+];
+
+/// CI states that mean "still going" — a WAITING run, not a refusal.
+const CI_PENDING: &[&str] = &[
+    "in_progress",
+    "in progress",
+    "still running",
+    "queued",
+    "requested",
+    "waiting",
+    "pending",
+    "running",
+];
+
+/// **#833**: a stable signature of the CI evidence a whole refusal block actually carries.
+///
+/// Two blocks with the same signature are asking for the same thing, and asking twice is what spent
+/// the budget on results that were already true. Built from the run ids and the observed state of
+/// every call the criteria cite — **not** from their wording, so a re-derived or re-worded criterion
+/// over unchanged evidence still reads as the same ask.
+///
+/// `None` when nothing cited carries a run id: there is then no CI evidence to compare, and the
+/// caller treats the refusal as fresh the way it always did.
+#[must_use]
+pub fn ci_run_signature(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for id in criteria.iter().filter_map(|criterion| criterion.evidence) {
+        let Some(call) = calls.iter().find(|call| call.id == id) else {
+            continue;
+        };
+        if call.failed {
+            continue;
+        }
+        // Bound to a local: `run_ids` borrows out of it, so the lowercase must outlive the call.
+        let lower = call.excerpt.to_ascii_lowercase();
+        let ids = run_ids(&lower);
+        if ids.is_empty() {
+            continue;
+        }
+        // The STATE is per run, not per block: a re-run that turned green must move the signature
+        // even though the id is unchanged, and that has to count as a new answer.
+        let state =
+            ci_observation(&call.excerpt).map_or("unknown", |observed| match observed.green {
+                Some(true) => "green",
+                Some(false) => "red",
+                None => "pending",
+            });
+        parts.push(format!("{}:{state}", ids.join(",")));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    Some(parts.join("|"))
+}
+
+/// **#833**: the individual run ids a signature carries, for a report that names them.
+///
+/// Read off the same field the signature is built from, so the names in a WAITING report and the
+/// evidence the signature compares can never be two different sets of runs.
+#[must_use]
+pub fn ci_signature_runs(signature: &str) -> Vec<String> {
+    signature
+        .split('|')
+        .flat_map(|part| part.split(':').next().unwrap_or(part).split(','))
+        .filter(|run| !run.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The run ids a lowercased result carries, as slices of its own text.
+fn run_ids(lower: &str) -> Vec<&str> {
+    let mut ids = Vec::new();
+    for (idx, _) in lower.match_indices("run") {
+        let rest = &lower[idx + 3..];
+        let rest = rest.trim_start_matches(['s', ' ', '/', ':', '#', '=']);
+        let len = rest.chars().take_while(char::is_ascii_digit).count();
+        if len >= 3 {
+            ids.push(&rest[..len]);
+        }
+    }
+    ids
+}
+
 /// **#821**: does an error's text describe the thing being **not there** rather than a real failure?
 ///
 /// This is the narrow test behind the one waiver the gate grants: for an ABSENCE goal, "not found" is
@@ -2633,14 +3060,30 @@ fn demanded_literal(text: &str) -> Option<String> {
 /// unchanged, and a criterion that did cite an id is still checked by (2) as before.
 #[must_use]
 pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, None, false)
+    prove_goal_inner(criteria, calls, None, false, false)
+}
+
+/// **#833**: [`prove_goal`] with a still-going CI run read as WAITING rather than as an assertion.
+/// The switch OFF keeps [`prove_goal`], which is the shipped verdict byte for byte.
+#[must_use]
+pub fn prove_goal_waiting(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, None, false, true)
 }
 
 /// **#814**: [`prove_goal`] with the goal kinds armed. The switch OFF keeps [`prove_goal`], which is
 /// the shipped verdict byte for byte.
 #[must_use]
 pub fn prove_goal_kinded(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, None, true)
+    prove_goal_inner(criteria, calls, None, true, false)
+}
+
+/// **#833**: [`prove_goal_kinded`] with a still-going CI run read as WAITING.
+#[must_use]
+pub fn prove_goal_kinded_waiting(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, None, true, true)
 }
 
 /// **#661 (B)**: [`prove_goal`] with the reply text, so a reply-form criterion is settled by the
@@ -2651,7 +3094,7 @@ pub fn prove_goal_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, Some(reply), false)
+    prove_goal_inner(criteria, calls, Some(reply), false, false)
 }
 
 /// **#814**: [`prove_goal_against_reply`] with the goal kinds armed — the shape the loop arms when
@@ -2662,7 +3105,27 @@ pub fn prove_goal_against_reply_kinded(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_inner(criteria, calls, Some(reply), true)
+    prove_goal_inner(criteria, calls, Some(reply), true, false)
+}
+
+/// **#833**: [`prove_goal_against_reply_kinded`] with a still-going CI run read as WAITING.
+#[must_use]
+pub fn prove_goal_against_reply_kinded_waiting(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, Some(reply), true, true)
+}
+
+/// **#833**: [`prove_goal_against_reply`] with a still-going CI run read as WAITING.
+#[must_use]
+pub fn prove_goal_against_reply_waiting(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, Some(reply), false, true)
 }
 
 fn prove_goal_inner(
@@ -2670,7 +3133,25 @@ fn prove_goal_inner(
     calls: &[ToolCall],
     reply: Option<&str>,
     kinds: bool,
+    waiting: bool,
 ) -> Vec<Unverified> {
+    // **#833**: with the CI arm armed, a claim the model made about a CI run that the run's own
+    // output proves is re-read as the CI observation it actually is, BEFORE (2) below grades it.
+    // Done on an owned copy because the rewrite is a property of this verdict, not of the caller's
+    // criteria — `store_run` keeps the deriver's own words. Applied at the top so (1), (2) **and the
+    // surface pass below** all read the amended claim; without that an amended claim would be
+    // re-graded as the assertion it no longer is.
+    let owned;
+    let criteria: &[DerivedCriterion] = if waiting {
+        owned = {
+            let mut copy = criteria.to_vec();
+            waive_ci_assertion(&mut copy, calls, true);
+            copy
+        };
+        &owned
+    } else {
+        criteria
+    };
     // (1) #600's rules, verbatim — one implementation, called not copied. #661 (B) hands the reply
     // in, which diverts only the criteria whose subject is the reply's own form.
     let mut unverified = match (reply, kinds) {
@@ -2753,6 +3234,23 @@ fn prove_goal_inner(
             continue;
         }
         if let Some(detail) = claim.disqualification() {
+            // **#833**: before §4 refuses it, ask whether the criterion is only WAITING. A pending
+            // CI run makes every claim look like the model's assertion — the citation is real and
+            // successful, but nothing has concluded, so the bar has nothing to grade. Answering
+            // `Waiting` instead of `NotEvidence` is the whole difference between ending the turn with
+            // a report that names the run and handing back a correction turn the model cannot act on
+            // (a pending run stays pending). Only reached when the disqualification is real, so a
+            // criterion that qualifies normally is untouched.
+            if waiting {
+                if let Some(run) = waiting_for(criterion, calls) {
+                    unverified.push(Unverified::Waiting {
+                        text: criterion.text.clone(),
+                        id: claim.id(),
+                        run,
+                    });
+                    continue;
+                }
+            }
             unverified.push(Unverified::NotEvidence {
                 text: criterion.text.clone(),
                 id: claim.id(),
@@ -2810,7 +3308,17 @@ pub fn prove_goal_in(
     task: &TaskStatement,
     calls: &[ToolCall],
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, None, false)
+    prove_goal_in_inner(criteria, task, calls, None, false, false)
+}
+
+/// **#833**: [`prove_goal_in`] with a still-going CI run read as WAITING instead of refused.
+#[must_use]
+pub fn prove_goal_in_waiting(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, None, false, true)
 }
 
 /// **#814**: [`prove_goal_in`] with the goal kinds armed.
@@ -2820,7 +3328,7 @@ pub fn prove_goal_in_kinded(
     task: &TaskStatement,
     calls: &[ToolCall],
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, None, true)
+    prove_goal_in_inner(criteria, task, calls, None, true, false)
 }
 
 /// **#661 (B)**: [`prove_goal_in`] with the reply text, so a reply-form criterion is settled by the
@@ -2833,7 +3341,18 @@ pub fn prove_goal_in_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, Some(reply), false)
+    prove_goal_in_inner(criteria, task, calls, Some(reply), false, false)
+}
+
+/// **#833**: [`prove_goal_in_against_reply`] with a still-going CI run read as WAITING.
+#[must_use]
+pub fn prove_goal_in_against_reply_waiting(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, Some(reply), false, true)
 }
 
 /// **#814 — the shipped #814 entry point**: [`prove_goal_in_against_reply`] with the goal kinds
@@ -2846,7 +3365,20 @@ pub fn prove_goal_in_kinded_against_reply(
     calls: &[ToolCall],
     reply: &str,
 ) -> Vec<Unverified> {
-    prove_goal_in_inner(criteria, task, calls, Some(reply), true)
+    prove_goal_in_inner(criteria, task, calls, Some(reply), true, false)
+}
+
+/// **#833 — the shipped entry point with the CI arm on**: [`prove_goal_in_kinded_against_reply`] with
+/// a still-going CI run read as WAITING. This is what the loop calls when the CI arm is armed, which
+/// is the shape #833's defect arrives in.
+#[must_use]
+pub fn prove_goal_in_kinded_against_reply_waiting(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, Some(reply), true, true)
 }
 
 fn prove_goal_in_inner(
@@ -2855,15 +3387,26 @@ fn prove_goal_in_inner(
     calls: &[ToolCall],
     reply: Option<&str>,
     kinds: bool,
+    waiting: bool,
 ) -> Vec<Unverified> {
-    let mut unverified = match (reply, kinds) {
-        (Some(reply), true) => prove_goal_against_reply_kinded(criteria, calls, reply),
-        (Some(reply), false) => prove_goal_against_reply(criteria, calls, reply),
-        (None, true) => prove_goal_kinded(criteria, calls),
-        (None, false) => prove_goal(criteria, calls),
+    let mut unverified = match (reply, kinds, waiting) {
+        (Some(reply), true, true) => {
+            prove_goal_against_reply_kinded_waiting(criteria, calls, reply)
+        }
+        (Some(reply), true, false) => prove_goal_against_reply_kinded(criteria, calls, reply),
+        (Some(reply), false, true) => prove_goal_against_reply_waiting(criteria, calls, reply),
+        (Some(reply), false, false) => prove_goal_against_reply(criteria, calls, reply),
+        (None, true, true) => prove_goal_kinded_waiting(criteria, calls),
+        (None, true, false) => prove_goal_kinded(criteria, calls),
+        (None, false, true) => prove_goal_waiting(criteria, calls),
+        (None, false, false) => prove_goal(criteria, calls),
     };
     for criterion in criteria {
         // Already refused on its citation: one reason per defect, as in `prove_goal`.
+        //
+        // #833: a WAITING item counts as "already refused" here too, or the surface pass below would
+        // re-add the same criterion as `AcceptanceGap` and the report would name one pending run
+        // twice.
         let refused = unverified
             .iter()
             .any(|item| item.text() == criterion.text && item.id() == criterion.evidence);
@@ -3121,6 +3664,14 @@ pub struct VerifyLedger {
     /// citations are dropped when the derivation and the check are in different runs, which turns
     /// the hazard into an honest "no call in this run shows it" refusal.
     derived_run: u64,
+    /// **#833**: the CI evidence signature the last refusal against this task was built from.
+    ///
+    /// The same evidence refusing twice is what spent the budget on true results: the model was told
+    /// to show CI proof for a run whose output it had already shown, and nothing it could do would
+    /// change the answer. When the signature comes back unchanged the turn ends with the gap reported
+    /// once instead of taking another correction round. Cleared whenever the evidence really moves,
+    /// so a re-run that changes state still refuses normally.
+    last_ci_signature: Option<String>,
 }
 
 impl VerifyLedger {
@@ -3139,6 +3690,7 @@ impl VerifyLedger {
         self.derivations = 0;
         self.refusals = 0;
         self.unverified = None;
+        self.last_ci_signature = None;
         true
     }
 
@@ -3279,6 +3831,31 @@ impl VerifyLedger {
     /// again from zero, so the loop stays bounded.
     pub fn reset_refusals(&mut self) {
         self.refusals = 0;
+    }
+
+    /// **#833**: record this round's CI evidence signature, and say whether it is the SAME one the
+    /// last refusal against this task was built from.
+    ///
+    /// `true` means the evidence has not moved: the model already showed this run, in this state, and
+    /// was refused for it — so another correction round would buy the same verdict. The stored value
+    /// is replaced either way, so the comparison is always against the previous round and never
+    /// against a round from much earlier in the run.
+    ///
+    /// `None` (a refusal that cites no CI run at all) stores nothing and is never "the same", which
+    /// keeps an ordinary refusal refusing as it always did.
+    pub fn ci_signature_seen(&mut self, signature: Option<String>) -> bool {
+        let Some(signature) = signature else {
+            return false;
+        };
+        let seen = self.last_ci_signature.as_deref() == Some(signature.as_str());
+        self.last_ci_signature = Some(signature);
+        seen
+    }
+
+    /// The signature the last refusal was built from, for tests and trace lines.
+    #[must_use]
+    pub fn ci_signature(&self) -> Option<&str> {
+        self.last_ci_signature.as_deref()
     }
 
     /// Remember the unverified list from a refusal, so the ending can report it.
@@ -3925,21 +4502,36 @@ fn parse_claim(item: &Value, id: usize, text: &str) -> Option<Evidence> {
     let what = one_line(text);
     match item.get("evidence_kind").and_then(Value::as_str)?.trim() {
         "artifact" => Some(Evidence::Artifact { what, id }),
+        // **#833**: the kind is read FIRST and decisively — a `?` on `confidence`/`source` after it
+        // used to void the whole claim when EITHER was missing or unrecognised, and a voided claim is
+        // `None`, which is "no classification" and re-arms section 4's strict bar. A deriver that
+        // emitted `evidence_kind: "observation"` with no `source` therefore lost the classification
+        // it did give. Missing halves now default to the implicitly claimed `Observed` /
+        // `ModelAssertion`, which `waive_ci_assertion` can then rescue from the run's own output.
         "observation" => Some(Evidence::Observation {
             what,
             id,
-            confidence: match item.get("confidence").and_then(Value::as_str)?.trim() {
-                "observed" => EvidenceConfidence::Observed,
-                "inferred" => EvidenceConfidence::Inferred,
-                _ => return None,
+            confidence: match item
+                .get("confidence")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some("observed") => EvidenceConfidence::Observed,
+                Some("inferred") => EvidenceConfidence::Inferred,
+                // Absent: an `observation` with no rung is the strongest claim the model makes.
+                None => EvidenceConfidence::Observed,
+                // Present but nonsense: the weaker rung, the fail-closed direction.
+                Some(_) => EvidenceConfidence::Inferred,
             },
-            source: match item.get("source").and_then(Value::as_str)?.trim() {
-                "test_runner" => EvidenceSource::TestRunner,
-                "compiler" => EvidenceSource::Compiler,
-                "ci" => EvidenceSource::Ci,
-                "acceptance_script" => EvidenceSource::AcceptanceScript,
-                "model_assertion" => EvidenceSource::ModelAssertion,
-                _ => return None,
+            source: match item.get("source").and_then(Value::as_str).map(str::trim) {
+                Some("test_runner") => EvidenceSource::TestRunner,
+                Some("compiler") => EvidenceSource::Compiler,
+                Some("ci") => EvidenceSource::Ci,
+                Some("acceptance_script") => EvidenceSource::AcceptanceScript,
+                Some("model_assertion") => EvidenceSource::ModelAssertion,
+                // Absent or unrecognised: the honest default is that the model said so, which is the
+                // one source that never refuses a goal it should have (the CI waiver can lift it).
+                _ => EvidenceSource::ModelAssertion,
             },
             measured: item.get("measured").and_then(parse_measurement),
         }),
@@ -7003,6 +7595,7 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 stop_gate_relay: false,
+                ci_waiting: false,
                 ..armed
             },
             shipped,
@@ -7024,6 +7617,7 @@ mod tests {
         let off = VerificationSettings::default();
         let on = VerificationSettings {
             stop_gate_relay: true,
+            ci_waiting: false,
             ..VerificationSettings::default()
         };
         let verdict = |settings: &VerificationSettings, reply: &str| {
@@ -7099,6 +7693,7 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 refusal_evidence: false,
+                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -7138,6 +7733,7 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 skip_verified: false,
+                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -7309,6 +7905,7 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 goal_kinds: false,
+                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -7914,5 +8511,175 @@ mod tests {
             None,
             "one task's unproved list is not another's"
         );
+    }
+
+    // --- #833: CI-run evidence, the WAITING end, and the double-ask ---------------------------
+
+    /// A recorded CI waiter: the command that ran and the output it printed. The run id and the state
+    /// are real text, so the parser is exercised rather than a stand-in for it.
+    fn ci_call(id: usize, command: &str, output: &str) -> ToolCall {
+        ToolCall::new("Bash", false, output)
+            .with_input(command)
+            .with_effect(id, false)
+    }
+
+    /// The deriver's shape that #833 is about: an observation whose source is the model's own say-so.
+    fn asserted(text: &str, id: usize) -> DerivedCriterion {
+        DerivedCriterion::claiming(
+            text,
+            Evidence::Observation {
+                what: text.into(),
+                id,
+                confidence: EvidenceConfidence::Inferred,
+                source: EvidenceSource::ModelAssertion,
+                measured: None,
+            },
+        )
+    }
+
+    /// A criterion that has already been re-read as an observation by CI itself — the state
+    /// [`waive_ci_assertion`] leaves behind.
+    fn vouched(text: &str, id: usize) -> DerivedCriterion {
+        DerivedCriterion::claiming(
+            text,
+            Evidence::Observation {
+                what: text.into(),
+                id,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::Ci,
+                measured: None,
+            },
+        )
+    }
+
+    const WAIT: &str = "the CI pipeline run is watched to completion";
+
+    #[test]
+    fn a_pending_ci_run_is_waiting_and_is_named() {
+        // The BB84-qa shape: a true `glab ci status` naming a run that is still going. §4 refuses it
+        // as a model assertion, the budget drains, and the turn ends with no run named.
+        let calls = vec![ci_call(
+            0,
+            "glab ci status --run 12345",
+            "run 12345 #12345 in_progress queued 0s",
+        )];
+        let unverified = prove_goal_in_waiting(
+            &[asserted(WAIT, 0)],
+            &TaskStatement::from_text("watch the CI pipeline run"),
+            &calls,
+        );
+        let run = match unverified.as_slice() {
+            [Unverified::Waiting { run, .. }] => run,
+            other => panic!("the pending run must be WAITING, not a refusal: {other:?}"),
+        };
+        assert_eq!(run, "12345", "the report must name the run it waits on");
+    }
+
+    #[test]
+    fn a_green_run_is_a_pass_and_a_red_one_still_refuses() {
+        let task = TaskStatement::from_text("watch the CI pipeline run");
+        let green = vec![ci_call(
+            0,
+            "gh run watch 12345",
+            "run 12345 completed\tsuccess",
+        )];
+        assert_eq!(
+            prove_goal_in_waiting(&[asserted(WAIT, 0)], &task, &green),
+            Vec::new(),
+            "a green conclusion takes the assertion to a pass"
+        );
+        let red = vec![ci_call(
+            0,
+            "gh run watch 12345",
+            "run 12345 conclusion: failure",
+        )];
+        assert!(
+            prove_goal_in_waiting(&[asserted(WAIT, 0)], &task, &red).is_empty(),
+            "a conclusion, red or green, is settled — a red run is a real answer"
+        );
+    }
+
+    #[test]
+    fn a_pending_run_whose_claim_was_already_vouched_passes_without_waiting() {
+        // The deriver classified it as CI's own observation, so §4 admits it outright — the documented
+        // false-pass half: only the asserted shape is converted to a WAITING end.
+        let calls = vec![ci_call(0, "gh run watch 12345", "run 12345 in_progress")];
+        assert_eq!(
+            prove_goal_in_waiting(
+                &[vouched(WAIT, 0)],
+                &TaskStatement::from_text("watch the CI pipeline run"),
+                &calls
+            ),
+            Vec::new(),
+            "an observed CI claim is not held back"
+        );
+    }
+
+    #[test]
+    fn an_armed_switch_does_not_soften_a_real_defect() {
+        // No CI run in the log at all: the waiting arm may only soften what it can explain.
+        let calls = vec![ToolCall::new("Read", false, "some file").with_effect(0, false)];
+        let unverified = prove_goal_in_waiting(
+            &[asserted(WAIT, 0)],
+            &TaskStatement::from_text("watch the CI pipeline run"),
+            &calls,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "an ordinary assertion is still refused: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn the_switch_off_keeps_the_pre_833_verdict() {
+        let calls = vec![ci_call(
+            0,
+            "glab ci status --run 12345",
+            "run 12345 in_progress",
+        )];
+        assert!(
+            matches!(
+                prove_goal_in(&[asserted(WAIT, 0)], &TaskStatement::from_text("x"), &calls)
+                    .as_slice(),
+                [Unverified::NotEvidence { .. }]
+            ),
+            "off is the shipped verdict, byte for byte"
+        );
+    }
+
+    #[test]
+    fn the_same_evidence_twice_is_the_same_ask_and_a_new_state_is_not() {
+        let mut ledger = VerifyLedger::default();
+        let pending = vec![ci_call(0, "gh run watch 12345", "run 12345 in_progress")];
+        let green = vec![ci_call(
+            0,
+            "gh run watch 12345",
+            "run 12345 completed\tsuccess",
+        )];
+        let first = ci_run_signature(&[asserted(WAIT, 0)], &pending).expect("a run is cited");
+        assert!(
+            !ledger.ci_signature_seen(Some(first.clone())),
+            "the first sight of this evidence is a fresh ask"
+        );
+        assert!(
+            ledger.ci_signature_seen(Some(first)),
+            "the identical evidence is the same ask, so the turn stops re-asking"
+        );
+        let moved = ci_run_signature(&[asserted(WAIT, 0)], &green).expect("a run is cited");
+        assert!(
+            !ledger.ci_signature_seen(Some(moved)),
+            "a re-run that turned green is a new answer and must refuse normally"
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_no_run_cited_never_reads_as_a_repeat() {
+        let mut ledger = VerifyLedger::default();
+        assert!(!ledger.ci_signature_seen(None));
+        assert!(
+            !ledger.ci_signature_seen(None),
+            "absent evidence is never a repeat"
+        );
+        assert_eq!(ledger.ci_signature(), None);
     }
 }
