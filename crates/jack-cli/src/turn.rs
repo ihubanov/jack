@@ -5039,7 +5039,10 @@ fn emit_result(
         | TurnOutcome::MalformedToolCalls { .. }
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too — the turn
         // produced nothing, so it is an error, never a finish.
-        | TurnOutcome::Degenerate(_) => StopReason::Error,
+        | TurnOutcome::Degenerate(_)
+        // #833: the turn ended WAITING on a CI run — not a finish, because the evidence has not
+        // concluded, but the plain-English cause riding `failure_detail` says nothing is wrong.
+        | TurnOutcome::Waiting { .. } => StopReason::Error,
     };
     let terminal = ResultEvent::from_run(
         prep.session_id.clone(),
@@ -5746,6 +5749,9 @@ fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, 
             "judge_unreachable",
             Some("no judge answered and the code chain could not settle the goal".to_string()),
         ),
+        // #833: its own ending row, so a bench count separates "stopped for a pipeline" from "ran
+        // out of budget" and "the gate blocked" — the three used to read the same.
+        TurnOutcome::Waiting { .. } => ("ci_waiting", outcome.failure_detail(0)),
     }
 }
 

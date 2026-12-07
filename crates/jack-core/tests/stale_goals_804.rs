@@ -213,6 +213,7 @@ fn settings() -> VerificationSettings {
         skip_verified: false,
         pregate_tools: Vec::new(),
         maintenance_paths: Vec::new(),
+        ci_waiting: false,
     }
 }
 

@@ -236,6 +236,7 @@ fn settings() -> VerificationSettings {
         // #731 (A): nothing declared, so the maintenance intent never fires and these rows measure
         // the shipped #600 evidence bar.
         maintenance_paths: Vec::new(),
+        ci_waiting: false,
     }
 }
 

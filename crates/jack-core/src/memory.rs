@@ -828,7 +828,9 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
         | TurnOutcome::ChildBound(_)
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too, so the turn
         // produced no answer at all — never an `end-turn`.
-        | TurnOutcome::Degenerate(_) => outcome
+        | TurnOutcome::Degenerate(_)
+        // #833: the turn ended WAITING on a CI run — no verified end yet, so never an `end-turn`.
+        | TurnOutcome::Waiting { .. } => outcome
             .failure_detail(turns)
             .unwrap_or_else(|| format!("{outcome:?}")),
     }

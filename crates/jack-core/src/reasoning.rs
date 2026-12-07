@@ -10105,9 +10105,13 @@ pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Op
         // reply is.
         TurnOutcome::Degenerate(_) | TurnOutcome::MalformedToolCalls { .. } => Some(Outcome::Stuck),
         // §5.2: never a lesson. Each has its reason above.
-        TurnOutcome::Aborted | TurnOutcome::StopCondition(_) | TurnOutcome::JudgeUnreachable => {
-            None
-        }
+        //
+        // #833: nor is a WAITING turn — the run stopped because a pipeline had not concluded, which
+        // is not a fact about the work and would be re-learned as one if it counted.
+        TurnOutcome::Aborted
+        | TurnOutcome::StopCondition(_)
+        | TurnOutcome::JudgeUnreachable
+        | TurnOutcome::Waiting { .. } => None,
     }
 }
 
