@@ -2846,7 +2846,7 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<jack_sage::Staged
 /// time-scoped observation — the record was `proposed` when sampled and can be committed by
 /// consensus moments later (job 177498 at sha 03556093: held at read-back, committed 0.086 s
 /// later). So the fallback states pending consensus, not review-queue vocabulary.
-#[cfg(feature = "live-transport")]
+#[cfg(any(feature = "live-transport", test))]
 fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     let reason = item.reason.trim();
     if !reason.is_empty() {
@@ -3200,6 +3200,7 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             second_opinion,
             accept_on_second,
             types,
+            gate,
         } => review_rejudge(&RejudgeOptions {
             dry_run,
             limit,
@@ -3209,6 +3210,7 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             second_opinion,
             accept_on_second,
             types,
+            replay: gate.is_some(),
         }),
     }
 }
@@ -3233,6 +3235,8 @@ pub(crate) struct RejudgeOptions {
     pub(crate) accept_on_second: bool,
     /// Only these memory types, when any were named.
     pub(crate) types: Vec<String>,
+    /// Score the rows under this gate rule (#831). `false` is the shipped, gate-route sweep.
+    pub(crate) replay: bool,
 }
 
 /// #798 item 4: **re-ask the current judge** for every held row and settle each one on its answer.
@@ -3281,8 +3285,12 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         second_opinion,
         accept_on_second,
         types,
+        replay,
     } = opts;
     let (dry_run, limit, batch, pause_ms) = (*dry_run, *limit, *batch, *pause_ms);
+    // A replay SCORES the rows, so it can never write: `--gate` implies a dry run rather than
+    // fighting it, or the summary would read as applied while the arms only said what they would do.
+    let dry_run = dry_run || *replay;
     let client = review_client()?;
     let mut queue = client
         .queue(jack_sage::REVIEW_MAX_VISIBLE)
@@ -3348,7 +3356,21 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
     if !types.is_empty() {
         out.push_str(&format!("\n  types: {} only", types.join(", ")));
     }
-    if *second_opinion {
+    if *replay {
+        // The replay's own header says which MAIN ROUTE the NEW arm reads and how strong it is, so
+        // a stored count can never be read without its verdict source.
+        let route = match main_route_model() {
+            Some(model) => format!("the main route ({model})"),
+            None => "UNAVAILABLE — no main route in this build, the NEW arm holds every non-accept"
+                .to_string(),
+        };
+        out.push_str(&format!(
+            "\n  replay: {} = the local judge alone; {} = the main route decides, the judge may \
+             only accept\n  new arm verdict source: {route}",
+            GateArm::Old.as_str(),
+            GateArm::New.as_str()
+        ));
+    } else if *second_opinion {
         if cfg!(feature = "live-transport") {
             out.push_str(&format!("\n  second opinion: {SECOND_OPINION_ROUTE}"));
             if *accept_on_second {
@@ -3400,6 +3422,10 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         out.push_str("\n  nothing is held — there is nothing to re-judge");
         return Ok(out);
     }
+    // The aim of the two arms is the main route; on a replay it is asked once per non-accepted
+    // row, so it is built once here rather than per row. `None` under `--second-opinion` alone is
+    // the flag's existing "not available in this build" case, reported on its own line above.
+    let main = second_opinion_fn(*replay || *second_opinion);
     settle_rows(
         &rows,
         target.as_ref().ok(),
@@ -3408,10 +3434,11 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         pause_ms,
         *show,
         *second_opinion,
+        *replay,
         REJUDGE_JUDGE_TIMEOUT,
         &mut out,
         &mut tally,
-        second_opinion_fn(*second_opinion || *accept_on_second),
+        main,
         *accept_on_second,
         &|id, decision, note| {
             client
@@ -3421,7 +3448,10 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         },
     );
 
-    out.push_str(&format!("\n{}", tally.summary(dry_run, rows.len())));
+    out.push_str(&format!(
+        "\n{}",
+        tally.summary(dry_run, rows.len(), *replay)
+    ));
     if *accept_on_second {
         // Without this a reader sees "0 rejected" and has to remember WHY: this mode never
         // rejects, so every row it did not accept is still in the queue.
@@ -3456,6 +3486,7 @@ fn settle_rows(
     pause_ms: u64,
     show: bool,
     second_opinion: bool,
+    replay: bool,
     timeout: std::time::Duration,
     out: &mut String,
     tally: &mut RejudgeTally,
@@ -3482,16 +3513,33 @@ fn settle_rows(
             }
             let Some(judge) = target else {
                 tally.still_held += 1;
-                out.push_str(&format!("\n    HELD    {label} — no judge"));
+                // Off a replay the row simply stops here. On one it still has to reach the arms, so
+                // it is scored below as unjudged — that is what a judge-less replay measures.
+                if !replay {
+                    out.push_str(&format!("\n    HELD    {label} — no judge"));
+                    continue;
+                }
+                let comparison = replay_verdict(None, "", second, "no judge");
+                count_comparison(tally, comparison, &label, None, out);
+                if pause_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                }
                 continue;
             };
             // The judge is asked about the row's own text; a row the node cannot decrypt has
             // nothing to ask about, so it is left alone rather than judged on its metadata.
             let Some(content) = judgeable_text(item) else {
                 tally.still_held += 1;
-                out.push_str(&format!(
-                    "\n    HELD    {label} — the content is unavailable"
-                ));
+                let phrase = "the content is unavailable";
+                if !replay {
+                    out.push_str(&format!("\n    HELD    {label} — {phrase}"));
+                    continue;
+                }
+                let comparison = replay_verdict(None, "", second, phrase);
+                count_comparison(tally, comparison, &label, None, out);
+                if pause_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                }
                 continue;
             };
             // `--accept-on-second` is its own rule, not the reject guard with a wider door: only
@@ -3536,9 +3584,26 @@ fn settle_rows(
             match ask_judge(judge, &content, timeout) {
                 RejudgeVerdict::Unjudged(why) => {
                     tally.still_held += 1;
-                    out.push_str(&format!("\n    HELD    {label} — {why}"));
+                    if !replay {
+                        out.push_str(&format!("\n    HELD    {label} — {why}"));
+                        continue;
+                    }
+                    // A row the JUDGE could not score is still replayed: the score is the input to
+                    // the arms, so an unjudged row is a fact about the harness and is reported,
+                    // never dropped from the denominators.
+                    let comparison = replay_verdict(None, &content, second, &why);
+                    count_comparison(tally, comparison, &label, None, out);
                 }
                 RejudgeVerdict::Scored(p) => {
+                    if replay {
+                        // Both arms read this one score, and neither arm writes.
+                        let comparison = replay_verdict(Some(p), &content, second, "");
+                        count_comparison(tally, comparison, &label, Some(p), out);
+                        if pause_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                        }
+                        continue;
+                    }
                     let Some(decision) = settle_for(p) else {
                         tally.still_held += 1;
                         out.push_str(&format!(
@@ -3630,6 +3695,53 @@ fn settle_rows(
     }
 }
 
+/// Which gate's rule a row is scored by (#831).
+///
+/// The header calls the arms OLD and NEW so neither name can lie about which rule it is: the
+/// replay's whole point is that both arms read the SAME judge score and differ only in what they
+/// let that score mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateArm {
+    /// The shipped gate: the local judge alone settles the row. A doorbell (`local_score`) short
+    /// circuits to reject/accept on its own.
+    Old,
+    /// The #831 gate: a local score that reached the accept bar lands at once, otherwise the MAIN
+    /// ROUTE decides. The local judge may only ever accept, and a missing route holds.
+    New,
+}
+
+impl GateArm {
+    /// The word for the report. Named so a count line cannot drift from the arm that made it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "OLD",
+            Self::New => "NEW",
+        }
+    }
+
+    /// Read one arm from its lower-case word — the CLI spelling, and what the report's uppercase
+    /// name must round-trip to.
+    #[cfg(test)]
+    fn parse(word: &str) -> Result<Self, String> {
+        <Self as core::str::FromStr>::from_str(word)
+    }
+}
+
+impl core::str::FromStr for GateArm {
+    type Err = String;
+
+    fn from_str(word: &str) -> Result<Self, Self::Err> {
+        match word.trim() {
+            "old" => Ok(Self::Old),
+            "new" => Ok(Self::New),
+            other => Err(format!(
+                "review-queue: `--gate` is `old` or `new`, not `{other}` — old is the local judge \
+                 alone, new is the main route with the judge at most a pre-filter (#831)"
+            )),
+        }
+    }
+}
+
 /// What one sweep did, so the summary is counted once and worded in one place.
 #[derive(Debug, Default)]
 struct RejudgeTally {
@@ -3647,12 +3759,41 @@ struct RejudgeTally {
     agreed: usize,
     /// Rows the second opinion saved from a reject (`still_held` includes these).
     disagreed: usize,
+    /// Rows scored under the #831 replay: what the two arms said about each, and the tallies they
+    /// fed. Empty off the replay, so `summary` degrades to the ordinary line.
+    arms: Vec<ArmComparison>,
+    old: ArmTally,
+    new: ArmTally,
 }
 
 impl RejudgeTally {
     /// The summary line. A dry run says so, or the counts would read as already applied.
-    fn summary(&self, dry_run: bool, considered: usize) -> String {
+    ///
+    /// `replay` is a parameter and not `!self.arms.is_empty()`, because a replay that scored
+    /// NOTHING must still say it was a replay: falling back to the ordinary line on an empty run
+    /// would print a four-zero ordinary sweep and hide that the check never ran.
+    fn summary(&self, dry_run: bool, considered: usize, replay: bool) -> String {
         let mark = if dry_run { " (dry run)" } else { "" };
+        // A replay reports its two arms and says how many rows it could not score. The ordinary
+        // line is not repeated: on a replay its `accepted`/`rejected`/`still_held` are the NEW
+        // arm's (that is the arm under test), so printing both would read as a third total.
+        if replay {
+            let scored = self.scored();
+            let mut line = format!(
+                "summary (replay): {scored} rows scored, {} unjudged — of {considered} considered\
+                 \n  {}\n  {}\n  no decision was written (a replay only scores)",
+                self.unjudged(),
+                self.old.report(),
+                self.new.report()
+            );
+            if scored == 0 {
+                line.push_str(
+                    "\n  NO ROW WAS SCORED — the counts below are real but prove nothing about \
+                     the gate",
+                );
+            }
+            return line;
+        }
         let mut line = format!(
             "summary{mark}: {} accepted, {} rejected, {} still held, {} failed — of {considered} \
              considered",
@@ -3666,6 +3807,217 @@ impl RejudgeTally {
         }
         line
     }
+
+    /// Rows at least one arm could put a verdict to. Both arms read the same score, so this is the
+    /// rows with one.
+    fn scored(&self) -> usize {
+        self.arms.len() - self.unjudged()
+    }
+
+    /// Rows the replay could put no score to, counted from the comparisons rather than a running
+    /// total so the number cannot drift out of step with the rows it describes.
+    fn unjudged(&self) -> usize {
+        self.arms.iter().filter(|c| c.is_unjudged()).count()
+    }
+}
+
+/// One row's verdict under both arms, so a replay says whether the gate CHANGE moved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArmComparison {
+    /// The row, for the log line.
+    label: String,
+    /// What the shipped (local-judge-only) gate settles it on.
+    old: ArmVerdict,
+    /// What the #831 gate settles it on.
+    new: ArmVerdict,
+}
+
+impl ArmComparison {
+    /// Whether either arm could not score the row. A row scored by neither is still a row.
+    fn is_unjudged(&self) -> bool {
+        matches!(self.old, ArmVerdict::Unjudged(_)) || matches!(self.new, ArmVerdict::Unjudged(_))
+    }
+
+    /// The report line: the score, both arms, and a mark when the two disagree.
+    fn report(&self, p: Option<f64>) -> String {
+        let score = p.map(|p| format!(" p={p:.2}")).unwrap_or_default();
+        let moved = if self.old.settled() != self.new.settled() {
+            "  <- the change moved this row"
+        } else {
+            ""
+        };
+        format!(
+            "    {}:{score} old={}{} new={}{}{moved}",
+            self.label,
+            self.old.reason(),
+            self.old.note(),
+            self.new.reason(),
+            self.new.note()
+        )
+    }
+}
+
+/// What one arm settles a row on, with the reason in the arm's own vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArmVerdict {
+    /// The row lands.
+    Accept(String),
+    /// The row stays `proposed` for review.
+    Hold(String),
+    /// The row is rejected (irreversible).
+    Reject(String),
+    /// The arm could not score the row at all, and why.
+    Unjudged(String),
+}
+
+impl ArmVerdict {
+    /// The word, which is the tally bucket.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Accept(_) => "accept",
+            Self::Hold(_) => "held",
+            Self::Reject(_) => "reject",
+            Self::Unjudged(_) => "unjudged",
+        }
+    }
+
+    /// The arm's own why, in parentheses, or empty when none.
+    fn note(&self) -> String {
+        match self {
+            Self::Accept(why) | Self::Hold(why) | Self::Reject(why) | Self::Unjudged(why)
+                if !why.is_empty() =>
+            {
+                format!(" ({why})")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The arm's bucket, for the "did the change move this" test. An unjudged row settles
+    /// nothing, so it is not compared as a verdict.
+    fn settled(&self) -> Option<&'static str> {
+        match self {
+            Self::Unjudged(_) => None,
+            other => Some(other.reason()),
+        }
+    }
+}
+
+/// Three counts, which is the whole check. There is no fourth bucket: an unjudged row is HELD
+/// here, because the gate holds on doubt, but the row's own line still says `unjudged` so the
+/// reason is not lost inside the number.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ArmTally {
+    accepted: usize,
+    held: usize,
+    rejected: usize,
+    unjudged: usize,
+}
+
+impl ArmTally {
+    /// Count one arm's verdict.
+    fn count(&mut self, verdict: &ArmVerdict) {
+        match verdict {
+            ArmVerdict::Accept(_) => self.accepted += 1,
+            ArmVerdict::Hold(_) => self.held += 1,
+            ArmVerdict::Reject(_) => self.rejected += 1,
+            ArmVerdict::Unjudged(_) => {
+                self.unjudged += 1;
+                self.held += 1;
+            }
+        }
+    }
+
+    /// The count line. `unjudged` is printed even at zero so a scorer that quietly stopped
+    /// scoring cannot hide behind an unchanged accept/reject pair.
+    fn report(&self) -> String {
+        format!(
+            "accepted {} · held {} · rejected {} · unjudged {}",
+            self.accepted, self.held, self.rejected, self.unjudged
+        )
+    }
+}
+
+/// Score one row under BOTH arms (#831).
+///
+/// Both arms read the SAME score, so their difference is the rule and not the judge: `local` is
+/// what this row's judge already recorded (`None` when it never scored the row), and `main` is the
+/// main route's verdict source. Under the OLD arm that score is the entire verdict; under the NEW
+/// arm it is only the pre-filter, and the main route settles everything the pre-filter did not
+/// accept.
+///
+/// `main` is `None` in a build with no live transport. The two arms then read differently on
+/// purpose: OLD still rejects, NEW holds every non-accept, and both NEW lines say the route was
+/// never called.
+///
+/// `unjudged` is why the row has no score at all (an empty string when it has one), and it names
+/// the same cause on both arms: a row neither arm can read is a fact about the harness, and hiding
+/// it behind a bare `held` would make a broken run look like a strict gate.
+fn replay_verdict(
+    local: Option<f64>,
+    content: &str,
+    main: Option<&dyn Fn(&str) -> SecondOpinion>,
+    unjudged: &str,
+) -> ArmComparison {
+    let old = match local.and_then(settle_for) {
+        Some(jack_sage::ReviewDecision::Accept) => ArmVerdict::Accept(String::new()),
+        Some(jack_sage::ReviewDecision::Reject) => ArmVerdict::Reject(String::new()),
+        None => match local {
+            // A recorded score in the hold band is the ordinary hold, and the one that moves.
+            Some(_) => ArmVerdict::Hold("in the gate's hold band".to_string()),
+            // No score at all cannot be a verdict, and the old gate could not look further.
+            None => ArmVerdict::Unjudged(unjudged.to_string()),
+        },
+    };
+    let new = if prefilter_accepts(local) {
+        ArmVerdict::Accept("the pre-filter cleared it".to_string())
+    } else if local.is_none() {
+        // The NEW gate has no score either, so it holds — the same verdict either way, but the line
+        // keeps the harness's reason instead of pretending the route decided.
+        ArmVerdict::Hold(unjudged.to_string())
+    } else {
+        match main {
+            Some(route) => match main_route_settles(route(content)) {
+                // The row LANDS. This is the arm the old gate never had, and the one that moves
+                // the score the local judge called a reject.
+                Some(GateVerdict::Accept) => {
+                    ArmVerdict::Accept("the main route says lasting".to_string())
+                }
+                Some(GateVerdict::Reject) => {
+                    ArmVerdict::Reject("the main route says not lasting".to_string())
+                }
+                // Kept explicit rather than folded into the `None` arm: a route that answered
+                // HOLD did answer, and the line should not read as silence.
+                Some(GateVerdict::Hold) => ArmVerdict::Hold("the main route says hold".to_string()),
+                None => ArmVerdict::Hold("the main route did not answer".to_string()),
+            },
+            None => ArmVerdict::Hold("no main route in this build".to_string()),
+        }
+    };
+    ArmComparison {
+        label: String::new(),
+        old,
+        new,
+    }
+}
+
+/// Count one replay comparison into both arm tallies, record it, and print its line (#831).
+///
+/// This is the only place either arm's counts move, so the two tallies cannot disagree with the
+/// rows printed above them. It also keeps the ordinary `accepted`/`rejected`/`still_held` in step
+/// with the NEW arm, which is the arm under test.
+fn count_comparison(
+    tally: &mut RejudgeTally,
+    mut comparison: ArmComparison,
+    label: &str,
+    p: Option<f64>,
+    out: &mut String,
+) {
+    comparison.label = label.to_string();
+    tally.old.count(&comparison.old);
+    tally.new.count(&comparison.new);
+    out.push_str(&format!("\n{}", comparison.report(p)));
+    tally.arms.push(comparison);
 }
 
 /// Count one settled row.
@@ -3904,6 +4256,22 @@ fn second_opinion_fn(_enabled: bool) -> Option<&'static dyn Fn(&str) -> SecondOp
     None
 }
 
+/// The model the NEW arm's verdict comes from, for the replay header (#831).
+///
+/// Read from the same resolver the route itself uses, so the name printed is the name asked — the
+/// number is never reported without the arm that made it. `None` where there is no route at all.
+#[cfg(feature = "live-transport")]
+fn main_route_model() -> Option<String> {
+    let model = crate::resolve_model(None);
+    (!model.is_empty()).then_some(model)
+}
+
+/// [`main_route_model`] where the route is not compiled in.
+#[cfg(not(feature = "live-transport"))]
+fn main_route_model() -> Option<String> {
+    None
+}
+
 /// Ask the main route for a second opinion on one row.
 ///
 /// The route is the one a turn uses — [`crate::turn::live_provider`] over `JACK_BASE_URL`, the
@@ -4072,7 +4440,7 @@ fn gate_verdict(
 ) -> GateVerdict {
     // Rule 4: the cheap arm never costs a main-route call, and it is the only arm that fires
     // without one.
-    if local.is_some_and(prefilter_accepts) {
+    if prefilter_accepts(local) {
         return GateVerdict::Accept;
     }
     let Some(main) = main else {
@@ -4111,7 +4479,7 @@ fn gate_route_note(verdict: GateVerdict, local: Option<f64>) -> String {
 /// How a batch of held rows settled (#831).
 #[cfg(any(feature = "live-transport", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
-struct HeldSettle {
+pub(crate) struct HeldSettle {
     /// One verdict line per input row, in queue order: what it was settled on, or why it is held.
     verdicts: Vec<String>,
     /// Rows the main route accepted.
@@ -4365,6 +4733,8 @@ enum ReviewAction {
         accept_on_second: bool,
         /// Only these memory types, if any were named.
         types: Vec<String>,
+        /// Score under both gate rules — the #831 A/B-free replay.
+        gate: Option<GateArm>,
     },
 }
 
@@ -4400,6 +4770,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             let (mut batch, mut pause_ms) = (REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS);
             let (mut show, mut second_opinion, mut types) = (false, false, Vec::new());
             let mut accept_on_second = false;
+            let mut gate = None;
             // Peekable because `--limit` takes its value as the NEXT word, so the flag has to
             // consume two tokens. Both spellings (`--limit 10` and `--limit=10`) are accepted:
             // the issue writes the spaced one, and a flag that only worked `=`-joined would look
@@ -4417,6 +4788,13 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                                 .to_string()
                         })?;
                         types = parse_rejudge_types(value)?;
+                    }
+                    "--gate" | "-g" => {
+                        let value = words.next().ok_or_else(|| {
+                            "review-queue: use `--gate old|new` — the arm must follow the flag"
+                                .to_string()
+                        })?;
+                        gate = Some(value.parse()?);
                     }
                     "--batch" | "-b" => {
                         let value = words.next().ok_or_else(|| {
@@ -4448,6 +4826,8 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                             pause_ms = parse_rejudge_pause(n)?;
                         } else if let Some(n) = other.strip_prefix("--types=") {
                             types = parse_rejudge_types(n)?;
+                        } else if let Some(n) = other.strip_prefix("--gate=") {
+                            gate = Some(n.parse()?);
                         } else {
                             return Err(format!("review-queue: unknown rejudge flag `{other}`"));
                         }
@@ -4463,6 +4843,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                 second_opinion,
                 accept_on_second,
                 types,
+                gate,
             })
         }
         Some(word @ ("accept" | "reject")) => {
@@ -6237,6 +6618,7 @@ mod tests {
             second_opinion: false,
             accept_on_second: false,
             types: Vec::new(),
+            gate: None,
         };
         let defaults = mk(
             false,
@@ -6449,6 +6831,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
                 std::time::Duration::from_secs(5),
                 &mut out,
                 &mut tally,
@@ -6498,6 +6881,7 @@ mod tests {
             true,
             10,
             0,
+            false,
             false,
             false,
             std::time::Duration::from_secs(5),
@@ -6580,6 +6964,7 @@ mod tests {
             0,
             false,
             true,
+            false,
             std::time::Duration::from_secs(5),
             &mut out,
             &mut tally,
@@ -6605,9 +6990,11 @@ mod tests {
             "{out}"
         );
         assert!(
-            tally.summary(false, 2).contains("saved from a reject 1"),
+            tally
+                .summary(false, 2, false)
+                .contains("saved from a reject 1"),
             "{}",
-            tally.summary(false, 2)
+            tally.summary(false, 2, false)
         );
     }
 
@@ -6662,6 +7049,7 @@ mod tests {
             0,
             false,
             true,
+            false,
             std::time::Duration::from_secs(5),
             &mut out,
             &mut tally,
@@ -6806,6 +7194,7 @@ mod tests {
             0,
             false,
             true,
+            false,
             std::time::Duration::from_secs(5),
             &mut String::new(),
             &mut tally,
@@ -7030,6 +7419,227 @@ mod tests {
             "the line carries the row's opening text: {out}"
         );
         assert!(out.contains("the main route's lasting verdict"), "{out}");
+    }
+
+    /// The replay's whole point (#831): the SAME local score reads differently under the two arms.
+    /// A p the local judge called a reject is a reject OLD and an accept NEW, and the only thing
+    /// that changed is which arm is allowed to settle it.
+    #[test]
+    fn the_two_arms_read_the_same_score_differently() {
+        let content = "the child settle leaves the row on screen";
+        let lasting = |_: &str| SecondOpinion::Lasting;
+
+        // The gate's own miss, verbatim: a confident local reject the main route calls lasting.
+        let c = replay_verdict(Some(0.10), content, Some(&lasting), "");
+        assert_eq!(c.old.reason(), "reject");
+        assert_eq!(
+            c.new.reason(),
+            "accept",
+            "the row LANDS on the route's word"
+        );
+        assert_eq!(c.new.note(), " (the main route says lasting)");
+
+        // A high local score short-circuits to accept on BOTH arms, and the route is not asked.
+        let asked = std::cell::Cell::new(0usize);
+        let counting = |_: &str| {
+            asked.set(asked.get() + 1);
+            SecondOpinion::NotLasting
+        };
+        let c = replay_verdict(Some(0.97), content, Some(&counting), "");
+        assert_eq!((c.old.reason(), c.new.reason()), ("accept", "accept"));
+        assert_eq!(asked.get(), 0, "the pre-filter must not spend a route call");
+
+        // A hold-band score is a hold OLD and lets the route settle it NEW.
+        let not_lasting = |_: &str| SecondOpinion::NotLasting;
+        let c = replay_verdict(Some(0.75), content, Some(&not_lasting), "");
+        assert_eq!(c.old.reason(), "held");
+        assert_eq!(c.new.reason(), "reject");
+
+        // No route in the build: the NEW arm can never reject on the local judge alone.
+        let c = replay_verdict(Some(0.02), content, None, "");
+        assert_eq!(c.old.reason(), "reject");
+        assert_eq!(c.new.reason(), "held");
+        assert_eq!(c.new.note(), " (no main route in this build)");
+    }
+
+    /// A route that does not answer holds the row, and says so — never a reject, never a silent
+    /// hold that reads as a verdict.
+    #[test]
+    fn an_unreachable_main_route_holds_and_says_why() {
+        let c = replay_verdict(
+            Some(0.2),
+            "anything",
+            Some(&|_: &str| SecondOpinion::Unavailable("the route is down".to_string())),
+            "",
+        );
+        assert_eq!(c.new.reason(), "held");
+        assert_eq!(c.new.note(), " (the main route did not answer)");
+        // But the OLD arm still rejects it, which is the damage the change is for.
+        assert_eq!(c.old.reason(), "reject");
+    }
+
+    /// An unjudged row is counted, flagged on BOTH arms with the harness's own reason, and never
+    /// dropped from the denominator.
+    #[test]
+    fn an_unjudged_row_is_counted_not_dropped() {
+        let c = replay_verdict(None, "", None, "the local judge did not score it");
+        assert!(c.is_unjudged());
+        assert_eq!(c.old.reason(), "unjudged");
+        // The NEW arm holds it — the gate holds on doubt — but keeps the harness's reason, so it
+        // does not read as the route having considered it.
+        assert_eq!(c.new.reason(), "held");
+        assert_eq!(c.new.note(), " (the local judge did not score it)");
+
+        let mut tally = RejudgeTally::default();
+        let mut out = String::new();
+        count_comparison(&mut tally, c, "mem-1", None, &mut out);
+        assert_eq!((tally.old.unjudged, tally.new.unjudged), (1, 0));
+        assert_eq!(tally.new.held, 1, "an unjudged row is held there");
+        assert_eq!(tally.unjudged(), 1);
+        assert_eq!(tally.scored(), 0);
+    }
+
+    /// The tally a future run depends on: every verdict lands in the bucket its arm named, the
+    /// rows are recorded, and both arms are counted independently.
+    #[test]
+    fn the_tally_counts_each_arm_independently() {
+        let mut tally = RejudgeTally::default();
+        let mut out = String::new();
+        let lasting = |_: &str| SecondOpinion::Lasting;
+        for (i, p) in [0.95, 0.2, 0.7].into_iter().enumerate() {
+            let c = replay_verdict(Some(p), "row", Some(&lasting), "");
+            count_comparison(&mut tally, c, &format!("mem-{i}"), Some(p), &mut out);
+        }
+        // OLD: one accept, one hold, one reject. NEW: all three land, one on the pre-filter and two
+        // on the route's word.
+        assert_eq!(
+            tally.old.report(),
+            "accepted 1 · held 1 · rejected 1 · unjudged 0"
+        );
+        assert_eq!(
+            tally.new.report(),
+            "accepted 3 · held 0 · rejected 0 · unjudged 0"
+        );
+        assert_eq!(tally.arms.len(), 3);
+        // The moved-row mark fires only where the two arms disagree, which is the reading a count
+        // alone cannot give.
+        assert_eq!(out.matches("the change moved this row").count(), 2, "{out}");
+    }
+
+    /// A replay that scored NOTHING must not print the ordinary four-zero line: otherwise a run
+    /// whose every row failed to score looks exactly like a clean sweep of rejects and holds.
+    #[test]
+    fn a_zero_row_replay_says_it_scored_nothing() {
+        let summary = RejudgeTally::default().summary(true, 0, true);
+        assert!(
+            summary.starts_with("summary (replay): 0 rows scored"),
+            "{summary}"
+        );
+        assert!(summary.contains("NO ROW WAS SCORED"), "{summary}");
+        // And it still prints both arms, so the zeroes are attributable.
+        assert!(
+            summary.contains("accepted 0 · held 0 · rejected 0"),
+            "{summary}"
+        );
+        // The ordinary line is what it deliberately is NOT.
+        assert!(!summary.contains("0 failed"), "{summary}");
+    }
+
+    /// `--gate` takes only the two arm words, and names both in its refusal.
+    #[test]
+    fn the_gate_flag_takes_only_the_two_arms() {
+        assert_eq!(GateArm::parse("old").unwrap(), GateArm::Old);
+        assert_eq!(GateArm::parse("new").unwrap(), GateArm::New);
+        assert_eq!(GateArm::parse(" new ").unwrap(), GateArm::New, "trimmed");
+        let err = GateArm::parse("both").unwrap_err();
+        assert!(err.contains("`old` or `new`"), "{err}");
+        assert_eq!(
+            (GateArm::Old.as_str(), GateArm::New.as_str()),
+            ("OLD", "NEW")
+        );
+    }
+
+    /// `--gate` parses on the replay subcommand in both spellings, and leaves the shipped sweep
+    /// alone when absent.
+    #[test]
+    fn the_replay_flag_parses_and_is_off_by_default() {
+        for (args, want, dry) in [
+            ("rejudge --gate old --dry-run", GateArm::Old, true),
+            ("rejudge --gate=new", GateArm::New, false),
+        ] {
+            match super::parse_review_args(args).expect(args) {
+                super::ReviewAction::Rejudge { gate, dry_run, .. } => {
+                    assert_eq!(gate, Some(want), "{args}");
+                    assert_eq!(dry_run, dry, "{args}");
+                }
+                other => panic!("{args}: not a rejudge ({other:?})"),
+            }
+        }
+        match super::parse_review_args("rejudge --limit 3").expect("plain sweep") {
+            super::ReviewAction::Rejudge { gate, .. } => assert_eq!(gate, None),
+            other => panic!("not a rejudge ({other:?})"),
+        }
+        let err = super::parse_review_args("rejudge --gate sideways").unwrap_err();
+        assert!(err.contains("`old` or `new`"), "{err}");
+    }
+
+    /// #831's regression: the local judge's own miss no longer rejects a lasting memory.
+    ///
+    /// The old gate settled the write on the score alone, so this row's p=0.10 was an irreversible
+    /// reject — the exact damage the issue measured (p=0.03-0.25 on memories the main route called
+    /// lasting 30 times of 31). Under the #831 rule the same score is only the pre-filter's miss and
+    /// the main route's "lasting" lands the row.
+    #[test]
+    fn a_local_miss_the_main_route_calls_lasting_is_accepted_not_rejected() {
+        let lasting = |_: &str| SecondOpinion::Lasting;
+        let verdict = gate_verdict(Some(0.10), "a CI fact worth keeping", Some(&lasting));
+        assert_eq!(verdict, GateVerdict::Accept);
+        // And the note a later reader gets says which arm decided, not which arm guessed.
+        let note = gate_route_note(verdict, Some(0.10));
+        assert!(note.contains("says lasting"), "{note}");
+        assert!(note.contains("p=0.10"), "{note}");
+    }
+
+    /// A REJECT needs the main route to have SAID not-lasting — never the local judge alone.
+    #[test]
+    fn a_reject_needs_the_main_route_to_say_not_lasting() {
+        let no = |_: &str| SecondOpinion::NotLasting;
+        assert_eq!(
+            gate_verdict(Some(0.05), "a transient note", Some(&no)),
+            GateVerdict::Reject
+        );
+        // The same score with no route at all only holds: the local judge can veto nothing.
+        assert_eq!(
+            gate_verdict(Some(0.05), "a transient note", None),
+            GateVerdict::Hold
+        );
+    }
+
+    /// An unreachable main route HOLDS the row — never a reject.
+    #[test]
+    fn an_unreachable_main_route_holds_the_write() {
+        let down = |_: &str| SecondOpinion::Unavailable("the route is down".to_string());
+        assert_eq!(
+            gate_verdict(Some(0.03), "anything", Some(&down)),
+            GateVerdict::Hold,
+            "a gate that cannot ask must not destroy the row"
+        );
+    }
+
+    /// The pre-filter's accept is the one arm that spends no main-route call, which is what keeps
+    /// the happy path cheap.
+    #[test]
+    fn a_local_accept_short_circuits_without_asking_the_route() {
+        let asked = std::cell::Cell::new(0usize);
+        let never = |_: &str| {
+            asked.set(asked.get() + 1);
+            SecondOpinion::NotLasting
+        };
+        assert_eq!(
+            gate_verdict(Some(0.97), "a lasting decision", Some(&never)),
+            GateVerdict::Accept
+        );
+        assert_eq!(asked.get(), 0, "the pre-filter must not spend a route call");
     }
 
     /// `show` prints the row before judging it, flattened to one line and clipped.
