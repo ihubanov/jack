@@ -600,6 +600,53 @@ review_arguments_parse_into_the_three_shapes}`; the state machine and both rende
 `memory::tests::*` and `status::tests::the_hold_marker_rides_both_rows_and_never_leads_with_a_separator`,
 and the banner by `vitals`' three `memory_health_line` arms plus `irc`/`tui`'s banner tests.
 
+#### 4.2.1 `--accept-on-second` settles on the main route (#798)
+
+The operator's ruling on the held backlog is **accept what the main route says to keep; reject
+nothing on the local judge's word alone.** `rejudge --accept-on-second` is that rule as a mode.
+
+`--second-opinion` (§4.3) is a **veto**: it is consulted only on a row the local judge would
+reject, and only its disagreement saves the row, which leaves it held. That cannot drain anything —
+the local judge is the thing whose bias filled the backlog. `--accept-on-second` inverts the
+relation: **every** row goes to the main route, and a `lasting` answer **accepts** it whatever the
+local judge said. It is its own mode rather than a third arm of the veto, because it never rejects
+and so has no use for the veto's agreement state.
+
+The arms, in full:
+
+| Local judge | Main route | Outcome |
+|---|---|---|
+| any answer | `lasting` | **ACCEPT** |
+| at or above the accept bar (`p >= 0.9`) | not lasting | **ACCEPT** — the gate itself would have committed it; the note records the dissent |
+| not lasting / in the hold band | not lasting | held |
+| below the reject bar | not lasting | held |
+| any answer | no answer (unreachable, unreadable, empty) | held |
+| does not answer | `lasting` | **ACCEPT** |
+| — (no compiled-in route) | — | held, and said so |
+
+Two properties follow from "nothing is rejected": a row held by this mode has cost nothing and can
+be swept again, so the mode is safe to re-run and is the only one whose dry run is a fair sample of
+its live run. The local judge is still asked, so its verdict is on the record and an accept it
+already supported can say both engines agreed — but it can no longer veto.
+
+The durable note names the engine that **actually** settled the row, so it never claims a
+concurrence that did not happen. `--dry-run` lists each would-accept with the opening of its text
+(` · <first 120 chars>`), because an id and a score say nothing about whether the memory is worth
+keeping, and the operator sees a sample before the mode is ever run live. The closing summary adds
+that no row was rejected, so `0 rejected` is not read as "nothing happened".
+
+No route, no accept: on a build without `live-transport` there is no callback at all, so every row
+is held rather than settling on the judge — settling there is what plain `rejudge` is for.
+
+Pinned by `sage::tests::{a_lasting_second_opinion_accepts_a_row_the_judge_rejected,
+a_double_lasting_accepts_and_says_both_agreed,
+a_judge_accept_survives_a_dissenting_route_and_the_note_names_the_dissent,
+a_row_both_call_not_lasting_stays_held_and_is_not_rejected,
+an_unreachable_second_opinion_holds_the_row_even_on_a_judge_accept,
+without_a_route_the_mode_holds_every_row, a_dry_run_lists_each_would_accept_with_its_text}` — one
+per arm, each driving a stub judge server and a stub route so the real logprob read and the real
+write path both run.
+
 ## 5. Junk must never be accepted
 
 The gate holds in `[0.5, 0.9)`, rejects below `0.5` (irreversibly) and accepts at `>= 0.9`.

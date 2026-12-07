@@ -3163,6 +3163,7 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             pause_ms,
             show,
             second_opinion,
+            accept_on_second,
             types,
         } => review_rejudge(&RejudgeOptions {
             dry_run,
@@ -3171,6 +3172,7 @@ pub(crate) fn review_report(args: &str) -> Result<String, String> {
             pause_ms,
             show,
             second_opinion,
+            accept_on_second,
             types,
         }),
     }
@@ -3192,6 +3194,8 @@ pub(crate) struct RejudgeOptions {
     pub(crate) show: bool,
     /// Re-score would-rejects on the main route; reject only on agreement.
     pub(crate) second_opinion: bool,
+    /// Put every row to the main route and ACCEPT the ones it says are lasting (#798 follow-up).
+    pub(crate) accept_on_second: bool,
     /// Only these memory types, when any were named.
     pub(crate) types: Vec<String>,
 }
@@ -3240,6 +3244,7 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         pause_ms,
         show,
         second_opinion,
+        accept_on_second,
         types,
     } = opts;
     let (dry_run, limit, batch, pause_ms) = (*dry_run, *limit, *batch, *pause_ms);
@@ -3311,10 +3316,29 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
     if *second_opinion {
         if cfg!(feature = "live-transport") {
             out.push_str(&format!("\n  second opinion: {SECOND_OPINION_ROUTE}"));
+            if *accept_on_second {
+                // The accept mode is its own rule and never reaches the reject guard, so saying
+                // nothing here would leave a reader expecting a veto that never runs.
+                out.push_str(" (inert — `--accept-on-second` decides every row, see below)");
+            }
         } else {
             out.push_str(
                 "\n  second opinion: UNAVAILABLE — this build has no live transport, so \
                  would-rejects settle on the judge alone",
+            );
+        }
+    }
+    if *accept_on_second {
+        if cfg!(feature = "live-transport") {
+            out.push_str(&format!(
+                "\n  accept on second opinion: every row goes to {SECOND_OPINION_ROUTE}; a \
+                 `lasting` answer ACCEPTS whatever the judge said, and only a row BOTH call \
+                 not-lasting stays held — nothing is rejected in this mode"
+            ));
+        } else {
+            out.push_str(
+                "\n  accept on second opinion: UNAVAILABLE — this build has no live transport, so \
+                 every row is held",
             );
         }
     }
@@ -3352,7 +3376,8 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
         REJUDGE_JUDGE_TIMEOUT,
         &mut out,
         &mut tally,
-        second_opinion_fn(*second_opinion),
+        second_opinion_fn(*second_opinion || *accept_on_second),
+        *accept_on_second,
         &|id, decision, note| {
             client
                 .decide(id, decision, note)
@@ -3362,6 +3387,14 @@ pub(crate) fn review_rejudge(opts: &RejudgeOptions) -> Result<String, String> {
     );
 
     out.push_str(&format!("\n{}", tally.summary(dry_run, rows.len())));
+    if *accept_on_second {
+        // Without this a reader sees "0 rejected" and has to remember WHY: this mode never
+        // rejects, so every row it did not accept is still in the queue.
+        out.push_str(
+            "\n  no row was rejected — this mode only accepts, so any row not listed as accepted \
+             is still held",
+        );
+    }
     if !dry_run {
         // The node applies a decision on its next voter tick, so the queue is not expected to shrink
         // during the sweep; say so rather than letting an unchanged re-list look like a no-op.
@@ -3392,6 +3425,7 @@ fn settle_rows(
     out: &mut String,
     tally: &mut RejudgeTally,
     second: Option<&dyn Fn(&str) -> SecondOpinion>,
+    accept_on_second: bool,
     decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
 ) {
     for (wave, chunk) in rows.chunks(batch.max(1)).enumerate() {
@@ -3425,6 +3459,45 @@ fn settle_rows(
                 ));
                 continue;
             };
+            // `--accept-on-second` is its own rule, not the reject guard with a wider door: only
+            // the main route can ACCEPT there, and nothing is ever rejected.
+            if accept_on_second {
+                match settle_on_second(judge, second, &content, timeout) {
+                    SecondSettle::Accept(note) => {
+                        if dry_run {
+                            tally.accepted += 1;
+                            // The operator is shown a SAMPLE before this mode is ever run live, so
+                            // a would-accept carries the opening of what it would commit — an id
+                            // and a score say nothing about whether the memory is worth keeping.
+                            out.push_str(&format!(
+                                "\n    would-accept {label} · {}\n        {}",
+                                row_peek(item),
+                                note
+                            ));
+                        } else {
+                            match decide(&item.memory_id, jack_sage::ReviewDecision::Accept, &note)
+                            {
+                                Ok(()) => {
+                                    tally.accepted += 1;
+                                    out.push_str(&format!("\n    ACCEPT  {label}"));
+                                }
+                                Err(err) => {
+                                    tally.failed += 1;
+                                    out.push_str(&format!("\n    FAILED  {label} — accept: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    SecondSettle::Held(why) => {
+                        tally.still_held += 1;
+                        out.push_str(&format!("\n    HELD    {label} — {why}"));
+                    }
+                }
+                if pause_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                }
+                continue;
+            }
             match ask_judge(judge, &content, timeout) {
                 RejudgeVerdict::Unjudged(why) => {
                     tally.still_held += 1;
@@ -3486,6 +3559,11 @@ fn settle_rows(
                             "\n    would-{:<7} {label} — p={p:.2}",
                             decision.as_str()
                         ));
+                        // A would-accept should say what it would commit, whichever mode reached
+                        // it, so the operator can judge the sample.
+                        if decision == jack_sage::ReviewDecision::Accept {
+                            out.push_str(&format!(" · {}", row_peek(item)));
+                        }
                     } else {
                         match decide(
                             &item.memory_id,
@@ -3639,6 +3717,100 @@ fn settled_by_second(
             SecondOutcome::Disagreed("the main route says lasting".to_string())
         }
         SecondOpinion::Unavailable(why) => SecondOutcome::Unavailable(why),
+    }
+}
+
+/// One row put to both engines in `--accept-on-second` mode: accept, or stay held.
+///
+/// Deliberately not the [`SecondOutcome`] alphabet: that one reads the second opinion only as a
+/// veto on a local would-reject, so it has no accept arm and no meaning for a row the local judge
+/// would have held.
+enum SecondSettle {
+    /// The row may be accepted. The string is its durable note, which names the engine that
+    /// actually settled it.
+    Accept(String),
+    /// The row stays held. The string is why, for the row's log line.
+    Held(String),
+}
+
+/// Put one row to the local judge and the main route together, and settle it the
+/// `--accept-on-second` way (#798 follow-up).
+///
+/// The operator's ruling is the rule: **accept what the main route says to keep.** So a `lasting`
+/// answer from the main route accepts the row whatever the local judge said — including where the
+/// local judge would have rejected it, which is the bias this mode exists to route around. A row is
+/// left held only where the route does not say lasting: both engines saying not-lasting, a route
+/// that cannot answer, or a local judge that also did not answer. **Nothing is rejected here**,
+/// because a reject is the irreversible direction and this mode is the soft one.
+///
+/// The local judge is still asked, so its verdict is on the record and an accept the judge already
+/// supported can say so; but it can no longer veto an accept. The remaining arm — the route says
+/// not-lasting while the judge itself scored the row at or above the accept bar — accepts on the
+/// JUDGE, because that is what the gate itself would have done with it.
+fn settle_on_second(
+    judge: &JudgeTarget,
+    second: Option<&dyn Fn(&str) -> SecondOpinion>,
+    content: &str,
+    timeout: std::time::Duration,
+) -> SecondSettle {
+    // No live route was compiled in. Nothing can accept a row here, so every row stays held and
+    // says so rather than settling on the judge — that is what `--second-opinion` is for. The judge
+    // is not asked, since nothing it says could commit the row.
+    let Some(second) = second else {
+        return SecondSettle::Held(
+            "this build has no main route, so nothing can accept the row".to_string(),
+        );
+    };
+    let verdict = ask_judge(judge, content, timeout);
+    let opinion = second(content);
+    // How the local judge answered, worded for the note: an accept must say which engine settled
+    // it, and prose that shrugged at a contrary score would not be honest about it.
+    let judge_says = match &verdict {
+        RejudgeVerdict::Scored(p) => format!("the local judge said p_yes {p:.2}"),
+        RejudgeVerdict::Unjudged(why) => format!("the local judge did not answer ({why})"),
+    };
+    let judge_accepts = matches!(verdict, RejudgeVerdict::Scored(p) if p >= REJUDGE_ACCEPT_AT);
+    match opinion {
+        SecondOpinion::Lasting if judge_accepts => SecondSettle::Accept(format!(
+            "re-judged by `jack --sage-review rejudge --accept-on-second`: both engines say \
+             lasting — {judge_says}, and the main route says lasting"
+        )),
+        SecondOpinion::Lasting => SecondSettle::Accept(format!(
+            "re-judged by `jack --sage-review rejudge --accept-on-second`: accepted on the main \
+             route's lasting verdict; {judge_says}"
+        )),
+        // A route that could not answer is a route that did not say lasting, so the row stays held
+        // even where the judge itself scored it at the accept bar — the brief's "unreachable ->
+        // held", and it is the safe direction. This arm has to precede the judge-bar one below or
+        // an unreachable route would ACCEPT on the judge alone and the mode would drain nothing on
+        // a node whose route is down.
+        SecondOpinion::Unavailable(why) => SecondSettle::Held(format!(
+            "the main route did not answer ({why}); {judge_says}"
+        )),
+        // The judge passed the row on its own score and only the route dissented: the gate itself
+        // would have committed it, so it commits — and the note records the dissent.
+        _ if judge_accepts => SecondSettle::Accept(format!(
+            "re-judged by `jack --sage-review rejudge --accept-on-second`: {judge_says}, at or \
+             above the gate's own bar; the main route says not lasting"
+        )),
+        SecondOpinion::NotLasting => {
+            SecondSettle::Held(format!("both say not lasting — {judge_says}"))
+        }
+    }
+}
+
+/// The opening of a held record, for a `--dry-run` line in `--accept-on-second` mode.
+///
+/// Flattened and clipped exactly as [`show_row`] does it, minus the type/domain prefix the log line
+/// already carries.
+fn row_peek(item: &jack_sage::HeldItem) -> String {
+    let text = judgeable_text(item).unwrap_or_default();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let peek: String = flat.chars().take(SHOW_CHARS).collect();
+    if flat.chars().count() > SHOW_CHARS {
+        format!("{peek} …")
+    } else {
+        peek
     }
 }
 
@@ -3992,6 +4164,8 @@ enum ReviewAction {
         show: bool,
         /// Re-score would-rejects on the main route; reject only on agreement.
         second_opinion: bool,
+        /// Put every row to the main route and accept the ones it says are lasting.
+        accept_on_second: bool,
         /// Only these memory types, if any were named.
         types: Vec<String>,
     },
@@ -4028,6 +4202,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             let (mut dry_run, mut limit) = (false, REJUDGE_DEFAULT_LIMIT);
             let (mut batch, mut pause_ms) = (REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS);
             let (mut show, mut second_opinion, mut types) = (false, false, Vec::new());
+            let mut accept_on_second = false;
             // Peekable because `--limit` takes its value as the NEXT word, so the flag has to
             // consume two tokens. Both spellings (`--limit 10` and `--limit=10`) are accepted:
             // the issue writes the spaced one, and a flag that only worked `=`-joined would look
@@ -4038,6 +4213,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                     "--dry-run" | "dry-run" => dry_run = true,
                     "--show" => show = true,
                     "--second-opinion" | "second-opinion" => second_opinion = true,
+                    "--accept-on-second" | "accept-on-second" => accept_on_second = true,
                     "--types" => {
                         let value = words.next().ok_or_else(|| {
                             "review-queue: use `--types fact,task` — the list must follow the flag"
@@ -4088,6 +4264,7 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                 pause_ms,
                 show,
                 second_opinion,
+                accept_on_second,
                 types,
             })
         }
@@ -4260,6 +4437,11 @@ enum ReviewQueueCmd {
         /// listed, because a reject is irreversible.
         #[arg(long = "second-opinion")]
         second_opinion: bool,
+        /// Put EVERY row to the second opinion and accept the ones the main route calls lasting,
+        /// whatever the local judge said. A row only stays held when both say not-lasting, and
+        /// nothing is rejected in this mode.
+        #[arg(long = "accept-on-second")]
+        accept_on_second: bool,
         /// Only consider these memory types, comma separated (`fact`, `task`, …). Facts and
         /// tasks score differently here, so they can be swept apart.
         #[arg(long = "types", value_name = "TYPE[,TYPE]")]
@@ -4280,6 +4462,7 @@ pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
             pause_ms,
             show,
             second_opinion,
+            accept_on_second,
             types,
         } => {
             // The flags are rebuilt into the slash-command string the parser reads, so a clap
@@ -4293,6 +4476,9 @@ pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
             }
             if *second_opinion {
                 line.push_str(" --second-opinion");
+            }
+            if *accept_on_second {
+                line.push_str(" --accept-on-second");
             }
             if let Some(types) = types {
                 line.push_str(&format!(" --types={types}"));
@@ -5852,6 +6038,7 @@ mod tests {
             pause_ms,
             show: false,
             second_opinion: false,
+            accept_on_second: false,
             types: Vec::new(),
         };
         let defaults = mk(
@@ -5927,20 +6114,29 @@ mod tests {
             ReviewAction::Rejudge {
                 show,
                 second_opinion,
+                accept_on_second,
                 types,
                 ..
-            } => (show, second_opinion, types),
+            } => (show, second_opinion, accept_on_second, types),
             other => panic!("not a rejudge: {other:?}"),
         };
         // The defaults are off, so the flags are what turn them on.
-        assert_eq!(rejudge("rejudge"), (false, false, Vec::new()));
+        assert_eq!(rejudge("rejudge"), (false, false, false, Vec::new()));
         assert!(rejudge("rejudge --show").0);
         assert!(rejudge("rejudge --second-opinion").1);
+        assert!(rejudge("rejudge --accept-on-second").2);
+
+        // `--accept-on-second` is its own switch, not a spelling of `--second-opinion`: either can
+        // be asked for without the other, and both together is legal too.
+        assert_eq!(
+            rejudge("rejudge --accept-on-second --second-opinion"),
+            (false, true, true, Vec::new())
+        );
 
         // `--types` takes a comma list in both spellings and trims around the entries.
         for spelled in ["rejudge --types fact,task", "rejudge --types=fact,task"] {
             assert_eq!(
-                rejudge(spelled).2,
+                rejudge(spelled).3,
                 vec!["fact".to_string(), "task".to_string()],
                 "{spelled}"
             );
@@ -5948,7 +6144,7 @@ mod tests {
         // Arguments are split on whitespace, so the `=` form takes its list with no space after
         // it; blank entries around the commas are dropped.
         assert_eq!(
-            rejudge("rejudge --types=fact,,task,").2,
+            rejudge("rejudge --types=fact,,task,").3,
             vec!["fact".to_string(), "task".to_string()]
         );
 
@@ -6060,6 +6256,7 @@ mod tests {
                 &mut out,
                 &mut tally,
                 None,
+                false,
                 &decide,
             );
 
@@ -6110,6 +6307,7 @@ mod tests {
             &mut dry_out,
             &mut dry,
             None,
+            false,
             &none,
         );
         // The stub only had two answers, so this pair is unjudged rather than scored.
@@ -6189,6 +6387,7 @@ mod tests {
             &mut out,
             &mut tally,
             Some(&second),
+            false,
             &decide,
         );
 
@@ -6270,6 +6469,7 @@ mod tests {
             &mut out,
             &mut tally,
             Some(&second),
+            false,
             &decide,
         );
 
@@ -6338,6 +6538,7 @@ mod tests {
             &mut out,
             &mut tally,
             None,
+            false,
             &decide,
         );
 
@@ -6412,11 +6613,226 @@ mod tests {
             &mut String::new(),
             &mut tally,
             Some(&second),
+            false,
             &decide,
         );
 
         assert_eq!(calls.get(), 0, "an accept is not re-checked");
         assert_eq!(tally.accepted, 1);
+    }
+
+    /// A local judge answering with the given letter at a decisive logprob, forever.
+    ///
+    /// Written as a stub server rather than a fake `ask_judge` so the whole settled path is real:
+    /// the prompt, the logprob reading, and the probability the row settles on.
+    fn judge_answering(letter: &'static str) -> (JudgeTarget, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        let handle = std::thread::spawn(move || {
+            // Enough answers for any of these tests; a finished test drops the listener.
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                // A `Y` scores p≈0.99, an `N` p≈0.01 — decisively either side of both bars.
+                let payload = if letter == "Y" {
+                    body("Y", -0.01, -4.6)
+                } else {
+                    body("N", -4.6, -0.01)
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                    .as_bytes(),
+                );
+                let _ = sock.flush();
+            }
+        });
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+        (judge, handle)
+    }
+
+    /// One settle run over one row, reporting what was written, the tally and the log.
+    fn settle_one(
+        judge: &JudgeTarget,
+        row: &jack_sage::HeldItem,
+        dry_run: bool,
+        second: Option<&dyn Fn(&str) -> SecondOpinion>,
+        accept_on_second: bool,
+    ) -> (
+        Vec<(String, jack_sage::ReviewDecision, String)>,
+        RejudgeTally,
+        String,
+    ) {
+        let written = std::cell::RefCell::new(Vec::new());
+        let decide = |id: &str, decision: jack_sage::ReviewDecision, note: &str| {
+            written
+                .borrow_mut()
+                .push((id.to_string(), decision, note.to_string()));
+            Ok(())
+        };
+        let mut out = String::new();
+        let mut tally = RejudgeTally::default();
+        settle_rows(
+            &[row],
+            Some(judge),
+            dry_run,
+            10,
+            0,
+            false,
+            false,
+            std::time::Duration::from_secs(5),
+            &mut out,
+            &mut tally,
+            second,
+            accept_on_second,
+            &decide,
+        );
+        (written.into_inner(), tally, out)
+    }
+
+    fn held(id: &str, content: &str) -> jack_sage::HeldItem {
+        jack_sage::HeldItem {
+            memory_id: id.to_string(),
+            content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// `--accept-on-second`, arm 1: the route says lasting and the local judge would have REJECTED
+    /// the row. The route wins — that is the operator's ruling — and the note says so plainly.
+    #[test]
+    fn a_lasting_second_opinion_accepts_a_row_the_judge_rejected() {
+        let (judge, _stub) = judge_answering("N");
+        let row = held("mem-reject", "a fact the local judge dislikes");
+        let second = |_: &str| SecondOpinion::Lasting;
+        let (written, tally, out) = settle_one(&judge, &row, false, Some(&second), true);
+
+        assert_eq!(tally.accepted, 1, "{out}");
+        assert_eq!(tally.rejected, 0, "nothing is rejected in this mode: {out}");
+        assert_eq!(written.len(), 1, "{out}");
+        assert_eq!(written[0].1, jack_sage::ReviewDecision::Accept);
+        // The note records the truth: the route settled it, and the judge had dissented.
+        let note = &written[0].2;
+        assert!(
+            note.contains("accepted on the main route's lasting verdict"),
+            "{note}"
+        );
+        assert!(note.contains("the local judge said p_yes 0.01"), "{note}");
+    }
+
+    /// Arm 2: both engines say not-lasting. The row stays held and nothing is written — no reject.
+    #[test]
+    fn a_row_both_call_not_lasting_stays_held_and_is_not_rejected() {
+        let (judge, _stub) = judge_answering("N");
+        let row = held("mem-no", "please re-send the attachment");
+        let second = |_: &str| SecondOpinion::NotLasting;
+        let (written, tally, out) = settle_one(&judge, &row, false, Some(&second), true);
+
+        assert!(written.is_empty(), "{out}");
+        assert_eq!(
+            (tally.accepted, tally.rejected, tally.still_held),
+            (0, 0, 1)
+        );
+        assert!(out.contains("HELD    mem-no"), "{out}");
+        assert!(out.contains("both say not lasting"), "{out}");
+    }
+
+    /// Arm 3: the route cannot answer. The row is held, even though the local judge would have
+    /// ACCEPTED it — a route that is down is not a verdict.
+    #[test]
+    fn an_unreachable_second_opinion_holds_the_row_even_on_a_judge_accept() {
+        let (judge, _stub) = judge_answering("Y");
+        let row = held("mem-yes", "the child settle leaves the row on screen");
+        let second = |_: &str| SecondOpinion::Unavailable("the route is down".to_string());
+        let (written, tally, out) = settle_one(&judge, &row, false, Some(&second), true);
+
+        assert!(written.is_empty(), "{out}");
+        assert_eq!(tally.still_held, 1, "{out}");
+        assert!(out.contains("HELD    mem-yes"), "{out}");
+        assert!(
+            out.contains("the main route did not answer (the route is down)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("p_yes 0.99"),
+            "the judge's own score is still reported: {out}"
+        );
+    }
+
+    /// Arm 4: both engines agree the row is lasting. It accepts, and the note says both agreed.
+    #[test]
+    fn a_double_lasting_accepts_and_says_both_agreed() {
+        let (judge, _stub) = judge_answering("Y");
+        let row = held("mem-both", "the child settle leaves the row on screen");
+        let second = |_: &str| SecondOpinion::Lasting;
+        let (written, tally, _out) = settle_one(&judge, &row, false, Some(&second), true);
+
+        assert_eq!(tally.accepted, 1);
+        assert_eq!(written[0].1, jack_sage::ReviewDecision::Accept);
+        assert!(
+            written[0].2.contains("both engines say lasting"),
+            "{}",
+            written[0].2
+        );
+    }
+
+    /// Arm 5: the route dissents (not lasting) while the judge itself scored the row at or above
+    /// the gate's accept bar. The gate would have committed it, so it commits — and the dissent
+    /// is on the record rather than hidden.
+    #[test]
+    fn a_judge_accept_survives_a_dissenting_route_and_the_note_names_the_dissent() {
+        let (judge, _stub) = judge_answering("Y");
+        let row = held("mem-judge", "the child settle leaves the row on screen");
+        let second = |_: &str| SecondOpinion::NotLasting;
+        let (written, tally, _out) = settle_one(&judge, &row, false, Some(&second), true);
+
+        assert_eq!(tally.accepted, 1);
+        let note = &written[0].2;
+        assert!(note.contains("at or above the gate's own bar"), "{note}");
+        assert!(note.contains("the main route says not lasting"), "{note}");
+    }
+
+    /// No compiled-in route at all: nothing can accept, so every row is held and says why.
+    #[test]
+    fn without_a_route_the_mode_holds_every_row() {
+        let (judge, _stub) = judge_answering("Y");
+        let row = held("mem-noroute", "the child settle leaves the row on screen");
+        let (written, tally, out) = settle_one(&judge, &row, false, None, true);
+
+        assert!(written.is_empty(), "{out}");
+        assert_eq!(tally.still_held, 1, "{out}");
+        assert!(out.contains("no main route"), "{out}");
+    }
+
+    /// A dry run writes nothing but LISTS each would-accept with its opening text, so the operator
+    /// can sample the mode before it is ever run live.
+    #[test]
+    fn a_dry_run_lists_each_would_accept_with_its_text() {
+        let (judge, _stub) = judge_answering("N");
+        let row = held(
+            "mem-shown",
+            "the office printer is on the second floor by the stairwell",
+        );
+        let second = |_: &str| SecondOpinion::Lasting;
+        let (written, tally, out) = settle_one(&judge, &row, true, Some(&second), true);
+
+        assert!(written.is_empty(), "a dry run writes nothing: {out}");
+        assert_eq!(tally.accepted, 1, "{out}");
+        assert!(out.contains("would-accept mem-shown"), "{out}");
+        assert!(
+            out.contains("the office printer is on the second floor"),
+            "the line carries the row's opening text: {out}"
+        );
+        assert!(out.contains("the main route's lasting verdict"), "{out}");
     }
 
     /// `show` prints the row before judging it, flattened to one line and clipped.
