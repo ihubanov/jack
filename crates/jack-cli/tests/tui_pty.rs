@@ -17864,6 +17864,127 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
     short.quit();
 }
 
+// --- #839: the logo must animate DURING the load, and stay still (and whole) after it ---------
+
+/// The `irc` art is a still picture once the session is loaded, and before #839 it was a still
+/// picture during the load too: the attach and the MCP connects all ran BEFORE the first frame, so
+/// the alternate screen sat empty for the whole load and the logo appeared only when the work was
+/// already over. This drives a deliberately slow MCP server (three seconds before it speaks, so the
+/// load window is wide enough to sample) and asserts, in this order:
+///
+///   (a) the APPROVED art is on screen while the composer is still inert (`starting…`) — the frame
+///       that used to not exist at all;
+///   (b) that frame is the ANIMATED one, i.e. it carries a bubble (`°`) somewhere beside the art,
+///       which the static picture never draws;
+///   (c) once loaded, the art is the approved picture dot for dot, and no bubble remains — the
+///       animation stopped and settled, rather than running forever;
+///   (d) the wordmark's four rows carry no stray dot 7/8 line (the #839 shape defect) in the
+///       SETTLED frame, which is the frame the operator sits with.
+#[test]
+fn gate158_the_splash_animates_during_the_load_and_settles_after() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let slow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_slow_start_server.py");
+    assert!(
+        slow.is_file(),
+        "#839: slow-start MCP server absent at {} — this gate would measure a window too short \
+         to sample",
+        slow.display()
+    );
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "slow": {
+                "command": "python3",
+                // The seconds come as an ARGUMENT: an `mcpServers` stdio entry is `{command, args}`
+                // and carries no environment, so the delay cannot be passed as one. Without it the
+                // load window closes before a frame can be read.
+                "args": [slow.display().to_string(), "3"],
+            }
+        }
+    })
+    .to_string();
+    // Single-quoted: the args go through the child's `/bin/sh -c`, which would otherwise strip the
+    // JSON's double quotes (the same trap `gate78` documents).
+    let mcp_arg = format!("--mcp-config '{cfg}'");
+    let base = serve_sse("T839_DONE");
+
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[&mcp_arg],
+        true,
+        // A 256-colour terminal so the animation is the Primary rendition (`NO_COLOR` and a plain
+        // `TERM` both gate the animation off, and an empty `NO_COLOR` keeps colour).
+        &[
+            ("JACK_THEME", "toxic"),
+            ("TERM", "xterm-256color"),
+            ("NO_COLOR", ""),
+        ],
+        true,
+        None,
+    );
+
+    let ink = |line: &str| line.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+    let art_rows = |grid: &str| grid.lines().filter(|l| ink(l)).count();
+    // (a)+(b) The ANIMATED art. The `irc` status bar is a fields bar (clock, nick, mode) and never
+    // prints the `starting…` hint the default bar uses, so the load window is identified by the
+    // animation ITSELF: the overlay's `°` bubbles are the only thing the load frame carries that the
+    // still picture never does. Requiring the whole wordmark beside them proves the picture is
+    // complete and merely moving, not still arriving.
+    assert!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            art_rows(&g) >= WORDMARK_ROWS && g.contains('\u{b0}')
+        }),
+        "the animated splash never drew during the load — this is the #839 defect (the frame used \
+         to be painted only AFTER the SAGE/MCP work); grid:\n{}",
+        sess.grid_text()
+    );
+    let loading = sess.grid_text();
+    // The wordmark must be there WHOLE even mid-animation: a partial picture would mean the paint
+    // is still catching up, not that the animation is running.
+    assert!(
+        art_rows(&loading) >= WORDMARK_ROWS,
+        "the animated frame drew only {} of the wordmark's {WORDMARK_ROWS} rows:\n{loading}",
+        art_rows(&loading)
+    );
+
+    // (c) Settled: the load ended, so the bubbles stop and the picture is the approved one.
+    assert!(
+        sess.wait_until(|s| !s.grid_text().contains('\u{b0}')),
+        "the session never finished loading (or the animation never stopped):\n{}",
+        sess.grid_text()
+    );
+    let settled = sess.grid_text();
+    assert!(
+        art_rows(&settled) >= WORDMARK_ROWS,
+        "the settled frame lost the wordmark entirely:\n{settled}"
+    );
+    // (d) The wordmark rows are the approved four, with no inked 5th row under them and none of the
+    // stray-dot artefacts (the tail rows drawn by buggy 7/8 dots would ink extra rows here).
+    assert_eq!(
+        art_rows(&settled),
+        WORDMARK_ROWS,
+        "the settled splash is not the approved {WORDMARK_ROWS}-row wordmark:\n{settled}"
+    );
+
+    // It greets, then yields: the same departure `gate137` asserts, so the animated path cannot
+    // leave a banner standing over a live conversation.
+    submit(&sess, "hi");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("T839_DONE")),
+        "the turn never landed after the animated splash:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| !s.grid_text().contains("-!- type /help for commands")),
+        "the splash outlived the first turn:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 // --- #765: a startup refusal must survive the teardown, and the exit must say how to come back -
 
 /// The session every #765 gate drives. A fixed UUID (not a fresh one) because the lock file the

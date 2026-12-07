@@ -2018,117 +2018,10 @@ pub async fn run_interactive(
         .allow(local_build_allow.clone()),
     );
 
-    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
-    // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
-    let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
-    // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
-    let mut config_eager: Vec<String> = Vec::new();
-    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
-        None => (Vec::new(), Vec::new(), Vec::new()),
-        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok(connected) => {
-                config_eager.extend(crate::turn::config_eager_specs(cfg));
-                mcp_sessions.extend(connected.sessions);
-                (connected.tools, connected.defs, connected.instructions)
-            }
-            Err(msg) => {
-                eprintln!("error: --mcp-config: {msg}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    // #315: the built-in roster, resolved from the settings layers read above (local → project →
-    // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
-    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
-    let mut builtin_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
-    match crate::builtin_mcp::setting(&settings_layers) {
-        crate::builtin_mcp::Setting::Disabled => {}
-        crate::builtin_mcp::Setting::Overridden(entry) => {
-            let mut servers = serde_json::Map::new();
-            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
-            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
-            match crate::turn::connect_mcp_servers(&cfg).await {
-                Ok(connected) => {
-                    // #694: a settings-level squire entry honours the same `"eager": true` key.
-                    config_eager.extend(crate::turn::config_eager_specs(&cfg));
-                    mcp_tools.extend(connected.tools);
-                    mcp_defs.extend(connected.defs);
-                    mcp_instructions.extend(connected.instructions);
-                    mcp_sessions.extend(connected.sessions);
-                }
-                Err(msg) => {
-                    eprintln!("error: mcpServers.squire: {msg}");
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        crate::builtin_mcp::Setting::Default => {
-            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
-            builtin_defs = lazy.defs().to_vec();
-            builtin_mcp = Some(lazy);
-        }
-    }
-    // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
-    crate::surface::without_removed(&mut mcp_defs, denied.removed());
-    crate::surface::without_removed(&mut builtin_defs, denied.removed());
-    // #431: the MCP resource tools, present only when a server actually connected. Registered into
-    // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
-    // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
-    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
-    tools.extend(builtin_defs.iter().cloned());
-    tools.extend(mcp_defs.iter().cloned());
-    // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
-    // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
     // #272: the judge child is told the SESSION's model, which includes the `JACK_MODEL` fallback —
     // so resolve it here, before the judge is built (the raw `--model` option is `None` on a session
     // launched by env alone, and a model-less child issues no constrained verdict).
     let model = crate::resolve_model(model);
-    // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
-    // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
-    // Hunch child instead of one per site.
-    let judges = jack_dynmem::SessionJudge::resolve(
-        jack_dynmem::judge_config(),
-        jack_dynmem::JudgeProvision::from_env(),
-        Some(model.as_str()),
-        jack_dynmem::sink(),
-    );
-    // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
-    // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
-    if let Some(reason) = judges.unavailable_reason() {
-        crate::sage_node::hunch_unavailable_notice(reason);
-    }
-    // #764: fill the `WatchOutput` judge slot taken at registration (it is empty only until here).
-    // Same transport as every other judge, and one `Arc` clone of it: the slot is what the tool
-    // already holds, so a watcher armed on any later turn is judged.
-    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
-        judges.transport(),
-    )));
-    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
-    // #696 item 1: attach the session's output observer to the `Bash` this set already holds — the
-    // same wiring as the `-p`/held path, through the shared slot so `Bash` keeps its #680 ledger.
-    // Off unless `JACK_BASH_OBSERVE` is truthy; an unfilled slot means every look is `Continue`.
-    if jack_config::bash_observe_from_env() {
-        set.set_output_observer(Arc::new(crate::observe_hunch::HunchObserver::new(
-            judges.transport(),
-        )));
-    }
-    // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
-    set.disallow(denied.removed());
-    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
-    // #431: the re-advertise already emitted everything registered in the set — including the MCP
-    // resource tools — so the vectors are re-appended without re-adding a name the request carries.
-    crate::surface::extend_absent(&mut tools, mcp_defs);
-    crate::surface::extend_absent(&mut tools, builtin_defs);
-    // #315: the built-in squire roster is only known once its server has started, so the
-    // deferred catalogue is widened from it at the top of each later turn.
-    if let Some(lazy) = &builtin_mcp {
-        selector.with_live_roster(Arc::clone(lazy) as Arc<dyn crate::deferred::LiveRoster>);
-    }
-    // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
-    // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
-    // tools the request does not carry (a default build has no `Grep`).
-    crate::deferred::sync_catalogue(&selector, &tools);
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
     // code that knows these; the renderer just draws the string. `~`-abbreviate the cwd, and a
@@ -2252,6 +2145,153 @@ pub async fn run_interactive(
     // cwd, which only the runner knows. Sets it here (once) so it is right regardless of the
     // launch's own process cwd.
     ui.set_cwd(cwd.clone());
+    // #839: the FIRST FRAME is painted HERE — as soon as the theme, `ui.splash` and the cwd are
+    // known — and not four hundred lines below where it used to be. The SAGE node attach and the
+    // MCP server connects run between these two points and take real time, so painting after them
+    // left the operator staring at an empty alternate screen for the whole load and the approved
+    // animated logo only appeared once the work was already done: the "no animation while loading"
+    // half of the issue. Those three facts are the only ones the picture needs, and all are
+    // resolved by now.
+    //
+    // A RESUMED session is the exception: its first frame is the one-row mark standing in for
+    // history that is not read until below, so it keeps painting at the old site (via
+    // `begin_replay`) rather than flashing the full art over a transcript it is about to show.
+    let animate = plan.resume_from.is_none()
+        && matches!(ui.rendition(), jack_tui::splash::Rendition::Primary)
+        && ui.splash_mode() == jack_tui::SplashMode::Full;
+    if plan.resume_from.is_none() {
+        ui.first_frame();
+        if animate {
+            ui.splash_start();
+            // The startup frames come from here, not from the turn loop: the loop is entered long
+            // after this and only ticks while a turn is live, while the animation belongs to the
+            // LOAD that runs between this frame and `set_input_live`. The task is self-terminating —
+            // it exits as soon as `splash_loaded` clears the flag — so nothing has to hold a handle,
+            // and an idle session afterwards runs no timer at all.
+            let ui_frames = Arc::clone(&ui);
+            tokio::spawn(async move {
+                let mut step = tokio::time::interval(std::time::Duration::from_millis(
+                    1000 / jack_tui::splash::ANIM_FPS,
+                ));
+                loop {
+                    step.tick().await;
+                    if !ui_frames.splash_animating() {
+                        break;
+                    }
+                    ui_frames.splash_tick();
+                }
+            });
+        }
+    }
+
+    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
+    // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
+    let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
+    // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
+    let mut config_eager: Vec<String> = Vec::new();
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
+        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
+            Ok(connected) => {
+                config_eager.extend(crate::turn::config_eager_specs(cfg));
+                mcp_sessions.extend(connected.sessions);
+                (connected.tools, connected.defs, connected.instructions)
+            }
+            Err(msg) => {
+                eprintln!("error: --mcp-config: {msg}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    // #315: the built-in roster, resolved from the settings layers read above (local → project →
+    // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
+    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
+    let mut builtin_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
+    match crate::builtin_mcp::setting(&settings_layers) {
+        crate::builtin_mcp::Setting::Disabled => {}
+        crate::builtin_mcp::Setting::Overridden(entry) => {
+            let mut servers = serde_json::Map::new();
+            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
+            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
+            match crate::turn::connect_mcp_servers(&cfg).await {
+                Ok(connected) => {
+                    // #694: a settings-level squire entry honours the same `"eager": true` key.
+                    config_eager.extend(crate::turn::config_eager_specs(&cfg));
+                    mcp_tools.extend(connected.tools);
+                    mcp_defs.extend(connected.defs);
+                    mcp_instructions.extend(connected.instructions);
+                    mcp_sessions.extend(connected.sessions);
+                }
+                Err(msg) => {
+                    eprintln!("error: mcpServers.squire: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        crate::builtin_mcp::Setting::Default => {
+            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
+            builtin_defs = lazy.defs().to_vec();
+            builtin_mcp = Some(lazy);
+        }
+    }
+    // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
+    crate::surface::without_removed(&mut mcp_defs, denied.removed());
+    crate::surface::without_removed(&mut builtin_defs, denied.removed());
+    // #431: the MCP resource tools, present only when a server actually connected. Registered into
+    // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
+    // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
+    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
+    tools.extend(builtin_defs.iter().cloned());
+    tools.extend(mcp_defs.iter().cloned());
+    // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
+    // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
+    // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
+    // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
+    // Hunch child instead of one per site.
+    let judges = jack_dynmem::SessionJudge::resolve(
+        jack_dynmem::judge_config(),
+        jack_dynmem::JudgeProvision::from_env(),
+        Some(model.as_str()),
+        jack_dynmem::sink(),
+    );
+    // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
+    // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
+    if let Some(reason) = judges.unavailable_reason() {
+        crate::sage_node::hunch_unavailable_notice(reason);
+    }
+    // #764: fill the `WatchOutput` judge slot taken at registration (it is empty only until here).
+    // Same transport as every other judge, and one `Arc` clone of it: the slot is what the tool
+    // already holds, so a watcher armed on any later turn is judged.
+    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
+        judges.transport(),
+    )));
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
+    // #696 item 1: attach the session's output observer to the `Bash` this set already holds — the
+    // same wiring as the `-p`/held path, through the shared slot so `Bash` keeps its #680 ledger.
+    // Off unless `JACK_BASH_OBSERVE` is truthy; an unfilled slot means every look is `Continue`.
+    if jack_config::bash_observe_from_env() {
+        set.set_output_observer(Arc::new(crate::observe_hunch::HunchObserver::new(
+            judges.transport(),
+        )));
+    }
+    // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
+    set.disallow(denied.removed());
+    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
+    // #431: the re-advertise already emitted everything registered in the set — including the MCP
+    // resource tools — so the vectors are re-appended without re-adding a name the request carries.
+    crate::surface::extend_absent(&mut tools, mcp_defs);
+    crate::surface::extend_absent(&mut tools, builtin_defs);
+    // #315: the built-in squire roster is only known once its server has started, so the
+    // deferred catalogue is widened from it at the top of each later turn.
+    if let Some(lazy) = &builtin_mcp {
+        selector.with_live_roster(Arc::clone(lazy) as Arc<dyn crate::deferred::LiveRoster>);
+    }
+    // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
+    // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
+    // tools the request does not carry (a default build has no `Grep`).
+    crate::deferred::sync_catalogue(&selector, &tools);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
+
     let mut agent_config = AgentConfig {
         // Cloned, not moved: the `prompt` hook transport below names this same resolved model
         // (#572 §5), and it is built after this struct.
@@ -2883,49 +2923,16 @@ pub async fn run_interactive(
     let lesson_graph_path = plan.persist.then(|| store.graph_path(&plan.id));
     let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
 
-    // #809: the first frame is painted HERE, not in the constructor. By now the theme is resolved
-    // and the session's history has been read, which are exactly the two facts the startup banner
-    // needs: the theme chooses the art's palette, and having any history at all decides between the
-    // full picture and the one-row mark. Painting earlier is what flashed the default logo over a
-    // resumed session and then buried it under 28 rows of art.
-    //
-    // A resumed session collapses the art BEFORE this frame, so the very first thing the operator
-    // sees is the mark plus their own transcript. A fresh session gets the art and collapses at its
-    // first message (the `UserTurn` arm).
-    if !history.is_empty() {
-        ui.begin_replay();
+    // #839: a FRESH session already painted its first frame and started the animation far above,
+    // before the SAGE/MCP load. This site is what remains: a RESUMED session reaches it with its
+    // history now read, so it can collapse to the mark and paint the one frame it is owed. `#839`
+    // `first_frame` is idempotent, so the fresh path costs nothing by leaving this in place.
+    if plan.resume_from.is_some() || !history.is_empty() {
+        if !history.is_empty() {
+            ui.begin_replay();
+        }
+        ui.first_frame();
     }
-    // #809: the load animation starts with this frame and stops once the composer goes live, so the
-    // wordmark is a still picture for the whole session after it. Reduced motion (a NO_COLOR
-    // terminal, an explicit `compact`/`off`) renders the still frame only, per the issue's spec —
-    // `splash_mode` already covers the two settings, so NO_COLOR is the remaining case here.
-    // A resumed session's first frame is already the compact mark, so animating it would move a
-    // one-row mark the operator is not looking at; it starts at full only.
-    let animate = history.is_empty()
-        && matches!(ui.rendition(), jack_tui::splash::Rendition::Primary)
-        && ui.splash_mode() == jack_tui::SplashMode::Full;
-    if animate {
-        ui.splash_start();
-        // The startup frames come from here, not from the turn loop: the loop is entered long after
-        // this and only ticks while a turn is live, while the animation belongs to the LOAD (SAGE,
-        // judge, MCP, tools) that runs between this frame and `set_input_live`. The task is
-        // self-terminating — it exits as soon as `splash_loaded` clears the flag — so nothing has to
-        // hold a handle, and an idle session afterwards runs no timer at all.
-        let ui_frames = Arc::clone(&ui);
-        tokio::spawn(async move {
-            let mut step = tokio::time::interval(std::time::Duration::from_millis(
-                1000 / jack_tui::splash::ANIM_FPS,
-            ));
-            loop {
-                step.tick().await;
-                if !ui_frames.splash_animating() {
-                    break;
-                }
-                ui_frames.splash_tick();
-            }
-        });
-    }
-    ui.first_frame();
 
     // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
     // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
