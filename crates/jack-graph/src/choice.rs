@@ -985,6 +985,12 @@ pub enum DropCheck {
     PreferredKindAbsent,
     /// §7.4.3: a `PREFER` that named an option the removals already took.
     NamesRemovedOption,
+    /// #825 / §5.5: the situation rule was armed and could not decide, because the failure could
+    /// not be placed in the closed situation list, so the directive was **withheld** rather than
+    /// applied. Its own check rather than a reuse of a mismatch, because the two are different
+    /// findings: a mismatch is the rule working, a withhold is the classifier failing to place the
+    /// failure and is the number to drive down.
+    SituationWithheld,
 }
 
 impl DropCheck {
@@ -998,10 +1004,11 @@ impl DropCheck {
             Self::OptionKindUnassigned => "option-kind-unassigned",
             Self::PreferredKindAbsent => "preferred-kind-absent",
             Self::NamesRemovedOption => "names-removed-option",
+            Self::SituationWithheld => "situation-withheld",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the six checks.
+    /// Parse a wire word; `None` for anything outside the seven checks.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -1011,6 +1018,7 @@ impl DropCheck {
             "option-kind-unassigned" => Some(Self::OptionKindUnassigned),
             "preferred-kind-absent" => Some(Self::PreferredKindAbsent),
             "names-removed-option" => Some(Self::NamesRemovedOption),
+            "situation-withheld" => Some(Self::SituationWithheld),
             _ => None,
         }
     }
@@ -2154,6 +2162,7 @@ mod tests {
             DropCheck::OptionKindUnassigned,
             DropCheck::PreferredKindAbsent,
             DropCheck::NamesRemovedOption,
+            DropCheck::SituationWithheld,
         ] {
             assert_eq!(DropCheck::parse(check.as_str()), Some(check));
         }

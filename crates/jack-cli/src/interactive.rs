@@ -5453,6 +5453,42 @@ pub async fn run_interactive(
         }
     }
 
+    // #825 follow-up (1): EVERY exit arm passes here, so this — not the success arm alone — is
+    // where the session's ending becomes the task's ending. `last_ending` was assigned ONLY by the
+    // `Some(Ok(result))` arm (:5196), so the exits an operator actually uses dropped it: `^D` at
+    // the idle composer and `^D`/`^C^C` mid-turn break out of the turn arm with `outcome: None`
+    // (:4913), and `Fatal` (:5286) leaves with no ending either. A live session that consulted all
+    // day and ended with `^D` reached the write site below with `last_ending == None` and taught
+    // nothing — the defect the supervisor measured (38 consults, an empty store).
+    //
+    // The shape stays a REPLACE, per the argument at its declaration (:2876-2883): the ending that
+    // matters is the one the session stopped on. It is filled here only when NO turn ever assigned
+    // one, so a session whose earlier turn settled on a wall keeps that (better) wall rather than
+    // having it overwritten by the exit.
+    //
+    // The ending carried here is `EndTurn` with `verified: false`, which `attempt_outcome` maps to
+    // `Outcome::StoppedUnproven` — NOT `Aborted`, which that same table EXCLUDES (§5.2) and which
+    // would therefore run the tail and still write no row. That would have made the fix look done
+    // while the store stayed empty, which is the defect itself.
+    //
+    // `EndTurn`/unverified is the honest description of every arm this covers: the session stopped
+    // with its last task's acceptance unproved, because the human stopped it (`^D`, `^C^C`) or the
+    // terminal died under it (`Fatal`). It is also what a cancelled turn *is* — the operator
+    // interrupted the work, so nothing finished and nothing was proven. `verified: false` is not a
+    // downgrade of an earlier success: the guard is `is_none`, so a session whose LAST turn really
+    // did settle keeps that turn's own ending and this is only the fallback.
+    //
+    // A session that never completed a turn (`turn == 0`) still writes nothing, as before: there is
+    // no failed task to learn from.
+    if last_ending.is_none() && turn > 0 {
+        last_ending = Some((
+            TurnOutcome::EndTurn,
+            false,
+            crate::turn::final_text(&history),
+            u32::try_from(turn).unwrap_or(u32::MAX),
+        ));
+    }
+
     // #771: persist the one-time tips this session showed, so an operator who read one in a
     // two-line bar never sees it again. Best-effort like the lifecycle write below: a tip that is
     // right on screen and stale on disk is a finding, not a reason to fail the exit. Only on the
@@ -5486,8 +5522,11 @@ pub async fn run_interactive(
     // race the turn that is still settling. The screen is already restored above, so a refusal that
     // only knows how to speak through `eprintln!` lands somewhere visible.
     //
-    // `None` reasoning (the window could not be armed) and `None` ending (never completed a turn)
-    // both write nothing; the helper's own switch test covers the third, default-off case.
+    // #825 follow-up (1): the ending is guaranteed here by the exit choke point just above, so this
+    // block runs for every operator exit — `^D`, mid-turn cancel and `Fatal` included — and not only
+    // after a turn that settled on its own. `None` reasoning (the window could not be armed) and
+    // `None` ending (a session that never even started a turn) still write nothing; the helper's own
+    // switch test covers the default-off case.
     if let (Some(window), Some((outcome, verified, final_state, turns))) =
         (reasoning.as_ref(), last_ending)
     {
